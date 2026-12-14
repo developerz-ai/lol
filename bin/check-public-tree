@@ -109,6 +109,8 @@ if [[ ${1:-} == --self-test ]]; then
     expect 'secret token' "placeholder" "fixtures/blob.bin"
     # A real binary file (a NUL byte): grep -I would skip it, so this fails unless keys use -a.
     printf 'bin\000ary ghp_%s\n' "$(printf 'B%.0s' {1..36})" > "$fixture/c$n/fixtures/blob.bin"
+    expect 'private key' "placeholder" "fixtures/key.der"
+    printf 'der\000-----%s RSA PRIVATE KEY-----\n' "$b" > "$fixture/c$n/fixtures/key.der"
     expect '' "export OPENAI_API_KEY=sk-..."
     expect 'private word' "# runs on QUIMTEL"
     expect '' "zorblax-io and quim"

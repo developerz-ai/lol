@@ -57,7 +57,15 @@ if [[ $# -gt 0 ]]; then
         tidy=()
         for f in "${cpp[@]}"; do
             [[ $f == src/boost_impl.cpp ]] && continue
-            if grep -qF "\"$PWD/$f\"" build/debug/compile_commands.json; then tidy+=("$f"); else echo "bin/check: $f is not in the debug build, not linted here" >&2; fi
+            if grep -qF "\"$PWD/$f\"" build/debug/compile_commands.json; then
+                tidy+=("$f")
+            elif [[ $f =~ ^src/.*\.cpp$|^tests/[^/]*_test\.cpp$ ]]; then
+                # The debug build globs these: missing means the database is stale or empty.
+                echo "bin/check: $f is not in build/debug/compile_commands.json: reconfigure the debug preset" >&2
+                exit 75
+            else
+                echo "bin/check: $f is not in the debug build (a sanitizer canary), not linted here" >&2
+            fi
         done
         if [[ ${#tidy[@]} -gt 0 ]]; then
             step clang-tidy bin/tidy --preset debug "${tidy[@]}"
