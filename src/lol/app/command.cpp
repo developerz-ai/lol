@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <format>
 #include <string_view>
@@ -105,7 +106,8 @@ std::vector<std::string> child_env() {
 } // namespace
 
 std::expected<CommandResult, std::string> run_command(std::span<const std::string> argv,
-                                                      const std::filesystem::path& cwd) {
+                                                      const std::filesystem::path& cwd,
+                                                      std::chrono::milliseconds timeout) {
     if (argv.empty()) {
         return std::unexpected(std::string{"run_command: empty argv"});
     }
@@ -161,11 +163,22 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     std::array<pollfd, 2> fds{pollfd{.fd = out_read.get(), .events = POLLIN, .revents = 0},
                               pollfd{.fd = err_read.get(), .events = POLLIN, .revents = 0}};
     int open = 2;
+    bool timed_out = false;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (open > 0) {
-        if (::poll(fds.data(), fds.size(), -1) < 0) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            // The child is its own group leader (POSIX_SPAWN_SETPGROUP, pgroup 0).
+            ::kill(-pid, SIGKILL);
+            timed_out = true;
+            break;
+        }
+        if (::poll(fds.data(), fds.size(), static_cast<int>(left.count())) < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            ::kill(-pid, SIGKILL);
             break;
         }
         for (std::size_t i = 0; i < fds.size(); ++i) {
@@ -186,6 +199,10 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
         if (errno != EINTR) {
             return std::unexpected(errno_text("waitpid", errno));
         }
+    }
+    if (timed_out) {
+        return std::unexpected(
+            std::format("{} timed out after {} s", argv[0], timeout.count() / 1000));
     }
     result.exit = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return result;

@@ -1,0 +1,49 @@
+#include "lol/app/startup.hpp"
+
+#include <csignal>
+#include <sys/resource.h>
+#include <utility>
+
+namespace lol::app {
+
+void harden_process() {
+    std::signal(SIGPIPE, SIG_IGN);
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        // Best effort by design: the soft limit stays as it was when the kernel refuses.
+        (void)::setrlimit(RLIMIT_NOFILE, &limit);
+    }
+}
+
+BackgroundTasks::BackgroundTasks(Report report) : report_(std::move(report)) {}
+
+BackgroundTasks::~BackgroundTasks() {
+    const std::lock_guard lock(mutex_);
+    for (auto& t : threads_) {
+        t.request_stop();
+    }
+    threads_.clear(); // jthread joins
+}
+
+void BackgroundTasks::start(std::string name, Task task) {
+    const std::lock_guard lock(mutex_);
+    threads_.emplace_back(
+        [this, name = std::move(name), task = std::move(task)](const std::stop_token& stop) {
+            const auto error = task(stop);
+            if (!error.empty()) {
+                report_(name, error);
+            }
+        });
+}
+
+void BackgroundTasks::join() {
+    std::vector<std::jthread> done;
+    {
+        const std::lock_guard lock(mutex_);
+        done.swap(threads_);
+    }
+    done.clear();
+}
+
+} // namespace lol::app
