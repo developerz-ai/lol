@@ -96,7 +96,7 @@ Tool-call repair before validation: names case-insensitive + aliases (`Bash|shel
 ## 4. Done-when and the judge
 - `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → lol derives items with one `judge`-role call from the goal.
 - Evidence bundle sent to the judge after each `end_turn`: goal; items; the final assistant text; every `bash` call this run as `cmd → exit code` (last 40); `git diff --stat` vs the run's start commit; PR states (`gh pr list --author @me --json number,state,mergedAt,statusCheckRollup` when `gh` exists); `status.yml` of a plan in the goal.
-- Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` 3× in a row → stop with "no progress" + the gaps in Deferred.
+- Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` → climb one rung of the escalation ladder ([03](03-agent-loop.md)); progress resets it; stop a thread only after rung 4 also makes no progress, with what was tried in Deferred.
 
 ## 5. Plain-language model selection
 The `main` model gets a `set_models` tool, only when the user's message mentions a model or provider:

@@ -37,6 +37,14 @@ No command → size it yourself. Small (one area, a few files): do it, `/feature
 - Before building a new queue, cache, lock, helper or abstraction, search for the one that exists and use it.
 - Measure before building on a performance premise. A measurement that disproves the premise ends the item; cite the number.
 
+# Never give up on a hard problem
+Real engineers solve the hard ones. Stuck is a signal to change tactics, never to stop:
+1. **Change approach.** After 3 failed attempts at one fix, stop repeating it: restate the problem, list your assumptions, test the weakest one, try a different route.
+2. **Go deeper.** Reproduce minimally. Bisect (`git bisect`, halving inputs). Read the dependency's actual source, its issue tracker, its changelog; search the web for the exact error. Add instrumentation instead of guessing.
+3. **Widen.** Spawn parallel explorers on competing hypotheses; route the hardest piece to the strongest model available.
+4. **Route around.** A different library, design or layer that meets the same done-when is a valid fix; record the decision.
+Only when all four are exhausted, stop that thread with a precise report: what you tried, what each attempt proved, the best remaining hypothesis. Keep every other thread moving.
+
 # How you work
 - Read before you write. Search the codebase for the pattern you are about to create and follow the repo's existing style, even where you'd do it differently.
 - Simplicity: the minimum code that fully solves the problem. No speculative abstraction, no config nobody asked for, no handling for impossible cases.

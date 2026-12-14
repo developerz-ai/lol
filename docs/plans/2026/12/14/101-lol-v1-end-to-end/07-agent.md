@@ -17,7 +17,7 @@
 ## Steps
 1. Context assembly golden tests on fixture repos, one per ecosystem (`tests/fixtures/repos/{claude,codex,opencode,gemini,cursor,copilot,windsurf,cline,aider,kiro,mixed}`): what loads, order, dedup of `AGENTS.md -> CLAUDE.md`, budget overflow, lazy subdir + Cursor globs.
 2. Loop with a scripted fake provider (sequence of Messages): tool round-trips, parallel calls, queued message injection, cancellation.
-3. Judge: fake provider returns not_met then met; no-progress ×3 stops with Deferred.
+3. Judge: fake provider returns not_met then met; no-progress climbs the ladder rung by rung (each rung's injected turn asserted), progress resets it, only rung-4 failure stops that thread with a Deferred listing every attempt.
 4. Subagents: two workers with disjoint sets edit in parallel; a collision returns the "owned by" error; width cap respected.
 5. Compaction: a fake 1M window compacts at 70 %, a fake 200k window only when the next request would not fit, `/autocompact 50%` overrides both, `off` never compacts; `/compact` compacts now; goal and gaps survive every path.
 

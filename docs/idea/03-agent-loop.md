@@ -42,7 +42,14 @@ MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and
 - Running `/feature` re-injects the goal and the judge's last gap list after every compaction, so the run never forgets what "done" means.
 
 ## Never stops early: the judge
-When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` role, with the goal, the done-when, and a diff + gate summary: **met / not met + gaps**. Not met → the gaps become the next user message, automatically. Exits only on: met · a hard stop (payment, a credential lol can't find) · **no progress** (3 judge rounds in a row with no new diff, commit, PR state or passing check) · user Esc. This is Claude Code's `/goal`, built in.
+When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` role, with the goal, the done-when, and a diff + gate summary: **met / not met + gaps**. Not met → the gaps become the next user message, automatically. Exits only on: met · a hard stop (payment, a credential lol can't find) · **ladder exhausted**: no progress is not a stop, it climbs an escalation ladder (below) · user Esc. This is Claude Code's `/goal`, built in.
+
+**Never gives up: the escalation ladder.** Each judge round with no progress (same evidence hash) climbs one rung, injected as the next user turn:
+1. change approach: restate, list assumptions, test the weakest, new route;
+2. go deeper: minimal repro, bisect, read the dependency's source and issues, web search the exact error, instrument;
+3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model in the profile;
+4. route around: another library/design that meets the same done-when.
+Progress at any rung resets the ladder. Only after rung 4 also makes no progress does that thread stop, reported as `Deferred: <what was tried, what each proved, best hypothesis>`; other threads keep going.
 
 **No default caps** on turns, tool calls, tokens or cost: caps cut runs off mid-work and leave partial output (owner ruling: value over tokens). `--max-cost` / `--max-turns` exist for scripts that want them; they are off unless passed.
 
