@@ -20,7 +20,8 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents-and-teams.md)) |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
 | `undo` (REPL `/undo`) | restore files to before the last step, from snapshots in a private git object store under `~/.lol/snap/`; the repo's own git is never touched |
-| `fetch` | URL → markdown (HTML stripped), or raw for JSON |
+| `fetch` | many URLs in parallel, real-browser headers + cookies, main content → markdown, optional `question` filter ([15 § 3a](15-contracts.md)) |
+| `web_search` | many queries in parallel; DuckDuckGo by default (no key), SearXNG / Brave / Tavily / Exa / Jina / provider search optional |
 | `pr_status` `pr_wait` `ci_logs` `pr_threads` `pr_reply` `pr_merge` `pr_create` | the PR loop in one call each, via `gh` ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
 

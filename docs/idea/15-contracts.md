@@ -44,11 +44,29 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `glob` | `{pattern, path?}` | paths, mtime-desc, max 500 |
 | `task` | `{role: string, prompt: string, files_owned?: [glob], model?: ref, background?: bool, id?: string (follow-up to a live agent)}` | the subagent's final message, prefixed `agent <name> · <tokens> tok · <dur>` |
 | `todo` | `{items: [{text, status: pending|in_progress|done}]}` (full list replace) | the rendered list |
-| `fetch` | `{url, raw?: bool}` | markdown (HTML → md), JSON pretty; 100 KB cap + saved path |
+| `fetch` | `{urls: [string] (1–20), raw?: bool, question?: string}` | per URL: final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path. `question` → a cheap-model pass keeps only what answers it (raw page never enters the main context) |
+| `web_search` | `{queries: [string] (1–10), max?: int (default 8)}` | per query: ranked `title · url · snippet`; then the agent `fetch`es what it needs |
 | `skill` | `{name}` | the skill body with `{{scratch_dir}}` filled |
 | `done_when` | `{items: [string]}` (`/feature` and `-p` only; call once at the start, may call again to refine) | `recorded N items` |
 | `undo` | `{steps?: int (default 1)}` | files restored |
 | `mcp__<server>__<tool>` | as the server declares | as the server returns |
+
+### 3a. Web: `fetch` and `web_search`
+**Fetch like a real browser, in parallel.**
+- Headers of a current desktop Chrome (User-Agent, `Accept`, `Accept-Language`, `Accept-Encoding: gzip, deflate, br`, `sec-ch-ua*`, `Sec-Fetch-*`, `Upgrade-Insecure-Requests`), header order as Chrome sends it; TLS with Chrome's cipher/ALPN order where OpenSSL allows (a byte-exact Chrome TLS fingerprint is out of reach without BoringSSL; good enough for ordinary sites).
+- Cookie jar per session (set-cookie honoured across redirects and later fetches), redirects followed (max 10), `<meta refresh>` followed once.
+- Parallel: all `urls` at once, max 8 in flight, max 2 per host; one shared connection pool ([16](16-systems-tricks.md)). 15-minute response cache per URL (singleflight: two agents fetching one URL = one request).
+- Main-content extraction: drop `script/style/nav/footer/aside`, prefer `<article>`/`<main>`/the densest text block, then HTML → markdown (headings, links, lists, tables, code). PDFs → text via `pdftotext` when installed, else saved + path.
+- Blocked (403/429 with a challenge page, Cloudflare/"enable JavaScript" markers, empty body that needs JS) → result says `blocked: needs a real browser` and, when a browser MCP is configured (Playwright, browser-use, Chrome DevTools), names its tool to use instead. lol ships no browser.
+
+**Search, free by default.**
+| Backend | Key | Note |
+|---|---|---|
+| `duckduckgo` (default) | none | the HTML endpoint, parsed; works with zero setup; rate-limit → backoff, then says so |
+| `searxng` | none | `[search] url = "https://your-searxng/"`, JSON API; best free option when self-hosted |
+| `brave`, `tavily`, `exa`, `jina` | `key_env` | `[search] backend = "brave"` + key; check each vendor's current free tier |
+| `provider` | none extra | use the model provider's own web search when it has one (OpenRouter `:online`, a router's search route) |
+All `queries` run in parallel (max 4 in flight); results deduped by URL across queries.
 
 ### 3b. Forge tools (built in, GitHub via `gh`)
 The PR loop is where agents waste the most turns, polling and guessing. These tools do it in one call each. They use `gh`'s existing login: no token, no MCP server to configure. Loaded only when the repo has a GitHub remote and `gh auth status` passes. Shapes after developerz.ai `scripts/pr-watch.ts` and ai-task-master `src/github/review-threads.ts`.

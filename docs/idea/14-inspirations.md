@@ -44,6 +44,7 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Full-screen TUI | opencode, crush | scrollback and copy-paste matter more ([10](10-ui.md)) |
 | JS sandbox batching tool calls | opencode | heavy for v1 |
 | Hooks, plugins, settings UIs | Claude Code et al. | not building ([00](00-thesis.md)) |
+| A bundled headless browser | various | heavy; a browser MCP (Playwright, browser-use) is one `/mcp add` away when a site needs JS |
 | A separate orchestrator with Planner → Worker → Reviewer roles and per-PR branches it resets between groups | ai-task-master | lol is one agent that hives on demand; `/planx` + `/feature` cover the split |
 | Bash deny-rules (no `git push --force`, no `gh pr merge` for models) | ai-task-master | yolo; only the hygiene guards ([09](09-hygiene.md)) |
 | Hard caps (`--max-prs`, `--max-sessions`, fix-attempt cap) | ai-task-master | no caps by default; the judge's no-progress rule ends stuck loops |

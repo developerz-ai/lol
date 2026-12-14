@@ -37,6 +37,10 @@ base_url = "https://api.z.ai/api/coding/paas/v4"
 key_env  = "ZAI_API_KEY"
 dialect  = "openai-chat"
 
+[search]                                      # optional: web_search backend (default duckduckgo, no key)
+backend = "searxng"
+url     = "https://search.example.com"
+
 [models."glm-5.4"]                            # per-model facts lol can't discover
 context = 200_000
 reasoning = "high"
