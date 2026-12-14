@@ -90,6 +90,7 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 | Compaction elision | **min-heap of tool results by age × size** | elide the oldest-largest first, stop as soon as under the threshold |
 | Loop detector | **ring of the last 16 (tool, args-hash) pairs** + count map | O(1) per call; same call ×5 caught instantly |
 | Judge progress | **hash of the evidence state** (diff stat, HEAD, PR states, passing checks) | "no progress" = same hash 3 judgements in a row, no fuzzy guessing |
+| Number formatting | one function `human(n)`: `< 1000` as is; else k / M / B / T with 3 significant digits (`12.4k`, `2.4M`, `153M`, `1.1B`); costs `~$0.84`, `~$12`, `~$1.2k` | one format everywhere; a glance reads it |
 | ETA | **EWMA of minutes per completed done-when item / slice** (α = 0.3), × items left; `?` until the first completes | stable but adapts; honest when there is no data |
 | Heavy queue | SQLite rows ordered by request time (**FIFO**), slot count from RAM/cores | fair across repos and agents |
 | Message queue (REPL) | lock-free **SPSC ring** from the input thread to the agent strand | Enter never blocks on a busy agent |
