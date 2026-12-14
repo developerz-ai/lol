@@ -37,6 +37,6 @@ Plan only, and fast: minutes, not hours. Write exactly what `/feature` needs to 
 - Reference, never paste code. Fragments and tables. No checkboxes in `.md`: `status.yml` is the only tracker.
 - Every decision is made in the plan. An open question you can answer from the code is not open. The rest: `ask` once (step 4), else the most defensible choice, marked as a decision.
 - A one-file fix needs no plan: say so and stop.
-- "Merge the plan" means: commit the plan dir (and PR it when the repo uses PRs). Never implement it.
+- Land the plan: its own docs-only PR, merged on green (or a commit when the repo has no PR flow). "Merge the plan" means exactly this, never implementation.
 
 Output: `✓ docs/plans/…/ (overview.md, <n> slices, status.yml)` then `Next: /feature docs/plans/…/`.

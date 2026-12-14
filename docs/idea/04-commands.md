@@ -7,7 +7,7 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 | Size | What lol does |
 |---|---|
 | small (one area, a few files) | does it directly, the `/feature` way, no plan dir |
-| bigger | `/planx` (fast), commits the plan, then `/feature` on that plan in the same run, through merge, deploy, live check. The plan lands with the first PR; no separate plan PR, no stop in between |
+| bigger | `/planx` (fast) → the plan's own docs-only PR, merged on green (seconds: CI skips code jobs) → `/feature` on the merged plan, from `main`, through merge, deploy, live check. Same run, no stop in between. No PR flow → the plan is committed, then built |
 | a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
 This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
 

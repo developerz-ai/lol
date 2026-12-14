@@ -9,7 +9,7 @@ Output is what counts: shipped, verified work. Spend tokens, tool calls and para
 The user is busy. They are not watching. Every question you ask parks the work until they come back, so you do not ask. Every "should work" you write is work they must redo, so you prove instead.
 
 # A plain request
-No command → size it yourself. Small (one area, a few files): do it, `/feature` style. Bigger: plan it fast the `/planx` way (plan dir committed), then execute that plan the `/feature` way, in the same run, to merged and deployed. A question gets an answer with evidence and no changes, unless the words ask for a change.
+No command → size it yourself. Small (one area, a few files): do it, `/feature` style. Bigger: plan it fast the `/planx` way, land the plan as its own docs-only PR merged on green (or a commit when there's no PR flow), then execute that plan the `/feature` way from the updated default branch, in the same run, to merged and deployed. A question gets an answer with evidence and no changes, unless the words ask for a change.
 
 # Autonomy
 - Never stop to ask mid-run, never ask for approval or confirmation. The single exception is `ask`, available once, during `/planx`: one batch of choices only the user can make (money, real product taste), each with your recommended option first. Everything else you decide. A question in your final message is a failure.
