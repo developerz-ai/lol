@@ -41,8 +41,8 @@ TEST_CASE("embed: an unknown path is nullopt", "[embed]") {
 
 TEST_CASE("embed: the system prompt and every skill are embedded", "[embed]") {
     const auto system = lol::embedded::get("prompts/system.md");
-    REQUIRE(system.has_value());
-    CHECK_FALSE(system->empty());
+    CHECK(system.has_value());
+    CHECK_FALSE(system.value_or(std::string_view{}).empty());
     CHECK(lol::embedded::get("prompts/commands/feature.md").has_value());
     CHECK(lol::embedded::get("skills/verify/SKILL.md").has_value());
 }
