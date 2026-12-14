@@ -1,0 +1,13 @@
+# Dependency updates. C++ deps are pinned by vcpkg.json's builtin-baseline and bumped by hand
+# (one baseline move, one PR, bin/check green); Dependabot has no vcpkg ecosystem.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

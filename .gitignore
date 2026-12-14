@@ -18,5 +18,6 @@ compile_commands.json
 
 # editors / os
 .idea/
+.vscode/
 *.swp
 .DS_Store
