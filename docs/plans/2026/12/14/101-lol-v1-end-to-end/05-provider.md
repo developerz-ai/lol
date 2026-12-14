@@ -8,7 +8,7 @@
 - `src/lol/provider/anthropic.cpp`, `openai_chat.cpp`, `openai_responses.cpp` — dialect encoders/decoders (contracts § 2).
 - `src/lol/provider/quirks.{hpp,cpp}` — compat flags: host-based defaults + learned-on-400 cache in `lol.db` (research `coding-agents.md` § 4 pi list).
 - `src/lol/provider/probe.{hpp,cpp}` — API format detection per provider, cached.
-- `src/lol/provider/catalog.{hpp,cpp}` — `GET /v1/models` per provider, normalise ids, context sizes, OpenRouter pricing.
+- `src/lol/provider/catalog.{hpp,cpp}` — `GET /v1/models` per provider, normalise ids; metadata from the provider list, else models.dev (cached 24 h), else learned from context-overflow errors; fixtures for each source.
 - `src/lol/provider/router.{hpp,cpp}` — role → model list, retry-before-first-byte, failover inside the list, never across profiles; usage + cost events.
 - `tests/fixtures/sse/<provider>/*.sse` — recorded streams (text, tool calls, parallel tool calls, thinking, errors, 429 with retry-after) for anthropic, openrouter, z.ai, deepseek, a vLLM-style endpoint.
 

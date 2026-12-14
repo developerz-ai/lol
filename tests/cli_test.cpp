@@ -35,6 +35,7 @@ int main() {
     check(std::holds_alternative<Version>(*parse(std::vector<std::string_view>{"-v"})),
           "-v is Version");
     check(std::holds_alternative<Help>(*parse(std::vector<std::string_view>{"-h"})), "-h is Help");
+    check(std::holds_alternative<Init>(*parse(std::vector<std::string_view>{"init"})), "init");
     check(std::holds_alternative<Update>(*parse(std::vector<std::string_view>{"update"})),
           "update");
 

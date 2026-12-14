@@ -44,7 +44,7 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `glob` | `{pattern, path?}` | paths, mtime-desc, max 500 |
 | `task` | `{role: string, prompt: string, files_owned?: [glob], model?: ref, background?: bool, id?: string (follow-up to a live agent)}` | the subagent's final message, prefixed `agent <name> · <tokens> tok · <dur>` |
 | `todo` | `{items: [{text, status: pending|in_progress|done}]}` (full list replace) | the rendered list |
-| `send` | `{to: "main" \| "<agent name>" \| "all", text: string}` | `delivered at <agent>'s next tool boundary`; inbound mail arrives as `<lol-reminder>✉ from <sender>: …</lol-reminder>` ([05](05-subagents-and-teams.md) § Mailbox) |
+| `send` | `{to: "main" \| "<agent name>" \| "all", text: string}` | `delivered at <agent>'s next tool boundary`; inbound mail arrives as `<lol-reminder>✉ from <sender>: …</lol-reminder>` ([05](05-subagents.md) § Mailbox) |
 | `fetch` | `{urls: [string] (1–20), raw?: bool, question?: string}` | per URL: final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path. `question` → a cheap-model pass keeps only what answers it (raw page never enters the main context) |
 | `web_search` | `{queries: [string] (1–10), max?: int (default 8)}` | per query: ranked `title · url · snippet`; then the agent `fetch`es what it needs |
 | `skill` | `{name}` | the skill body with `{{scratch_dir}}` filled |
@@ -98,12 +98,12 @@ Tool-call repair before validation: names case-insensitive + aliases (`Bash|shel
 - Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` 3× in a row → stop with "no progress" + the gaps in Deferred.
 
 ## 5. Plain-language model selection
-The `main` model gets a `set_team` tool, only when the user's message mentions a model, provider or "team":
+The `main` model gets a `set_models` tool, only when the user's message mentions a model or provider:
 `{roles: {main?: ref, worker?: [ref], explore?: ref, judge?: ref, compact?: ref}, scope: "command" | "session" | "persist", only?: ref}`. `only` = every role uses that model ("with just opus"). "using/with X" maps to `worker` only; `main` changes only when the words name the orchestrator ("X orchestrates", "main X") or say "just/only X" ([04](04-commands.md) § Dynamic). Default scope `command`: the override ends when the current `/planx`/`/feature`/prompt finishes; `session` until exit; `persist` writes the default like `/model`. lol resolves each `ref` against the catalog (aliases → exact id → fuzzy: normalize case/punctuation, `kimi k3` matches `moonshotai/kimi-k3`, the provider word narrows by provider id/name, e.g. "from z.ai" → provider `zai`). Ambiguous → picks the match from the default profile, then the newest; reports the resolution in one line. 
 
 ## 6. `--json` events (one JSON object per line, stdout)
 ```
-{"t":"session","id":"…","model":"…","team":{…}}
+{"t":"session","id":"…","models":{"main":"…","worker":["…"],"explore":"…","judge":"…"}}
 {"t":"text","agent":"main","delta":"…"}
 {"t":"tool","agent":"main","id":"…","name":"bash","args":{…}}
 {"t":"tool_result","agent":"main","id":"…","ok":true,"summary":"exit=0 (812 ms)"}
@@ -137,7 +137,7 @@ CMake `file(GLOB prompts/**/*.md skills/*/SKILL.md)` → `cmake/embed.cmake` gen
 ## 11. Sessions and compaction numbers
 - `messages.content_json` = the `Message` (§ 1) as JSON; tool results over 50 KB stored truncated + path.
 - Context window from the catalog (`/v1/models` `context_length`/`context_window`, else 128k).
-- Compact at 80 % of window: first elide tool results older than the last 10 turns to `[elided: <tool> <summary line>]`; still > 70 % → summary call (`compact` role, [`prompts/compact.md`](../../prompts/compact.md)) sent as the last message of the full history (cache hit); keep the last 20k tokens verbatim after the summary.
+- Trigger: window > 800k → at 70 %; window ≤ 800k → when the next request would not fit (window − max output − 5 % margin). Then: first elide tool results older than the last 10 turns to `[elided: <tool> <summary line>]`; still over the trigger → summary call (`compact` role, [`prompts/compact.md`](../../prompts/compact.md)) sent as the last message of the full history (cache hit); keep the last 20k tokens verbatim after the summary.
 
 ## 12. Snapshots for `/undo`
 Before each tool step that edits files: `git --git-dir=~/.lol/snap/<repo-hash>.git --work-tree=<root> add -A && write-tree` → tree id stored on the message row. Undo = `read-tree` + `checkout-index -a -f` of the previous tree for the files the step changed. Never touches the repo's `.git`.

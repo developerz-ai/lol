@@ -14,6 +14,8 @@ struct Version {};
 
 struct Update {};
 
+struct Init {};
+
 struct Models {
     std::string profile;
 };
@@ -28,7 +30,7 @@ struct Run {
     bool json = false;
 };
 
-using Command = std::variant<Help, Version, Update, Models, Run>;
+using Command = std::variant<Help, Version, Update, Init, Models, Run>;
 
 struct ParseError {
     std::string message;

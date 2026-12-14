@@ -8,6 +8,7 @@
 - `src/lol/app/run.{hpp,cpp}` — REPL and headless runs: stdin as `<stdin>` block, `--json` events (contracts § 6), exit codes (`01`).
 - `src/lol/app/worktree.{hpp,cpp}` — `-w`: create under `.claude/worktrees/<name>` on branch `lol/<name>`, copy gitignored `.env*`, run setup if CLAUDE.md names one.
 - `src/lol/app/models.cpp` — `lol models`.
+- `src/lol/app/init.{hpp,cpp}` — `lol init`: presets, hidden key input, live `/v1/models` check, add/replace/remove, default model, writes config 0600 (`01` § Install).
 - `src/lol/app/startup.{hpp,cpp}` — background start tasks: pre-warm, MCP, catalog, maintenance, update check; signal handling; ordered shutdown (`16` § Startup).
 - `tests/e2e/` — fake-provider end-to-end runs of the real binary (provider = local test server replaying fixtures).
 

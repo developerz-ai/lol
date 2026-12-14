@@ -17,7 +17,7 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `write` | create/overwrite a file |
 | `grep` | ripgrep semantics (embedded or shells to `rg`), `glob` filter, `-C` context |
 | `glob` | path patterns, mtime-sorted |
-| `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents-and-teams.md)) |
+| `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents.md)) |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
 | `undo` (REPL `/undo`) | restore files to before the last step, from snapshots in a private git object store under `~/.lol/snap/`; the repo's own git is never touched |
 | `fetch` | many URLs in parallel, real-browser headers + cookies, main content → markdown, optional `question` filter ([15 § 3a](15-contracts.md)) |
@@ -31,13 +31,13 @@ MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and
 
 ## Context assembly (every turn, cached prefix first)
 1. lol system prompt (`prompts/system.md`) — static, cache-friendly.
-2. Environment: cwd, a 2-level directory listing, git branch + status summary, OS, date, model id, active team.
+2. Environment: cwd, a 2-level directory listing, git branch + status summary, OS, date, model id, the live staff (which model does which role).
 3. Project instructions from every agent ecosystem found (Claude Code, Codex, opencode, pi, Gemini, Qwen, Crush, Cursor, Copilot, Windsurf, Cline/Roo, Aider, Kiro, Junie), git root → cwd, deduped, 32 KB budget; subdirectory files load lazily when a tool touches that dir ([08](08-prompts-and-skills.md) § Auto-detect).
 4. Skill index: name + one-line description only ([08](08-prompts-and-skills.md)).
 5. History, compacted when over the threshold.
 
 ## Compaction
-- Trigger at 80 % of the model's context (or the `compact_at` config). The `compact` role writes a structured summary: goal, decisions + why, files touched, what works (with proof), what failed (with reason), next step. Same fields as `status.yml` in [04](04-commands.md), on purpose.
+- Trigger depends on the window: **> 800k tokens → at 70 %** (long-context models get slow and blurry past that); **≤ 800k → only at the limit**, when the next request would not fit (window − max output − 5 % margin). No setting; `/compact` forces it any time. Elision of old tool output first, then the `compact` role writes a structured summary: goal, decisions + why, files touched, what works (with proof), what failed (with reason), next step. Same fields as `status.yml` in [04](04-commands.md), on purpose.
 - Tool outputs older than N turns are elided first (cheap, no model call); summary second.
 - Running `/feature` re-injects the goal and the judge's last gap list after every compaction, so the run never forgets what "done" means.
 

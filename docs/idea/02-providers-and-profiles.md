@@ -5,7 +5,7 @@
 ## Config: optional, providers only
 No file at all works: a key in the env (`ANTHROPIC_API_KEY`, or `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; `OPENAI_API_KEY` [+ `OPENAI_BASE_URL`]; `OPENROUTER_API_KEY`; `ZAI_API_KEY`) becomes a provider.
 
-More than one source → `~/.lol/config.toml`, and it holds **only providers**:
+More than one source → run `lol init` (interactive: presets, live key check, default model; [01](01-cli.md) § Install), which writes `~/.lol/config.toml`. Hand-editing works too; it holds **only providers**:
 ```toml
 [mar]                                     # name it anything
 url = "https://router.example.com"
@@ -29,8 +29,8 @@ Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave 
 | API format (Anthropic Messages / OpenAI Chat / OpenAI Responses) | probed once per provider (`/v1/models` shape, then a 1-token request), cached in `lol.db`; routers that speak both → Anthropic format for Claude-family models, OpenAI for the rest |
 | Endpoint quirks | from the host ([15 § 2](15-contracts.md)); learned and cached on the first 400 that names a parameter |
 | **Models** | `GET /v1/models` per provider, cached 24 h. **Names are never hard-coded**: whatever a provider lists today is usable the day it ships |
-| Context size, pricing | from the model list (`context_length`, OpenRouter `pricing`); unknown → 128k and no cost shown |
-| Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency) |
+| Context size, max output, pricing, tool support, reasoning | 1) the provider's own model list (`context_length`, `max_completion_tokens`, OpenRouter `pricing`, `supported_parameters`); 2) else the public [models.dev](https://models.dev) catalog, matched by model id, fetched and cached 24 h; 3) else learned: a context-overflow error records the real limit for that model. Unknown cost → blank, never `$0` |
+| Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency, informed by models.dev metadata) |
 | Subagent models | auto staff from the same profile ([04](04-commands.md) § `/model`) |
 
 ## Naming a model: fuzzy and dynamic

@@ -6,10 +6,10 @@ Read in order the first time; each file stands alone after that. `As of 2026-12-
 |---|---|
 | [00-thesis.md](00-thesis.md) | why lol: yolo only, autonomy, done means verified, not building |
 | [01-cli.md](01-cli.md) | the whole CLI: flags, REPL commands, keys, exit codes |
-| [02-providers-and-profiles.md](02-providers-and-profiles.md) | profiles → providers → models, aliases, teams mixing two providers |
+| [02-providers-and-profiles.md](02-providers-and-profiles.md) | providers-only config (url + key), live model names, auto-detected context/prices, mixing providers in words |
 | [03-agent-loop.md](03-agent-loop.md) | loop, tools, context, compaction, the judge that never lets it stop early |
 | [04-commands.md](04-commands.md) | `/planx`, `/feature`, `/init` (new vs existing repo), `/resume`, `/model` |
-| [05-subagents-and-teams.md](05-subagents-and-teams.md) | the hive: one checkout, file sets as locks, roles → models |
+| [05-subagents.md](05-subagents.md) | the hive: one checkout, file sets as locks, roles → models |
 | [06-worktrees-and-queues.md](06-worktrees-and-queues.md) | worktrees under `.claude/worktrees/`, message / heavy / run queues |
 | [07-storage.md](07-storage.md) | `~/.lol/lol.db`, `.claude/`, `./tmp/lol/` |
 | [08-prompts-and-skills.md](08-prompts-and-skills.md) | built-in prompts and skills; what lol imports from a repo |

@@ -12,7 +12,8 @@ lol -r [1-4]                resume one of the latest 4 sessions here (picker whe
 lol -m <ref>                model for this run: alias | profile/provider/model  (see 02)
 lol -w <name>               run in worktree .claude/worktrees/<name> (created on demand, see 06)
 lol --json                  with -p: stream events as JSON lines (for scripts / CI)
-lol models [profile]        list models each provider serves (GET /v1/models, cached 1 h)
+lol init                    set up lol: add providers (url + key), checks each, pick the default model
+lol models [profile]        list models each provider serves (GET /v1/models, cached 24 h)
 lol update                  self-update from GitHub Releases (sha256-checked, atomic rename)
 lol -v | --version          version + commit + build date
 lol -h | --help             this table
@@ -26,7 +27,7 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/feature <goal>` | build to done, loops until the judge confirms ([04](04-commands.md)) |
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
 | `/resume [1-4]` | back into one of the latest 4 sessions here; an unfinished `/feature` continues its loop ([04](04-commands.md)) |
-| `/model [ref]` | pick profile → provider → model (fuzzy picker, or a ref/alias/team); becomes the persistent default; subagent models follow automatically ([04](04-commands.md)) |
+| `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default; subagent models follow automatically ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
 Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add <name> <command…>` or `/mcp add <name> <url>`, live, no restart). Tab completes all of them.
@@ -44,15 +45,31 @@ Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/usage`, `/undo`, `/
 ## Output
 Streamed markdown, tool calls collapsed to one line each (`✓ edit src/x.cpp +12 −3`, `✓ bash make test (4.1 s)`), expand with `Ctrl-O`. Final report always ends with: what changed, what was verified (the commands), what was deferred and why.
 
-## First run
-No config and no provider key in the env → lol prints, once, and exits 2:
+## Install and first run
 ```
-lol needs one model provider. Quickest:
-  export OPENROUTER_API_KEY=…      # or ANTHROPIC_API_KEY / OPENAI_API_KEY + OPENAI_BASE_URL
-  lol
-More (profiles, mixing providers): docs/idea/02-providers-and-profiles.md
+curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh     # → ~/.local/bin/lol, then runs `lol init` if on a TTY
+lol init
 ```
-With a key: straight into the REPL, default model = the provider's best coding model from its catalog. A repo with no instruction files works as-is; the banner suggests `/init` once.
+`lol init` is the one interactive moment, and you start it yourself:
+```
+lol init
+  provider  1 openrouter  2 z.ai  3 anthropic  4 openai  5 deepseek  6 ollama (local)  7 other (any URL)
+  > 7
+  name      > mar
+  url       > https://router.example.com
+  key       > ••••••••••••            (hidden; or $ENV_VAR, or !command)
+  ✓ mar: 214 models (claude-opus-5-5, glm-5.4, kimi-k3, …)
+  add another provider? [y/N] > y
+  …
+  default model [claude-opus-5-5] >
+  ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
+```
+- Presets fill the URL; `other` takes any OpenAI- or Anthropic-compatible URL. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again.
+- Re-run `lol init` any time to add, replace or remove providers (it shows what exists first).
+- Skippable: a key in the env (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, …) works with no init at all.
+- `lol init` (shell) sets up lol; `/init` (REPL) sets up a repo ([04](04-commands.md)).
+
+No provider at all → `lol` prints `run: lol init` (or the env-var one-liner) and exits 2. With one: straight into the REPL. A repo with no instruction files works as-is; the banner suggests `/init` once.
 
 ## Exit codes (`-p`)
 `0` done and verified · `1` stopped with a reason · `2` config/provider error · `3` budget exhausted.

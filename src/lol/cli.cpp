@@ -22,6 +22,9 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
         if (first == "update") {
             return Update{};
         }
+        if (first == "init") {
+            return Init{};
+        }
         if (first == "models") {
             return Models{.profile = args.size() > 1 ? std::string{args[1]} : std::string{}};
         }
@@ -92,6 +95,7 @@ std::string_view help_text() {
   lol -m <ref>            model: alias | profile/provider/model
   lol -w <name>           run in worktree .claude/worktrees/<name>
   lol --json              with -p: JSON event stream
+  lol init                add providers (url + key), pick the default model
   lol models [profile]    list models each provider serves
   lol update              self-update from GitHub Releases
   lol -v                  version

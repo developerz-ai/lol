@@ -3,7 +3,7 @@
 ## Releases
 - Tag `vX.Y.Z` on `main` → GitHub Actions builds the matrix, attaches `lol-<os>-<arch>.tar.gz` + `SHA256SUMS`, writes notes from conventional commits.
 - Matrix: `linux-x86_64`, `linux-aarch64`, fully static musl ([12-architecture.md](12-architecture.md)). **Linux first**: macOS arm64 comes after v1 ([decision 005](../decisions/005-linux-first.md)).
-- Install: `curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh` → `~/.local/bin/lol`. AUR / deb later.
+- Install: `curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh` → `~/.local/bin/lol` (adds it to PATH via the shell rc if missing), then runs `lol init` when stdin is a TTY. AUR / deb later.
 
 ## `lol update`
 1. `GET https://api.github.com/repos/developerz-ai/lol/releases/latest` (or `--pre`).

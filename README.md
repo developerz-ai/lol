@@ -24,12 +24,13 @@ You run AI on many repos a day. You don't have time to answer it. Or you're new 
 | Runtime | One static C++23 binary (Linux first). Milliseconds to start, tens of MB of RAM, `lol update` |
 | Brain | A system prompt distilled from thousands of real daily agent runs + the best of 8 open agents |
 
-## Quick start
+## Install (from M6)
 ```bash
-git clone https://github.com/developerz-ai/lol && cd lol
-bin/setup && bin/dev -v        # builds and prints the version (M0)
+curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
+lol init        # add your providers: url + key, checked live; pick the default model
+lol             # in any repo
 ```
-Release binaries and `curl | sh` install arrive with M6.
+Until the first release: build from source (below); `bin/dev -v` prints the version.
 
 ## How it will work
 ```bash
@@ -71,7 +72,7 @@ Any MCP server works the same way, or put it in `.mcp.json` like Claude Code. De
 
 ### What you see
 ```
-feature: rate limits │ duo kimi+glm │ 214k tok (subs 52k) │ $0.84 │ ETA ~6 min │ PRs 1/2 │ 3/5 done │ main
+feature: rate limits │ opus + glm │ 214k tok (subs 52k) │ $0.84 │ ETA ~6 min │ PRs 1/2 │ 3/5 done │ main
 ```
 Total tokens, subagent tokens, cost, ETA, PRs, progress: the two-second glance ([10-ui](docs/idea/10-ui.md)). Every ~10 minutes a progress pulse says what's done, what's running, and the updated ETA.
 
@@ -83,7 +84,7 @@ One Linux box and one terminal is all it needs: export a provider key and run `l
 | [Thesis](docs/idea/00-thesis.md) | yolo only, autonomy, done means verified |
 | [Agent loop](docs/idea/03-agent-loop.md) | tools, context, compaction, the judge |
 | [Commands](docs/idea/04-commands.md) | `/planx`, `/feature`, `/init`, `/resume`, `/model` |
-| [Subagents](docs/idea/05-subagents-and-teams.md) | one checkout, file sets as locks, roles → models |
+| [Subagents](docs/idea/05-subagents.md) | one checkout, file sets as locks, roles → models |
 | [Worktrees and queues](docs/idea/06-worktrees-and-queues.md) | message queue, machine-wide heavy queue, run queue |
 | [Hygiene](docs/idea/09-hygiene.md) | the only guards: keep repos clean |
 | [Architecture](docs/idea/12-architecture.md) | C++23, Boost.Asio coroutines, arenas, RAII, budgets |

@@ -15,7 +15,7 @@ lol never creates `.lol/` inside a repo. It reads `.opencode/`, `.codex/`, `.cur
 
 ## `lol.db` schema (sketch)
 ```sql
-sessions   (id, parent_id, cwd, repo_root, branch, title, team, model, created_at, updated_at, status,
+sessions   (id, parent_id, cwd, repo_root, branch, title, models_json, model, created_at, updated_at, status,
             message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, cost_usd)   -- counter caches
 messages   (id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached, created_at)
 usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd, at)

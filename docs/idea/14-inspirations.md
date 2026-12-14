@@ -8,6 +8,7 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Message queue while the agent works; `!cmd`; `@file` | Claude Code | [01](01-cli.md), [06](06-worktrees-and-queues.md) |
 | `.claude/commands`, `agents`, `skills` as the project format | Claude Code | [08](08-prompts-and-skills.md) |
 | `provider/model` refs, providers keyed by id with `base_url` | opencode | [02](02-providers-and-profiles.md) |
+| models.dev as the fallback catalog for context sizes, prices, capabilities | opencode | [02](02-providers-and-profiles.md) |
 | Judge call for "done": separate, no tools, JSON verdict, stall detection | opencode `/goal`, qwen verifier | [03](03-agent-loop.md) |
 | Lazy `AGENTS.md` load when a tool first touches a subdir | opencode, gemini-cli | [03](03-agent-loop.md), [08](08-prompts-and-skills.md) |
 | Edit: exact match, then quote/whitespace-tolerant; keep line endings; on a miss return the nearest lines | opencode | [03](03-agent-loop.md) tools |

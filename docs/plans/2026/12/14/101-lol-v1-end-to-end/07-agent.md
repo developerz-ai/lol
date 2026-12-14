@@ -11,7 +11,7 @@
 - `src/lol/agent/compact.{hpp,cpp}` — elision then summary (contracts § 11), goal + gaps re-injection.
 - `src/lol/agent/subagents.{hpp,cpp}` — `task` tool: roles → models (team), `files_owned` enforcement hook for edit/write + post-hoc bash diff check, width limit, follow-ups to live agents, per-agent arenas and usage.
 - `src/lol/agent/mailbox.{hpp,cpp}` — per-agent inbox (SPSC/MPSC queue on the agent's strand), `send` tool, delivery at tool boundaries via the reminder channel, `@agent` routing from the REPL, session log lines.
-- `src/lol/agent/team.{hpp,cpp}` — `set_team` tool, NL resolution through config refs.
+- `src/lol/agent/staff.{hpp,cpp}` — `set_models` tool, NL resolution through config refs.
 - `src/lol/agent/commands.{hpp,cpp}` — `/feature`, `/planx`, `/init` (built-in prompts or repo overrides), housekeeping commands.
 
 ## Steps
@@ -19,7 +19,7 @@
 2. Loop with a scripted fake provider (sequence of Messages): tool round-trips, parallel calls, queued message injection, cancellation.
 3. Judge: fake provider returns not_met then met; no-progress ×3 stops with Deferred.
 4. Subagents: two workers with disjoint sets edit in parallel; a collision returns the "owned by" error; width cap respected.
-5. Compaction triggers at 80 % with a tiny fake context window; goal survives.
+5. Compaction: a fake 1M window compacts at 70 %, a fake 200k window only when the next request would not fit; goal and gaps survive both.
 
 ## Tests
 `tests/agent_*_test.cpp` (fake provider, temp repos), label `concurrency` for subagents.

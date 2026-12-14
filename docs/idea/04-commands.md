@@ -24,7 +24,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 2. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
 3. **Explore** in parallel (`explore` role) → ranked worklist.
 4. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.
-5. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents-and-teams.md)).
+5. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents.md)).
 6. **Build primitive-first**, failing test first.
 7. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
 8. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
@@ -72,7 +72,7 @@ Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -
 4  2 days ago  /init                            done
 ```
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest.
-- Restores the full history (compacted as stored), the team, the cwd/worktree, the todo list, and live background state it can re-attach to (an open PR is re-read with `pr_status`).
+- Restores the full history (compacted as stored), the model staff, the cwd/worktree, the todo list, and live background state it can re-attach to (an open PR is re-read with `pr_status`).
 - **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr_status`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed.
 - A finished session resumes as a plain conversation with all its context.
 
@@ -100,7 +100,7 @@ How words map to roles:
 | "X for explore" / "X judges" | unchanged | unchanged | that role = X |
 The orchestrator is the one model you chose with `/model`; a plain "using X" never silently swaps it.
 
-Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then they persist like `/model`). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_team`).
+Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then they persist like `/model`). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_models`).
 
 Worked example: one router, two upstreams behind it.
 ```

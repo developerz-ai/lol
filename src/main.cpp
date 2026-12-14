@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
                               return 0;
                           },
                           [](const lol::cli::Update&) { return not_built_yet("lol update"); },
+                          [](const lol::cli::Init&) { return not_built_yet("lol init"); },
                           [](const lol::cli::Models&) { return not_built_yet("lol models"); },
                           [](const lol::cli::Run&) { return not_built_yet("the agent"); },
                       },

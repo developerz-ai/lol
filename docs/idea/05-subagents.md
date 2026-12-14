@@ -1,4 +1,4 @@
-# 05 — Subagents and teams (the hive)
+# 05 — Subagents (the hive)
 
 **Many agents, one checkout, the file set is the lock.**
 
@@ -24,7 +24,7 @@ Every participant (you, main, each subagent) has a mailbox. One tool: `send {to:
 - Every message is in the session log and shown as one line (`✉ worker:src/net → main: need types.hpp change`).
 
 ## Roles → models
-From the active team ([02](02-providers-and-profiles.md)): `explore` (read-only tools only), `worker` (edit tools), `judge`/`review` (read-only, different model from the worker when the team has one). A list round-robins: two workers on Kimi, two on GLM.
+Auto staff from your `/model` pick ([04](04-commands.md) § `/model`), changed per command in words ("using glm 5.4"). Tools per role: `explore` read-only, `worker` edit tools, `judge`/`review` read-only on a different model family when one is served. Several models named for workers ("using kimi and glm") → round-robin across parallel workers.
 
 ## Width
 Default max 6 concurrent; `--width N`. Machine load is the real limit: heavy commands queue ([06](06-worktrees-and-queues.md)), and each worker runs its **own** files' tests only, at concurrency 1. The repo-wide gate runs once, by the coordinator, at the end.
