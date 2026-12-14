@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# One-time setup: verify the toolchain lol builds with. M1 adds vcpkg bootstrap.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+missing=()
+for tool in cmake ninja; do command -v "$tool" >/dev/null || missing+=("$tool"); done
+command -v g++ >/dev/null || command -v clang++ >/dev/null || missing+=("g++ (14+) or clang++ (19+)")
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "bin/setup: missing ${missing[*]}" >&2
+  exit 1
+fi
+mkdir -p tmp/lol
+echo "bin/setup: ok — next: bin/check"

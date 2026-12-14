@@ -1,0 +1,49 @@
+# 01 — CLI surface
+
+Small on purpose. If it needs a manual, it's wrong.
+
+## Binary
+```
+lol                         REPL in this dir (resumes nothing; new session)
+lol "fix the flaky test"    REPL, first prompt sent
+lol -p "…"                  headless: run to done, print the final report, exit 0/1
+lol -c                      continue the last session in this dir
+lol -r [id]                 resume a session (picker when no id)
+lol -m <ref>                model for this run: alias | profile/provider/model  (see 02)
+lol -w <name>               run in worktree .claude/worktrees/<name> (created on demand, see 06)
+lol --json                  with -p: stream events as JSON lines (for scripts / CI)
+lol models [profile]        list models each provider serves (GET /v1/models, cached 1 h)
+lol update                  self-update from GitHub Releases (sha256-checked, atomic rename)
+lol -v | --version          version + commit + build date
+lol -h | --help             this table
+```
+Stdin is input: `git diff | lol -p "review this"`.
+
+## In the REPL
+| Command | Does |
+|---|---|
+| `/planx <goal>` | plan only → `docs/plans/YYYY/MM/DD/1NN-slug/` ([04](04-commands.md)) |
+| `/feature <goal>` | build to done, loops until the judge confirms ([04](04-commands.md)) |
+| `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
+| `/model` | pick profile → provider → model; becomes the persistent default |
+| `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
+
+Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/resume`, `/usage`. Tab completes all of them.
+
+## Keys
+| Key | Does |
+|---|---|
+| Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
+| Esc | interrupt the current step; the agent sees "interrupted by user" and replans |
+| Ctrl-C ×2 | quit (session is saved continuously) |
+| `@path` | attach a file; `@model:<ref>` mention routes the next sub-task to that model |
+| `!cmd` | run a shell command, output into context |
+
+## Output
+Streamed markdown, tool calls collapsed to one line each (`✓ edit src/x.cpp +12 −3`, `✓ bash make test (4.1 s)`), expand with `Ctrl-O`. Final report always ends with: what changed, what was verified (the commands), what was deferred and why.
+
+## Exit codes (`-p`)
+`0` done and verified · `1` stopped with a reason · `2` config/provider error · `3` budget exhausted.
+
+## Limits
+Flags are the contract; adding one needs a decision record.

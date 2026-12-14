@@ -1,0 +1,21 @@
+# Idea — the design of lol
+
+Read in order the first time; each file stands alone after that. `As of 2026-12-14`: design + M0 skeleton.
+
+| File | Hook |
+|---|---|
+| [00-thesis.md](00-thesis.md) | why lol: yolo only, autonomy, done means verified, not building |
+| [01-cli.md](01-cli.md) | the whole CLI: flags, REPL commands, keys, exit codes |
+| [02-providers-and-profiles.md](02-providers-and-profiles.md) | profiles → providers → models, aliases, teams mixing two providers |
+| [03-agent-loop.md](03-agent-loop.md) | loop, tools, context, compaction, the judge that never lets it stop early |
+| [04-commands.md](04-commands.md) | `/planx`, `/feature`, `/init` (new vs existing repo) |
+| [05-subagents-and-teams.md](05-subagents-and-teams.md) | the hive: one checkout, file sets as locks, roles → models |
+| [06-worktrees-and-queues.md](06-worktrees-and-queues.md) | worktrees under `.claude/worktrees/`, message / heavy / run queues |
+| [07-storage.md](07-storage.md) | `~/.lol/lol.db`, `.claude/`, `./tmp/lol/` |
+| [08-prompts-and-skills.md](08-prompts-and-skills.md) | built-in prompts and skills; what lol imports from a repo |
+| [09-hygiene.md](09-hygiene.md) | the only guards: repo cleanliness, redirect never ask |
+| [10-ui.md](10-ui.md) | status line: tokens, subagent tokens, cost, ETA, PRs |
+| [11-release-and-site.md](11-release-and-site.md) | releases, `lol update`, Pages site with Ultimate |
+| [12-architecture.md](12-architecture.md) | C++23 stack, modules, arenas + RAII, budgets, CI |
+| [13-roadmap.md](13-roadmap.md) | M0–M7, each with done-when |
+| [14-inspirations.md](14-inspirations.md) | what we took from whom, and what we skipped |

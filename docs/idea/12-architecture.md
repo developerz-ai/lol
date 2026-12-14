@@ -1,0 +1,78 @@
+# 12 — Architecture
+
+C++23, one binary, low memory, fast everything. Full stack research with versions and ready-to-adapt files: [../research/cpp-stack.md](../research/cpp-stack.md) (`As of 2026-12-14`).
+
+## Stack (one pick per need)
+| Need | Pick | Why |
+|---|---|---|
+| deps | **vcpkg manifest** (`vcpkg.json`, pinned baseline), all static | static OpenSSL + reproducible; CPM/FetchContent can't do that well |
+| HTTP/TLS/SSE | **Boost.Beast + Asio + OpenSSL 3.5 LTS** | native `co_await`, byte-level SSE parsing, cancellation; we own redirects, proxy, CA lookup |
+| JSON | **Boost.JSON** | tool args are arbitrary JSON; `stream_parser`; allocator-aware (arenas) |
+| URL | Boost.URL | base_url, proxies, redirects |
+| SQLite | **SQLiteCpp** + sqlite 3.53 (WAL) | thin RAII: `Database`, `Statement`, `Transaction` |
+| CLI args | **CLI11** | subcommands, env binding (M0 parses by hand; swap when flags grow) |
+| line editing | **isocline** (vendored, MIT) | history, completion, multiline, no deps; replxx/linenoise-ng are dead |
+| color/format | **fmt 12** | color API, same on every stdlib |
+| markdown | **md4c** → own ANSI renderer | streaming-friendly SAX; no full-screen TUI |
+| subprocess | **Boost.Process v2** | async pipes, own process group, tree kill |
+| config | **toml++** | good errors with positions |
+| search | `rg --json` when on PATH, else Boost.Regex + fs walk | rg is unbeatable; Regex guards catastrophic patterns |
+| logging | **spdlog** async to `~/.lol/logs/` | never stdout in the REPL |
+| allocator | **mimalloc** static (Linux) | musl malloc is slow under string/JSON churn |
+| tests | **Catch2 v3** (M0: plain asserts) | per-test ctest entries, benchmarks |
+| format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`) | in `bin/check` |
+
+## Modules
+```
+src/main.cpp              argv → cli::Command → run
+src/lol/cli.*             argument parsing (M0)
+src/lol/net/              https client, SSE parser, redirects, proxy
+src/lol/provider/         anthropic, openai-chat, openai-responses dialects → one Message/ToolCall model; quirks table
+src/lol/config/           ~/.lol/config.toml, profiles, aliases, teams, key scrubbing
+src/lol/store/            lol.db: sessions, usage, catalog, kv, heavy slots, run queue; migrations
+src/lol/agent/            loop, judge, compaction, subagents (task), context assembly
+src/lol/tools/            bash, read, edit, write, grep, glob, todo, fetch, skill, mcp client
+src/lol/guards/           hygiene guards (09)
+src/lol/ui/               repl (isocline), status line, agent panel, markdown renderer
+src/lol/update/           lol update
+prompts/ skills/          embedded at build time (cmake → generated .cpp of string_views)
+```
+Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config`. Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
+
+## Concurrency
+Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent; subagents = parallel coroutines (`experimental::parallel_group`), not threads. Ctrl-C/Esc → one `cancellation_signal` per turn propagates into HTTP reads and child processes. Blocking work (SQLite, regex over big trees) on a separate 2-thread pool. The line editor owns the main thread.
+
+## Memory and speed: the rules
+| Rule | How |
+|---|---|
+| **Arena per turn** | `std::pmr::monotonic_buffer_resource` (+ Boost.JSON `monotonic_resource`) per model turn: SSE chunks, parsed deltas, tool-call JSON all bump-allocate and free in one shot when the turn ends |
+| **RAII everything** | child process (kills its group in the dtor), fd/pipe, temp file, SQLite `Transaction` (rollback unless committed), worktree lease, heavy slot (released on scope exit and on PID death), terminal raw mode, cancellation registration. No `close()`/`free()` in business code |
+| **Zero-copy streaming** | SSE parsed in place over the receive buffer with `string_view`; text deltas written straight to the terminal; only the assembled message is copied, once, into the session row |
+| **Bounded buffers** | tool output capped (head 2k lines / tail 2k lines, 50 KB to the model); full output streamed to `tmp/lol/` on disk, never held in RAM |
+| **mmap reads** | `read` tool and grep fallback mmap files; no whole-file `std::string` for big files |
+| **Interned strings** | model ids, tool names, paths in the session: `boost::flat_map` + a string pool |
+| **No exceptions on hot paths** | `std::expected<T, Error>` for every fallible operation; exceptions only at the boundary (config parse, startup) |
+| **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; target binary < 15 MB |
+| **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms. `bench/` runs them; CI fails on regression > 20 % |
+
+## C++23 used
+`std::expected`, `std::print`, `ranges::to`, deducing `this`, `std::span`, designated initializers, `[[nodiscard]]` everywhere. Not yet (libc++ lag on macOS): `std::generator`, `std::flat_map` (use Boost), `std::stacktrace`. Minimum: GCC 14, Clang 19, AppleClang 16.
+
+## Dev experience
+| Command | Does |
+|---|---|
+| `bin/setup` | checks toolchain (M1: bootstraps vcpkg) |
+| `bin/dev [args]` | debug build + run: `bin/dev -v` |
+| `bin/check` | the gate: clang-format, ASan+UBSan build with `-Werror`, all tests (M1+: clang-tidy, tsan for the agent loop) |
+| `cmake --preset debug && ctest --preset debug -R <name>` | one test while iterating |
+ccache + mold on Linux debug builds, precompiled headers for Boost, `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
+
+## CI (efficient)
+- One `ci.yml`: Linux (GCC 14 + Clang 19) runs `bin/check`; macOS runs build + tests. `concurrency: cancel-in-progress` per branch.
+- Caches: ccache dir keyed by compiler + lockfile, vcpkg binary cache (GitHub Actions cache provider). Warm run target: < 3 min.
+- Path filters: docs-only changes skip the C++ jobs.
+- `release.yml` on tags: static musl in Alpine on native x86_64 + arm64 runners, macOS arm64; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)).
+- No git hooks: the gate is `bin/check`, run by the agent and by CI.
+
+## Limits
+M0 builds without vcpkg (no deps). The vcpkg + Boost path is designed and its files drafted in the research doc, but not yet configured on this machine (no vcpkg installed). Memory budgets are targets until `bench/` exists.

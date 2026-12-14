@@ -1,0 +1,58 @@
+# 03 — Agent loop
+
+## The loop
+```
+prompt → [system + project context + history] → model (stream)
+       → tool calls (parallel when independent) → results → model → … → end_turn
+       → /feature only: judge "is the goal met?" → no → continue with the judge's gap list
+```
+No modes. No approval step. A tool call runs the moment it is parsed.
+
+## Tools (built in, the whole set)
+| Tool | Semantics |
+|---|---|
+| `bash` | run a command; cwd persists; timeout (default 10 min, arg up to 60); `background: true` returns a task id; output head+tail truncated with the full log saved under `./tmp/lol/` |
+| `read` | file with line numbers; offset/limit; images and PDFs |
+| `edit` | `edits[]` of `old → new`, atomic per file; exact match first, then quote/whitespace-tolerant; line endings kept; a miss returns the nearest numbered lines or "already applied" |
+| `write` | create/overwrite a file |
+| `grep` | ripgrep semantics (embedded or shells to `rg`), `glob` filter, `-C` context |
+| `glob` | path patterns, mtime-sorted |
+| `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents-and-teams.md)) |
+| `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
+| `undo` (REPL `/undo`) | restore files to before the last step, from snapshots in a private git object store under `~/.lol/snap/`; the repo's own git is never touched |
+| `fetch` | URL → markdown (HTML stripped), or raw for JSON |
+| `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
+
+MCP servers from `.mcp.json` / `~/.lol/config.toml [mcp]` are added as `mcp__server__tool`. That's the plugin system; there is no other.
+
+**Edit format: exact-string replace.** Every leading agent converged on it or on apply_patch; replace is the one weaker models get right most often and fails loudly when stale. `write` for new files.
+
+## Context assembly (every turn, cached prefix first)
+1. lol system prompt (`prompts/system.md`) — static, cache-friendly.
+2. Environment: cwd, a 2-level directory listing, git branch + status summary, OS, date, model id, active team.
+3. Project instructions, nearest-first, all that exist: `CLAUDE.md`, `AGENTS.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, user `~/.claude/CLAUDE.md`, `~/.lol/AGENTS.md`. Subdirectory `CLAUDE.md`/`AGENTS.md` load lazily when a tool touches that dir.
+4. Skill index: name + one-line description only ([08](08-prompts-and-skills.md)).
+5. History, compacted when over the threshold.
+
+## Compaction
+- Trigger at 80 % of the model's context (or the `compact_at` config). The `compact` role writes a structured summary: goal, decisions + why, files touched, what works (with proof), what failed (with reason), next step. Same fields as `status.yml` in [04](04-commands.md), on purpose.
+- Tool outputs older than N turns are elided first (cheap, no model call); summary second.
+- Running `/feature` re-injects the goal and the judge's last gap list after every compaction, so the run never forgets what "done" means.
+
+## Never stops early: the judge
+When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` role, with the goal, the done-when, and a diff + gate summary: **met / not met + gaps**. Not met → the gaps become the next user message, automatically. Exits only on: met · a hard stop (payment, a credential lol can't find) · **no progress** (3 judge rounds in a row with no new diff, commit, PR state or passing check) · user Esc. This is Claude Code's `/goal`, built in.
+
+**No default caps** on turns, tool calls, tokens or cost: caps cut runs off mid-work and leave partial output (owner ruling: value over tokens). `--max-cost` / `--max-turns` exist for scripts that want them; they are off unless passed.
+
+## Waiting without burning
+- `bash background` + `wait` tool semantics: the agent never polls with `sleep` loops; lol wakes it when the task exits or prints a matched line.
+- Long CI/PR waits: `gh run watch`-style blocking calls in background, one wake on completion.
+
+## Errors
+- Tool error → returned to the model verbatim (exit code, stderr tail). It fixes and retries; lol never retries a tool by itself.
+- Provider error → retry with backoff on 429/5xx (respecting `retry-after`), then failover inside the role's model list ([02](02-providers-and-profiles.md)), then stop with the reason.
+- Malformed tool call → repaired when unambiguous (`"20"`→20, stringified JSON, tool-name aliases); else returned with the schema; 3 in a row → the role's next model.
+- Same tool call with the same args 5× → lol breaks the loop with a note: restate assumptions, change approach.
+
+## Limits
+The judge costs one small call per turn-end in `/feature`; that is the price of not stopping. A wrong "met" is possible; the gate run by the agent is the backstop, and the final report lists the commands so the user can rerun them.

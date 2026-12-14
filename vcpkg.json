@@ -1,0 +1,27 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "lol",
+  "version-semver": "0.1.0",
+  "builtin-baseline": "773a86e49d7871ac9fecb13203558f6ab02161e5",
+  "dependencies": [
+    { "name": "boost-asio", "features": ["ssl"] },
+    "boost-beast",
+    "boost-json",
+    "boost-process",
+    "boost-regex",
+    "boost-container",
+    "boost-describe",
+    "boost-url",
+    "openssl",
+    { "name": "sqlitecpp", "default-features": false, "features": ["sqlite"] },
+    "cli11",
+    "fmt",
+    "spdlog",
+    "tomlplusplus",
+    "md4c",
+    { "name": "mimalloc", "platform": "linux" }
+  ],
+  "features": {
+    "tests": { "description": "Unit tests", "dependencies": ["catch2"] }
+  }
+}

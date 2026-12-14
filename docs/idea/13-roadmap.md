@@ -1,0 +1,17 @@
+# 13 — Roadmap
+
+Each milestone ends usable. Each is one `/planx` → `/feature` run.
+
+| M | Ships | Done when |
+|---|---|---|
+| 0 | Skeleton: CMake/Ninja/presets, `lol -v`, `-h`, CI (build + test + asan), `bin/setup` `bin/check` | `bin/check` green in CI on linux + macOS |
+| 1 | One provider, streaming, the tool set, REPL with history, `-p` | `lol -p "add a test for X"` edits a real repo and runs its tests |
+| 2 | Profiles, aliases, `/model`, `lol models`, three dialects, `lol.db` sessions, `-c`/`-r` | switch between router, OpenRouter, z.ai mid-session; resume after kill -9 |
+| 3 | `/feature` + judge loop, `task` subagents, teams, status line + agent panel (tokens, subs, ETA, PRs) | a `/feature` run on this repo reaches a merged PR with zero human messages |
+| 4 | `/planx`, `/init` (new + existing), built-in skills, repo command/skill discovery (`.claude`, `.opencode`) | `/init` on 3 real repos yields a CLAUDE.md the owner keeps |
+| 5 | Message queue, heavy queue (ledger + `heavy` interop), run queue, worktrees, hygiene guards | 4 parallel `lol -p` runs on one box, no fake timeouts |
+| 6 | Releases matrix, `lol update`, `install.sh`, Pages site (Ultimate) | `curl … | sh && lol update` on a fresh box |
+| 7 | Eval: 20 real tasks from the owner's repos, lol vs Claude Code + `/goal` | lol finishes more tasks with fewer human messages, at ≤ the token cost |
+
+## Limits
+Order is the plan; dates aren't promised. Every milestone after 1 is built with lol itself (dogfood), falling back to Claude Code only when lol can't yet.

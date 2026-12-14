@@ -1,0 +1,28 @@
+# 09 — Hygiene: the only guards
+
+lol asks nothing. The few brakes it has exist to keep **repos** clean, and each one **redirects** (tells the model the right move) instead of asking a human.
+
+## Guards (enforced in the tool layer, not the prompt)
+| Guard | Trigger | lol does |
+|---|---|---|
+| Worktree placement | `git worktree add <path>` outside `<repo>/.claude/worktrees/` | refuse, return the correct command ([06](06-worktrees-and-queues.md)) |
+| No secrets in git | `git commit` whose staged diff matches key patterns (`sk-…`, `mar_live_…`, `ghp_…`, PEM headers, `.env`) | refuse, name the file:line, suggest `.gitignore` |
+| No root clutter | `write` of a scratch-looking file at repo root (`*.log`, `notes*.md`, `test_*.py` one-offs, `out.*`) | write it to `tmp/lol/` instead, tell the model the real path |
+| No `git stash` | any `git stash` | refuse: agents share the checkout; the stash is one global stack |
+| No force-push to default branch | `git push -f` / `--force` to `main`/`master` | refuse |
+| No gate loosening | diff disables a lint rule, adds `skip`/`only`/`xfail`, lowers a coverage floor | allowed, but flagged in the final report as **gate loosened** |
+| No poll loops | `bash` with `sleep N` in a loop / `watch` | rewritten advice: use `background` + wake ([03](03-agent-loop.md)) |
+
+All guards are on by default, per-guard off in `~/.lol/config.toml [guards]` for the rare repo that needs it. That's the entire "settings" story.
+
+## Cleanup duties (the agent does these, unprompted)
+- Scratch, logs, clones, downloads → `./tmp/lol/` (if the repo has `tmp/`), never the root, never `/tmp` of a shared box.
+- Delete what the run created and no longer needs: debug prints, temp files, one-off scripts, merged worktrees, merged local branches it made.
+- Keep the root lean: tool caches go under `tmp/` (`tmp/.bundle`, `tmp/.cache`), not dotdirs at root.
+- Leave docs true: a doc the change falsified is fixed in the same PR.
+
+## `/init` adds
+`tmp/` and `.claude/worktrees/` to `.gitignore`; an `.editorconfig`; the `AGENTS.md -> CLAUDE.md` symlink.
+
+## Limits
+Pattern guards catch the common cases, not every case. Secret detection is a pre-commit backstop, not a scanner.

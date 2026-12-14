@@ -1,0 +1,7 @@
+#pragma once
+
+namespace lol {
+
+inline constexpr const char* kVersion = "@LOL_VERSION_STRING@";
+
+} // namespace lol

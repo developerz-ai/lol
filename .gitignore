@@ -1,0 +1,22 @@
+# build
+/build/
+/out/
+compile_commands.json
+.cache/
+
+# scratch (lol and agents write here)
+/tmp/
+
+# worktrees for a second branch in flight
+/.claude/worktrees/
+.claude/settings.local.json
+
+# secrets
+.env
+.env.*
+!.env.example
+
+# editors / os
+.idea/
+*.swp
+.DS_Store

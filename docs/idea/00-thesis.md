@@ -1,0 +1,34 @@
+# 00 — Thesis
+
+**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. It never stops to ask.
+
+## Why another one
+| They do | lol does |
+|---|---|
+| Ask permission per tool call, per file, per command | Never. The repo's hygiene guards are the only brakes, and they redirect, never ask |
+| Stop when the model ends its turn, done or not | `/feature` runs until a judge confirms the goal is met (built-in `/goal`) |
+| One vendor, or one provider at a time | Profiles → providers → models. Mix any two in one run: Kimi K3 via the router's OpenRouter, GLM via z.ai |
+| 40 slash commands, settings screens, modes | 3 commands: `/planx`, `/feature`, `/init` |
+| Their own config dir; ignore yours | Reads `.claude/`, `CLAUDE.md`, `AGENTS.md`, `.opencode/`, `.codex/`, as-is |
+| Node/Python runtime, 200 MB of deps, 1 s cold start | One static C++23 binary, ms startup, `lol update` swaps it in place |
+| Generic system prompt | A doctrine distilled from thousands of real daily runs ([08-prompts-and-skills.md](08-prompts-and-skills.md)) |
+
+## Principles
+1. **Yolo is the only mode.** Full shell, full filesystem, full network. No permission system, no allow-lists, no approval prompts, no `settings.json` to tune. There is no flag to turn asking on, because nobody chose lol to be asked.
+2. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. Zero questions. The one stop: spending money.
+3. **Done means verified.** A green gate the agent ran, a merged PR, a re-checked symptom. Never "should work".
+4. **Root cause, not symptom.** Diagnose before editing; a fix names the mechanism.
+5. **Few commands, deep behaviour.** Everything else is a flag on the binary or a skill.
+6. **Any provider, any mix.** OpenAI-compatible and Anthropic dialects; profiles nest a router's sub-providers.
+7. **Hygiene is the only guard.** No root clutter, scratch in `./tmp/lol`, worktrees only under `.claude/worktrees/`, no secrets in git.
+8. **Steal the best.** Claude Code, Codex, OpenCode, pi, Crush, Gemini CLI, Kimi CLI, Aider: take what works, cite it in [14-inspirations.md](14-inspirations.md).
+9. **One binary, one DB.** `~/.lol/lol.db` (SQLite) holds sessions, defaults, queues. Project state lives in the project.
+
+## Success metric
+A `/feature` run on a real repo goes from prompt to merged PR **without a single human message**, more often than Claude Code + `/goal` on the same task set. Measured by the eval in [13-roadmap.md](13-roadmap.md).
+
+## Not building
+GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI.
+
+## Limits
+Design stage `As of 2026-12-14`. Only the M0 skeleton runs: `lol -v`, `lol -h`, argument parsing; everything else prints "not built yet".

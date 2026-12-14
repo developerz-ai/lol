@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The single gate: format, build with ASan+UBSan and -Werror, run every test. CI runs exactly this.
+# Wrap in `heavy` on a shared box: heavy bin/check
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mapfile -t sources < <(git ls-files --cached --others --exclude-standard -- '*.cpp' '*.hpp' '*.hpp.in' | grep -v '\.in$')
+if command -v clang-format >/dev/null; then
+  clang-format --dry-run --Werror "${sources[@]}"
+else
+  echo "bin/check: clang-format not found, format step skipped" >&2
+fi
+
+cmake --preset asan >/dev/null
+cmake --build --preset asan
+ctest --preset asan
+echo "bin/check: green"

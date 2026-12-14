@@ -1,0 +1,40 @@
+# /planx
+
+Plan only. No implementation, no edits outside the plan directory. The plan is the handoff: an agent with no memory of this session executes it from the files alone.
+
+## Goal
+{{args}}
+
+## Run
+1. **Directory**: `docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/`. Date from `date +%Y/%m/%d`. `1NN` = highest committed `1NN-*` that day + 1, else `101`. Slug kebab-case, ≤ 5 words.
+2. **Explore** read-only first, in parallel (`task` role `explore`) when wide: similar features, naming, error handling, tests, config, contracts. Every premise in the goal is checked against the code and `git log`; a disproved one goes under Risks with its `file:line`.
+3. **Write** `overview.md`: Goal (1–2 sentences, what + why) · Context (only facts the executor needs, as `path:line`) · Slices in execution order, one-line hook each · Done when (verifiable) · Risks.
+4. **Write** one `<NN>-<area>.md` per path-disjoint area of work: `> Part of overview.md. Depends on: <NN|none>` · Files to change (`path:line` — what, why) · Steps (ordered, concrete; point at code to mirror) · Tests (what, which command) · Done when.
+5. **Write** `status.yml`:
+   ```yaml
+   plan: <1NN-slug>
+   title: <title>
+   status: not_started      # not_started | in_progress | blocked | complete | superseded
+   created_by: <git config user.name>
+   worked_by: ""
+   owner: <git config user.name>
+   percent: 0
+   current_focus: ""
+   slices: [{ file: 01-<area>.md, status: not_started, percent: 0 }]
+   evidence: []
+   works: []
+   tried_failed: []
+   deviations: []
+   next_step: "01-<area>.md — <exact first action, file and pattern to mirror>"
+   last_updated: <YYYY-MM-DD>
+   ```
+6. Index it: a line in `docs/README.md` (or `docs/plans/README.md`) when the repo keeps one.
+
+## Rules
+- Slice boundary = an exclusive file set = one agent in `/feature`. Two slices needing one file are one slice.
+- Reference, never paste code. Fragments and tables. No checkboxes in `.md`: `status.yml` is the only tracker.
+- Every decision is made in the plan. An open question you can answer from the code is not open. One you can't → `ASSUMPTION:` + the most defensible choice.
+- A one-file fix needs no plan: say so and stop.
+- "Merge the plan" means: commit the plan dir (and PR it when the repo uses PRs). Never implement it.
+
+Output: `✓ docs/plans/…/ (overview.md, <n> slices, status.yml)` then `Next: /feature docs/plans/…/`.
