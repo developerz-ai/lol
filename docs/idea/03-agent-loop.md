@@ -21,6 +21,7 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
 | `undo` (REPL `/undo`) | restore files to before the last step, from snapshots in a private git object store under `~/.lol/snap/`; the repo's own git is never touched |
 | `fetch` | URL → markdown (HTML stripped), or raw for JSON |
+| `pr_status` `pr_wait` `ci_logs` `pr_threads` `pr_reply` `pr_merge` `pr_create` | the PR loop in one call each, via `gh` ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
 
 MCP servers from `.mcp.json` / `~/.lol/config.toml [mcp]` are added as `mcp__server__tool`. That's the plugin system; there is no other.

@@ -50,6 +50,21 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `undo` | `{steps?: int (default 1)}` | files restored |
 | `mcp__<server>__<tool>` | as the server declares | as the server returns |
 
+### 3b. Forge tools (built in, GitHub via `gh`)
+The PR loop is where agents waste the most turns, polling and guessing. These tools do it in one call each. They use `gh`'s existing login: no token, no MCP server to configure. Loaded only when the repo has a GitHub remote and `gh auth status` passes. Shapes after developerz.ai `scripts/pr-watch.ts` and ai-task-master `src/github/review-threads.ts`.
+
+| Tool | Args | Result |
+|---|---|---|
+| `pr_status` | `{pr?: int}` (default: the current branch's PR) | one block: `verdict` (green · pending · failing · threads · unmergeable · stalled) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count · PR url |
+| `pr_wait` | `{pr?: int}` | always background: returns `task_id`; wakes the agent once, with the new `pr_status`, when the verdict leaves `pending`. Stalled = no checks registered for 15 min, or pending > 2 h. The agent never polls |
+| `ci_logs` | `{pr?: int, run?: int, job?: string}` | for each failed job: the error lines (lines matching `error|failed|panic|assert|✗` ± 5 lines context, deduped), then the last 100 lines; full log saved to `tmp/lol/ci/<run>-<job>.log` + path |
+| `pr_threads` | `{pr?: int, all?: bool}` | unresolved review threads (all with `all`): `thread_id`, `path:line`, the diff hunk (≤ 15 lines), every comment (author, body), outdated flag. GraphQL, 100 per page, cursor-checked, deduped by id |
+| `pr_reply` | `{replies: [{thread_id, body, resolve?: bool (default true)}]}` | per reply: posted + resolved / error. Batch: one call answers every thread |
+| `pr_merge` | `{pr?: int, method?: squash\|merge\|rebase (default squash), admin?: bool}` | merges **only the head sha whose `pr_status` was green** (`--match-head-commit`); deletes the branch; returns the merge sha, or the forge's refusal + `verdict` so the agent knows what to fix. `admin` only when the repo's CLAUDE.md or the user allows it |
+| `pr_create` | `{title, body, base?, draft?: false}` | url + number; refuses a draft unless asked (PRs open ready) |
+
+Rules: every call is one `gh api` (REST or GraphQL) batch, never one call per check or comment (no N+1). `gh` prints a non-JSON page → the error names the command and shows an excerpt. GitLab (`glab`) later, same tool names.
+
 **File-state contract** (per agent run, `tools/file_state`): a map `abs path → (content hash, last op)`. `write` over an existing file the agent never read → error "read it first". `edit` when the on-disk hash differs from the last read/write → error "changed on disk since you read it (by: user / another agent / a command); re-read". Paths changed on disk are reported to the model through a reminder (below), not discovered by surprise.
 
 **Per-step output budget**: one model step may fire many tool calls in parallel; their model-visible output together is capped at 60 KB. Past the cap, each further result in that step is spilled whole to `tmp/lol/out/<id>.txt` and replaced by `output saved: <path> (<lines> lines) — page it with read/grep`. The first results are always shown verbatim.

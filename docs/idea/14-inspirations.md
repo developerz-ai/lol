@@ -31,6 +31,8 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | OpenRouter `require_parameters: true` so tool calls never land on an endpoint that drops them | ai-task-master (`docs/providers.md`) | [15 § 2](15-contracts.md) |
 | Log line anatomy `[model agent step time]` | ai-task-master (README § console stream) | [10](10-ui.md) |
 | Profiles switched like a version manager (`profile use`) | ai-task-master | [02](02-providers-and-profiles.md) `/model` |
+| One PR verdict (green/pending/failing/threads/unmergeable/stalled), failed-job logs to files, batch reply+resolve, merge only the verified head | developerz.ai `scripts/pr-watch.ts` | [15 § 3b](15-contracts.md) forge tools |
+| GraphQL review-thread pagination with cursor and dedup guards; JSON parse errors that name the `gh` command | ai-task-master `src/github/review-threads.ts` | [15 § 3b](15-contracts.md) |
 
 ## Skipped
 | Idea | From | Why not |
