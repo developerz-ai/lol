@@ -42,6 +42,8 @@ Per directory, from the git root down to the cwd, **all** of these that exist ar
 | opencode config | files listed in `opencode.json` / `opencode.jsonc` `"instructions"` |
 
 - **Dedup**: by real path and content hash, so `AGENTS.md -> CLAUDE.md` symlinks (or two copies of one file) load once.
+- **Mixed repos** (e.g. `CLAUDE.md` + `AGENTS.md` + `.cursorrules` + `GEMINI.md` + `.claude/commands` + `.opencode/command` + `.cursor/rules` all at once): every file loads; **paragraphs** repeated across files (same normalised-whitespace hash) are kept once, at their first occurrence, so rules teams copy-paste between tools don't cost tokens twice. Commands, subagents and skills from all ecosystems merge into one list.
+- **Conflicts**: deeper directory beats shallower; within one directory, the table order above (AGENTS.md family first, then Claude Code, Gemini, …). Every block carries its source path, so the model can see and say which rule it followed.
 - **Lazy subdirs**: instruction files in subdirectories below the cwd load the first time a tool reads or edits a path there (opencode/Gemini JIT), injected through the reminder channel ([15 § 3](15-contracts.md)).
 - **Budget**: always-on instructions capped at 32 KB total; past it, the nearest and the root files stay whole, others are listed by path for the agent to `read`. A single file > 512 KB is listed, never inlined.
 - **User level**: `~/.lol/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`, deduped the same way.
