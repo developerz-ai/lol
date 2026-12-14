@@ -60,7 +60,7 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 `std::expected`, `std::print`, `ranges::to`, deducing `this`, `std::span`, `std::generator` (GCC 14+ libstdc++), designated initializers, `[[nodiscard]]` everywhere. `std::flat_map` needs GCC 15: use `boost::container::flat_map` until the floor moves. Minimum: GCC 14, Clang 19 (with libstdc++). When macOS returns, re-check libc++ gaps (research § 5).
 
 ## Dev experience
-Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, a configured preset: it refused to grade), anything else when red. Wrap builds in `heavy` on a shared box.
+Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, a C++23 compiler, a configured preset: it refused to grade), anything else when red; the scoped `bin/check <paths>` exits 79 when it passed (CI grades the rest). Wrap builds in `heavy` on a shared box.
 
 | Command | Does |
 |---|---|
@@ -68,11 +68,12 @@ Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, 
 | `bin/dev [args]` | debug build + run: `bin/dev -v` |
 | `bin/test [ctest args]` | the inner loop: debug build, `ctest -LE "slow\|e2e"`, a ccache hit line; `bin/test -R embed` for one area |
 | `bin/check` | the gate, CI runs exactly it: public-tree scan, clang-format, ASan+UBSan+LSan build with `-Werror` + every test, clang-tidy, TSan build + `ctest -L concurrency` |
+| `bin/check <paths>` | the scoped fast gate: public-tree scan, format + clang-tidy on those files, debug build, the tests of the touched modules (ctest label `<module>`); exit 79 |
 | `bin/tidy [--all] [files]` | clang-tidy via `run-clang-tidy`: changed files on a branch/PR, all on main (`clang-analyzer-*` is the static analyzer) |
 | `bin/mem valgrind\|heaptrack [spec]` | memcheck (definite leaks fail) or a heap profile, of the tests or (`--lol`) of lol |
 | `bin/check-public-tree [--self-test]` | fails on a home path, private host/repo, email, key or token, or third-party source/archives in a tracked file |
 
-Tests: every `tests/*_test.cpp` is one Catch2 binary; each `TEST_CASE` is a ctest entry and its tags are ctest labels (`[slow]`, `[concurrency]`, `[e2e]`). Shared doubles live in `tests/support/` (`temp_dir.hpp`; `<module>_fakes.hpp` per module). Sanitizer canaries (`tests/canary/`) prove ASan/LSan, UBSan and TSan each report a planted bug. ccache auto, mold on debug builds when installed, `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
+Tests: every `tests/*_test.cpp` is one Catch2 binary; each `TEST_CASE` is a ctest entry and its tags are ctest labels: tag every case with its module (`[net]`, `[cli]`) so the scoped gate finds it, plus `[slow]`, `[concurrency]` or `[e2e]` where they apply. Shared doubles live in `tests/support/` (`temp_dir.hpp`; `<module>_fakes.hpp` per module). Sanitizer canaries (`tests/canary/`) prove ASan/LSan, UBSan and TSan each report a planted bug. ccache auto, mold on debug builds when installed, `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
 
 ## CI (efficient)
 - One `ci.yml`, triggers `pull_request` + push to `main`. A PR's newer push cancels its older run; runs on `main` never cancel each other.

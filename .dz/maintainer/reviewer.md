@@ -48,7 +48,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 **Tests**
 - Behaviour change without a test in `tests/<module>_test.cpp`; the failure case comes first.
 - A test that is not hermetic: real network (only a local server on `127.0.0.1:0`), a real provider or key, the user's home dir, wall-clock sleeps used as synchronisation, global state left behind.
-- A slow, concurrent or end-to-end test without its ctest label (`slow`, `concurrency`, `e2e`).
+- A test case without its module tag (`[net]`, `[store]`...), or a slow, concurrent or end-to-end test without its tag (`[slow]`, `[concurrency]`, `[e2e]`): tags are ctest labels the gates select by.
 - A loosened warning, a disabled clang-tidy check, a sanitizer suppression or a weakened assertion used to get green: fix the cause.
 
 **Public tree**
@@ -61,7 +61,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 ## Gates that matter
 
 - `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when `bin/check` is red on either compiler. A docs-only change skips the build legs and `check` passes.
-- `bin/check` locally, exit 0. Its header lists the steps. Exit 75 means a precondition was missing (the environment, not the change); any other non-zero is red.
+- `bin/check` locally, exit 0. Its header lists the steps. Exit 75 means a precondition was missing (the environment, not the change); 79 is a scoped run (`bin/check <paths>`) that passed and leaves the rest to CI; any other non-zero is red.
 - `bin/check-public-tree`: a finding names the file and rule only; fix the file, never widen the allowlist to pass.
 - Sanitizer and `-Werror` builds are the proof for memory and UB claims; a PR that says "leak-free" without them is not proven.
 
