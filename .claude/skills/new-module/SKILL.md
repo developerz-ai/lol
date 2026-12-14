@@ -1,6 +1,6 @@
 ---
 name: new-module
-description: Use when adding a new module or file under src/lol/<module>/ — layout, dependency rule, test file, fakes; CMake needs no edit.
+description: "Use when adding a new module or file under src/lol/<module>/ — layout, dependency rule, test file, fakes; CMake needs no edit."
 ---
 
 # Add code to a module

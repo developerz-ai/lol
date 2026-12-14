@@ -1,6 +1,6 @@
 ---
 name: store-sqlite
-description: Owns lol.db: sessions, usage, catalog, kv, heavy slots, run queue and migrations. Use for sqlite, database, lol.db, session, resume, migration, transaction, WAL, usage, kv.
+description: "Owns lol.db: sessions, usage, catalog, kv, heavy slots, run queue and migrations. Use for sqlite, database, lol.db, session, resume, migration, transaction, WAL, usage, kv."
 ---
 
 ## Identity

@@ -1,6 +1,6 @@
 ---
 name: provider-dialects
-description: Owns the anthropic, openai-chat and openai-responses dialects, the message model and the quirks table. Use for provider, dialect, model, anthropic, openai, openrouter, z.ai, deepseek, tool call, thinking, usage, prompt caching, retry, failover, quirk.
+description: "Owns the anthropic, openai-chat and openai-responses dialects, the message model and the quirks table. Use for provider, dialect, model, anthropic, openai, openrouter, z.ai, deepseek, tool call, thinking, usage, prompt caching, retry, failover, quirk."
 ---
 
 ## Identity

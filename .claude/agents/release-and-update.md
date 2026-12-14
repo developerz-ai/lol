@@ -1,6 +1,6 @@
 ---
 name: release-and-update
-description: Owns release.yml, ci/ build scripts, install.sh, lol update and the Pages site. Use for release, tag, musl, static binary, aarch64, signing, SHA256SUMS, install.sh, lol update, pages, site.
+description: "Owns release.yml, ci/ build scripts, install.sh, lol update and the Pages site. Use for release, tag, musl, static binary, aarch64, signing, SHA256SUMS, install.sh, lol update, pages, site."
 ---
 
 ## Identity

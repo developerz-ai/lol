@@ -1,6 +1,6 @@
 ---
 name: memory-debugging
-description: Use for a leak, crash, segfault, data race, UB, sanitizer report, high RSS or a bench memory regression in lol.
+description: "Use for a leak, crash, segfault, data race, UB, sanitizer report, high RSS or a bench memory regression in lol."
 ---
 
 # Memory and sanitizer debugging

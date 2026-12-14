@@ -1,6 +1,6 @@
 ---
 name: net-http-sse
-description: Owns the HTTPS client, SSE parser, redirects, proxy and CA discovery. Use for http, https, tls, openssl, sse, stream, proxy, redirect, certificate, beast, asio, cancellation, timeout.
+description: "Owns the HTTPS client, SSE parser, redirects, proxy and CA discovery. Use for http, https, tls, openssl, sse, stream, proxy, redirect, certificate, beast, asio, cancellation, timeout."
 ---
 
 ## Identity

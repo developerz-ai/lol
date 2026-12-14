@@ -1,6 +1,6 @@
 ---
 name: cpp-reviewer
-description: Read-only reviewer of a lol diff against CLAUDE.md, .dz/maintainer/reviewer.md and the spec. Use for review, audit, second opinion, before merge, check this PR.
+description: "Read-only reviewer of a lol diff against CLAUDE.md, .dz/maintainer/reviewer.md and the spec. Use for review, audit, second opinion, before merge, check this PR."
 ---
 
 ## Identity

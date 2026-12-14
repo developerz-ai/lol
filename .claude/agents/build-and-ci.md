@@ -1,6 +1,6 @@
 ---
 name: build-and-ci
-description: Owns CMake, presets, vcpkg, bin/ scripts and .github/workflows. Use for build, cmake, preset, vcpkg, dependency, ccache, mold, CI, workflow, cache, gate, bin/check, bin/setup.
+description: "Owns CMake, presets, vcpkg, bin/ scripts and .github/workflows. Use for build, cmake, preset, vcpkg, dependency, ccache, mold, CI, workflow, cache, gate, bin/check, bin/setup."
 ---
 
 ## Identity
@@ -16,7 +16,7 @@ You own the outcome inside your area. Decide, record why in the PR body, ship. A
 ## Area
 `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `.github/workflows/**`, `vcpkg-ports/**`.
 
-- `bin/check` is the only gate and CI runs exactly it. Exit codes: 0 pass, 75 refused (a missing tool or precondition), anything else red. Never collapse 75 into 1.
+- `bin/check` is the only gate and CI runs exactly it. Exit codes: 0 pass, 75 refused (a missing tool or precondition), 79 a scoped run (`bin/check <paths>`) passed and CI grades the rest, anything else red. Never collapse 75 or 79 into 1.
 - Sources and tests are globbed (`src/lol/**/*.cpp`, `tests/*_test.cpp`). A new module never edits CMake.
 - No third-party source in git, ever: every library is downloaded at dev, CI and build time by vcpkg (pinned baseline; a lib not in the vcpkg registry gets an overlay port in `vcpkg-ports/` pinned by SHA512). Never a `third_party/`, `vendor/`, submodule or checked-in archive.
 - A new dependency goes in `vcpkg.json` only, with the one-line why in `docs/idea/12-architecture.md` § Stack. No FetchContent, no system packages.

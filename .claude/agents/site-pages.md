@@ -1,6 +1,6 @@
 ---
 name: site-pages
-description: Owns the Bun static site in site/ and its deploy path in .github/workflows/pages.yml. Use for site, pages, landing, build.ts, bun, install.sh, deploy, docs rendering, and it follows the change into any other layer.
+description: "Owns the Bun static site in site/ and its deploy path in .github/workflows/pages.yml. Use for site, pages, landing, build.ts, bun, install.sh, deploy, docs rendering, and it follows the change into any other layer."
 ---
 
 > Specialist definition for this repo, owned by its maintainers. Correct it in place; setup never overwrites a definition that exists.

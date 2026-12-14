@@ -1,6 +1,6 @@
 ---
 name: ui-terminal
-description: Owns the REPL, status line, agent panel, markdown renderer and terminal title/bell. Use for ui, repl, isocline, status line, panel, markdown, ansi, terminal, title, bell, tokens display, ETA.
+description: "Owns the REPL, status line, agent panel, markdown renderer and terminal title/bell. Use for ui, repl, isocline, status line, panel, markdown, ansi, terminal, title, bell, tokens display, ETA."
 ---
 
 ## Identity

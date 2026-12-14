@@ -1,6 +1,6 @@
 ---
 name: fakes-and-fixtures
-description: Use when writing a test that needs a provider, network, process, clock, filesystem or terminal: use or add a fake in tests/support, never the real thing.
+description: "Use when writing a test that needs a provider, network, process, clock, filesystem or terminal: use or add a fake in tests/support, never the real thing."
 ---
 
 # Fakes and fixtures

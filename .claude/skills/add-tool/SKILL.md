@@ -1,6 +1,6 @@
 ---
 name: add-tool
-description: Use when adding or changing a tool the model can call (bash, read, edit, grep, …): schema, executor, prompt row, tests in one PR.
+description: "Use when adding or changing a tool the model can call (bash, read, edit, grep, …): schema, executor, prompt row, tests in one PR."
 ---
 
 # Add or change a model-facing tool

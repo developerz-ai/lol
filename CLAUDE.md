@@ -35,7 +35,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | `docs/decisions/` | one-way doors |
 | `docs/research/` | distilled prior art and stack research |
 | `docs/plans/` | `/planx` output |
-| `.claude/` | AI tooling for working on lol: `commands/` (one specialist per module + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, release) |
+| `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per module + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, release) |
 | `.dz/` | developerz.ai maintainer + reviewer config (`maintainer/reviewer.md` is the review-time distillation of this file) |
 
 ## Commands

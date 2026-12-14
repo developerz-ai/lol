@@ -1,6 +1,6 @@
 ---
 name: verify-change
-description: Use before every commit or PR in lol: prove the change with the repo's own gate, inner loop first, bin/check last.
+description: "Use before every commit or PR in lol: prove the change with the repo's own gate, inner loop first, bin/check last."
 ---
 
 # Verify a change in lol
@@ -17,6 +17,7 @@ description: Use before every commit or PR in lol: prove the change with the rep
 |---|---|
 | 0 | the change passes |
 | 75 | a tool or precondition is missing: the gate refused to grade. Blame the environment, not the change |
+| 79 | a scoped run (`bin/check <paths>`) passed everything it ran; CI grades the rest. A pass, not a red |
 | other | red: fix the cause |
 
 ## Several agents in one checkout or box

@@ -1,6 +1,6 @@
 ---
 name: agent-loop
-description: Owns the agent loop, judge, compaction, subagents, mailbox and context assembly. Use for agent, loop, turn, judge, met, compaction, context, subagent, task, mailbox, escalation, prompt assembly.
+description: "Owns the agent loop, judge, compaction, subagents, mailbox and context assembly. Use for agent, loop, turn, judge, met, compaction, context, subagent, task, mailbox, escalation, prompt assembly."
 ---
 
 ## Identity

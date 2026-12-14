@@ -1,6 +1,6 @@
 ---
 name: memory-hunter
-description: Finds and fixes leaks, use-after-free, data races, UB and memory-budget regressions. Use for leak, asan, lsan, ubsan, tsan, valgrind, heaptrack, massif, rss, memory, race, crash, segfault, sanitizer.
+description: "Finds and fixes leaks, use-after-free, data races, UB and memory-budget regressions. Use for leak, asan, lsan, ubsan, tsan, valgrind, heaptrack, massif, rss, memory, race, crash, segfault, sanitizer."
 ---
 
 ## Identity
