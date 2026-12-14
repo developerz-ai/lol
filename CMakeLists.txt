@@ -167,7 +167,8 @@ if(LOL_BUILD_TESTS)
     target_link_libraries(lol_canary_overflow PRIVATE lol_options)
     add_test(NAME canary_overflow_fails COMMAND lol_canary_overflow)
     set_tests_properties(canary_overflow_fails PROPERTIES LABELS canary
-      ENVIRONMENT "ASAN_OPTIONS=abort_on_error=0"
+      # GCC's UBSan object-size check sees the read first; let it continue so ASan must report.
+      ENVIRONMENT "ASAN_OPTIONS=abort_on_error=0;UBSAN_OPTIONS=halt_on_error=0"
       PASS_REGULAR_EXPRESSION "AddressSanitizer: heap-buffer-overflow")
   endif()
   if(LOL_SANITIZE MATCHES "undefined")
