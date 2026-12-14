@@ -15,7 +15,7 @@ Read in order the first time; each file stands alone after that. `As of 2026-12-
 | [08-prompts-and-skills.md](08-prompts-and-skills.md) | built-in prompts and skills; what lol imports from a repo |
 | [09-hygiene.md](09-hygiene.md) | the only guards: repo cleanliness, redirect never ask |
 | [10-ui.md](10-ui.md) | status line: tokens, subagent tokens, cost, ETA, PRs |
-| [11-release-and-site.md](11-release-and-site.md) | releases, `lol update`, Pages site with Ultimate |
+| [11-release-and-site.md](11-release-and-site.md) | releases, `lol update`, the Pages site |
 | [12-architecture.md](12-architecture.md) | C++23 stack, modules, arenas + RAII, budgets, CI |
 | [13-roadmap.md](13-roadmap.md) | M0–M7, each with done-when |
 | [14-inspirations.md](14-inspirations.md) | what we took from whom, and what we skipped |

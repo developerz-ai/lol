@@ -10,7 +10,7 @@ Each milestone ends usable. Each is one `/planx` → `/feature` run.
 | 3 | `/feature` + judge loop, `task` subagents + mailbox, auto model staff, status line + agent panel (tokens, subs, ETA, PRs) | a `/feature` run on this repo reaches a merged PR with zero human messages |
 | 4 | `/planx`, `/init` (new + existing), built-in skills, repo command/skill discovery (`.claude`, `.opencode`) | `/init` on 3 real repos yields a CLAUDE.md the owner keeps |
 | 5 | Message queue, heavy queue (ledger + `heavy` interop), worktrees, hygiene guards, terminal title + bell | 4 lols on one box, no fake timeouts; each VS Code window title shows its run's state |
-| 6 | Linux releases (x86_64, aarch64 static), `lol update`, `install.sh`, Pages site (Ultimate) | `curl … | sh && lol update` on a fresh box |
+| 6 | Linux releases (x86_64, aarch64 static), `lol update`, `install.sh`, Pages site | `curl … | sh && lol update` on a fresh box |
 | 7 | Eval: 20 real tasks on public repos, lol vs Claude Code + `/goal` | lol finishes more tasks with fewer human messages, at ≤ the token cost |
 | 8 | macOS arm64 ([decision 005](../decisions/005-linux-first.md)) | release + CI on macOS |
 

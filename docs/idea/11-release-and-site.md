@@ -12,11 +12,11 @@
 4. `rename(lol.new, lol)` (atomic on the same fs); print old → new + the release notes' first lines.
 - Passive check once a day (timestamp in `lol.db kv`), one dim line in the REPL banner: `lol 0.4.0 available · lol update`. Never auto-installs.
 
-## Site — GitHub Pages, built with Ultimate
-- `site/` holds an Ultimate (`../ultimate`) app rendered to static HTML and deployed to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` touching `site/` or `docs/`.
-- Pages: landing (what, 30-second demo cast, install line), docs (rendered from `docs/idea/*.md`, so the docs are the single source), `install.sh`, changelog from releases.
+## Site — GitHub Pages, a Bun script
+- `site/build.ts` renders static HTML to `site/dist/`, deployed to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` touching `site/`, `docs/idea/`, `install.sh` or `README.md`, and on every published release. Not Ultimate: its static export can't serve under `/lol/` ([decision 006](../decisions/006-site-generator.md)).
+- Pages: landing (what, status line from `README.md`, install line; a demo cast once the agent runs), docs (rendered from `docs/idea/*.md`, so the docs are the single source), `install.sh`, changelog from releases.
 - URL: `https://developerz-ai.github.io/lol/` (repo homepage). Custom domain later.
 - Build-time only: no server, no analytics.
 
 ## Limits
-`site/` doesn't exist yet; it's slice work for a plan. Whether Ultimate's renderer emits a fully static build for Pages must be verified against `../ultimate` before that plan is written.
+No demo cast until the agent runs: the landing shows the status line design as a labelled preview, never a fake recording.
