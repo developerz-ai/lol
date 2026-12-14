@@ -19,7 +19,7 @@ $ARGUMENTS
 1. Restate the goal in one line and write the **done-when** list (each item a command, test or URL).
 2. **Distrust the paperwork.** A plan/status.yml path → check it against `src/`, `docs/` and `git log` first; say which claims were false; resume from `next_step`.
 3. Explore read-only in parallel → ranked worklist. Bugs: reproduce and name the root cause before editing.
-4. Build primitive-first, failing test first (doctest, next to the code under `tests/`).
+4. Build primitive-first, failing test first (Catch2, `tests/<module>_test.cpp`, fakes from `tests/support/`).
 5. **Prove it**: `heavy bin/check` (format, clang-tidy, build, ctest, asan). Red → fix the cause; never loosen a warning, a tidy check or a test.
 6. Fresh-context cleanup pass over the diff: debug prints, dead code, stray files, tests of the standard library.
 7. Branch `<type>/<slug>`, conventional commit, push, one PR (big is fine, one area). Watch CI, fix red, merge on green (`gh pr merge --squash`), `git fetch`.
@@ -31,5 +31,5 @@ $ARGUMENTS
 - **One checkout. No worktrees.** A second branch in flight only under `.claude/worktrees/<name>`.
 - **Exclusive file sets.** Two agents never write one file; a signature change pulls its callers into the same set.
 - **No git in a spawned agent.** You own git, after every agent returned.
-- **Agents check their own files only**: `cmake --build --preset dev --target <their test>` + `ctest --preset dev -R <their filter>`, concurrency 1. The full gate is yours, once, under `heavy`.
+- **Agents check their own files only**: `cmake --build --preset debug --target <their test>` + `ctest --preset debug -R <their filter>`, concurrency 1. The full gate is yours, once, under `heavy`.
 - **The final message is the report**: file:line, what changed, what ran, what was left and why.
