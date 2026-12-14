@@ -61,7 +61,8 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 ## Gates that matter
 
 - `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when `bin/check` is red on either compiler. A docs-only change skips the build legs and `check` passes.
-- `bin/check` locally, exit 0. Its header lists the steps.
+- `bin/check` locally, exit 0. Its header lists the steps. Exit 75 means a precondition was missing (the environment, not the change); any other non-zero is red.
+- `bin/check-public-tree`: a finding names the file and rule only; fix the file, never widen the allowlist to pass.
 - Sanitizer and `-Werror` builds are the proof for memory and UB claims; a PR that says "leak-free" without them is not proven.
 
 ## Never flag
@@ -72,6 +73,6 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 - `-static-libstdc++`, static linking, mimalloc, LTO in release: measured choices.
 - Dense, imperative prose in `prompts/` and `skills/`: written for models on purpose.
 - Big PRs: a slice lands whole, by owner choice.
-- Hardcoded expectations in tests, recorded SSE fixtures under `tests/fixtures/`.
+- Hardcoded expectations in tests, recorded SSE fixtures under `tests/fixtures/`, the planted bugs in `tests/canary/`.
 - `tmp/`, `.claude/worktrees/`, `.codegraph/`, `.vscode/` and the `.dz/` directory's own layout: platform or local tooling.
 - Missing macOS/Windows handling.

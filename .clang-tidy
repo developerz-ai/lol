@@ -28,7 +28,7 @@ Checks: >
   -readability-magic-numbers,
   -readability-function-cognitive-complexity
 WarningsAsErrors: 'bugprone-*,clang-analyzer-*,concurrency-*,cppcoreguidelines-avoid-capturing-lambda-coroutines,performance-move-const-arg'
-HeaderFilterRegex: '^.*/(src|include|tests)/.*'
+HeaderFilterRegex: '.*/(src/lol|tests)/.*'
 FormatStyle: file
 CheckOptions:
   - { key: readability-identifier-naming.NamespaceCase,        value: lower_case }

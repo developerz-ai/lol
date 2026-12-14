@@ -150,6 +150,33 @@ if(LOL_BUILD_TESTS)
   set_tests_properties(embed_rejects_delimiter PROPERTIES
     PASS_REGULAR_EXPRESSION "contains the raw-string delimiter" LABELS embed)
 
+  # Canaries: each sanitizer must report a planted bug, so a silently disabled sanitizer is red.
+  if(LOL_SANITIZE MATCHES "address")
+    add_executable(lol_canary_leak tests/canary/leak.cpp)
+    target_link_libraries(lol_canary_leak PRIVATE lol_options)
+    add_test(NAME canary_leak_fails COMMAND lol_canary_leak)
+    set_tests_properties(canary_leak_fails PROPERTIES LABELS canary
+      ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0"
+      PASS_REGULAR_EXPRESSION "LeakSanitizer: detected memory leaks")
+  endif()
+  if(LOL_SANITIZE MATCHES "undefined")
+    add_executable(lol_canary_ub tests/canary/ub.cpp)
+    target_link_libraries(lol_canary_ub PRIVATE lol_options)
+    add_test(NAME canary_ub_fails COMMAND lol_canary_ub)
+    set_tests_properties(canary_ub_fails PROPERTIES LABELS canary
+      ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:abort_on_error=0"
+      PASS_REGULAR_EXPRESSION "runtime error: signed integer overflow")
+  endif()
+  if(LOL_SANITIZE MATCHES "thread")
+    find_package(Threads REQUIRED)
+    add_executable(lol_canary_race tests/canary/race.cpp)
+    target_link_libraries(lol_canary_race PRIVATE lol_options Threads::Threads)
+    add_test(NAME canary_race_fails COMMAND lol_canary_race)
+    set_tests_properties(canary_race_fails PROPERTIES LABELS "canary;concurrency"
+      ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:abort_on_error=0"
+      PASS_REGULAR_EXPRESSION "ThreadSanitizer: data race")
+  endif()
+
   # The binary itself, end to end.
   add_test(NAME version_flag COMMAND lol -v)
   set_tests_properties(version_flag PROPERTIES PASS_REGULAR_EXPRESSION "^lol ${LOL_VERSION_STRING}")

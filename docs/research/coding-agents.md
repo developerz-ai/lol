@@ -1,6 +1,6 @@
 # Distilled: what `lol` should steal from 8 terminal coding agents
 
-Clones (shallow, Dec 2026 HEADs) live in `/tmp/claude-1001/s/836062801630/scratchpad/clones/<name>/`.
+Clones: shallow, Dec 2026 HEADs, in a local scratch dir (not committed).
 Paths below are relative to that dir. All 8 cloned fine: opencode, codex, gemini-cli, pi-mono, crush, kimi-cli, qwen-code, aider.
 
 Legend: **STEAL** = adopt for lol; **SKIP** = don't; **NOTE** = context.

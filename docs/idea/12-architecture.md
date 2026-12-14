@@ -60,20 +60,27 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 `std::expected`, `std::print`, `ranges::to`, deducing `this`, `std::span`, `std::generator` (GCC 14+ libstdc++), designated initializers, `[[nodiscard]]` everywhere. `std::flat_map` needs GCC 15: use `boost::container::flat_map` until the floor moves. Minimum: GCC 14, Clang 19 (with libstdc++). When macOS returns, re-check libc++ gaps (research § 5).
 
 ## Dev experience
+Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, a configured preset: it refused to grade), anything else when red. Wrap builds in `heavy` on a shared box.
+
 | Command | Does |
 |---|---|
-| `bin/setup` | checks toolchain (M1: bootstraps vcpkg) |
+| `bin/setup` | checks cmake ≥ 3.28, ninja, GCC 14+/Clang 19+; bootstraps vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}` at the manifest's baseline |
 | `bin/dev [args]` | debug build + run: `bin/dev -v` |
-| `bin/check` | the gate: clang-format, ASan+UBSan build with `-Werror`, all tests (M1+: clang-tidy, tsan for the agent loop) |
-| `cmake --preset debug && ctest --preset debug -R <name>` | one test while iterating |
-ccache + mold on Linux debug builds, precompiled headers for Boost, `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
+| `bin/test [ctest args]` | the inner loop: debug build, `ctest -LE "slow\|e2e"`, a ccache hit line; `bin/test -R embed` for one area |
+| `bin/check` | the gate, CI runs exactly it: public-tree scan, clang-format, ASan+UBSan+LSan build with `-Werror` + every test, clang-tidy, TSan build + `ctest -L concurrency` |
+| `bin/tidy [--all] [files]` | clang-tidy via `run-clang-tidy`: changed files on a branch/PR, all on main (`clang-analyzer-*` is the static analyzer) |
+| `bin/mem valgrind\|heaptrack [spec]` | memcheck (definite leaks fail) or a heap profile, of the tests or (`--lol`) of lol |
+| `bin/check-public-tree [--self-test]` | fails on a home path, private host/repo, email, key or token, or third-party source/archives in a tracked file |
+
+Tests: every `tests/*_test.cpp` is one Catch2 binary; each `TEST_CASE` is a ctest entry and its tags are ctest labels (`[slow]`, `[concurrency]`, `[e2e]`). Shared doubles live in `tests/support/` (`temp_dir.hpp`; `<module>_fakes.hpp` per module). Sanitizer canaries (`tests/canary/`) prove ASan/LSan, UBSan and TSan each report a planted bug. ccache auto, mold on debug builds when installed, `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
 
 ## CI (efficient)
-- One `ci.yml`: Linux (GCC 14 + Clang 19) runs `bin/check`. `concurrency: cancel-in-progress` per branch.
-- Caches: ccache dir keyed by compiler + lockfile, vcpkg binary cache (GitHub Actions cache provider). Warm run target: < 3 min.
-- Path filters: docs-only changes skip the C++ jobs.
+- One `ci.yml`, triggers `pull_request` + push to `main`. A PR's newer push cancels its older run; runs on `main` never cancel each other.
+- Change detection by `git diff`, fail closed: a PR touching only docs/metadata skips the build; any detection error builds.
+- Matrix: Ubuntu 24.04, GCC 14 and Clang 19, each runs `bin/check`. The aggregate `check` job is the one required check.
+- Caches via `actions/cache`: vcpkg archives (`~/.cache/vcpkg/archives`, keyed by compiler + `vcpkg.json` + overlay ports; vcpkg removed its `x-gha` provider) and ccache. Warm run target: < 5 min.
 - `release.yml` on tags: static musl in Alpine on native x86_64 + arm64 runners; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)).
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.
 
 ## Limits
-M0 builds without vcpkg (no deps). The vcpkg + Boost path is designed and its files drafted in the research doc, but not yet configured on this machine (no vcpkg installed). Memory budgets are targets until `bench/` exists.
+No precompiled headers yet (needs ccache sloppiness and a measured win). include-what-you-use is not run (not packaged here; `misc-include-cleaner` is off). TSan runs only tests labelled `concurrency`, and vcpkg deps are not sanitizer-instrumented. Memory budgets are targets until `bench/` exists.
