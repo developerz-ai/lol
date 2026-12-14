@@ -12,15 +12,26 @@ Give it a goal. It plans, builds, verifies, ships, and tells you what it did. It
 
 > **Status `As of 2026-12-14`: design + skeleton.** The design is complete in [`docs/idea/`](docs/idea/README.md). The binary builds and runs `lol -v` / `lol -h`; the agent itself is milestone M1 ([roadmap](docs/idea/13-roadmap.md)). Nothing below the quick start runs yet.
 
+## `/goal` your idea. That's it.
+```
+❯ /goal a dashboard for my sales numbers
+  1. spec     docs/idea/…, every decision made
+  2. plan     docs/plans/…/ (preflight, slices, status.yml)
+  3. merge    the spec + plan PR (docs only, merged on green)
+  4. build    from main: subagents, the repo's gate, PRs
+  5. ship     merged → deployed → checked live → one report
+```
+One run, no stops. No `/goal` needed either: typing the idea does the same. Small tasks skip straight to building; questions get answers, not changes.
+
 ## Why
 You run AI on many repos a day. You don't have time to answer it. Or you're new to coding with AI and don't know how to steer it yet: with lol you don't have to. Today's agents ask for permission per command, stop when the model ends its turn whether the work is done or not, and lock you into one vendor.
 
 | | lol |
 |---|---|
 | Permissions | **None. Yolo is the only mode.** No prompts, no allow-lists, no settings file to tune |
-| Stopping | `/feature` runs until a separate judge confirms every done-when item, with proof from this run |
-| Providers | Any OpenAI- or Anthropic-compatible endpoint. Profiles → providers → models. **Mix two providers in one run** |
-| Commands | Five: `/planx`, `/feature`, `/init`, `/resume`, `/model` |
+| Stopping | Runs until a separate judge confirms every done-when item with proof from this run: idea → spec → plan → merged → deployed |
+| Providers | Any OpenAI- or Anthropic-compatible endpoint: `url` + `key`, model names read live. **Mix two providers in one run** |
+| Commands | None needed: `/goal` (or just type it). Overrides: `/planx`, `/feature`, `/init`, `/resume`, `/model` |
 | Your repo | Auto-detects every agent's files as-is: Claude Code, Codex, opencode, pi, Gemini, Qwen, Cursor, Copilot, Windsurf, Cline, Aider, Kiro (instructions, commands, subagents, skills, MCP) |
 | Runtime | One static C++23 binary (Linux first). Milliseconds to start, tens of MB of RAM, `lol update` |
 | Brain | A system prompt distilled from thousands of real daily agent runs + the best of 8 open agents |
