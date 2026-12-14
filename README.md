@@ -20,7 +20,7 @@ You run AI on many repos a day. You don't have time to answer it. Today's agents
 | Stopping | `/feature` runs until a separate judge confirms every done-when item, with proof from this run |
 | Providers | Any OpenAI- or Anthropic-compatible endpoint. Profiles → providers → models. **Mix two providers in one run** |
 | Commands | Three: `/planx`, `/feature`, `/init` |
-| Your repo | Reads `CLAUDE.md`, `AGENTS.md`, `.claude/commands`, `.claude/agents`, `.claude/skills` as-is |
+| Your repo | Auto-detects every agent's files as-is: Claude Code, Codex, opencode, pi, Gemini, Qwen, Cursor, Copilot, Windsurf, Cline, Aider, Kiro (instructions, commands, subagents, skills, MCP) |
 | Runtime | One static C++23 binary (Linux first). Milliseconds to start, tens of MB of RAM, `lol update` |
 | Brain | A system prompt distilled from thousands of real daily agent runs + the best of 8 open agents |
 

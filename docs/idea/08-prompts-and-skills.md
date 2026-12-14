@@ -20,16 +20,55 @@ Prompt rules:
 - A tool's guidance lives in its tool description, and only loaded tools are described.
 - Each rule carries its reason in a few words; no pressure framing, no emojis.
 
-## What lol imports from any repo (and only this)
-| Kind | Looked up (nearest wins, all merged where listed) | Becomes |
-|---|---|---|
-| **Root instructions** | from git root down to cwd, per dir the first of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`; plus `CLAUDE.local.md`; user level `~/.lol/AGENTS.md`, `~/.claude/CLAUDE.md` | the Project instructions block; subdir files load lazily when a tool first touches that dir |
-| **Commands** | `.claude/commands/**/*.md`, `.opencode/command/*.md`, `~/.claude/commands/`, `~/.lol/commands/` | `/name` in the REPL; frontmatter `description`, `argument-hint` used; `$ARGUMENTS` / `$1…` substituted. A repo's `planx.md`/`feature.md`/`init.md` overrides the built-in |
-| **Subagents** | `.claude/agents/*.md`, `.opencode/agent/*.md`, `~/.claude/agents/`, `~/.lol/agents/` | a named role for `task {"role": "<name>"}`: its body is the subagent's prompt (wrapped by `prompts/subagent.md`); frontmatter `model` maps through lol aliases, `tools` narrows the tool set, `description` goes in the roster the coordinator sees |
-| **Skills** | `.claude/skills/*/SKILL.md`, `.agents/skills/`, `.opencode/skill/`, `~/.claude/skills/`, `~/.lol/skills/`, then lol's built-ins | name + description in the skills index; full body loaded by the `skill` tool on demand |
-| **MCP servers** | `.mcp.json`, `~/.lol/config.toml [mcp]` | `mcp__server__tool` tools |
+## Auto-detect: any repo, any agent's standards
+lol walks into a repo set up for **any** agent and loads its files as-is. No migration, no config, no `lol`-specific files required. Detection is by file presence; everything found is used.
 
-**Ignored on purpose:** `settings.json` / `settings.local.json`, permissions and allow-lists, hooks, output styles, statusline scripts, plugin manifests. lol has no equivalent of any of them ([00](00-thesis.md) § Not building).
+### Instructions (always in context)
+Per directory, from the git root down to the cwd, **all** of these that exist are loaded (most specific dir last, so it wins on conflict):
+| Ecosystem | Files |
+|---|---|
+| Codex, pi, opencode, the `AGENTS.md` standard | `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD` |
+| Claude Code | `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md` |
+| Gemini CLI | `GEMINI.md` |
+| Qwen Code | `QWEN.md` |
+| Crush | `CRUSH.md`, `crush.md`, `CRUSH.local.md` |
+| Cursor | `.cursorrules`, `.cursor/rules/*.mdc` (frontmatter `alwaysApply: true` → always; `globs:` → loaded lazily when a tool touches a matching path; `description` only → listed like a skill) |
+| GitHub Copilot | `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md` (`applyTo` globs → lazy) |
+| Windsurf | `.windsurfrules`, `.windsurf/rules/*.md` |
+| Cline / Roo | `.clinerules` (file or dir), `.roo/rules/*.md` |
+| Aider | `CONVENTIONS.md` (and files listed under `read:` in `.aider.conf.yml`) |
+| Kiro | `.kiro/steering/*.md` |
+| JetBrains Junie | `.junie/guidelines.md` |
+| opencode config | files listed in `opencode.json` / `opencode.jsonc` `"instructions"` |
+
+- **Dedup**: by real path and content hash, so `AGENTS.md -> CLAUDE.md` symlinks (or two copies of one file) load once.
+- **Lazy subdirs**: instruction files in subdirectories below the cwd load the first time a tool reads or edits a path there (opencode/Gemini JIT), injected through the reminder channel ([15 § 3](15-contracts.md)).
+- **Budget**: always-on instructions capped at 32 KB total; past it, the nearest and the root files stay whole, others are listed by path for the agent to `read`. A single file > 512 KB is listed, never inlined.
+- **User level**: `~/.lol/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`, deduped the same way.
+- Rendered as `<instructions path="…">…</instructions>` blocks so the model knows where each rule came from.
+
+### Commands (`/name` in the REPL)
+| Source | Format handled |
+|---|---|
+| `.claude/commands/**/*.md`, `~/.claude/commands/` | frontmatter (`description`, `argument-hint`, `model`), `$ARGUMENTS`, `$1…$9`, `` !`cmd` `` output injection, `@path` file injection; subdirs → `/dir:name` |
+| `.opencode/command(s)/*.md`, `~/.config/opencode/command/` | same; frontmatter `agent`, `model` |
+| `.gemini/commands/**/*.toml`, `.qwen/commands/` | `prompt = """…"""`, `{{args}}`, `!{cmd}`, `@{path}` |
+| `~/.codex/prompts/*.md` | `$ARGUMENTS`, `$1…` |
+| `.cursor/commands/*.md` | body is the prompt |
+| `~/.lol/commands/` | lol's own, Claude Code format |
+A repo's `planx` / `feature` / `init` overrides the built-in. Name clashes: project beats user; within a level, `.claude` > `.opencode` > others (first wins, `/commands` lists the shadowed ones).
+
+### Subagents (roles for `task`)
+`.claude/agents/*.md`, `.opencode/agent(s)/*.md`, `.qwen/agents/*.md`, `.gemini/agents/*.md`, and user-level equivalents. Body = the role's prompt (wrapped by [`prompts/subagent.md`](../../prompts/subagent.md)); frontmatter `name`, `description`, `model` (mapped through lol aliases; unknown vendor ids fall back to the team's `worker`), `tools` (narrows the set; unknown tool names ignored).
+
+### Skills
+`*/skills/*/SKILL.md` under `.claude`, `.agents`, `.opencode`, `.codex`, `.gemini`, `.qwen`, `.kimi`, `.lol`, project then user level (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.lol/skills`), then lol's built-ins. Same name: project > user > built-in. Index = name + description; body loaded by the `skill` tool; relative paths inside resolve against the skill's dir.
+
+### MCP servers
+`.mcp.json` (Claude Code), `opencode.json` `"mcp"`, `.cursor/mcp.json`, `.gemini/settings.json` `"mcpServers"`, `~/.codex/config.toml` `[mcp_servers]`, `~/.lol/config.toml [mcp]`. Same server name from two files → the first in that order wins.
+
+### Ignored on purpose
+Everything that configures *behaviour* rather than *knowledge*: permissions and allow-lists, hooks, sandbox/approval modes, settings UIs, output styles, statusline scripts, plugin manifests, model routing from other tools' configs. lol has no equivalent of any of them ([00](00-thesis.md) § Not building).
 
 ## Built-in skills (`skills/`, embedded)
 | Skill | Trigger |
@@ -48,4 +87,4 @@ Prompt rules:
 A repo skill with the same name overrides the built-in.
 
 ## Limits
-Frontmatter fields beyond `name`, `description`, `argument-hint`, `model`, `tools` are ignored. `allowed-tools` in commands is ignored (yolo: every tool is allowed).
+Frontmatter fields beyond `name`, `description`, `argument-hint`, `model`, `tools`, `globs`, `alwaysApply`, `applyTo` are ignored. `allowed-tools` is ignored (yolo: every tool is allowed). New ecosystems are one row in `src/lol/agent/imports` (a table, not code paths) plus a fixture test.

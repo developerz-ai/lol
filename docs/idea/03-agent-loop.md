@@ -32,7 +32,7 @@ MCP servers from `.mcp.json` / `~/.lol/config.toml [mcp]` are added as `mcp__ser
 ## Context assembly (every turn, cached prefix first)
 1. lol system prompt (`prompts/system.md`) — static, cache-friendly.
 2. Environment: cwd, a 2-level directory listing, git branch + status summary, OS, date, model id, active team.
-3. Project instructions, nearest-first, all that exist: `CLAUDE.md`, `AGENTS.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, user `~/.claude/CLAUDE.md`, `~/.lol/AGENTS.md`. Subdirectory `CLAUDE.md`/`AGENTS.md` load lazily when a tool touches that dir.
+3. Project instructions from every agent ecosystem found (Claude Code, Codex, opencode, pi, Gemini, Qwen, Crush, Cursor, Copilot, Windsurf, Cline/Roo, Aider, Kiro, Junie), git root → cwd, deduped, 32 KB budget; subdirectory files load lazily when a tool touches that dir ([08](08-prompts-and-skills.md) § Auto-detect).
 4. Skill index: name + one-line description only ([08](08-prompts-and-skills.md)).
 5. History, compacted when over the threshold.
 
