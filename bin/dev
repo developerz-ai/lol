@@ -2,6 +2,7 @@
 # Build debug and run lol with any args: bin/dev -v
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cmake --preset debug >/dev/null
+export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
+[[ -f build/debug/build.ninja ]] || cmake --preset debug >&2
 cmake --build --preset debug >&2
 exec build/debug/lol "$@"

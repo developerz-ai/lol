@@ -25,9 +25,9 @@ Compiler feature support was **probed locally** by compiling small test programs
 | zig | not installed | not needed by the recommended path |
 | docker | present | used to run the Alpine/musl dist build locally: `docker run -v $PWD:/src -w /src -e LOL_VERSION=0.0.0 alpine:3.23 sh ci/build-musl.sh` |
 
-## 1. Dependency fetching: **vcpkg manifest mode**, pinned baseline, plus one vendored C file
+## 1. Dependency fetching: **vcpkg manifest mode**, pinned baseline, plus one overlay port
 
-Use vcpkg manifest mode for everything (`vcpkg.json` + `builtin-baseline`). The one exception is isocline, which we vendor.
+Use vcpkg manifest mode for everything (`vcpkg.json` + `builtin-baseline`). isocline is not in the registry, so it is an overlay port. No third-party source is tracked in git.
 
 Why vcpkg and not CPM or FetchContent:
 - **OpenSSL is the deciding factor.** We need a static OpenSSL on musl x86_64/aarch64 and on macOS arm64. vcpkg builds it with one line. With CPM or FetchContent we would have to maintain an OpenSSL build ourselves, because it has no CMake build.
@@ -43,7 +43,7 @@ How the other options compare:
 - **FetchContent** has the same OpenSSL problem and no binary cache.
 - **System packages** cannot give us static, version-pinned dependencies across distros or macOS.
 
-Vendored: `third_party/isocline` (MIT, `src/isocline.c` is a single TU that `#include`s the rest). It is not in vcpkg. Pin it to commit `8d6dc1ef` (2026-04-23).
+Overlay port: `vcpkg-ports/isocline` (registered in `vcpkg-configuration.json`), `vcpkg_from_github` pinned to commit `8d6dc1ef` (2026-04-23) and its archive's SHA512; the port's own CMakeLists builds `src/isocline.c` (a single TU that `#include`s the rest) and exports `isocline::isocline`.
 
 ## 2. Picks (one per need)
 
@@ -54,7 +54,7 @@ Vendored: `third_party/isocline` (MIT, `src/isocline.c` is a single TU that `#in
 | JSON | **Boost.JSON** | 1.92 | BSL-1.0 | A DOM is mandatory: tool-call arguments and JSON-schema tool definitions are arbitrary JSON. Has `value_to/value_from` + Boost.Describe for typed request/response structs. `stream_parser` for incremental parsing. Same family as Beast, so string_view and allocator interop. 1.93 deprecates `is_*` trait customization in favor of `use_category`, so write new code that way. Alternative: glaze 9.1.0 (MIT) is faster with reflection but weaker for untyped DOM-heavy code. Not worth a second JSON library. |
 | SQLite | **SQLiteCpp** (`[sqlite]` feature → vcpkg sqlite3 **3.53.4**) | vcpkg 3.3.3 / upstream 3.4.0 | MIT | Thin RAII wrapper: `Database`, `Statement`, `Transaction`, exceptions. Sessions DB `~/.lol/lol.db` with `PRAGMA journal_mode=WAL; synchronous=NORMAL; busy_timeout=5000; foreign_keys=ON`. Migrations via `PRAGMA user_version`. sqlite_orm (1.9.1, last release 2025-02) is too magic and too slow to compile. |
 | CLI args | **CLI11** | 2.7.2 | BSD-3 | Subcommands (`lol update`, `lol sessions ls`), env-var binding (`->envname("LOL_MODEL")`), config-file support, good help output. |
-| REPL / line editing | **isocline** (vendored) | v1.1.0 / HEAD `8d6dc1ef` 2026-04 | MIT | Pure C, no deps. Has history file, tab completion (slash commands, paths), hints, multi-line input, syntax highlighting, bbcode-style color markup, Unicode wide chars, and works on Linux and macOS. replxx (vcpkg 0.0.4, last master commit **2021-11**) is effectively dormant. linenoise-ng is **archived**. |
+| REPL / line editing | **isocline** (vcpkg overlay port) | v1.1.0 / HEAD `8d6dc1ef` 2026-04 | MIT | Pure C, no deps. Has history file, tab completion (slash commands, paths), hints, multi-line input, syntax highlighting, bbcode-style color markup, Unicode wide chars, and works on Linux and macOS. replxx (vcpkg 0.0.4, last master commit **2021-11**) is effectively dormant. linenoise-ng is **archived**. |
 | Terminal output / color | **fmt 12.2.1** (`fmt::print`, `fmt::styled`, `fg(color)`) | 12.2.1 | MIT | One formatter for everything, also used by spdlog (external fmt). `std::print` works too (section 5), but fmt has the color API and identical behavior on every stdlib. Detect TTY with `isatty` + `NO_COLOR`/`CLICOLOR_FORCE`. |
 | Markdown rendering | **md4c** → custom ANSI renderer | 0.6.0 | MIT | SAX-style C parser with callbacks for enter/leave block/span. Emit ANSI: bold, italic, code spans dim or inverse, fenced code with a gutter, lists, headings. For streaming, render completed blocks as they close and print the in-progress paragraph raw, then repaint. **FTXUI 7.0.3 rejected**: it is a full-screen TUI framework and conflicts with a line-based REPL plus scrollback. |
 | Subprocess (bash tool) | **Boost.Process v2** (`boost::process::v2`) | 1.92 | BSL-1.0 | `process` + `asio::readable_pipe` for stdout/stderr → `co_await async_read_some`. Timeout = `steady_timer` raced with `async_wait` via `awaitable_operators` `\|\|`, then SIGTERM, then SIGKILL after a grace period. Run in its own process group (`setpgid` via `process_start_dir`/custom launcher init) so the whole tree is killed. Cap output size. reproc (14.2.8, MIT) is solid but blocking/poll-based, so it would need a thread per process. |
@@ -146,7 +146,7 @@ Layout:
 CMakeLists.txt  CMakePresets.json  vcpkg.json  .clang-format  .clang-tidy
 cmake/version.hpp.in   ci/build-musl.sh   .github/workflows/release.yml
 src/main.cpp  src/boost_impl.cpp  src/lol/{net,provider,tools,store,config,agent,ui,update}/
-third_party/isocline/  tests/
+vcpkg-ports/isocline/  tests/
 ```
 
 ### `vcpkg.json`
@@ -219,10 +219,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(mimalloc CONFIG REQUIRED)
 endif()
 
-# Vendored: isocline (MIT, single C TU that #includes the rest; not in vcpkg)
-add_library(isocline STATIC third_party/isocline/src/isocline.c)
-target_include_directories(isocline SYSTEM PUBLIC third_party/isocline/include)
-set_target_properties(isocline PROPERTIES C_STANDARD 99 C_CLANG_TIDY "")
+# isocline: vcpkg overlay port (vcpkg-ports/isocline), not in the registry
+find_package(isocline CONFIG REQUIRED)
 
 # ---- shared compile settings ---------------------------------------------
 add_library(lol_options INTERFACE)
@@ -278,7 +276,7 @@ target_link_libraries(lol_core
           Boost::container Boost::describe Boost::url
           OpenSSL::SSL OpenSSL::Crypto
           SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c
-  PRIVATE isocline)
+  PRIVATE isocline::isocline)
 target_precompile_headers(lol_core PRIVATE
   <boost/asio.hpp> <boost/asio/ssl.hpp> <boost/beast/http.hpp> <boost/json.hpp>
   <fmt/format.h> <spdlog/spdlog.h> <expected> <string> <vector>)

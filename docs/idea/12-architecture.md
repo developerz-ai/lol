@@ -11,7 +11,7 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | URL | Boost.URL | base_url, proxies, redirects |
 | SQLite | **SQLiteCpp** + sqlite 3.53 (WAL) | thin RAII: `Database`, `Statement`, `Transaction` |
 | CLI args | **CLI11** | subcommands, env binding (M0 parses by hand; swap when flags grow) |
-| line editing | **isocline** (vendored, MIT) | history, completion, multiline, no deps; replxx/linenoise-ng are dead |
+| line editing | **isocline** (vcpkg overlay port `vcpkg-ports/isocline`, MIT) | history, completion, multiline, no deps; replxx/linenoise-ng are dead |
 | color/format | **fmt 12** | color API, same on every stdlib |
 | markdown | **md4c** → own ANSI renderer | streaming-friendly SAX; no full-screen TUI |
 | subprocess | **Boost.Process v2** | async pipes, own process group, tree kill |
@@ -51,6 +51,7 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 | **Bounded buffers** | tool output capped (head 2k lines / tail 2k lines, 50 KB to the model); full output streamed to `tmp/lol/` on disk, never held in RAM |
 | **mmap reads** | `read` tool and grep fallback mmap files; no whole-file `std::string` for big files |
 | **Interned strings** | model ids, tool names, paths in the session: `boost::flat_map` + a string pool |
+| **No third-party source in git** | vcpkg downloads everything, pinned by baseline or SHA512; only port recipes (`vcpkg-ports/`) are tracked |
 | **No exceptions on hot paths** | `std::expected<T, Error>` for every fallible operation; exceptions only at the boundary (config parse, startup) |
 | **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; target binary < 15 MB |
 | **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms. `bench/` runs them; CI fails on regression > 20 % |
