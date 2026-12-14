@@ -1,0 +1,386 @@
+#include "lol/app/worktree.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <system_error>
+
+namespace lol::app {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr std::size_t kMaxName = 64;
+
+std::string_view trim(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+std::string tail(std::string_view text, std::size_t max = 2000) {
+    return std::string{text.size() > max ? text.substr(text.size() - max) : text};
+}
+
+// `git -C <dir> args...`; the result only when git ran (exit code still to be judged).
+std::expected<CommandResult, Error>
+git(const RunCommand& run, const fs::path& dir, std::initializer_list<std::string_view> args) {
+    std::vector<std::string> argv{"git", "-C", dir.string()};
+    argv.insert(argv.end(), args.begin(), args.end());
+    auto r = run(argv, dir);
+    if (!r) {
+        return std::unexpected(Error{.exit = Exit::stopped,
+                                     .message = std::format("cannot run git: {}", r.error()),
+                                     .fix = "install git and put it on PATH"});
+    }
+    return std::move(*r);
+}
+
+// Like git(), but a non-zero exit is an error naming the command and its stderr.
+std::expected<std::string, Error>
+git_ok(const RunCommand& run, const fs::path& dir, std::initializer_list<std::string_view> args) {
+    auto r = git(run, dir, args);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    if (r->exit != 0) {
+        std::string cmd = "git";
+        for (const auto a : args) {
+            cmd += ' ';
+            cmd += a;
+        }
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("{} failed: {}", cmd, trim(tail(r->err))),
+                  .fix = {}});
+    }
+    return std::move(r->out);
+}
+
+std::expected<std::string, Error> read_file(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return std::unexpected(Error{.exit = Exit::stopped,
+                                     .message = std::format("cannot read {}", path.string()),
+                                     .fix = {}});
+    }
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+// Adds `.claude/worktrees/` to the repo's .git/info/exclude (repo-local, never committed:
+// 09-hygiene.md § Invisible to git) unless a line already covers it.
+std::expected<void, Error> exclude_worktrees(const fs::path& root, const RunCommand& run) {
+    auto common = git_ok(run, root, {"rev-parse", "--path-format=absolute", "--git-common-dir"});
+    if (!common) {
+        return std::unexpected(common.error());
+    }
+    const fs::path exclude = fs::path{std::string{trim(*common)}} / "info" / "exclude";
+    std::string existing;
+    if (fs::exists(exclude)) {
+        auto text = read_file(exclude);
+        if (!text) {
+            return std::unexpected(text.error());
+        }
+        existing = std::move(*text);
+    }
+    std::istringstream lines(existing);
+    for (std::string line; std::getline(lines, line);) {
+        const auto t = trim(line);
+        if (t == ".claude/worktrees/" || t == "/.claude/worktrees/" || t == ".claude/worktrees") {
+            return {};
+        }
+    }
+    std::error_code ec;
+    fs::create_directories(exclude.parent_path(), ec);
+    std::ofstream out(exclude, std::ios::app);
+    if (!ec && !existing.empty() && existing.back() != '\n') {
+        out << '\n';
+    }
+    out << ".claude/worktrees/\n";
+    if (ec || !out) {
+        return std::unexpected(Error{.exit = Exit::stopped,
+                                     .message = std::format("cannot write {}", exclude.string()),
+                                     .fix = {}});
+    }
+    return {};
+}
+
+// Copies the main checkout's gitignored top-level `.env*` files the worktree lacks.
+std::expected<std::vector<fs::path>, Error>
+copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run) {
+    std::vector<fs::path> copied;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(root, ec)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(".env") || !entry.is_regular_file() || fs::exists(tree / name)) {
+            continue;
+        }
+        auto ignored = git(run, root, {"check-ignore", "-q", "--", name});
+        if (!ignored) {
+            return std::unexpected(ignored.error());
+        }
+        if (ignored->exit != 0) {
+            continue; // tracked or not ignored: git already put it there, or it is not a secret
+        }
+        fs::copy_file(entry.path(), tree / name, fs::copy_options::skip_existing, ec);
+        if (ec) {
+            return std::unexpected(Error{
+                .exit = Exit::stopped,
+                .message =
+                    std::format("cannot copy {} into {}: {}", name, tree.string(), ec.message()),
+                .fix = {}});
+        }
+        copied.push_back(tree / name);
+    }
+    if (ec) {
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot list {}: {}", root.string(), ec.message()),
+                  .fix = {}});
+    }
+    return copied;
+}
+
+bool is_setup_line(std::string_view command, std::string_view comment) {
+    const auto cmd = lower(command);
+    const auto first = cmd.substr(0, cmd.find(' '));
+    const auto base = fs::path{first}.filename().string();
+    if (base == "setup" || base == "setup.sh" || base == "bootstrap" || base == "bootstrap.sh") {
+        return true;
+    }
+    for (const auto* prefix : {"make setup",
+                               "just setup",
+                               "npm run setup",
+                               "pnpm setup",
+                               "bun run setup",
+                               "yarn setup",
+                               "mise run setup"}) {
+        if (cmd == prefix || cmd.starts_with(std::string{prefix} + " ")) {
+            return true;
+        }
+    }
+    const auto note = lower(comment);
+    return note.find("setup") != std::string::npos || note.find("bootstrap") != std::string::npos ||
+           note.find("install deps") != std::string::npos;
+}
+
+} // namespace
+
+std::expected<void, Error> check_worktree_name(std::string_view name) {
+    const bool ok =
+        !name.empty() && name.size() <= kMaxName && name.front() != '.' && name.front() != '-' &&
+        std::ranges::all_of(name,
+                            [](char c) {
+                                return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+                                       c == '.' || c == '_' || c == '-';
+                            }) &&
+        name.find("..") == std::string_view::npos && !name.ends_with(".lock");
+    if (!ok) {
+        return std::unexpected(Error{
+            .exit = Exit::config,
+            .message =
+                std::format("bad worktree name \"{}\": use letters, digits, '.', '_', '-'", name),
+            .fix = "lol -w my-branch"});
+    }
+    return {};
+}
+
+std::optional<std::string> setup_command(std::string_view claude_md) {
+    bool in_commands = false;
+    bool in_fence = false;
+    std::istringstream lines{std::string{claude_md}};
+    for (std::string raw; std::getline(lines, raw);) {
+        const auto line = trim(raw);
+        if (line.starts_with("```")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (!in_fence && line.starts_with('#')) {
+            in_commands = lower(line).find("command") != std::string::npos;
+            continue;
+        }
+        if (!in_commands || !in_fence || line.empty() || line.starts_with('#')) {
+            continue;
+        }
+        const auto hash = line.find(" #");
+        const auto command = trim(line.substr(0, hash));
+        const auto comment =
+            hash == std::string_view::npos ? std::string_view{} : line.substr(hash + 2);
+        if (!command.empty() && is_setup_line(command, comment)) {
+            return std::string{command};
+        }
+    }
+    return std::nullopt;
+}
+
+std::expected<Worktree, Error>
+ensure_worktree(const fs::path& repo_root, std::string_view name, const RunCommand& run) {
+    if (auto ok = check_worktree_name(name); !ok) {
+        return std::unexpected(ok.error());
+    }
+    Worktree wt{.path = repo_root / ".claude" / "worktrees" / std::string{name},
+                .branch = std::format("lol/{}", name),
+                .created = false,
+                .copied_env = {},
+                .setup = std::nullopt};
+    if (auto ok = exclude_worktrees(repo_root, run); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (fs::exists(wt.path)) {
+        auto top = git_ok(run, wt.path, {"rev-parse", "--show-toplevel"});
+        std::error_code ec;
+        if (!top || !fs::equivalent(fs::path{std::string{trim(*top)}}, wt.path, ec)) {
+            return std::unexpected(Error{
+                .exit = Exit::config,
+                .message = std::format("{} exists but is not a git worktree", wt.path.string()),
+                .fix = std::format("remove it, then: lol -w {}", name)});
+        }
+    } else {
+        auto branch =
+            git(run, repo_root, {"rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch});
+        if (!branch) {
+            return std::unexpected(branch.error());
+        }
+        const auto path = wt.path.string();
+        auto added =
+            branch->exit == 0
+                ? git_ok(run, repo_root, {"worktree", "add", "--quiet", path, wt.branch})
+                : git_ok(run, repo_root, {"worktree", "add", "--quiet", "-b", wt.branch, path});
+        if (!added) {
+            return std::unexpected(added.error());
+        }
+        wt.created = true;
+    }
+    auto copied = copy_env_files(repo_root, wt.path, run);
+    if (!copied) {
+        return std::unexpected(copied.error());
+    }
+    wt.copied_env = std::move(*copied);
+    if (!wt.created) {
+        return wt;
+    }
+    const auto claude_md = wt.path / "CLAUDE.md";
+    if (!fs::exists(claude_md)) {
+        return wt;
+    }
+    auto text = read_file(claude_md);
+    if (!text) {
+        return std::unexpected(text.error());
+    }
+    wt.setup = setup_command(*text);
+    if (!wt.setup) {
+        return wt;
+    }
+    const std::array<std::string, 3> argv{"sh", "-c", *wt.setup};
+    auto r = run(argv, wt.path);
+    if (!r || r->exit != 0) {
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format(
+                      "worktree setup `{}` failed: {}",
+                      *wt.setup,
+                      r ? std::string{trim(tail(r->err.empty() ? r->out : r->err))} : r.error()),
+                  .fix = std::format("cd {} && {}", wt.path.string(), *wt.setup)});
+    }
+    return wt;
+}
+
+std::expected<std::vector<fs::path>, Error> prune_merged_worktrees(const fs::path& repo_root,
+                                                                   const RunCommand& run) {
+    auto list = git_ok(run, repo_root, {"worktree", "list", "--porcelain"});
+    if (!list) {
+        return std::unexpected(list.error());
+    }
+    // Refresh remote-tracking refs so a branch deleted on merge shows as [gone]. Offline or no
+    // remote: the [gone] rule just does not fire this time.
+    if (auto remotes = git_ok(run, repo_root, {"remote"}); remotes && !trim(*remotes).empty()) {
+        (void)git(run, repo_root, {"fetch", "--prune", "--quiet"});
+    }
+    // The branch work merges into: origin's HEAD, else the first of these that exists.
+    std::string base;
+    if (auto head =
+            git(run, repo_root, {"symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"});
+        head && head->exit == 0) {
+        base = std::string{trim(head->out)};
+    }
+    for (const auto* candidate : {"origin/main", "origin/master", "main", "master"}) {
+        if (!base.empty()) {
+            break;
+        }
+        auto found = git(run, repo_root, {"rev-parse", "--verify", "--quiet", candidate});
+        if (found && found->exit == 0) {
+            base = candidate;
+        }
+    }
+
+    const auto prefix = (repo_root / ".claude" / "worktrees").string() + "/";
+
+    struct Entry {
+        fs::path path;
+        std::string branch;
+    };
+
+    std::vector<Entry> entries;
+    std::istringstream lines(*list);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.starts_with("worktree ")) {
+            entries.push_back(Entry{.path = line.substr(9), .branch = {}});
+        } else if (line.starts_with("branch refs/heads/") && !entries.empty()) {
+            entries.back().branch = line.substr(18);
+        }
+    }
+
+    std::vector<fs::path> removed;
+    for (const auto& e : entries) {
+        if (!e.path.string().starts_with(prefix) || e.branch.empty()) {
+            continue;
+        }
+        auto status = git(run, e.path, {"status", "--porcelain"});
+        if (!status || status->exit != 0 || !trim(status->out).empty()) {
+            continue; // dirty, or not inspectable: keep
+        }
+        const auto ref = "refs/heads/" + e.branch;
+        auto track = git(run, repo_root, {"for-each-ref", "--format=%(upstream:track)", ref});
+        const bool gone = track && track->exit == 0 && trim(track->out) == "[gone]";
+        bool merged = false;
+        if (!gone && !base.empty()) {
+            // Merged = it moved since it was created (reflog has more than the creation entry)
+            // and every commit is on the base branch. A fresh, untouched worktree is kept.
+            auto ahead = git(run, repo_root, {"rev-list", "--count", base + ".." + e.branch});
+            auto reflog = git(run, repo_root, {"reflog", "show", "--format=%H", ref});
+            const auto moves =
+                reflog && reflog->exit == 0 ? std::ranges::count(reflog->out, '\n') : 0;
+            merged = ahead && ahead->exit == 0 && trim(ahead->out) == "0" && moves > 1;
+        }
+        if (!gone && !merged) {
+            continue;
+        }
+        if (!git_ok(run, repo_root, {"worktree", "remove", e.path.string()})) {
+            continue;
+        }
+        removed.push_back(e.path);
+        if (e.branch.starts_with("lol/")) {
+            (void)git(run, repo_root, {"branch", gone ? "-D" : "-d", "--", e.branch});
+        }
+    }
+    (void)git(run, repo_root, {"worktree", "prune"});
+    return removed;
+}
+
+} // namespace lol::app

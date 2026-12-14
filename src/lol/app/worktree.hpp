@@ -1,0 +1,50 @@
+#pragma once
+
+#include "lol/app/command.hpp"
+#include "lol/app/error.hpp"
+
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::app {
+
+// `lol -w <name>` (06-worktrees-and-queues.md): one place for a second branch in flight.
+struct Worktree {
+    std::filesystem::path path;                    // <repo>/.claude/worktrees/<name>
+    std::string branch;                            // lol/<name>
+    bool created = false;                          // false: an existing worktree was reused
+    std::vector<std::filesystem::path> copied_env; // gitignored .env* files copied in
+    std::optional<std::string> setup;              // the setup command run, if CLAUDE.md names one
+};
+
+// A name is a single path segment of [A-Za-z0-9._-], not starting with '.' or '-', ≤ 64 chars.
+[[nodiscard]] std::expected<void, Error> check_worktree_name(std::string_view name);
+
+// The setup command named in a CLAUDE.md "Commands" block: the first command line whose
+// command is a setup script (`bin/setup`, `./setup`, `script/setup`, `make setup`, …) or whose
+// trailing `# comment` says setup/install/bootstrap. nullopt when none.
+[[nodiscard]] std::optional<std::string> setup_command(std::string_view claude_md);
+
+// Creates (or reuses) the worktree for `name` in the repo at `repo_root`: `git worktree add
+// .claude/worktrees/<name> -b lol/<name>` (or onto the existing lol/<name> branch), keeps
+// `.claude/worktrees/` out of `git status` via .git/info/exclude, copies the main checkout's
+// gitignored top-level `.env*` files that the worktree lacks, then runs the setup command when
+// CLAUDE.md names one. A failed setup is an error: a worktree without its deps fails its first
+// gate for the wrong reason.
+[[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
+                                                             std::string_view name,
+                                                             const RunCommand& run);
+
+// Start-of-session maintenance (07-storage.md § Auto maintenance): removes every
+// `.claude/worktrees/*` that is clean and whose branch is done: its upstream is gone from the
+// remote (merged with --delete-branch), or it has commits and they are all on the default
+// branch. Then `git worktree prune`, and the merged `lol/*` branches it removed are deleted.
+// Returns the removed paths. Failures to inspect one worktree skip it (it is kept).
+[[nodiscard]] std::expected<std::vector<std::filesystem::path>, Error>
+prune_merged_worktrees(const std::filesystem::path& repo_root, const RunCommand& run);
+
+} // namespace lol::app

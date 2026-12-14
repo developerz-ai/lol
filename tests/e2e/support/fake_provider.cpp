@@ -1,0 +1,292 @@
+#include "fake_provider.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cstring>
+#include <format>
+#include <string_view>
+
+namespace lol::e2e {
+
+namespace {
+
+constexpr std::size_t kMaxRequest = 64U * 1024U * 1024U;
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+std::string_view trim(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::string_view reason(int status) {
+    switch (status) {
+    case 200:
+        return "OK";
+    case 400:
+        return "Bad Request";
+    case 401:
+        return "Unauthorized";
+    case 404:
+        return "Not Found";
+    case 429:
+        return "Too Many Requests";
+    case 500:
+        return "Internal Server Error";
+    default:
+        return "Status";
+    }
+}
+
+// Waits until `fd` is readable or the server stops; false when stopping.
+bool wait_readable(int fd, int wake_fd) {
+    std::array<pollfd, 2> fds{pollfd{.fd = fd, .events = POLLIN, .revents = 0},
+                              pollfd{.fd = wake_fd, .events = POLLIN, .revents = 0}};
+    while (true) {
+        const int r = ::poll(fds.data(), fds.size(), -1);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        return r > 0 && fds[1].revents == 0;
+    }
+}
+
+bool send_all(int fd, std::string_view bytes) {
+    while (!bytes.empty()) {
+        const auto n = ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        bytes.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return true;
+}
+
+// Parses the head of a request ("METHOD target HTTP/1.1\r\nName: value\r\n..."), lower-casing
+// header names. False when malformed.
+bool parse_head(std::string_view head, HttpRequest& req) {
+    const auto line_end = head.find("\r\n");
+    const auto request_line = head.substr(0, line_end);
+    const auto sp1 = request_line.find(' ');
+    const auto sp2 = request_line.rfind(' ');
+    if (sp1 == std::string_view::npos || sp2 == sp1) {
+        return false;
+    }
+    req.method = request_line.substr(0, sp1);
+    req.target = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    auto rest = line_end == std::string_view::npos ? std::string_view{} : head.substr(line_end + 2);
+    while (!rest.empty()) {
+        const auto eol = rest.find("\r\n");
+        const auto line = rest.substr(0, eol);
+        rest = eol == std::string_view::npos ? std::string_view{} : rest.substr(eol + 2);
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos) {
+            continue;
+        }
+        req.headers.emplace_back(lower(trim(line.substr(0, colon))),
+                                 std::string{trim(line.substr(colon + 1))});
+    }
+    return true;
+}
+
+} // namespace
+
+std::string HttpRequest::header(std::string_view name) const {
+    const auto key = lower(name);
+    for (const auto& [k, v] : headers) {
+        if (k == key) {
+            return v;
+        }
+    }
+    return {};
+}
+
+std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Responder responder) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return std::unexpected(std::format("socket: {}", std::strerror(errno)));
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    socklen_t len = sizeof addr;
+    // sockaddr_in → sockaddr is the documented BSD sockets idiom; no other way to call bind.
+    auto* const sa = reinterpret_cast<sockaddr*>(&addr); // NOLINT(*-reinterpret-cast)
+    if (::bind(fd, sa, sizeof addr) != 0 || ::listen(fd, 64) != 0 ||
+        ::getsockname(fd, sa, &len) != 0) {
+        const auto err = std::format("bind/listen 127.0.0.1:0: {}", std::strerror(errno));
+        ::close(fd);
+        return std::unexpected(err);
+    }
+    const int wake = ::eventfd(0, EFD_CLOEXEC);
+    if (wake < 0) {
+        const auto err = std::format("eventfd: {}", std::strerror(errno));
+        ::close(fd);
+        return std::unexpected(err);
+    }
+    return std::unique_ptr<FakeProvider>(
+        new FakeProvider(fd, wake, ntohs(addr.sin_port), std::move(responder)));
+}
+
+FakeProvider::FakeProvider(int listen_fd, int wake_fd, std::uint16_t port, Responder responder)
+    : listen_fd_(listen_fd)
+    , wake_fd_(wake_fd)
+    , port_(port)
+    , responder_(std::move(responder))
+    , acceptor_([this] { accept_loop(); }) {
+}
+
+FakeProvider::~FakeProvider() {
+    stopping_ = true;
+    const std::uint64_t one = 1;
+    if (::write(wake_fd_, &one, sizeof one) != sizeof one) {
+        // Every loop also checks stopping_ after its poll; shutdown below unblocks reads.
+        std::perror("e2e: fake provider wake");
+    }
+    acceptor_.join();
+    {
+        const std::lock_guard lock(mutex_);
+        for (const int fd : conns_) {
+            ::shutdown(fd, SHUT_RDWR);
+        }
+    }
+    for (auto& t : threads_) {
+        t.join();
+    }
+    for (const int fd : conns_) {
+        ::close(fd);
+    }
+    ::close(listen_fd_);
+    ::close(wake_fd_);
+}
+
+std::string FakeProvider::base_url() const {
+    return std::format("http://127.0.0.1:{}", port_);
+}
+
+std::vector<HttpRequest> FakeProvider::requests() const {
+    const std::lock_guard lock(mutex_);
+    return requests_;
+}
+
+void FakeProvider::accept_loop() {
+    while (!stopping_ && wait_readable(listen_fd_, wake_fd_)) {
+        const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        const std::lock_guard lock(mutex_);
+        conns_.push_back(fd);
+        threads_.emplace_back([this, fd] { serve(fd); });
+    }
+}
+
+void FakeProvider::serve(int fd) {
+    std::string buf;
+    std::array<char, 16384> chunk{};
+    while (!stopping_) {
+        // Head.
+        std::size_t head_end = std::string::npos;
+        while ((head_end = buf.find("\r\n\r\n")) == std::string::npos) {
+            if (buf.size() > kMaxRequest || !wait_readable(fd, wake_fd_)) {
+                return;
+            }
+            const auto n = ::recv(fd, chunk.data(), chunk.size(), 0);
+            if (n <= 0) {
+                return; // client closed the keep-alive connection
+            }
+            buf.append(chunk.data(), static_cast<std::size_t>(n));
+        }
+        HttpRequest req;
+        if (!parse_head(std::string_view{buf}.substr(0, head_end), req)) {
+            send_all(fd,
+                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        buf.erase(0, head_end + 4);
+        // Body: Content-Length only; lol's client never sends a chunked request body.
+        std::size_t length = 0;
+        const auto cl = req.header("content-length");
+        if (!cl.empty() &&
+            std::from_chars(cl.data(), cl.data() + cl.size(), length).ec != std::errc{}) {
+            return;
+        }
+        if (length > kMaxRequest) {
+            return;
+        }
+        while (buf.size() < length) {
+            if (!wait_readable(fd, wake_fd_)) {
+                return;
+            }
+            const auto n = ::recv(fd, chunk.data(), chunk.size(), 0);
+            if (n <= 0) {
+                return;
+            }
+            buf.append(chunk.data(), static_cast<std::size_t>(n));
+        }
+        req.body = buf.substr(0, length);
+        buf.erase(0, length);
+
+        HttpResponse res;
+        {
+            const std::lock_guard lock(mutex_);
+            requests_.push_back(req);
+            res = responder_(req);
+        }
+        const bool close = lower(req.header("connection")) == "close";
+        const auto head = std::format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: "
+                                      "{}\r\nCache-Control: no-cache\r\nConnection: {}\r\n\r\n",
+                                      res.status,
+                                      reason(res.status),
+                                      res.content_type,
+                                      res.body.size(),
+                                      close ? "close" : "keep-alive");
+        if (!send_all(fd, head)) {
+            return;
+        }
+        std::string_view body = res.body;
+        while (!body.empty()) {
+            auto cut = res.event_gap.count() > 0 ? body.find("\n\n") : std::string_view::npos;
+            cut = cut == std::string_view::npos ? body.size() : cut + 2;
+            if (!send_all(fd, body.substr(0, cut))) {
+                return;
+            }
+            body.remove_prefix(cut);
+            if (!body.empty()) {
+                pollfd wake{.fd = wake_fd_, .events = POLLIN, .revents = 0};
+                if (::poll(&wake, 1, static_cast<int>(res.event_gap.count())) != 0) {
+                    return; // stopping
+                }
+            }
+        }
+        if (close) {
+            return;
+        }
+    }
+}
+
+} // namespace lol::e2e
