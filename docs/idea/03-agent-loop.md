@@ -61,7 +61,7 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 - Tool error → returned to the model verbatim (exit code, stderr tail). It fixes and retries; lol never retries a tool by itself.
 - Provider error → retry with backoff on 429/5xx (respecting `retry-after`), then failover inside the role's model list ([02](02-providers-and-profiles.md)), then stop with the reason.
 - Malformed tool call → repaired when unambiguous (`"20"`→20, stringified JSON, tool-name aliases); else returned with the schema; 3 in a row → the role's next model.
-- Same tool call with the same args 5× → lol breaks the loop with a note: restate assumptions, change approach.
+- Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1).
 
 ## Limits
 The judge costs one small call per turn-end in `/feature`; that is the price of not stopping. A wrong "met" is possible; the gate run by the agent is the backstop, and the final report lists the commands so the user can rerun them.

@@ -75,7 +75,7 @@ The PR loop is where agents waste the most turns, polling and guessing. These to
 
 | Tool | Args | Result |
 |---|---|---|
-| `pr_status` | `{pr?: int}` (default: the current branch's PR) | one block: `verdict` (green · pending · failing · threads · unmergeable · stalled) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count · PR url |
+| `pr_status` | `{pr?: int}` (default: the current branch's PR) | one block: `verdict` (green · pending · failing · **infra** · threads · unmergeable · stalled; `infra` = every failed job recorded zero steps, i.e. never ran: lol re-runs only the failed jobs itself, once, no fix attempt; a GitHub annotation naming a billing/account lock → `blocked: billing` = a money stop) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count · PR url |
 | `pr_wait` | `{pr?: int}` | always background: returns `task_id`; wakes the agent once, with the new `pr_status`, when the verdict leaves `pending`. Stalled = no checks registered for 15 min, or pending > 2 h. The agent never polls |
 | `ci_logs` | `{pr?: int, run?: int, job?: string}` | for each failed job: the error lines (lines matching `error|failed|panic|assert|✗` ± 5 lines context, deduped), then the last 100 lines; full log saved to `tmp/lol/ci/<run>-<job>.log` + path |
 | `pr_threads` | `{pr?: int, all?: bool}` | unresolved review threads (all with `all`): `thread_id`, `path:line`, the diff hunk (≤ 15 lines), every comment (author, body), outdated flag. GraphQL, 100 per page, cursor-checked, deduped by id |
@@ -91,7 +91,7 @@ Rules: every call is one `gh api` (REST or GraphQL) batch, never one call per ch
 
 **Reminders channel**: things lol learns between steps (a file changed on disk, a background task finished, a queued user message arrived, an MCP server came online, context is at 75 %) are appended as `<lol-reminder>…</lol-reminder>` to the **next tool result's text** (or to the next user turn when no tool result is pending). Never a new system message, never a rewrite of earlier history: the cached prefix stays byte-stable.
 
-Tool-call repair before validation: names case-insensitive + aliases (`Bash|shell|run_shell_command→bash`, `Read|read_file|view→read`, `Edit|str_replace|replace→edit`, `Write|write_file→write`); args: stringified JSON → object, `"20"`→20, `"true"`→true, `null` → omitted. Unrepairable → error result with the schema.
+Tool-call repair before validation: names matched by alias, then case-, then separator-insensitive (`read_file`, `ReadFile`, `read-file` → `read`) when unambiguous; an unknown name returns `unknown tool <x>; available: …`. Alias table: (`Bash|shell|run_shell_command→bash`, `Read|read_file|view→read`, `Edit|str_replace|replace→edit`, `Write|write_file→write`); args: stringified JSON → object, `"20"`→20, `"true"`→true, `null` → omitted. Unrepairable → error result with the schema.
 
 ## 4. Done-when and the judge
 - `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → lol derives items with one `judge`-role call from the goal.

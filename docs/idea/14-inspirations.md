@@ -33,6 +33,11 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Log line anatomy `[model agent step time]` | ai-task-master (README § console stream) | [10](10-ui.md) |
 | Profiles switched like a version manager (`profile use`) | ai-task-master | [02](02-providers-and-profiles.md) `/model` |
 | One PR verdict (green/pending/failing/threads/unmergeable/stalled), failed-job logs to files, batch reply+resolve, merge only the verified head | developerz.ai `scripts/pr-watch.ts` | [15 § 3b](15-contracts.md) forge tools |
+| CI infra failures (zero-step jobs) re-run, not "fixed"; billing-lock annotation = stop with the reason | claude-task-master `github/ci_infra.py`, `ci_rerun.py` | [15 § 3b](15-contracts.md) |
+| Usage-limit notices are an account condition: park until reset, never burn retries or mark tasks done | claude-task-master `core/usage_limit.py` | [02](02-providers-and-profiles.md) § Fuel |
+| Session lock: `O_CREAT|O_EXCL` lock file with pid + start time (no check-then-write race, no PID-reuse ghost) | claude-task-master `core/session_lock.py` | [07](07-storage.md) |
+| Hide tool state via `.git/info/exclude`, not a committed `.gitignore` change | claude-task-master `core/git_exclude.py` | [09](09-hygiene.md) |
+| Graded doom-loop guard: reminder from the 3rd identical call, refusal at the 8th | ai-task-master `tool-guards.ts` | [03](03-agent-loop.md) |
 | GraphQL review-thread pagination with cursor and dedup guards; JSON parse errors that name the `gh` command | ai-task-master `src/github/review-threads.ts` | [15 § 3b](15-contracts.md) |
 
 ## Skipped

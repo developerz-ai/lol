@@ -28,6 +28,9 @@ heavy_slots(id, pid, host, repo, cmd, started_at)
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
 - Migrations: `PRAGMA user_version`, forward-only, run on open.
 
+## One process per session
+Resuming takes a lock: `~/.lol/locks/<session>.lock` created with `O_CREAT|O_EXCL`, holding pid + process start time. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. A lock whose pid is dead or whose start time doesn't match (PID reuse) is stale and taken over.
+
 ## Retention: latest 4
 - **Sessions: the latest 4 per repo** (per cwd outside a repo). Starting a 5th deletes the oldest's messages and snapshots. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.

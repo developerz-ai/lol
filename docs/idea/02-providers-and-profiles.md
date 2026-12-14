@@ -51,6 +51,7 @@ lol reads what each source exposes, no config:
 | multi-ai-router pool (`GET /v1/pools/<pool>/status`, when the key may read it) | accounts `ready` / `cooling_down` / `exhausted`, next `resetAt` | `pool 4/5 ready` |
 | OpenRouter (`GET /api/v1/key`) | `limit_remaining`, `limit_reset`; credits | `OR $41 left` |
 | Any provider's rate-limit headers (`anthropic-ratelimit-*`, `x-ratelimit-remaining-*`) | requests/tokens left in the window, reset time | `82% left` |
+- **Usage-limit notices count as fuel**: a subscription answering "session limit · resets 1pm" (or a 429 with a reset) is an account condition, not a task failure: no retry burn, no task marked done or failed; the account is treated as exhausted until the stated reset.
 - **Out of fuel is a pause, not a failure**: every account in the pool exhausted (or the credit limit hit) → lol first fails over inside the profile ([§ Mixing](#mixing-providers-in-one-run)); nothing left → the run parks with `⏸ pool exhausted · resumes 14:05`, sleeps until the earliest reset (no polling: one timer, plus the router's `/events` stream when available) and continues by itself.
 - Subscription pools are the sweet spot: 40 lols on one pool of subs cost a flat fee; the router rotates accounts, lol shows tokens (`2.4M tok · sub ≈ $9 API`) and the pool's state.
 

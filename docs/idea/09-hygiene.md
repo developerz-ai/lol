@@ -21,6 +21,9 @@ All guards are always on. There is no setting for them.
 - Keep the root lean: tool caches go under `tmp/` (`tmp/.bundle`, `tmp/.cache`), not dotdirs at root.
 - Leave docs true: a doc the change falsified is fixed in the same PR.
 
+## Invisible to git without touching your files
+On first use in a repo, lol adds `tmp/lol/` and `.claude/worktrees/` to `.git/info/exclude` (repo-local, never committed), so `git status`, `add -A` and stash never see lol's state, with no `.gitignore` diff in your repo. `/init` additionally writes them into `.gitignore` for teammates.
+
 ## `/init` adds
 `tmp/` and `.claude/worktrees/` to `.gitignore`; an `.editorconfig`; the `AGENTS.md -> CLAUDE.md` symlink.
 
