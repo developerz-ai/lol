@@ -9,7 +9,7 @@
 - `src/lol/agent/loop.{hpp,cpp}` — the turn loop: stream, parallel independent tool calls, queued user messages injected at tool boundaries, Esc cancellation, loop detector (same call ×5), 3-strikes note.
 - `src/lol/agent/judge.{hpp,cpp}` — evidence bundle + verdict (contracts § 4), progress tracking, stop rules.
 - `src/lol/agent/compact.{hpp,cpp}` — elision then summary (contracts § 11), goal + gaps re-injection.
-- `src/lol/agent/subagents.{hpp,cpp}` — `task` tool: roles → models (team), `files_owned` enforcement hook for edit/write + post-hoc bash diff check, width limit, follow-ups to live agents, per-agent arenas and usage.
+- `src/lol/agent/subagents.{hpp,cpp}` — `task` tool: roles → models (auto staff), `files_owned` enforcement inside edit/write + post-hoc bash diff check, width limit, follow-ups to live agents, per-agent arenas and usage.
 - `src/lol/agent/mailbox.{hpp,cpp}` — per-agent inbox (SPSC/MPSC queue on the agent's strand), `send` tool, delivery at tool boundaries via the reminder channel, `@agent` routing from the REPL, session log lines.
 - `src/lol/agent/staff.{hpp,cpp}` — `set_models` tool, NL resolution through config refs.
 - `src/lol/agent/commands.{hpp,cpp}` — `/feature`, `/planx`, `/init` (built-in prompts or repo overrides), housekeeping commands.
