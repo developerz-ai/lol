@@ -1,14 +1,61 @@
 #!/usr/bin/env bash
-# One-time setup: verify the toolchain lol builds with. M1 adds vcpkg bootstrap.
+# One-time setup: check the toolchain and bootstrap vcpkg at the baseline vcpkg.json pins.
+# vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
+#
+# Exit codes: 0 ready · 1 a tool is missing or too old (the message says which and how to fix it)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+vcpkg_root=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
+baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
+[[ -n $baseline ]] || { echo "bin/setup: vcpkg.json has no builtin-baseline" >&2; exit 1; }
+
 missing=()
-for tool in cmake ninja; do command -v "$tool" >/dev/null || missing+=("$tool"); done
-command -v g++ >/dev/null || command -v clang++ >/dev/null || missing+=("g++ (14+) or clang++ (19+)")
-if [ ${#missing[@]} -gt 0 ]; then
-  echo "bin/setup: missing ${missing[*]}" >&2
+for tool in cmake ninja git curl zip unzip tar pkg-config; do
+  command -v "$tool" >/dev/null || missing+=("$tool")
+done
+
+# version_ge <have> <want>: true when the dotted version have >= want.
+version_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1) == "$2" ]]; }
+
+if command -v cmake >/dev/null; then
+  have=$(cmake --version | sed -n 's/^cmake version \([0-9.]*\).*/\1/p')
+  version_ge "$have" 3.28 || missing+=("cmake >= 3.28 (have $have)")
+fi
+
+compiler_ok=0
+for cxx in "${CXX:-}" g++ clang++; do
+  [[ -n $cxx ]] && command -v "$cxx" >/dev/null || continue
+  # -dumpfullversion: gcc only; clang answers -dumpversion with its full version.
+  if "$cxx" --version | grep -q clang; then want=19; else want=14; fi
+  have=$("$cxx" -dumpfullversion 2>/dev/null || "$cxx" -dumpversion)
+  if version_ge "$have" "$want"; then compiler_ok=1; break; fi
+done
+[[ $compiler_ok -eq 1 ]] || missing+=("g++ 14+ or clang++ 19+ (set CXX to pick one)")
+
+if [[ ${#missing[@]} -gt 0 ]]; then
+  echo "bin/setup: missing: ${missing[*]}" >&2
+  echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2
   exit 1
 fi
+
+if [[ ! -d $vcpkg_root/.git ]]; then
+  echo "bin/setup: cloning vcpkg into $vcpkg_root" >&2
+  git clone --quiet --filter=blob:none https://github.com/microsoft/vcpkg "$vcpkg_root"
+fi
+# The manifest's builtin-baseline must be reachable in the vcpkg clone.
+if ! git -C "$vcpkg_root" cat-file -e "$baseline^{commit}" 2>/dev/null; then
+  git -C "$vcpkg_root" fetch --quiet origin
+fi
+if [[ ! -x $vcpkg_root/vcpkg ]]; then
+  "$vcpkg_root/bootstrap-vcpkg.sh" -disableMetrics >&2
+fi
+
 mkdir -p tmp/lol
-echo "bin/setup: ok — next: bin/check"
+for tool in ccache mold; do
+  command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
+done
+if [[ ${VCPKG_ROOT:-} != "$vcpkg_root" ]]; then
+  echo "bin/setup: add to your shell profile: export VCPKG_ROOT=$vcpkg_root" >&2
+fi
+echo "bin/setup: ok, next: bin/check"

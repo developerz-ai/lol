@@ -2,11 +2,14 @@ cmake_minimum_required(VERSION 3.28)
 
 project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
 
-# M0: no external dependencies yet. M1 adds the vcpkg manifest (vcpkg.json) and the
-# stack in docs/idea/12-architecture.md; docs/research/cpp-stack.md has the full CMake for it.
+# Sources and tests are globbed: a slice adds src/lol/<module>/*.cpp or tests/<name>_test.cpp and
+# never edits this file. Dependencies come only from the vcpkg manifest (vcpkg.json).
 
+# ---- options ----------------------------------------------------------------
 option(LOL_BUILD_TESTS "Build unit tests" ON)
 option(LOL_WERROR "Treat warnings as errors (CI)" OFF)
+option(LOL_USE_MOLD "Link with mold when it is installed (Linux dev builds)" OFF)
+option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
 set(LOL_VERSION_STRING "${PROJECT_VERSION}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
 
@@ -21,40 +24,133 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "In-source builds are not allowed; use a preset: cmake --preset debug")
 endif()
 
+# ccache when installed and no launcher was chosen.
+find_program(LOL_CCACHE ccache)
+if(LOL_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  set(CMAKE_CXX_COMPILER_LAUNCHER ${LOL_CCACHE})
+endif()
+
+# ---- dependencies (all from the vcpkg manifest) -------------------------------
+find_package(Boost 1.92 CONFIG REQUIRED
+  COMPONENTS asio beast json process regex container describe url)
+find_package(OpenSSL REQUIRED)
+find_package(SQLiteCpp CONFIG REQUIRED)
+find_package(CLI11 CONFIG REQUIRED)
+find_package(fmt CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
+find_package(tomlplusplus CONFIG REQUIRED)
+find_package(md4c CONFIG REQUIRED)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(mimalloc CONFIG REQUIRED)
+endif()
+
+# isocline is not in the vcpkg registry: vcpkg-ports/isocline is an overlay port pinned by SHA512.
+find_package(isocline CONFIG REQUIRED)
+
+# ---- shared compile settings ----------------------------------------------------
 add_library(lol_options INTERFACE)
 target_compile_options(lol_options INTERFACE
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
   -Wnon-virtual-dtor -Wold-style-cast -Wcast-align -Woverloaded-virtual
-  -Wnull-dereference -Wimplicit-fallthrough -fno-omit-frame-pointer
+  -Wnull-dereference -Wdouble-promotion -Wimplicit-fallthrough -fno-omit-frame-pointer
   $<$<CXX_COMPILER_ID:GNU>:-Wduplicated-cond -Wlogical-op -Wuseless-cast>
   $<$<BOOL:${LOL_WERROR}>:-Werror>)
 target_compile_definitions(lol_options INTERFACE
+  BOOST_ASIO_NO_DEPRECATED
+  BOOST_ASIO_SEPARATE_COMPILATION # Asio/Beast implementation compiled once, in src/boost_impl.cpp
+  BOOST_BEAST_SEPARATE_COMPILATION
+  BOOST_BEAST_USE_STD_STRING_VIEW
   $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
+
 if(LOL_SANITIZE)
   target_compile_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE} -fno-sanitize-recover=all)
   target_link_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE})
 endif()
 
+if(LOL_USE_MOLD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_program(LOL_MOLD mold)
+  if(LOL_MOLD)
+    # CMake >= 3.29 could use CMAKE_LINKER_TYPE=MOLD; this works on 3.28 too.
+    target_link_options(lol_options INTERFACE -fuse-ld=mold)
+  else()
+    message(STATUS "lol: mold not found, linking with the default linker")
+  endif()
+endif()
+
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_compile_options(lol_options INTERFACE -ffunction-sections -fdata-sections)
+endif()
+
+# ---- generated sources ------------------------------------------------------------
 configure_file(cmake/version.hpp.in ${CMAKE_BINARY_DIR}/generated/lol/version.hpp @ONLY)
+include(cmake/embed.cmake)
+lol_embed(lol_embedded_sources
+  ROOT ${CMAKE_SOURCE_DIR}
+  RECURSE prompts/*.md
+  GLOBS skills/*/SKILL.md
+  OUTPUT_DIR ${CMAKE_BINARY_DIR}/generated/lol)
 
-add_library(lol_core STATIC src/lol/cli.cpp)
+# ---- core library (everything testable lives here) ----------------------------------
+file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol/*.cpp)
+add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedded_sources})
 target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(lol_core PUBLIC lol_options)
+target_link_libraries(lol_core
+  PUBLIC lol_options
+         Boost::asio Boost::beast Boost::json Boost::process Boost::regex
+         Boost::container Boost::describe Boost::url
+         OpenSSL::SSL OpenSSL::Crypto
+         SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c
+         CLI11::CLI11 isocline::isocline)
 
+# ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+# mimalloc replaces malloc; sanitizers need their own allocator, so it is release-path only.
+if(TARGET mimalloc-static AND NOT LOL_SANITIZE)
+  target_link_libraries(lol PRIVATE mimalloc-static)
+endif()
+
+if(LOL_FULLY_STATIC)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "LOL_FULLY_STATIC is Linux/musl only")
+  endif()
+  target_link_options(lol PRIVATE -static)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(lol PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_link_options(lol PRIVATE -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
 endif()
 
 include(GNUInstallDirs)
 install(TARGETS lol RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# ---- tests --------------------------------------------------------------------------
+# Every tests/*_test.cpp goes into one Catch2 binary; each TEST_CASE is its own ctest entry.
+# Catch2 tags become ctest labels: tag a test [slow], [concurrency] or [e2e] and the inner loop
+# skips it with `ctest -LE "slow|e2e"`.
 if(LOL_BUILD_TESTS)
   enable_testing()
-  add_executable(lol_tests tests/cli_test.cpp)
-  target_link_libraries(lol_tests PRIVATE lol_core)
-  add_test(NAME cli COMMAND lol_tests)
+  find_package(Catch2 3 CONFIG REQUIRED)
+  include(Catch)
+  file(GLOB LOL_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*_test.cpp)
+  add_executable(lol_tests ${LOL_TEST_SOURCES})
+  target_include_directories(lol_tests PRIVATE tests)
+  target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)
+  target_compile_definitions(lol_tests PRIVATE LOL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  catch_discover_tests(lol_tests DISCOVERY_MODE PRE_TEST ADD_TAGS_AS_LABELS
+    PROPERTIES TIMEOUT 120)
+
+  # embed.cmake refuses a file that would break out of its raw string literal.
+  add_test(NAME embed_rejects_delimiter
+    COMMAND ${CMAKE_COMMAND} -DLOL_EMBED_ROOT=${CMAKE_SOURCE_DIR}/tests/fixtures/embed
+            -DLOL_EMBED_FILES=delimiter.md -DLOL_EMBED_OUT=${CMAKE_BINARY_DIR}/embed_reject
+            -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake)
+  set_tests_properties(embed_rejects_delimiter PROPERTIES
+    PASS_REGULAR_EXPRESSION "contains the raw-string delimiter" LABELS embed)
+
+  # The binary itself, end to end.
   add_test(NAME version_flag COMMAND lol -v)
   set_tests_properties(version_flag PROPERTIES PASS_REGULAR_EXPRESSION "^lol ${LOL_VERSION_STRING}")
   add_test(NAME unknown_flag_fails COMMAND lol --nope)

@@ -1,0 +1,11 @@
+{
+  "name": "isocline",
+  "version-date": "2026-04-23",
+  "description": "Portable readline alternative: history, completion, multiline editing, no dependencies",
+  "homepage": "https://github.com/daanx/isocline",
+  "license": "MIT",
+  "dependencies": [
+    { "name": "vcpkg-cmake", "host": true },
+    { "name": "vcpkg-cmake-config", "host": true }
+  ]
+}

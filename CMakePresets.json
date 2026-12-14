@@ -7,19 +7,70 @@
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" }
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed",
+        "VCPKG_INSTALL_OPTIONS": "--no-print-usage",
+        "VCPKG_MANIFEST_FEATURES": "tests"
+      }
     },
-    { "name": "debug", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
-    { "name": "release", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON" } },
-    { "name": "asan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "address,undefined", "LOL_WERROR": "ON" } }
+    {
+      "name": "debug",
+      "displayName": "Debug: fast iteration, mold when installed",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOL_USE_MOLD": "ON" }
+    },
+    {
+      "name": "release",
+      "displayName": "Release: -O2 + LTO, host libc",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON" }
+    },
+    {
+      "name": "asan",
+      "displayName": "ASan + UBSan (+ LSan), -Werror: the gate",
+      "inherits": "debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "address,undefined", "LOL_WERROR": "ON" }
+    },
+    {
+      "name": "tsan",
+      "displayName": "TSan: strand and subagent races",
+      "inherits": "debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "thread", "LOL_WERROR": "ON" }
+    },
+    {
+      "name": "dist-linux",
+      "displayName": "Distribution: fully static musl (run inside Alpine)",
+      "inherits": "release",
+      "cacheVariables": { "LOL_FULLY_STATIC": "ON", "LOL_BUILD_TESTS": "OFF", "VCPKG_MANIFEST_FEATURES": "" }
+    }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
-    { "name": "asan", "configurePreset": "asan" }
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "dist-linux", "configurePreset": "dist-linux" }
   ],
   "testPresets": [
-    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
-    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } }
+    { "name": "base", "hidden": true, "output": { "outputOnFailure": true }, "execution": { "jobs": 4, "timeout": 120 } },
+    { "name": "debug", "inherits": "base", "configurePreset": "debug" },
+    { "name": "release", "inherits": "base", "configurePreset": "release" },
+    {
+      "name": "asan",
+      "inherits": "base",
+      "configurePreset": "asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "environment": { "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1" }
+    }
   ]
 }

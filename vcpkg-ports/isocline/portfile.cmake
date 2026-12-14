@@ -1,0 +1,20 @@
+# isocline is not in the vcpkg registry. Pinned to a commit and its archive's SHA512; the build
+# uses our CMakeLists.txt (one static lib, no tests or shared lib) and exports isocline::isocline.
+vcpkg_check_linkage(ONLY_STATIC_LIBRARY)
+
+vcpkg_from_github(
+    OUT_SOURCE_PATH SOURCE_PATH
+    REPO daanx/isocline
+    REF 8d6dc1ef95b1b46711e66eb23d39d4467a0fcdac
+    SHA512 cd53f4d20c0f887eb09ccb199784817345deb439e4fa5c398cb2d7587e04f68f5eddaeacf3ff80a46fa9a95af519ef89fb43030f57ba07259352f8423ec2ffcb
+    HEAD_REF main
+)
+
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.txt" DESTINATION "${SOURCE_PATH}/lol-port")
+
+vcpkg_cmake_configure(SOURCE_PATH "${SOURCE_PATH}/lol-port")
+vcpkg_cmake_install()
+vcpkg_cmake_config_fixup(PACKAGE_NAME isocline CONFIG_PATH share/isocline)
+
+file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/include" "${CURRENT_PACKAGES_DIR}/debug/share")
+vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE")
