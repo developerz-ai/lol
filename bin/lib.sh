@@ -21,13 +21,13 @@ need_vcpkg() {
     fi
 }
 
-# cxx_ok <compiler>: true when it is GCC 14+ or Clang 19+ (C++23 <print>, <expected>, <generator>).
+# cxx_ok <compiler>: true when it compiles the C++23 library lol needs. A version check is not
+# enough: Clang 19 on top of GCC 13's libstdc++ has no <print>.
 cxx_ok() {
-    local cxx=$1 want=14 have
-    command -v "$cxx" >/dev/null || return 1
-    "$cxx" --version 2>/dev/null | grep -q clang && want=19
-    have=$("$cxx" -dumpfullversion 2>/dev/null || "$cxx" -dumpversion 2>/dev/null) || return 1
-    [[ ${have%%.*} =~ ^[0-9]+$ ]] && ((${have%%.*} >= want))
+    command -v "$1" >/dev/null || return 1
+    printf '%s\n' '#include <expected>' '#include <generator>' '#include <print>' \
+        'int main() { std::println("{}", std::expected<int, int>{1}.value()); }' |
+        "$1" -std=c++23 -x c++ -fsyntax-only - 2>/dev/null
 }
 
 # pick_cxx: keep a capable $CXX, else export the first capable compiler on PATH as CXX (and its
@@ -61,11 +61,16 @@ need_cxx() {
     fi
 }
 
-# step <name> <command>...: run it; on failure name the step and exit 1.
+# step <name> <command>...: run it; on failure name the step and exit 1, or pass 75 through
+# (the step could not grade: a precondition is missing).
 step() {
-    local name=$1
+    local name=$1 status=0
     shift
-    if ! "$@"; then
+    "$@" || status=$?
+    if [[ $status -eq 75 ]]; then
+        echo "$lol_script: $name refused to grade (a precondition is missing)" >&2
+        exit 75
+    elif [[ $status -ne 0 ]]; then
         echo "$lol_script: $name is red" >&2
         exit 1
     fi

@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
         --preset) preset=${2:?--preset needs a name}; shift 2 ;;
         --all) scope=all; shift ;;
         -*) echo "bin/tidy: unknown option $1" >&2; exit 2 ;;
-        *) files+=("$1"); shift ;;
+        *) files+=("$(realpath -m --relative-to=. -- "$1")"); shift ;;
     esac
 done
 
@@ -52,10 +52,11 @@ if [[ ${#files[@]} -eq 0 ]]; then
             scope=all
         else
             mapfile -t changed < <({
-                git diff --name-only --diff-filter=d "$base" -- src tests
+                git diff --name-only --diff-filter=d "$base" -- src tests .clang-tidy
                 git ls-files --others --exclude-standard -- src tests
             } | sort -u)
-            if printf '%s\n' "${changed[@]}" | grep -qE '\.hpp$'; then
+            # A header or the rules themselves reach every translation unit.
+            if printf '%s\n' "${changed[@]}" | grep -qE '\.hpp$|^\.clang-tidy$'; then
                 scope=all
             else
                 mapfile -t files < <(printf '%s\n' "${changed[@]}" | grep -E '\.cpp$' | grep -vxF src/boost_impl.cpp || true)
@@ -73,7 +74,13 @@ fi
 # run-clang-tidy takes regexes over the database's absolute paths: anchor each file exactly.
 root=$(pwd)
 regexes=()
-for f in "${files[@]}"; do regexes+=("^$(sed 's/[.[\*^$()+?{|]/\\&/g' <<< "$root/$f")\$"); done
+for f in "${files[@]}"; do
+    if ! grep -qF "\"$root/$f\"" "$db/compile_commands.json"; then
+        echo "bin/tidy: $f is not in $db/compile_commands.json, so clang-tidy cannot check it" >&2
+        exit 2
+    fi
+    regexes+=("^$(sed 's/[.[\*^$()+?{|]/\\&/g' <<< "$root/$f")\$")
+done
 echo "bin/tidy: ${#files[@]} file(s), $preset database" >&2
 # GCC-only warning flags in a GCC database are unknown to clang: not a finding.
 "$runner" -quiet -p "$db" -j "${LOL_JOBS:-4}" -extra-arg=-Wno-unknown-warning-option "${regexes[@]}"

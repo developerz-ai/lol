@@ -63,8 +63,9 @@ scan() {
                   if (index(public, " " r " ") == 0) print path ": private repository"
               }' || true
         grep -oHIE "$email_re" -- "$@" | EMAIL_OK=$email_ok_re awk -F: '$2 !~ ENVIRON["EMAIL_OK"] { print $1 ": email address" }' || true
-        grep -lIE -- "$key_re" "$@" | sed 's/$/: private key/' || true
-        grep -lIE -- "$token_re" "$@" | sed 's/$/: secret token/' || true
+        # -a: a binary fixture can carry a credential too.
+        grep -laE -- "$key_re" "$@" | sed 's/$/: private key/' || true
+        grep -laE -- "$token_re" "$@" | sed 's/$/: secret token/' || true
         if [[ -s $words_file ]]; then
             grep -lIiF -f "$words_file" -- "$@" | sed 's/$/: private word/' || true
         fi
@@ -105,6 +106,7 @@ if [[ ${1:-} == --self-test ]]; then
     expect 'private key' "-----${b} OPENSSH PRIVATE KEY-----"
     expect 'secret token' "key = \"sk-ant-""api03-$(printf 'a%.0s' {1..30})\""
     expect 'secret token' "token: ghp_$(printf 'A%.0s' {1..36})"
+    expect 'secret token' "$(printf 'bin\001\002ary ')ghp_$(printf 'B%.0s' {1..36})" "fixtures/blob.bin"
     expect '' "export OPENAI_API_KEY=sk-..."
     expect 'private word' "# runs on QUIMTEL"
     expect '' "zorblax-io and quim"
@@ -133,7 +135,12 @@ fi
 mapfile -d '' files < <(git -C "$repo_root" ls-files -z)
 # Deleted but not yet staged files are still listed; scan what is on disk.
 present=()
-for path in "${files[@]}"; do [[ -f $repo_root/$path ]] && present+=("$path"); done
+for path in "${files[@]}"; do
+    [[ -f $repo_root/$path ]] || continue
+    # The rule greps cannot tell "unreadable" from "no match", so an unreadable file fails here.
+    [[ -r $repo_root/$path ]] || { echo "check-public-tree: $path is unreadable, so it cannot be scanned" >&2; exit 1; }
+    present+=("$path")
+done
 grep -qxF "$self" <<< "$(printf '%s\n' "${present[@]}")" || { echo 'check-public-tree: the scan does not see this file, so its root is wrong' >&2; exit 1; }
 findings=$(scan "$repo_root" "$words_file" "${present[@]}")
 if [[ -s $words_file ]]; then words="$(wc -l < "$words_file" | tr -d ' ') private words"; else words='no private words (PUBLIC_TREE_PRIVATE_WORDS unset)'; fi

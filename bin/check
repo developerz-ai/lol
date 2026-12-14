@@ -33,7 +33,7 @@ if [[ $# -gt 0 ]]; then
     cpp=()
     modules=()
     for path in "$@"; do
-        path=${path#./}
+        path=$(realpath -m --relative-to=. -- "$path")
         case $path in
             *.cpp | *.hpp) [[ -f $path ]] && cpp+=("$path") ;;
         esac
@@ -46,9 +46,18 @@ if [[ $# -gt 0 ]]; then
     fi
     [[ -f build/debug/build.ninja ]] || step "debug configure" cmake --preset debug --log-level=WARNING
     step "debug build" cmake --build --preset debug
-    mapfile -t tidy < <(printf '%s\n' "${cpp[@]}" | grep -E '\.cpp$' | grep -vxF src/boost_impl.cpp || true)
-    if [[ ${#tidy[@]} -gt 0 ]]; then
-        step clang-tidy bin/tidy --preset debug "${tidy[@]}"
+    if printf '%s\n' "${cpp[@]}" | grep -qE '\.hpp$'; then
+        step clang-tidy bin/tidy --preset debug --all # a header reaches every translation unit
+    else
+        # Only translation units the debug build compiles (the sanitizer canaries are not in it).
+        tidy=()
+        for f in "${cpp[@]}"; do
+            [[ $f == src/boost_impl.cpp ]] && continue
+            if grep -qF "\"$PWD/$f\"" build/debug/compile_commands.json; then tidy+=("$f"); else echo "bin/check: $f is not in the debug build, not linted here" >&2; fi
+        done
+        if [[ ${#tidy[@]} -gt 0 ]]; then
+            step clang-tidy bin/tidy --preset debug "${tidy[@]}"
+        fi
     fi
     if [[ ${#modules[@]} -gt 0 ]]; then
         labels=$(printf '%s\n' "${modules[@]}" | sort -u | paste -sd '|')

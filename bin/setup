@@ -2,14 +2,15 @@
 # One-time setup: check the toolchain and bootstrap vcpkg at the baseline vcpkg.json pins.
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
 #
-# Exit codes: 0 ready · 1 a tool is missing or too old (the message says which and how to fix it)
+# Exit codes: 0 ready · 75 a tool is missing or too old (the message says which and how to fix it)
+#             · other: vcpkg could not be cloned or bootstrapped
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 vcpkg_root=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
 shell_vcpkg_root=${VCPKG_ROOT:-}
 baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
-[[ -n $baseline ]] || { echo "bin/setup: vcpkg.json has no builtin-baseline" >&2; exit 1; }
+[[ -n $baseline ]] || { echo "bin/setup: vcpkg.json has no builtin-baseline" >&2; exit 75; }
 
 missing=()
 for tool in cmake ninja git curl zip unzip tar pkg-config; do
@@ -29,7 +30,7 @@ pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "bin/setup: missing: ${missing[*]}" >&2
   echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2
-  exit 1
+  exit 75
 fi
 
 if [[ ! -d $vcpkg_root/.git ]]; then

@@ -163,6 +163,12 @@ if(LOL_BUILD_TESTS)
     set_tests_properties(canary_leak_fails PROPERTIES LABELS canary
       ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0"
       PASS_REGULAR_EXPRESSION "LeakSanitizer: detected memory leaks")
+    add_executable(lol_canary_overflow tests/canary/overflow.cpp)
+    target_link_libraries(lol_canary_overflow PRIVATE lol_options)
+    add_test(NAME canary_overflow_fails COMMAND lol_canary_overflow)
+    set_tests_properties(canary_overflow_fails PROPERTIES LABELS canary
+      ENVIRONMENT "ASAN_OPTIONS=abort_on_error=0"
+      PASS_REGULAR_EXPRESSION "AddressSanitizer: heap-buffer-overflow")
   endif()
   if(LOL_SANITIZE MATCHES "undefined")
     add_executable(lol_canary_ub tests/canary/ub.cpp)
