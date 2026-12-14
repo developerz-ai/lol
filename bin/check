@@ -46,6 +46,10 @@ if [[ $# -gt 0 ]]; then
     fi
     [[ -f build/debug/build.ninja ]] || step "debug configure" cmake --preset debug --log-level=WARNING
     step "debug build" cmake --build --preset debug
+    if [[ ! -r build/debug/compile_commands.json ]]; then
+        echo "bin/check: no build/debug/compile_commands.json, so nothing can be linted: reconfigure the debug preset" >&2
+        exit 75
+    fi
     if printf '%s\n' "${cpp[@]}" | grep -qE '\.hpp$'; then
         step clang-tidy bin/tidy --preset debug --all # a header reaches every translation unit
     else

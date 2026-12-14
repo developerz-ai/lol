@@ -164,9 +164,7 @@ if(LOL_BUILD_TESTS)
       ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0"
       PASS_REGULAR_EXPRESSION "LeakSanitizer: detected memory leaks")
     add_executable(lol_canary_overflow tests/canary/overflow.cpp)
-    # ASan alone: with UBSan, GCC's object-size check would catch the read first and abort.
-    target_compile_options(lol_canary_overflow PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-    target_link_options(lol_canary_overflow PRIVATE -fsanitize=address)
+    target_link_libraries(lol_canary_overflow PRIVATE lol_options)
     add_test(NAME canary_overflow_fails COMMAND lol_canary_overflow)
     set_tests_properties(canary_overflow_fails PROPERTIES LABELS canary
       ENVIRONMENT "ASAN_OPTIONS=abort_on_error=0"
