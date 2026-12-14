@@ -6,7 +6,7 @@
 - `src/lol/store/db.{hpp,cpp}` — SQLiteCpp wrapper: open `~/.lol/lol.db` with the pragmas in `docs/idea/16-systems-tricks.md` § SQLite; migrations by `PRAGMA user_version` (forward-only, each a function); single writer strand; prepared-statement cache.
 - `src/lol/store/sessions.{hpp,cpp}` — sessions/messages CRUD (`content_json` = contracts § 1 message), latest-4 retention + `usage_daily` rollup (`docs/idea/07-storage.md`).
 - `src/lol/store/usage.{hpp,cpp}` — usage rows, per-session/subagent sums for the status line.
-- `src/lol/store/kv.{hpp,cpp}`, `catalog.{hpp,cpp}`, `heavy.{hpp,cpp}` (ledger + dead-pid sweep, contracts § 8), `runs.{hpp,cpp}` (run queue).
+- `src/lol/store/kv.{hpp,cpp}`, `catalog.{hpp,cpp}`, `heavy.{hpp,cpp}` (ledger + dead-pid sweep, contracts § 8), `runs.{hpp,cpp}` (run queue + `runs_live` heartbeat rows).
 - `src/lol/store/maintenance.{hpp,cpp}` — the daily jobs table in `07` (sessions, db, logs, scratch, snapshots, worktrees, heavy, catalog stamp).
 - `src/lol/store/snapshots.{hpp,cpp}` — private git object store for `/undo` (contracts § 12), shelling out to `git`.
 

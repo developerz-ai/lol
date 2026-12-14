@@ -77,7 +77,13 @@ Keys are scrubbed from every log, the session DB and anything lol prints. Detail
 ```
 feature: rate limits │ duo kimi+glm │ 214k tok (subs 52k) │ $0.84 │ ETA ~6 min │ PRs 1/2 │ 3/5 done │ main
 ```
-Total tokens, subagent tokens, cost, ETA, PRs, progress: the two-second glance ([10-ui](docs/idea/10-ui.md)).
+Total tokens, subagent tokens, cost, ETA, PRs, progress: the two-second glance ([10-ui](docs/idea/10-ui.md)). Every ~10 minutes a progress pulse says what's done, what's running, and the updated ETA.
+
+### Many boxes, many lols
+```
+lol ps -f      # every run on every box (over ssh): repo, goal, state, ETA, PRs, tokens
+```
+Plus push notifications when a run is done, blocked or merged ([18-fleet](docs/idea/18-fleet.md)).
 
 ## Design
 | | |

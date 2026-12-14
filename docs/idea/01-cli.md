@@ -12,6 +12,8 @@ lol -r [id]                 resume one of the latest 4 sessions here (picker whe
 lol -m <ref>                model for this run: alias | profile/provider/model  (see 02)
 lol -w <name>               run in worktree .claude/worktrees/<name> (created on demand, see 06)
 lol --json                  with -p: stream events as JSON lines (for scripts / CI)
+lol ps [-a] [-f | --hosts h1,h2]   runs on this box (or every box over ssh): goal, state, ETA, PRs, tokens (see 18)
+lol usage [-f]              tokens + cost per profile/provider/model (this box or the fleet)
 lol models [profile]        list models each provider serves (GET /v1/models, cached 1 h)
 lol update                  self-update from GitHub Releases (sha256-checked, atomic rename)
 lol -v | --version          version + commit + build date

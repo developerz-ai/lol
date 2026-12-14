@@ -22,6 +22,7 @@ catalog    (profile, provider, model_id, context, fetched_at)
 kv         (key, value)                 -- default_model, last_session:<repo>, update_check_at
 heavy_slots(id, pid, host, repo, cmd, started_at)
 runs       (id, cwd, prompt, model, status, report, created_at, started_at, finished_at)
+runs_live  (pid, session_id, repo, goal, state, eta_s, prs_merged, prs_planned, tokens, tokens_subs, cost_usd, pulse, blocked_reason, updated_at)
 ```
 - Messages are written as they stream (a crash loses at most one partial chunk). `lol -c` resumes from the DB.
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.

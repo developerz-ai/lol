@@ -9,6 +9,8 @@
 - `src/lol/app/worktree.{hpp,cpp}` — `-w`: create under `.claude/worktrees/<name>` on branch `lol/<name>`, copy gitignored `.env*`, run setup if CLAUDE.md names one.
 - `src/lol/app/queue.{hpp,cpp}` — `--queue` and `-q`; drain with `[queue] max_runs`.
 - `src/lol/app/models.cpp` — `lol models`.
+- `src/lol/app/fleet.{hpp,cpp}` — `lol ps`, `lol ps --hosts/-f` (parallel `ssh … lol ps --json`), `lol usage [-f]`, `runs_live` heartbeat ([18](../../../../../idea/18-fleet.md)).
+- `src/lol/app/notify.{hpp,cpp}` — `[notify]` events (done, blocked, pr_merged, died) to ntfy / Slack / Discord / Telegram URLs.
 - `src/lol/app/startup.{hpp,cpp}` — background start tasks: pre-warm, MCP, catalog, maintenance, update check; signal handling; ordered shutdown (`16` § Startup).
 - `tests/e2e/` — fake-provider end-to-end runs of the real binary (provider = local test server replaying fixtures).
 
