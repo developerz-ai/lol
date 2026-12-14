@@ -44,6 +44,16 @@ Ties → the default profile, then the newest version. The resolution is shown i
 ## Mixing providers in one run
 Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" sets the workers; the orchestrator stays your `/model`. A 429/402/5xx before any output → retry, then the same model on another provider that serves it, then the role's auto pick. Never across profiles: a work key never spends a personal account.
 
+## Fuel: how much is left
+lol reads what each source exposes, no config:
+| Source | Reading | Shown as |
+|---|---|---|
+| multi-ai-router pool (`GET /v1/pools/<pool>/status`, when the key may read it) | accounts `ready` / `cooling_down` / `exhausted`, next `resetAt` | `pool 4/5 ready` |
+| OpenRouter (`GET /api/v1/key`) | `limit_remaining`, `limit_reset`; credits | `OR $41 left` |
+| Any provider's rate-limit headers (`anthropic-ratelimit-*`, `x-ratelimit-remaining-*`) | requests/tokens left in the window, reset time | `82% left` |
+- **Out of fuel is a pause, not a failure**: every account in the pool exhausted (or the credit limit hit) → lol first fails over inside the profile ([§ Mixing](#mixing-providers-in-one-run)); nothing left → the run parks with `⏸ pool exhausted · resumes 14:05`, sleeps until the earliest reset (no polling: one timer, plus the router's `/events` stream when available) and continues by itself.
+- Subscription pools are the sweet spot: 40 lols on one pool of subs cost a flat fee; the router rotates accounts, lol shows tokens (`2.4M tok · sub ≈ $9 API`) and the pool's state.
+
 ## Wire layer
 - One streaming client, three formats, one internal message model ([15 § 1–2](15-contracts.md)).
 - Prompt caching where the format supports it.
