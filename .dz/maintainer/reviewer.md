@@ -1,0 +1,76 @@
+# Reviewer instructions — developerz-ai/lol
+
+> Read by the developerz.ai reviewer at EVERY review of this repository, at the base branch
+> tip, as this repo's own layer of the reviewer's prompt. It refines the platform rules (a
+> finding is cited or withheld) and never overrides them. `CLAUDE.md` is the source of truth;
+> `docs/idea/` is the spec. Keep this file under 12,000 characters — past that it is cut.
+
+## Stack
+
+lol is a coding agent CLI: one static C++23 binary, Linux first (`docs/decisions/005-linux-first.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, CLI11, fmt, spdlog, toml++, md4c, mimalloc, Catch2 v3; isocline vendored under `third_party/`. Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
+
+The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change that does not pass it is not proven, whatever its description says.
+
+## What to reject
+
+**Spec drift (`CLAUDE.md` § Rules)**
+- Behaviour that differs from `docs/idea/` without the doc changed in the same PR. The doc wins.
+- A new command, flag or concept without a decision record in `docs/decisions/`. Five commands only (`/planx`, `/feature`, `/init`, `/resume`, `/model`).
+- Docs, README or prompts describing unbuilt behaviour as existing.
+
+**Yolo only (decision 002)**
+- Any permission system, approval prompt, allow/deny list, ask-user tool, hook mechanism, settings UI, prompt-injection filter or "safe mode". The only brakes are the hygiene guards (`docs/idea/09-hygiene.md`) and the one stop: spending money.
+- A mid-run question to the user, or a code path where a run can stall waiting on a human (the only exception: `/planx` up-front picks, bounded by a timeout, never in `-p`).
+
+**Resource lifetimes (RAII everything)**
+- A process, fd, pipe, temp file or dir, SQLite transaction, worktree, heavy slot, terminal mode or cancellation registration not owned by an object that releases it in its destructor. A bare `close()`, `free()`, `delete`, `kill()` or `rollback` in business code is a finding.
+- A child process that survives its owner (no process-group kill in the destructor, no `PR_SET_PDEATHSIG` where the spec asks for it).
+- A temp dir in a test that is not removed by a destructor.
+
+**Errors (`std::expected` for failure)**
+- A fallible function on a hot path that throws instead of returning `std::expected<T, Error>`. Exceptions are allowed only at boundaries (config parse, startup) and must be caught there.
+- A swallowed error: an ignored `std::expected`, a `catch (...) {}`, a fallback value that hides an I/O failure, a `[[nodiscard]]` result discarded without a reason in a comment.
+- A network or process call with no timeout and no cancellation path.
+
+**Memory and speed (`docs/idea/12-architecture.md` § Memory and speed)**
+- Per-turn allocations (SSE chunks, deltas, tool-call JSON) not going through the turn's `std::pmr` / Boost.JSON monotonic resource where the spec says arena.
+- Unbounded buffers: tool output held whole in RAM instead of capped and streamed to `tmp/lol/`.
+- Heavy Boost headers in a public header where a forward declaration or pimpl does the job; Asio/Beast implementation compiled anywhere but `src/boost_impl.cpp`.
+- `std::flat_map` (needs GCC 15): use `boost::container::flat_map`.
+
+**Layering**
+- A dependency against the rule `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config`. Nothing below `agent` includes a `ui` header.
+- Logging to stdout/stderr from REPL code paths: it corrupts the status line. Logs go to `~/.lol/logs/` via spdlog.
+- Writing a `.lol/` directory into a repo. Project state is `.claude/`, scratch is `tmp/lol/` (decision 004).
+- A dependency added outside `vcpkg.json`, or a FetchContent/CPM download.
+
+**Tests**
+- Behaviour change without a test in `tests/<module>_test.cpp`; the failure case comes first.
+- A test that is not hermetic: real network (only a local server on `127.0.0.1:0`), a real provider or key, the user's home dir, wall-clock sleeps used as synchronisation, global state left behind.
+- A slow, concurrent or end-to-end test without its ctest label (`slow`, `concurrency`, `e2e`).
+- A loosened warning, a disabled clang-tidy check, a sanitizer suppression or a weakened assertion used to get green: fix the cause.
+
+**Public tree**
+- Any private repo, client, person, host, email, key or home-directory path in a tracked file. This repo is public.
+- A secret value anywhere, including test fixtures that look real.
+
+**Prompts and skills (`prompts/`, `skills/`)**
+- Provider-specific wording in a prompt meant for every provider; a rule without its why.
+
+## Gates that matter
+
+- `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when `bin/check` is red on either compiler. A docs-only change skips the build legs and `check` passes.
+- `bin/check` locally, exit 0. Its header lists the steps.
+- Sanitizer and `-Werror` builds are the proof for memory and UB claims; a PR that says "leak-free" without them is not proven.
+
+## Never flag
+
+- The absence of a permission, confirmation or sandbox layer: by design (decision 002).
+- Linux-only APIs (`inotify`, `PR_SET_PDEATHSIG`, `close_range`, `/proc`, `malloc_trim`) used behind a small wrapper: Linux first by decision.
+- Exceptions thrown and caught at a boundary (config parse, startup, `main`).
+- `-static-libstdc++`, static linking, mimalloc, LTO in release: measured choices.
+- Dense, imperative prose in `prompts/` and `skills/`: written for models on purpose.
+- Big PRs: a slice lands whole, by owner choice.
+- Hardcoded expectations in tests, recorded SSE fixtures under `tests/fixtures/`.
+- `tmp/`, `.claude/worktrees/`, `.codegraph/`, `.vscode/` and the `.dz/` directory's own layout: platform or local tooling.
+- Missing macOS/Windows handling.
