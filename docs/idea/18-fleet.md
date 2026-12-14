@@ -7,7 +7,7 @@ The same binary scales up without new concepts: a few lols in tmux panes, or the
 ## What lol does
 | Trick | Effect |
 |---|---|
-| **Terminal title** (OSC 0/2), updated with the status line: `lol · treasury · ~25m · PRs 1/3` / `✓ lol · treasury · done` / `⏸ lol · site · needs payment` (the only human stop) | every VS Code tab and window title shows the run's state; `Ctrl-R` window switcher becomes a status board |
+| **Terminal title** (OSC 0/2), updated with the status line: `lol · treasury · build 60% · ~25m · 2 PRs` / `✓ lol · treasury · done` / `⏸ lol · site · needs payment` (the only human stop) | every VS Code tab and window title shows the run's state; `Ctrl-R` window switcher becomes a status board |
 | **Bell** (`\a`) on done, blocked, or judge gaps needing nothing from the user (i.e. finished) | VS Code marks that terminal; the OS can notify |
 | Status line + ~10-min pulse ([10](10-ui.md)) | the glance when you switch to the window |
 | One small process per window ([12](12-architecture.md) budgets), shared `lol.db` + heavy queue per box ([06](06-worktrees-and-queues.md)) | 4 lols on a VPS don't fight for RAM or OOM on gates |
