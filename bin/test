@@ -11,6 +11,7 @@ source bin/lib.sh
 
 need cmake ninja
 need_vcpkg
+need_cxx
 ccache_mark
 [[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING
 step build cmake --build --preset debug

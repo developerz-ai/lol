@@ -19,6 +19,7 @@ case $tool in
     *) echo "usage: bin/mem valgrind|heaptrack [--lol] [args]" >&2; exit 2 ;;
 esac
 need_vcpkg
+need_cxx
 [[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING
 step build cmake --build --preset debug
 

@@ -20,6 +20,7 @@ source bin/lib.sh
 
 need cmake ninja git clang-format clang-tidy
 need_vcpkg
+need_cxx
 ccache_mark
 
 step "public tree" bin/check-public-tree --self-test

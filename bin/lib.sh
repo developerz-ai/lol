@@ -21,6 +21,46 @@ need_vcpkg() {
     fi
 }
 
+# cxx_ok <compiler>: true when it is GCC 14+ or Clang 19+ (C++23 <print>, <expected>, <generator>).
+cxx_ok() {
+    local cxx=$1 want=14 have
+    command -v "$cxx" >/dev/null || return 1
+    "$cxx" --version 2>/dev/null | grep -q clang && want=19
+    have=$("$cxx" -dumpfullversion 2>/dev/null || "$cxx" -dumpversion 2>/dev/null) || return 1
+    [[ ${have%%.*} =~ ^[0-9]+$ ]] && ((${have%%.*} >= want))
+}
+
+# pick_cxx: keep a capable $CXX, else export the first capable compiler on PATH as CXX (and its
+# C twin as CC). A distro default `c++` is often GCC 13, which lacks <print>. Returns 1 if none.
+pick_cxx() {
+    local cxx cc
+    if [[ -n ${CXX:-} ]]; then
+        cxx_ok "$CXX"
+        return
+    fi
+    for cxx in g++-16 g++-15 g++-14 clang++-22 clang++-21 clang++-20 clang++-19 g++ clang++; do
+        if cxx_ok "$cxx"; then
+            export CXX=$cxx
+            case $cxx in
+                g++*) cc=${cxx/g++/gcc} ;;
+                clang++*) cc=${cxx/clang++/clang} ;;
+            esac
+            if [[ -z ${CC:-} ]] && command -v "$cc" >/dev/null; then export CC=$cc; fi
+            return 0
+        fi
+    done
+    return 1
+}
+
+# need_cxx: pick_cxx or exit 75 with the install line.
+need_cxx() {
+    if ! pick_cxx; then
+        echo "$lol_script: no GCC 14+ or Clang 19+ ${CXX:+(CXX=$CXX is too old) }on PATH:" \
+            "sudo apt-get install -y g++-14 (or clang-19), or set CXX" >&2
+        exit 75
+    fi
+}
+
 # step <name> <command>...: run it; on failure name the step and exit 1.
 step() {
     local name=$1
