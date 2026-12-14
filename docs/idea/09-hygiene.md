@@ -13,7 +13,7 @@ lol asks nothing. The few brakes it has exist to keep **repos** clean, and each 
 | No gate loosening | diff disables a lint rule, adds `skip`/`only`/`xfail`, lowers a coverage floor | allowed, but flagged in the final report as **gate loosened** |
 | No poll loops | `bash` with `sleep N` in a loop / `watch` | rewritten advice: use `background` + wake ([03](03-agent-loop.md)) |
 
-All guards are on by default, per-guard off in `~/.lol/config.toml [guards]` for the rare repo that needs it. That's the entire "settings" story.
+All guards are always on. There is no setting for them.
 
 ## Cleanup duties (the agent does these, unprompted)
 - Scratch, logs, clones, downloads → `./tmp/lol/` (if the repo has `tmp/`), never the root, never `/tmp` of a shared box.

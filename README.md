@@ -35,7 +35,7 @@ Release binaries and `curl | sh` install arrive with M6.
 ```bash
 lol                                   # REPL in this repo
 lol -p "fix the flaky auth test"      # headless: runs to done, prints the report
-lol -m duo "/feature add rate limits" # a team: two models, two providers
+lol -m opus "/feature add rate limits using glm 5.4"   # opus orchestrates, glm workers
 git diff | lol -p "review this"
 lol update
 ```
@@ -50,28 +50,16 @@ In the REPL:
 
 ### Providers: plug in every token source you have
 ```toml
-# ~/.lol/config.toml
-default = "work/router/claude-opus-5-5"
+# ~/.lol/config.toml — optional; only where your tokens come from
+[mar]                                   # e.g. multi-ai-router: one URL, every account behind it
+url = "https://router.example.com"
+key = "mar_live_…"
 
-[aliases]
-kimi = "work/router/moonshotai/kimi-k3"   # a router's OpenRouter account
-glm  = "work/zai/glm-5.4"                 # z.ai direct
-
-[teams.duo]
-main   = "kimi"
-worker = ["kimi", "glm"]                  # subagents round-robin across both
-judge  = "glm"                            # a different model checks "done"
-
-[profiles.work.providers.router]          # e.g. multi-ai-router: one URL, every account behind it
-base_url = "https://router.example.com"
-key      = "mar_live_…"
-dialect  = "anthropic"
-
-[profiles.work.providers.zai]
-base_url = "https://api.z.ai/api/coding/paas/v4"
-key_env  = "ZAI_API_KEY"
-dialect  = "openai-chat"
+[zai]
+url = "https://api.z.ai/api/coding/paas/v4"
+key = "$ZAI_API_KEY"
 ```
+Model names are never configured: lol reads each provider's live model list, so `opus`, `glm 5.4` or `kimi k3` resolve to whatever is served today. Pick the main one with `/model`; lol staffs the subagents; say "using glm 5.4" to change the workers for one command.
 Keys are scrubbed from every log, the session DB and anything lol prints.
 
 ### Browsers and other MCP servers: bring your own

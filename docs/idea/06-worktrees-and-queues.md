@@ -15,12 +15,12 @@
 
 ## Queues
 ### 1. Message queue (the REPL)
-Typing while the agent works never interrupts it. Enter **queues** the message; lol delivers queued messages at the next tool boundary, as a user turn the model sees immediately (Claude Code's best UX trick, kept). `Esc` instead interrupts now. The queue is visible under the prompt; `↑` edits the last queued one.
+Typing while the agent works never interrupts it; it's mail to `main` ([05](05-subagents-and-teams.md) § Mailbox), and `@<agent> …` mails one subagent directly. Enter **queues** the message; lol delivers queued messages at the next tool boundary, as a user turn the model sees immediately (Claude Code's best UX trick, kept). `Esc` instead interrupts now. The queue is visible under the prompt; `↑` edits the last queued one.
 
 ### 2. Heavy queue (machine-wide)
 Full test suites, typechecks, builds: one box, many repos, many agents. Without a queue they all run at once and time out as fake failures.
-- lol classifies a `bash` call as heavy when it matches the repo's gate commands or the `[heavy] patterns` list (`test`, `check`, `verify`, `build`, `tsc`, `cargo`, `ctest`…).
-- Heavy calls take a slot from a machine-wide ledger in `~/.lol/lol.db` (`heavy_slots`, SQLite `BEGIN IMMEDIATE`, PID liveness check so a dead holder frees its slot). Slots = f(RAM, cores), overridable.
+- lol classifies a `bash` call as heavy when it matches the repo's gate commands or the built-in pattern list (`test`, `check`, `verify`, `build`, `tsc`, `cargo`, `ctest`…).
+- Heavy calls take a slot from a machine-wide ledger in `~/.lol/lol.db` (`heavy_slots`, SQLite `BEGIN IMMEDIATE`, PID liveness check so a dead holder frees its slot). Slots = f(RAM, cores).
 - If an external `heavy` command exists on PATH, lol defers to it instead (one ledger per machine, shared with Claude Code sessions).
 - Waiting is free: the agent is parked, not polling.
 

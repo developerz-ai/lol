@@ -14,7 +14,7 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Multiple edits per call (`edits[]`), atomic | pi | [03](03-agent-loop.md) tools |
 | Repair malformed tool calls (`"20"`→20, stringified JSON, name aliases) | opencode | [03](03-agent-loop.md) errors |
 | Per-endpoint OpenAI-compat quirks (`max_completion_tokens`, developer role, reasoning field) | pi | [02](02-providers-and-profiles.md) wire layer |
-| `key_cmd` (key from a shell command) | pi | [02](02-providers-and-profiles.md) |
+| `key = "!command"` (key from a shell command) | pi | [02](02-providers-and-profiles.md) |
 | Big tool output: keep head+tail, full output to a file, return the path | pi, qwen | [03](03-agent-loop.md) |
 | Small model for titles, summaries, judge, explore | crush | [02](02-providers-and-profiles.md) roles |
 | "Your final message is the entire deliverable" for subagents | crush | [`prompts/subagent.md`](../../prompts/subagent.md) |

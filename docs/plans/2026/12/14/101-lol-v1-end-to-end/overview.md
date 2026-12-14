@@ -29,7 +29,7 @@ Build lol from the M0 skeleton to v1: an autonomous coding agent CLI that runs `
 Coordinator-owned (edit before dispatching a wave, never by a worker): `docs/idea/**` (a spec change), `README.md`, `CLAUDE.md`, `docs/README.md`, this plan dir.
 
 ## Milestone map
-M1 = 01–06 + 09 minimal REPL/-p with one provider · M2 = 03 profiles/teams + 04 sessions + 05 all dialects · M3 = 07 judge/subagents + 08 status · M4 = 07 repo imports + skills + /init /planx · M5 = 06 guards/heavy + 09 queues/worktrees · M6 = 10 + 11 · M7 = 12.
+M1 = 01–06 + 09 minimal REPL/-p with one provider · M2 = 03 providers + live model names + 04 sessions + 05 all dialects · M3 = 07 judge/subagents + 08 status · M4 = 07 repo imports + skills + /init /planx · M5 = 06 guards/heavy + 09 queues/worktrees · M6 = 10 + 11 · M7 = 12.
 A milestone ships as one PR (big PRs fine); two in flight only when independent.
 
 ## Done when

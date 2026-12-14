@@ -77,9 +77,9 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 - A finished session resumes as a plain conversation with all its context.
 
 ## `/model [ref]` — pick once, lol staffs the rest
-`/model` opens a fuzzy picker: profile → provider → model (or type a ref, alias or team: `/model kimi`, `/model duo`). The choice is the persistent default (`~/.lol/config.toml` + `lol.db`).
+`/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`~/.lol/config.toml` + `lol.db`).
 
-**You pick the main model; lol picks the subagents' models** from what your profiles serve, unless a team says otherwise ([02](02-providers-and-profiles.md) § Teams):
+**You pick the main model; lol picks the subagents' models** from what your profiles serve, unless your words say otherwise (§ Dynamic below):
 | Role | Auto pick |
 |---|---|
 | `main` | your `/model` choice |

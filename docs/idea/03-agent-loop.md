@@ -25,7 +25,7 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `pr_status` `pr_wait` `ci_logs` `pr_threads` `pr_reply` `pr_merge` `pr_create` | the PR loop in one call each, via `gh` ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
 
-MCP servers from `.mcp.json` / `~/.lol/config.toml [mcp]` are added as `mcp__server__tool`. That's the plugin system; there is no other.
+MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and-skills.md)) are added as `mcp__server__tool`. That's the plugin system; there is no other.
 
 **Edit format: exact-string replace.** Every leading agent converged on it or on apply_patch; replace is the one weaker models get right most often and fails loudly when stale. `write` for new files.
 

@@ -3,7 +3,7 @@
 ## Where
 | Path | Holds | Committed? |
 |---|---|---|
-| `~/.lol/config.toml` | profiles, providers, aliases, teams ([02](02-providers-and-profiles.md)) | n/a |
+| `~/.lol/config.toml` | optional: providers (`url` + `key`), nothing else ([02](02-providers-and-profiles.md)) | n/a |
 | `~/.lol/lol.db` | SQLite (WAL): sessions, messages, usage, model catalog cache, default model, heavy slots | n/a |
 | `~/.lol/AGENTS.md` | the user's global instructions (also reads `~/.claude/CLAUDE.md`) | n/a |
 | `~/.lol/skills/` | the user's own skills | n/a |

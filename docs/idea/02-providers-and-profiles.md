@@ -1,85 +1,53 @@
-# 02 — Providers, profiles, models
+# 02 — Providers and models
 
-**Plug lol into every token source you have, and mix them in one run.**
+**Tell lol where your tokens come from. Everything else is automatic or said in words.**
 
-## Shape
-```
-profile   (work, personal, client-x)
- └─ provider   (an endpoint + key + dialect)
-     └─ via    (optional: a router's own sub-provider, e.g. multi-ai-router → openrouter)
-         └─ model
-```
-A **model ref** names one: `profile/provider/model`, shortest unique suffix wins.
-`work/mar/moonshotai/kimi-k3` · `mar/kimi-k3` · `kimi-k3` · or an alias `kimi`.
+## Config: optional, providers only
+No file at all works: a key in the env (`ANTHROPIC_API_KEY`, or `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`; `OPENAI_API_KEY` [+ `OPENAI_BASE_URL`]; `OPENROUTER_API_KEY`; `ZAI_API_KEY`) becomes a provider.
 
-## Config — `~/.lol/config.toml`
-Hand-editable. Keys go wherever you like: inline `key`, `key_env`, or `key_cmd`. The file is written 0600. lol scrubs every configured key value (and common key shapes) from its logs, `lol.db`, tool output it displays, and `--json` events.
+More than one source → `~/.lol/config.toml`, and it holds **only providers**:
 ```toml
-default = "work/mar/claude-opus-5-5"         # /model overwrites this (also mirrored in lol.db)
+[mar]                                     # name it anything
+url = "https://router.example.com"
+key = "mar_live_…"                        # or "$MAR_KEY" (env var) or "!pass show mar" (command)
 
-[aliases]
-kimi = "work/mar/moonshotai/kimi-k3"         # router's OpenRouter account serves it
-glm  = "work/zai/glm-5.4"                     # z.ai direct
+[openrouter]
+url = "https://openrouter.ai/api/v1"
+key = "$OPENROUTER_API_KEY"
 
-[profiles.work.providers.mar]                 # multi-ai-router: OpenAI + Anthropic dialects on one URL
-base_url = "https://router.example.com"
-key      = "mar_live_…"                     # or key_env = "MAR_KEY", or key_cmd = "pass show mar"
-dialect  = "anthropic"                        # anthropic | openai-chat | openai-responses; per-model override below
-models   = "auto"                             # GET /v1/models; router lists its OpenRouter + z.ai models too
-
-[profiles.work.providers.openrouter]
-base_url = "https://openrouter.ai/api/v1"
-key_env  = "OPENROUTER_API_KEY"
-dialect  = "openai-chat"
-
-[profiles.work.providers.zai]
-base_url = "https://api.z.ai/api/coding/paas/v4"
-key_env  = "ZAI_API_KEY"
-dialect  = "openai-chat"
-
-[search]                                      # optional: web_search backend (default duckduckgo, no key)
-backend = "searxng"
-url     = "https://search.example.com"
-
-[models."glm-5.4"]                            # per-model facts lol can't discover
-context = 200_000
-reasoning = "high"
+[personal.zai]                            # a dotted name groups providers: profile "personal"
+url = "https://api.z.ai/api/coding/paas/v4"
+key = "…"
 ```
-- `models = "auto"` → `lol models` fetches and caches the list in `lol.db`. A router that fronts OpenRouter and z.ai simply lists their models; lol doesn't need to know it's nested. For routers that prefix ids (`openrouter/…`, `zai/…`), the prefix is part of the model id, so `mar/openrouter/kimi-k3` just works.
-- Any OpenAI-compatible endpoint works with `dialect = "openai-chat"`: OpenRouter, z.ai, DeepSeek, Kimi, Qwen, vLLM, Ollama, LM Studio.
-- Env fallback with no config: `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`, `OPENAI_BASE_URL`/`OPENAI_API_KEY`, `OPENROUTER_API_KEY` → an implicit `env` profile. A fresh box works with zero setup.
+That is the whole format: `url` + `key` per provider. Optional profile = the part before the dot. Written 0600; keys scrubbed from every log, `lol.db`, display and `--json`.
 
-## Selecting
-| How | Scope |
+Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave = "$BRAVE_KEY"` ([15 § 3a](15-contracts.md)). Nothing else is configurable: no aliases, teams, model tables, guards, queue sizes or UI options.
+
+## Everything else, automatic
+| Thing | How lol knows |
 |---|---|
-| `/model` → profile → provider → model (fuzzy picker) | persistent default (written to config + `lol.db`) |
-| `lol -m kimi` | this run |
-| `@model:glm` in a message | the next sub-task / subagent only |
-| Plain words: "use kimi k3 from the router's openrouter with glm 5.4 from z.ai" | lol resolves names against the catalog and sets up a **team** |
+| API format (Anthropic Messages / OpenAI Chat / OpenAI Responses) | probed once per provider (`/v1/models` shape, then a 1-token request), cached in `lol.db`; routers that speak both → Anthropic format for Claude-family models, OpenAI for the rest |
+| Endpoint quirks | from the host ([15 § 2](15-contracts.md)); learned and cached on the first 400 that names a parameter |
+| **Models** | `GET /v1/models` per provider, cached 24 h. **Names are never hard-coded**: whatever a provider lists today is usable the day it ships |
+| Context size, pricing | from the model list (`context_length`, OpenRouter `pricing`); unknown → 128k and no cost shown |
+| Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency) |
+| Subagent models | auto staff from the same profile ([04](04-commands.md) § `/model`) |
 
-## Teams — two providers, two models, any mix
-A run has **roles**; each role maps to a model ref. Defaults: every role = the main model.
-| Role | Does | Typical pick |
-|---|---|---|
-| `main` | coordinator: plans, routes, judges | strongest reasoning model |
-| `worker` | subagents that edit code | fast, cheap, good coder (Kimi K3, GLM) |
-| `explore` | read-only search subagents | cheapest with a big context |
-| `judge` | goal check in `/feature`, review pass | a *different* model from `worker` (independent read) |
-| `compact` | summarising history | cheapest |
+## Naming a model: fuzzy and dynamic
+Anywhere a model is named (`/model …`, `lol -m …`, plain words) lol matches against the live catalogs:
+- `opus` → the newest `*opus*` a provider in the current profile serves.
+- `glm 5.4` → `glm-5.4`; "glm 5.4 from z.ai" narrows to provider `zai` (or a router's `zai/…` ids).
+- "kimi k3 from the router's openrouter" → `moonshotai/kimi-k3` on `mar`.
+- A full ref is exact: `mar/claude-opus-5-5`, `personal.zai/glm-5.4`.
+Ties → the default profile, then the newest version. The resolution is shown in one line (`opus → mar/claude-opus-5-5`).
 
-```toml
-[teams.duo]
-main = "kimi"
-worker = ["kimi", "glm"]       # list = round-robin across parallel subagents
-judge = "glm"
-```
-`lol -m duo` or "use the duo team". A team mixing providers gets **failover for free**: a 429/402/5xx on one role's model retries on the next model in its list before any output streamed.
+## Mixing providers in one run
+Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" sets the workers; the orchestrator stays your `/model`. A 429/402/5xx before any output → retry, then the same model on another provider that serves it, then the role's auto pick. Never across profiles: a work key never spends a personal account.
 
 ## Wire layer
-- One streaming client, three dialects (Anthropic Messages, OpenAI Chat Completions, OpenAI Responses), one internal message format. Tool calls normalised.
-- Prompt caching on where the dialect supports it (`cache_control` on system prompt + tool defs + last turn).
-- Usage (tokens in/out/cached, cost when priced) recorded per request in `lol.db`; `/usage` sums it per profile/provider/model.
-- No silent fallback across *profiles*: a work key never spends a personal account. Failover stays inside the role's list.
+- One streaming client, three formats, one internal message model ([15 § 1–2](15-contracts.md)).
+- Prompt caching where the format supports it.
+- Usage (tokens in/out/cached, cost when priced) per request; counter caches roll it up ([16](16-systems-tricks.md)).
 
 ## Limits
-Model capabilities (context size, tool-calling quirks) are best-effort from `/v1/models` + the `[models]` table; a wrong entry gives a provider error, never a silent truncation.
+Fuzzy names can surprise on catalogs full of look-alikes; the one-line resolution and the status line show exactly what runs, and a full ref is always exact.

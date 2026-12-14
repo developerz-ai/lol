@@ -67,7 +67,7 @@ A repo's `planx` / `feature` / `init` overrides the built-in. Name clashes: proj
 `*/skills/*/SKILL.md` under `.claude`, `.agents`, `.opencode`, `.codex`, `.gemini`, `.qwen`, `.kimi`, `.lol`, project then user level (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, `~/.config/opencode/skills`, `~/.lol/skills`), then lol's built-ins. Same name: project > user > built-in. Index = name + description; body loaded by the `skill` tool; relative paths inside resolve against the skill's dir.
 
 ### MCP servers
-`.mcp.json` (Claude Code), `opencode.json` `"mcp"`, `.cursor/mcp.json`, `.gemini/settings.json` `"mcpServers"`, `~/.codex/config.toml` `[mcp_servers]`, `~/.lol/config.toml [mcp]`. Same server name from two files → the first in that order wins.
+`.mcp.json` (Claude Code), `opencode.json` `"mcp"`, `.cursor/mcp.json`, `.gemini/settings.json` `"mcpServers"`, `~/.codex/config.toml` `[mcp_servers]`, `~/.lol/mcp.json`. Same server name from two files → the first in that order wins.
 
 ### Ignored on purpose
 Everything that configures *behaviour* rather than *knowledge*: permissions and allow-lists, hooks, sandbox/approval modes, settings UIs, output styles, statusline scripts, plugin manifests, model routing from other tools' configs. lol has no equivalent of any of them ([00](00-thesis.md) § Not building).

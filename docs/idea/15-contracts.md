@@ -27,7 +27,7 @@ Thinking parts are kept and **replayed** to the same provider (Anthropic signatu
 struct StreamEvent = std::variant<TextDelta, ThinkingDelta, ToolCallStart{id,name}, ToolCallArgsDelta{id, json_fragment},
                                   ToolCallEnd{id}, Stop{StopReason}, UsageEvent{Usage}, ProviderError{int status, std::string body}>;
 ```
-Compat quirks per endpoint: the flag list in [research/coding-agents.md § 4 pi](../research/coding-agents.md) (`maxTokensField`, `supportsDeveloperRole`, `requiresNonNullAssistantContent`, `requiresToolsWithToolHistory`, `thinkingFormat`, `supportsUsageInStreaming`, …). Defaults detected from the base URL host (`openrouter.ai`, `api.z.ai`, `api.deepseek.com`, `api.moonshot.ai`, `dashscope`, `localhost` → vLLM/Ollama); overridable per provider and per model in config (`[profiles.X.providers.Y.compat]`, `[models."id".compat]`).
+Compat quirks per endpoint: the flag list in [research/coding-agents.md § 4 pi](../research/coding-agents.md) (`maxTokensField`, `supportsDeveloperRole`, `requiresNonNullAssistantContent`, `requiresToolsWithToolHistory`, `thinkingFormat`, `supportsUsageInStreaming`, …). Defaults detected from the base URL host (`openrouter.ai`, `api.z.ai`, `api.deepseek.com`, `api.moonshot.ai`, `dashscope`, `localhost` → vLLM/Ollama); learned and cached in `lol.db` on the first 400 that names a parameter; no config.
 OpenRouter: every request sets `provider.require_parameters = true` (route only to upstreams that honour tools and every parameter sent); per-provider `[…openrouter.routing]` passes `order`, `sort`, `only`, `ignore` through.
 Prompt caching: `anthropic` → `cache_control: {type: ephemeral}` on the system block, the last tool def, and the last user message (max 4 breakpoints). OpenAI-compat: automatic; set `prompt_cache_key = session id` when `promptCacheKeyMode` says so.
 Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s (honour `retry-after`), **only before the first byte of output**; then failover to the role's next model; then `ProviderError`.
@@ -44,6 +44,7 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `glob` | `{pattern, path?}` | paths, mtime-desc, max 500 |
 | `task` | `{role: string, prompt: string, files_owned?: [glob], model?: ref, background?: bool, id?: string (follow-up to a live agent)}` | the subagent's final message, prefixed `agent <name> · <tokens> tok · <dur>` |
 | `todo` | `{items: [{text, status: pending|in_progress|done}]}` (full list replace) | the rendered list |
+| `send` | `{to: "main" \| "<agent name>" \| "all", text: string}` | `delivered at <agent>'s next tool boundary`; inbound mail arrives as `<lol-reminder>✉ from <sender>: …</lol-reminder>` ([05](05-subagents-and-teams.md) § Mailbox) |
 | `fetch` | `{urls: [string] (1–20), raw?: bool, question?: string}` | per URL: final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path. `question` → a cheap-model pass keeps only what answers it (raw page never enters the main context) |
 | `web_search` | `{queries: [string] (1–10), max?: int (default 8)}` | per query: ranked `title · url · snippet`; then the agent `fetch`es what it needs |
 | `skill` | `{name}` | the skill body with `{{scratch_dir}}` filled |
@@ -64,7 +65,7 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 |---|---|---|
 | `duckduckgo` (default) | none | the HTML endpoint, parsed; works with zero setup; rate-limit → backoff, then says so |
 | `searxng` | none | `[search] url = "https://your-searxng/"`, JSON API; best free option when self-hosted |
-| `brave`, `tavily`, `exa`, `jina` | `key_env` | `[search] backend = "brave"` + key; check each vendor's current free tier |
+| `brave`, `tavily`, `exa`, `jina` | yes | `[search] brave = "$BRAVE_KEY"` (same for `tavily`, `exa`, `jina`); check each vendor's current free tier |
 | `provider` | none extra | use the model provider's own web search when it has one (OpenRouter `:online`, a router's search route) |
 All `queries` run in parallel (max 4 in flight); results deduped by URL across queries.
 
@@ -115,15 +116,15 @@ The `main` model gets a `set_team` tool, only when the user's message mentions a
 ```
 
 ## 7. Pricing
-`[models."id"] price = {in = 3.0, out = 15.0, cache_read = 0.3, cache_write = 3.75}` (USD per 1M tokens), else OpenRouter's `/models` pricing fields when the provider is OpenRouter, else unknown (status shows blank, never `$0`). Subscription-backed routers: set `price = "subscription"` → shown as `sub`.
+From the provider's model list when it publishes prices (OpenRouter `pricing`, routers that pass them through), else unknown: the status line shows blank, never `$0`. A router that reports usage as subscription shows `sub`.
 
 ## 8. Heavy queue
-Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for the desktop), override `[heavy] slots`. Ledger table `heavy_slots`; acquire = `BEGIN IMMEDIATE`, delete rows whose `pid` is dead (`kill(pid, 0)`), insert if count < slots, else wait on a 2 s timer (internal, not a model poll). External `heavy` on PATH → lol prefixes the command with `heavy --label lol` instead and skips its own ledger. Heavy classification: the command matches the repo's gate (from CLAUDE.md "Commands" block) or `[heavy] patterns` (default regex: `\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b`).
+Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for the desktop),  Ledger table `heavy_slots`; acquire = `BEGIN IMMEDIATE`, delete rows whose `pid` is dead (`kill(pid, 0)`), insert if count < slots, else wait on a 2 s timer (internal, not a model poll). External `heavy` on PATH → lol prefixes the command with `heavy --label lol` instead and skips its own ledger. Heavy classification: the command matches the repo's gate (from CLAUDE.md "Commands" block) or the built-in pattern (regex: `\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b`).
 
 ## 9. MCP
-- Transports: `stdio` (JSON-RPC 2.0, newline-delimited) and `http` (streamable HTTP). Config: `.mcp.json` (`mcpServers.{name}.{command,args,env}` or `{type:"http",url,headers}`) and `~/.lol/config.toml [mcp.<name>]`. Tools only in v1.
+- Transports: `stdio` (JSON-RPC 2.0, newline-delimited) and `http` (streamable HTTP). Config: `.mcp.json` (`mcpServers.{name}.{command,args,env}` or `{type:"http",url,headers}`) and the other agents' MCP configs ([08](08-prompts-and-skills.md)). Tools only in v1.
 - **Never blocks the prompt**: all servers connect in parallel in the background, one 30 s deadline per server for the whole handshake. The last good `tools/list` per server is cached in `lol.db` (keyed by a hash of its config) and used immediately, so the first turn has tools and the prompt prefix stays stable. A server that's down stays listed to the model as `down: <reason>`.
-- **Live, no restart**: config files are re-`stat`ed at each turn boundary; added / removed / changed servers are reconciled (connect / disconnect / reconnect). `notifications/tools/list_changed` → re-fetch. `/mcp add …` writes `.mcp.json` (or config with `--user`) and the next turn picks it up.
+- **Live, no restart**: config files are re-`stat`ed at each turn boundary; added / removed / changed servers are reconciled (connect / disconnect / reconnect). `notifications/tools/list_changed` → re-fetch. `/mcp add …` writes `.mcp.json` (or `~/.lol/mcp.json` with `--user`) and the next turn picks it up.
 - **Reconnect lazily** with backoff (1 s → 10 s) when a call needs a dead server. Handshakes may retry; `tools/call` never auto-retries.
 - Names: `mcp__<server>__<tool>`, only `[A-Za-z0-9_-]`, ≤ 64 chars (sanitised names get a 6-hex hash suffix).
 - Results over 50 KB → saved to `tmp/lol/out/` + pointer, like any tool.
@@ -135,7 +136,7 @@ CMake `file(GLOB prompts/**/*.md skills/*/SKILL.md)` → `cmake/embed.cmake` gen
 
 ## 11. Sessions and compaction numbers
 - `messages.content_json` = the `Message` (§ 1) as JSON; tool results over 50 KB stored truncated + path.
-- Context window from the catalog (`[models]` → `/v1/models` `context_length`/`context_window` → default 128k).
+- Context window from the catalog (`/v1/models` `context_length`/`context_window`, else 128k).
 - Compact at 80 % of window: first elide tool results older than the last 10 turns to `[elided: <tool> <summary line>]`; still > 70 % → summary call (`compact` role, [`prompts/compact.md`](../../prompts/compact.md)) sent as the last message of the full history (cache hit); keep the last 20k tokens verbatim after the summary.
 
 ## 12. Snapshots for `/undo`

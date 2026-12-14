@@ -28,7 +28,7 @@ src/main.cpp              argv → cli::Command → run
 src/lol/cli.*             argument parsing (M0)
 src/lol/net/              https client, SSE parser, redirects, proxy
 src/lol/provider/         anthropic, openai-chat, openai-responses dialects → one Message/ToolCall model; quirks table
-src/lol/config/           ~/.lol/config.toml, profiles, aliases, teams, key scrubbing
+src/lol/config/           ~/.lol/config.toml (providers only), env providers, fuzzy model refs, key scrubbing
 src/lol/store/            lol.db: sessions, usage, catalog, kv, heavy slots, run queue; migrations
 src/lol/agent/            loop, judge, compaction, subagents (task), context assembly
 src/lol/tools/            executor.hpp (Local only; the seam for a parked remote mode: [17](17-client-server.md)), bash, read, edit, write, grep, glob, todo, fetch, skill, mcp client

@@ -37,7 +37,8 @@ Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/usage`, `/undo`, `/
 | Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
 | Esc | interrupt the current step; the agent sees "interrupted by user" and replans |
 | Ctrl-C ×2 | quit (session is saved continuously) |
-| `@path` | attach a file; `@model:<ref>` mention routes the next sub-task to that model |
+| `@path` | attach a file |
+| `@<agent> text` | message one running subagent directly (e.g. `@worker:src/net use the pool`) |
 | `!cmd` | run a shell command, output into context |
 
 ## Output
