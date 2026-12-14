@@ -20,15 +20,16 @@
 ## Principles
 0. **The dev decides; the agent executes.** The human is the boss and their time is the scarcest resource in the loop. The agent works for them: never makes them wait, answer, or redo; an explicit instruction from the dev always wins; they can redirect at any moment (queued message, Esc) and the agent folds it in without friction.
 1. **Output above all.** The measure is shipped, verified work per hour of the dev's attention. Tokens, turns and model calls are spent freely to get more of it: parallel agents, a second model to judge, a full gate every time. lol never trades output for token savings.
-2. **Yolo is the only mode.** Full shell, full filesystem, full network. No permission system, no allow-lists, no approval prompts, no `settings.json` to tune. There is no flag to turn asking on, because nobody chose lol to be asked.
-3. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. Zero questions. The one stop: spending money.
-4. **Done means verified.** A green gate the agent ran, a merged PR, a re-checked symptom. Never "should work".
-5. **Root cause, not symptom.** Diagnose before editing; a fix names the mechanism.
-6. **Few commands, deep behaviour.** Everything else is a flag on the binary or a skill.
-7. **Any provider, any mix.** OpenAI-compatible and Anthropic APIs; config is just `url` + `key` per provider; model names come live from each provider.
-8. **Hygiene is the only guard.** No root clutter, scratch in `./tmp/lol`, worktrees only under `.claude/worktrees/`, no secrets in git.
-9. **Steal the best.** Claude Code, Codex, OpenCode, pi, Crush, Gemini CLI, Kimi CLI, Aider: take what works, cite it in [14-inspirations.md](14-inspirations.md).
-10. **One binary, one DB.** `~/.lol/lol.db` (SQLite) holds sessions, defaults, queues. Project state lives in the project.
+2. **Signal, not noise.** The dev looks for two seconds and only at what matters: results, decisions, blocks, PRs, ETA. Routine steps never reach the screen; they're one keypress away. Every line lol prints must earn the glance.
+3. **Yolo is the only mode.** Full shell, full filesystem, full network. No permission system, no allow-lists, no approval prompts, no `settings.json` to tune. There is no flag to turn asking on, because nobody chose lol to be asked.
+4. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. Zero questions. The one stop: spending money.
+5. **Done means verified.** A green gate the agent ran, a merged PR, a re-checked symptom. Never "should work".
+6. **Root cause, not symptom.** Diagnose before editing; a fix names the mechanism.
+7. **Few commands, deep behaviour.** Everything else is a flag on the binary or a skill.
+8. **Any provider, any mix.** OpenAI-compatible and Anthropic APIs; config is just `url` + `key` per provider; model names come live from each provider.
+9. **Hygiene is the only guard.** No root clutter, scratch in `./tmp/lol`, worktrees only under `.claude/worktrees/`, no secrets in git.
+10. **Steal the best.** Claude Code, Codex, OpenCode, pi, Crush, Gemini CLI, Kimi CLI, Aider: take what works, cite it in [14-inspirations.md](14-inspirations.md).
+11. **One binary, one DB.** `~/.lol/lol.db` (SQLite) holds sessions, defaults, queues. Project state lives in the project.
 
 ## Success metric
 A `/feature` run on a real repo goes from prompt to merged PR **without a single human message**, more often than Claude Code + `/goal` on the same task set. Measured by the eval in [13-roadmap.md](13-roadmap.md).
