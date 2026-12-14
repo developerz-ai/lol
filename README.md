@@ -1,7 +1,7 @@
 <h1 align="center">lol</h1>
 
 <p align="center"><strong>Life's too short to guide AIs.</strong><br>
-The coding agent CLI for busy devs.<br>
+The coding agent CLI for busy (and lazy) devs.<br>
 Give it a goal. It plans, builds, verifies, ships, and tells you what it did. It never asks.</p>
 
 <p align="center">
