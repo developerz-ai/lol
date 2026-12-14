@@ -7,11 +7,13 @@ Writes a plan another agent (or a later `/feature`) executes with no other conte
 
 ```
 docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 1, else 101
-  overview.md      goal · context (path:line) · slices in order · done when · risks
+  overview.md      goal · context (path:line) · preflight · decisions · slices in order · done when · risks
   01-<area>.md     one per path-disjoint area: depends on · files to change (path:line — what, why) · steps · tests · done when
   status.yml       the only tracker
 ```
 - Explore read-only first with `explore` subagents in parallel; every claim in the ask is a premise to check against code + `git log`; a disproved one goes under Risks with the `file:line`.
+- **Preflight**: tools, dependencies, credentials, `gh` auth, a green default branch, services, disk/RAM are checked and fixed now, so `/feature` never stops halfway. Recorded in `overview.md` § Preflight.
+- **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money or real taste goes to the user: one screen of up-front picks, defaults after 60 s ([10](10-ui.md) § Up-front picks).
 - Slice = exclusive file set = what one subagent owns in `/feature`. Two slices needing one file are one slice.
 - Reference, never paste code. Fragments, tables. No checkboxes in `.md`.
 - `status.yml`: `plan, title, status, owner, worked_by, percent, current_focus, slices[], evidence[], works[], tried_failed[], deviations[], next_step, last_updated`.
@@ -21,7 +23,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 `/feature` = Claude Code's `/feature` + `/goal`. There is no separate `/goal`.
 
 1. **Restate** the goal in one line; turn it into a **done-when** list the judge will check (verifiable: a command, a test, a URL, a merged PR).
-2. **Preflight**: in the first minutes, find and clear everything that could stop the run later (tools, dependencies, credentials, `gh` auth, a red default branch, services, disk/RAM) and make every open decision up front. Full access means lol fixes these itself; only spending money goes to the user, named on the first line.
+2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
 3. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
 4. **Explore** in parallel (`explore` role) → ranked worklist.
 5. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.

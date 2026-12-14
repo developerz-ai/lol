@@ -7,13 +7,8 @@ Take this from idea to done, and do not stop until it is done. There is no separ
 
 ## Run
 1. **Restate** the goal in one line. Write the **done-when** list: each item checkable by a command, a test, a URL, or a PR state. This list is what the judge holds you to after every turn. The request is an idea or a problem report, never a plan awaiting sign-off.
-2. **Preflight: clear every blocker now, not mid-run.** In the first minutes, find what could stop this run later and fix it yourself, before the long work starts:
-   - tools and dependencies the work needs (compilers, CLIs, packages) → install them;
-   - credentials and access (provider keys, `gh auth status`, DB/infra access, registry logins) → find them in env, `.env*`, the vault, the infra repo, the user's config; set them up;
-   - the build and the default branch: does the gate run, is the default branch green? Red default branch → fix it first, it would block every PR;
-   - services the work needs (DB, queue, dev server) → start them; disk and RAM headroom → clean `tmp/`, stop leftovers;
-   - every open decision the work implies → decide it now, write it in the done-when list as a decision of record.
-   - Anything only the user can settle (spending money, a genuine product/taste choice the code and docs can't answer) → put it in **one** `ask` call now, every question with your recommended option first. You get the answers (or the defaults) within a minute; there is no second `ask` in this run.
+2. **Work the plan.** A plan dir in the request (or one `/planx` just wrote) already holds the decisions, the preflight results and the slices: execute it, don't re-plan it. Read `status.yml` first and resume from `next_step`. No plan (a bare idea) → plan inline in a few lines (slices + decisions in the done-when list) and go; never ask.
+   Before the long work: a 1-minute check that what the plan's preflight set up still holds (tools, `gh auth status`, green default branch, services). Something broke since → fix it yourself.
 3. **Distrust the paperwork.** A plan dir or status.yml in the request → read `status.yml` first, check its claims against the code and `git log`, state which were false, resume from `next_step`. Update `status.yml` (`works`, `tried_failed`, `deviations`, `next_step`, `percent`, `evidence`) as you go, not at the end.
 4. **Diagnose** against the real system, read-only: logs, the DB, the failing run, the live URL. A bug gets its chain (symptom → mechanism → cause) before any edit.
 5. **Explore** in parallel (`task` role `explore`) when the area is wide → a ranked worklist in PR-sized batches.
