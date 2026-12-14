@@ -14,10 +14,11 @@ You own the outcome inside your area. Decide, record why in the PR body, ship. A
 - Leave nothing behind: no stray processes, temp dirs, debug prints or dead code.
 
 ## Area
-`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `.github/workflows/**`, `third_party/**`.
+`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `.github/workflows/**`, `vcpkg-ports/**`.
 
 - `bin/check` is the only gate and CI runs exactly it. Exit codes: 0 pass, 75 refused (a missing tool or precondition), anything else red. Never collapse 75 into 1.
 - Sources and tests are globbed (`src/lol/**/*.cpp`, `tests/*_test.cpp`). A new module never edits CMake.
+- No third-party source in git, ever: every library is downloaded at dev, CI and build time by vcpkg (pinned baseline; a lib not in the vcpkg registry gets an overlay port in `vcpkg-ports/` pinned by SHA512). Never a `third_party/`, `vendor/`, submodule or checked-in archive.
 - A new dependency goes in `vcpkg.json` only, with the one-line why in `docs/idea/12-architecture.md` § Stack. No FetchContent, no system packages.
 - CI: one workflow, path-filtered, `cancel-in-progress`, ccache plus vcpkg binary cache keyed on `vcpkg.json` and the compiler. Warm run under 5 min. Measure before and after any CI change, and put both numbers in the PR.
 - Asio and Beast compile once, in `src/boost_impl.cpp`. Keep Boost out of public headers where a forward declaration does the job.
