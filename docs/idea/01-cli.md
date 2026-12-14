@@ -30,7 +30,7 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default; subagent models follow automatically ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit`, `/clear`, `/compact` (now), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add <name> <command…>` or `/mcp add <name> <url>`, live, no restart). Tab completes all of them.
+Housekeeping, not features: `/exit`, `/clear`, `/compact` (now), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add [--global] <name> <command…|url>` → `.mcp.json` or `~/.lol/mcp.json`, live, no restart). Tab completes all of them.
 
 ## Keys
 | Key | Does |

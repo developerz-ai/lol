@@ -5,6 +5,7 @@
 |---|---|---|
 | `~/.lol/config.toml` | optional: providers (`url` + `key`), nothing else ([02](02-providers-and-profiles.md)) | n/a |
 | `~/.lol/lol.db` | SQLite (WAL): sessions, messages, usage, model catalog cache, default model, heavy slots | n/a |
+| `~/.lol/mcp.json` | global MCP servers (Claude Code `.mcp.json` format) | n/a |
 | `~/.lol/AGENTS.md` | the user's global instructions (also reads `~/.claude/CLAUDE.md`) | n/a |
 | `~/.lol/skills/` | the user's own skills | n/a |
 | `<repo>/.claude/` | project commands, skills, agents, worktrees: **lol's default project dir**, so Claude Code and lol share one | yes (minus worktrees) |
