@@ -6,12 +6,12 @@ crush, kimi-cli, qwen-code, aider). Every trick says **what to do**, **why** (th
 and **where it was seen**. A trick marked *(derived)* has no direct source; it follows from the ones around it.
 
 Source prefixes:
-- `dz/` = `~/workspace/developerz-ai/developerz.ai`
-- `gs/` = `~/workspace/developerz-ai/gold-standards-in-ai/docs`
-- `ssh/` = `~/workspace/developerz-ai/mcp-ssh`
-- `cg/` = `~/workspace/sebyx07/codegraph` (the MCP server lol will most often host)
-- `pc/` = `~/workspace/sebyx07/pc`
-- `cl/` = `/tmp/claude-1001/s/836062801630/scratchpad/clones` (opencode, codex, gemini-cli, crush, pi-mono, kimi-cli, qwen-code)
+- `dz/` = the owner's production agent platform (private; cited by path only)
+- `gs/` = https://github.com/developerz-ai/gold-standards-in-ai (`docs/`)
+- `ssh/` = https://github.com/developerz-ai/mcp-ssh
+- `cg/` = https://github.com/sebyx07/codegraph (the MCP server lol will most often host)
+- `pc/` = the owner's machine-provisioning repo (private; cited by path only)
+- `cl/` = shallow clones of opencode, codex, gemini-cli, crush, pi-mono, kimi-cli, qwen-code
 
 Fits into: `docs/idea/03-agent-loop.md` (tools table, waiting), `12-architecture.md` (RAII, bounded buffers),
 `15-contracts.md` §3 (tool schemas) and §9 (MCP). A list of the doc changes these imply is at the end.

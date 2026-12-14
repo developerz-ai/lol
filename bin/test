@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# The inner loop: debug build, then the fast tests (labels slow and e2e skipped), plus a ccache line.
+#
+# Usage: bin/test [ctest args]     e.g. bin/test -R embed · bin/test -L concurrency
+#   Any ctest argument is passed through; with none, runs `-LE "slow|e2e"`.
+#
+# Exit codes: 0 pass · 75 a tool or vcpkg is missing · other: build or test failure
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source bin/lib.sh
+
+need cmake ninja
+need_vcpkg
+need_cxx
+ccache_mark
+[[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING
+step build cmake --build --preset debug
+ccache_report
+if [[ $# -eq 0 ]]; then set -- -LE 'slow|e2e'; fi
+exec ctest --preset debug "$@"

@@ -2,13 +2,15 @@
 # One-time setup: check the toolchain and bootstrap vcpkg at the baseline vcpkg.json pins.
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
 #
-# Exit codes: 0 ready · 1 a tool is missing or too old (the message says which and how to fix it)
+# Exit codes: 0 ready · 75 a tool is missing or too old (the message says which and how to fix it)
+#             · other: vcpkg could not be cloned or bootstrapped
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 vcpkg_root=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
+shell_vcpkg_root=${VCPKG_ROOT:-}
 baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
-[[ -n $baseline ]] || { echo "bin/setup: vcpkg.json has no builtin-baseline" >&2; exit 1; }
+[[ -n $baseline ]] || { echo "bin/setup: vcpkg.json has no builtin-baseline" >&2; exit 75; }
 
 missing=()
 for tool in cmake ninja git curl zip unzip tar pkg-config; do
@@ -23,20 +25,12 @@ if command -v cmake >/dev/null; then
   version_ge "$have" 3.28 || missing+=("cmake >= 3.28 (have $have)")
 fi
 
-compiler_ok=0
-for cxx in "${CXX:-}" g++ clang++; do
-  [[ -n $cxx ]] && command -v "$cxx" >/dev/null || continue
-  # -dumpfullversion: gcc only; clang answers -dumpversion with its full version.
-  if "$cxx" --version | grep -q clang; then want=19; else want=14; fi
-  have=$("$cxx" -dumpfullversion 2>/dev/null || "$cxx" -dumpversion)
-  if version_ge "$have" "$want"; then compiler_ok=1; break; fi
-done
-[[ $compiler_ok -eq 1 ]] || missing+=("g++ 14+ or clang++ 19+ (set CXX to pick one)")
-
+source bin/lib.sh
+pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "bin/setup: missing: ${missing[*]}" >&2
   echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2
-  exit 1
+  exit 75
 fi
 
 if [[ ! -d $vcpkg_root/.git ]]; then
@@ -55,7 +49,7 @@ mkdir -p tmp/lol
 for tool in ccache mold; do
   command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
 done
-if [[ ${VCPKG_ROOT:-} != "$vcpkg_root" ]]; then
+if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then
   echo "bin/setup: add to your shell profile: export VCPKG_ROOT=$vcpkg_root" >&2
 fi
-echo "bin/setup: ok, next: bin/check"
+echo "bin/setup: ok (compiler $CXX), next: bin/check"

@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# The public tree names nothing private and carries no third-party source. This repository is
+# public, so every tracked file is a public document. It fails on:
+#   - someone's home directory (/home/<name>, /Users/<name>; CI's /home/runner is fine) or an
+#     agent's scratch path (/tmp/claude-<uid>/...)
+#   - a host on the org's own domain other than the public site
+#   - a repository of the org or the owner that is not public
+#   - an email address (example domains and noreply addresses are fine)
+#   - a private key block or a token-shaped secret (Anthropic, OpenAI, GitHub, AWS, Slack, Google)
+#   - third-party source: a tracked third_party/ or vendor/ path, or an archive or binary library
+#     (vcpkg downloads every dependency, pinned by baseline or SHA512)
+#   - a private word from the PUBLIC_TREE_PRIVATE_WORDS env (comma- or newline-separated), if set
+#
+# A failure names the file and the rule, never the matched text: CI logs are public.
+# The patterns are assembled from fragments, so this file never matches itself.
+#
+#   bin/check-public-tree [--self-test]
+#
+# Exit codes: 0 clean · 1 a finding, or the self-test failed
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+self=bin/check-public-tree
+
+domain=developerz
+owner=sebyx07
+domain_re="${domain}\\.ai"
+orgs_re="(${domain}-ai|${owner})"
+# Public repositories the tree may name, as org/name (lowercase).
+public_repos=" ${domain}-ai/lol ${domain}-ai/gold-standards-in-ai ${domain}-ai/mcp-ssh ${domain}-ai/mini ${domain}-ai/open-remote-ssh-tmux ${domain}-ai/claude-task-master ${domain}-ai/ai-task-master ${domain}-ai/ultimate ${owner}/codegraph "
+
+home_re='(^|[^A-Za-z0-9_.-])/(home|Users)/[A-Za-z0-9_.-]+'
+home_ok_re='/(home|Users)/(runner|user|app|you|me)$'
+scratch_re='/tmp/claude-[0-9]+/'
+email_re='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+email_ok_re='(@(example\.(com|org|net)|users\.noreply\.github\.com)|^no-?reply@[a-z0-9.-]+|^git@github\.com)$'
+b=BEGIN
+key_re="-----${b} ([A-Z]+ )?PRIVATE KEY-----"
+token_re="(sk-ant-[A-Za-z0-9_-]{20,}|sk-(proj-)?[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})"
+vendored_path_re='(^|/)(third_party|third-party|vendor|vendored)/'
+binary_path_re='\.(tar|tgz|tar\.gz|tar\.xz|tar\.bz2|zip|7z|a|so|so\.[0-9.]+|o|dylib|dll|lib|jar)$'
+
+# scan <dir> <words_file> <path>...: prints "path: rule" per finding, sorted and unique.
+# One grep per rule over every file keeps a full-tree scan to a few seconds.
+scan() {
+    local dir=$1 words_file=$2
+    shift 2
+    (
+        cd "$dir"
+        printf '%s\n' "$@" | grep -E "$vendored_path_re" | sed 's/$/: third-party source dir (use a vcpkg port)/' || true
+        printf '%s\n' "$@" | grep -E "$binary_path_re" | sed 's/$/: archive or binary library (vcpkg downloads deps)/' || true
+        # -o prints path:match; the match is checked, the path is reported.
+        grep -oHIE "$home_re" -- "$@" | sed -E 's#:[^/]*/#:/#' | grep -vE ":${home_ok_re}" \
+            | sed -E 's/:.*$/: someone'"'"'s home directory/' || true
+        grep -lIE "$scratch_re" -- "$@" | sed 's/$/: agent scratch path/' || true
+        grep -oHIiE "([a-z0-9-]+\\.)+${domain_re}" -- "$@" | grep -viE ":www\\.${domain_re}$" \
+            | sed 's/:.*$/: internal host on our own domain/' || true
+        grep -oHIiE "(github\\.com/|^|[^A-Za-z0-9_./-])${orgs_re}/[A-Za-z0-9_.-]+" -- "$@" \
+            | REPO_RE="${orgs_re}/[a-z0-9_.-]+$" awk -v public="$public_repos" '{
+                  i = index($0, ":"); path = substr($0, 1, i - 1); s = tolower(substr($0, i + 1))
+                  if (!match(s, ENVIRON["REPO_RE"])) next
+                  r = substr(s, RSTART, RLENGTH); sub(/\.git$/, "", r); sub(/\.$/, "", r)
+                  if (index(public, " " r " ") == 0) print path ": private repository"
+              }' || true
+        grep -oHIE "$email_re" -- "$@" | EMAIL_OK=$email_ok_re awk -F: '$2 !~ ENVIRON["EMAIL_OK"] { print $1 ": email address" }' || true
+        # -a: a binary fixture can carry a credential too.
+        grep -laE -- "$key_re" "$@" | sed 's/$/: private key/' || true
+        grep -laE -- "$token_re" "$@" | sed 's/$/: secret token/' || true
+        if [[ -s $words_file ]]; then
+            grep -lIiF -f "$words_file" -- "$@" | sed 's/$/: private word/' || true
+        fi
+    ) | sort -u
+}
+
+words_file=$(mktemp "${TMPDIR:-/tmp}/public-tree.XXXXXXXX")
+cleanup=("$words_file")
+trap 'rm -rf -- "${cleanup[@]}"' EXIT
+printf '%s' "${PUBLIC_TREE_PRIVATE_WORDS:-}" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | { grep -v '^$' || true; } > "$words_file"
+
+if [[ ${1:-} == --self-test ]]; then
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/public-tree.XXXXXXXX")
+    cleanup+=("$fixture")
+    n=0
+    cases=()
+    wants=()
+    # expect <rules, "|"-joined> <text> [path]: the scan of one file holding text gives exactly rules.
+    expect() {
+        local want=$1 text=$2 path=${3:-}
+        n=$((n + 1))
+        path=c$n/${path:-case.md}
+        mkdir -p "$fixture/$(dirname "$path")"
+        printf '%s\n' "$text" > "$fixture/$path"
+        cases+=("$path")
+        wants+=("$want")
+    }
+    expect "someone's home directory" "cd /ho""me/someone/src"
+    expect '' "runs-on: /home/runner/work"
+    expect 'agent scratch path' "clones in /tmp/claude-""1001/s/x"
+    expect 'internal host on our own domain' "url: https://mcp.${domain}.ai/v1"
+    expect '' "see https://www.${domain}.ai and https://${domain}.ai/docs"
+    expect 'private repository' "see ${domain}-ai/vault"
+    expect 'private repository' "github.com/${owner}/secretthing"
+    expect '' "github.com/${domain}-ai/lol and ${domain}-ai/gold-standards-in-ai"
+    expect 'email address' "mail jane""@corp.io"
+    expect '' "Co-Authored-By: Claude <noreply""@anthropic.com>, bob@example.com"
+    expect 'private key' "-----${b} OPENSSH PRIVATE KEY-----"
+    expect 'secret token' "key = \"sk-ant-""api03-$(printf 'a%.0s' {1..30})\""
+    expect 'secret token' "token: ghp_$(printf 'A%.0s' {1..36})"
+    expect 'secret token' "placeholder" "fixtures/blob.bin"
+    # A real binary file (a NUL byte): grep -I would skip it, so this fails unless keys use -a.
+    printf 'bin\000ary ghp_%s\n' "$(printf 'B%.0s' {1..36})" > "$fixture/c$n/fixtures/blob.bin"
+    expect 'private key' "placeholder" "fixtures/key.der"
+    printf 'der\000-----%s RSA PRIVATE KEY-----\n' "$b" > "$fixture/c$n/fixtures/key.der"
+    expect '' "export OPENAI_API_KEY=sk-..."
+    expect 'private word' "# runs on QUIMTEL"
+    expect '' "zorblax-io and quim"
+    expect 'third-party source dir (use a vcpkg port)' "int x;" "third_party/isocline/src/isocline.c"
+    expect 'third-party source dir (use a vcpkg port)' "int x;" "src/vendor/x.hpp"
+    expect 'archive or binary library (vcpkg downloads deps)' "x" "deps/boost.tar.gz"
+    expect 'archive or binary library (vcpkg downloads deps)' "x" "lib/libfoo.so.1.2"
+    expect '' "vcpkg_from_github(REPO daanx/isocline)" "vcpkg-ports/isocline/portfile.cmake"
+    expect '' "int main() {}" "src/lol/archive.cpp"
+    printf 'quimtel\nzorblax.io\n' > "$fixture/words"
+    findings=$(scan "$fixture" "$fixture/words" "${cases[@]}")
+    fails=0
+    for i in "${!cases[@]}"; do
+        got=$(grep -F "${cases[$i]}: " <<< "$findings" | sed 's/^[^:]*: //' | tr '\n' '|' | sed 's/|$//' || true)
+        if [[ $got != "${wants[$i]}" ]]; then
+            printf 'check-public-tree self-test %s: expected [%s], got [%s]\n' "${cases[$i]}" "${wants[$i]}" "$got" >&2
+            fails=$((fails + 1))
+        fi
+    done
+    if [[ $fails -ne 0 ]]; then exit 1; fi
+    echo "check-public-tree self-test: all $n cases pass"
+    exit 0
+fi
+
+[[ $(git -C "$repo_root" rev-parse --show-toplevel) == "$repo_root" ]] || { echo "check-public-tree: git answers for another repository's tree" >&2; exit 1; }
+mapfile -d '' files < <(git -C "$repo_root" ls-files -z)
+# Deleted but not yet staged files are still listed; scan what is on disk.
+present=()
+links=()
+for path in "${files[@]}"; do
+    # A symlink publishes its target string, whatever it points at: scan the string, not the target.
+    if [[ -L $repo_root/$path ]]; then
+        links+=("$path")
+        continue
+    fi
+    [[ -f $repo_root/$path ]] || continue
+    # The rule greps cannot tell "unreadable" from "no match", so an unreadable file fails here.
+    [[ -r $repo_root/$path ]] || { echo "check-public-tree: $path is unreadable, so it cannot be scanned" >&2; exit 1; }
+    present+=("$path")
+done
+grep -qxF "$self" <<< "$(printf '%s\n' "${present[@]}")" || { echo 'check-public-tree: the scan does not see this file, so its root is wrong' >&2; exit 1; }
+findings=$(scan "$repo_root" "$words_file" "${present[@]}")
+if [[ ${#links[@]} -gt 0 ]]; then
+    targets=$(mktemp -d "${TMPDIR:-/tmp}/public-tree.XXXXXXXX")
+    cleanup+=("$targets")
+    for path in "${links[@]}"; do
+        mkdir -p "$targets/$(dirname "$path")"
+        readlink -- "$repo_root/$path" > "$targets/$path"
+    done
+    findings=$(printf '%s\n%s\n' "$findings" "$(scan "$targets" "$words_file" "${links[@]}")" | grep -v '^$' || true)
+fi
+if [[ -s $words_file ]]; then words="$(wc -l < "$words_file" | tr -d ' ') private words"; else words='no private words (PUBLIC_TREE_PRIVATE_WORDS unset)'; fi
+echo "check-public-tree: scanned ${#present[@]} tracked files and ${#links[@]} symlink targets, $words" >&2
+if [[ -n $findings ]]; then
+    printf '%s\n' "$findings" >&2
+    echo "check-public-tree: $(wc -l <<< "$findings" | tr -d ' ') finding(s); rule per file, value withheld" >&2
+    exit 1
+fi

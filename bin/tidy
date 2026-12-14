@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# clang-tidy (.clang-tidy: bugprone, clang-analyzer, concurrency, cppcoreguidelines, performance,
+# ...) over lol's own sources, through run-clang-tidy and a configured preset's compile database.
+#
+# Usage: bin/tidy [--preset <name>] [--all] [file...]
+#   file...        exactly these files
+#   --all          every src/ and tests/ .cpp (the default on main)
+#   (neither)      the .cpp files changed against the base: the PR's base in CI, the merge base
+#                  with origin/main locally; a changed header widens the run to --all
+#   --preset       compile database to use (default: debug); configure it first
+# Env:   LOL_TIDY=all|changed overrides the scope · LOL_JOBS parallel jobs (default 4)
+#
+# Exit codes: 0 clean · 75 no clang-tidy, run-clang-tidy or compile database · other: findings
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source bin/lib.sh
+
+preset=debug
+scope=${LOL_TIDY:-}
+files=()
+explicit=0
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --preset) preset=${2:?--preset needs a name}; shift 2 ;;
+        --all) scope=all; shift ;;
+        -*) echo "bin/tidy: unknown option $1" >&2; exit 2 ;;
+        *) files+=("$(realpath -m --relative-to=. -- "$1")"); explicit=1; shift ;;
+    esac
+done
+
+need clang-tidy git
+version=$(clang-tidy --version | sed -n 's/.*version \([0-9]*\).*/\1/p')
+# The runner matching clang-tidy's version first: an unversioned run-clang-tidy can belong to an
+# older LLVM and default to its own clang-tidy, which may not parse the current libstdc++.
+runner=$(command -v "run-clang-tidy-$version" || command -v run-clang-tidy || true)
+[[ -n $runner ]] || { echo "bin/tidy: missing run-clang-tidy (or run-clang-tidy-$version)" >&2; exit 75; }
+db=build/$preset
+[[ -f $db/compile_commands.json ]] || { echo "bin/tidy: no $db/compile_commands.json: cmake --preset $preset" >&2; exit 75; }
+
+# Our translation units; boost_impl.cpp only includes Boost's implementation.
+all_sources() { git ls-files -- 'src/*.cpp' 'tests/*.cpp' | grep -vxF src/boost_impl.cpp || true; }
+
+if [[ ${#files[@]} -eq 0 ]]; then
+    if [[ -z $scope ]]; then
+        branch=${GITHUB_REF:-refs/heads/$(git rev-parse --abbrev-ref HEAD)}
+        if [[ $branch == refs/heads/main ]]; then scope=all; else scope=changed; fi
+    fi
+    if [[ $scope == changed ]]; then
+        if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+            base=HEAD^1 # a pull_request checkout is the merge commit; its first parent is the base
+        else
+            base=$(git merge-base HEAD origin/main 2>/dev/null || true)
+        fi
+        if [[ -z $base ]]; then
+            scope=all
+        else
+            mapfile -t changed < <({
+                git diff --name-only --diff-filter=d "$base" -- src tests .clang-tidy
+                git ls-files --others --exclude-standard -- src tests
+            } | sort -u)
+            # A header or the rules themselves reach every translation unit.
+            if printf '%s\n' "${changed[@]}" | grep -qE '\.hpp$|^\.clang-tidy$'; then
+                scope=all
+            else
+                mapfile -t files < <(printf '%s\n' "${changed[@]}" | grep -E '\.cpp$' | grep -vxF src/boost_impl.cpp || true)
+            fi
+        fi
+    fi
+    [[ $scope == all ]] && mapfile -t files < <(all_sources)
+fi
+
+if [[ ${#files[@]} -eq 0 ]]; then
+    echo "bin/tidy: no C++ source changed, nothing to check" >&2
+    exit 0
+fi
+
+# run-clang-tidy takes regexes over the database's absolute paths: anchor each file exactly.
+root=$(pwd)
+regexes=()
+for f in "${files[@]}"; do
+    if ! grep -qF "\"$root/$f\"" "$db/compile_commands.json"; then
+        # Named on the command line: an error. Found by scope: a file this preset does not build
+        # (a sanitizer canary of another preset), said out loud.
+        if [[ $explicit -eq 1 ]]; then
+            echo "bin/tidy: $f is not in $db/compile_commands.json, so clang-tidy cannot check it" >&2
+            exit 2
+        fi
+        echo "bin/tidy: $f is not built by the $preset preset, not checked here" >&2
+        continue
+    fi
+    regexes+=("^$(sed 's/[.[\*^$()+?{|]/\\&/g' <<< "$root/$f")\$")
+done
+[[ ${#regexes[@]} -gt 0 ]] || { echo "bin/tidy: nothing in scope is built by the $preset preset" >&2; exit 0; }
+echo "bin/tidy: ${#regexes[@]} file(s), $preset database" >&2
+# GCC-only warning flags in a GCC database are unknown to clang: not a finding.
+"$runner" -quiet -clang-tidy-binary "$(command -v clang-tidy)" -p "$db" -j "${LOL_JOBS:-4}" -extra-arg=-Wno-unknown-warning-option "${regexes[@]}"
