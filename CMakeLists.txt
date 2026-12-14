@@ -94,6 +94,11 @@ lol_embed(lol_embedded_sources
 file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol/*.cpp)
 add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedded_sources})
 target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
+# boost_impl.cpp holds only Boost's own implementation. GCC's -Wnull-dereference runs after inlining
+# and fires inside Asio's scheduler under -fsanitize=thread (a false positive in a system header it
+# cannot suppress there); our own sources keep the warning.
+set_source_files_properties(src/boost_impl.cpp PROPERTIES
+  COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-null-dereference>")
 target_link_libraries(lol_core
   PUBLIC lol_options
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex
