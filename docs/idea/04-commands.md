@@ -91,6 +91,15 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 - `/model` with no catalog (no `/v1/models` on the endpoint) → every role uses the chosen model.
 
 ### Dynamic: say it in words, per command
+How words map to roles:
+| You say | Main (orchestrator) | Workers / subagents | Judge, explore |
+|---|---|---|---|
+| "using X" / "with X" | **stays your default** | X | auto (unchanged) |
+| "just X" / "only X" | X | X | X |
+| "X orchestrates" / "main X" / "X plans" | X | unchanged | unchanged |
+| "X for explore" / "X judges" | unchanged | unchanged | that role = X |
+The orchestrator is the one model you chose with `/model`; a plain "using X" never silently swaps it.
+
 Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then they persist like `/model`). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_team`).
 
 Worked example: one router, two upstreams behind it.
@@ -103,8 +112,9 @@ $ lol
                                   → this /planx only: every role = opus (no cheap explorers, opus judges)
 /feature docs/plans/…/101-rate-limits/
                                   → back to the auto staff: opus main + workers, GLM explore + judge
-/feature use glm 5.4 from z.ai for the workers, opus plans and reviews: add the admin page
-                                  → this run: main/judge/review = opus, worker = glm-5.4 (z.ai via mar)
+/feature do this plan docs/plans/…/101-rate-limits/ using glm 5.4
+                                  → this run: orchestrator = opus (the default), workers = glm-5.4 (z.ai via mar),
+                                    explore/judge = auto staff
 from now on use kimi k3 for explore
                                   → persisted: explore = kimi-k3 (wherever the catalog serves it)
 ```
