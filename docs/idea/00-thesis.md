@@ -13,6 +13,10 @@
 | Node/Python runtime, 200 MB of deps, 1 s cold start | One static C++23 binary, ms startup, `lol update` swaps it in place |
 | Generic system prompt | A doctrine distilled from thousands of real daily runs ([08-prompts-and-skills.md](08-prompts-and-skills.md)) |
 
+## Who it's for
+- **Busy devs** who run AI on many repos and have no time to answer it.
+- **Newcomers**, who gain even more: they don't know how to steer an AI yet, and with lol they don't need to. Planning, proving, root-causing, shipping a PR and cleaning up are built into the system prompt, the skills and the judge. Plain words in, senior-engineer behaviour out. No prompt craft, no `/goal`, no CLAUDE.md required (lol reads the code when there is none).
+
 ## Principles
 0. **The dev decides; the agent executes.** The human is the boss and their time is the scarcest resource in the loop. The agent works for them: never makes them wait, answer, or redo; an explicit instruction from the dev always wins; they can redirect at any moment (queued message, Esc) and the agent folds it in without friction.
 1. **Output above all.** The measure is shipped, verified work per hour of the dev's attention. Tokens, turns and model calls are spent freely to get more of it: parallel agents, a second model to judge, a full gate every time. lol never trades output for token savings.

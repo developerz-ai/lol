@@ -42,6 +42,16 @@ Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/resume` (latest 4 h
 ## Output
 Streamed markdown, tool calls collapsed to one line each (`✓ edit src/x.cpp +12 −3`, `✓ bash make test (4.1 s)`), expand with `Ctrl-O`. Final report always ends with: what changed, what was verified (the commands), what was deferred and why.
 
+## First run
+No config and no provider key in the env → lol prints, once, and exits 2:
+```
+lol needs one model provider. Quickest:
+  export OPENROUTER_API_KEY=…      # or ANTHROPIC_API_KEY / OPENAI_API_KEY + OPENAI_BASE_URL
+  lol
+More (profiles, mixing providers): docs/idea/02-providers-and-profiles.md
+```
+With a key: straight into the REPL, default model = the provider's best coding model from its catalog. A repo with no instruction files works as-is; the banner suggests `/init` once.
+
 ## Exit codes (`-p`)
 `0` done and verified · `1` stopped with a reason · `2` config/provider error · `3` budget exhausted.
 

@@ -12,7 +12,7 @@ Give it a goal. It plans, builds, verifies, ships, and tells you what it did. It
 > **Status `As of 2026-12-14`: design + skeleton.** The design is complete in [`docs/idea/`](docs/idea/README.md). The binary builds and runs `lol -v` / `lol -h`; the agent itself is milestone M1 ([roadmap](docs/idea/13-roadmap.md)). Nothing below the quick start runs yet.
 
 ## Why
-You run AI on many repos a day. You don't have time to answer it. Today's agents ask for permission per command, stop when the model ends its turn whether the work is done or not, and lock you into one vendor.
+You run AI on many repos a day. You don't have time to answer it. Or you're new to coding with AI and don't know how to steer it yet: with lol you don't have to. Today's agents ask for permission per command, stop when the model ends its turn whether the work is done or not, and lock you into one vendor.
 
 | | lol |
 |---|---|
