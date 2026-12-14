@@ -18,7 +18,7 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
         {Call{"t1", "read", R"({"path":"calc.sh"})"}},
         {Call{"t2",
               "edit",
-              R"({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})"}},
+              R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
         {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
         {Say{"Changed: calc.sh adds.\nVerified: ./test.sh exit 0.\nDeferred: nothing."}},
     });

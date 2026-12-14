@@ -26,6 +26,11 @@ std::vector<std::string> LolWorld::env(bool terminal) const {
     env.push_back(std::format("ANTHROPIC_BASE_URL={}", base_url_));
     env.push_back("ANTHROPIC_API_KEY=e2e-not-a-real-key");
     env.push_back("LOL_NO_UPDATE_CHECK=1");
+    // Hermetic: anything that is not the fake provider (models.dev, web fetches) goes to a
+    // dead proxy and fails fast instead of touching the internet.
+    env.push_back("HTTPS_PROXY=http://127.0.0.1:9");
+    env.push_back("HTTP_PROXY=http://127.0.0.1:9");
+    env.push_back("NO_PROXY=127.0.0.1,localhost");
     env.push_back(terminal ? "TERM=xterm-256color" : "TERM=dumb");
     env.push_back("NO_COLOR=1");
     for (const auto& kv : extra_) {

@@ -25,7 +25,7 @@ ScriptedModel fix_calc_script() {
         {Say{"Reading the adder."}, Call{"t1", "read", R"({"path":"calc.sh"})"}},
         {Call{"t2",
               "edit",
-              R"({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})"}},
+              R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
         {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
         {Say{"Changed: calc.sh adds instead of subtracting.\n"
              "Verified: ./test.sh exit 0.\nDeferred: nothing."}},
