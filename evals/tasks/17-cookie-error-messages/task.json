@@ -1,0 +1,14 @@
+{
+  "id": "17-cookie-error-messages",
+  "kind": "refactor",
+  "repo": "https://github.com/jshttp/cookie",
+  "base": "48d553b1cfa9e6fc55f3f5d0d1df149f921aad73",
+  "gold": "31575c8a612bfe63ff916901ce92e97202a90481",
+  "hidden": [
+    "src/stringify-cookie.spec.ts",
+    "src/stringify-set-cookie.spec.ts"
+  ],
+  "setup": "npm ci --ignore-scripts --no-audit --no-fund",
+  "check": "npx vitest run src/parse-cookie.spec.ts src/parse-set-cookie.spec.ts src/stringify-cookie.spec.ts src/stringify-set-cookie.spec.ts",
+  "notes": "all four spec files run: the hidden stringify specs pin the new messages, the parse specs pin that behaviour did not change. The stringify specs include a large generated top-sites table, so the check takes about a minute."
+}

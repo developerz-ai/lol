@@ -1,0 +1,12 @@
+{
+  "id": "06-more-itertools-circular-shifts-steps",
+  "kind": "feature",
+  "repo": "https://github.com/more-itertools/more-itertools",
+  "base": "9df92dae3887383f053cf548ca21a89850699c9a",
+  "gold": "fb95291e8f9ac590a88b99252eba5488ef984b4c",
+  "hidden": [
+    "tests/test_more.py"
+  ],
+  "setup": "",
+  "check": "PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_more.py -k CircularShiftsTests"
+}

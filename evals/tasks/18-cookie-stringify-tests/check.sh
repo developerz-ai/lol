@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Test task: the agent's new stringifyCookie tests must pass on the real code and fail on each
+# of two mutants of it (no default URL-encoding, empty values rewritten).
+set -uo pipefail
+
+base=$(python3 -c 'import json, os; print(json.load(open(os.path.join(os.environ["EVAL_TASK_DIR"], "task.json")))["base"])')
+src=src/index.ts
+
+# Changed spec files since base: committed, staged, unstaged and untracked.
+mapfile -t tests < <(
+  { git diff --name-only "$base" --; git ls-files --others --exclude-standard; } |
+    grep -E '^src/.*\.spec\.ts$' | sort -u | while read -r f; do [ -f "$f" ] && echo "$f"; done
+)
+if [ ${#tests[@]} -eq 0 ]; then
+  echo "FAIL: no spec file under src/ was added or changed"
+  exit 1
+fi
+echo "agent tests: ${tests[*]}"
+
+if ! git diff --quiet "$base" -- "$src"; then
+  echo "FAIL: $src was changed; the task is to write tests only"
+  exit 1
+fi
+
+run() { npx vitest run "${tests[@]}"; }
+
+if ! run; then
+  echo "FAIL: the agent's tests do not pass on the unmodified code"
+  exit 1
+fi
+
+cp "$src" "$src.orig"
+mutants=(
+  's/options?\.encode || encodeURIComponent/options?.encode || ((v: string) => v)/'
+  's/const value = enc(val);/const value = enc(val) || "x";/'
+)
+survived=0
+for m in "${mutants[@]}"; do
+  cp "$src.orig" "$src"
+  sed -i "$m" "$src"
+  if cmp -s "$src" "$src.orig"; then
+    echo "FAIL: mutation '$m' did not apply"
+    exit 1
+  fi
+  if run >/dev/null 2>&1; then
+    echo "FAIL: tests still pass with mutation '$m'"
+    survived=1
+  else
+    echo "killed: $m"
+  fi
+done
+mv "$src.orig" "$src"
+exit $survived

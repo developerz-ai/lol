@@ -1,0 +1,12 @@
+{
+  "id": "08-pathspec-recursive-path-error",
+  "kind": "refactor",
+  "repo": "https://github.com/cpburnz/python-pathspec",
+  "base": "bce9a57907f0561c9fd4dd2d960cf5d77dedbf87",
+  "gold": "7fb003d2ea1f0b65c2df63e03624d75be30a7fbb",
+  "hidden": [
+    "tests/test_01_util.py"
+  ],
+  "setup": "",
+  "check": "PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_01_util.py -k IterTreeTest && PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -c 'import pathspec, pathspec.util as u; assert u.RecursionError is u.RecursivePathError, \"util.RecursionError alias\"; assert pathspec.RecursionError is pathspec.RecursivePathError, \"package alias\"; assert \"RecursivePathError\" in pathspec.__all__, \"__all__\"'"
+}

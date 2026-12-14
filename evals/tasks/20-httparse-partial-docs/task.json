@@ -1,0 +1,10 @@
+{
+  "id": "20-httparse-partial-docs",
+  "kind": "docs",
+  "repo": "https://github.com/seanmonstar/httparse",
+  "base": "dc64fbeaa0419604091256b1bab2549682d32bae",
+  "gold": "4b902ecfa09087c54e5b81e3dc674da5fff19722",
+  "hidden": [],
+  "setup": "",
+  "check": "bash \"$EVAL_TASK_DIR/check.sh\""
+}

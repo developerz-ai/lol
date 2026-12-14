@@ -7,6 +7,8 @@
 #   3. asan          configure + build with ASan+UBSan (LSan on) and -Werror, run every test
 #   4. clang-tidy    bin/tidy: files changed vs the base on a branch/PR, every file on main
 #   5. tsan          configure + build with TSan, run the tests labelled `concurrency`
+#   6. bench, evals  bench/selftest (the budget harness against a stand-in lol) and the eval
+#                    harness unit tests (no network, no model)
 #
 # bin/check <path>...       the scoped fast gate, for the files you touched:
 #   public-tree scan, clang-format and clang-tidy on those files, the debug build, and only the
@@ -95,6 +97,10 @@ step clang-tidy bin/tidy --preset asan
 step "tsan configure" cmake --preset tsan --log-level=WARNING
 step "tsan build" cmake --build --preset tsan
 step "tsan tests" ctest --preset tsan -L concurrency --no-tests=ignore
+
+need python3
+step "bench selftest" bench/selftest
+step "eval harness" python3 -m unittest discover -s evals/tests
 
 ccache_report
 echo "bin/check: green"

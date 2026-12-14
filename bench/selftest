@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Proves the bench harness itself, hermetically, against bench/fake_lol.py (a stand-in that
+# talks to the fake provider the way lol does): every metric is measured, and compare passes,
+# flags a regression, a missed budget, a missing baseline and an empty budget file.
+# Fast (a few seconds) and deterministic in its verdicts; run it in the gate: heavy bench/selftest
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source bench/lib.sh
+build_harness
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail() { echo "bench/selftest: FAIL: $*" >&2; exit 1; }
+
+"$bench_harness" run --lol bench/fake_lol.py --runs 3 --out "$tmp/results.json" 2>"$tmp/run.log" ||
+  { cat "$tmp/run.log" >&2; fail "harness run against fake_lol"; }
+for m in startup_ms binary_mb idle_rss_mb stream_rss_mb first_token_ms; do
+  grep -q "\"$m\": [0-9]" "$tmp/results.json" || fail "results miss $m"
+done
+
+generous='{"startup_ms":{"budget":100000},"binary_mb":{"budget":100000},"idle_rss_mb":{"budget":100000},"stream_rss_mb":{"budget":100000},"first_token_ms":{"budget":100000}}'
+echo "$generous" >"$tmp/budgets.json"
+# Expect the compare verdict ($1 = 0 pass / 1 fail) and, on failure, a line matching $2.
+expect() {
+  local want=$1 pattern=$2 baseline=$3 budgets=$4 got=0
+  "$bench_harness" compare --results "$tmp/results.json" --baseline "$baseline" \
+    --budgets "$budgets" >"$tmp/compare.log" 2>&1 || got=$?
+  [[ $got == "$want" ]] || { cat "$tmp/compare.log" >&2; fail "compare exited $got, want $want ($pattern)"; }
+  [[ -z $pattern ]] || grep -q "$pattern" "$tmp/compare.log" ||
+    { cat "$tmp/compare.log" >&2; fail "compare output lacks '$pattern'"; }
+}
+
+expect 0 "" "$tmp/results.json" "$tmp/budgets.json"
+# Baseline at half of every result: each metric regressed by 100 %.
+awk '/: [0-9]/ { c = ($0 ~ /,$/) ? "," : ""; split($0, a, ": "); v = a[2]; sub(/,$/, "", v)
+                printf "%s: %.3f%s\n", a[1], v / 2, c; next } { print }' "$tmp/results.json" \
+    >"$tmp/half.json"
+expect 1 "regressed > 20%" "$tmp/half.json" "$tmp/budgets.json"
+echo '{}' >"$tmp/empty.json"
+expect 1 "no baseline, could not compare" "$tmp/empty.json" "$tmp/budgets.json"
+echo '{"startup_ms":{"budget":0.001}}' >"$tmp/tight.json"
+expect 1 "over budget" "$tmp/results.json" "$tmp/tight.json"
+expect 1 "nothing compared is never green" "$tmp/results.json" "$tmp/empty.json"
+echo '{"stream_rss_mb":{"budget":100000},"never_measured":{"budget":1}}' >"$tmp/extra.json"
+expect 1 "not measured" "$tmp/results.json" "$tmp/extra.json"
+
+# A binary that fails `-v` must fail the run, not produce a number.
+if "$bench_harness" run --lol /bin/false --only startup_ms --runs 1 --out "$tmp/false.json" 2>/dev/null; then
+  fail "a failing lol -v was measured as a success"
+fi
+echo "bench/selftest: green"
