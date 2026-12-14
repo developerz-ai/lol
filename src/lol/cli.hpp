@@ -22,7 +22,7 @@ struct Models {
 struct Run {
     std::string prompt;
     std::string model;  // -m: alias | profile/provider/model; empty = the persistent default
-    std::string resume; // -r <id>; "last" for -c
+    std::string resume; // -c: "last"; -r: "pick", or "1".."4" for the Nth latest session here
     std::string worktree;
     bool headless = false;
     bool json = false;

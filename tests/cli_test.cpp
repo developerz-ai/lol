@@ -49,6 +49,11 @@ int main() {
     check(run_of({"-c"}).resume == "last", "-c resumes the last session");
     check(run_of({"--", "-v", "is", "a", "word"}).prompt == "-v is a word", "-- ends flags");
     check(run_of({"-w", "wt1"}).worktree == "wt1", "-w sets the worktree");
+    check(run_of({"-r"}).resume == "pick", "-r alone opens the picker");
+    check(run_of({"-r", "2"}).resume == "2", "-r 2 picks the second latest");
+    const auto resumed = run_of({"-r", "add", "tests"});
+    check(resumed.resume == "pick" && resumed.prompt == "add tests",
+          "-r does not eat a prompt word");
 
     if (failures == 0) {
         std::println("cli: all checks passed");

@@ -1,6 +1,6 @@
 # lol
 
-The coding agent CLI for busy devs: one C++23 binary, any OpenAI/Anthropic-compatible provider, three commands (`/planx`, `/feature`, `/init`), yolo only, never asks.
+The coding agent CLI for busy devs: one C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, never asks.
 
 **Status `As of 2026-12-14`:** design done (`docs/idea/`), M0 skeleton runs (`lol -v`, `lol -h`, arg parsing). Everything else prints "not built yet". Never describe unbuilt behaviour as existing.
 

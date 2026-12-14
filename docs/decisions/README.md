@@ -6,6 +6,6 @@ One record per one-way door. Format: context · decision · consequences · date
 |---|---|
 | [001](001-cpp23-single-binary.md) | C++23, one static binary |
 | [002](002-yolo-only.md) | Yolo is the only mode: no permission system |
-| [003](003-three-commands.md) | Three workflow commands; /goal folded into /feature |
+| [003](003-five-commands.md) | Five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`); /goal folded into /feature |
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
 | [005](005-linux-first.md) | Linux first; macOS after v1 |

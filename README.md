@@ -19,7 +19,7 @@ You run AI on many repos a day. You don't have time to answer it. Or you're new 
 | Permissions | **None. Yolo is the only mode.** No prompts, no allow-lists, no settings file to tune |
 | Stopping | `/feature` runs until a separate judge confirms every done-when item, with proof from this run |
 | Providers | Any OpenAI- or Anthropic-compatible endpoint. Profiles → providers → models. **Mix two providers in one run** |
-| Commands | Three: `/planx`, `/feature`, `/init` |
+| Commands | Five: `/planx`, `/feature`, `/init`, `/resume`, `/model` |
 | Your repo | Auto-detects every agent's files as-is: Claude Code, Codex, opencode, pi, Gemini, Qwen, Cursor, Copilot, Windsurf, Cline, Aider, Kiro (instructions, commands, subagents, skills, MCP) |
 | Runtime | One static C++23 binary (Linux first). Milliseconds to start, tens of MB of RAM, `lol update` |
 | Brain | A system prompt distilled from thousands of real daily agent runs + the best of 8 open agents |
@@ -44,7 +44,8 @@ In the REPL:
 /init            new dir → design docs, README, CLAUDE.md, .claude/ · existing repo → CLAUDE.md + .claude/ from the code
 /planx <goal>    plan only → docs/plans/YYYY/MM/DD/1NN-slug/ (overview, slices, status.yml)
 /feature <goal>  idea → merged PR, re-verified; keeps going until it's actually done
-/model           pick profile → provider → model; persists as the default
+/resume          pick one of the latest 4 sessions here; an unfinished /feature picks up where it stopped
+/model           pick profile → provider → model (persists); lol picks the subagents' models from it
 ```
 
 ### Providers: plug in every token source you have
@@ -93,7 +94,7 @@ One Linux box and one terminal is all it needs: export a provider key and run `l
 |---|---|
 | [Thesis](docs/idea/00-thesis.md) | yolo only, autonomy, done means verified |
 | [Agent loop](docs/idea/03-agent-loop.md) | tools, context, compaction, the judge |
-| [Commands](docs/idea/04-commands.md) | `/planx`, `/feature`, `/init` |
+| [Commands](docs/idea/04-commands.md) | `/planx`, `/feature`, `/init`, `/resume`, `/model` |
 | [Subagents](docs/idea/05-subagents-and-teams.md) | one checkout, file sets as locks, roles → models |
 | [Worktrees and queues](docs/idea/06-worktrees-and-queues.md) | message queue, machine-wide heavy queue, run queue |
 | [Hygiene](docs/idea/09-hygiene.md) | the only guards: keep repos clean |

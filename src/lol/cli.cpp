@@ -56,11 +56,10 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
             }
             run.model = std::move(*v);
         } else if (arg == "-r" || arg == "--resume") {
-            auto v = value();
-            if (!v) {
-                return std::unexpected(v.error());
-            }
-            run.resume = std::move(*v);
+            // Optional index: only 1-4 counts as one, so `lol -r fix the bug` stays a prompt.
+            const bool has_index = i + 1 < args.size() && args[i + 1].size() == 1 &&
+                                   args[i + 1][0] >= '1' && args[i + 1][0] <= '4';
+            run.resume = has_index ? std::string{args[++i]} : std::string{"pick"};
         } else if (arg == "-w" || arg == "--worktree") {
             auto v = value();
             if (!v) {
@@ -89,7 +88,7 @@ std::string_view help_text() {
   lol [prompt]            REPL in this dir (prompt sent first if given)
   lol -p "…"              headless: run to done, print the report, exit
   lol -c                  continue the last session here
-  lol -r [id]             resume a session
+  lol -r [1-4]            resume one of the latest 4 sessions here
   lol -m <ref>            model: alias | profile/provider/model
   lol -w <name>           run in worktree .claude/worktrees/<name>
   lol --json              with -p: JSON event stream
@@ -97,7 +96,7 @@ std::string_view help_text() {
   lol update              self-update from GitHub Releases
   lol -v                  version
 
-In the REPL: /planx  /feature  /init  /model
+In the REPL: /planx  /feature  /init  /resume  /model
 )";
 }
 

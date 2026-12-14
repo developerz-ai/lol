@@ -1,4 +1,4 @@
-# 04 — The three commands
+# 04 — The five commands
 
 Prompts live in `prompts/commands/*.md`, embedded in the binary. A repo's own `.claude/commands/planx.md` or `feature.md` **wins** over the built-in (it carries that repo's real commands); lol appends its doctrine footer either way.
 
@@ -62,6 +62,53 @@ Claude Code's `/init`, done properly: read the tree, build files, CI config, tes
 - `docs/idea/` only when the repo has no design docs and the code shows a non-obvious design worth recording.
 - `tmp/` in `.gitignore`.
 Existing `.claude/` content is kept; lol merges, and reports what it added or changed.
+
+## `/resume [1-4]` — back to where it was
+Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -r`) shows them, newest first:
+```
+1  12 min ago  /feature backups to 3 clouds     stopped: Esc · 2/5 done · PRs 1/3 · 1.2M tok
+2  3 h ago     /planx pricing page              done · plan 2026/12/14/102-pricing-page
+3  yesterday   fix flaky auth test              done · PR #88 merged
+4  2 days ago  /init                            done
+```
+Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest.
+- Restores the full history (compacted as stored), the team, the cwd/worktree, the todo list, and live background state it can re-attach to (an open PR is re-read with `pr_status`).
+- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr_status`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed.
+- A finished session resumes as a plain conversation with all its context.
+
+## `/model [ref]` — pick once, lol staffs the rest
+`/model` opens a fuzzy picker: profile → provider → model (or type a ref, alias or team: `/model kimi`, `/model duo`). The choice is the persistent default (`~/.lol/config.toml` + `lol.db`).
+
+**You pick the main model; lol picks the subagents' models** from what your profiles serve, unless a team says otherwise ([02](02-providers-and-profiles.md) § Teams):
+| Role | Auto pick |
+|---|---|
+| `main` | your `/model` choice |
+| `worker` | the main model (best quality for code that ships) |
+| `explore`, `compact`, pulse | the cheapest catalog model in the same profile with tool calling and ≥ 128k context |
+| `judge`, `review` | a capable model from a **different family** than `main` when one exists (independent read), else `main` |
+- The main agent may still route one task elsewhere (`task {model}`): a hard diagnosis to the strongest model, a bulk sweep to the cheap one. It says why in one line.
+- Never crosses profiles: a work `/model` never spends a personal account.
+- `/model` with no catalog (no `/v1/models` on the endpoint) → every role uses the chosen model.
+
+### Dynamic: say it in words, per command
+Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then they persist like `/model`). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_team`).
+
+Worked example: one router, two upstreams behind it.
+```
+$ lol
+/model opus                       → work/mar/claude-opus-5-5 (persisted)
+                                    auto staff from mar's catalog: explore/compact = glm-5-air (z.ai via mar),
+                                    judge = glm-5.4 (z.ai via mar, other family), worker = opus
+/planx with just opus: rate limits for the public API
+                                  → this /planx only: every role = opus (no cheap explorers, opus judges)
+/feature docs/plans/…/101-rate-limits/
+                                  → back to the auto staff: opus main + workers, GLM explore + judge
+/feature use glm 5.4 from z.ai for the workers, opus plans and reviews: add the admin page
+                                  → this run: main/judge/review = opus, worker = glm-5.4 (z.ai via mar)
+from now on use kimi k3 for explore
+                                  → persisted: explore = kimi-k3 (wherever the catalog serves it)
+```
+The status line always shows the live staff (`opus + glm`), and each subagent row in the agent panel shows its model, so nothing is hidden.
 
 ## Limits
 `/feature` merges only when the forge lets it (required checks, reviews); a refused merge is reported, never forced with admin flags.

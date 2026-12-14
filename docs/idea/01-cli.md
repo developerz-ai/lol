@@ -8,7 +8,7 @@ lol                         REPL in this dir (resumes nothing; new session)
 lol "fix the flaky test"    REPL, first prompt sent
 lol -p "…"                  headless: run to done, print the final report, exit 0/1
 lol -c                      continue the last session in this dir
-lol -r [id]                 resume one of the latest 4 sessions here (picker when no id)
+lol -r [1-4]                resume one of the latest 4 sessions here (picker when no number); same as /resume
 lol -m <ref>                model for this run: alias | profile/provider/model  (see 02)
 lol -w <name>               run in worktree .claude/worktrees/<name> (created on demand, see 06)
 lol --json                  with -p: stream events as JSON lines (for scripts / CI)
@@ -25,10 +25,11 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/planx <goal>` | plan only → `docs/plans/YYYY/MM/DD/1NN-slug/` ([04](04-commands.md)) |
 | `/feature <goal>` | build to done, loops until the judge confirms ([04](04-commands.md)) |
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
-| `/model` | pick profile → provider → model; becomes the persistent default |
+| `/resume [1-4]` | back into one of the latest 4 sessions here; an unfinished `/feature` continues its loop ([04](04-commands.md)) |
+| `/model [ref]` | pick profile → provider → model (fuzzy picker, or a ref/alias/team); becomes the persistent default; subagent models follow automatically ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/resume` (latest 4 here), `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add <name> <command…>` or `/mcp add <name> <url>`, live, no restart). Tab completes all of them.
+Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add <name> <command…>` or `/mcp add <name> <url>`, live, no restart). Tab completes all of them.
 
 ## Keys
 | Key | Does |
