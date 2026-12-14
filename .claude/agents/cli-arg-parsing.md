@@ -1,6 +1,6 @@
 ---
 name: cli-arg-parsing
-description: Owns argv parsing and the Run/Version/Help/Init/Update/Models/Resume command shapes in src/lol/cli.*. Use for cli, flags, -v, -h, init, update, models, resume, prompt, argparse, and it follows the change into any other layer.
+description: "Owns argv parsing and the Run/Version/Help/Init/Update/Models/Resume command shapes in src/lol/cli.*. Use for cli, flags, -v, -h, init, update, models, resume, prompt, argparse, and it follows the change into any other layer."
 ---
 
 > Specialist definition for this repo, owned by its maintainers. Correct it in place; setup never overwrites a definition that exists.

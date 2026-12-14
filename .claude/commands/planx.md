@@ -19,7 +19,7 @@ $ARGUMENTS
 3. Explore read-only, in parallel (Explore agents) when the area is wide. Every premise in the ask gets checked against `src/`, `docs/` and `git log`; a disproved one goes under Risks with the `file:line`.
 4. Preflight + decisions: check and fix what the work needs (toolchain, vcpkg deps, `gh auth status`, green `main`); decide every open question with a one-line why. Both go in `overview.md`.
 5. Write `overview.md`: goal (1-2 sentences), context (`path:line` facts only), slices in execution order with a one-line hook, done when (verifiable: `bin/check`, a `lol -p` smoke, a test name), risks.
-6. One `<NN>-<area>.md` per path-disjoint area (`01-net-client.md`, `02-tools.md`, `03-tui.md`): depends on · files to change (`path:line` — what, why) · steps · tests (doctest file, the `ctest -R` filter) · done when.
+6. One `<NN>-<area>.md` per path-disjoint area (`01-net-client.md`, `02-tools.md`, `03-tui.md`): depends on · files to change (`path:line` — what, why) · steps · tests (Catch2 file, the `ctest -R` filter) · done when.
 7. Write `status.yml`: `plan, title, status, created_by, worked_by, owner, percent, current_focus, slices, evidence, works, tried_failed, deviations, next_step, last_updated`.
 8. Add a line to `docs/README.md` § Plans.
 

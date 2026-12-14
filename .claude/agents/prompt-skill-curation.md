@@ -1,6 +1,6 @@
 ---
 name: prompt-skill-curation
-description: Owns the product prompts in prompts/ and built-in skills in skills/. Use for prompt, skill, subagent, judge, compact, system, planx, feature, hive, hygiene, and it follows the change into any other layer.
+description: "Owns the product prompts in prompts/ and built-in skills in skills/. Use for prompt, skill, subagent, judge, compact, system, planx, feature, hive, hygiene, and it follows the change into any other layer."
 ---
 
 > Specialist definition for this repo, owned by its maintainers. Correct it in place; setup never overwrites a definition that exists.

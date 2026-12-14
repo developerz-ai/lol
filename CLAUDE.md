@@ -13,6 +13,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | The idea docs are the spec | `docs/idea/` wins; change the doc first (same PR), then the code |
 | Simple but powerful | fewest commands, flags and concepts; a new flag or command needs a decision record |
 | Yolo only | no permission system, hooks, settings UI, injection filters; ever ([decision 002](docs/decisions/002-yolo-only.md)) |
+| No libs in git | every dependency is downloaded at dev, CI and build time by vcpkg (pinned baseline; overlay port pinned by SHA512 for one not in the registry); never `third_party/`, `vendor/`, submodules or archives |
 | RAII everything | processes, fds, temp files, SQLite txns, worktrees, heavy slots: owned by an object, released in its destructor |
 | `std::expected` for failure | no exceptions on hot paths; never swallow an error |
 | Arena per turn | per-turn allocations through `std::pmr` / Boost.JSON monotonic resources |
@@ -34,6 +35,8 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | `docs/decisions/` | one-way doors |
 | `docs/research/` | distilled prior art and stack research |
 | `docs/plans/` | `/planx` output |
+| `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per module + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, release) |
+| `.dz/` | developerz.ai maintainer + reviewer config (`maintainer/reviewer.md` is the review-time distillation of this file) |
 
 ## Commands
 ```bash
