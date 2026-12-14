@@ -18,9 +18,9 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           filters: |
             code:
@@ -49,10 +49,10 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache clang-format-19 clang-19
       - run: sudo ln -sf /usr/bin/clang-format-19 /usr/local/bin/clang-format
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-${{ matrix.cxx }}-${{ github.sha }}
