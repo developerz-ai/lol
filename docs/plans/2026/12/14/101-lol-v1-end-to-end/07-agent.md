@@ -19,7 +19,7 @@
 2. Loop with a scripted fake provider (sequence of Messages): tool round-trips, parallel calls, queued message injection, cancellation.
 3. Judge: fake provider returns not_met then met; no-progress ×3 stops with Deferred.
 4. Subagents: two workers with disjoint sets edit in parallel; a collision returns the "owned by" error; width cap respected.
-5. Compaction: a fake 1M window compacts at 70 %, a fake 200k window only when the next request would not fit; goal and gaps survive both.
+5. Compaction: a fake 1M window compacts at 70 %, a fake 200k window only when the next request would not fit, `/autocompact 50%` overrides both, `off` never compacts; `/compact` compacts now; goal and gaps survive every path.
 
 ## Tests
 `tests/agent_*_test.cpp` (fake provider, temp repos), label `concurrency` for subagents.

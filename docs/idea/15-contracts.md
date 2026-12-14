@@ -138,7 +138,7 @@ CMake `file(GLOB prompts/**/*.md skills/*/SKILL.md)` → `cmake/embed.cmake` gen
 ## 11. Sessions and compaction numbers
 - `messages.content_json` = the `Message` (§ 1) as JSON; tool results over 50 KB stored truncated + path.
 - Context window from the catalog (`/v1/models` `context_length`/`context_window`, else 128k).
-- Trigger: window > 800k → at 70 %; window ≤ 800k → when the next request would not fit (window − max output − 5 % margin). Then: first elide tool results older than the last 10 turns to `[elided: <tool> <summary line>]`; still over the trigger → summary call (`compact` role, [`prompts/compact.md`](../../prompts/compact.md)) sent as the last message of the full history (cache hit); keep the last 20k tokens verbatim after the summary.
+- Trigger: `kv.autocompact` if set by `/autocompact N%` (or `off`); else window > 800k → at 70 %; window ≤ 800k → when the next request would not fit (window − max output − 5 % margin). Then: first elide tool results older than the last 10 turns to `[elided: <tool> <summary line>]`; still over the trigger → summary call (`compact` role, [`prompts/compact.md`](../../prompts/compact.md)) sent as the last message of the full history (cache hit); keep the last 20k tokens verbatim after the summary.
 
 ## 12. Snapshots for `/undo`
 Before each tool step that edits files: `git --git-dir=~/.lol/snap/<repo-hash>.git --work-tree=<root> add -A && write-tree` → tree id stored on the message row. Undo = `read-tree` + `checkout-index -a -f` of the previous tree for the files the step changed. Never touches the repo's `.git`.
