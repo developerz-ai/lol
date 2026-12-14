@@ -11,7 +11,7 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 ## Tools (built in, the whole set)
 | Tool | Semantics |
 |---|---|
-| `bash` | run a command; cwd persists; timeout (default 10 min, arg up to 60); `background: true` returns a task id; output head+tail truncated with the full log saved under `./tmp/lol/` |
+| `bash` | run a command; cwd persists; killed only after 2 min of silence, auto-backgrounded at 10 min instead of killed; `background: true` returns a task id; output head+tail, full log under `./tmp/lol/` ([15 § 3](15-contracts.md)) |
 | `read` | file with line numbers; offset/limit; images and PDFs |
 | `edit` | `edits[]` of `old → new`, atomic per file; exact match first, then quote/whitespace-tolerant; line endings kept; a miss returns the nearest numbered lines or "already applied" |
 | `write` | create/overwrite a file |

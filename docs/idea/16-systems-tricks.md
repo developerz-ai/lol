@@ -101,8 +101,27 @@ Logic rules that go with them:
 - Pure functions for everything decidable without I/O (parsing, matching, resolution, scoring, rendering, ETA, verdict parsing): table-driven tests, fuzzed where input is external (SSE, tool args, config).
 - I/O at the edges, in coroutines; state machines explicit (`enum class` + `switch` with no default, so a new state fails to compile until handled).
 
-## FS and MCP tricks
-Merged from the owner's projects and other agents: see the sections below (added from the distillation).
+## Concurrency, batching, no N+1
+| Rule | Why |
+|---|---|
+| **Independent tool calls run in parallel** (one step's reads, greps, explores); writes to the same path serialise through a per-path lock | wall time = the slowest call, not the sum; no torn edits |
+| **Bounded parallelism everywhere**: subagents (width), blocking pool (2), ssh/MCP connects, grep walker; each behind a counting semaphore | no thundering herd on CPU, sockets or the provider's rate limit |
+| **Singleflight**: concurrent requests for the same thing (catalog fetch, MCP connect, a file's content hash, gitignore rules of a dir) share one in-flight future | 6 subagents asking for the model list → 1 HTTP call |
+| **Batch DB writes**: one writer strand, inserts grouped per 250 ms in one transaction | 1 fsync instead of hundreds |
+| **No N+1 against git/gh/DB**: one `git status --porcelain=v2 -z` for all files, one `gh pr list --json …` for all PR states, one `SELECT … WHERE id IN (…)` / one query per status repaint | the judge's evidence bundle and the status line cost a constant number of calls, not one per file/PR/agent |
+| **Counter caches**: `sessions` carries `tokens_in/out/cached`, `cost_usd`, `message_count`, `tokens_subs` (children rolled up into the parent); updated in the same transaction as each `usage`/`messages` insert; `usage_daily` is the same idea per day | status line, `/usage`, `/resume` list and retention read one row, never `SUM()` over thousands |
+| **Coalesce events**: repaints ≤ 10 Hz, config `stat` once per turn, file-change reminders deduplicated per step | bursts don't multiply work |
+| **Backpressure**: bounded channels between stream reader → renderer and child stdout → ring; a slow terminal slows rendering, never grows memory | RAM stays flat under a firehose |
+| **Pipelining**: next request's context assembly runs while the current tool calls execute; connection pre-warmed while the user types | hides latency without extra threads |
+| **Prefer one big call over many small**: `read` of a dir lists it in one call; `edit` takes `edits[]`; grep returns all matches with context | fewer model round trips, the most expensive "syscall" lol has |
+
+## FS and process essentials
+- stdin `/dev/null`, forced non-interactive env applied last (`CI=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `PAGER=cat`, `EDITOR=true`, `DEBIAN_FRONTEND=noninteractive`, `NO_COLOR=1`); lol's own provider keys removed from the child env.
+- One kill ladder for bash, background tasks and MCP servers: `SIGTERM` the group → 2 s → `SIGKILL` → verify gone. Pgids recorded in `lol.db`; the next start reaps leftovers whose start time still matches (no reused-pid accidents).
+- Read: binary = NUL in the first 8 KB (git's rule); > 5 MB pages via offset; BOM and line endings preserved on write.
+- Write: temp file in the same dir → `fsync` → `rename`, keeping mode; writing through a symlink edits the target.
+- Walk: `.gitignore` honoured, never descend `.git`, don't follow dir symlinks, skip files > 5 MB in grep fallback.
+- Full catalogue with sources: [../research/mcp-fs-tricks.md](../research/mcp-fs-tricks.md).
 
 ## Limits
 Numbers (pool sizes, timeouts) are starting values; `bench/` and real use tune them. Linux only in v1; a macOS port swaps inotify→kqueue, `PR_SET_PDEATHSIG`→kqueue `NOTE_EXIT`, `close_range`→fd sweep.

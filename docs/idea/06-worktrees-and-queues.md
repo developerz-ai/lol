@@ -24,9 +24,5 @@ Full test suites, typechecks, builds: one box, many repos, many agents. Without 
 - If an external `heavy` command exists on PATH, lol defers to it instead (one ledger per machine, shared with Claude Code sessions).
 - Waiting is free: the agent is parked, not polling.
 
-### 3. Run queue (background runs)
-`lol -p "…" --queue` enqueues a headless run instead of starting it; `lol -p` runs drain the queue up to `[queue] max_runs` concurrent per machine. For "here are 5 things, do them overnight": `lol -p --queue` five times, close the laptop... well, the box.
-`lol -q` lists queued/running/done runs with their final one-line report.
-
 ## Limits
 The heavy classifier is pattern-based; a heavy command it misses runs unqueued. Cross-machine queues are out of scope.
