@@ -21,16 +21,17 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 `/feature` = Claude Code's `/feature` + `/goal`. There is no separate `/goal`.
 
 1. **Restate** the goal in one line; turn it into a **done-when** list the judge will check (verifiable: a command, a test, a URL, a merged PR).
-2. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
-3. **Explore** in parallel (`explore` role) → ranked worklist.
-4. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.
-5. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents.md)).
-6. **Build primitive-first**, failing test first.
-7. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
-8. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
-9. **Ship**: branch, commit, push, one PR (big PRs fine; one area per PR), watch CI, fix red, merge on green when the repo allows it. No git remote/PR flow → stop at a commit.
-10. **Re-check** the original symptom after merge; leave docs and status.yml true.
-11. **Report**: changed · verified (commands run) · PR/merge · deferred + why (never omitted).
+2. **Preflight**: in the first minutes, find and clear everything that could stop the run later (tools, dependencies, credentials, `gh` auth, a red default branch, services, disk/RAM) and make every open decision up front. Full access means lol fixes these itself; only spending money goes to the user, named on the first line.
+3. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
+4. **Explore** in parallel (`explore` role) → ranked worklist.
+5. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.
+6. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents.md)).
+7. **Build primitive-first**, failing test first.
+8. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
+9. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
+10. **Ship**: branch, commit, push, one PR (big PRs fine; one area per PR), watch CI, fix red, merge on green when the repo allows it. No git remote/PR flow → stop at a commit.
+11. **Re-check** the original symptom after merge; leave docs and status.yml true.
+12. **Report**: changed · verified (commands run) · PR/merge · deferred + why (never omitted).
 
 Scope comes from the words: "draft", "no PR", "don't push", "just the plan" end the run there.
 The one stop: anything that spends money. Everything else: decide, record the decision in the PR body, continue.

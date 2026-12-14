@@ -48,6 +48,7 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `fetch` | `{urls: [string] (1–20), raw?: bool, question?: string}` | per URL: final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path. `question` → a cheap-model pass keeps only what answers it (raw page never enters the main context) |
 | `web_search` | `{queries: [string] (1–10), max?: int (default 8)}` | per query: ranked `title · url · snippet`; then the agent `fetch`es what it needs |
 | `skill` | `{name}` | the skill body with `{{scratch_dir}}` filled |
+| `ask` | `{questions: [{q: string, options: [string] (2–4, recommended first), why?: string}]}` (max 4; once per run, only during `/feature` preflight) | `{answers: [string]}`; unanswered after 60 s, or headless → the recommended options |
 | `done_when` | `{items: [string]}` (`/feature` and `-p` only; call once at the start, may call again to refine) | `recorded N items` |
 | `undo` | `{steps?: int (default 1)}` | files restored |
 | `mcp__<server>__<tool>` | as the server declares | as the server returns |
