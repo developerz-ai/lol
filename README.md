@@ -41,7 +41,7 @@ lol -m opus "/feature add rate limits using glm 5.4"   # opus orchestrates, glm 
 git diff | lol -p "review this"
 lol update
 ```
-In the REPL:
+Just type the goal: lol plans it if it's big, then builds, merges and deploys it in the same run. The commands are overrides:
 ```
 /init            new dir → design docs, README, CLAUDE.md, .claude/ · existing repo → CLAUDE.md + .claude/ from the code
 /planx <goal>    plan only → docs/plans/YYYY/MM/DD/1NN-slug/ (overview, slices, status.yml)

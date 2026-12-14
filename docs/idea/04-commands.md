@@ -2,6 +2,15 @@
 
 Prompts live in `prompts/commands/*.md`, embedded in the binary. A repo's own `.claude/commands/planx.md` or `feature.md` **wins** over the built-in (it carries that repo's real commands); lol appends its doctrine footer either way.
 
+## A plain goal: no command needed
+Type the goal, no slash. lol sizes it and runs the whole thing in one go:
+| Size | What lol does |
+|---|---|
+| small (one area, a few files) | does it directly, the `/feature` way, no plan dir |
+| bigger | `/planx` (fast), commits the plan, then `/feature` on that plan in the same run, through merge, deploy, live check. The plan lands with the first PR; no separate plan PR, no stop in between |
+| a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
+The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
+
 ## `/planx <goal>` — plan only
 Writes a plan another agent (or a later `/feature`) executes with no other context. No source edits.
 
