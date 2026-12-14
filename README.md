@@ -71,7 +71,14 @@ base_url = "https://api.z.ai/api/coding/paas/v4"
 key_env  = "ZAI_API_KEY"
 dialect  = "openai-chat"
 ```
-Keys are scrubbed from every log, the session DB and anything lol prints. Details: [02-providers-and-profiles](docs/idea/02-providers-and-profiles.md).
+Keys are scrubbed from every log, the session DB and anything lol prints.
+
+### Browsers and other MCP servers: bring your own
+lol fetches pages and searches the web on its own (batched, browser-like headers, DuckDuckGo with no key). For sites that need a real browser, add one; it's live on the next turn, no restart:
+```
+/mcp add playwright npx @playwright/mcp@latest
+```
+Any MCP server works the same way, or put it in `.mcp.json` like Claude Code. Details: [02-providers-and-profiles](docs/idea/02-providers-and-profiles.md).
 
 ### What you see
 ```
