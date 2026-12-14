@@ -18,12 +18,13 @@ source bin/lib.sh
 preset=debug
 scope=${LOL_TIDY:-}
 files=()
+explicit=0
 while [[ $# -gt 0 ]]; do
     case $1 in
         --preset) preset=${2:?--preset needs a name}; shift 2 ;;
         --all) scope=all; shift ;;
         -*) echo "bin/tidy: unknown option $1" >&2; exit 2 ;;
-        *) files+=("$(realpath -m --relative-to=. -- "$1")"); shift ;;
+        *) files+=("$(realpath -m --relative-to=. -- "$1")"); explicit=1; shift ;;
     esac
 done
 
@@ -76,11 +77,18 @@ root=$(pwd)
 regexes=()
 for f in "${files[@]}"; do
     if ! grep -qF "\"$root/$f\"" "$db/compile_commands.json"; then
-        echo "bin/tidy: $f is not in $db/compile_commands.json, so clang-tidy cannot check it" >&2
-        exit 2
+        # Named on the command line: an error. Found by scope: a file this preset does not build
+        # (a sanitizer canary of another preset), said out loud.
+        if [[ $explicit -eq 1 ]]; then
+            echo "bin/tidy: $f is not in $db/compile_commands.json, so clang-tidy cannot check it" >&2
+            exit 2
+        fi
+        echo "bin/tidy: $f is not built by the $preset preset, not checked here" >&2
+        continue
     fi
     regexes+=("^$(sed 's/[.[\*^$()+?{|]/\\&/g' <<< "$root/$f")\$")
 done
-echo "bin/tidy: ${#files[@]} file(s), $preset database" >&2
+[[ ${#regexes[@]} -gt 0 ]] || { echo "bin/tidy: nothing in scope is built by the $preset preset" >&2; exit 0; }
+echo "bin/tidy: ${#regexes[@]} file(s), $preset database" >&2
 # GCC-only warning flags in a GCC database are unknown to clang: not a finding.
 "$runner" -quiet -p "$db" -j "${LOL_JOBS:-4}" -extra-arg=-Wno-unknown-warning-option "${regexes[@]}"
