@@ -9,3 +9,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [003](003-five-commands.md) | Five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`); /goal folded into /feature |
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
 | [005](005-linux-first.md) | Linux first; macOS after v1 |
+| [006](006-site-generator.md) | The Pages site is a dependency-free Bun script, not an Ultimate app |
