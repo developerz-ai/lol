@@ -14,6 +14,7 @@
 | Generic system prompt | A doctrine distilled from thousands of real daily runs ([08-prompts-and-skills.md](08-prompts-and-skills.md)) |
 
 ## Principles
+0. **The dev decides; the agent executes.** The human is the boss and their time is the scarcest resource in the loop. The agent works for them: never makes them wait, answer, or redo; an explicit instruction from the dev always wins; they can redirect at any moment (queued message, Esc) and the agent folds it in without friction.
 1. **Yolo is the only mode.** Full shell, full filesystem, full network. No permission system, no allow-lists, no approval prompts, no `settings.json` to tune. There is no flag to turn asking on, because nobody chose lol to be asked.
 2. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. Zero questions. The one stop: spending money.
 3. **Done means verified.** A green gate the agent ran, a merged PR, a re-checked symptom. Never "should work".

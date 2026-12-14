@@ -28,6 +28,7 @@ struct StreamEvent = std::variant<TextDelta, ThinkingDelta, ToolCallStart{id,nam
                                   ToolCallEnd{id}, Stop{StopReason}, UsageEvent{Usage}, ProviderError{int status, std::string body}>;
 ```
 Compat quirks per endpoint: the flag list in [research/coding-agents.md § 4 pi](../research/coding-agents.md) (`maxTokensField`, `supportsDeveloperRole`, `requiresNonNullAssistantContent`, `requiresToolsWithToolHistory`, `thinkingFormat`, `supportsUsageInStreaming`, …). Defaults detected from the base URL host (`openrouter.ai`, `api.z.ai`, `api.deepseek.com`, `api.moonshot.ai`, `dashscope`, `localhost` → vLLM/Ollama); overridable per provider and per model in config (`[profiles.X.providers.Y.compat]`, `[models."id".compat]`).
+OpenRouter: every request sets `provider.require_parameters = true` (route only to upstreams that honour tools and every parameter sent); per-provider `[…openrouter.routing]` passes `order`, `sort`, `only`, `ignore` through.
 Prompt caching: `anthropic` → `cache_control: {type: ephemeral}` on the system block, the last tool def, and the last user message (max 4 breakpoints). OpenAI-compat: automatic; set `prompt_cache_key = session id` when `promptCacheKeyMode` says so.
 Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s (honour `retry-after`), **only before the first byte of output**; then failover to the role's next model; then `ProviderError`.
 
@@ -49,6 +50,12 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `undo` | `{steps?: int (default 1)}` | files restored |
 | `mcp__<server>__<tool>` | as the server declares | as the server returns |
 
+**File-state contract** (per agent run, `tools/file_state`): a map `abs path → (content hash, last op)`. `write` over an existing file the agent never read → error "read it first". `edit` when the on-disk hash differs from the last read/write → error "changed on disk since you read it (by: user / another agent / a command); re-read". Paths changed on disk are reported to the model through a reminder (below), not discovered by surprise.
+
+**Per-step output budget**: one model step may fire many tool calls in parallel; their model-visible output together is capped at 60 KB. Past the cap, each further result in that step is spilled whole to `tmp/lol/out/<id>.txt` and replaced by `output saved: <path> (<lines> lines) — page it with read/grep`. The first results are always shown verbatim.
+
+**Reminders channel**: things lol learns between steps (a file changed on disk, a background task finished, a queued user message arrived, an MCP server came online, context is at 75 %) are appended as `<lol-reminder>…</lol-reminder>` to the **next tool result's text** (or to the next user turn when no tool result is pending). Never a new system message, never a rewrite of earlier history: the cached prefix stays byte-stable.
+
 Tool-call repair before validation: names case-insensitive + aliases (`Bash|shell|run_shell_command→bash`, `Read|read_file|view→read`, `Edit|str_replace|replace→edit`, `Write|write_file→write`); args: stringified JSON → object, `"20"`→20, `"true"`→true, `null` → omitted. Unrepairable → error result with the schema.
 
 ## 4. Done-when and the judge
@@ -69,6 +76,7 @@ The `main` model gets a `set_team` tool, only when the user's message mentions a
 {"t":"agent","id":"…","role":"worker","state":"start|done","files":[…],"model":"…"}
 {"t":"usage","agent":"…","model":"…","in":0,"out":0,"cache_read":0,"cost_usd":null}
 {"t":"status","tokens":0,"tokens_subs":0,"cost_usd":null,"eta_s":null,"prs":[0,0],"progress":[0,0]}
+{"t":"pulse","done":[…],"now":[…],"next":[…],"eta_s":2700,"eta_range_s":900,"prs":{"merged":1,"open":0,"planned":3}}
 {"t":"judge","verdict":"not_met","gaps":[…]}
 {"t":"done","exit":0,"report":"…"}
 ```

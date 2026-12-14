@@ -28,7 +28,7 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/model` | pick profile → provider → model; becomes the persistent default |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/resume` (latest 4 here), `/usage`, `/undo`, `/mcp` (list servers + state; add one with `/mcp add <name> <command…>` or `/mcp add <name> <url>`, live, no restart). Tab completes all of them.
+Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/resume` (latest 4 here), `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add <name> <command…>` or `/mcp add <name> <url>`, live, no restart). Tab completes all of them.
 
 ## Keys
 | Key | Does |

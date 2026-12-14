@@ -9,4 +9,8 @@
 | [plans/](plans/) | `/planx` output: `YYYY/MM/DD/1NN-slug/` with `status.yml` |
 
 ## Plans
-None yet. Add a line when you add one.
+| Plan | Status |
+|---|---|
+| [2026/12/14/101-lol-v1-end-to-end](plans/2026/12/14/101-lol-v1-end-to-end/overview.md) | not started: M1–M7 in 12 slices |
+
+Add a line when you add one.

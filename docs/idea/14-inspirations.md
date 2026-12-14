@@ -23,6 +23,14 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Per-step file snapshots in a private git object store → `/undo` without touching the repo's git | opencode | [03](03-agent-loop.md) |
 | `-p`, JSON event stream, stdin as input | codex, pi | [01](01-cli.md) |
 | `/init`: "would an agent miss this without help?", prefer executable truth over prose | opencode | [`prompts/commands/init.md`](../../prompts/commands/init.md) |
+| File-state contract: refuse write over an unread file, refuse edit on content changed since read | ai-task-master (`packages/ai-claude-compat/src/file-state.ts`) | [15 § 3](15-contracts.md) |
+| Per-step aggregate output budget; spill the rest to a file the model pages | ai-task-master (`step-output-budget.ts`, `tool-output-store.ts`) | [15 § 3](15-contracts.md) |
+| Harness → model reminders ride inside tool results, keeping the cache prefix stable | ai-task-master (`system-reminder.ts`) | [15 § 3](15-contracts.md) |
+| Stable per-role system prefix; all per-run variability in the first user message | ai-task-master (`docs/prompt-design.md` § 3) | [03](03-agent-loop.md) context assembly |
+| "Never claim done without a tool result" kept in the always-on block, because weak routed models need it most | ai-task-master (`docs/prompt-design.md` § 5) | [`prompts/system.md`](../../prompts/system.md) |
+| OpenRouter `require_parameters: true` so tool calls never land on an endpoint that drops them | ai-task-master (`docs/providers.md`) | [15 § 2](15-contracts.md) |
+| Log line anatomy `[model agent step time]` | ai-task-master (README § console stream) | [10](10-ui.md) |
+| Profiles switched like a version manager (`profile use`) | ai-task-master | [02](02-providers-and-profiles.md) `/model` |
 
 ## Skipped
 | Idea | From | Why not |
@@ -34,6 +42,9 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | Full-screen TUI | opencode, crush | scrollback and copy-paste matter more ([10](10-ui.md)) |
 | JS sandbox batching tool calls | opencode | heavy for v1 |
 | Hooks, plugins, settings UIs | Claude Code et al. | not building ([00](00-thesis.md)) |
+| A separate orchestrator with Planner → Worker → Reviewer roles and per-PR branches it resets between groups | ai-task-master | lol is one agent that hives on demand; `/planx` + `/feature` cover the split |
+| Bash deny-rules (no `git push --force`, no `gh pr merge` for models) | ai-task-master | yolo; only the hygiene guards ([09](09-hygiene.md)) |
+| Hard caps (`--max-prs`, `--max-sessions`, fix-attempt cap) | ai-task-master | no caps by default; the judge's no-progress rule ends stuck loops |
 
 ## Limits
 Read from source at one point in time; these projects move weekly. Re-distill before a major lol version.

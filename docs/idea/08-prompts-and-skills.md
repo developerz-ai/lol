@@ -10,6 +10,7 @@
 | [`prompts/subagent.md`](../../prompts/subagent.md) | every `task` brief wrapper |
 | [`prompts/judge.md`](../../prompts/judge.md) | the "is it done" check after each turn in `/feature` / `-p` |
 | [`prompts/compact.md`](../../prompts/compact.md) | compaction summary (same fields as status.yml) |
+| [`prompts/pulse.md`](../../prompts/pulse.md) | the ~10-minute progress pulse: done · now · next · ETA · PRs ([10](10-ui.md)) |
 
 Where it comes from: the owner's doctrine (75 rules mined from ~9k real prompts, 166 feedback memories, ~90 `/feature` variants) plus the best passages of 8 open agents ([14](14-inspirations.md), [../research/coding-agents.md](../research/coding-agents.md)).
 
