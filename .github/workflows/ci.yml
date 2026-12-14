@@ -57,31 +57,29 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
-      VCPKG_ROOT: ${{ github.workspace }}/../vcpkg
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/../vcpkg-archives
-      CCACHE_DIR: ${{ github.workspace }}/../ccache
+      # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
+      # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
       CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v7
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold clang-19 clang-format-19
+          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold clang-19 libclang-rt-19-dev clang-format-19
           sudo ln -sf /usr/bin/clang-format-19 /usr/local/bin/clang-format
-          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE" "$CCACHE_DIR"
       # vcpkg's x-gha binary cache provider was removed from vcpkg; the files provider plus
       # actions/cache does the same. restore/save are split so a red build still saves its packages.
       - name: Restore vcpkg packages
         id: vcpkg-cache
         uses: actions/cache/restore@v6
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ~/.cache/vcpkg/archives
           key: vcpkg-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
           restore-keys: vcpkg-${{ matrix.name }}-
       - name: Restore ccache
         uses: actions/cache/restore@v6
         with:
-          path: ${{ env.CCACHE_DIR }}
+          path: ~/.cache/ccache
           key: ccache-${{ matrix.name }}-${{ hashFiles('vcpkg.json') }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ matrix.name }}-${{ hashFiles('vcpkg.json') }}-
@@ -96,13 +94,13 @@ jobs:
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ~/.cache/vcpkg/archives
           key: vcpkg-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v6
         with:
-          path: ${{ env.CCACHE_DIR }}
+          path: ~/.cache/ccache
           key: ccache-${{ matrix.name }}-${{ hashFiles('vcpkg.json') }}-${{ github.sha }}
 
   # The one required check (.dz/maintainer/maintainer.yml pr.required_checks). It always reports,
