@@ -16,7 +16,8 @@
 1. Headless `-p` against fake provider: edit fixture repo, run its test, exit 0; `--json` stream validated against § 6.
 2. REPL smoke via pty harness.
 3. `-w` creates and reuses a worktree; maintenance later removes it once merged (fixture with a bare remote).
-4. Terminal title + bell update on state changes ([18](../../../../../idea/18-fleet.md)).
+4. **Zero leftovers**: e2e starts a run with a background dev server, a long `bash`, two subagents and an MCP stdio server, then (a) Esc + `/exit`, (b) `kill -9` of lol. Both: no process of the run alive after 3 s (`/proc` scan by pgid), no zombie, no `tmp/lol` lock or heavy slot held; (b) also checks the next `lol` start reaps anything a crash left.
+5. Terminal title + bell update on state changes ([18](../../../../../idea/18-fleet.md)).
 
 ## Tests
 `tests/e2e/*.cpp` (label `e2e`), `tests/cli_test.cpp`.

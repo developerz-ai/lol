@@ -29,7 +29,8 @@
 8. **Any provider, any mix.** OpenAI-compatible and Anthropic APIs; config is just `url` + `key` per provider; model names come live from each provider.
 9. **Hygiene is the only guard.** No root clutter, scratch in `./tmp/lol`, worktrees only under `.claude/worktrees/`, no secrets in git.
 10. **Steal the best.** Claude Code, Codex, OpenCode, pi, Crush, Gemini CLI, Kimi CLI, Aider: take what works, cite it in [14-inspirations.md](14-inspirations.md).
-11. **One binary, one DB.** `~/.lol/lol.db` (SQLite) holds sessions, defaults, queues. Project state lives in the project.
+11. **Leaves nothing behind.** Every process, file, lock and slot is owned (RAII) and released on exit, Esc or crash; zombies reaped, orphans killed, the next start sweeps what a `kill -9` left.
+12. **One binary, one DB.** `~/.lol/lol.db` (SQLite) holds sessions, defaults, queues. Project state lives in the project.
 
 ## Success metric
 A `/feature` run on a real repo goes from prompt to merged PR **without a single human message**, more often than Claude Code + `/goal` on the same task set. Measured by the eval in [13-roadmap.md](13-roadmap.md).
