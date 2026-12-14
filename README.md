@@ -86,7 +86,7 @@ feature: rate limits │ duo kimi+glm │ 214k tok (subs 52k) │ $0.84 │ ETA 
 ```
 Total tokens, subagent tokens, cost, ETA, PRs, progress: the two-second glance ([10-ui](docs/idea/10-ui.md)). Every ~10 minutes a progress pulse says what's done, what's running, and the updated ETA.
 
-Running 40 VS Code windows across 10 boxes? Each terminal title shows its run (`lol · treasury · ~25m · PRs 1/3`) and lol rings the bell when it's done ([18](docs/idea/18-fleet.md)).
+One Linux box and one terminal is all it needs: export a provider key and run `lol`. Running 40 VS Code windows across 10 boxes instead? Same binary; each terminal title shows its run (`lol · treasury · ~25m · PRs 1/3`) and lol rings the bell when it's done ([18](docs/idea/18-fleet.md)).
 
 ## Design
 | | |

@@ -22,4 +22,4 @@ Read in order the first time; each file stands alone after that. `As of 2026-12-
 | [15-contracts.md](15-contracts.md) | exact shapes: messages, dialects, tool schemas, judge, events, MCP, embedding |
 | [16-systems-tricks.md](16-systems-tricks.md) | memory, sockets, processes, SQLite, terminal, fs, MCP tricks |
 | [17-client-server.md](17-client-server.md) | parked: agent here, tools there; the Executor seam we keep |
-| [18-fleet.md](18-fleet.md) | 40 VS Code windows: terminal title + bell, nothing heavier |
+| [18-fleet.md](18-fleet.md) | one bash window to 40 VS Code windows: same binary, terminal title + bell |

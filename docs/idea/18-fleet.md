@@ -1,6 +1,8 @@
-# 18 — Many windows: how a real busy dev runs lol
+# 18 — One terminal to forty windows
 
-The target user: ~10 VPSes, ~40 VS Code windows (Remote-SSH), each with lol in the integrated terminal, each on a different project. lol adds nothing heavy for this. The window itself is the dashboard.
+The default user: **one Linux box, one bash window, one lol.** Type `lol`, give it a goal, go do something else. Everything in these docs works there with zero setup (an API key in the env is enough, [02](02-providers-and-profiles.md)).
+
+The same binary scales up without new concepts: a few lols in tmux panes, or the heavy end, ~10 VPSes and ~40 VS Code windows (Remote-SSH), each with lol in its terminal on a different project. lol adds nothing heavy for that either. The window itself is the dashboard.
 
 ## What lol does
 | Trick | Effect |
