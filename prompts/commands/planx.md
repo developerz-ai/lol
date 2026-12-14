@@ -1,6 +1,6 @@
 # /planx
 
-Plan only. No implementation, no edits outside the plan directory. The plan is the handoff: an agent with no memory of this session executes it from the files alone.
+Plan only, and fast: minutes, not hours. Write exactly what `/feature` needs to execute without stopping (preflight done, decisions made, slices cut) and nothing more. No implementation, no edits outside the plan directory. The plan is the handoff: an agent with no memory of this session executes it from the files alone.
 
 ## Goal
 {{args}}
@@ -30,7 +30,7 @@ Plan only. No implementation, no edits outside the plan directory. The plan is t
    next_step: "01-<area>.md — <exact first action, file and pattern to mirror>"
    last_updated: <YYYY-MM-DD>
    ```
-6. Index it: a line in `docs/README.md` (or `docs/plans/README.md`) when the repo keeps one.
+8. Index it: a line in `docs/README.md` (or `docs/plans/README.md`) when the repo keeps one.
 
 ## Rules
 - Slice boundary = an exclusive file set = one agent in `/feature`. Two slices needing one file are one slice.

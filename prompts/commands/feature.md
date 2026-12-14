@@ -1,6 +1,6 @@
 # /feature
 
-Take this from idea to done, and do not stop until it is done. There is no separate goal mode: this is it.
+Execute until it is shipped: merged, deployed where the repo deploys, and verified live. Do not stop until it is done. There is no separate goal mode: this is it.
 
 ## Request
 {{args}}
