@@ -21,7 +21,7 @@ You run AI on many repos a day. You don't have time to answer it. Today's agents
 | Providers | Any OpenAI- or Anthropic-compatible endpoint. Profiles → providers → models. **Mix two providers in one run** |
 | Commands | Three: `/planx`, `/feature`, `/init` |
 | Your repo | Reads `CLAUDE.md`, `AGENTS.md`, `.claude/commands`, `.claude/agents`, `.claude/skills` as-is |
-| Runtime | One static C++23 binary. Milliseconds to start, tens of MB of RAM, `lol update` |
+| Runtime | One static C++23 binary (Linux first). Milliseconds to start, tens of MB of RAM, `lol update` |
 | Brain | A system prompt distilled from thousands of real daily agent runs + the best of 8 open agents |
 
 ## Quick start
@@ -94,7 +94,7 @@ Total tokens, subagent tokens, cost, ETA, PRs, progress: the two-second glance (
 All docs: [docs/](docs/README.md). Built-in prompts: [prompts/](prompts/). Built-in skills: [skills/](skills/).
 
 ## Build from source
-GCC 14+ or Clang 19+, CMake 3.28+, Ninja.
+Linux. GCC 14+ or Clang 19+, CMake 3.28+, Ninja.
 ```bash
 bin/setup        # toolchain check
 bin/dev -v       # debug build + run

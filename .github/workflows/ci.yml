@@ -59,11 +59,3 @@ jobs:
           restore-keys: ccache-${{ matrix.cxx }}-
       - run: bin/check
 
-  macos:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - run: brew install ninja
-      - run: cmake --preset debug && cmake --build --preset debug && ctest --preset debug

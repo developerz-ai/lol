@@ -1,6 +1,6 @@
 # 12 — Architecture
 
-C++23, one binary, low memory, fast everything. Full stack research with versions and ready-to-adapt files: [../research/cpp-stack.md](../research/cpp-stack.md) (`As of 2026-12-14`).
+C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](../decisions/005-linux-first.md)): v1 targets Linux x86_64/aarch64 only, so Linux APIs (inotify, `PR_SET_PDEATHSIG`, `close_range`, `/proc`, `malloc_trim`) are used directly behind small wrappers. Full stack research with versions and ready-to-adapt files: [../research/cpp-stack.md](../research/cpp-stack.md) (`As of 2026-12-14`).
 
 ## Stack (one pick per need)
 | Need | Pick | Why |
@@ -31,7 +31,7 @@ src/lol/provider/         anthropic, openai-chat, openai-responses dialects → 
 src/lol/config/           ~/.lol/config.toml, profiles, aliases, teams, key scrubbing
 src/lol/store/            lol.db: sessions, usage, catalog, kv, heavy slots, run queue; migrations
 src/lol/agent/            loop, judge, compaction, subagents (task), context assembly
-src/lol/tools/            bash, read, edit, write, grep, glob, todo, fetch, skill, mcp client
+src/lol/tools/            executor.hpp (Local only; the seam for a parked remote mode: [17](17-client-server.md)), bash, read, edit, write, grep, glob, todo, fetch, skill, mcp client
 src/lol/guards/           hygiene guards (09)
 src/lol/ui/               repl (isocline), status line, agent panel, markdown renderer
 src/lol/update/           lol update
@@ -56,7 +56,7 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 | **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms. `bench/` runs them; CI fails on regression > 20 % |
 
 ## C++23 used
-`std::expected`, `std::print`, `ranges::to`, deducing `this`, `std::span`, designated initializers, `[[nodiscard]]` everywhere. Not yet (libc++ lag on macOS): `std::generator`, `std::flat_map` (use Boost), `std::stacktrace`. Minimum: GCC 14, Clang 19, AppleClang 16.
+`std::expected`, `std::print`, `ranges::to`, deducing `this`, `std::span`, `std::generator` (GCC 14+ libstdc++), designated initializers, `[[nodiscard]]` everywhere. `std::flat_map` needs GCC 15: use `boost::container::flat_map` until the floor moves. Minimum: GCC 14, Clang 19 (with libstdc++). When macOS returns, re-check libc++ gaps (research § 5).
 
 ## Dev experience
 | Command | Does |
@@ -68,10 +68,10 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 ccache + mold on Linux debug builds, precompiled headers for Boost, `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
 
 ## CI (efficient)
-- One `ci.yml`: Linux (GCC 14 + Clang 19) runs `bin/check`; macOS runs build + tests. `concurrency: cancel-in-progress` per branch.
+- One `ci.yml`: Linux (GCC 14 + Clang 19) runs `bin/check`. `concurrency: cancel-in-progress` per branch.
 - Caches: ccache dir keyed by compiler + lockfile, vcpkg binary cache (GitHub Actions cache provider). Warm run target: < 3 min.
 - Path filters: docs-only changes skip the C++ jobs.
-- `release.yml` on tags: static musl in Alpine on native x86_64 + arm64 runners, macOS arm64; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)).
+- `release.yml` on tags: static musl in Alpine on native x86_64 + arm64 runners; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)).
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.
 
 ## Limits

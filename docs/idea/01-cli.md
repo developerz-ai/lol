@@ -8,7 +8,7 @@ lol                         REPL in this dir (resumes nothing; new session)
 lol "fix the flaky test"    REPL, first prompt sent
 lol -p "…"                  headless: run to done, print the final report, exit 0/1
 lol -c                      continue the last session in this dir
-lol -r [id]                 resume a session (picker when no id)
+lol -r [id]                 resume one of the latest 4 sessions here (picker when no id)
 lol -m <ref>                model for this run: alias | profile/provider/model  (see 02)
 lol -w <name>               run in worktree .claude/worktrees/<name> (created on demand, see 06)
 lol --json                  with -p: stream events as JSON lines (for scripts / CI)
@@ -28,7 +28,7 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/model` | pick profile → provider → model; becomes the persistent default |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/resume`, `/usage`. Tab completes all of them.
+Housekeeping, not features: `/exit`, `/clear`, `/compact`, `/resume` (latest 4 here), `/usage`, `/undo`, `/mcp` (list servers + state; add one with `/mcp add <name> <command…>` or `/mcp add <name> <url>`, live, no restart). Tab completes all of them.
 
 ## Keys
 | Key | Does |

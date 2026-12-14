@@ -1,0 +1,101 @@
+# 15 — Contracts
+
+The exact shapes an implementer needs. Where a research doc already holds the detail, this points to the section instead of restating it.
+
+## 1. Internal message model (`src/lol/provider/message.hpp`)
+```cpp
+enum class Role { system, user, assistant, tool };
+struct ToolCall   { std::string id; std::string name; boost::json::object args; };
+struct ToolResult { std::string call_id; std::string content; bool is_error = false; };
+struct Part = std::variant<Text{std::string}, Thinking{std::string, std::string signature},
+                           Image{std::string media_type, std::string base64},
+                           ToolCall, ToolResult>;
+struct Message    { Role role; std::vector<Part> parts; std::string model; Usage usage; };
+struct Usage      { int64_t in = 0, out = 0, cache_read = 0, cache_write = 0; };
+enum class StopReason { end_turn, tool_use, max_tokens, refusal, error };
+```
+Thinking parts are kept and **replayed** to the same provider (Anthropic signatures, OpenAI-compat `reasoning_content` per the quirk flag); dropped when the next turn goes to a different provider.
+
+## 2. Dialects (`src/lol/provider/{anthropic,openai_chat,openai_responses}.cpp`)
+| Dialect | Endpoint | Stream events mapped to `StreamEvent` |
+|---|---|---|
+| `anthropic` | `POST {base}/v1/messages`, `x-api-key` + `anthropic-version: 2023-06-01` | `content_block_start/delta/stop` (text, thinking, tool_use with `input_json_delta`), `message_delta` (stop_reason, usage), `message_stop` |
+| `openai-chat` | `POST {base}/chat/completions` (base includes `/v1`), `Authorization: Bearer` | `choices[0].delta.content`, `.tool_calls[i]` (assembled by index; `arguments` streamed as string), `finish_reason`, final `usage` (`stream_options.include_usage`) |
+| `openai-responses` | `POST {base}/responses` | `response.output_text.delta`, `response.function_call_arguments.delta/done`, `response.completed` (usage) |
+
+```cpp
+struct StreamEvent = std::variant<TextDelta, ThinkingDelta, ToolCallStart{id,name}, ToolCallArgsDelta{id, json_fragment},
+                                  ToolCallEnd{id}, Stop{StopReason}, UsageEvent{Usage}, ProviderError{int status, std::string body}>;
+```
+Compat quirks per endpoint: the flag list in [research/coding-agents.md § 4 pi](../research/coding-agents.md) (`maxTokensField`, `supportsDeveloperRole`, `requiresNonNullAssistantContent`, `requiresToolsWithToolHistory`, `thinkingFormat`, `supportsUsageInStreaming`, …). Defaults detected from the base URL host (`openrouter.ai`, `api.z.ai`, `api.deepseek.com`, `api.moonshot.ai`, `dashscope`, `localhost` → vLLM/Ollama); overridable per provider and per model in config (`[profiles.X.providers.Y.compat]`, `[models."id".compat]`).
+Prompt caching: `anthropic` → `cache_control: {type: ephemeral}` on the system block, the last tool def, and the last user message (max 4 breakpoints). OpenAI-compat: automatic; set `prompt_cache_key = session id` when `promptCacheKeyMode` says so.
+Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s (honour `retry-after`), **only before the first byte of output**; then failover to the role's next model; then `ProviderError`.
+
+## 3. Tools — JSON schemas given to the model
+All paths absolute or relative to the session cwd. Every result is text; errors set `is_error`.
+| Tool | Args | Result |
+|---|---|---|
+| `bash` | `{command: string, timeout_ms?: int (default 600000, max 3600000), background?: bool, description?: string}` | `exit=<n> (<ms> ms)\n<output tail>`; truncated → last 2000 lines / 50 KB + `full output: <path>`. Background → `task_id`; completion arrives later as a user-role `<background-result id=… exit=…>` message |
+| `read` | `{path, offset?: int (1-based line), limit?: int (default 2000)}` | `N: text` lines; images → Image part; dirs → listing; >2000 lines → "continue with offset=N" |
+| `edit` | `{path, edits: [{old: string, new: string, all?: bool}]}` | `ok: N edits, +a −b` / miss hint (nearest 12 numbered lines, or "already applied"). Matching ladder: [research/coding-agents.md § 2](../research/coding-agents.md) |
+| `write` | `{path, content}` | `wrote N lines`; rejects omission placeholders (`... rest of code`) |
+| `grep` | `{pattern, path?, glob?, context?: int, case_insensitive?: bool, max?: int (default 200)}` | `path:line:text`; via `rg --json` when present |
+| `glob` | `{pattern, path?}` | paths, mtime-desc, max 500 |
+| `task` | `{role: string, prompt: string, files_owned?: [glob], model?: ref, background?: bool, id?: string (follow-up to a live agent)}` | the subagent's final message, prefixed `agent <name> · <tokens> tok · <dur>` |
+| `todo` | `{items: [{text, status: pending|in_progress|done}]}` (full list replace) | the rendered list |
+| `fetch` | `{url, raw?: bool}` | markdown (HTML → md), JSON pretty; 100 KB cap + saved path |
+| `skill` | `{name}` | the skill body with `{{scratch_dir}}` filled |
+| `done_when` | `{items: [string]}` (`/feature` and `-p` only; call once at the start, may call again to refine) | `recorded N items` |
+| `undo` | `{steps?: int (default 1)}` | files restored |
+| `mcp__<server>__<tool>` | as the server declares | as the server returns |
+
+Tool-call repair before validation: names case-insensitive + aliases (`Bash|shell|run_shell_command→bash`, `Read|read_file|view→read`, `Edit|str_replace|replace→edit`, `Write|write_file→write`); args: stringified JSON → object, `"20"`→20, `"true"`→true, `null` → omitted. Unrepairable → error result with the schema.
+
+## 4. Done-when and the judge
+- `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → lol derives items with one `judge`-role call from the goal.
+- Evidence bundle sent to the judge after each `end_turn`: goal; items; the final assistant text; every `bash` call this run as `cmd → exit code` (last 40); `git diff --stat` vs the run's start commit; PR states (`gh pr list --author @me --json number,state,mergedAt,statusCheckRollup` when `gh` exists); `status.yml` of a plan in the goal.
+- Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` 3× in a row → stop with "no progress" + the gaps in Deferred.
+
+## 5. Plain-language model selection
+The `main` model gets a `set_team` tool, only when the user's message mentions a model, provider or "team":
+`{roles: {main?: ref, worker?: [ref], explore?: ref, judge?: ref, compact?: ref}, persist?: bool}`. lol resolves each `ref` against the catalog (aliases → exact id → fuzzy: normalize case/punctuation, `kimi k3` matches `moonshotai/kimi-k3`, the provider word narrows by provider id/name, e.g. "from z.ai" → provider `zai`). Ambiguous → picks the match from the default profile, then the newest; reports the resolution in one line. `persist` → saved as the session's team (`/model` persists globally).
+
+## 6. `--json` events (one JSON object per line, stdout)
+```
+{"t":"session","id":"…","model":"…","team":{…}}
+{"t":"text","agent":"main","delta":"…"}
+{"t":"tool","agent":"main","id":"…","name":"bash","args":{…}}
+{"t":"tool_result","agent":"main","id":"…","ok":true,"summary":"exit=0 (812 ms)"}
+{"t":"agent","id":"…","role":"worker","state":"start|done","files":[…],"model":"…"}
+{"t":"usage","agent":"…","model":"…","in":0,"out":0,"cache_read":0,"cost_usd":null}
+{"t":"status","tokens":0,"tokens_subs":0,"cost_usd":null,"eta_s":null,"prs":[0,0],"progress":[0,0]}
+{"t":"judge","verdict":"not_met","gaps":[…]}
+{"t":"done","exit":0,"report":"…"}
+```
+
+## 7. Pricing
+`[models."id"] price = {in = 3.0, out = 15.0, cache_read = 0.3, cache_write = 3.75}` (USD per 1M tokens), else OpenRouter's `/models` pricing fields when the provider is OpenRouter, else unknown (status shows blank, never `$0`). Subscription-backed routers: set `price = "subscription"` → shown as `sub`.
+
+## 8. Heavy queue
+Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for the desktop), override `[heavy] slots`. Ledger table `heavy_slots`; acquire = `BEGIN IMMEDIATE`, delete rows whose `pid` is dead (`kill(pid, 0)`), insert if count < slots, else wait on a 2 s timer (internal, not a model poll). External `heavy` on PATH → lol prefixes the command with `heavy --label lol` instead and skips its own ledger. Heavy classification: the command matches the repo's gate (from CLAUDE.md "Commands" block) or `[heavy] patterns` (default regex: `\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b`).
+
+## 9. MCP
+Client for `stdio` (spawn, JSON-RPC 2.0 over newline-delimited stdin/stdout) and `http` (streamable HTTP, POST + SSE). `initialize` → `tools/list` at session start (parallel, 10 s timeout each, failures listed in the banner, never fatal). Config: `.mcp.json` (`mcpServers.{name}.{command,args,env}` or `{type:"http",url,headers}`), `~/.lol/config.toml [mcp.<name>]` same fields. Tools only (no resources/prompts in v1).
+**Live, never a restart:** lol watches `.mcp.json` and `~/.lol/config.toml` (inotify, debounced 300 ms). Added server → connect in the background, its tools join at the next model turn; removed → disconnect, tools leave; changed → reconnect. Servers sending `notifications/tools/list_changed` get `tools/list` re-fetched. `/mcp add …` writes `.mcp.json` (repo) or config (`--user`) and the watcher does the rest. A crashed stdio server restarts with backoff (1 s, 5 s, 30 s, then marked down; `/mcp` shows why). A tool-set change between turns costs one prompt-cache miss; that is accepted.
+
+## 10. Embedding prompts and skills
+CMake `file(GLOB prompts/**/*.md skills/*/SKILL.md)` → `cmake/embed.cmake` generates `build/generated/lol/embedded.cpp` with `constexpr std::string_view` per file + a `std::array<Entry>` index (`{"prompts/system.md", view}`). Placeholders `{{name}}` filled at runtime by `lol::prompt::render(view, map)`; an unknown placeholder is a test failure, not a runtime string.
+
+## 11. Sessions and compaction numbers
+- `messages.content_json` = the `Message` (§ 1) as JSON; tool results over 50 KB stored truncated + path.
+- Context window from the catalog (`[models]` → `/v1/models` `context_length`/`context_window` → default 128k).
+- Compact at 80 % of window: first elide tool results older than the last 10 turns to `[elided: <tool> <summary line>]`; still > 70 % → summary call (`compact` role, [`prompts/compact.md`](../../prompts/compact.md)) sent as the last message of the full history (cache hit); keep the last 20k tokens verbatim after the summary.
+
+## 12. Snapshots for `/undo`
+Before each tool step that edits files: `git --git-dir=~/.lol/snap/<repo-hash>.git --work-tree=<root> add -A && write-tree` → tree id stored on the message row. Undo = `read-tree` + `checkout-index -a -f` of the previous tree for the files the step changed. Never touches the repo's `.git`.
+
+## 13. Exit and error codes
+CLI exits: [01 § Exit codes](01-cli.md). Internal errors: `struct Error { Code code; std::string message; std::string fix; }`; every user-facing error prints `lol: <message>` and, when known, `fix: <command or config line>`.
+
+## Limits
+Shapes are v1; changing one is a doc change in the same PR as the code.

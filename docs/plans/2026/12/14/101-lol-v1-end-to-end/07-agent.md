@@ -1,0 +1,27 @@
+# 07 — Agent
+
+> Part of [overview.md](overview.md). Depends on: 05, 06.
+
+## Files to change (all new)
+- `src/lol/prompt/render.{hpp,cpp}` — `{{placeholder}}` rendering over embedded views (contracts § 10).
+- `src/lol/agent/context.{hpp,cpp}` — system prompt assembly (`03` § Context assembly): environment block (2-level tree, git status, model id, team), project instructions discovery + lazy subdir loading, skills index, per-model add-ons.
+- `src/lol/agent/imports.{hpp,cpp}` — repo commands, `.claude/agents` roles, skills discovery (`08` § What lol imports); `$ARGUMENTS`/`$1` substitution; built-in override rules.
+- `src/lol/agent/loop.{hpp,cpp}` — the turn loop: stream, parallel independent tool calls, queued user messages injected at tool boundaries, Esc cancellation, loop detector (same call ×5), 3-strikes note.
+- `src/lol/agent/judge.{hpp,cpp}` — evidence bundle + verdict (contracts § 4), progress tracking, stop rules.
+- `src/lol/agent/compact.{hpp,cpp}` — elision then summary (contracts § 11), goal + gaps re-injection.
+- `src/lol/agent/subagents.{hpp,cpp}` — `task` tool: roles → models (team), `files_owned` enforcement hook for edit/write + post-hoc bash diff check, width limit, follow-ups to live agents, per-agent arenas and usage.
+- `src/lol/agent/team.{hpp,cpp}` — `set_team` tool, NL resolution through config refs.
+- `src/lol/agent/commands.{hpp,cpp}` — `/feature`, `/planx`, `/init` (built-in prompts or repo overrides), housekeeping commands.
+
+## Steps
+1. Context assembly golden test on a fixture repo tree (CLAUDE.md at root + subdir, `.claude/commands`, `.claude/agents`, skills).
+2. Loop with a scripted fake provider (sequence of Messages): tool round-trips, parallel calls, queued message injection, cancellation.
+3. Judge: fake provider returns not_met then met; no-progress ×3 stops with Deferred.
+4. Subagents: two workers with disjoint sets edit in parallel; a collision returns the "owned by" error; width cap respected.
+5. Compaction triggers at 80 % with a tiny fake context window; goal survives.
+
+## Tests
+`tests/agent_*_test.cpp` (fake provider, temp repos), label `concurrency` for subagents.
+
+## Done when
+Fake-provider e2e: `/feature` on a fixture repo with a failing test → edit → test passes → judge met → report has every section of `prompts/system.md` § Communicating.

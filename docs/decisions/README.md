@@ -8,3 +8,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [002](002-yolo-only.md) | Yolo is the only mode: no permission system |
 | [003](003-three-commands.md) | Three workflow commands; /goal folded into /feature |
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
+| [005](005-linux-first.md) | Linux first; macOS after v1 |

@@ -1,0 +1,28 @@
+plan: 101-lol-v1-end-to-end
+title: lol v1 end to end
+status: not_started
+created_by: claude
+worked_by: ""
+owner: developerz-ai
+percent: 0
+current_focus: ""
+slices:
+  - { file: 01-build-and-deps.md, status: not_started, percent: 0 }
+  - { file: 02-net.md, status: not_started, percent: 0 }
+  - { file: 03-config.md, status: not_started, percent: 0 }
+  - { file: 04-store.md, status: not_started, percent: 0 }
+  - { file: 05-provider.md, status: not_started, percent: 0 }
+  - { file: 06-tools.md, status: not_started, percent: 0 }
+  - { file: 07-agent.md, status: not_started, percent: 0 }
+  - { file: 08-ui.md, status: not_started, percent: 0 }
+  - { file: 09-app.md, status: not_started, percent: 0 }
+  - { file: 10-update-release.md, status: not_started, percent: 0 }
+  - { file: 11-site.md, status: not_started, percent: 0 }
+  - { file: 12-bench-eval.md, status: not_started, percent: 0 }
+evidence: []
+works:
+  - "M0 skeleton: lol -v/-h, arg parsing, bin/check green (commit 474beee)"
+tried_failed: []
+deviations: []
+next_step: "01-build-and-deps.md — bin/setup bootstraps vcpkg into ~/.cache/lol-vcpkg; then replace CMakeLists.txt with docs/research/cpp-stack.md § 9 and configure the debug preset"
+last_updated: 2026-12-14

@@ -19,3 +19,6 @@ Read in order the first time; each file stands alone after that. `As of 2026-12-
 | [12-architecture.md](12-architecture.md) | C++23 stack, modules, arenas + RAII, budgets, CI |
 | [13-roadmap.md](13-roadmap.md) | M0–M7, each with done-when |
 | [14-inspirations.md](14-inspirations.md) | what we took from whom, and what we skipped |
+| [15-contracts.md](15-contracts.md) | exact shapes: messages, dialects, tool schemas, judge, events, MCP, embedding |
+| [16-systems-tricks.md](16-systems-tricks.md) | memory, sockets, processes, SQLite, terminal, fs, MCP tricks |
+| [17-client-server.md](17-client-server.md) | parked: agent here, tools there; the Executor seam we keep |
