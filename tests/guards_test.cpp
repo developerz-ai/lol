@@ -534,86 +534,81 @@ TEST_CASE("guards: a staged .env under a directory with a space is found", "[gua
     REQUIRE(hits.size() == 1);
     CHECK(hits.front().file == "my app/.env");
     CHECK_FALSE(allowed(check_commit_diff(diff)));
+}
 
-    // ---- public text: GitHub writes and commit messages
-    // ---------------------------------------------
+// ---- public text: GitHub writes and commit messages ---------------------------------------------
 
-    namespace {
+namespace {
 
-    // Built at runtime: the public-tree scan rightly refuses these shapes as literals in the repo.
-    std::string home_path() {
-        return std::string("/ho") + "me/alice/work/repo/src/main.cpp";
-    }
+// Built at runtime: the public-tree scan rightly refuses these shapes as literals in the repo.
+std::string home_path() {
+    return std::string("/ho") + "me/alice/work/repo/src/main.cpp";
+}
 
-    } // namespace
+} // namespace
 
-    TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write", "[guards]") {
-        const auto cmd =
-            GENERATE(std::string(R"x(gh pr create --title t --body "out: $(bin/check)")x"),
-                     std::string(R"x(gh pr edit 3 --body "x")x"),
-                     std::string(R"x(gh pr comment 3 --body "x")x"),
-                     std::string(R"x(gh pr review 3 --comment -b "x")x"),
-                     std::string(R"x(gh issue create --title t --body "$(cat log)")x"),
-                     std::string(R"x(gh issue comment 4 --body "x")x"),
-                     std::string(R"x(gh api graphql -f query=q -f body="$(pwd)")x"),
-                     std::string(R"x(cd sub && gh pr create --fill --body "b")x"));
-        CAPTURE(cmd);
-        const auto v = inspect_command(cmd, repo_where());
-        REQUIRE_FALSE(allowed(v));
-        CHECK(message(v).starts_with("not run:"));
-    }
+TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write", "[guards]") {
+    const auto cmd = GENERATE(std::string(R"x(gh pr create --title t --body "out: $(bin/check)")x"),
+                              std::string(R"x(gh pr edit 3 --body "x")x"),
+                              std::string(R"x(gh pr comment 3 --body "x")x"),
+                              std::string(R"x(gh pr review 3 --comment -b "x")x"),
+                              std::string(R"x(gh issue create --title t --body "$(cat log)")x"),
+                              std::string(R"x(gh issue comment 4 --body "x")x"),
+                              std::string(R"x(gh api graphql -f query=q -f body="$(pwd)")x"),
+                              std::string(R"x(cd sub && gh pr create --fill --body "b")x"));
+    CAPTURE(cmd);
+    const auto v = inspect_command(cmd, repo_where());
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).starts_with("not run:"));
+}
 
-    TEST_CASE("guards: the gh refusal names the exact pr_write action", "[guards]") {
-        CHECK(message(inspect_command(R"x(gh pr create --body "$(x)")x", repo_where()))
-                  .contains(R"x(pr_write {action: "create")x"));
-        CHECK(message(inspect_command(R"x(gh pr comment 1 --body "x")x", repo_where()))
-                  .contains(R"x(pr_write {action: "reply")x"));
-        CHECK(message(inspect_command(R"x(gh issue create --body "x")x", repo_where()))
-                  .contains("--body-file"));
-    }
+TEST_CASE("guards: the gh refusal names the exact pr_write action", "[guards]") {
+    CHECK(message(inspect_command(R"x(gh pr create --body "$(x)")x", repo_where()))
+              .contains(R"x(pr_write {action: "create")x"));
+    CHECK(message(inspect_command(R"x(gh pr comment 1 --body "x")x", repo_where()))
+              .contains(R"x(pr_write {action: "reply")x"));
+    CHECK(message(inspect_command(R"x(gh issue create --body "x")x", repo_where()))
+              .contains("--body-file"));
+}
 
-    TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
-        const auto cmd =
-            GENERATE(std::string("gh pr view 3"),
-                     std::string("gh pr list --state open"),
-                     std::string("gh run view 7 --log-failed"),
-                     std::string("gh issue create --title t --body-file tmp/lol/issue.md"),
-                     std::string("gh api repos/o/r/pulls/3"));
-        CAPTURE(cmd);
-        CHECK(allowed(inspect_command(cmd, repo_where())));
-    }
+TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
+    const auto cmd = GENERATE(std::string("gh pr view 3"),
+                              std::string("gh pr list --state open"),
+                              std::string("gh run view 7 --log-failed"),
+                              std::string("gh issue create --title t --body-file tmp/lol/issue.md"),
+                              std::string("gh api repos/o/r/pulls/3"));
+    CAPTURE(cmd);
+    CHECK(allowed(inspect_command(cmd, repo_where())));
+}
 
-    TEST_CASE("guards: public text with a home path, scratch path or secret is refused",
-              "[guards]") {
-        const auto home = scan_public_text("ok line\nsee " + home_path() + "\n");
-        REQUIRE(home.has_value());
-        CHECK(home->contains("line 2"));
-        CHECK(home->contains("home directory"));
+TEST_CASE("guards: public text with a home path, scratch path or secret is refused", "[guards]") {
+    const auto home = scan_public_text("ok line\nsee " + home_path() + "\n");
+    REQUIRE(home.has_value());
+    CHECK(home->contains("line 2"));
+    CHECK(home->contains("home directory"));
 
-        const auto scratch =
-            scan_public_text(std::string("log at /tmp/cla") + "ude-1001/x/out.txt");
-        REQUIRE(scratch.has_value());
-        CHECK(scratch->contains("scratch path"));
+    const auto scratch = scan_public_text(std::string("log at /tmp/cla") + "ude-1001/x/out.txt");
+    REQUIRE(scratch.has_value());
+    CHECK(scratch->contains("scratch path"));
 
-        const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
-        const auto secret = scan_public_text("token " + key);
-        REQUIRE(secret.has_value());
-        CHECK(secret->contains("secret"));
-        CHECK_FALSE(secret->contains(key)); // the value never echoes back
-    }
+    const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const auto secret = scan_public_text("token " + key);
+    REQUIRE(secret.has_value());
+    CHECK(secret->contains("secret"));
+    CHECK_FALSE(secret->contains(key)); // the value never echoes back
+}
 
-    TEST_CASE("guards: ordinary public text passes the scan", "[guards]") {
-        CHECK_FALSE(scan_public_text("fix: the parser\n\nruns in /home/runner/work on CI; see "
-                                     "src/lol/cli.cpp and ~/.lol/logs")
-                        .has_value());
-    }
+TEST_CASE("guards: ordinary public text passes the scan", "[guards]") {
+    CHECK_FALSE(scan_public_text("fix: the parser\n\nruns in /home/runner/work on CI; see "
+                                 "src/lol/cli.cpp and ~/.lol/logs")
+                    .has_value());
+}
 
-    TEST_CASE("guards: a commit message with a substitution or a home path is refused",
-              "[guards]") {
-        lol::test::TempDir dir;
-        const auto subst = commit_plan(R"x(git commit -m "status: $(bin/check)")x", dir.path());
-        CHECK(subst.refusal.contains("shell substitution"));
-        const auto home = commit_plan("git commit -m 'see " + home_path() + "'", dir.path());
-        CHECK(home.refusal.contains("home directory"));
-        CHECK(commit_plan("git commit -m 'fix: plain words'", dir.path()).refusal.empty());
-    }
+TEST_CASE("guards: a commit message with a substitution or a home path is refused", "[guards]") {
+    lol::test::TempDir dir;
+    const auto subst = commit_plan(R"x(git commit -m "status: $(bin/check)")x", dir.path());
+    CHECK(subst.refusal.contains("shell substitution"));
+    const auto home = commit_plan("git commit -m 'see " + home_path() + "'", dir.path());
+    CHECK(home.refusal.contains("home directory"));
+    CHECK(commit_plan("git commit -m 'fix: plain words'", dir.path()).refusal.empty());
+}
