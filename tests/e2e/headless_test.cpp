@@ -8,6 +8,10 @@
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <set>
 #include <sstream>
 
@@ -208,4 +212,80 @@ TEST_CASE("e2e: scratch under tmp/lol/ leaves git status empty", "[e2e]") {
     const auto status = r.repo.git({"status", "--porcelain"});
     REQUIRE(status.has_value());
     CHECK(status->empty());
+}
+
+TEST_CASE("e2e: --max-cost on a model with no known price refuses to start", "[e2e]") {
+    ScriptedModel model{kModel}; // its /models list carries no pricing
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "anything", "--max-cost", "1"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 2);
+    CHECK(result->err.contains("--max-cost needs a priced model"));
+    CHECK(result->err.contains("--max-turns"));
+    CHECK(r.provider->requests().size() < 5); // listing only: no model turn ran
+    for (const auto& req : r.provider->requests()) {
+        CHECK(req.method == "GET");
+    }
+}
+
+namespace {
+
+// A `gh` that says it is logged in, first on PATH: forge tools need gh auth, never the network.
+std::filesystem::path fake_gh(const std::filesystem::path& home) {
+    const auto bin = home / "fake-bin";
+    std::filesystem::create_directories(bin);
+    const auto gh = bin / "gh";
+    std::ofstream(gh) << "#!/bin/sh\necho 'Logged in to github.com as e2e'\nexit 0\n";
+    std::filesystem::permissions(gh, std::filesystem::perms::owner_all);
+    return bin;
+}
+
+bool first_request_lists(const FakeProvider& provider, std::string_view tool) {
+    for (const auto& r : provider.requests()) {
+        if (r.method == "POST") {
+            return r.body.contains(std::format(R"("name":"{}")", tool));
+        }
+    }
+    return false;
+}
+
+std::string path_with(const std::filesystem::path& bin) {
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    return std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin");
+}
+
+} // namespace
+
+TEST_CASE("e2e: forge tools stay off without a GitHub remote", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    r.world.set(path_with(fake_gh(r.world.home())));
+    const auto result = r.world.run(r.repo.root(), {"-p", "look around"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK(first_request_lists(*r.provider, "bash"));
+    CHECK_FALSE(first_request_lists(*r.provider, "pr_create"));
+}
+
+TEST_CASE("e2e: forge tools are offered with a GitHub remote and gh logged in", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/example/calc.git"}));
+    r.world.set(path_with(fake_gh(r.world.home())));
+    const auto result = r.world.run(r.repo.root(), {"-p", "look around"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    for (const auto* tool : {"pr_create", "pr_status", "pr_wait", "ci_logs", "pr_merge"}) {
+        INFO(tool);
+        CHECK(first_request_lists(*r.provider, tool));
+    }
 }

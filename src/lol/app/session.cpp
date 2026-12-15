@@ -411,6 +411,22 @@ std::expected<void, Error> Session::choose_models() {
             main_model_ = listed.front().name + "/" + suggest_default(ids);
         }
     }
+    // --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.
+    if (launch_.run.max_cost_usd) {
+        const auto ref = split_ref(main_model_);
+        if (ref && !catalog_->find(ref->provider, ref->model)) {
+            (void)block_on(hub_->models(ref->provider)); // fills the catalog; failures show below
+        }
+        const auto info = ref ? catalog_->find(ref->provider, ref->model) : std::nullopt;
+        if (!info || !info->pricing) {
+            return std::unexpected(Error{
+                .exit = Exit::config,
+                .message = std::format("--max-cost needs a priced model, and the price of {} is "
+                                       "unknown, so the cap could not be enforced",
+                                       main_model_),
+                .fix = "pick a model with a known price (lol models), or cap with --max-turns"});
+        }
+    }
     staff_ = agent::Staff{.main = main_model_,
                           .worker = {main_model_},
                           .explore = main_model_,
@@ -459,9 +475,22 @@ std::expected<void, Error> Session::open_tools() {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); }});
 
-    const std::vector<std::string> gh_auth{"gh", "auth", "status"};
-    const auto authed = run_command(gh_auth, cwd_, std::chrono::seconds{10});
-    const bool forge = !repo_root_.empty() && authed && authed->exit == 0;
+    // The forge tools (pr_create, pr_status, …) need a GitHub remote and a logged-in gh.
+    bool forge = false;
+    if (!repo_root_.empty()) {
+        const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
+        const auto url = run_command(remote, repo_root_, std::chrono::seconds{10});
+        if (url && url->exit == 0 && url->out.contains("github.com")) {
+            const std::vector<std::string> gh_auth{"gh", "auth", "status"};
+            const auto authed = run_command(gh_auth, cwd_, std::chrono::seconds{10});
+            forge = authed && authed->exit == 0;
+            if (!forge) {
+                log::warn("forge tools off: gh auth status: {}",
+                          authed ? authed->err : authed.error());
+            }
+        }
+    }
+    log::info("forge tools {}", forge ? "on" : "off");
     if (auto ok = tools::register_builtins(registry_, {.done_when = false, .forge = forge}); !ok) {
         return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
     }
