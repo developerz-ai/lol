@@ -5,7 +5,7 @@ description: Leave a repo clean. Use for "clean up", "squeaky clean", "git statu
 1. `git status`: real work → committed into a PR (or reported); scratch, probes, debug logs → deleted.
 2. Worktrees: `git worktree list`; remove merged ones under `.claude/worktrees/` (push any unpushed commit first); never leave copies beside the repo.
 3. Branches: delete merged local branches; `git fetch --prune`.
-4. Ignore rules: lol's own state (`tmp/lol/`, `.claude/worktrees/`) goes in `.git/info/exclude`, never a `.gitignore` diff, so the repo carries no tool footprint (`/init` is the exception: it writes them for teammates). Build or generated output the change created gets its `.gitignore` line in the same PR. Never `git add -f` an ignored path, and never commit secrets (`.env*`, keys).
+4. Ignore rules: lol's own state (`tmp/lol/`, `.claude/worktrees/`) goes in the exclude file (`git rev-parse --git-path info/exclude`; `.git` is a file inside a linked worktree), never a `.gitignore` diff, so the repo carries no tool footprint (`/init` is the exception: it writes them for teammates). New untracked build output the change created gets its `.gitignore` line in the same PR; generated files the repo already tracks are regenerated and committed with their source. Never `git add -f` an ignored path, and never commit secrets (`.env*`, keys).
 5. Root clutter from the run → deleted or moved under `tmp/lol/`. Tool caches under `tmp/`, not root dotdirs.
 6. Processes: kill dev servers, watchers, containers you started.
 7. Red default branch or a flaky test you saw → fix in its own PR (or Next if out of scope).

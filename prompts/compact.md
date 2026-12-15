@@ -1,4 +1,4 @@
-Summarise this session so an agent with no memory of it can continue without loss. Keep exact paths, commands, ids, PR numbers and error strings verbatim. The inferred scope, the assumptions and the slice status are the parts most often lost and the costliest to rebuild, so keep them whole. Output exactly these sections:
+Summarise this session so an agent with no memory of it can continue without loss. Keep exact paths, commands, ids, PR numbers and error strings verbatim, except secrets: replace any key, token or password with `<redacted>`, because the summary is stored and re-sent every turn. The inferred scope, the assumptions and the slice status are the parts most often lost and the costliest to rebuild, so keep them whole. Output exactly these sections:
 
 ## Goal (the user's original words, verbatim, then the one-line restatement)
 ## Scope (in / out) and assumptions (each with the file that suggested it)

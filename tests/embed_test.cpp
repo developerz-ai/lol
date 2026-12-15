@@ -86,12 +86,14 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     };
     contains("prompts/system.md", "Never ask a clarifying question");
     contains("prompts/system.md", "Deliver the whole ask");
-    contains("prompts/system.md", "`.git/info/exclude`, never a `.gitignore` diff");
+    contains("prompts/system.md", "`git rev-parse --git-path info/exclude`");
+    contains("prompts/system.md", "never a `.gitignore` diff");
     contains("prompts/system.md", "Assumed:");
     contains("prompts/commands/feature.md", "Record it with `done_when`");
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
     contains("prompts/judge.md", "delivering one slice of it is `not_met`");
     contains("prompts/compact.md", "## Slices");
     contains("prompts/subagent.md", "Status:     done | partial | blocked");
-    contains("skills/hygiene/SKILL.md", "`.git/info/exclude`");
+    contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");
+    contains("prompts/compact.md", "`<redacted>`");
 }

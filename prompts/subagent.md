@@ -19,6 +19,7 @@ Rules:
 - Your final message IS the deliverable, so never end on "waiting". Shape:
   ```
   Status:     done | partial | blocked (one line why)
+  Findings:   <file:line — defect — failure scenario>               (explore and review roles)
   Changed:    <file:line — what>
   Ran:        <command → result>
   Assumed:    <decisions you made for the coordinator to check>  (when any)

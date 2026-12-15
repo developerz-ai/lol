@@ -38,7 +38,7 @@ Default max 6 concurrent; `--width N`. Machine load is the real limit: heavy com
 6. No worktrees, no copies of the repo.
 7. Own tests only, concurrency 1; no "affected" commands that diff the whole tree.
 8. Stop and report a collision; never edit across the line.
-9. Final message is the report, in a fixed shape (status · changed · ran · assumed · not done · collisions); never end on "waiting".
+9. Final message is the report, in a fixed shape (status · findings · changed · ran · assumed · not done · collisions); never end on "waiting".
 
 ## When to hive
 Only for **searching** (broad sweep, you want conclusions not dumps) or **scale** (path-separable work that would take hours serially). A one-file fix is one worker, or the coordinator itself in `-p` small mode.
