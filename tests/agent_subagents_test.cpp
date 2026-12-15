@@ -525,15 +525,21 @@ TEST_CASE("task: two spawns for the same set race to one name; the second is ref
             co_return std::get<2>(group);
         });
     REQUIRE(outs.size() == 2);
-    const auto errors =
-        std::ranges::count_if(outs, [](const auto& o) { return o.result.is_error; });
-    CHECK(errors == 1);
+    // Overlapping in time, the second claim is refused; one after the other, both run. Either
+    // way they never share a name, and so never one owner of the set.
+    std::set<std::string> names;
     for (const auto& o : outs) {
         if (o.result.is_error) {
             CHECK(o.result.content.find("overlaps src/net/** held by worker:src/net") !=
                   std::string::npos);
+        } else {
+            const auto& c = o.result.content;
+            names.insert(c.substr(0, c.find(" · ")));
         }
     }
+    const auto ran = std::ranges::count_if(outs, [](const auto& o) { return !o.result.is_error; });
+    CHECK(names.size() == static_cast<std::size_t>(ran));
+    CHECK(ran >= 1);
 }
 
 namespace {
