@@ -348,13 +348,16 @@ std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
                                           const Endpoint& endpoint) {
     // Values are never rewritten (a "3600" must stay parseable even if a query value is also
     // "3600"). A header is kept only when its value has the format its name promises (a number,
-    // a duration, a date) and is not one of the endpoint's secrets.
+    // a duration, a date), is not the key, and holds none of the endpoint's long secrets.
     const auto secrets = secrets_of(endpoint);
     std::erase_if(headers, [&](const net::Header& h) {
         const bool leaks = std::ranges::any_of(secrets, [&](const std::string& s) {
-            return h.value == s || (s.size() >= kTokenLike && h.value.find(s) != std::string::npos);
+            return s.size() >= kTokenLike && h.value.find(s) != std::string::npos;
         });
-        return !is_decision_header(h.name) || !well_formed_decision_value(h.name, h.value) || leaks;
+        // The key itself at any length; a short query value ("3600") may equal a real delay.
+        const bool echoes_key = !endpoint.key.empty() && h.value == endpoint.key;
+        return !is_decision_header(h.name) || !well_formed_decision_value(h.name, h.value) ||
+               leaks || echoes_key;
     });
     return headers;
 }
