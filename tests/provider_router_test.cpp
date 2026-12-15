@@ -1,0 +1,236 @@
+// Retry before the first byte, failover inside one profile, parking when out of fuel, usage.
+
+#include "lol/provider/router.hpp"
+
+#include "support/provider_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+using namespace lol::provider;
+using namespace lol::provider::testing;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+namespace {
+
+class RecordingListener final : public RouterListener {
+public:
+    std::vector<UsageRecord> usage;
+    std::vector<SystemTime> parks;
+    std::vector<std::string> failovers; // "<status> → <next provider>"
+
+    void on_usage(const UsageRecord& record) override { usage.push_back(record); }
+
+    void on_park(SystemTime until) override { parks.push_back(until); }
+
+    void on_failover(const Error& error, const Target& next) override {
+        failovers.push_back(std::to_string(error.status) + " → " + next.provider->name());
+    }
+};
+
+Endpoint endpoint(std::string name, std::string profile = "", Dialect d = Dialect::openai_chat) {
+    return Endpoint{.name = std::move(name),
+                    .profile = std::move(profile),
+                    .base_url = "https://llm.example.test/v1",
+                    .key = "k",
+                    .dialect = d};
+}
+
+Request hello() {
+    return Request{.model = "ignored", .messages = {Message{.parts = {Text{"hi"}}}}};
+}
+
+lol::net::Response status(unsigned code) {
+    return response(code, "busy");
+}
+
+struct World {
+    FakeTransport transport;
+    FakeClock clock;
+    FuelGauge gauge;
+    RecordingListener listener;
+    Provider first{endpoint("zai"), {.transport = transport}};
+    Provider second{endpoint("openrouter"), {.transport = transport}};
+
+    Router router(std::vector<Target> targets, const Catalog* catalog = nullptr) {
+        auto r = Router::create(
+            std::move(targets),
+            {.clock = clock, .gauge = gauge, .catalog = catalog, .listener = &listener});
+        REQUIRE(r.has_value());
+        return std::move(*r);
+    }
+};
+
+} // namespace
+
+TEST_CASE("router: create refuses an empty list, a null provider and mixed profiles",
+          "[provider][router]") {
+    FakeTransport transport;
+    FakeClock clock;
+    FuelGauge gauge;
+    Provider work(endpoint("mar", "work"), {.transport = transport});
+    Provider personal(endpoint("zai", "personal"), {.transport = transport});
+
+    CHECK(Router::create({}, {.clock = clock, .gauge = gauge}).error().kind == ErrorKind::config);
+    CHECK_FALSE(Router::create({{nullptr, "m"}}, {.clock = clock, .gauge = gauge}).has_value());
+    CHECK_FALSE(Router::create({{&work, ""}}, {.clock = clock, .gauge = gauge}).has_value());
+    const auto mixed =
+        Router::create({{&work, "a"}, {&personal, "b"}}, {.clock = clock, .gauge = gauge});
+    REQUIRE_FALSE(mixed.has_value());
+    CHECK(mixed.error().message.find("never crosses profiles") != std::string::npos);
+}
+
+TEST_CASE("router: output already started → no retry, no failover, the error surfaces",
+          "[provider][router]") {
+    World w;
+    w.transport.push_fixture("vllm/truncated.sse");
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::truncated);
+    CHECK(r.error().output_started);
+    CHECK(w.transport.requests.size() == 1);
+    CHECK(w.clock.sleeps.empty());
+    CHECK(w.listener.failovers.empty());
+}
+
+TEST_CASE("router: a 400 is returned without retry or failover", "[provider][router]") {
+    World w;
+    w.transport.push_fixture("router/400-context.http");
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 400);
+    CHECK(w.transport.requests.size() == 1);
+}
+
+TEST_CASE("router: every target fails → the last error", "[provider][router]") {
+    World w;
+    for (int i = 0; i < 10; ++i) {
+        w.transport.push(status(503));
+    }
+    auto router = w.router({{&w.first, "a"}, {&w.second, "b"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 503);
+    CHECK(r.error().provider == "openrouter");
+    CHECK(w.transport.requests.size() == 10);
+    CHECK(w.transport.pending() == 0);
+}
+
+TEST_CASE("router: first model 429 ×5 → backoff 1,2,4,8 s → second model answers",
+          "[provider][router]") {
+    World w;
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(429));
+    }
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{&w.first, "glm-a"}, {&w.second, "glm-b"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(text_of(*r) == "Hello from lol.");
+    CHECK(r->provider == "openrouter");
+    CHECK(r->model == "glm-b");
+    CHECK(w.clock.sleeps ==
+          std::vector<milliseconds>{seconds{1}, seconds{2}, seconds{4}, seconds{8}});
+    REQUIRE(w.transport.requests.size() == 6);
+    CHECK(w.transport.requests[0].body.find("\"glm-a\"") != std::string::npos);
+    CHECK(w.transport.requests[5].body.find("\"glm-b\"") != std::string::npos);
+    CHECK(w.listener.failovers == std::vector<std::string>{"429 → openrouter"});
+    REQUIRE(w.listener.usage.size() == 1);
+    CHECK(w.listener.usage[0].provider == "openrouter");
+    CHECK(w.listener.usage[0].usage == Usage{.in = 12, .out = 5, .cache_read = 100});
+    CHECK_FALSE(w.listener.usage[0].cost_usd.has_value()); // no price known: blank, not $0
+}
+
+TEST_CASE("router: retry-after replaces the backoff step", "[provider][router]") {
+    World w;
+    w.transport.push_fixture("openrouter/429.http"); // retry-after: 2
+    w.transport.push(net_error(lol::net::Code::connect, "reset"));
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.clock.sleeps == std::vector<milliseconds>{seconds{2}, seconds{2}});
+}
+
+TEST_CASE("router: a usage limit parks until the reset, then resumes", "[provider][router]") {
+    World w;
+    w.transport.push_fixture("router/429-usage-limit.http"); // resetAt 13:00, clock at 12:00
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    const auto reset = *parse_rfc3339("2026-12-14T13:00:00Z");
+    CHECK(w.listener.parks == std::vector<SystemTime>{reset});
+    CHECK(w.clock.sleeps == std::vector<milliseconds>{std::chrono::hours{1}});
+    CHECK(w.transport.requests.size() == 2); // no retries burned on the limit
+}
+
+TEST_CASE("router: an exhausted provider is skipped while another has fuel", "[provider][router]") {
+    World w;
+    w.gauge.mark_exhausted("zai", w.clock.now() + std::chrono::hours{2});
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->provider == "openrouter");
+    CHECK(w.transport.requests.size() == 1);
+    CHECK(w.listener.parks.empty());
+}
+
+TEST_CASE("router: a failover drops thinking the next provider did not produce",
+          "[provider][router]") {
+    World w;
+    w.transport.push(status(401));
+    w.transport.push_fixture("openrouter/text.sse");
+    auto zai = endpoint("zai");
+    zai.quirks.replay_reasoning = true;
+    auto or_ep = endpoint("openrouter");
+    or_ep.quirks.replay_reasoning = true;
+    Provider a(zai, {.transport = w.transport});
+    Provider b(or_ep, {.transport = w.transport});
+    auto router = w.router({{&a, "glm"}, {&b, "glm"}});
+    auto req = hello();
+    req.messages.push_back(Message{.role = Role::assistant,
+                                   .parts = {Thinking{.text = "zai thought"}, Text{"ok"}},
+                                   .provider = "zai"});
+    req.messages.push_back(Message{.parts = {Text{"go on"}}});
+    RecordingSink sink;
+    REQUIRE(run(router.stream(req, sink)).has_value());
+    REQUIRE(w.transport.requests.size() == 2);
+    CHECK(w.transport.requests[0].body.find("zai thought") !=
+          std::string::npos); // same provider keeps
+    CHECK(w.transport.requests[1].body.find("zai thought") == std::string::npos); // another drops
+    CHECK(w.listener.failovers == std::vector<std::string>{"401 → openrouter"});
+}
+
+TEST_CASE("router: cost from catalog prices", "[provider][router]") {
+    CHECK_THAT(
+        cost_of(Usage{.in = 1'000'000, .out = 500'000, .cache_read = 2'000'000, .cache_write = 0},
+                Pricing{.in = 3, .out = 15, .cache_read = 0.3, .cache_write = 3.75}),
+        Catch::Matchers::WithinAbs(3 + 7.5 + 0.6, 1e-9));
+
+    World w;
+    MemoryKv kv;
+    Catalog catalog(w.transport, kv, w.clock);
+    w.transport.push(response(
+        200, R"({"data":[{"id":"glm","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})"));
+    w.transport.push(response(200, "{}")); // models.dev
+    REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}}, &catalog);
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    REQUIRE(w.listener.usage[0].cost_usd.has_value());
+    CHECK_THAT(*w.listener.usage[0].cost_usd,
+               Catch::Matchers::WithinAbs((12 * 1.0 + 5 * 2.0) / 1e6, 1e-12));
+}

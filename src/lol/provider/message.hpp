@@ -1,0 +1,112 @@
+#pragma once
+
+// The one internal message model every dialect maps onto (docs/idea/15-contracts.md § 1).
+
+#include <boost/json/object.hpp>
+#include <boost/json/value.hpp>
+
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace lol::provider {
+
+enum class Role : std::uint8_t { system, user, assistant, tool };
+
+struct Text {
+    std::string text{};
+
+    bool operator==(const Text&) const = default;
+};
+
+// Kept and replayed to the provider that produced it; dropped for any other provider.
+// `redacted` = an Anthropic `redacted_thinking` block, whose opaque payload is in `signature`.
+struct Thinking {
+    std::string text{};
+    std::string signature{};
+    bool redacted = false;
+
+    bool operator==(const Thinking&) const = default;
+};
+
+struct Image {
+    std::string media_type{};
+    std::string base64{};
+
+    bool operator==(const Image&) const = default;
+};
+
+// `raw_args` holds the streamed argument text only when it did not parse as a JSON object;
+// the agent's tool-call repair (contracts § 3) decides what to do with it.
+struct ToolCall {
+    std::string id{};
+    std::string name{};
+    boost::json::object args{};
+    std::string raw_args{};
+
+    bool operator==(const ToolCall&) const = default;
+};
+
+struct ToolResult {
+    std::string call_id{};
+    std::string content{};
+    bool is_error = false;
+
+    bool operator==(const ToolResult&) const = default;
+};
+
+using Part = std::variant<Text, Thinking, Image, ToolCall, ToolResult>;
+
+// `in` counts input tokens that were neither read from nor written to the prompt cache
+// (Anthropic's meaning); OpenAI-style totals are split into `in` + `cache_read` on decode.
+struct Usage {
+    std::int64_t in = 0;
+    std::int64_t out = 0;
+    std::int64_t cache_read = 0;
+    std::int64_t cache_write = 0;
+
+    bool operator==(const Usage&) const = default;
+
+    Usage& operator+=(const Usage& other) {
+        in += other.in;
+        out += other.out;
+        cache_read += other.cache_read;
+        cache_write += other.cache_write;
+        return *this;
+    }
+};
+
+enum class StopReason : std::uint8_t { end_turn, tool_use, max_tokens, refusal, error };
+
+// `provider` names the endpoint that produced an assistant message (empty for other roles):
+// thinking replay keys on it. `stop` is why the assistant turn ended.
+struct Message {
+    Role role = Role::user;
+    std::vector<Part> parts{};
+    std::string model{};
+    std::string provider{};
+    Usage usage{};
+    StopReason stop = StopReason::end_turn;
+
+    bool operator==(const Message&) const = default;
+};
+
+[[nodiscard]] std::string_view to_string(Role role);
+[[nodiscard]] std::string_view to_string(StopReason reason);
+
+// Store form (`messages.content_json`, contracts § 11). Round-trips exactly.
+[[nodiscard]] boost::json::value to_json(const Message& message);
+
+struct DecodeError {
+    std::string message{};
+};
+
+[[nodiscard]] std::expected<Message, DecodeError> message_from_json(const boost::json::value& json);
+
+// Convenience: all text parts concatenated.
+[[nodiscard]] std::string text_of(const Message& message);
+
+} // namespace lol::provider

@@ -1,0 +1,108 @@
+#include "lol/provider/dialect.hpp"
+
+#include "support/provider_fakes.hpp"
+
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+using namespace lol::provider;
+using lol::provider::testing::decode_fixture;
+using lol::provider::testing::RecordingSink;
+
+namespace {
+
+Endpoint openai_endpoint() {
+    return Endpoint{.name = "openai",
+                    .base_url = "https://api.openai.com/v1",
+                    .key = "test-key",
+                    .dialect = Dialect::openai_responses,
+                    .quirks = quirks_for_host("api.openai.com")};
+}
+
+} // namespace
+
+TEST_CASE("responses decoder: malformed, failed and error events become ProviderError",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event("x", "not json", sink);
+    decoder->on_event(
+        "error", R"({"type":"error","code":"rate_limit_exceeded","message":"x"})", sink);
+    decoder->on_event("response.completed", R"({"type":"response.completed"})", sink);
+    CHECK(sink.lines == std::vector<std::string>{"error:0", "error:429", "error:0"});
+
+    CHECK(decode_fixture(Dialect::openai_responses, "openai/error.sse").back() == "error:500");
+}
+
+TEST_CASE("responses encoder golden request", "[provider][responses]") {
+    Request req{
+        .model = "gpt-test",
+        .system = "You are lol.",
+        .messages =
+            {Message{.role = Role::user,
+                     .parts = {Text{"look"}, Image{.media_type = "image/png", .base64 = "AAA"}}},
+             Message{.role = Role::assistant,
+                     .parts = {Thinking{.text = "never replayed"},
+                               Text{"Reading."},
+                               ToolCall{.id = "call_1", .name = "read", .args = {{"path", "a"}}}},
+                     .provider = "openai"},
+             Message{.role = Role::tool,
+                     .parts = {ToolResult{.call_id = "call_1", .content = "data"}}},
+             Message{.role = Role::system, .parts = {Text{"context at 75 %"}}}},
+        .tools = {ToolDef{
+            .name = "read", .description = "Read a file", .schema = {{"type", "object"}}}},
+        .max_tokens = 4000,
+        .reasoning = Reasoning::medium,
+        .cache_key = "session-1"};
+    const auto r = encode_openai_responses(openai_endpoint(), req);
+    CHECK(r.url == "https://api.openai.com/v1/responses");
+    CHECK(lol::net::find_header(r.headers, "authorization") == "Bearer test-key");
+    const auto want = boost::json::parse(R"({
+      "model": "gpt-test", "stream": true, "store": false, "max_output_tokens": 4000,
+      "instructions": "You are lol.",
+      "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "look"},
+                                     {"type": "input_image", "image_url": "data:image/png;base64,AAA"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "Reading."}]},
+        {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"a\"}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "data"},
+        {"role": "developer", "content": [{"type": "input_text", "text": "context at 75 %"}]}
+      ],
+      "tools": [{"type": "function", "name": "read", "description": "Read a file",
+                 "parameters": {"type": "object"}}],
+      "reasoning": {"effort": "medium", "summary": "auto"},
+      "prompt_cache_key": "session-1"
+    })");
+    const auto body = boost::json::parse(r.body);
+    INFO(boost::json::serialize(body));
+    CHECK(body == want);
+}
+
+TEST_CASE("responses decoder replays recorded streams", "[provider][responses]") {
+    CHECK(decode_fixture(Dialect::openai_responses, "openai/tool_call.sse") ==
+          std::vector<std::string>{"text:Reading it.",
+                                   "tool_start:call_oa_1:read",
+                                   R"(tool_args:call_oa_1:{"path": "src/)",
+                                   R"(tool_args:call_oa_1:main.cpp"})",
+                                   "tool_end:call_oa_1",
+                                   "usage:20/15/0/0",
+                                   "stop:tool_use"});
+    CHECK(decode_fixture(Dialect::openai_responses, "openai/incomplete.sse").back() ==
+          "stop:max_tokens");
+}
+
+TEST_CASE("responses decoder: arguments only in .done still arrive", "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"pattern\":\"*\"}"})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:glob", R"(tool_args:c:{"pattern":"*"})", "tool_end:c"});
+}

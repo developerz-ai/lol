@@ -1,0 +1,48 @@
+#pragma once
+
+// Why a provider call failed, with what the router needs to decide: retry, fail over, park, or
+// surface.
+
+#include "lol/net/https_client.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::provider {
+
+enum class ErrorKind : std::uint8_t {
+    transport, // no response: DNS, connect, TLS, reset, idle timeout
+    cancelled, // the turn's cancellation signal fired
+    http,      // a non-2xx response; `status` and `body` hold it
+    stream,    // an error event inside a 2xx stream
+    truncated, // the body ended without a stop
+    config,    // nothing to call (empty model list, mixed profiles)
+};
+
+struct Error {
+    ErrorKind kind = ErrorKind::transport;
+    int status = 0;
+    std::string message{};
+    std::string body{};
+    std::vector<net::Header> headers{};
+    bool output_started = false; // a byte of model output already reached the caller
+    std::string provider{};
+    std::string model{};
+};
+
+[[nodiscard]] std::string_view to_string(ErrorKind kind);
+
+// 429/500/502/503/504/529, connect-level failures and a stream cut before any output.
+[[nodiscard]] bool is_retryable(const Error& error);
+
+// The same call can work elsewhere: auth, payment, not-found, plus everything retryable.
+[[nodiscard]] bool can_fail_over(const Error& error);
+
+// "anthropic/claude-x: 429 rate limited" — one line for the user; the body is cut to 300 bytes.
+[[nodiscard]] std::string describe(const Error& error);
+
+} // namespace lol::provider
