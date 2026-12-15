@@ -1,6 +1,7 @@
 #include "lol/tools/process.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -13,10 +14,18 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <format>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace lol::tools;
 namespace asio = boost::asio;
@@ -249,6 +258,27 @@ TEST_CASE("run_command kills a command past its deadline", "[tools][process]") {
     CHECK(zombie_children().empty());
 }
 
+TEST_CASE("run_command returns at its deadline when a process outside the group holds its output",
+          "[tools][process]") {
+    asio::io_context io;
+    lol::test::TempDir dir;
+    // The command exits at once; its escaped child (own session) keeps both pipes open.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto r = lol::test::run(
+        io,
+        run_command(sh(std::format("setsid sleep 20 & echo $! > '{}'", (dir / "pid").string())),
+                    1024,
+                    milliseconds(500)));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    pid_t escaped = 0;
+    std::ifstream(dir / "pid") >> escaped;
+    REQUIRE(escaped > 0);
+    ::kill(escaped, SIGKILL);
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("deadline") != std::string::npos);
+    CHECK(took < std::chrono::seconds(15)); // not the 20 s the holder lives
+}
+
 TEST_CASE("run_command caps stdout and says so", "[tools][process]") {
     asio::io_context io;
     auto r =
@@ -261,4 +291,97 @@ TEST_CASE("run_command caps stdout and says so", "[tools][process]") {
 TEST_CASE("find_program looks on PATH", "[tools][process]") {
     CHECK_FALSE(find_program("bash").empty());
     CHECK(find_program("lol-no-such-program-xyz").empty());
+}
+
+TEST_CASE("200 spawns while other threads allocate never hang between fork and exec",
+          "[tools][process][concurrency][slow]") {
+    // lol is multithreaded: a child that allocates after fork can deadlock on a lock another
+    // thread held at that instant (malloc's, ASan's). The child must run only
+    // async-signal-safe calls, so this never hangs, however busy the other threads are.
+    // A watchdog fails the test at the deadline even if a spawn never returns.
+    std::jthread watchdog([](const std::stop_token& done) {
+        std::mutex m;
+        std::condition_variable_any cv;
+        std::unique_lock lock(m);
+        if (!cv.wait_for(lock, done, std::chrono::seconds(90), [] { return false; }) &&
+            !done.stop_requested()) {
+            std::fputs("200 spawns did not finish in 90 s: a child hung between fork and exec\n",
+                       stderr);
+            std::abort();
+        }
+    });
+    std::vector<std::jthread> churn; // destroyed first: stop requested, then joined
+    for (int t = 0; t < 4; ++t) {
+        churn.emplace_back([](const std::stop_token& stop) {
+            std::vector<std::string> keep;
+            while (!stop.stop_requested()) {
+                keep.emplace_back(std::string(97, 'x'));
+                if (keep.size() > 512) {
+                    keep.clear();
+                }
+            }
+        });
+    }
+    asio::io_context io;
+    for (int i = 0; i < 200; ++i) {
+        auto c = Child::spawn(io.get_executor(), sh("exit 3"));
+        REQUIRE(c);
+        CHECK(lol::test::run(io, (*c)->wait()) == 3);
+    }
+}
+
+TEST_CASE("an exec failure is reported with errno, and the child is reaped", "[tools][process]") {
+    asio::io_context io;
+    lol::test::TempDir dir;
+    const auto script = put(dir, "not-executable.sh", "#!/bin/sh\necho hi\n");
+    auto c = Child::spawn(io.get_executor(), SpawnSpec{.argv = {script.string()}, .cwd = "/"});
+    REQUIRE_FALSE(c);
+    CHECK(c.error().find("Permission denied") != std::string::npos);
+    // The failed child was reaped: this test process has no child left (ctest runs each test
+    // case in its own process).
+    errno = 0;
+    CHECK(::waitpid(-1, nullptr, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+}
+
+TEST_CASE("a child starts with no signal blocked even when the spawning thread blocks one",
+          "[tools][process]") {
+    asio::io_context io;
+    sigset_t usr1;
+    sigset_t old;
+    ::sigemptyset(&usr1);
+    ::sigaddset(&usr1, SIGUSR1);
+    REQUIRE(::pthread_sigmask(SIG_BLOCK, &usr1, &old) == 0);
+    auto c = Child::spawn(
+        io.get_executor(),
+        SpawnSpec{.argv = {"grep", "-q", "^SigBlk:[[:space:]]*0*$", "/proc/self/status"},
+                  .cwd = "/",
+                  .env = child_environment({})});
+    REQUIRE(::pthread_sigmask(SIG_SETMASK, &old, nullptr) == 0);
+    REQUIRE(c);
+    CHECK(lol::test::run(io, (*c)->wait()) == 0);
+}
+
+TEST_CASE("a child inherits no descriptor lol opened without CLOEXEC", "[tools][process]") {
+    asio::io_context io;
+    const int leaked = ::open("/dev/null", O_RDONLY); // no O_CLOEXEC, as some libraries do
+    REQUIRE(leaked >= 0);
+    auto c = Child::spawn(io.get_executor(), sh(std::format("test -e /proc/self/fd/{}", leaked)));
+    REQUIRE(c);
+    CHECK(lol::test::run(io, (*c)->wait()) == 1);
+    ::close(leaked);
+}
+
+TEST_CASE("a child starts with SIGPIPE at its default even when lol ignores it",
+          "[tools][process]") {
+    asio::io_context io;
+    struct sigaction old{};
+    struct sigaction ign{};
+    ign.sa_handler = SIG_IGN;
+    REQUIRE(::sigaction(SIGPIPE, &ign, &old) == 0);
+    auto c =
+        Child::spawn(io.get_executor(), sh("grep -q '^SigIgn:[[:space:]]*0*$' /proc/self/status"));
+    REQUIRE(c);
+    CHECK(lol::test::run(io, (*c)->wait()) == 0);
+    REQUIRE(::sigaction(SIGPIPE, &old, nullptr) == 0);
 }

@@ -1,11 +1,3 @@
-// GCC's -Wnull-dereference runs after inlining and, under -O2 -fsanitize=thread, flags the
-// strand comparison Asio reaches through any_executor::equal_ex (a pointer Asio has already
-// checked); the same false positive src/lol/net silences. Suppression covers only the headers
-// first included here: this file's own code keeps the warning.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
-#endif
 #include "lol/agent/subagents.hpp"
 
 #include "lol/agent/files.hpp"
@@ -23,9 +15,6 @@
 #include <filesystem>
 #include <format>
 #include <set>
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 namespace lol::agent {
 
@@ -345,14 +334,6 @@ asio::awaitable<std::vector<std::string>> Hive::committed_between(const TreeStat
     co_return out;
 }
 
-// GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
-// coroutine's ramp under -O2 and then reports the frame's own operator delete as a mismatch. It
-// is the pair Asio declares; the false positive is scoped to spawn and run_member, as in
-// src/lol/provider/fuel.cpp.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-#endif
 asio::awaitable<std::expected<std::shared_ptr<Hive::Member>, std::string>>
 Hive::spawn(const boost::json::object& args) {
     auto role = arg_string(args, "role");
@@ -587,9 +568,6 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                                  body),
                      finished && finished->status == TurnEnd::Status::end_turn};
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
     auto prompt = arg_string(call.args, "prompt");

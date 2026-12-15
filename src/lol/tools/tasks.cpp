@@ -334,7 +334,7 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
         if (const auto tail = j.output().tail_text(kReminderLines, kReminderBytes); !tail.empty()) {
             text += "\n" + tail;
         }
-        text += std::format("\nfull output: {}", j.log_path().string());
+        text += "\n" + j.output().log_note();
         notify->push(std::move(text));
     });
     return {};

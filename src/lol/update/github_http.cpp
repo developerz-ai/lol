@@ -1,7 +1,3 @@
-// GCC's -Wnull-dereference runs after inlining and, under -fsanitize=thread, fires inside Asio
-// headers (as in src/lol/net/https_client.cpp). Silenced for header code only.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
 #include "lol/update/github_http.hpp"
 
 #include "lol/net/https_client.hpp"
@@ -18,7 +14,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#pragma GCC diagnostic pop
 
 namespace lol::update {
 

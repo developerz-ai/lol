@@ -1,11 +1,3 @@
-// GCC 13-16 under -O2 -fsanitize=thread report two false positives in Asio code inlined into
-// these tests: -Wnull-dereference in io_context/strand executor comparison, and
-// -Wmismatched-new-delete on every awaitable frame (GCC PR 109224), at whichever test coroutine
-// the inliner picks. Test code only; the production sources scope theirs per function.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic ignored "-Wnull-dereference"
-#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-#endif
 #include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
 

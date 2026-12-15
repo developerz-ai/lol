@@ -96,6 +96,27 @@ TEST_CASE("tool names repair by alias, case and separators", "[tools][repair]") 
     }
 }
 
+TEST_CASE("a null at a required field stays an error that names it", "[tools][repair]") {
+    const auto r = registry();
+    const auto top = repair(r, "bash", json::parse(R"({"command":null})"));
+    REQUIRE_FALSE(top);
+    CHECK(top.error().find("command is null, but it is required") != std::string::npos);
+    const auto nested =
+        repair(r, "todo", json::parse(R"({"items":[{"text":null,"status":"done"}]})"));
+    REQUIRE_FALSE(nested);
+    CHECK(nested.error().find("text is null, but it is required") != std::string::npos);
+}
+
+TEST_CASE("null means absent for optional fields at any depth", "[tools][repair]") {
+    const auto r = registry();
+    CHECK(json::value(
+              args_of(r, "edit", R"({"path":"a","edits":[{"old":"x","new":"y","all":null}]})")) ==
+          json::parse(R"({"path":"a","edits":[{"old":"x","new":"y"}]})"));
+    CHECK(json::serialize(
+              args_of(r, "bash", R"({"command":"ls","silence_ms":null,"background":null})")) ==
+          R"({"command":"ls"})");
+}
+
 TEST_CASE("args are coerced to the schema", "[tools][repair]") {
     const auto r = registry();
     CHECK(json::serialize(args_of(r, "read", R"({"path":"a","offset":"20","limit":null})")) ==
@@ -259,18 +280,13 @@ TEST_CASE("other harnesses' edit shapes become edits[]", "[tools][repair]") {
           json::parse(R"({"path":"a","edits":[{"old":"x","new":"y"}]})"));
 }
 
-TEST_CASE("a duplicate registration is an error, remove_prefix drops a server's tools",
-          "[tools][registry]") {
+TEST_CASE("a duplicate registration is an error; definitions keep the order", "[tools][registry]") {
     auto r = registry();
     CHECK_FALSE(r.add(echo("bash", R"({"type":"object"})")));
-    REQUIRE(r.add(echo("mcp__gh__issues", R"({"type":"object"})")));
-    REQUIRE(r.add(echo("mcp__gh__prs", R"({"type":"object"})")));
-    REQUIRE(r.add(echo("mcp__db__query", R"({"type":"object"})")));
-    r.remove_prefix("mcp__gh__");
-    CHECK(r.find("mcp__gh__issues") == nullptr);
-    CHECK(r.find("mcp__db__query") != nullptr);
+    REQUIRE(r.add(echo("extra", R"({"type":"object"})")));
     const auto defs = r.definitions();
     CHECK(defs.size() == 6);
+    CHECK(defs[5].as_object().at("name") == "extra");
     CHECK(defs[0].as_object().at("name") == "bash");
     CHECK(defs[0].as_object().contains("input_schema"));
 }

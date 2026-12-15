@@ -1,9 +1,8 @@
-// web_search (contracts § 3 + § 3a): queries in parallel (max 4 in flight), results deduped by URL
+// web search (contracts § 3 + § 3a): queries in parallel (max 4 in flight), results deduped by URL
 // across queries, ranked `title · url · snippet` per query.
 
 #include "lol/tools/web/search.hpp"
 
-#include "lol/tools/builtin.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/html.hpp"
@@ -243,12 +242,14 @@ one_query(SearchBackend& backend, Semaphore& slots, std::string query, int max) 
     co_return Section{.text = query, .hits = std::move(*r), .error = {}};
 }
 
+} // namespace
+
 asio::awaitable<ToolResult> run_search(const Args& args, Ctx& ctx) {
     SearchBackend* backend = ctx.services.search;
     std::unique_ptr<SearchBackend> fallback;
     if (backend == nullptr) {
         if (ctx.services.http == nullptr) {
-            co_return fail("web_search: no HTTP client in this session");
+            co_return fail("web: no HTTP client in this session");
         }
         fallback =
             std::make_unique<DuckDuckGo>(*ctx.services.http, std::chrono::milliseconds(1500));
@@ -303,8 +304,6 @@ asio::awaitable<ToolResult> run_search(const Args& args, Ctx& ctx) {
     }
     co_return any_ok ? ok(std::move(out)) : fail(std::move(out));
 }
-
-} // namespace
 
 bool duckduckgo_rate_limited(int status, std::string_view body) {
     return status == 202 || status == 429 || body.find("anomaly-modal") != std::string_view::npos ||
@@ -504,25 +503,3 @@ make_search_backend(const SearchConfig& c, Http& http) {
 }
 
 } // namespace lol::tools::web
-
-namespace lol::tools {
-
-Tool web_search_tool() {
-    return Tool{
-        .name = "web_search",
-        .description =
-            "Search the web: 1-10 queries run in parallel; per query the ranked results as "
-            "`title · url · snippet`, deduped across queries. Then fetch the pages you need.",
-        .schema = schema(R"json({
-            "type": "object",
-            "properties": {
-                "queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10, "description": "search queries, run in parallel"},
-                "max": {"type": "integer", "description": "results per query (default 8)"}
-            },
-            "required": ["queries"]
-})json"),
-        .run = web::run_search,
-    };
-}
-
-} // namespace lol::tools

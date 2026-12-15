@@ -168,3 +168,28 @@ TEST_CASE("read: PDF goes through pdftotext or says it is missing", "[tools][rea
         CHECK(has(r.content, "pdftotext"));
     }
 }
+
+TEST_CASE("read: extracted PDF text past the cap says it was cut", "[tools][read]") {
+    ToolHarness h;
+    // A stand-in pdftotext, first on PATH, that prints more than read keeps (4 MiB).
+    const auto tool =
+        put(h.dir, "bin/pdftotext", "#!/bin/sh\nyes 'a line of text' | head -c 5000000\n");
+    std::filesystem::permissions(tool, std::filesystem::perms::owner_all);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread starts
+    const char* old = std::getenv("PATH");
+    const auto path = tool.parent_path().string() + ":" + (old == nullptr ? "" : old);
+    const lol::test::ScopedEnv env({{"PATH", path.c_str()}});
+    put(h.dir, "doc.pdf", "%PDF-1.4\n");
+    const auto r = read(h, "doc.pdf", 1, 2);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "1: a line of text"));
+    CHECK(has(r.content, "[the extracted text was cut at 4194304 bytes"));
+}
+
+TEST_CASE("read: a file is read to its end, not to the size stat reports", "[tools][read]") {
+    // procfs files report size 0 and cannot be memory-mapped, so only plain reads show them.
+    ToolHarness h;
+    const auto r = read(h, "/proc/self/status", 1, 5);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "1: Name:"));
+}

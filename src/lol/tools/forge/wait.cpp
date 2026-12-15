@@ -1,4 +1,4 @@
-// pr_wait (contracts § 3b): always background. Re-checks the PR with backoff and wakes the agent
+// pr wait (contracts § 3b): always background. Re-checks the PR with backoff and wakes the agent
 // ONCE, through the reminders channel, when the verdict leaves pending. The model never polls.
 
 #include "lol/tools/builtin.hpp"
@@ -79,7 +79,7 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
             if (!s) {
                 if (++errors >= limit) {
                     notify->push(
-                        std::format("pr_wait {}: PR #{} could not be checked {} times in a "
+                        std::format("pr wait {}: PR #{} could not be checked {} times in a "
                                     "row; last error: {}",
                                     handle->id,
                                     pr,
@@ -98,21 +98,20 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
                 co_return;
             }
             notify->push(
-                std::format("pr_wait {}: PR #{} is no longer pending\n{}", handle->id, pr, text));
+                std::format("pr wait {}: PR #{} is no longer pending\n{}", handle->id, pr, text));
             co_return;
         }
     } catch (const std::exception& e) {
         if (!handle->stop) {
-            notify->push(std::format("pr_wait {}: PR #{} stopped: {}", handle->id, pr, e.what()));
+            notify->push(std::format("pr wait {}: PR #{} stopped: {}", handle->id, pr, e.what()));
         }
     }
 }
 
-asio::awaitable<ToolResult> run_pr_wait(const Args& args, Ctx& ctx) {
+} // namespace
+
+asio::awaitable<ToolResult> pr_wait_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
-    if (gh == nullptr) {
-        co_return no_gh();
-    }
     auto pr = co_await resolve_pr(*gh, opt_int(args, "pr"), ctx.cwd);
     if (!pr) {
         co_return fail(pr.error());
@@ -125,34 +124,10 @@ asio::awaitable<ToolResult> run_pr_wait(const Args& args, Ctx& ctx) {
     asio::co_spawn(ctx.services.executor,
                    wait_loop(gh, std::move(handle), timing, *pr, ctx.cwd, ctx.agent.reminders),
                    asio::detached);
-    co_return ok(std::format("task {} waits on PR #{}; one reminder with the new pr_status arrives "
+    co_return ok(std::format("task {} waits on PR #{}; one reminder with the new status arrives "
                              "when its verdict leaves pending. Keep working meanwhile; never poll.",
                              id,
                              *pr));
-}
-
-} // namespace
-
-constexpr std::string_view kSchema = R"json({
-    "type": "object",
-    "properties": {
-        "pr": {
-            "type": "integer",
-            "description": "PR number (default: the current branch's PR)"
-        }
-    }
-})json";
-
-Tool pr_wait_tool() {
-    return Tool{
-        .name = "pr_wait",
-        .description =
-            "Wait for a PR's checks in the background (default: the current branch's PR). Returns "
-            "a task_id at once; you are woken once, with the new pr_status, when the verdict "
-            "leaves pending (stalled = no checks for 15 min or pending > 2 h). Never poll.",
-        .schema = schema(kSchema),
-        .run = run_pr_wait,
-    };
 }
 
 } // namespace lol::tools::forge

@@ -1,5 +1,6 @@
-// pr_create (contracts § 3b): opens a PR ready for review; a draft only when asked.
+// pr_write create (contracts § 3b): opens a PR ready for review; a draft only when asked.
 
+#include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/fs.hpp"
@@ -61,10 +62,14 @@ std::int64_t number_of(std::string_view url) {
     return n;
 }
 
-asio::awaitable<ToolResult> run_pr_create(const Args& args, Ctx& ctx) {
+} // namespace
+
+asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
-    if (gh == nullptr) {
-        co_return no_gh();
+    // Nothing is posted until title and body pass the public-text scan: a PR is public forever.
+    if (auto bad =
+            guards::scan_public_text(opt_str(args, "title") + "\n" + opt_str(args, "body"))) {
+        co_return fail(std::format("not posted (title is line 1, the body follows): {}", *bad));
     }
     const auto dir = ctx.scratch_dir / "gh";
     std::error_code ec;
@@ -96,49 +101,11 @@ asio::awaitable<ToolResult> run_pr_create(const Args& args, Ctx& ctx) {
         co_return fail(std::format("gh pr create printed no PR url: {}", out->substr(0, 200)));
     }
     const auto n = number_of(url);
-    co_return ok(std::format("created PR #{} {}{}\nnext: pr_wait to wake when checks finish",
-                             n == 0 ? std::string("?") : std::to_string(n),
-                             url,
-                             draft ? " (draft)" : ""));
-}
-
-} // namespace
-
-constexpr std::string_view kSchema = R"json({
-    "type": "object",
-    "properties": {
-        "title": {
-            "type": "string",
-            "description": "the PR title"
-        },
-        "body": {
-            "type": "string",
-            "description": "the PR description (markdown)"
-        },
-        "base": {
-            "type": "string",
-            "description": "base branch (default: the repo's default)"
-        },
-        "draft": {
-            "type": "boolean",
-            "description": "open as draft (default false)"
-        }
-    },
-    "required": [
-        "title",
-        "body"
-    ]
-})json";
-
-Tool pr_create_tool() {
-    return Tool{
-        .name = "pr_create",
-        .description =
-            "Open a PR from the current branch (push it first): title, body, optional base. Opens "
-            "ready for review; a draft only with draft:true. Returns the url and number.",
-        .schema = schema(kSchema),
-        .run = run_pr_create,
-    };
+    co_return ok(std::format(
+        "created PR #{} {}{}\nnext: pr {{action: \"wait\"}} wakes you when checks finish",
+        n == 0 ? std::string("?") : std::to_string(n),
+        url,
+        draft ? " (draft)" : ""));
 }
 
 } // namespace lol::tools::forge

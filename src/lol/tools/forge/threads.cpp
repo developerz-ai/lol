@@ -1,4 +1,4 @@
-// pr_threads (contracts § 3b): review threads via GraphQL, 100 per page, cursor-checked, deduped.
+// pr threads (contracts § 3b): review threads via GraphQL, 100 per page, cursor-checked, deduped.
 
 #include "lol/tools/forge/threads.hpp"
 
@@ -43,22 +43,6 @@ std::string last_lines(std::string_view text, std::size_t n) {
         pos = nl;
     }
     return std::string(text);
-}
-
-asio::awaitable<ToolResult> run_pr_threads(const Args& args, Ctx& ctx) {
-    auto* gh = ctx.services.gh;
-    if (gh == nullptr) {
-        co_return no_gh();
-    }
-    auto pr = co_await resolve_pr(*gh, opt_int(args, "pr"), ctx.cwd);
-    if (!pr) {
-        co_return fail(pr.error());
-    }
-    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd);
-    if (!threads) {
-        co_return fail(threads.error());
-    }
-    co_return ok(std::format("PR #{}\n{}", *pr, render_threads(*threads, opt_bool(args, "all"))));
 }
 
 } // namespace
@@ -120,8 +104,8 @@ int unresolved_count(const std::vector<ReviewThread>& threads) {
 }
 
 std::expected<ThreadPage, std::string> parse_thread_page(const json::value& response) {
-    // Fails closed: an incomplete page must never read as "no open threads" (pr_merge relies on
-    // it).
+    // Fails closed: an incomplete page must never read as "no open threads" (pr_write merge relies
+    // on it).
     if (const auto* errors = at(response, {"errors"});
         errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
         return std::unexpected(std::format("GitHub returned partial data ({})",
@@ -222,7 +206,7 @@ std::string render_threads(const std::vector<ReviewThread>& threads, bool all) {
     auto head =
         std::format("{} unresolved of {} threads; showing {}", unresolved, threads.size(), shown);
     if (shown > 0 && !all) {
-        head += "; answer them with pr_reply, at most 50 replies per call";
+        head += "; answer them with pr_write {action: \"reply\"}, at most 50 replies per call";
     }
     if (!out.empty() && out.back() == '\n') {
         out.pop_back();
@@ -230,30 +214,17 @@ std::string render_threads(const std::vector<ReviewThread>& threads, bool all) {
     return head + out;
 }
 
-constexpr std::string_view kSchema = R"json({
-    "type": "object",
-    "properties": {
-        "pr": {
-            "type": "integer",
-            "description": "PR number (default: the current branch's PR)"
-        },
-        "all": {
-            "type": "boolean",
-            "description": "include resolved threads"
-        }
+asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
+    auto* gh = ctx.services.gh;
+    auto pr = co_await resolve_pr(*gh, opt_int(args, "pr"), ctx.cwd);
+    if (!pr) {
+        co_return fail(pr.error());
     }
-})json";
-
-Tool pr_threads_tool() {
-    return Tool{
-        .name = "pr_threads",
-        .description =
-            "Unresolved review threads of a PR (default: the current branch's; all:true includes "
-            "resolved): thread_id, path:line, the diff hunk (≤ 15 lines), every comment, outdated "
-            "flag. Answer them with pr_reply (at most 50 replies per call).",
-        .schema = schema(kSchema),
-        .run = run_pr_threads,
-    };
+    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd);
+    if (!threads) {
+        co_return fail(threads.error());
+    }
+    co_return ok(std::format("PR #{}\n{}", *pr, render_threads(*threads, opt_bool(args, "all"))));
 }
 
 } // namespace lol::tools::forge

@@ -4,6 +4,7 @@
 // one <meta refresh> followed, a 15-minute response cache with singleflight, and the parallelism
 // limits (8 in flight, 2 per host). One FetchState per session, owned by the fetch tool.
 
+#include "lol/tools/tool.hpp"
 #include "lol/tools/web/cookies.hpp"
 #include "lol/tools/web/http.hpp"
 #include "lol/tools/web/limiter.hpp"
@@ -75,5 +76,9 @@ private:
     std::map<std::string, std::shared_ptr<Flight>> flights_;
     std::map<std::string, std::shared_ptr<Semaphore>> hosts_;
 };
+
+// web's fetch action: every `urls` entry in parallel through `state` (args already validated).
+[[nodiscard]] boost::asio::awaitable<ToolResult>
+run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx);
 
 } // namespace lol::tools::web

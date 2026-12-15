@@ -1,4 +1,4 @@
-// ci_logs (contracts § 3b): the error lines of every failed job, then its tail; full logs on disk.
+// pr logs (contracts § 3b): the error lines of every failed job, then its tail; full logs on disk.
 
 #include "lol/tools/forge/ci_logs.hpp"
 
@@ -126,69 +126,6 @@ asio::awaitable<std::expected<std::vector<FailedJob>, std::string>> jobs_of_run(
     co_return out;
 }
 
-asio::awaitable<ToolResult> run_ci_logs(const Args& args, Ctx& ctx) {
-    auto* gh = ctx.services.gh;
-    if (gh == nullptr) {
-        co_return no_gh();
-    }
-    const auto filter = opt_str(args, "job");
-    std::vector<FailedJob> jobs;
-    std::string header;
-    if (const auto run = opt_int(args, "run")) {
-        auto got = co_await jobs_of_run(*gh, *run, filter, ctx.cwd);
-        if (!got) {
-            co_return fail(got.error());
-        }
-        jobs = std::move(*got);
-        header = std::format("run {}", *run);
-    } else {
-        auto s = co_await fetch_status(*gh, opt_int(args, "pr"), ctx.cwd);
-        if (!s) {
-            co_return fail(s.error());
-        }
-        header =
-            std::format("PR #{} · verdict {}", s->facts.number, to_string(s->decision.verdict));
-        for (const auto& c : s->facts.checks) {
-            const bool wanted =
-                filter.empty() ? c.state == CheckState::failure : name_matches(c.name, filter);
-            if (wanted && c.job_id != 0) {
-                jobs.push_back(FailedJob{.run_id = c.run_id, .id = c.job_id, .name = c.name});
-            }
-        }
-    }
-    if (jobs.empty()) {
-        co_return ok(std::format(
-            "{}: no {} jobs with logs", header, filter.empty() ? "failed" : "matching"));
-    }
-    std::string out = header;
-    const auto dir = ctx.scratch_dir / "ci";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    for (const auto& job : jobs) {
-        auto log = co_await run_text(
-            *gh,
-            {"api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id)},
-            ctx.cwd);
-        out += std::format("\n\n== {} (run {}, job {})\n", job.name, job.run_id, job.id);
-        if (!log) {
-            out += "log unavailable: " + log.error();
-            continue;
-        }
-        out += digest_log(*log);
-        // The job id keeps names that sanitize alike (`lint (a)`, `lint [a]`) apart.
-        const auto path =
-            dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
-        if (ec) {
-            out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
-        } else if (auto w = write_atomic(path, *log); !w) {
-            out += "\nfull log not saved: " + w.error();
-        } else {
-            out += "\nfull log: " + path.string();
-        }
-    }
-    co_return ok(std::move(out));
-}
-
 } // namespace
 
 std::string digest_log(std::string_view log, std::size_t context, std::size_t tail) {
@@ -251,35 +188,64 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
     return out;
 }
 
-constexpr std::string_view kSchema = R"json({
-    "type": "object",
-    "properties": {
-        "pr": {
-            "type": "integer",
-            "description": "PR number (default: the current branch's PR)"
-        },
-        "run": {
-            "type": "integer",
-            "description": "a workflow run id instead of a PR"
-        },
-        "job": {
-            "type": "string",
-            "description": "only jobs whose name contains this"
+asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
+    auto* gh = ctx.services.gh;
+    const auto filter = opt_str(args, "job");
+    std::vector<FailedJob> jobs;
+    std::string header;
+    if (const auto run = opt_int(args, "run")) {
+        auto got = co_await jobs_of_run(*gh, *run, filter, ctx.cwd);
+        if (!got) {
+            co_return fail(got.error());
+        }
+        jobs = std::move(*got);
+        header = std::format("run {}", *run);
+    } else {
+        auto s = co_await fetch_status(*gh, opt_int(args, "pr"), ctx.cwd);
+        if (!s) {
+            co_return fail(s.error());
+        }
+        header =
+            std::format("PR #{} · verdict {}", s->facts.number, to_string(s->decision.verdict));
+        for (const auto& c : s->facts.checks) {
+            const bool wanted =
+                filter.empty() ? c.state == CheckState::failure : name_matches(c.name, filter);
+            if (wanted && c.job_id != 0) {
+                jobs.push_back(FailedJob{.run_id = c.run_id, .id = c.job_id, .name = c.name});
+            }
         }
     }
-})json";
-
-Tool ci_logs_tool() {
-    return Tool{
-        .name = "ci_logs",
-        .description =
-            "Why CI failed, in one call: for each failed job (of the PR's head, default the "
-            "current "
-            "branch's PR, or of a run) the error lines with 5 lines of context, then the last 100 "
-            "lines; the full log is saved under tmp/lol/ci/ with its path. job narrows by name.",
-        .schema = schema(kSchema),
-        .run = run_ci_logs,
-    };
+    if (jobs.empty()) {
+        co_return ok(std::format(
+            "{}: no {} jobs with logs", header, filter.empty() ? "failed" : "matching"));
+    }
+    std::string out = header;
+    const auto dir = ctx.scratch_dir / "ci";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    for (const auto& job : jobs) {
+        auto log = co_await run_text(
+            *gh,
+            {"api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id)},
+            ctx.cwd);
+        out += std::format("\n\n== {} (run {}, job {})\n", job.name, job.run_id, job.id);
+        if (!log) {
+            out += "log unavailable: " + log.error();
+            continue;
+        }
+        out += digest_log(*log);
+        // The job id keeps names that sanitize alike (`lint (a)`, `lint [a]`) apart.
+        const auto path =
+            dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
+        if (ec) {
+            out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
+        } else if (auto w = write_atomic(path, *log); !w) {
+            out += "\nfull log not saved: " + w.error();
+        } else {
+            out += "\nfull log: " + path.string();
+        }
+    }
+    co_return ok(std::move(out));
 }
 
 } // namespace lol::tools::forge

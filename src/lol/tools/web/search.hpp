@@ -4,6 +4,7 @@
 // no key by default; SearXNG (self-hosted JSON API); Brave, Tavily, Exa, Jina with a key. Response
 // parsers are pure and tested on recorded fixtures.
 
+#include "lol/tools/tool.hpp"
 #include "lol/tools/web/http.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -62,5 +63,8 @@ parse_tavily(std::string_view body);
 // The URL identity used to dedupe results across queries (no fragment, no trailing slash,
 // lowercase scheme and host).
 [[nodiscard]] std::string dedupe_key(std::string_view url);
+
+// web's search action: every `queries` entry in parallel (args already validated).
+[[nodiscard]] boost::asio::awaitable<ToolResult> run_search(const Args& args, Ctx& ctx);
 
 } // namespace lol::tools::web
