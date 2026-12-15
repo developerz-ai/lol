@@ -96,11 +96,7 @@ FileWatcher::watch(const fs::path& dir, const std::string& name, const fs::path&
             it = dirs_.erase(it);
             continue;
         }
-        other.aliases.erase(dir); // it is no longer reached by this path
-        if (other.path == dir && !other.aliases.empty()) {
-            other.path = *other.aliases.begin();
-        }
-        ++it;
+        ++it; // its alias stays: other files may still have to leave it the same way
     }
     auto& entry = dirs_[wd]; // the kernel returns the same wd for the same directory
     if (entry.path.empty()) {
@@ -194,10 +190,10 @@ private:
     bool blocked_ = false;
 };
 
-// The entries `file` resolves through, not counting itself: each symlink crossed on the way (in
-// any component) and the final path, which may not exist yet, or the first missing directory that
-// blocks the walk. Each hop is a name in a real directory that can be watched. Empty when nothing
-// on the way is a symlink.
+// The entries `file` depends on, not counting itself: each symlink crossed on the way (in any
+// component), the final path, which may not exist yet, or the first missing directory that blocks
+// the walk, and every directory leading to any of them. Each hop is a name in a directory that
+// can be watched.
 std::vector<fs::path> link_chain(const fs::path& file) {
     Resolver resolver;
     const auto end = resolver.full(file);
@@ -211,20 +207,17 @@ std::vector<fs::path> link_chain(const fs::path& file) {
     if (end) {
         add(*end);
     }
-    // Directories on the way to a hop, below what the file's own directory shares with it: a
-    // watch follows an inode, so `outer` moved away and recreated would leave `outer/inner`
-    // watched at the old one. Watching each entry in its parent reports that, and the refresh
-    // re-binds the hop by path.
-    const auto& home = file.parent_path();
-    const auto shared = [&](const fs::path& dir) {
-        const auto [d, h] = std::ranges::mismatch(dir, home);
-        return d == dir.end(); // `dir` is `home` or one of its ancestors
-    };
+    // Every directory on the way to the file and to each hop, as an entry in its parent: a watch
+    // follows an inode, so a directory on the path moved away and recreated (shared by the file
+    // and its target or not) would leave the watches on the old tree. Its entry reports that, and
+    // the refresh re-binds every watch by path.
     for (const auto& hop : std::vector<fs::path>{hops}) {
-        for (auto dir = hop.parent_path(); !shared(dir) && dir.has_relative_path();
-             dir = dir.parent_path()) {
+        for (auto dir = hop.parent_path(); dir.has_relative_path(); dir = dir.parent_path()) {
             add(dir);
         }
+    }
+    for (auto dir = file.parent_path(); dir.has_relative_path(); dir = dir.parent_path()) {
+        add(dir);
     }
     return hops;
 }
@@ -278,10 +271,12 @@ void FileWatcher::unwatch(const fs::path& hop, const fs::path& report_as) {
     if (hop == report_as) {
         return; // the primary subscription is never removed
     }
-    for (auto it = dirs_.begin(); it != dirs_.end(); ++it) {
+    // Every directory ever reached by that path: an old one moved away may still hold it.
+    for (auto it = dirs_.begin(); it != dirs_.end();) {
         auto& [wd, dir] = *it;
         const auto name = dir.names.find(hop.filename().string());
         if (!dir.aliases.contains(hop.parent_path()) || name == dir.names.end()) {
+            ++it;
             continue;
         }
         name->second.erase(report_as);
@@ -290,9 +285,10 @@ void FileWatcher::unwatch(const fs::path& hop, const fs::path& report_as) {
         }
         if (dir.names.empty()) {
             ::inotify_rm_watch(fd_, wd);
-            dirs_.erase(it);
+            it = dirs_.erase(it);
+        } else {
+            ++it;
         }
-        return;
     }
 }
 

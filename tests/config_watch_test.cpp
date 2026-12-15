@@ -448,6 +448,64 @@ TEST_CASE("watch: a directory link in the watched path replaced by a real direct
     CHECK(unrelated->empty());
 }
 
+TEST_CASE("watch: two links into a tree replaced before the next wait both leave the old tree",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    const auto inner = dir.path() / "outer" / "inner";
+    std::filesystem::create_directories(inner);
+    write(inner / "config.toml", "[a]\n");
+    const auto first = dir.path() / "first.toml";
+    const auto second = dir.path() / "second.toml";
+    std::filesystem::create_symlink(inner / "config.toml", first);
+    std::filesystem::create_symlink(inner / "config.toml", second);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(first).has_value());
+    REQUIRE(watcher->add(second).has_value());
+
+    // Replaced at once: by the time wait() runs, the new tree is already there.
+    std::filesystem::rename(dir.path() / "outer", dir.path() / "old");
+    std::filesystem::create_directories(inner);
+    write(inner / "config.toml", "[b]\n");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{first, second});
+
+    write(dir.path() / "old" / "inner" / "config.toml", "[c]\n"); // neither config any more
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+    write(inner / "config.toml", "[d]\n");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{first, second});
+}
+
+TEST_CASE("watch: a directory shared by a config and its target moved and recreated",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    const auto outer = dir.path() / "outer";
+    const auto make_tree = [&](std::string_view text) {
+        std::filesystem::create_directories(outer / "home");
+        std::filesystem::create_directories(outer / "data");
+        write(outer / "data" / "config.toml", text);
+        std::filesystem::create_symlink(outer / "data" / "config.toml",
+                                        outer / "home" / "config.toml");
+    };
+    make_tree("[a]\n");
+    const auto config = outer / "home" / "config.toml";
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::rename(outer, dir.path() / "old");
+    make_tree("[b]\n");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+
+    write(outer / "data" / "config.toml", "[c]\n"); // the new tree is watched
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    write(dir.path() / "old" / "data" / "config.toml", "[d]\n"); // the old one is not
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+}
+
 TEST_CASE("watch: queued edits are reported without waiting on the timeout", "[config][watch]") {
     // The report needs no wall time beyond one quiet debounce period: with the events already
     // queued, a zero timeout reports them. A watcher that held reports until a deadline, or
