@@ -53,7 +53,11 @@ public:
         args.insert(args.begin(), {"git", "-C", dir.string()});
         auto r = runner()(args, dir);
         if (!r || r->exit != 0) {
-            throw std::runtime_error(std::format("{} failed: {}", args, r ? r->err : r.error()));
+            std::string cmd; // GCC 14 cannot std::format a vector
+            for (const auto& a : args) {
+                cmd += a + ' ';
+            }
+            throw std::runtime_error(std::format("{}failed: {}", cmd, r ? r->err : r.error()));
         }
         return r->out;
     }

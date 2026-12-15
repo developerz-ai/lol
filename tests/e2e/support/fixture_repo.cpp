@@ -77,7 +77,10 @@ std::expected<std::string, std::string> FixtureRepo::git(std::vector<std::string
     std::vector<std::string> argv{"git", "-C", root_.string()};
     argv.insert(
         argv.end(), std::make_move_iterator(args.begin()), std::make_move_iterator(args.end()));
-    const auto command = std::format("{}", argv);
+    std::string command; // GCC 14 cannot std::format a vector
+    for (const auto& a : argv) {
+        command += command.empty() ? a : ' ' + a;
+    }
     auto r = run_capture(std::move(argv), dir_.path(), git_env(dir_.path()));
     if (!r) {
         return std::unexpected(std::format("{}: {}", command, r.error()));
