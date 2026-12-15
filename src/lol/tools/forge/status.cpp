@@ -1,4 +1,4 @@
-// pr_status (contracts § 3b): the PR in one block, from one GraphQL call (more calls only past 100
+// pr status (contracts § 3b): the PR in one block, from one GraphQL call (more calls only past 100
 // review threads).
 
 #include "lol/tools/builtin.hpp"
@@ -224,7 +224,8 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     if (node == nullptr || node->is_null()) {
         co_return std::unexpected(
             pr ? std::format("PR #{} not found", *pr)
-               : std::string("no PR for the current branch; open one with pr_create"));
+               : std::string(
+                     "no PR for the current branch; open one with pr_write {action: \"create\"}"));
     }
     // A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a
     // verdict: a missing thread list would read as "no open threads".
@@ -299,10 +300,10 @@ rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd
         } else {
             gh.state().release_rerun(run); // only an accepted restart uses up the one re-run
             note += std::format(
-                " run {}: {} (not counted; the next pr_status retries);", run, r.error());
+                " run {}: {} (not counted; the next status check retries);", run, r.error());
         }
     }
-    note += " wait with pr_wait";
+    note += " wait with pr {action: \"wait\"}";
     co_return note;
 }
 
@@ -341,44 +342,13 @@ ToolResult no_gh() {
                 "`gh auth login`, or use bash with git");
 }
 
-namespace {
-
-asio::awaitable<ToolResult> run_pr_status(const Args& args, Ctx& ctx) {
+asio::awaitable<ToolResult> pr_status_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
-    if (gh == nullptr) {
-        co_return no_gh();
-    }
     auto s = co_await fetch_status(*gh, opt_int(args, "pr"), ctx.cwd);
     if (!s) {
         co_return fail(s.error());
     }
     co_return ok(co_await settle_status(*gh, *s, ctx.cwd));
-}
-
-} // namespace
-
-constexpr std::string_view kSchema = R"json({
-    "type": "object",
-    "properties": {
-        "pr": {
-            "type": "integer",
-            "description": "PR number (default: the current branch's PR)"
-        }
-    }
-})json";
-
-Tool pr_status_tool() {
-    return Tool{
-        .name = "pr_status",
-        .description =
-            "One block for a PR (default: the current branch's): verdict (green · pending · "
-            "failing · infra · threads · unmergeable · stalled · blocked: billing), head sha, "
-            "checks with durations, failed job names, mergeability, review decision, unresolved "
-            "thread count, url. infra = jobs that never ran: lol re-runs them once itself. To wait "
-            "for pending checks use pr_wait, never a sleep loop.",
-        .schema = schema(kSchema),
-        .run = run_pr_status,
-    };
 }
 
 } // namespace lol::tools::forge

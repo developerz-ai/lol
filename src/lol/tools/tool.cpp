@@ -62,10 +62,6 @@ std::expected<void, std::string> Registry::add(Tool tool) {
     return {};
 }
 
-void Registry::remove_prefix(std::string_view prefix) {
-    std::erase_if(tools_, [&](const Tool& t) { return t.name.starts_with(prefix); });
-}
-
 const Tool* Registry::find(std::string_view name) const {
     const auto it = std::ranges::find(tools_, name, &Tool::name);
     return it == tools_.end() ? nullptr : &*it;
@@ -218,10 +214,19 @@ json::object coerce_object(json::object obj, const json::object& schema) {
             obj[a.to] = std::move(value);
         }
     }
+    // null means "not given" for an optional field (contracts § 3c); at a required one it stays, so
+    // validation names the field instead of reporting it merely missing
+    const auto* req = schema.if_contains("required");
+    const auto required = [req](std::string_view k) {
+        return req != nullptr && req->is_array() &&
+               std::ranges::any_of(req->get_array(), [k](const json::value& r) {
+                   return r.is_string() && r.get_string() == k;
+               });
+    };
     json::object out;
     for (auto& [k, v] : obj) {
-        if (v.is_null()) {
-            continue; // null placeholders mean "not given"
+        if (v.is_null() && !required(k)) {
+            continue;
         }
         const auto* sub = p.if_contains(k);
         out[k] = (sub != nullptr && sub->is_object()) ? coerce(v, sub->get_object()) : v;
@@ -321,6 +326,10 @@ check(const json::value& v, const json::value& schema_value, const std::string& 
 std::expected<void, std::string>
 check(const json::value& v, const json::object& schema, const std::string& where) {
     const auto type = type_of(schema);
+    if (v.is_null() && !type.empty() && type != "null") {
+        return std::unexpected(std::format(
+            "{} is null, but it is required: give a {} (null means absent)", where, type));
+    }
     if (type == "integer" &&
         (v.is_uint64() || (v.is_double() && whole_out_of_range(v.get_double())))) {
         return std::unexpected(std::format("{} is out of range (a 64-bit signed integer)", where));
@@ -418,6 +427,59 @@ check(const json::value& v, const json::value& schema_value, const std::string& 
 }
 
 } // namespace
+
+std::vector<std::string_view> allowed_actions(std::span<const Action> actions, Tier tier) {
+    std::vector<std::string_view> out;
+    for (const auto& a : actions) {
+        if (tier == Tier::main || a.read_only) {
+            out.push_back(a.name);
+        }
+    }
+    return out;
+}
+
+void set_action_enum(json::object& schema, std::span<const std::string_view> allowed) {
+    json::array values;
+    for (const auto a : allowed) {
+        values.emplace_back(a);
+    }
+    schema["properties"].as_object()["action"].as_object()["enum"] = std::move(values);
+}
+
+std::expected<std::string, std::string> resolve_action(const Args& args,
+                                                       std::string_view tool,
+                                                       std::span<const Action> actions,
+                                                       std::span<const std::string_view> allowed,
+                                                       std::string_view fallback) {
+    std::string list;
+    for (const auto a : allowed) {
+        list += list.empty() ? "" : ", ";
+        list += a;
+    }
+    const auto* given = args.if_contains("action");
+    if (given == nullptr || given->is_null()) {
+        if (fallback.empty()) {
+            return std::unexpected(std::format("{}: `action` is required: one of {}", tool, list));
+        }
+        return std::string(fallback);
+    }
+    if (!given->is_string()) {
+        return std::unexpected(std::format("{}: `action` must be a string: one of {}", tool, list));
+    }
+    const std::string_view name = given->get_string();
+    if (std::ranges::find(allowed, name) != allowed.end()) {
+        return std::string(name);
+    }
+    if (std::ranges::any_of(actions, [name](const Action& a) { return a.name == name; })) {
+        return std::unexpected(std::format(
+            "{}: `{}` is not available to a read-only agent (it changes state): report what "
+            "you would do to the main agent, which can run it; available here: {}",
+            tool,
+            name,
+            list));
+    }
+    return std::unexpected(std::format("{}: unknown action `{}`: one of {}", tool, name, list));
+}
 
 std::expected<void, std::string> validate(const json::object& schema, const Args& args) {
     return check(json::value(args), schema, "");

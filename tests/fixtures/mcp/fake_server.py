@@ -11,7 +11,11 @@ FAKE_MCP_IGNORE_EOF "1": keep running after stdin closes (forces the kill ladder
 FAKE_MCP_EXIT_DELAY seconds to keep running after stdin closes (default 0)
 FAKE_MCP_NOTES      a path: every notification received is appended to it, one JSON line each
 FAKE_MCP_STDERR_ENV a variable name: print its value to stderr and exit 1 before answering anything
+FAKE_MCP_LOCK       a path: hold an exclusive lock on it, or exit 1 at once when another process does
+FAKE_MCP_TOOL       also list a read-only tool with this name; it echoes its arguments
+FAKE_MCP_ROWS       "1": also list `rows`, which returns `count` JSON rows {id, kind, name} as text
 """
+import fcntl
 import json
 import os
 import subprocess
@@ -27,6 +31,8 @@ cycle = os.environ.get("FAKE_MCP_CYCLE") == "1"
 ignore_eof = os.environ.get("FAKE_MCP_IGNORE_EOF") == "1"
 exit_delay = float(os.environ.get("FAKE_MCP_EXIT_DELAY", "0"))
 notes = os.environ.get("FAKE_MCP_NOTES")
+rows = os.environ.get("FAKE_MCP_ROWS") == "1"
+extra_tool = os.environ.get("FAKE_MCP_TOOL")
 changed = False
 children = []
 
@@ -47,7 +53,7 @@ def tool(name, desc, read_only=False):
 
 def all_tools():
     tools = [
-        tool("echo", "Echo the arguments back.\nSecond line.", read_only=True),
+        tool("echo", "Echo the arguments back.\nSecond line.", read_only=not changed),
         tool("slow", "Sleep for `seconds`."),
         tool("fail", "Return an error result."),
         tool("image", "Return two images."),
@@ -58,6 +64,10 @@ def all_tools():
     ]
     if changed:
         tools.append(tool("added", "Appeared after list_changed."))
+    if extra_tool:
+        tools.append(tool(extra_tool, "Named by the test.", read_only=True))
+    if rows:
+        tools.append(tool("rows", "Return `count` JSON rows.", read_only=True))
     for i in range(extra):
         tools.append(tool("t%d" % i, "Generated tool %d." % i))
     if bad_tool:
@@ -81,7 +91,7 @@ def page(cursor):
 
 def call(name, args):
     global changed
-    if name == "echo":
+    if name in ("echo", extra_tool):
         return {"content": [{"type": "text", "text": json.dumps(args, sort_keys=True)}]}
     if name == "slow":
         time.sleep(float(args.get("seconds", 5)))
@@ -103,6 +113,10 @@ def call(name, args):
     if name == "stall":
         time.sleep(300)  # stops reading stdin: lol's writes to it block
         return {"content": [{"type": "text", "text": "woke"}]}
+    if name == "rows":
+        n = int(args.get("count", 10))
+        data = [{"id": i, "kind": "odd" if i % 2 else "even", "name": "row %d" % i + "x" * int(args.get("pad", 0))} for i in range(n)]
+        return {"content": [{"type": "text", "text": json.dumps(data)}]}
     if name == "whoami":
         return {"content": [{"type": "text", "text": "%d %d" % (os.getpid(), os.getpgid(0))}]}
     return None
@@ -116,6 +130,13 @@ def main():
         sys.stderr.write("fake-mcp: bad key %s\n" % os.environ[os.environ["FAKE_MCP_STDERR_ENV"]])
         sys.stderr.flush()
         sys.exit(1)
+    if os.environ.get("FAKE_MCP_LOCK"):
+        lock = open(os.environ["FAKE_MCP_LOCK"], "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.stderr.write("fake-mcp: lock held\n")
+            sys.exit(1)
     for line in sys.stdin:
         line = line.strip()
         if not line or silent:

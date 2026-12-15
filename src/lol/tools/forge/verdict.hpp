@@ -105,7 +105,7 @@ void expect_usual_reviewers(PrFacts& facts, const boost::json::value& merged);
 // One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.
 [[nodiscard]] Check check_from_json(const boost::json::value& node);
 
-// The pr_status block: verdict · head · checks · failed jobs · mergeable · review · threads · url.
+// The pr status block: verdict · head · checks · failed jobs · mergeable · review · threads · url.
 [[nodiscard]] std::string render_status(const PrFacts& facts, const Decision& decision);
 
 } // namespace lol::tools::forge

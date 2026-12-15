@@ -58,14 +58,15 @@ put(const TempDir& dir, std::string_view rel, std::string_view content) {
     return r ? *r : std::string("<missing: ") + r.error() + ">";
 }
 
-// Sets environment variables for one test and removes them when it ends. setenv is not thread
-// safe; it runs here before the test starts any thread, and only here.
+// Sets environment variables for one test and puts the old values back when it ends. setenv is not
+// thread safe; it runs here before the test starts any thread, and only here.
 class ScopedEnv {
 public:
     ScopedEnv(std::initializer_list<std::pair<const char*, const char*>> vars) {
         for (const auto& [k, v] : vars) {
+            const char* old = std::getenv(k); // NOLINT(concurrency-mt-unsafe)
+            old_.emplace_back(k, old == nullptr ? std::nullopt : std::optional<std::string>(old));
             ::setenv(k, v, 1); // NOLINT(concurrency-mt-unsafe)
-            names_.emplace_back(k);
         }
     }
 
@@ -75,13 +76,17 @@ public:
     ScopedEnv& operator=(ScopedEnv&&) = delete;
 
     ~ScopedEnv() {
-        for (const auto& k : names_) {
-            ::unsetenv(k.c_str()); // NOLINT(concurrency-mt-unsafe)
+        for (const auto& [k, v] : old_) {
+            if (v) {
+                ::setenv(k.c_str(), v->c_str(), 1); // NOLINT(concurrency-mt-unsafe)
+            } else {
+                ::unsetenv(k.c_str()); // NOLINT(concurrency-mt-unsafe)
+            }
         }
     }
 
 private:
-    std::vector<std::string> names_;
+    std::vector<std::pair<std::string, std::optional<std::string>>> old_;
 };
 
 // Runs one awaitable to completion on io (and anything it spawned that finishes with it).

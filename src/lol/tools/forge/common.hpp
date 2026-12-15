@@ -56,4 +56,14 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
 
 [[nodiscard]] ToolResult no_gh();
 
+// The actions behind `pr` and `pr_write` (contracts § 3b). tools.cpp dispatches to them after it
+// has checked that ctx.services.gh is set and that the action's required arguments are present.
+[[nodiscard]] boost::asio::awaitable<ToolResult> pr_status_action(const Args& args, Ctx& ctx);
+[[nodiscard]] boost::asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx);
+[[nodiscard]] boost::asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx);
+[[nodiscard]] boost::asio::awaitable<ToolResult> pr_wait_action(const Args& args, Ctx& ctx);
+[[nodiscard]] boost::asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx);
+[[nodiscard]] boost::asio::awaitable<ToolResult> pr_reply_action(const Args& args, Ctx& ctx);
+[[nodiscard]] boost::asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx);
+
 } // namespace lol::tools::forge

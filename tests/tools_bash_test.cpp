@@ -279,6 +279,42 @@ TEST_CASE("a foreground command past the window moves to the background, not kil
     CHECK(notes[0].find("late") != std::string::npos);
 }
 
+TEST_CASE("a job moved to the background names a log only when it has one",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.foreground_window = milliseconds(200);
+    h.services.bash.fast_fail_window = milliseconds(200);
+    const auto note_of = [&h](boost::json::object args) {
+        const auto r = h.call(bash_tool(), std::move(args));
+        REQUIRE_FALSE(r.is_error);
+        REQUIRE(h.tasks.running() == 1);
+        REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+        const auto notes = h.agent.reminders->drain();
+        REQUIRE(notes.size() == 1);
+        return std::pair{r.content, notes[0]};
+    };
+    SECTION("text: the log holds what came before the move too") {
+        const auto note = note_of(cmd("echo early; sleep 0.6; echo late")).second;
+        const auto at = note.find("full output: ");
+        REQUIRE(at != std::string::npos);
+        const auto log = read_file(note.substr(at + std::string_view("full output: ").size()));
+        REQUIRE(log);
+        CHECK(*log == "early\nlate\n");
+    }
+    SECTION("binary: no log is named") {
+        const auto note = note_of(cmd("printf 'a\\0b'; sleep 0.6")).second;
+        CHECK(note.contains("no log: the output is binary"));
+        CHECK_FALSE(note.contains(".log"));
+    }
+    SECTION("binary, started in the background") {
+        auto args = cmd("printf 'a\\0b'; sleep 0.6");
+        args["background"] = true;
+        const auto [reply, note] = note_of(std::move(args));
+        CHECK(reply.contains("no log: the output is binary"));
+        CHECK(note.contains("no log: the output is binary"));
+    }
+}
+
 TEST_CASE("session exit kills every background task", "[tools][bash][concurrency]") {
     std::vector<pid_t> pids;
     {
@@ -422,6 +458,18 @@ TEST_CASE("a staged .env on an unborn branch stops `git commit -am`", "[tools][b
     CHECK(r.is_error);
     CHECK(r.content.find(".env") != std::string::npos);
     CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("the first commit of a SHA-256 repository is checked and runs", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd("git init -q --object-format=sha256 && git config user.name t && "
+                             "git config user.email t@t.test && echo one > a.txt && git add a.txt"))
+                      .is_error);
+    const auto r = h.call(bash_tool(), cmd("git commit -qam first"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK_FALSE(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
 }
 
 TEST_CASE("`git -C other commit` scans the other repository's index", "[tools][bash]") {

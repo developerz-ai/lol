@@ -10,6 +10,7 @@
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -26,6 +27,33 @@ struct AgentState;
 class StepBudget;
 
 using Args = boost::json::object;
+
+// Which actions an agent may run (contracts § 3c tiers): main gets every action; read_only
+// (explore and review subagents) gets read actions only, and write tools are not registered.
+enum class Tier : std::uint8_t { main, read_only };
+
+// One action of a multi-action tool (an `action` enum in one flat object, never a union).
+struct Action {
+    std::string_view name{};
+    bool read_only = true;
+};
+
+// The actions `tier` may run, in declaration order.
+[[nodiscard]] std::vector<std::string_view> allowed_actions(std::span<const Action> actions,
+                                                            Tier tier);
+
+// Sets schema.properties.action.enum to `allowed` (the schema's own description stays).
+void set_action_enum(boost::json::object& schema, std::span<const std::string_view> allowed);
+
+// The call's action: given → one of `allowed`, else an error that lists them, and for an action the
+// tool has but the tier lacks says why and what to do instead; absent → `fallback` (an empty
+// fallback means the action is required, and the error says so).
+[[nodiscard]] std::expected<std::string, std::string>
+resolve_action(const Args& args,
+               std::string_view tool,
+               std::span<const Action> actions,
+               std::span<const std::string_view> allowed,
+               std::string_view fallback);
 
 // Everything one tool call may touch. Built by the agent per call; references outlive the call.
 struct Ctx {
@@ -58,8 +86,6 @@ class Registry {
 public:
     // A second tool with the same name replaces nothing: it is an error the caller must handle.
     [[nodiscard]] std::expected<void, std::string> add(Tool tool);
-    // Drops every tool whose name starts with prefix (an MCP server going away).
-    void remove_prefix(std::string_view prefix);
 
     [[nodiscard]] const Tool* find(std::string_view name) const;
 

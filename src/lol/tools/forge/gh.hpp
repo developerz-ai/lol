@@ -3,7 +3,7 @@
 // The forge tools' only way out (contracts § 3b): `gh` with the user's existing login. Injected
 // through Services so every forge tool runs offline in tests against recorded JSON. The runner
 // also carries the session's forge state (when each head was first seen, infra re-runs done, live
-// pr_wait tasks), so that state lives exactly as long as the session.
+// pr wait tasks), so that state lives exactly as long as the session.
 
 #include "lol/tools/process.hpp"
 
@@ -35,10 +35,10 @@ struct GhOutput {
     std::string err;
 };
 
-// One pr_wait in flight. The coroutine holds it; the session's ForgeState holds it too and sets
+// One pr wait in flight. The coroutine holds it; the session's ForgeState holds it too and sets
 // `stop` when the session ends, so a wait between calls never touches a runner that is gone. A gh
 // call already in flight still uses the runner: the owner destroys the runner only after the
-// executor that runs pr_wait has stopped.
+// executor that runs pr wait has stopped.
 struct WaitHandle {
     std::string id;
     std::atomic<bool> stop = false;
@@ -68,7 +68,7 @@ public:
 
     [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
     [[nodiscard]] std::size_t live_waits() const;
-    // Tells every pr_wait to stop at its next wake (session end).
+    // Tells every pr wait to stop at its next wake (session end).
     void stop_waits() noexcept;
 
     // Injectable for tests; defaults to the system clock and 30 s → 60 s re-checks.

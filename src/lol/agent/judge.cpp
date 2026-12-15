@@ -266,14 +266,6 @@ boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell
     co_return empty && empty->exit_code == 0 ? std::string(trim(empty->output)) : std::string{};
 }
 
-// GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
-// coroutine's ramp under -O2 and then reports the frame's own operator delete as a mismatch. It
-// is the pair Asio declares; the false positive is scoped to this one function, as in
-// src/lol/provider/fuel.cpp.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-#endif
 boost::asio::awaitable<Evidence>
 EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::string_view goal) {
     Evidence ev;
@@ -376,9 +368,6 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     }
     co_return ev;
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 // ---- judge -----------------------------------------------------------------------------------
 

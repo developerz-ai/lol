@@ -258,6 +258,27 @@ TEST_CASE("run_command kills a command past its deadline", "[tools][process]") {
     CHECK(zombie_children().empty());
 }
 
+TEST_CASE("run_command returns at its deadline when a process outside the group holds its output",
+          "[tools][process]") {
+    asio::io_context io;
+    lol::test::TempDir dir;
+    // The command exits at once; its escaped child (own session) keeps both pipes open.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto r = lol::test::run(
+        io,
+        run_command(sh(std::format("setsid sleep 20 & echo $! > '{}'", (dir / "pid").string())),
+                    1024,
+                    milliseconds(500)));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    pid_t escaped = 0;
+    std::ifstream(dir / "pid") >> escaped;
+    REQUIRE(escaped > 0);
+    ::kill(escaped, SIGKILL);
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("deadline") != std::string::npos);
+    CHECK(took < std::chrono::seconds(15)); // not the 20 s the holder lives
+}
+
 TEST_CASE("run_command caps stdout and says so", "[tools][process]") {
     asio::io_context io;
     auto r =
