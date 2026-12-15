@@ -382,6 +382,7 @@ start_stdio(const asio::any_io_executor& executor,
     spec.env = server_environment(config, process_env());
     spec.stdin_pipe = true;
     spec.separate_stderr = true;
+    spec.hooks = options.hooks;
     auto child = Child::spawn(executor, spec);
     if (!child) {
         return std::unexpected(child.error());

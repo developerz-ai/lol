@@ -5,6 +5,8 @@
 // also carries the session's forge state (last green head sha per PR, infra re-runs done, live
 // pr_wait tasks), so that state lives exactly as long as the session.
 
+#include "lol/tools/process.hpp"
+
 #include <boost/asio/awaitable.hpp>
 #include <boost/json/value.hpp>
 
@@ -105,7 +107,8 @@ class ProcessGhRunner final : public GhRunner {
 public:
     explicit ProcessGhRunner(
         std::filesystem::path scratch_dir,
-        std::chrono::milliseconds deadline = std::chrono::milliseconds(120'000));
+        std::chrono::milliseconds deadline = std::chrono::milliseconds(120'000),
+        SpawnHooks hooks = {});
     ProcessGhRunner(const ProcessGhRunner&) = delete;
     ProcessGhRunner& operator=(const ProcessGhRunner&) = delete;
     ProcessGhRunner(ProcessGhRunner&&) = delete;
@@ -120,6 +123,7 @@ public:
 private:
     std::filesystem::path scratch_dir_;
     std::chrono::milliseconds deadline_;
+    SpawnHooks hooks_;
 };
 
 // "gh api graphql …" style label for errors: the first words, never the query or a body.

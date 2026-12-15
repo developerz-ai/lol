@@ -109,8 +109,9 @@ void ForgeState::stop_waits() noexcept {
 }
 
 ProcessGhRunner::ProcessGhRunner(std::filesystem::path scratch_dir,
-                                 std::chrono::milliseconds deadline)
-    : scratch_dir_(std::move(scratch_dir)), deadline_(deadline) {
+                                 std::chrono::milliseconds deadline,
+                                 SpawnHooks hooks)
+    : scratch_dir_(std::move(scratch_dir)), deadline_(deadline), hooks_(std::move(hooks)) {
 }
 
 ProcessGhRunner::~ProcessGhRunner() {
@@ -135,7 +136,7 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
         args.emplace_back("--input");
         args.push_back(body->path().string());
     }
-    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment({})};
+    SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment({}), .hooks = hooks_};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
     if (!r) {

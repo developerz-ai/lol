@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +24,15 @@
 #include <vector>
 
 namespace lol::tools {
+
+// Tells the app about every process group lol starts, so a restart after lol itself was SIGKILLed
+// can take down what it left (pdeathsig only reaches the leader). Both must not throw.
+struct SpawnHooks {
+    // Right after the spawn: the group id (the leader's pid) and the command line; returns a token.
+    std::function<std::uint64_t(pid_t pgid, std::string_view cmd)> on_spawn{};
+    // Once, with that token, when the leader is reaped and no process of the group is left.
+    std::function<void(std::uint64_t token)> on_exit{};
+};
 
 struct SpawnSpec {
     std::vector<std::string> argv{}; // argv[0] is looked up on PATH when it has no '/'
@@ -32,6 +42,7 @@ struct SpawnSpec {
     bool stdin_pipe = false;      // false: /dev/null (prompting commands fail fast)
     bool separate_stderr = false; // false: stderr goes to the stdout pipe
     bool report_cwd = false;      // fd 3 is a pipe the command may write its final cwd to
+    SpawnHooks hooks{};
 };
 
 enum class KillOutcome : std::uint8_t {
@@ -90,6 +101,8 @@ public:
 private:
     Child(const boost::asio::any_io_executor& executor, pid_t pid);
     bool try_reap() noexcept;
+    // True when no process of the group is alive; then reports the exit once (hooks.on_exit).
+    bool group_gone() noexcept;
     void record_status(int status) noexcept;
 
     boost::asio::any_io_executor executor_;
@@ -102,6 +115,8 @@ private:
     int term_signal_ = 0;
     bool killed_by_us_ = false;
     std::chrono::milliseconds grace_{2000};
+    std::function<void(std::uint64_t)> on_exit_;
+    std::optional<std::uint64_t> token_;
 };
 
 struct CommandOutput {

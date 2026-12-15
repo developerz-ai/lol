@@ -245,6 +245,7 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
         spec.argv = {"pdftotext", "-layout", path.string(), "-"};
         spec.cwd = ctx.cwd;
         spec.env = child_environment(ChildEnv{.strip = ctx.services.secret_env, .set = {}});
+        spec.hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
         auto text = co_await run_command(std::move(spec), kMaxPdfText, kPdfDeadline);
         if (!text) {
             co_return fail(text.error());

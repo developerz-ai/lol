@@ -86,6 +86,7 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
                                                "--no-ext-diff"},
         .cwd = ctx.cwd,
         .env = std::move(env),
+        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
     auto diff = co_await run_command(std::move(spec), kDiffCap, kGitDeadline);
     if (!diff || diff->exit_code != 0) {
@@ -160,7 +161,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
                            .cwd = ctx.cwd,
                            .env = std::move(env),
                            .nice = heavy ? 10 : 5,
-                           .report_cwd = true},
+                           .report_cwd = true,
+                           .hooks = {.on_spawn = svc.on_spawn, .on_exit = svc.on_exit}},
         .log = ctx.scratch_dir / "bash" / std::format("{}.log", id),
         .log_always = background,
         .silence = silence,

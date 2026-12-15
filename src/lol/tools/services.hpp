@@ -4,10 +4,15 @@
 // every tool runs in tests against a fake. A null pointer means "not available on this box": the
 // tool says so in its result instead of pretending.
 
+#include <sys/types.h>
+
 #include <boost/asio/any_io_executor.hpp>
 
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::tools {
@@ -52,6 +57,11 @@ struct Services {
     web::Http* http = nullptr;
     web::SearchBackend* search = nullptr;
     forge::GhRunner* gh = nullptr;
+    // Every process group a tool starts, reported so a restart after lol was SIGKILLed can kill
+    // what it left: on_spawn right after the spawn (returns a token), on_exit with that token once
+    // the group is gone. Null: nothing is reported. Neither may throw.
+    std::function<std::uint64_t(pid_t pgid, std::string_view cmd)> on_spawn{};
+    std::function<void(std::uint64_t token)> on_exit{};
 };
 
 } // namespace lol::tools

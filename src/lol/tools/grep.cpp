@@ -357,7 +357,8 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     argv.push_back(target);
     SpawnSpec spec{.argv = std::move(argv),
                    .cwd = q.cwd,
-                   .env = child_environment({.strip = ctx.services.secret_env, .set = {}})};
+                   .env = child_environment({.strip = ctx.services.secret_env, .set = {}}),
+                   .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}};
     auto run = co_await run_command(std::move(spec), kRgOutputCap, kRgDeadline);
     if (!run) {
         co_return std::unexpected(

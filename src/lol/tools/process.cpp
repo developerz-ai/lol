@@ -226,6 +226,15 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
     if (cwd) {
         child->cwd_fd_ = cwd->read.release();
     }
+    if (spec.hooks.on_spawn) {
+        std::string cmd;
+        for (const auto& a : spec.argv) {
+            cmd += cmd.empty() ? "" : " ";
+            cmd += a;
+        }
+        child->token_ = spec.hooks.on_spawn(pid, cmd);
+        child->on_exit_ = spec.hooks.on_exit;
+    }
     return child;
 }
 
@@ -234,6 +243,7 @@ Child::~Child() {
     if (!exit_code_ || group_alive(pid_)) {
         (void)kill_tree_sync(grace_);
     }
+    (void)group_gone(); // a group that survived SIGKILL stays reported as alive
     if (cwd_fd_ >= 0) {
         (void)::close(cwd_fd_);
     }
@@ -268,8 +278,23 @@ bool Child::try_reap() noexcept {
     return false;
 }
 
+bool Child::group_gone() noexcept {
+    if (group_alive(pid_)) {
+        return false;
+    }
+    if (exit_code_ && token_) {
+        const auto token = *token_;
+        token_.reset();
+        if (on_exit_) {
+            on_exit_(token);
+        }
+    }
+    return true;
+}
+
 asio::awaitable<int> Child::wait() {
     if (exit_code_) {
+        (void)group_gone();
         co_return exit_code_.value(); // try_reap() set it
     }
     const int pidfd = open_pidfd(pid_);
@@ -286,11 +311,13 @@ asio::awaitable<int> Child::wait() {
             t.expires_after(kPoll);
             co_await t.async_wait(asio::use_awaitable);
         }
+        (void)group_gone();
         co_return exit_code_.value(); // try_reap() set it
     }
     while (!try_reap()) {
         std::this_thread::yield();
     }
+    (void)group_gone();
     co_return exit_code_.value(); // try_reap() set it
 }
 
@@ -323,7 +350,7 @@ std::optional<std::filesystem::path> Child::reported_cwd() {
 
 asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
     try_reap();
-    if (!group_alive(pid_)) {
+    if (group_gone()) {
         co_return KillOutcome::gone;
     }
     killed_by_us_ = true;
@@ -334,7 +361,7 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
         t.expires_after(kPoll);
         co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
         try_reap();
-        if (!group_alive(pid_)) {
+        if (group_gone()) {
             co_return KillOutcome::killed;
         }
     }
@@ -342,7 +369,7 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     while (std::chrono::steady_clock::now() < hard) {
         try_reap();
-        if (!group_alive(pid_)) {
+        if (group_gone()) {
             co_return KillOutcome::killed;
         }
         t.expires_after(kPoll / 5);
@@ -353,7 +380,7 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
 
 KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
     try_reap();
-    if (!group_alive(pid_)) {
+    if (group_gone()) {
         return KillOutcome::gone;
     }
     killed_by_us_ = true;
@@ -362,7 +389,7 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(kPoll / 5);
         try_reap();
-        if (!group_alive(pid_)) {
+        if (group_gone()) {
             return KillOutcome::killed;
         }
     }
@@ -370,7 +397,7 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     while (std::chrono::steady_clock::now() < hard) {
         try_reap();
-        if (!group_alive(pid_)) {
+        if (group_gone()) {
             return KillOutcome::killed;
         }
         std::this_thread::sleep_for(kPoll / 5);

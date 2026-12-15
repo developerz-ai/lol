@@ -140,19 +140,21 @@ struct Request {
     std::shared_ptr<FetchState> state;
     Http* http = nullptr;
     Summarizer* summarizer = nullptr;
+    SpawnHooks hooks;
     std::filesystem::path dir; // <scratch>/web
     bool raw = false;
     std::string question;
 };
 
-asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf) {
+asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf, SpawnHooks hooks) {
     if (find_program("pdftotext").empty()) {
         co_return std::format(
             "PDF saved: {} (install pdftotext to read it as text, or read the file)", pdf.string());
     }
     SpawnSpec spec{.argv = {"pdftotext", "-layout", pdf.string(), "-"},
                    .cwd = pdf.parent_path(),
-                   .env = child_environment({})};
+                   .env = child_environment({}),
+                   .hooks = std::move(hooks)};
     auto out = co_await run_command(std::move(spec), 16UZ * 1024 * 1024, kPdfDeadline);
     if (!out) {
         co_return std::format("PDF saved: {} (pdftotext failed: {})", pdf.string(), out.error());
@@ -191,7 +193,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                 .text = std::format("## {}\nerror: saving the PDF: {}", f.final_url, pdf.error()),
                 .ok = false};
         }
-        content = co_await pdf_text(*pdf);
+        content = co_await pdf_text(*pdf, req.hooks);
         ext = "txt";
     } else if (req.raw) {
         content =
@@ -251,6 +253,7 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
     const Request req{.state = std::move(state),
                       .http = ctx.services.http,
                       .summarizer = ctx.services.summarizer,
+                      .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
                       .dir = ctx.scratch_dir / "web",
                       .raw = args.contains("raw") && args.at("raw").as_bool(),
                       .question = args.contains("question")

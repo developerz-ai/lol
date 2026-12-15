@@ -6,6 +6,7 @@
 
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/transport.hpp"
+#include "lol/tools/process.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
 
@@ -24,6 +25,7 @@ namespace lol::tools::mcp {
 struct StdioOptions {
     std::chrono::milliseconds exit_wait{2000}; // after stdin closes, before the kill ladder
     std::chrono::milliseconds kill_grace{2000};
+    SpawnHooks hooks{}; // the server's process group, reported like any tool's (Services)
 };
 
 [[nodiscard]] std::expected<std::shared_ptr<Transport>, std::string>

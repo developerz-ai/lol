@@ -10,9 +10,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <charconv>
+#include <cstdint>
 #include <format>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 using namespace lol::tools;
 namespace asio = boost::asio;
@@ -73,6 +76,30 @@ TEST_CASE("bash reports exit code, duration and output", "[tools][bash]") {
     CHECK(r.content.find(" ms)\nhi") != std::string::npos);
     auto okr = h.call(bash_tool(), cmd("echo fine"));
     CHECK_FALSE(okr.is_error);
+}
+
+TEST_CASE("bash reports its process group on spawn, then the same token once it is gone",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    std::vector<std::pair<pid_t, std::string>> spawned;
+    std::vector<std::uint64_t> exited;
+    h.services.on_spawn = [&](pid_t pgid, std::string_view command) {
+        spawned.emplace_back(pgid, std::string(command));
+        return std::uint64_t{41} + spawned.size();
+    };
+    h.services.on_exit = [&](std::uint64_t token) { exited.push_back(token); };
+    // field 5 of /proc/<pid>/stat is the process group
+    auto r = h.call(bash_tool(), cmd("echo pid=$(cut -d' ' -f5 /proc/$$/stat)"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    REQUIRE(spawned.size() == 1);
+    CHECK(spawned.front().second.find("/proc/$$/stat") != std::string::npos);
+    const auto pgids = pids_in(r.content);
+    REQUIRE(pgids.size() == 1);
+    CHECK(pgids.front() == spawned.front().first);
+    h.io.run_for(milliseconds(50));
+    REQUIRE(exited.size() == 1);
+    CHECK(exited.front() == 42);
 }
 
 TEST_CASE("a prompting command fails fast because stdin is /dev/null", "[tools][bash]") {
