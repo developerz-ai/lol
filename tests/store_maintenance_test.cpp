@@ -4,6 +4,7 @@
 #include "lol/store/snapshots.hpp"
 
 #include "support/store_fakes.hpp"
+#include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
@@ -268,4 +269,33 @@ TEST_CASE("maintenance: a missing gh only means no PR info", "[store]") {
     git(tree, {"commit", "--quiet", "-m", "a"});
     CHECK(f.maintenance.worktrees().value() == "removed 0 worktrees, 0 lol branches");
     CHECK(fs::exists(tree));
+}
+
+TEST_CASE("maintenance: an unreadable repo is not a deleted one", "[store]") {
+    if (::geteuid() == 0) {
+        SKIP("root reads through mode 000");
+    }
+    Fixture f;
+    const fs::path locked = f.dir.path() / "locked";
+    const auto repo = make_repo(locked / "repo");
+    f.session_in(repo);
+    fs::permissions(locked, fs::perms::none);
+    auto swept = f.maintenance.sessions();
+    fs::permissions(locked, fs::perms::owner_all);
+    REQUIRE(swept);
+    CHECK(*swept == "pruned 0 sessions, dropped 0 of deleted dirs");
+    CHECK(sessions::latest(f.db, repo.string()).value().size() == 1);
+}
+
+TEST_CASE("maintenance: scratch never follows a tmp/ symlink out of the repo", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    f.session_in(repo);
+    const fs::path outside = f.dir.path() / "outside";
+    write_file(outside / "lol" / "old.txt", "x");
+    set_mtime(outside / "lol" / "old.txt", f.clock.at() - std::chrono::days(30));
+    fs::create_directory_symlink(outside, repo / "tmp");
+
+    CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
+    CHECK(fs::exists(outside / "lol" / "old.txt"));
 }

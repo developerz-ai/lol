@@ -112,12 +112,25 @@ Db::~Db() {
     }
 }
 
-Result<Db> Db::open(const fs::path& path) {
+namespace detail {
+
+Result<void> create_private_dir(const fs::path& dir) {
     std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
+    const bool created = fs::create_directories(dir, ec);
+    if (!ec && created) {
+        fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+    }
     if (ec) {
-        return fail(Code::io,
-                    std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
+        return fail(Code::io, std::format("cannot create {}: {}", dir.string(), ec.message()));
+    }
+    return {};
+}
+
+} // namespace detail
+
+Result<Db> Db::open(const fs::path& path) {
+    if (auto dir = detail::create_private_dir(path.parent_path()); !dir) {
+        return std::unexpected(dir.error());
     }
     return detail::guard([&]() -> Result<Db> {
         auto impl = std::make_unique<Impl>(path);

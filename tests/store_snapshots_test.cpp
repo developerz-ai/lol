@@ -80,3 +80,24 @@ TEST_CASE("snapshots: trees survive gc while their session lives, go when it is 
     CHECK(cat(t2) == 0);
     CHECK(cat(t1) != 0);
 }
+
+TEST_CASE("snapshots: every tree of a live session survives gc, not only its newest", "[store]") {
+    const TempDir dir;
+    SystemRunner runner;
+    const auto repo = make_repo(dir.path() / "repo");
+    auto snaps = Snapshots::for_repo(runner, lol::store::test::paths_of(dir), repo);
+    write_file(repo / "f", "one\n");
+    const auto first = snaps.take(7).value();
+    write_file(repo / "f", "two\n");
+    const auto second = snaps.take(7).value();
+    REQUIRE(first != second);
+
+    REQUIRE(snaps.gc());
+    for (const std::string& tree : {first, second}) {
+        CHECK(lol::store::test::git(
+                  repo, {"--git-dir=" + snaps.git_dir().string(), "cat-file", "-e", tree})
+                  .exit_code == 0);
+    }
+    namespace fs = std::filesystem;
+    CHECK(fs::status(snaps.git_dir().parent_path()).permissions() == fs::perms::owner_all);
+}

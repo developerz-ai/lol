@@ -33,8 +33,9 @@ struct Proc {
 
 [[nodiscard]] Result<void> forget(Db& db, std::int64_t id);
 
-// Records of this host whose owner is dead. Rows whose child is dead too are deleted on the way:
-// nothing is left to reap. The caller kills each returned group, then forget()s it.
+// Records of this host whose owner is dead while the leader or any member of its group lives.
+// Rows with nothing left running are deleted on the way: nothing is left to reap. The caller kills
+// each returned group, then forget()s it.
 [[nodiscard]] Result<std::vector<Proc>> orphans(Db& db);
 
 } // namespace lol::store::procs

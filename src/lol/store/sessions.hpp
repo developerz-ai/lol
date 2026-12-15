@@ -21,8 +21,7 @@ inline constexpr int kSessionsKept = 4;
 // -Wmissing-field-initializers.
 // NOLINTBEGIN(readability-redundant-member-init)
 struct NewSession {
-    std::optional<std::int64_t> parent_id = {};
-    // NOLINTEND(readability-redundant-member-init) // set for a subagent's session
+    std::optional<std::int64_t> parent_id = {}; // set for a subagent's session
     std::string cwd = {};
     std::string repo_root = {}; // empty outside a repo
     std::string branch = {};
@@ -30,6 +29,8 @@ struct NewSession {
     std::string model = {};
     std::string models_json = "[]";
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 struct Session {
     std::int64_t id = 0;
@@ -57,14 +58,15 @@ struct Created {
 
 // NOLINTBEGIN(readability-redundant-member-init)
 struct NewMessage {
-    std::string role = {};
-    // NOLINTEND(readability-redundant-member-init)         // system | user | assistant | tool
+    std::string role = {};         // system | user | assistant | tool
     std::string content_json = {}; // the contracts § 1 Message as JSON; opaque to the store
     std::string model = {};
     Tokens tokens = {};
     std::optional<std::string> snapshot_tree = {};
     bool complete = true; // false while a streamed message is still arriving
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 struct StoredMessage {
     std::int64_t id = 0;

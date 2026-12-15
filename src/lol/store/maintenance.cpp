@@ -58,6 +58,18 @@ bool exists(const fs::path& path) {
     return fs::exists(path, ec);
 }
 
+// True only when the path is known to be absent: an unreadable parent (EACCES) is not "gone".
+bool known_absent(const fs::path& path) {
+    std::error_code ec;
+    return fs::status(path, ec).type() == fs::file_type::not_found;
+}
+
+// A real directory, not a symlink to one.
+bool real_dir(const fs::path& path) {
+    std::error_code ec;
+    return fs::symlink_status(path, ec).type() == fs::file_type::directory;
+}
+
 // Deletes entries older than `cutoff` under `root`, then empty dirs below it. Never follows a
 // directory symlink, so nothing outside `root` is reachable.
 Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
@@ -172,7 +184,7 @@ Result<std::string> Maintenance::sessions() {
             return std::unexpected(dropped.error());
         }
         pruned += dropped->size();
-        if (exists(scope)) {
+        if (!known_absent(scope)) {
             continue;
         }
         // The repo (or the cwd outside a repo) no longer exists: nothing can resume there.
@@ -371,7 +383,10 @@ Result<std::string> Maintenance::scratch() {
     }
     std::vector<fs::path> dirs;
     for (const fs::path& repo : *roots) {
-        dirs.push_back(repo / "tmp" / "lol");
+        // tmp/ may be a symlink out of the repo: sweep only a tmp/lol that really lives here.
+        if (real_dir(repo / "tmp")) {
+            dirs.push_back(repo / "tmp" / "lol");
+        }
     }
     dirs.push_back(paths_.cache);
     const TimePoint cutoff = now_() - kScratchAge;

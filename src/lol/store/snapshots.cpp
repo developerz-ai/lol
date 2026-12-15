@@ -1,5 +1,7 @@
 #include "lol/store/snapshots.hpp"
 
+#include "lol/store/sql.hpp"
+
 #include <charconv>
 #include <format>
 #include <string_view>
@@ -64,11 +66,8 @@ Result<void> Snapshots::ensure_init() {
     if (fs::exists(git_dir_ / "HEAD", ec)) {
         return {};
     }
-    fs::create_directories(git_dir_.parent_path(), ec);
-    if (ec) {
-        return fail(
-            Code::io,
-            std::format("cannot create {}: {}", git_dir_.parent_path().string(), ec.message()));
+    if (auto dir = detail::create_private_dir(git_dir_.parent_path()); !dir) {
+        return std::unexpected(dir.error());
     }
     auto init =
         run_checked(*runner_, {"git", "init", "--bare", "--quiet", git_dir_.string()}, work_tree_);

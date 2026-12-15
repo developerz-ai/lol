@@ -2,9 +2,22 @@
 
 #include "lol/store/sql.hpp"
 
+#include <cerrno>
+#include <csignal>
+
 namespace lol::store::procs {
 
 using detail::guard;
+
+namespace {
+
+// A process group with any member left. The kernel never hands out a pid still in use as a
+// pgid, so a live group is the recorded one even after its leader exited.
+bool group_alive(pid_t pgid) {
+    return pgid > 1 && (::kill(-pgid, 0) == 0 || errno == EPERM);
+}
+
+} // namespace
 
 Result<std::int64_t> record(Db& db,
                             const ProcessId& owner,
@@ -62,7 +75,7 @@ Result<std::vector<Proc>> orphans(Db& db) {
                 if (alive(p.owner)) {
                     continue;
                 }
-                if (alive(p.child)) {
+                if (alive(p.child) || group_alive(p.pgid)) {
                     live.push_back(std::move(p));
                 } else {
                     settled.push_back(p.id);

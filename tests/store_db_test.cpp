@@ -6,6 +6,8 @@
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
+
 using namespace lol::store;
 using lol::store::test::Child;
 using lol::store::test::TempDir;
@@ -121,4 +123,12 @@ TEST_CASE("two processes opening a fresh DB at once both migrate it safely",
     Child b(opener);
     CHECK(a.wait() == 0);
     CHECK(b.wait() == 0);
+}
+
+TEST_CASE("the dir lol.db creates is owner-only: transcripts are private", "[store]") {
+    const TempDir dir;
+    const auto home = dir.path() / "home" / ".lol";
+    REQUIRE(Db::open(home / "lol.db"));
+    namespace fs = std::filesystem;
+    CHECK(fs::status(home).permissions() == fs::perms::owner_all);
 }
