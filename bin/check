@@ -15,7 +15,8 @@
 #
 # Tidy scope (the same locally and in CI): every file on main; on a branch or PR the .cpp files
 # changed against the base plus every .cpp that includes a changed header, directly or through
-# another header of ours; everything when .clang-tidy, CMake, the presets or a vcpkg port changed.
+# another header of ours; everything when .clang-tidy, CMake, the presets, the vcpkg manifest or
+# configuration, or a port changed (or was deleted).
 #   LOL_TIDY=all|changed      override the scope
 #   LOL_TIDY_SHARD=<k>/<n>    check only the k-th of n equal slices of it (CI runs n jobs)
 #
@@ -129,8 +130,10 @@ tidy_scope() {
             scope=all
         else
             mapfile -t files < <(changed_files "$base")
-            # The rules, the flags or a dependency's headers reach every translation unit.
-            if printf '%s\n' "${files[@]}" | grep -qE '^(\.clang-tidy|CMakeLists\.txt|CMakePresets\.json|vcpkg\.json|cmake/|vcpkg-ports/)'; then
+            # The rules, the flags or a dependency's headers reach every translation unit; a deleted
+            # one too (deleting .clang-tidy changes every file's checks).
+            if { printf '%s\n' "${files[@]}"; git diff --name-only --diff-filter=D "$base"; } |
+                grep -qE '^(\.clang-tidy|CMakeLists\.txt|CMakePresets\.json|vcpkg\.json|vcpkg-configuration\.json|cmake/|vcpkg-ports/)'; then
                 scope=all
             else
                 mapfile -t files < <(printf '%s\n' "${files[@]}" | grep -E '^(src|tests)/.*\.[ch]pp$' || true)

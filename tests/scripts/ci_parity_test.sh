@@ -38,4 +38,19 @@ expect_eq "a leg per CI compiler" "g++-14 clang++-19" "${compilers[*]}"
 expect_eq "every tidy shard once" "$(seq -s ' ' 1 "${total:-0}")" "$(printf '%s\n' "${shards[@]}" | sort -n | paste -sd ' ')"
 expect_has "tidy is a bin/check stage" ",tidy," ",$stages,"
 
+# What a leg actually hands bin/check: run bin/ci in a copy whose bin/check reports its inputs,
+# with stand-ins for the leg's compilers.
+fixture=$scratch/ci
+mkdir -p "$fixture/bin" "$fixture/.github/workflows" "$scratch/tools"
+cp bin/ci bin/lib.sh "$fixture/bin/"
+cp "$workflow" "$fixture/$workflow"
+printf '#!/usr/bin/env bash\necho "CC=$CC CXX=$CXX shard=$LOL_TIDY_SHARD args=$*"\n' > "$fixture/bin/check"
+for tool in g++-14 clang++-19; do printf '#!/bin/sh\ncat >/dev/null\n' > "$scratch/tools/$tool"; done
+printf '#!/bin/sh\necho "LLVM version 19.1.0"\n' > "$scratch/tools/clang-tidy"
+chmod +x "$fixture/bin/check" "$scratch/tools"/*
+got=$(PATH=$scratch/tools:$PATH "$fixture/bin/ci" tidy-4 2>/dev/null)
+expect_eq "tidy-4 hands bin/check its compiler, shard and stage" "CC=clang-19 CXX=clang++-19 shard=4/4 args=--only tidy" "$got"
+got=$(PATH=$scratch/tools:$PATH "$fixture/bin/ci" gcc-14 2>/dev/null)
+expect_eq "gcc-14 hands bin/check its compiler and stages" "CC=gcc-14 CXX=g++-14 shard=1/1 args=--skip tidy" "$got"
+
 done_testing

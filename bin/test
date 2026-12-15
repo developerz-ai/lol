@@ -4,7 +4,8 @@
 # Usage: bin/test [-h] [--changed] [ctest args]
 #   (none)       every test but the slow and e2e ones: -LE "slow|e2e"
 #   --changed    only the modules changed against origin/main (committed or not), plus every module
-#                whose sources include a changed header; slow and e2e still skipped
+#                whose sources include a changed header; every fast test when a changed file
+#                belongs to no module (src/main.cpp, CMake, prompts/, ...); slow and e2e skipped
 #   ctest args   passed through, e.g. bin/test -R embed · bin/test -L concurrency
 #
 # Output: one summary line with each step's time and the ccache hit rate; on failure, the error
@@ -38,11 +39,19 @@ if [[ $changed -eq 1 ]]; then
         mapfile -t files < <(changed_files "$base")
         mapfile -t users < <(includers "${files[@]}")
         mapfile -t modules < <(for f in "${files[@]}" "${users[@]}"; do module_of "$f"; done | sort -u)
-        if [[ ${#modules[@]} -eq 0 ]]; then
+        # A change no module owns (src/main.cpp, CMake, prompts/, skills/, fixtures) can break any
+        # test: run them all. Prose and repo tooling outside bin/ cannot.
+        unowned=$(for f in "${files[@]}"; do
+            [[ -z $(module_of "$f") ]] && ! [[ $f =~ ^(docs/|\.claude/|\.dz/|\.github/)|^[^/]*\.md$ ]] && echo "$f"
+        done | head -n 1)
+        if [[ -n $unowned ]]; then
+            echo "bin/test: $unowned belongs to no module, so every fast test runs" >&2
+        elif [[ ${#modules[@]} -eq 0 ]]; then
             finish green "no module changed, no tests run"
             exit 0
+        else
+            set -- -L "^($(IFS='|'; echo "${modules[*]}"))\$" "$@"
         fi
-        set -- -L "^($(IFS='|'; echo "${modules[*]}"))\$" "$@"
     fi
 fi
 if [[ $# -eq 0 || $changed -eq 1 ]]; then set -- -LE 'slow|e2e' "$@"; fi

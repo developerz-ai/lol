@@ -9,8 +9,10 @@
 #                    (says so: the result is then not the leg's)
 #
 # The tidy scope follows the same rule as CI: everything on main, the change against origin/main on
-# a branch (CI diffs the PR's merge commit against its base, the same set). Only clang-tidy's own
-# version can differ: CI pins LLVM 19; bin/ci warns when yours is another.
+# a branch. Two things can still differ: CI checks the PR merged into the current main, so a file
+# main added since your merge base that includes a header you changed is linted there and not here
+# (rebase onto origin/main first for an exact match); and clang-tidy's version: CI pins LLVM 19,
+# bin/ci warns when yours is another.
 #
 # Exit codes: bin/check's (0 green · 75 refused: a tool or the leg's compiler is missing · other:
 #             red) · 2 no such leg

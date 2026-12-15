@@ -3,7 +3,8 @@
 # merged) before it lands. Run it under `heavy`: it builds.
 #
 # Usage: bin/integrate [-h] [<branch>|<PR number>...]
-#   (none)        every open PR, oldest first (gh pr list)
+#   (none)        every open PR from this repository's own branches, oldest first (gh pr list);
+#                 a fork's PR runs its build and tests here with your access, so name it to include it
 #   <branch>      a branch on origin, e.g. feat/net
 #   <N>           PR #N's head (refs/pull/N/head, works for forks too)
 #
@@ -33,7 +34,14 @@ need git
 targets=("$@")
 if [[ ${#targets[@]} -eq 0 ]]; then
     need gh
-    mapfile -t targets < <(gh pr list --state open --limit 100 --json number --jq 'sort_by(.number) | .[].number')
+    # Only this repository's own branches: a fork's PR runs its CMake and tests on this machine with
+    # your access, so it is integrated only when named explicitly (after reading it).
+    if ! list=$(gh pr list --state open --limit 100 --json number,isCrossRepository \
+        --jq 'sort_by(.number) | .[] | select(.isCrossRepository | not) | .number'); then
+        echo "bin/integrate: gh pr list failed: cannot tell which PRs are open" >&2
+        exit 1
+    fi
+    mapfile -t targets < <(grep -v '^$' <<< "$list" || true)
     if [[ ${#targets[@]} -eq 0 ]]; then
         echo "bin/integrate: no open pull requests, nothing to integrate" >&2
         exit 0

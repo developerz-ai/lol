@@ -4,7 +4,7 @@
 # A new worktree would otherwise unpack every package from the binary cache into its own
 # build/vcpkg_installed (about 40 s and 1 GB each). The tree is keyed by everything that decides
 # its contents: vcpkg.json (dependencies and baseline), the overlay ports, the manifest features and
-# the compiler (vcpkg's package ABI includes it). Two checkouts with the same key get byte-identical
+# the compiler (vcpkg's package ABI includes it) and the triplets. Two checkouts with the same key get byte-identical
 # trees, so sharing one is safe; a branch that changes vcpkg.json gets a tree of its own instead of
 # rewriting the one its neighbours compile against. vcpkg's own lock serialises concurrent installs.
 # The key is recomputed on every configure (a normal variable, which the toolchain prefers over its
@@ -13,6 +13,11 @@
 
 option(LOL_SHARED_VCPKG "Share vcpkg_installed across checkouts, keyed by the dependency set" ON)
 if(NOT LOL_SHARED_VCPKG)
+  return()
+endif()
+# An install root someone chose (-DVCPKG_INSTALLED_DIR=...) wins; only the one this file picked
+# last time (LOL_SHARED_VCPKG_DIR) is recomputed.
+if(DEFINED CACHE{VCPKG_INSTALLED_DIR} AND NOT "$CACHE{VCPKG_INSTALLED_DIR}" STREQUAL "$CACHE{LOL_SHARED_VCPKG_DIR}")
   return()
 endif()
 
@@ -28,7 +33,10 @@ endif()
 if(lol_cxx)
   file(REAL_PATH ${lol_cxx} lol_cxx)
 endif()
-set(lol_vcpkg_key_inputs "${VCPKG_MANIFEST_FEATURES}|${lol_cxx}|")
+# The triplets decide what lands in the tree; unset, vcpkg picks them from the host.
+cmake_host_system_information(RESULT lol_host_arch QUERY OS_PLATFORM)
+set(lol_vcpkg_key_inputs
+  "${VCPKG_MANIFEST_FEATURES}|${lol_cxx}|${VCPKG_TARGET_TRIPLET}|${VCPKG_HOST_TRIPLET}|$ENV{VCPKG_DEFAULT_TRIPLET}|$ENV{VCPKG_DEFAULT_HOST_TRIPLET}|${lol_host_arch}|")
 file(READ ${CMAKE_CURRENT_LIST_DIR}/../vcpkg.json lol_manifest)
 string(APPEND lol_vcpkg_key_inputs "${lol_manifest}")
 file(GLOB_RECURSE lol_ports RELATIVE ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_CURRENT_LIST_DIR}/../vcpkg-ports/*)
@@ -46,3 +54,4 @@ else()
   set(lol_cache_home $ENV{HOME}/.cache)
 endif()
 set(VCPKG_INSTALLED_DIR ${lol_cache_home}/lol-vcpkg-installed/${lol_vcpkg_key})
+set(LOL_SHARED_VCPKG_DIR ${VCPKG_INSTALLED_DIR} CACHE INTERNAL "the shared vcpkg_installed tree picked last")

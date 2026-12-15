@@ -4,7 +4,8 @@
 #
 # Usage: bin/doctor [-h] [--prune]
 #   --prune   remove the stale worktrees it lists (a clean worktree only; a dirty one is named
-#             and kept) and their local branches
+#             and kept), and a branch only when its tip is kept elsewhere: on origin/main, on a
+#             remote branch, or the exact head GitHub merged
 #
 # Checks: toolchain (C++23 compiler, cmake, ninja, clang-format, clang-tidy, ccache, mold, gh,
 # heavy); vcpkg (VCPKG_ROOT, the baseline, the binary cache, the shared vcpkg_installed trees); ccache (size, hit rate); configured
@@ -132,9 +133,22 @@ fi
 # One query each for every worktree: the PR state per head branch, and origin's branches.
 pr_states=
 if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
-    pr_states=$(gh pr list --state all --limit 300 --json headRefName,state --jq '.[] | [.headRefName, .state] | @tsv' 2>/dev/null || true)
+    pr_states=$(gh pr list --state all --limit 300 --json headRefName,state,headRefOid --jq '.[] | [.headRefName, .state, .headRefOid] | @tsv' 2>/dev/null || true)
 fi
-remote_heads=$(git ls-remote --heads origin 2>/dev/null | sed 's#.*refs/heads/##' || true)
+# A failed listing (offline) proves nothing about a branch: "gone" is inferred only from a good one.
+remote_ok=1
+remote_heads=$(git ls-remote --heads origin 2>/dev/null) || { remote_ok=0; note "git ls-remote origin failed: no branch is judged gone"; }
+remote_heads=$(awk '{ sub(/^refs\/heads\//, "", $2); print $2 }' <<< "$remote_heads")
+
+# safe_to_delete <branch> <merged PR head>: the branch's tip is kept somewhere else: on origin/main
+# or a remote branch, or it is exactly the head GitHub merged (a squash merge leaves no ancestor).
+safe_to_delete() {
+    local tip
+    tip=$(git rev-parse "refs/heads/$1")
+    [[ -n $2 && $tip == "$2" ]] && return 0
+    git merge-base --is-ancestor "$tip" origin/main 2>/dev/null && return 0
+    [[ -n $(git branch -r --contains "$tip" 2>/dev/null) ]]
+}
 stale_count=0
 while IFS= read -r line; do
     path=${line%%$'\t'*}
@@ -150,12 +164,12 @@ while IFS= read -r line; do
     # Pushed: it tracks its own name on origin (a branch made from origin/main tracks main).
     pushed=
     [[ $(git config "branch.$branch.merge" || true) == "refs/heads/$branch" ]] && pushed=1
-    state=$(awk -F'\t' -v b="$branch" '$1 == b { print $2; exit }' <<< "$pr_states")
+    IFS=$'\t' read -r state pr_head < <(awk -F'\t' -v b="$branch" '$1 == b { print $2 "\t" $3; exit }' <<< "$pr_states") || true
     if [[ -z $branch ]]; then
         why="detached HEAD"
     elif [[ $state == MERGED || $state == CLOSED ]]; then
         why="$branch's PR is ${state,,}"
-    elif [[ -n $pushed ]] && ! grep -qxF "$branch" <<< "$remote_heads"; then
+    elif [[ -n $pushed && $remote_ok -eq 1 ]] && ! grep -qxF "$branch" <<< "$remote_heads"; then
         why="$branch was pushed and is gone from origin"
     elif [[ -n $pushed ]] && git merge-base --is-ancestor "refs/heads/$branch" origin/main 2>/dev/null; then
         # Unpushed, an ancestor is just a fresh branch; pushed, it has landed.
@@ -173,8 +187,15 @@ while IFS= read -r line; do
         fix "$rel ($size): $why, but it has uncommitted changes: kept; commit or discard them first"
     else
         git worktree remove "$path"
-        [[ -n $branch ]] && git branch -D "$branch" >/dev/null
-        note "removed $rel and its branch ($why)"
+        if [[ -z $branch ]]; then
+            note "removed $rel ($why)"
+        elif safe_to_delete "$branch" "${pr_head:-}"; then
+            git branch -D "$branch" >/dev/null
+            note "removed $rel and its branch ($why)"
+        else
+            # Commits only this branch holds: the worktree goes, the branch (and its commits) stays.
+            note "removed $rel ($why); kept branch $branch: its tip is on no remote (git branch -D $branch when sure)"
+        fi
     fi
 done < <(git worktree list --porcelain | awk '
     /^worktree / { if (p != "") print p "\t" b; p = substr($0, 10); b = "" }

@@ -47,6 +47,13 @@ seconds() {
 budget=$(seconds "$timeout") || { echo "bin/pr-wait: bad --timeout $timeout (e.g. 90s, 30m, 1h)" >&2; exit 64; }
 deadline=$((SECONDS + budget))
 dz_login=${LOL_DZ_LOGIN:-developerz-ai}
+# The checks branch protection requires (.dz/maintainer/maintainer.yml pr.required_checks), or
+# LOL_REQUIRED_CHECKS (comma-separated).
+if [[ -n ${LOL_REQUIRED_CHECKS+x} ]]; then
+    IFS=, read -r -a required <<< "$LOL_REQUIRED_CHECKS"
+else
+    mapfile -t required < <(sed -n '/^[[:space:]]*required_checks:/,/^[[:space:]]*[a-z_]*:/s/^[[:space:]]*- "\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' .dz/maintainer/maintainer.yml 2>/dev/null)
+fi
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/pr-wait.XXXXXXXX")
 listener=
@@ -69,9 +76,14 @@ read_state() {
     IFS=$'\t' read -r url head head_ref pr_state <<< "$view"
     # Exit 8 means pending, 1 failed or no checks yet: the JSON is what counts.
     checks=$(gh pr checks "$pr" --json name,bucket,link --jq '.[] | [.name, .bucket, .link] | @tsv' 2>/dev/null || true)
-    # The latest developerz.ai review that names the head it reviewed (a PR gets a handful).
-    dz_body=$(gh api "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
-        --jq "[.[] | select(.user.login | startswith(\"$dz_login\")) | select(.body | contains(\"dz-reviewed-head:\"))] | last | .body // \"\"" 2>/dev/null || true)
+    # The latest developerz.ai review that names the head it reviewed (a PR gets a handful). A failed
+    # lookup is not "no reviewer": the gate stays closed (pending) until it reads.
+    dz_read=1
+    if ! dz_body=$(gh api "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
+        --jq "[.[] | select(.user.login | startswith(\"$dz_login\")) | select(.body | contains(\"dz-reviewed-head:\"))] | last | .body // \"\"" 2>/dev/null); then
+        dz_read=0
+        dz_body=
+    fi
     dz_head=$(sed -nE 's/.*<!-- dz-reviewed-head: ([0-9a-f]+) -->.*/\1/p' <<< "$dz_body" | head -n 1)
     dz_verdict=$(sed -nE 's/.*\*\*Verdict: ([^*]*)\*\*.*/\1/p' <<< "$dz_body" | head -n 1)
     dz_counts=$(grep -oE 'Critical [0-9]+ · Major [0-9]+ · Minor [0-9]+ · Nit [0-9]+' <<< "$dz_body" | head -n 1 || true)
@@ -81,6 +93,7 @@ read_state() {
 
 # verdict: ready | red | pending, from the state read last.
 verdict() {
+    local name
     case $pr_state in
         MERGED) echo ready; return ;;
         CLOSED) echo red; return ;;
@@ -88,10 +101,17 @@ verdict() {
     [[ -n $checks ]] || { echo pending; return; } # no check registered on the head yet
     if cut -f2 <<< "$checks" | grep -qxE 'fail|cancel'; then echo red; return; fi
     if cut -f2 <<< "$checks" | grep -qx pending; then echo pending; return; fi
+    # Every required check must have registered on this head and passed, not merely "none failed".
+    for name in "${required[@]}"; do
+        awk -F'\t' -v n="$name" '$1 == n && $2 == "pass" { found = 1 } END { exit !found }' <<< "$checks" || { echo pending; return; }
+    done
+    [[ $dz_read -eq 1 ]] || { echo pending; return; }
     # developerz.ai reviews this PR when it has a check here or has reviewed it before.
     if [[ -n $dz_body ]] || cut -f1 <<< "$checks" | grep -qiF developerz.ai; then
         [[ $dz_head == "$head" ]] || { echo pending; return; }
-        if [[ $((${dz_critical:-0} + ${dz_major:-0})) -gt 0 ]]; then echo red; return; fi
+        # A review of this head that cannot be read for counts is not a pass.
+        if [[ -z $dz_verdict || -z $dz_critical || -z $dz_major ]]; then echo red; return; fi
+        if [[ $((dz_critical + dz_major)) -gt 0 ]]; then echo red; return; fi
     fi
     echo ready
 }
@@ -120,10 +140,15 @@ summary() {
         [[ -n $name ]] || continue
         printf '  %-8s %s\n' "$bucket" "$name"
     done <<< "$checks"
-    if [[ -n $dz_body ]]; then
+    for name in "${required[@]}"; do
+        cut -f1 <<< "$checks" | grep -qxF "$name" || echo "  missing  $name (required, not registered on this head yet)"
+    done
+    if [[ $dz_read -eq 0 ]]; then
+        echo "  developerz.ai: the reviews could not be read (gh api failed): not counted as clean"
+    elif [[ -n $dz_body ]]; then
         local which="current head"
         [[ $dz_head == "$head" ]] || which="an older head ${dz_head:0:9}, not the current one"
-        echo "  developerz.ai: ${dz_verdict:-no verdict line} on $which; ${dz_counts:-no finding counts}"
+        echo "  developerz.ai: ${dz_verdict:-no verdict line} on $which; ${dz_counts:-no finding counts (unreadable review: not a pass)}"
     else
         echo "  developerz.ai: no review yet"
     fi
@@ -152,17 +177,30 @@ listen() {
     done
 }
 
+no_events=0
 read_state
 while true; do
     state=$(verdict)
     case $state in
-        ready) summary "merge-ready"; exit 0 ;;
+        ready)
+            summary "merge-ready"
+            # Merge exactly the head that was verified: a later push makes this merge fail.
+            [[ $pr_state == MERGED ]] || echo "  merge: gh pr merge $pr --squash --delete-branch --match-head-commit $head"
+            exit 0
+            ;;
         red) summary "red"; exit 1 ;;
     esac
     left=$((deadline - SECONDS))
     if [[ $left -le 0 ]]; then
         summary "timed out after $timeout, still pending"
         exit 2
+    fi
+    if [[ $no_events -eq 1 ]]; then
+        # No event stream (an older gh, or it failed): one read per 30 to 45 s, jittered so many
+        # waiters do not hit the API together.
+        sleep $((left < 30 ? left : 30 + RANDOM % 16))
+        read_state
+        continue
     fi
     # A listen is capped at 5 minutes: an event lost on a reconnect costs at most that.
     listen $((left < 300 ? left : 300))
@@ -172,8 +210,11 @@ while true; do
         status=0
         wait "$listener" || status=$?
         listener=
-        # gh without `event listen`, or no event stream: fall back to a slow poll.
-        if [[ $status -ne 0 && $status -ne 8 ]]; then sleep $((left < 30 ? left : 30)); fi
+        if [[ $status -ne 0 && $status -ne 8 ]]; then
+            no_events=1
+            echo "bin/pr-wait: gh event listen is unavailable ($(head -n 1 "$scratch/listen.err")); reading every 30-45 s" >&2
+            continue
+        fi
         read_state
     else
         kill "$listener" 2>/dev/null || true

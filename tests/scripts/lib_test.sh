@@ -66,10 +66,11 @@ printf '#pragma once\n#include "lol/a/base.hpp"\n' > "$repo/tests/support/a_fake
 printf '#include "support/a_fakes.hpp"\n' > "$repo/tests/a_test.cpp"
 printf '#include "sibling.hpp"\n' > "$repo/src/lol/b/rel.cpp"
 printf '#pragma once\n' > "$repo/src/lol/b/sibling.hpp"
+printf '#include "../a/base.hpp"\n' > "$repo/src/lol/b/up.cpp"
 git -C "$repo" init -q
 git -C "$repo" add -A
 got=$(cd "$repo" && includers src/lol/a/base.hpp | paste -sd ' ')
-expect_eq "includers of a deep header" "src/lol/a/a.cpp tests/a_test.cpp" "$got"
+expect_eq "includers of a deep header, across ../" "src/lol/a/a.cpp src/lol/b/up.cpp tests/a_test.cpp" "$got"
 got=$(cd "$repo" && includers src/lol/b/sibling.hpp | paste -sd ' ')
 expect_eq "includers through a relative include" "src/lol/b/rel.cpp" "$got"
 got=$(cd "$repo" && includers src/lol/b/b.cpp | paste -sd ' ')

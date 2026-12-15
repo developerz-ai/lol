@@ -48,9 +48,6 @@ jobs:
     name: bin/check (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60 # a cold vcpkg cache builds Boost and OpenSSL; warm runs take minutes
-    permissions:
-      contents: read
-      actions: write # delete this PR's superseded ccache entries (the repo's cache quota is 10 GB)
     strategy:
       fail-fast: false
       # One leg per line, each a flow map: bin/ci reads these lines to run a leg locally, exactly.
@@ -157,17 +154,29 @@ jobs:
         with:
           path: ~/.cache/ccache
           key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
-      # Each push of a PR saves a new entry; only the newest is ever restored, so the older ones of
-      # this PR and leg are deleted before they evict main's.
-      - name: Prune superseded ccache entries
-        if: always() && env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0' && github.event_name == 'pull_request'
-        continue-on-error: true # housekeeping: a fork's read-only token cannot delete; never a verdict
-        env:
+
+  # Each push saves a ccache entry per leg; only the newest of a lineage (leg, deps, PR or branch) is
+  # ever restored, so the older ones are deleted before they evict main's under the 10 GB quota.
+  # A job of its own: it holds the cache-write token and never checks out or runs the PR's code.
+  ccache-prune:
+    needs: build
+    if: always() && needs.build.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true # housekeeping, never a verdict (a fork's token cannot delete)
+    permissions:
+      actions: write
+    steps:
+      - env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
         run: |
-          gh cache list --key "$CCACHE_KEY-" --limit 100 --json key --jq '.[].key' |
-            grep -vxF "$CCACHE_KEY-${{ github.sha }}" |
-            while read -r key; do gh cache delete "$key"; done
+          set -euo pipefail
+          gh cache list -R "$REPO" --ref "$REF" --key ccache- --limit 100 --json key,createdAt --jq '
+              map(. + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))}) | group_by(.lineage)[]
+              | sort_by(.createdAt) | reverse | .[1:][] | .key' |
+            while read -r key; do gh cache delete -R "$REPO" "$key"; done
 
   # The one required check (.dz/maintainer/maintainer.yml pr.required_checks). It always reports,
   # and grades every job in `needs`: a skipped build passes only when detection said docs only.

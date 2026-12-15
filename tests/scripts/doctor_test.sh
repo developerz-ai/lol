@@ -45,7 +45,15 @@ out=$(bin/doctor --prune 2>&1) || true
 expect_has "dirty kept" "has uncommitted changes: kept" "$out"
 [[ ! -d .claude/worktrees/gone && ! -d .claude/worktrees/landed ]] || fail "prune left a stale worktree"
 [[ -d .claude/worktrees/fresh && -d .claude/worktrees/pushed && -d .claude/worktrees/dirty ]] || fail "prune removed a live worktree"
-expect_eq "pruned branches deleted" "" "$(git branch --list gone landed)"
+expect_eq "a landed branch is deleted" "" "$(git branch --list landed)"
+expect_eq "a gone branch with commits nowhere else is kept" "  gone" "$(git branch --list gone)"
+expect_has "says why it kept it" "kept branch gone" "$out"
+
+# Offline: a failed remote listing never makes a live branch look gone.
+git remote set-url origin "$scratch/nowhere.git"
+out=$(bin/doctor 2>&1) || true
+expect_has "offline is said" "ls-remote origin failed" "$out"
+expect_has "pushed stays in flight offline" ".claude/worktrees/pushed (" "$(grep '  ok ' <<< "$out")"
 
 out=$(bin/doctor -h 2>&1)
 expect_has "help" "Usage: bin/doctor" "$out"

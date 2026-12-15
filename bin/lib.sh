@@ -77,23 +77,34 @@ lol_step_n=0
 # all of them: builds keep going, see build()), then the diagnostics (compiler, linker, tidy,
 # ctest, Catch2, sanitizers), at most 60. Without either, the log's last 15 lines.
 excerpt() {
-    local clean failed hits
-    clean=$(sed -E 's/\x1b\[[0-9;]*m//g' "$1")
-    failed=$(grep -E '^FAILED: ' <<< "$clean" | sed -E 's/^FAILED: //; s/ *$//' | awk '!seen[$0]++' || true)
-    # Compiler, linker and tidy diagnostics; Catch2 FAILED:; ctest's failed entries and its closing
-    # list; sanitizer reports; and the scripts' own "<script>: ..." refusals.
-    hits=$(grep -E ': (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception)|^[[:space:]]+[0-9]+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted)\)$|undefined reference|Sanitizer|runtime error:|^[a-z/_.-]+: .*(is red|refused|missing|no [a-z_/.]+ at )' <<< "$clean" |
-        grep -vE '^FAILED: ' | sed -E 's/^[[:space:]]+//' | awk '!seen[$0]++' | head -n 60 || true)
-    if [[ -n $failed ]]; then
-        echo "failed to build ($(wc -l <<< "$failed" | tr -d ' ')):"
-        awk '{ print "  " $0 }' <<< "$failed"
-    fi
-    if [[ -n $hits ]]; then
-        [[ -z $failed ]] || echo "diagnostics:"
-        printf '%s\n' "$hits"
-    elif [[ -z $failed ]]; then
-        tail -n 15 "$1"
-    fi
+    # One streaming pass: memory is bounded by the caps, not by the log's size.
+    # Diagnostics: compiler, linker and tidy; Catch2 FAILED:; ctest's failed entries and its closing
+    # list; sanitizer reports; the scripts' own "<script>: ..." refusals.
+    sed -E 's/\x1b\[[0-9;]*m//g' "$1" | awk -v max_files=200 -v max_hits=60 '
+        /^FAILED: / {
+            f = $0; sub(/^FAILED: /, "", f); sub(/ +$/, "", f)
+            if (nf < max_files && !(f in seen_f)) { seen_f[f] = 1; files[++nf] = f }
+            next
+        }
+        /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception)|undefined reference|Sanitizer|runtime error:/ ||
+        /^[[:space:]]+[0-9]+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted)\)$/ ||
+        /^[a-z\/_.-]+: .*(is red|refused|missing|no [a-z_\/.]+ at )/ {
+            h = $0; sub(/^[[:space:]]+/, "", h)
+            if (nh < max_hits && !(h in seen_h)) { seen_h[h] = 1; hits[++nh] = h }
+        }
+        { tail[NR % 15] = $0 }
+        END {
+            if (nf > 0) {
+                printf "failed to build (%d):\n", nf
+                for (i = 1; i <= nf; i++) print "  " files[i]
+            }
+            if (nh > 0) {
+                if (nf > 0) print "diagnostics:"
+                for (i = 1; i <= nh; i++) print hits[i]
+            } else if (nf == 0) {
+                for (i = NR - 14; i <= NR; i++) if (i > 0) print tail[i % 15]
+            }
+        }'
 }
 
 # build <preset> [target...]: build, and keep going past a failing translation unit (ninja -k 0),
@@ -207,6 +218,17 @@ includers() {
         sed -E 's/:[^"]*"/\t/; s/"$//' |
         awk -F'\t' -v targets="$(printf '%s\n' "$@")" '
             function dir(p) { sub(/\/[^\/]*$/, "", p); return p }
+            # norm: fold "." and ".." segments, as the compiler resolves them.
+            function norm(p,    n, i, k, seg, out) {
+                n = split(p, seg, "/"); k = 0
+                for (i = 1; i <= n; i++) {
+                    if (seg[i] == "." || seg[i] == "") continue
+                    if (seg[i] == ".." && k > 0 && out[k] != "..") { k--; continue }
+                    out[++k] = seg[i]
+                }
+                p = ""; for (i = 1; i <= k; i++) p = p (i > 1 ? "/" : "") out[i]
+                return p
+            }
             BEGIN { n = split(targets, t, "\n"); for (i = 1; i <= n; i++) if (t[i] != "") want[t[i]] = 1 }
             { file[NR] = $1; inc[NR] = $2; present[$1] = 1 }
             END {
@@ -214,7 +236,7 @@ includers() {
                 for (i = 1; i <= NR; i++) {
                     r = ""
                     split(dir(file[i]) "/" inc[i] "\tsrc/" inc[i] "\ttests/" inc[i], c, "\t")
-                    for (k = 1; k <= 3; k++) if (c[k] in present || c[k] in want) { r = c[k]; break }
+                    for (k = 1; k <= 3; k++) { c[k] = norm(c[k]); if (c[k] in present || c[k] in want) { r = c[k]; break } }
                     if (r != "") edge[r] = edge[r] "\t" file[i]
                 }
                 for (w in want) { queue[++q] = w; seen[w] = 1 }

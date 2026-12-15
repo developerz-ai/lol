@@ -3,7 +3,7 @@
 # the failed-log excerpt and the developerz.ai head check.
 # shellcheck source=tests/scripts/support.sh
 source "$(dirname "$0")/support.sh"
-export PATH=$src/tests/scripts/fakes:$PATH FAKE_GH=$scratch/gh
+export PATH=$src/tests/scripts/fakes:$PATH FAKE_GH=$scratch/gh LOL_REQUIRED_CHECKS=ci
 head=1111111111111111111111111111111111111111
 old=2222222222222222222222222222222222222222
 
@@ -44,6 +44,22 @@ expect_eq "a review of an older head times out" 2 "$status"
 expect_has "older head named" "an older head 222222222" "$out"
 expect_has "timeout said" "timed out after 2s" "$out"
 
+scenario "$green" "$head" 0 0
+touch "$FAKE_GH/review.fail"
+run 7 --timeout 1s
+expect_eq "an unreadable review list is not a clean review" 2 "$status"
+expect_has "says the reviews could not be read" "could not be read" "$out"
+
+scenario "$green" "$head"
+printf '<!-- dz-reviewed-head: %s -->\n**Verdict: Changes requested.**\n' "$head" > "$FAKE_GH/review.md"
+run 7
+expect_eq "a review of the head without counts is red" 1 "$status"
+
+scenario 'other\tpass\t\n'
+run 7 --timeout 1s
+expect_eq "a required check not registered yet is pending" 2 "$status"
+expect_has "names the missing required check" "missing  ci (required" "$out"
+
 run 7 --timeout 1x
 expect_eq "bad timeout is a usage error" 64 "$status"
 run --timeout 1m
@@ -55,6 +71,7 @@ run 7
 expect_eq "green with a clean review of the head is ready" 0 "$status"
 expect_has "ready summary" "merge-ready" "$out"
 expect_has "review on head" "Commented. on current head" "$out"
+expect_has "merge pinned to the verified head" "--match-head-commit $head" "$out"
 
 scenario 'ci\tpass\t\n'
 run 7
