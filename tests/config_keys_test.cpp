@@ -56,6 +56,7 @@ TEST_CASE("keys: concurrent resolves run a command once", "[config][keys][concur
     runner.on("pass show mar", "s3cret");
     KeyResolver keys{FakeEnv{}.lookup(), runner.runner()};
     std::vector<std::jthread> threads;
+    threads.reserve(8);
     for (int i = 0; i < 8; ++i) {
         threads.emplace_back([&] { CHECK(keys.resolve("!pass show mar").value() == "s3cret"); });
     }

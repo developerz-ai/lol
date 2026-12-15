@@ -88,7 +88,7 @@ std::expected<bool, Error> FileWatcher::readable(std::chrono::milliseconds timeo
 }
 
 std::expected<void, Error> FileWatcher::drain(std::set<fs::path>& changed) {
-    alignas(inotify_event) std::array<char, 16 * 1024> buffer{};
+    alignas(inotify_event) std::array<char, std::size_t{16} * 1024> buffer{};
     while (true) {
         const auto n = ::read(fd_, buffer.data(), buffer.size());
         if (n < 0) {

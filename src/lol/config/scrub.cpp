@@ -12,7 +12,7 @@ namespace {
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 
 // A stream never holds back more than this, even inside an unterminated PEM block.
-constexpr std::size_t kMaxHold = 1024 * 1024;
+constexpr std::size_t kMaxHold = std::size_t{1024} * 1024;
 
 struct Shape {
     std::string_view prefix;
@@ -145,7 +145,7 @@ Scrubber::Found Scrubber::find(std::string_view text) const {
                 const auto& pattern = patterns_.at(id);
                 const std::size_t begin = i + 1 - pattern.length;
                 if (pattern.kind == Kind::literal) {
-                    spans.push_back(Span{begin, i + 1});
+                    spans.push_back(Span{.begin = begin, .end = i + 1});
                     continue;
                 }
                 if (begin < shape_until) {
@@ -168,7 +168,7 @@ Scrubber::Found Scrubber::find(std::string_view text) const {
                         mark_open(begin);
                     }
                     if (end - (i + 1) >= pattern.min_tail && digit && letter) {
-                        spans.push_back(Span{begin, end});
+                        spans.push_back(Span{.begin = begin, .end = end});
                         shape_until = end;
                     }
                     continue;
@@ -192,7 +192,7 @@ Scrubber::Found Scrubber::find(std::string_view text) const {
                 if (close == std::string_view::npos) {
                     mark_open(begin);
                 }
-                spans.push_back(Span{begin, end});
+                spans.push_back(Span{.begin = begin, .end = end});
                 shape_until = end;
             }
             out = out == 0 ? kNone : nodes_.at(nodes_.at(out).fail).output;

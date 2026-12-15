@@ -6,7 +6,6 @@
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
-using lol::config::CatalogModel;
 using lol::config::CatalogProvider;
 using lol::config::Code;
 using lol::config::resolve;
@@ -76,27 +75,35 @@ TEST_CASE("refs: every name form of 02 resolves", "[config][refs]") {
 
     const auto rows = std::vector<Row>{
         // full refs are exact, case-insensitive
-        {"mar/claude-opus-5-5", "", "mar/claude-opus-5-5"},
-        {"personal.zai/glm-5.4", "", "personal.zai/glm-5.4"},
-        {"MAR/Claude-Opus-4-1", "", "mar/claude-opus-4-1"},
-        {"openrouter/moonshotai/kimi-k3", "", "openrouter/moonshotai/kimi-k3"},
+        {.name = "mar/claude-opus-5-5", .default_profile = "", .want = "mar/claude-opus-5-5"},
+        {.name = "personal.zai/glm-5.4", .default_profile = "", .want = "personal.zai/glm-5.4"},
+        {.name = "MAR/Claude-Opus-4-1", .default_profile = "", .want = "mar/claude-opus-4-1"},
+        {.name = "openrouter/moonshotai/kimi-k3",
+         .default_profile = "",
+         .want = "openrouter/moonshotai/kimi-k3"},
         // exact id, then shortest unique path suffix
-        {"glm-5.1", "", "personal.zai/glm-5.1"},
-        {"kimi-k2", "", "openrouter/moonshotai/kimi-k2"},
+        {.name = "glm-5.1", .default_profile = "", .want = "personal.zai/glm-5.1"},
+        {.name = "kimi-k2", .default_profile = "", .want = "openrouter/moonshotai/kimi-k2"},
         // fuzzy, in the default profile, newest first
-        {"opus", "", "mar/claude-opus-5-5"},
-        {"opus", "env", "env.anthropic/claude-opus-5-5"},
-        {"Opus 4.1", "", "mar/claude-opus-4-1"},
-        {"opus5", "", "mar/claude-opus-5-5"},
-        {"glm 5.4", "personal", "personal.zai/glm-5.4"},
-        {"glm", "personal", "personal.zai/glm-5.4"},
-        {"gpt", "", "openrouter/openai/gpt-6"},
+        {.name = "opus", .default_profile = "", .want = "mar/claude-opus-5-5"},
+        {.name = "opus", .default_profile = "env", .want = "env.anthropic/claude-opus-5-5"},
+        {.name = "Opus 4.1", .default_profile = "", .want = "mar/claude-opus-4-1"},
+        {.name = "opus5", .default_profile = "", .want = "mar/claude-opus-5-5"},
+        {.name = "glm 5.4", .default_profile = "personal", .want = "personal.zai/glm-5.4"},
+        {.name = "glm", .default_profile = "personal", .want = "personal.zai/glm-5.4"},
+        {.name = "gpt", .default_profile = "", .want = "openrouter/openai/gpt-6"},
         // "from <provider words>" narrows by provider name, host or id prefix
-        {"glm 5.4 from z.ai", "", "personal.zai/glm-5.4"},
-        {"glm 5.4 from the router", "", "mar/zai/glm-5.4"},
-        {"kimi k3 from the router's openrouter", "", "mar/openrouter/moonshotai/kimi-k3"},
-        {"kimi k3 from openrouter", "", "openrouter/moonshotai/kimi-k3"},
-        {"opus from anthropic", "", "env.anthropic/claude-opus-5-5"},
+        {.name = "glm 5.4 from z.ai", .default_profile = "", .want = "personal.zai/glm-5.4"},
+        {.name = "glm 5.4 from the router", .default_profile = "", .want = "mar/zai/glm-5.4"},
+        {.name = "kimi k3 from the router's openrouter",
+         .default_profile = "",
+         .want = "mar/openrouter/moonshotai/kimi-k3"},
+        {.name = "kimi k3 from openrouter",
+         .default_profile = "",
+         .want = "openrouter/moonshotai/kimi-k3"},
+        {.name = "opus from anthropic",
+         .default_profile = "",
+         .want = "env.anthropic/claude-opus-5-5"},
     };
     for (const auto& row : rows) {
         INFO(row.name << " (default profile \"" << row.default_profile << "\")");

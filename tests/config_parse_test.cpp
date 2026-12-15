@@ -107,7 +107,7 @@ url = "https://searx.example.com"
     CHECK(providers[2].profile == "personal");
     CHECK(providers[2].key == "!pass show zai");
     REQUIRE(parsed->search.has_value());
-    CHECK(parsed->search->url == "https://searx.example.com");
+    CHECK(parsed->search.value().url == "https://searx.example.com");
 }
 
 TEST_CASE("config: an empty file is an empty config", "[config]") {
@@ -174,7 +174,7 @@ TEST_CASE("config: save writes 0600 in a 0700 dir and round-trips", "[config]") 
     CHECK(loaded->providers[1].name == "personal.zai");
     CHECK(loaded->providers[1].profile == "personal");
     REQUIRE(loaded->search.has_value());
-    CHECK(loaded->search->brave == "$BRAVE_KEY");
+    CHECK(loaded->search.value().brave == "$BRAVE_KEY");
 
     // No temp file is left beside it.
     std::size_t entries = 0;

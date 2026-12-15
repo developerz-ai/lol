@@ -17,7 +17,7 @@ namespace lol::config {
 
 namespace {
 
-constexpr std::size_t kMaxOutput = 64 * 1024;
+constexpr std::size_t kMaxOutput = std::size_t{64} * 1024;
 
 // Owns a file descriptor; closes it on scope exit.
 class Fd {
