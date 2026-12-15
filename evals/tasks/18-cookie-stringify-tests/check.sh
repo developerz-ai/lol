@@ -34,6 +34,8 @@ mutants=(
   's/options?\.encode || encodeURIComponent/options?.encode || ((v: string) => v)/'
   's/const value = enc(val);/const value = enc(val) || "x";/'
 )
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
 survived=0
 for m in "${mutants[@]}"; do
   cp "$src.orig" "$src"
@@ -42,13 +44,13 @@ for m in "${mutants[@]}"; do
     echo "FAIL: mutation '$m' did not apply"
     exit 1
   fi
-  out=$(run 2>&1)
+  run >"$log" 2>&1  # to a file: a verbose run is never held in memory
   rc=$?
   # A kill is a reported test failure; a crash, a type error or a collection error is not.
   if [ $rc -eq 0 ]; then
     echo "FAIL: tests still pass with mutation '$m'"
     survived=1
-  elif grep -Eq '^ *Tests +[0-9]+ failed' <<<"$out"; then
+  elif grep -Eq '^ *Tests +[0-9]+ failed' "$log"; then
     echo "killed: $m"
   else
     echo "FAIL: vitest errored (exit $rc) under mutation '$m' without a test failure: not a kill"

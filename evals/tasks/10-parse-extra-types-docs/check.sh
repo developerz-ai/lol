@@ -24,14 +24,15 @@ need "keys are the type names used in format fields" '[Kk]ey|type name'
 need "what a value is: the converter callable" 'convert|callable|function'
 need "an underscore-delimited fields example, as a doctest" '^ *(>>>|\.\.\.).*\}_\{'
 need "a doctest passing extra_types" '^ *(>>>|\.\.\.).*extra_types'
-# The worked example must show a non-match too: one more `is None` doctest than base had.
+# The worked example must show a non-match too: one more `>>> ….parse(…) is None` doctest than
+# base had (a parse call that returns None, executed by the doctest run below).
 base_none=$(git show "$EVAL_BASE:README.rst" | awk '/^Custom Type Conversions/{on=1} /^Potential Gotchas/{on=0} on' |
-  grep -Ec '^ *>>>.* is None' || true)
-now_none=$(grep -Ec '^ *>>>.* is None' <<<"$section" || true)
+  grep -Ec '^ *>>>.*parse\(.*\) is None' || true)
+now_none=$(grep -Ec '^ *>>>.*parse\(.*\) is None' <<<"$section" || true)
 if [ "$now_none" -gt "$base_none" ]; then
   echo "ok: a non-matching example"
 else
-  echo "FAIL: missing a doctest showing a non-match (>>> ... is None)"
+  echo "FAIL: missing a doctest showing a non-match (>>> ...parse(...) is None)"
   fail=1
 fi
 

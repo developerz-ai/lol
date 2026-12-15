@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -470,19 +471,17 @@ void Child::kill_all() {
 
 // Kills a child still running at the deadline, so a hung binary fails the metric instead of
 // hanging the bench. Unlike polling waitpid, the caller's blocking wait stays exact to the
-// microsecond. Destroy it right after the wait returns.
+// microsecond. It signals through a pidfd opened while the child is alive, so a pid reused
+// after the reap can never be hit: a signal to a reaped child is simply ESRCH.
 class Watchdog {
 public:
-    Watchdog(pid_t pid, std::chrono::milliseconds limit)
-        : thread_([this, pid, limit](const std::stop_token& stop) {
-            std::mutex m;
-            std::unique_lock lock(m);
-            std::condition_variable_any cv;
-            if (!cv.wait_for(lock, stop, limit, [&stop] { return stop.stop_requested(); })) {
-                fired_.store(true);
-                ::kill(pid, SIGKILL);
-            }
-        }) {}
+    static Result<std::unique_ptr<Watchdog>> start(pid_t pid, std::chrono::milliseconds limit) {
+        Fd pidfd(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0)));
+        if (pidfd.get() < 0) {
+            return std::unexpected(errno_text("pidfd_open"));
+        }
+        return std::unique_ptr<Watchdog>(new Watchdog(std::move(pidfd), limit));
+    }
 
     Watchdog(const Watchdog&) = delete;
     Watchdog& operator=(const Watchdog&) = delete;
@@ -490,8 +489,20 @@ public:
     [[nodiscard]] bool fired() const { return fired_.load(); }
 
 private:
+    Watchdog(Fd pidfd, std::chrono::milliseconds limit)
+        : pidfd_(std::move(pidfd)), thread_([this, limit](const std::stop_token& stop) {
+            std::mutex m;
+            std::unique_lock lock(m);
+            std::condition_variable_any cv;
+            if (!cv.wait_for(lock, stop, limit, [&stop] { return stop.stop_requested(); })) {
+                fired_.store(true);
+                ::syscall(SYS_pidfd_send_signal, pidfd_.get(), SIGKILL, nullptr, 0);
+            }
+        }) {}
+
+    Fd pidfd_;
     std::atomic<bool> fired_{false};
-    std::jthread thread_; // last: runs once fired_ exists
+    std::jthread thread_; // last: runs once pidfd_ and fired_ exist
 };
 
 // Reads a child's output on a thread so a full pipe or pty never blocks the child. Keeps the
@@ -1083,13 +1094,13 @@ Result<double> measure_startup(const Options& o) {
         if (!child) {
             return std::unexpected(child.error());
         }
-        Result<int> code;
-        bool hung = false;
-        {
-            const Watchdog watchdog(child->pid(), scaled(o, 5000ms));
-            code = child->wait();
-            hung = watchdog.fired();
+        auto watchdog = Watchdog::start(child->pid(), scaled(o, 5000ms));
+        if (!watchdog) {
+            return std::unexpected(watchdog.error());
         }
+        auto code = child->wait();
+        const bool hung = (*watchdog)->fired();
+        watchdog->reset();
         const auto t1 = Clock::now();
         if (!code) {
             return std::unexpected(code.error());
@@ -1210,33 +1221,78 @@ Result<double> measure_stream_rss(const Options& o) {
     return static_cast<double>(peak_kb) / 1024.0;
 }
 
-// Whether a complete line of `out` is a JSON event whose "t" is "text", however it is spaced.
-bool has_text_event(std::string_view out) {
-    const auto skip_ws = [](std::string_view s) {
-        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
-            s.remove_prefix(1);
-        }
-        return s;
-    };
-    while (true) {
-        const auto eol = out.find('\n');
-        if (eol == std::string_view::npos) {
-            return false;
-        }
-        auto line = out.substr(0, eol);
-        out.remove_prefix(eol + 1);
-        for (auto k = line.find("\"t\""); k != std::string_view::npos;
-             k = line.find("\"t\"", k + 1)) {
-            auto rest = skip_ws(line.substr(k + 3));
-            if (rest.empty() || rest.front() != ':') {
-                continue;
+// The value of the top-level "t" key of one JSON object line, if it is a string. Nested
+// objects and strings are skipped, so {"t":"done","detail":{"t":"text"}} yields "done".
+std::optional<std::string_view> top_level_t(std::string_view line) {
+    size_t i = line.find('{');
+    if (i == std::string_view::npos) {
+        return std::nullopt;
+    }
+    int depth = 0;
+    bool expect_key = false;
+    std::string_view key;
+    for (; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '"') {
+            size_t j = i + 1;
+            while (j < line.size() && line[j] != '"') {
+                j += line[j] == '\\' ? 2 : 1;
             }
-            if (skip_ws(rest.substr(1)).starts_with("\"text\"")) {
-                return true;
+            if (j >= line.size()) {
+                return std::nullopt;
             }
+            const auto str = line.substr(i + 1, j - i - 1);
+            if (depth == 1 && expect_key) {
+                key = str;
+            } else if (depth == 1 && key == "t") {
+                return str;
+            }
+            i = j;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+            expect_key = depth == 1 && c == '{';
+        } else if (c == '}' || c == ']') {
+            --depth;
+        } else if (c == ':' && depth == 1) {
+            expect_key = false;
+        } else if (c == ',' && depth == 1) {
+            expect_key = true;
+            key = {};
         }
     }
+    return std::nullopt;
 }
+
+// Scans only the complete lines that arrived since the last call; keeps a bounded tail.
+class EventScanner {
+public:
+    // Feeds bytes; true once a line whose top-level "t" is "text" has been seen.
+    bool feed(std::string_view bytes) {
+        pending_.append(bytes);
+        size_t start = 0;
+        for (size_t eol; (eol = pending_.find('\n', start)) != std::string::npos; start = eol + 1) {
+            if (top_level_t(std::string_view(pending_).substr(start, eol - start)) == "text") {
+                found_ = true;
+            }
+        }
+        tail_.append(pending_, 0, start);
+        if (tail_.size() > 16384) {
+            tail_.erase(0, tail_.size() - 16384);
+        }
+        pending_.erase(0, start);
+        if (pending_.size() > (1U << 20)) {
+            pending_.clear(); // one line over 1 MiB is not an event this bench waits for
+        }
+        return found_;
+    }
+
+    [[nodiscard]] std::string tail() const { return tail_ + pending_; }
+
+private:
+    std::string pending_;
+    std::string tail_;
+    bool found_ = false;
+};
 
 // Spawn → first text event on stdout. Reads in this thread so the timestamp is the read itself.
 Result<double> first_token_once(const Options& o, const Sandbox& sb, uint16_t port) {
@@ -1249,7 +1305,7 @@ Result<double> first_token_once(const Options& o, const Sandbox& sb, uint16_t po
     if (!child) {
         return std::unexpected(child.error());
     }
-    std::string seen;
+    EventScanner scanner;
     const auto deadline = t0 + scaled(o, 10000ms);
     char buf[4096];
     while (Clock::now() < deadline) {
@@ -1262,8 +1318,7 @@ Result<double> first_token_once(const Options& o, const Sandbox& sb, uint16_t po
             break;
         }
         const auto t1 = Clock::now();
-        seen.append(buf, static_cast<size_t>(n));
-        if (has_text_event(seen)) {
+        if (scanner.feed(std::string_view(buf, static_cast<size_t>(n)))) {
             const Drain rest(child->out_fd());
             auto code = child->wait_for(scaled(o, 10000ms));
             if (!code) {
@@ -1275,8 +1330,8 @@ Result<double> first_token_once(const Options& o, const Sandbox& sb, uint16_t po
             return ms_between(t0, t1);
         }
     }
-    return std::unexpected(
-        std::format("no {{\"t\":\"text\"}} event on stdout; output:\n{}", last_lines(seen, 20)));
+    return std::unexpected(std::format("no {{\"t\":\"text\"}} event on stdout; output:\n{}",
+                                       last_lines(scanner.tail(), 20)));
 }
 
 Result<double> measure_first_token(const Options& o) {

@@ -26,13 +26,15 @@ the checker discriminate before anyone spends a token.
 
 Spend: --max-cost is a hard cap across the whole run. Each attempt gets the remaining budget
 (lol --max-cost, claude --max-budget-usd); the runner stops before an attempt when the cap is
-spent, and stops when an attempt's cost is unknown and no fresh billing reading can replace it
-(a cap it cannot see is no cap). A crashed or timed-out attempt is still charged.
+spent, reconciles after every attempt (the last included), and stops when an attempt's cost is
+unknown and no fresh reading of the paying account (--billing openrouter, lol only) covers it.
+A crashed or timed-out attempt is still charged.
 
-Isolation: setup and checker commands get the environment minus credentials (they run upstream
-and agent-written code). Agents run in a temp dir outside this repo, and the clone cache (which
-holds gold) is chmod 0 while an agent runs. This keeps an honest agent from stumbling on the
-answer; it is not a sandbox against an adversarial one (the upstream fix is public on GitHub).
+Isolation: setup and checker commands get an allowlisted environment, no credentials (they run
+upstream and agent-written code). Each run works in its own dir outside this repo, with a
+private copy of the clone cache that is chmod 0 while an agent runs. This keeps an honest agent
+from stumbling on the answer; it is not a sandbox against an adversarial one (the upstream fix
+is public on GitHub).
 """
 
 from __future__ import annotations
@@ -153,10 +155,16 @@ def load_tasks(tasks_dir: Path, only: list[str] | None = None) -> list[Task]:
 
 # ---------- processes ----------
 
-# Provider credentials reach the agent under test only: never setup or checker code, which runs
-# upstream and agent-written code.
-SECRET_ENV = re.compile(r"(API_KEY|AUTH_TOKEN|_TOKEN|_SECRET|PASSWORD|_KEY)$")
+# Setup and checker commands run upstream and agent-written code: they get an allowlisted
+# environment (what toolchains need to find themselves), never the caller's credentials.
+ENV_ALLOW = re.compile(
+    r"^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|TERM|TMPDIR|TZ|LC_[A-Z]+|XDG_[A-Z_]+"
+    r"|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN|UV_CACHE_DIR|UV_PYTHON_INSTALL_DIR|RBENV_ROOT"
+    r"|RBENV_VERSION|GEM_HOME|GEM_PATH|NVM_DIR|NPM_CONFIG_CACHE|MISE_[A-Z_]+|PYENV_ROOT)$"
+)
 MAX_CAPTURE = 64 << 20  # a command's stdout kept whole (git diffs); larger is an error
+MAX_SPOOL = 256 << 20  # stdout + stderr on disk; a command writing more is stopped
+MAX_LINE = 1 << 20  # one NDJSON event line; a longer one makes usage unknown
 TAIL = 4000
 
 
@@ -177,14 +185,15 @@ def session_members(sid: int) -> list[int]:
     return out
 
 
-def kill_tree(proc: subprocess.Popen) -> None:
-    """Kills the command's process group and everything left in its session (children that
-    moved to their own group keep the session), so nothing outlives an attempt."""
+def kill_tree(leader: int) -> None:
+    """Kills the leader's process group and everything left in its session (children that
+    moved to their own group keep the session). The leader must still be unreaped (alive or a
+    zombie), so neither its pid nor its group id can have been reused."""
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(leader, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass  # the group is already gone
-    for pid in session_members(proc.pid):
+    for pid in session_members(leader):
         try:
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -195,9 +204,10 @@ def kill_tree(proc: subprocess.Popen) -> None:
 class Ran:
     """A finished command. stdout is a file (bounded memory however much it printed)."""
 
-    returncode: int | None  # None: killed at the timeout
+    returncode: int | None  # None: killed at the timeout or the output limit
     stdout: "tempfile._TemporaryFileWrapper"
     err_tail: str
+    over_limit: bool = False
 
     def out_text(self) -> str:
         self.stdout.seek(0, os.SEEK_END)
@@ -212,41 +222,65 @@ class Ran:
         return self.stdout.read().decode(errors="replace")
 
     def out_lines(self):
+        """Lines of at most MAX_LINE bytes; a longer line is yielded as None (and skipped)."""
         self.stdout.seek(0)
-        for raw in self.stdout:
+        while raw := self.stdout.readline(MAX_LINE):
+            if len(raw) == MAX_LINE and not raw.endswith(b"\n"):
+                while (rest := self.stdout.readline(MAX_LINE)) and not rest.endswith(b"\n"):
+                    pass
+                yield None
+                continue
             yield raw.decode(errors="replace")
 
 
 def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None) -> Ran:
     """Runs a command (list, or str through bash) in a new session with stdout and stderr in
-    temp files: no pipe a stray grandchild can hold open, no output held in memory."""
+    temp files: no pipe a stray grandchild can hold open, no output held in memory, at most
+    MAX_SPOOL bytes on disk. The leader is waited for without being reaped, the tree is killed,
+    and only then is the leader reaped."""
     out = tempfile.TemporaryFile()
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(
-            ["bash", "-c", cmd] if isinstance(cmd, str) else cmd,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            start_new_session=True,
-        )
         try:
-            code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            code = None
+            proc = subprocess.Popen(
+                ["bash", "-c", cmd] if isinstance(cmd, str) else cmd,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+        except OSError as e:
+            out.close()
+            raise EvalError(f"cannot start {cmd if isinstance(cmd, str) else cmd[0]}: {e}") from e
+        deadline = None if timeout is None else time.monotonic() + timeout
+        finished, over = False, False
+        try:
+            while True:
+                info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                if info is not None:
+                    finished = True
+                    break
+                if os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size > MAX_SPOOL:
+                    over = True
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
         finally:
-            kill_tree(proc)
-            proc.wait()
+            kill_tree(proc.pid)
+            code = proc.wait()
         err.seek(0, os.SEEK_END)
         err.seek(max(0, err.tell() - TAIL))
-        return Ran(code, out, err.read().decode(errors="replace"))
+        return Ran(code if finished else None, out, err.read().decode(errors="replace"), over)
 
 
 def sh(cmd, cwd: Path, env=None, timeout: float | None = None) -> str:
     """run_cmd that must succeed; returns stdout."""
     r = run_cmd(cmd, cwd, env, timeout)
     shown = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
+    if r.over_limit:
+        raise EvalError(f"stopped: wrote over {MAX_SPOOL >> 20} MiB: {shown}")
     if r.returncode is None:
         raise EvalError(f"timed out after {timeout:.0f} s: {shown}\n{r.err_tail}")
     if r.returncode != 0:
@@ -259,8 +293,8 @@ def git(*args: str, cwd: Path) -> str:
 
 
 def clean_env(work: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    """The environment for setup and checkers: the caller's, minus credentials."""
-    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}
+    """The environment for setup and checkers: allowlisted names only."""
+    env = {k: v for k, v in os.environ.items() if ENV_ALLOW.match(k)}
     env["EVAL_WORK"] = str(work)
     env.update(extra or {})
     return env
@@ -270,23 +304,34 @@ def clean_env(work: Path, extra: dict[str, str] | None = None) -> dict[str, str]
 
 
 class Workspace:
-    """`cache`: a bare clone per repo, under the repo's tmp/lol/evals/ by default. `work`: the
-    agents' checkouts, outside the lol repo (so its task files are not a `..` away)."""
+    """`shared`: a bare clone per repo, kept between runs (tmp/lol/evals/cache by default).
+    `root`: this run's own dir, outside the lol repo: a private bare copy per repo (`cache/`,
+    the only one this run reads and the one it seals) and the agents' checkouts (`agents/`).
+    Sealing a private copy never disturbs another run sharing the shared cache."""
 
-    def __init__(self, cache: Path, work: Path):
-        self.cache = cache.resolve()
-        self.work = work.resolve()
+    def __init__(self, shared: Path, root: Path):
+        self.shared = shared.resolve()
+        self.cache = root.resolve() / "cache"
+        self.work = root.resolve() / "agents"
 
     def mirror(self, task: Task) -> Path:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", task.repo.removesuffix(".git").split("://")[-1])
-        bare = self.cache / f"{name}.git"
-        if not bare.exists():
-            self.cache.mkdir(parents=True, exist_ok=True)
-            sh(["git", "clone", "--bare", "--quiet", task.repo, str(bare)], cwd=self.cache)
+        shared = self.shared / f"{name}.git"
+        if not shared.exists():
+            self.shared.mkdir(parents=True, exist_ok=True)
+            sh(["git", "clone", "--bare", "--quiet", task.repo, str(shared)], cwd=self.shared)
         for sha in (task.base, task.gold):
-            if run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=bare).returncode != 0:
-                git("fetch", "--quiet", "origin", sha, cwd=bare)
-        return bare
+            if run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=shared).returncode != 0:
+                git("fetch", "--quiet", "origin", sha, cwd=shared)
+        private = self.cache / f"{name}.git"
+        if not private.exists():
+            self.cache.mkdir(parents=True, exist_ok=True)
+            sh(["git", "clone", "--bare", "--quiet", "--local", str(shared), str(private)],
+               cwd=self.cache)
+        for sha in (task.base, task.gold):
+            if run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=private).returncode != 0:
+                git("fetch", "--quiet", str(shared), sha, cwd=private)
+        return private
 
     def checkout(self, task: Task, label: str) -> Path:
         """A repo at `base` whose object store holds nothing newer: the gold commit is unreachable."""
@@ -303,8 +348,8 @@ class Workspace:
 
     @contextlib.contextmanager
     def sealed(self):
-        """While an agent runs, the cache (which holds gold) is unreadable: a curious agent's
-        `find` or `git log --all` on the box does not stumble on the answer."""
+        """While an agent runs, this run's cache (which holds gold) is unreadable: a curious
+        agent's `find` or `git log --all` on the box does not stumble on the answer."""
         mode = self.cache.stat().st_mode & 0o7777 if self.cache.exists() else None
         if mode is not None:
             self.cache.chmod(0)
@@ -349,18 +394,27 @@ def grade(ws: Workspace, task: Task, work: Path, timeout_s: float) -> tuple[bool
     """Copies the agent's tree, overlays the hidden files from gold, runs the checker.
     A checker that times out raises: that is an error, not a verdict."""
     graded = work.parent / f"{task.id}.graded"
-    if graded.exists():
-        shutil.rmtree(graded)
-    shutil.copytree(work, graded, symlinks=True)
     try:
+        if graded.exists():
+            shutil.rmtree(graded)
+        shutil.copytree(work, graded, symlinks=True)
         for path, data in ws.hidden_files(task).items():
             target = overlay_target(graded, path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
+    except (OSError, shutil.Error) as e:
+        shutil.rmtree(graded, ignore_errors=True)
+        raise EvalError(f"cannot lay out the graded copy: {e}") from e
+    try:
         env = clean_env(graded, {"EVAL_TASK_DIR": str(task.dir), "EVAL_BASE": task.base})
         r = run_cmd(task.check, cwd=graded, env=env, timeout=timeout_s)
+        if r.over_limit:
+            raise EvalError(f"checker wrote over {MAX_SPOOL >> 20} MiB")
         if r.returncode is None:
             raise EvalError(f"checker timed out after {timeout_s:.0f} s\n{r.out_tail()}")
+        if r.returncode in (126, 127) or r.returncode > 128:
+            # bash: not executable, not found, killed by a signal: the checker did not run.
+            raise EvalError(f"checker could not run (exit {r.returncode})\n{r.err_tail or r.out_tail()}")
         return r.returncode == 0, (r.out_tail() + r.err_tail)[-3000:]
     finally:
         shutil.rmtree(graded, ignore_errors=True)
@@ -395,8 +449,11 @@ class Attempt:
 def parse_lol_events(lines) -> tuple[Usage, int | None]:
     """Sums `usage` events (contracts § 6) and reads the `done` exit code. No usage event at
     all means the cost is unknown, never zero."""
-    usage, exit_code, seen = Usage(), None, False
+    usage, exit_code, seen, oversized = Usage(), None, False, False
     for line in lines:
+        if line is None:
+            oversized = True  # an event too large to parse safely: it may have been a usage one
+            continue
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -417,7 +474,7 @@ def parse_lol_events(lines) -> tuple[Usage, int | None]:
             )
         elif ev.get("t") == "done":
             exit_code = ev.get("exit")
-    if not seen:
+    if not seen or oversized:
         usage.cost_usd = None
     return usage, exit_code
 
@@ -471,9 +528,15 @@ class LolAgent(Agent):
             cmd += ["--max-cost", f"{budget:.4f}"]
         r = run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s)
         usage, exit_code = parse_lol_events(r.out_lines())
+        if r.over_limit:
+            return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB")
         if r.returncode is None:
             return Attempt(usage, f"lol timed out after {timeout_s:.0f} s")
-        if exit_code is None and r.returncode not in (0, 1, 3):
+        # 0 done · 1 stopped with a reason · 3 budget exhausted (docs/idea/01-cli.md); anything
+        # else (2 config error, a signal) is a crash, whatever events came before it.
+        if r.returncode not in (0, 1, 3):
+            return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}")
+        if exit_code is None:
             return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}")
         return Attempt(usage)
 
@@ -498,7 +561,7 @@ class ClaudeAgent(Agent):
         else:
             cmd += ["--resume", self.session]
         r = run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s)
-        usage, self.session = parse_claude_result(r.out_tail() if r.returncode is None else r.out_text())
+        usage, self.session = parse_claude_result(r.out_tail())
         if r.returncode is None:
             return Attempt(usage, f"claude timed out after {timeout_s:.0f} s")
         if self.session is None:
@@ -537,17 +600,25 @@ class NullAgent(Agent):
 
 
 class Spend:
-    """The run's money. Counts what agents report. With an OpenRouter key it also reads the
-    key's usage before the run and before every capped attempt, and trusts the larger number.
-    Once any attempt's cost is unknown, only a fresh key reading may let the next one start."""
+    """The run's money. Counts what agents report. With `billing="openrouter"` (lol on an
+    OpenRouter key: the account that pays) it also reads that key's usage before the run and
+    around every attempt, and trusts the larger number. Without a billing source an attempt
+    whose cost is unknown stops a capped run: a cap it cannot see is no cap."""
 
-    def __init__(self, cap: float | None):
+    def __init__(self, cap: float | None, billing: str | None = None):
         if cap is not None and not (math.isfinite(cap) and cap > 0):
             raise EvalError(f"--max-cost must be a positive number of dollars, not {cap}")
+        if billing not in (None, "openrouter"):
+            raise EvalError(f"unknown billing source {billing!r}")
         self.cap = cap
+        self.billing = billing
         self.reported = 0.0
         self.unknown = False  # some attempt's cost was not reported
-        self._key_start = self._key_usage() if cap is not None else None
+        self._key_start = None
+        if billing:
+            self._key_start = self._key_usage()
+            if self._key_start is None:
+                raise SpendCapError("--billing openrouter: the key's usage cannot be read")
 
     @staticmethod
     def _key_usage() -> float | None:
@@ -572,21 +643,31 @@ class Spend:
 
     def spent(self) -> float:
         """What the run has cost so far; raises when that cannot be established."""
-        now = self._key_usage() if self._key_start is not None else None
-        if now is not None:
-            return max(self.reported, now - self._key_start)
+        if self._key_start is not None:
+            now = self._key_usage()
+            if now is not None:
+                return max(self.reported, now - self._key_start)
         if self.unknown:
-            raise SpendCapError("an attempt reported no cost and the key's usage cannot be read: "
-                                "the --max-cost cap cannot be enforced, run stopped")
+            raise SpendCapError("an attempt reported no cost and no fresh billing reading covers "
+                                "it: the --max-cost cap cannot be enforced, run stopped")
         return self.reported
 
     def remaining(self) -> float | None:
+        """Before an attempt: the budget it may use."""
         if self.cap is None:
             return None
         spent = self.spent()
         if spent >= self.cap:
             raise SpendCapError(f"spend cap ${self.cap:.2f} reached (spent ${spent:.4f}): run stopped")
         return self.cap - spent
+
+    def reconcile(self) -> None:
+        """After every attempt, the last one included: the spend must be known and within cap."""
+        if self.cap is None:
+            return
+        spent = self.spent()
+        if spent > self.cap:
+            raise SpendCapError(f"spend cap ${self.cap:.2f} exceeded (spent ${spent:.4f}): run stopped")
 
 
 # ---------- runs ----------
@@ -613,6 +694,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                 result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s)
             spend.record(result.usage)
             total.add(result.usage)
+            spend.reconcile()
             if result.error:
                 error = result.error[-800:]
                 break
@@ -773,10 +855,12 @@ def main(argv: list[str]) -> int:
     r.add_argument("--k", type=int, default=1)
     r.add_argument("--model")
     r.add_argument("--max-cost", type=float)
+    r.add_argument("--billing", choices=("openrouter",),
+                   help="also read spend from this billing source (lol on an OpenRouter key)")
     r.add_argument("--nudges", type=int, default=3)
     r.add_argument("--timeout", type=float, default=45, help="minutes per attempt")
-    r.add_argument("--cache", default=str(ROOT / "tmp/lol/evals/cache"))
-    r.add_argument("--workdir", help="agents' checkouts (default: a fresh temp dir)")
+    r.add_argument("--cache", default=str(ROOT / "tmp/lol/evals/cache"), help="shared clone cache")
+    r.add_argument("--workdir", help="this run's dir: private cache + checkouts (default: a temp dir)")
     r.add_argument("--out")
     p = sub.add_parser("report", help="render result JSONL files as the markdown table")
     p.add_argument("results", nargs="+")
@@ -812,9 +896,12 @@ def main(argv: list[str]) -> int:
             if args.k < 1 or args.nudges < 0:
                 raise EvalError("--k must be >= 1 and --nudges >= 0")
             agent = make_agent(args.agent, args.model)
-            spend = Spend(args.max_cost)
+            if args.billing and args.agent != "lol":
+                raise EvalError("--billing openrouter reads the key lol spends from; "
+                                f"{args.agent} is billed elsewhere")
+            spend = Spend(args.max_cost, args.billing)
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
-            out = Path(args.out or ws.cache.parent / f"results-{args.agent}-{stamp}.jsonl")
+            out = Path(args.out or ws.shared.parent / f"results-{args.agent}-{stamp}.jsonl")
             out.parent.mkdir(parents=True, exist_ok=True)
             with out.open("a") as f:
                 for task in tasks:
