@@ -77,6 +77,17 @@ std::vector<provider::Message> fit_input(std::vector<provider::Message> msgs, st
     }
     if (!start) {
         start = msgs.size() - 1;
+        if (msgs.back().role == provider::Role::tool || is_tool_result_turn(msgs.back())) {
+            // Its call is left out: a bare tool result is invalid input, so send it as text.
+            std::string text = "Output of the latest tool call (the call itself is left out):\n";
+            for (const auto& part : msgs.back().parts) {
+                if (const auto* r = std::get_if<provider::ToolResult>(&part)) {
+                    text += r->content;
+                    text += '\n';
+                }
+            }
+            msgs.back() = user_message(std::move(text));
+        }
         cut_to(msgs.back(), room);
     }
     std::vector<provider::Message> out;
@@ -256,6 +267,14 @@ boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
         co_return std::unexpected("compaction failed: " + provider::describe(reply.error()));
+    }
+    if (reply->stop == provider::StopReason::max_tokens ||
+        reply->stop == provider::StopReason::error) {
+        // An incomplete or failed summary never replaces the history it was to stand for.
+        co_return std::unexpected(std::format("compaction failed: the compact model's reply {}",
+                                              reply->stop == provider::StopReason::error
+                                                  ? "ended with an error"
+                                                  : "was cut at its output limit"));
     }
     auto summary = provider::text_of(*reply);
     if (summary.empty()) {

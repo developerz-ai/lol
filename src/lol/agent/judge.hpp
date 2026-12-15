@@ -30,18 +30,23 @@ struct CommandRecord {
     std::string agent;
     std::string command;
     int exit_code = 0;
+    std::uint64_t epoch = 0; // the change epoch it ran in (CommandLog stamps it)
 };
 
 // Every `bash` call of the run, from every agent, with the exit code its result reported.
 class CommandLog {
 public:
     void record(CommandRecord record);
+    // A file edit succeeded: commands recorded before it checked an older tree.
+    void note_change();
+    [[nodiscard]] std::uint64_t epoch() const;
     [[nodiscard]] std::vector<CommandRecord> last(std::size_t n) const;
     [[nodiscard]] std::size_t size() const;
 
 private:
     mutable std::mutex mu_;
     std::vector<CommandRecord> records_;
+    std::uint64_t epoch_ = 0;
 };
 
 // `exit=<n> (…)` → n, the bash tool's result head (contracts § 3); nullopt for anything else
@@ -56,6 +61,8 @@ struct Evidence {
     std::string diff_stat;               // `git diff --stat <start>` + untracked files
     std::string pr_states;               // `gh pr list --author @me …`, or why it is missing
     std::string status_yml;              // of a plan named in the goal
+    std::uint64_t epoch = 0;             // the log's change epoch at collection
+    std::uint64_t diff_hash = 0;         // of the full diff: a new attempt the stat cannot show
 
     [[nodiscard]] std::string render() const;
     // Over everything but the final text: talking is not progress.

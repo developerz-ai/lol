@@ -87,6 +87,15 @@ TEST_CASE("frontmatter: lists keep brace groups and quoted commas whole", "[agen
     CHECK(fm.list("block") == std::vector<std::string>{"one, still one"});
 }
 
+TEST_CASE("frontmatter: a comma inside a [...] class never splits a glob", "[agent][frontmatter]") {
+    auto fm = lol::agent::parse_frontmatter("---\n"
+                                            "applyTo: \"src/file[ab,].ts\"\n"
+                                            "two: \"a[,]b.ts,c.ts\"\n"
+                                            "---\n");
+    CHECK(fm.list("applyTo") == std::vector<std::string>{"src/file[ab,].ts"});
+    CHECK(fm.list("two") == std::vector<std::string>{"a[,]b.ts", "c.ts"});
+}
+
 TEST_CASE("glob: segments, double star, classes, braces, basenames", "[agent][glob]") {
     using lol::agent::glob_match;
     CHECK_FALSE(glob_match("src/*.cpp", "src/net/a.cpp"));

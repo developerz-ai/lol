@@ -317,8 +317,17 @@ std::string_view trim(std::string_view s) {
 }
 
 // Paths in YAML `read:` (scalar or list); frontmatter's flat-YAML parser reads the file when
-// it is wrapped in fences.
+// it is wrapped in fences. An optional `---` document marker on the first line is dropped first,
+// so it is not taken for the closing fence.
 std::vector<std::string> aider_read_list(std::string_view yml) {
+    auto first = yml.find_first_not_of(" \t\r\n");
+    if (first != std::string_view::npos && yml.substr(first).starts_with("---")) {
+        auto nl = yml.find('\n', first);
+        auto marker = yml.substr(first, nl == std::string_view::npos ? nl : nl - first);
+        if (trim(marker) == "---") {
+            yml = nl == std::string_view::npos ? std::string_view{} : yml.substr(nl + 1);
+        }
+    }
     auto wrapped = std::format("---\n{}\n---\n", yml);
     return parse_frontmatter(wrapped).list("read");
 }
@@ -398,12 +407,13 @@ void InstructionSet::load_file(const fs::path& file,
                                const fs::path& root,
                                const fs::path& scope,
                                std::vector<Loaded>& out) {
-    auto canon = canonical_or_self(file);
-    if (!seen_paths_.insert(canon).second) {
-        return;
-    }
+    // Containment first: a rejected alias (a home file linking into a checkout) must not mark
+    // its target seen, or the target is skipped when its own discovery reaches it.
     if (auto why = unloadable(file, root)) {
         listed_.push_back(Listed{file.string(), std::move(*why)});
+        return;
+    }
+    if (!seen_paths_.insert(canonical_or_self(file)).second) {
         return;
     }
     if (size_of(file) > kMaxInlineFile) {
@@ -447,11 +457,11 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                     load_file(f, src.ecosystem, roots_.git_root, dir, out);
                     continue;
                 }
-                if (!seen_paths_.insert(canonical_or_self(f)).second) {
-                    continue;
-                }
                 if (auto why = unloadable(f, roots_.git_root)) {
                     listed_.push_back(Listed{f.string(), std::move(*why)});
+                    continue;
+                }
+                if (!seen_paths_.insert(canonical_or_self(f)).second) {
                     continue;
                 }
                 if (auto n = size_of(f); n > kMaxInlineFile) {
@@ -493,6 +503,10 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             break;
         case Shape::aider_conf:
             if (is_file(p)) {
+                if (auto why = unloadable(p, roots_.git_root)) {
+                    listed_.push_back(Listed{p.string(), std::move(*why)});
+                    break;
+                }
                 auto text = read_text(p);
                 if (!text) {
                     listed_.push_back(Listed{p.string(), text.error()});
@@ -507,6 +521,10 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             break;
         case Shape::opencode_json:
             if (is_file(p)) {
+                if (auto why = unloadable(p, roots_.git_root)) {
+                    listed_.push_back(Listed{p.string(), std::move(*why)});
+                    break;
+                }
                 auto text = read_text(p);
                 auto json = text ? parse_jsonc(*text)
                                  : std::expected<boost::json::value, std::string>(
@@ -1028,6 +1046,11 @@ void collect_mcp(const fs::path& root,
     for (const auto& src : sources) {
         auto p = root / src.path;
         if (!is_file(p)) {
+            continue;
+        }
+        // A config linked in from outside its root is not this project's (or user's) config.
+        if (auto why = unloadable(p, root)) {
+            cfg.problems.push_back(Listed{p.string(), std::move(*why)});
             continue;
         }
         cfg.sources.push_back(p.string());

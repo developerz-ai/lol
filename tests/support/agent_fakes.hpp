@@ -66,7 +66,7 @@ inline Message say(std::string text) {
 // claim anything) hold exactly this entry, e.g. "[main] sh test.sh → exit 0"?
 inline bool ledger_has(std::string_view prompt, std::string_view entry) {
     constexpr std::string_view kHead = "Commands run this session";
-    auto from = prompt.find(kHead);
+    auto from = prompt.rfind(kHead); // the real section: the quoted report comes first
     if (from == std::string_view::npos) {
         return false;
     }

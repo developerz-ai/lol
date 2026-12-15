@@ -4,11 +4,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <climits>
+
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <format>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <system_error>
@@ -122,6 +126,142 @@ std::expected<FileHead, std::string> read_head(const std::filesystem::path& path
     }
     head.text.resize(static_cast<std::size_t>(in.gcount()));
     return head;
+}
+
+namespace {
+
+// The real path of an open descriptor (Linux: /proc/self/fd; macOS: F_GETPATH).
+std::expected<std::filesystem::path, std::string> path_of(int fd) {
+#if defined(__APPLE__)
+    std::array<char, PATH_MAX> buf{};
+    if (::fcntl(fd, F_GETPATH, buf.data()) != 0) {
+        return std::unexpected(std::error_code(errno, std::generic_category()).message());
+    }
+    return std::filesystem::path(buf.data());
+#else
+    std::error_code ec;
+    auto p = std::filesystem::read_symlink(std::format("/proc/self/fd/{}", fd), ec);
+    if (ec) {
+        return std::unexpected(ec.message());
+    }
+    return p;
+#endif
+}
+
+} // namespace
+
+std::expected<FileHead, ContainedError> read_head_inside(const std::filesystem::path& root,
+                                                         const std::filesystem::path& rel,
+                                                         std::size_t limit) {
+    using K = ContainedError::Kind;
+    const auto path = root / rel;
+    Fd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
+    if (fd.get() < 0) {
+        const auto kind = errno == ENOENT || errno == ENOTDIR ? K::missing : K::io;
+        return std::unexpected(ContainedError{kind, os_error("cannot open", path)});
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        return std::unexpected(ContainedError{K::io, os_error("cannot stat", path)});
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(
+            ContainedError{K::missing, std::format("{} is not a regular file", path.string())});
+    }
+    // The check reads the open descriptor: what is read below is what was checked.
+    auto real = path_of(fd.get());
+    std::error_code ec;
+    auto base = std::filesystem::canonical(root, ec);
+    if (!real || ec) {
+        return std::unexpected(ContainedError{K::io,
+                                              std::format("cannot resolve {}: {}",
+                                                          path.string(),
+                                                          real ? ec.message() : real.error())});
+    }
+    auto inside = real->lexically_relative(base);
+    if (inside.empty() || *inside.begin() == "..") {
+        return std::unexpected(ContainedError{
+            K::outside, std::format("{} resolves outside {}", rel.string(), root.string())});
+    }
+    FileHead head;
+    head.size = static_cast<std::uintmax_t>(st.st_size);
+    head.text.resize(static_cast<std::size_t>(std::min<std::uintmax_t>(head.size, limit)));
+    std::size_t got = 0;
+    while (got < head.text.size()) {
+        auto n = ::read(fd.get(), head.text.data() + got, head.text.size() - got);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            return std::unexpected(ContainedError{K::io, os_error("cannot read", path)});
+        }
+        if (n == 0) {
+            break;
+        }
+        got += static_cast<std::size_t>(n);
+    }
+    head.text.resize(got);
+    return head;
+}
+
+std::expected<std::filesystem::path, std::string>
+create_private_unique(const std::filesystem::path& root,
+                      const std::filesystem::path& rel_dir,
+                      std::string_view stem,
+                      std::string_view text) {
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    if (ec) {
+        return std::unexpected(std::format("cannot create {}: {}", root.string(), ec.message()));
+    }
+    auto dir = std::make_unique<Fd>(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dir->get() < 0) {
+        return std::unexpected(os_error("cannot open", root));
+    }
+    auto at = root;
+    for (const auto& part : rel_dir) {
+        const auto name = part.string();
+        if (name.empty() || name == ".") {
+            continue;
+        }
+        at /= part;
+        if (name == "..") {
+            return std::unexpected(std::format("{}: `..` is not allowed", at.string()));
+        }
+        if (::mkdirat(dir->get(), name.c_str(), 0700) != 0 && errno != EEXIST) {
+            return std::unexpected(os_error("cannot create", at));
+        }
+        auto next = std::make_unique<Fd>(
+            ::openat(dir->get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (next->get() < 0) {
+            if (errno == ELOOP || errno == ENOTDIR) {
+                return std::unexpected(
+                    std::format("{} is a symlink or not a directory; refusing to write through it",
+                                at.string()));
+            }
+            return std::unexpected(os_error("cannot open", at));
+        }
+        dir = std::move(next);
+    }
+    for (unsigned n = 1; n < 100000; ++n) {
+        const auto name = std::format("{}-{}.txt", stem, n);
+        Fd fd{::openat(
+            dir->get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
+        if (fd.get() < 0) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            return std::unexpected(os_error("cannot create", at / name));
+        }
+        // 0600 whatever the umask: a spill can hold output read from a private file.
+        if (::fchmod(fd.get(), 0600) != 0 || !write_all(fd.get(), text) || !fd.close()) {
+            const auto err = os_error("cannot write", at / name);
+            static_cast<void>(::unlinkat(dir->get(), name.c_str(), 0)); // already failing
+            return std::unexpected(err);
+        }
+        return at / name;
+    }
+    return std::unexpected(std::format("no free name for {} in {}", stem, at.string()));
 }
 
 std::expected<void, std::string> write_text(const std::filesystem::path& path,

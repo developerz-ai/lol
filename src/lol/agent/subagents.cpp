@@ -280,31 +280,75 @@ std::string Hive::unique_name_locked(std::string_view role, const std::vector<st
     }
 }
 
-asio::awaitable<std::map<std::string, std::uint64_t, std::less<>>> Hive::tree_state() {
-    std::map<std::string, std::uint64_t, std::less<>> out;
-    // -z: raw pathnames (no quoting of tabs or non-ASCII), NUL-terminated; a rename or copy is
-    // `XY to\0from\0`, and both sides count.
-    auto r = co_await deps_.shell.run("git status --porcelain -z --untracked-files=all", deps_.cwd);
+namespace {
+
+// A one-line command output without its trailing newline.
+std::string_view trim_line(std::string_view s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+// Splits NUL-terminated fields (git -z output).
+std::vector<std::string_view> nul_fields(std::string_view text) {
+    std::vector<std::string_view> out;
+    while (!text.empty()) {
+        auto field = text.substr(0, text.find('\0'));
+        text.remove_prefix(std::min(text.size(), field.size() + 1));
+        out.push_back(field);
+    }
+    return out;
+}
+
+} // namespace
+
+asio::awaitable<Hive::TreeState> Hive::tree_state() {
+    TreeState out;
+    // Porcelain paths are relative to the checkout's root, wherever the hive runs from.
+    auto top = co_await deps_.shell.run("git rev-parse --show-toplevel", deps_.cwd);
+    out.top =
+        top && top->exit_code == 0 ? fs::path(std::string(trim_line(top->output))) : deps_.cwd;
+    auto head = co_await deps_.shell.run("git rev-parse --verify -q HEAD", out.top);
+    out.head = head && head->exit_code == 0 ? std::string(trim_line(head->output)) : std::string{};
+    // -z: raw pathnames (no quoting of tabs or non-ASCII); a rename or copy, flagged in either
+    // column, is `XY to\0from\0`, and both sides count.
+    auto r = co_await deps_.shell.run("git status --porcelain -z --untracked-files=all", out.top);
     if (!r || r->exit_code != 0) {
         co_return out;
     }
-    std::string_view rest = r->output;
-    auto next = [&rest] {
-        auto field = rest.substr(0, rest.find('\0'));
-        rest.remove_prefix(std::min(rest.size(), field.size() + 1));
-        return field;
-    };
-    while (!rest.empty()) {
-        const auto record = next();
+    const auto fields = nul_fields(r->output);
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto record = fields[i];
         if (record.size() < 4) {
             continue;
         }
         std::vector<std::string_view> paths{record.substr(3)};
-        if (record[0] == 'R' || record[0] == 'C') {
-            paths.push_back(next());
+        const bool moved =
+            record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C';
+        if (moved && i + 1 < fields.size()) {
+            paths.push_back(fields[++i]);
         }
         for (auto path : paths) {
-            out.emplace(path, entry_hash(deps_.cwd / path));
+            out.files.emplace(path, entry_hash(out.top / path));
+        }
+    }
+    co_return out;
+}
+
+asio::awaitable<std::vector<std::string>> Hive::committed_between(const TreeState& before,
+                                                                  const TreeState& after) {
+    std::vector<std::string> out;
+    if (before.head.empty() || after.head.empty() || before.head == after.head) {
+        co_return out;
+    }
+    auto r = co_await deps_.shell.run(
+        std::format("git diff --name-only -z {} {}", before.head, after.head), after.top);
+    if (r && r->exit_code == 0) {
+        for (auto f : nul_fields(r->output)) {
+            if (!f.empty()) {
+                out.emplace_back(f);
+            }
         }
     }
     co_return out;
@@ -494,20 +538,28 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
 
     // Diff the tree against the set and report, not block (05 § Limits). A path dirty before
     // counts when its content changed; one that became clean counts too.
+    // Commits it made count too: a clean tree after a commit hides nothing.
     const auto after = co_await tree_state();
     auto owned = [&](std::string_view p) {
-        return std::ranges::any_of(member->files,
-                                   [&](const std::string& g) { return glob_match_anchored(g, p); });
+        // Root-relative from git, compared as the ownership root sees it.
+        const auto rel = deps_.ownership.relative(after.top / std::string(p));
+        return std::ranges::any_of(
+            member->files, [&](const std::string& g) { return glob_match_anchored(g, rel); });
     };
     std::set<std::string, std::less<>> outside;
-    for (const auto& [p, hash] : after) {
-        auto was = before.find(p);
-        if (!owned(p) && (was == before.end() || was->second != hash)) {
+    for (const auto& [p, hash] : after.files) {
+        auto was = before.files.find(p);
+        if (!owned(p) && (was == before.files.end() || was->second != hash)) {
             outside.insert(p);
         }
     }
-    for (const auto& [p, hash] : before) {
-        if (!owned(p) && !after.contains(p)) {
+    for (const auto& [p, hash] : before.files) {
+        if (!owned(p) && !after.files.contains(p)) {
+            outside.insert(p);
+        }
+    }
+    for (const auto& p : co_await committed_between(before, after)) {
+        if (!owned(p)) {
             outside.insert(p);
         }
     }

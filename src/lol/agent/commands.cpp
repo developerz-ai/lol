@@ -43,23 +43,26 @@ constexpr std::size_t kIncludeCap = std::size_t{256} * 1024;
 constexpr std::size_t kIncludeTotalCap = std::size_t{1024} * 1024;
 
 // `@path` as a <file> block, read no further than the per-file cap and what is left of the
-// command's total (`budget`, decremented). A cut file says so, with its size.
+// command's total (`budget`, decremented). A cut file says so, with its size. The file is opened
+// once and checked from that descriptor (read_head_inside): `@/etc/…`, `@../…`, a symlink out of
+// the repo, or a path swapped after a check is never included. A missing file is an error for a
+// Gemini `@{…}`; for a Markdown `@ref` (`optional`) the reference stays as written.
 std::expected<std::string, std::string>
-file_block(const fs::path& root, std::string_view rel, std::size_t& budget) {
-    auto p = root / rel;
-    std::error_code ec;
-    if (!fs::is_regular_file(p, ec)) {
-        return std::unexpected(std::format("@{}: no such file", rel));
-    }
-    // Checked where it is read: `@/etc/…`, `@../…` or a symlink out of the repo is not included.
-    auto real = fs::canonical(p, ec);
-    auto inside = ec ? fs::path{} : real.lexically_relative(fs::canonical(root, ec));
-    if (ec || inside.empty() || *inside.begin() == "..") {
-        return std::format("[@{} resolves outside the repository; not included]", rel);
-    }
-    auto head = read_head(p, std::min(kIncludeCap, budget));
+file_block(const fs::path& root, std::string_view rel, std::size_t& budget, bool optional) {
+    auto head = read_head_inside(root, rel, std::min(kIncludeCap, budget));
     if (!head) {
-        return std::unexpected(head.error());
+        switch (head.error().kind) {
+        case ContainedError::Kind::missing:
+            if (optional) {
+                return std::format("@{}", rel);
+            }
+            return std::unexpected(std::format("@{}: no such file", rel));
+        case ContainedError::Kind::outside:
+            return std::format("[@{} resolves outside the repository; not included]", rel);
+        case ContainedError::Kind::io:
+            break;
+        }
+        return std::unexpected(head.error().message);
     }
     budget -= head->text.size();
     std::string note;
@@ -162,13 +165,43 @@ Invocation parse_input(std::string_view line, const imports::CommandCatalog& cat
 
 namespace {
 
-// A command file's `!cmd`: its trimmed output, plus the exit code when it failed.
+// Replaces every `from` in `text` with `to`.
+void replace_each(std::string& text, std::string_view from, std::string_view to) {
+    for (auto at = text.find(from); !from.empty() && at != std::string::npos;
+         at = text.find(from, at + to.size())) {
+        text.replace(at, from.size(), to);
+    }
+}
+
+// What may be shown of a failure: the bound command (its `set --` prefix holds the raw
+// arguments) becomes the span as the template wrote it, and any argument value left (a reason
+// that quotes part of the command) becomes `<arg>`.
+std::string sanitize(std::string reason,
+                     std::string_view bound,
+                     std::string_view source,
+                     const std::vector<std::string>& values) {
+    replace_each(reason, bound, source);
+    for (const auto& v : values) {
+        replace_each(reason, v, "<arg>");
+    }
+    return reason;
+}
+
+// A command file's `!cmd`: its trimmed output, plus the exit code when it failed. `source` is the
+// span as written in the template; errors name it, never the bound command.
 boost::asio::awaitable<std::expected<std::string, std::string>>
-shell_span(std::string command_name, Shell& shell, fs::path root, std::string cmd) {
+shell_span(std::string command_name,
+           Shell& shell,
+           fs::path root,
+           std::string cmd,
+           std::string source,
+           std::vector<std::string> values) {
     auto r = co_await shell.run(cmd, root);
     if (!r) {
-        co_return std::unexpected(
-            std::format("{}: `{}` could not run: {}", command_name, cmd, r.error()));
+        co_return std::unexpected(std::format("{}: `{}` could not run: {}",
+                                              command_name,
+                                              source,
+                                              sanitize(r.error(), cmd, source, values)));
     }
     auto out = std::string(trim(r->output));
     if (r->exit_code != 0) {
@@ -182,7 +215,9 @@ shell_span(std::string command_name, Shell& shell, fs::path root, std::string cm
 struct Segment {
     enum class Kind : std::uint8_t { text, shell, file };
     Kind kind = Kind::text;
-    std::string value; // text: placeholders filled · shell: the command · file: the path
+    std::string value;     // text: placeholders filled · shell: the command · file: the path
+    std::string source{};  // shell: the span as written in the template
+    bool optional = false; // file: a Markdown `@ref`, kept as written when there is no such file
 };
 
 // Where a placeholder sits: prompt text, or inside a shell span outside quotes, in double
@@ -227,6 +262,20 @@ public:
 
     [[nodiscard]] bool used() const { return used_; }
 
+    // Every non-empty argument value, the whole string first: what a failure must not quote.
+    [[nodiscard]] std::vector<std::string> values() const {
+        std::vector<std::string> out;
+        if (!all_.empty()) {
+            out.emplace_back(all_);
+        }
+        for (const auto& p : parts_) {
+            if (!p.empty()) {
+                out.push_back(p);
+            }
+        }
+        return out;
+    }
+
 private:
     std::string_view all_;
     std::vector<std::string> parts_;
@@ -235,10 +284,15 @@ private:
 
 // Fills placeholders in one left-to-right pass over template text (never over a substitution).
 // In a shell span (`shell`) it tracks the quoting the template is in, so each reference fits
-// its context; `used` says whether any placeholder was filled.
-std::string fill(std::string_view text, Args& args, bool gemini, bool shell, bool& used) {
+// its context; `used` says whether any placeholder was filled. Inside a command substitution
+// (`$(…)`, `` `…` ``) or a parameter expansion (`${…}`) quoting starts over, which this does not
+// model: a placeholder there is an error, never a guess.
+std::expected<std::string, std::string>
+fill(std::string_view text, Args& args, bool gemini, bool shell, bool& used) {
     std::string out;
     Where where = shell ? Where::shell : Where::text;
+    int nested = 0; // open $( ${ ` and the parentheses inside them
+    bool in_backtick = false;
     std::size_t i = 0;
     while (i < text.size()) {
         std::optional<std::size_t> index;
@@ -255,6 +309,13 @@ std::string fill(std::string_view text, Args& args, bool gemini, bool shell, boo
             width = 2;
         }
         if (index) {
+            if (nested > 0 || in_backtick) {
+                return std::unexpected(std::format(
+                    "a placeholder inside $(…), ${{…}} or `…` in a shell span is not supported: "
+                    "bind it to a variable first, e.g. `a=$1; printf '%s' \"$(cmd \"$a\")\"` "
+                    "(at: {})",
+                    text.substr(i, width)));
+            }
             out += args.get(*index, where);
             used = true;
             i += width;
@@ -266,6 +327,21 @@ std::string fill(std::string_view text, Args& args, bool gemini, bool shell, boo
                 out += text.substr(i, 2); // an escaped character changes no quoting
                 i += 2;
                 continue;
+            }
+            if (where != Where::shell_single) {
+                if (c == '$' && i + 1 < text.size() && (text[i + 1] == '(' || text[i + 1] == '{')) {
+                    ++nested;
+                    out += text.substr(i, 2);
+                    i += 2;
+                    continue;
+                }
+                if (nested > 0 && c == '(') {
+                    ++nested;
+                } else if (nested > 0 && (c == ')' || c == '}')) {
+                    --nested;
+                } else if (c == '`') {
+                    in_backtick = !in_backtick;
+                }
             }
             if (c == '\'' && where != Where::shell_double) {
                 where = where == Where::shell_single ? Where::shell : Where::shell_single;
@@ -279,13 +355,34 @@ std::string fill(std::string_view text, Args& args, bool gemini, bool shell, boo
     return out;
 }
 
-// The `}` closing a `{` opened just before `from`, skipping balanced inner braces (`{{args}}`).
+// The `}` closing a `{` opened just before `from`, skipping balanced inner braces (`{{args}}`)
+// and anything quoted or escaped as the shell reads it (`!{printf '%s' '}'}`).
 std::size_t closing_brace(std::string_view text, std::size_t from) {
     int depth = 0;
+    char quote = 0;
     for (auto i = from; i < text.size(); ++i) {
-        if (text[i] == '{') {
+        const char c = text[i];
+        if (quote == '\'') {
+            if (c == '\'') {
+                quote = 0;
+            }
+            continue;
+        }
+        if (c == '\\') {
+            ++i; // an escaped character, inside "…" or outside quotes
+            continue;
+        }
+        if (quote == '"') {
+            if (c == '"') {
+                quote = 0;
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+        } else if (c == '{') {
             ++depth;
-        } else if (text[i] == '}') {
+        } else if (c == '}') {
             if (depth == 0) {
                 return i;
             }
@@ -295,16 +392,23 @@ std::size_t closing_brace(std::string_view text, std::size_t from) {
     return std::string_view::npos;
 }
 
-// Markdown: `` !`cmd` `` and `@path` (at a word start, file must exist). Gemini: `!{cmd}` and
-// `@{path}` (must exist).
-std::vector<Segment>
-parse_template(std::string_view tmpl, Args& args, bool gemini, const fs::path& root) {
+// Markdown: `` !`cmd` `` and `@path` (at a word start; whether the file exists is decided when
+// that segment is expanded, after the spans before it ran). Gemini: `!{cmd}` and `@{path}`
+// (must exist).
+std::expected<std::vector<Segment>, std::string>
+parse_template(std::string_view tmpl, Args& args, bool gemini) {
     std::vector<Segment> out;
     std::string literal;
+    std::string error;
     auto flush = [&] {
         if (!literal.empty()) {
             bool used = false;
-            out.push_back({Segment::Kind::text, fill(literal, args, gemini, false, used)});
+            auto text = fill(literal, args, gemini, false, used);
+            if (text) {
+                out.push_back({Segment::Kind::text, std::move(*text)});
+            } else {
+                error = text.error();
+            }
             literal.clear();
         }
     };
@@ -317,8 +421,14 @@ parse_template(std::string_view tmpl, Args& args, bool gemini, const fs::path& r
             if (end != std::string_view::npos) {
                 flush();
                 bool used = false;
-                auto cmd = fill(tmpl.substr(i + 2, end - i - 2), args, gemini, true, used);
-                out.push_back({Segment::Kind::shell, used ? args.positional_prefix() + cmd : cmd});
+                const auto source = tmpl.substr(i + 2, end - i - 2);
+                auto cmd = fill(source, args, gemini, true, used);
+                if (!cmd) {
+                    return std::unexpected(cmd.error());
+                }
+                out.push_back({Segment::Kind::shell,
+                               used ? args.positional_prefix() + *cmd : *cmd,
+                               std::string(source)});
                 i = end + 1;
                 continue;
             }
@@ -345,10 +455,9 @@ parse_template(std::string_view tmpl, Args& args, bool gemini, const fs::path& r
                 rel.remove_suffix(1);
                 --end;
             }
-            std::error_code ec;
-            if (word_start && !rel.empty() && fs::is_regular_file(root / rel, ec)) {
+            if (word_start && !rel.empty()) {
                 flush();
-                out.push_back({Segment::Kind::file, std::string(rel)});
+                out.push_back({Segment::Kind::file, std::string(rel), {}, true});
                 i = end;
                 continue;
             }
@@ -357,6 +466,9 @@ parse_template(std::string_view tmpl, Args& args, bool gemini, const fs::path& r
         ++i;
     }
     flush();
+    if (!error.empty()) {
+        return std::unexpected(error);
+    }
     return out;
 }
 
@@ -366,16 +478,20 @@ boost::asio::awaitable<std::expected<std::string, std::string>>
 expand_command(const imports::CommandDef& def, std::string_view args, Shell& shell, fs::path root) {
     const bool gemini = def.syntax == imports::CommandDef::Syntax::gemini_toml;
     Args bound(args);
-    const auto segments = parse_template(def.body, bound, gemini, root);
+    const auto segments = parse_template(def.body, bound, gemini);
+    if (!segments) {
+        co_return std::unexpected(std::format("{}: {}", def.name, segments.error()));
+    }
     std::string out;
     std::size_t include_budget = kIncludeTotalCap;
-    for (const auto& seg : segments) {
+    for (const auto& seg : *segments) {
         switch (seg.kind) {
         case Segment::Kind::text:
             out += seg.value;
             break;
         case Segment::Kind::shell: {
-            auto ran = co_await shell_span(def.name, shell, root, seg.value);
+            auto ran =
+                co_await shell_span(def.name, shell, root, seg.value, seg.source, bound.values());
             if (!ran) {
                 co_return std::unexpected(ran.error());
             }
@@ -383,7 +499,7 @@ expand_command(const imports::CommandDef& def, std::string_view args, Shell& she
             break;
         }
         case Segment::Kind::file: {
-            auto block = file_block(root, seg.value, include_budget);
+            auto block = file_block(root, seg.value, include_budget, seg.optional);
             if (!block) {
                 co_return std::unexpected(block.error());
             }

@@ -12,6 +12,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/ownership.hpp"
+#include "lol/agent/toolset.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -245,7 +246,8 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
         outcome.result.call_id = call.id;
         // A successful state-changing call starts a new situation at once: identical reads or
         // test runs after it, even later in the same reply, are not a loop.
-        if (!outcome.result.is_error && !services_.tools.parallel_safe(call.name)) {
+        // Only a file change counts as one: a serial `bash true` changes nothing it can prove.
+        if (!outcome.result.is_error && is_edit_tool(call.name)) {
             std::pmr::monotonic_buffer_resource arena(&pool_);
             const auto fp = call_fingerprint(call, arena);
             std::erase_if(repeats_, [fp](const auto& kv) { return kv.first != fp; });
@@ -322,8 +324,11 @@ void Agent::after_call(const provider::ToolCall& call,
     if (call.name == "bash" && services_.commands != nullptr) {
         if (auto code = bash_exit_code(outcome.result.content)) {
             services_.commands->record(
-                CommandRecord{spec_.name, string_arg(call, "command"), *code});
+                CommandRecord{spec_.name, string_arg(call, "command"), *code, 0});
         }
+    }
+    if (is_edit_tool(call.name) && !outcome.result.is_error && services_.commands != nullptr) {
+        services_.commands->note_change(); // earlier test runs checked an older tree
     }
     if (spec_.instructions) {
         auto path = string_arg(call, "path");
@@ -335,26 +340,34 @@ void Agent::after_call(const provider::ToolCall& call,
         }
     }
     malformed_streak_ = outcome.malformed ? malformed_streak_ + 1 : 0;
+    // Latched: a valid call later in the same reply does not undo a crossing.
+    switch_model_ = switch_model_ || malformed_streak_ >= kMalformedSwitch;
 }
 
-void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes) {
-    // Everything the model sees inline counts, notices included: each result still to come keeps
-    // room for its notice, so the step never passes the cap whatever is spilled.
+std::expected<std::filesystem::path, std::string> Agent::spill(std::string_view stem,
+                                                               std::string_view text) {
+    // Created exclusively, 0600, beneath the scratch dir without following symlinks: a path
+    // already in history (this agent's or a restored one's) keeps pointing at its own output.
+    return create_private_unique(services_.scratch_dir, "out", stem, text);
+}
+
+void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved) {
+    // Everything the model sees inline counts: notices, and the `reserved` bytes of reminders
+    // and mail that follow. Each result still to come keeps room for its notice.
+    const auto cap = kStepOutputBudget - std::min(kStepOutputBudget, reserved);
     std::size_t shown = 0;
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
         auto& r = outcomes[i].result;
         const auto later = (outcomes.size() - i - 1) * kSpillNoticeMax;
-        if (shown + r.content.size() + later <= kStepOutputBudget) {
+        if (shown + r.content.size() + later <= cap) {
             shown += r.content.size();
             continue;
         }
-        // A fresh name per spill: a path already in history keeps pointing at its own output.
-        auto path =
-            services_.scratch_dir / "out" /
-            std::format("{}-{}-{}.txt", safe_name(spec_.name), safe_name(r.call_id), ++spills_);
-        if (auto saved = write_text(path, r.content); saved) {
+        if (auto saved =
+                spill(std::format("{}-{}", safe_name(spec_.name), safe_name(r.call_id)), r.content);
+            saved) {
             // The head stays inline (bounded), so a single oversized result still says something.
-            const auto room = kStepOutputBudget - std::min(kStepOutputBudget, shown + later);
+            const auto room = cap - std::min(cap, shown + later);
             const auto head_len =
                 std::min(kSpillPreview, room > kSpillNoticeMax ? room - kSpillNoticeMax : 0);
             const auto head = std::string_view(r.content).substr(0, head_len);
@@ -362,7 +375,7 @@ void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes) {
                                     "read/grep]",
                                     head,
                                     head.empty() ? "" : "\n",
-                                    path.string(),
+                                    saved->string(),
                                     line_count(r.content),
                                     r.content.size());
             shown += r.content.size();
@@ -394,6 +407,13 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
 #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 #endif
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
+    // The turn runs on the strand cancel() emits on, so a cancellation check and the slot a
+    // stream or tool call installs can never race the emit (from any thread).
+    co_return co_await asio::co_spawn(
+        strand_, run_on_strand(std::move(user_text)), asio::use_awaitable);
+}
+
+asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     started_ = true;
     if (cancelled_) {
         co_return TurnEnd{TurnEnd::Status::cancelled, {}}; // the text is not kept for later
@@ -470,6 +490,13 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
             co_return TurnEnd{TurnEnd::Status::failed,
                               "provider error: " + provider::describe(reply.error())};
         }
+        if (reply->stop == provider::StopReason::error) {
+            // A failed reply is neither history nor work: its calls are never dispatched.
+            auto said = provider::text_of(*reply);
+            co_return TurnEnd{TurnEnd::Status::failed,
+                              "the provider ended the reply with an error" +
+                                  (said.empty() ? std::string{} : ": " + said)};
+        }
         reply->role = provider::Role::assistant;
         if (reply->model.empty()) {
             reply->model = std::string(model());
@@ -500,12 +527,6 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
             continue;
         }
         truncated_streak_ = 0;
-        if (calls.empty() && history_.back().stop == provider::StopReason::error) {
-            auto said = provider::text_of(history_.back());
-            co_return TurnEnd{TurnEnd::Status::failed,
-                              "the provider ended the reply with an error" +
-                                  (said.empty() ? std::string{} : ": " + said)};
-        }
         if (calls.empty()) {
             auto mail = collect_mail();
             if (mail.empty()) {
@@ -541,7 +562,7 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
             }
         }
         // At most one switch per reply: the streak belongs to the model that wrote this batch.
-        if (malformed_streak_ >= kMalformedSwitch && model_index_ + 1 < spec_.models.size()) {
+        if (std::exchange(switch_model_, false) && model_index_ + 1 < spec_.models.size()) {
             ++model_index_;
             malformed_streak_ = 0;
             reminders.push_back(std::format(
@@ -549,18 +570,30 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
                 kMalformedSwitch,
                 model()));
         }
-        apply_output_budget(outcomes);
         auto mail = collect_mail();
         reminders.insert(reminders.end(), mail.begin(), mail.end());
+        std::string joined;
+        for (const auto& r : reminders) {
+            joined += joined.empty() ? r : "\n" + r;
+        }
+        if (joined.size() > kReminderReserve) {
+            // Mail is never dropped: past its share of the step it is saved and pointed at.
+            auto saved = spill(std::format("{}-reminders", safe_name(spec_.name)), joined);
+            joined = saved ? std::format("<lol-reminder>{} bytes of reminders and mail saved: {} "
+                                         "— read it</lol-reminder>",
+                                         joined.size(),
+                                         saved->string())
+                           : std::format("<lol-reminder>{} bytes of reminders and mail could "
+                                         "not be shown or saved ({})</lol-reminder>",
+                                         joined.size(),
+                                         saved.error());
+        }
+        apply_output_budget(outcomes, joined.size());
 
         provider::Message results;
         results.role = provider::Role::tool;
         for (auto& o : outcomes) {
             results.parts.emplace_back(std::move(o.result));
-        }
-        std::string joined;
-        for (const auto& r : reminders) {
-            joined += joined.empty() ? r : "\n" + r;
         }
         if (!joined.empty()) {
             append_to_last_result(results, joined);

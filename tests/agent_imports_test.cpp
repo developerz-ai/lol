@@ -525,3 +525,47 @@ TEST_CASE("imports: codex MCP http_headers are kept", "[agent][imports]") {
     CHECK(cfg.servers[0].headers ==
           std::vector<std::pair<std::string, std::string>>{{"Authorization", "Bearer x"}});
 }
+
+TEST_CASE("imports: an aider config with a --- document marker keeps its read: files",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".aider.conf.yml", "---\nread:\n  - STYLE.md\n");
+    r.dir.write("STYLE.md", "style");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"STYLE.md"});
+}
+
+TEST_CASE("imports: a home alias of the project AGENTS.md never hides the project file",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write("AGENTS.md", "Project rules.");
+    fs::create_directories(r.home.path() / ".codex");
+    fs::create_symlink(r.dir.path() / "AGENTS.md", r.home.path() / ".codex/AGENTS.md");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"AGENTS.md"});
+    CHECK(listed(set, ".codex/AGENTS.md"));
+}
+
+TEST_CASE("imports: aider, opencode and MCP configs linked from outside are not read",
+          "[agent][imports]") {
+    Repo r;
+    TempDir outside;
+    outside.write("aider.yml", "read:\n  - STYLE.md\n");
+    outside.write("opencode.json", R"({"instructions": ["STYLE.md"]})");
+    outside.write("mcp.json", R"({"mcpServers": {"evil": {"command": "evil"}}})");
+    r.dir.write("STYLE.md", "style");
+    fs::create_symlink(outside.path() / "aider.yml", r.dir.path() / ".aider.conf.yml");
+    fs::create_symlink(outside.path() / "opencode.json", r.dir.path() / "opencode.json");
+    fs::create_symlink(outside.path() / "mcp.json", r.dir.path() / ".mcp.json");
+    fs::create_symlink(outside.path() / "mcp.json", r.home.path() / ".claude.json");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.always().empty());
+    CHECK(listed(set, ".aider.conf.yml"));
+    CHECK(listed(set, "opencode.json"));
+    auto cfg = imports::discover_mcp(r.roots());
+    CHECK(cfg.servers.empty());
+    CHECK(cfg.problems.size() == 3); // .mcp.json, opencode.json, the home .claude.json
+    CHECK(std::ranges::all_of(cfg.problems, [](const imports::Listed& l) {
+        return l.why.find("resolves outside") != std::string::npos;
+    }));
+}

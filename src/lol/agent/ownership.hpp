@@ -40,6 +40,8 @@ public:
     [[nodiscard]] const std::filesystem::path& root() const { return root_; }
 
 private:
+    // A claim's literal directory part, resolved through symlinked directories like relative().
+    [[nodiscard]] std::string resolve_claim(std::string_view glob) const;
     std::filesystem::path root_;
     mutable std::mutex mu_;
     std::map<std::string, std::vector<std::string>, std::less<>> claims_;

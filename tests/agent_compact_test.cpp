@@ -296,3 +296,44 @@ TEST_CASE("summary: a last message larger than the compact budget is cut, not se
     CHECK(text_of(req.messages.back()).find("SUMMARISE") != std::string::npos);
     CHECK(all_text(req.messages).find("cut to fit the compact model") != std::string::npos);
 }
+
+TEST_CASE("summary: a last tool result that alone overflows is sent as text, never orphaned",
+          "[agent][compact]") {
+    FakeProvider p;
+    p.push(say("summary"));
+    auto h = rounds(1, std::string(100'000, 't')); // start, call, huge result
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+            Compactor c(model, "cheap", "SUMMARISE", 4'000);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    for (const auto& m : p.requests().at(0).messages) {
+        CHECK_FALSE(is_tool_result_turn(m));
+        CHECK(m.role != Role::tool);
+    }
+}
+
+TEST_CASE("summary: a reply cut at max_tokens or failed never replaces the history",
+          "[agent][compact]") {
+    FakeProvider p;
+    auto cut = say("## Goal\nhalf");
+    cut.stop = lol::provider::StopReason::max_tokens;
+    p.push(cut);
+    auto h = rounds(3, "z");
+    const auto before = h;
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+            Compactor c(model, "cheap", "SUMMARISE", 0);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("cut at its output limit") != std::string::npos);
+    CHECK(h == before);
+}

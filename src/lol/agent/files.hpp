@@ -23,6 +23,31 @@ struct FileHead {
 [[nodiscard]] std::expected<FileHead, std::string> read_head(const std::filesystem::path& path,
                                                              std::size_t limit);
 
+// Why a contained read did not happen: no such regular file, it resolves outside the root, or
+// the OS failed. `message` names the path and the reason.
+struct ContainedError {
+    enum class Kind : std::uint8_t { missing, outside, io };
+    Kind kind = Kind::io;
+    std::string message;
+};
+
+// read_head for a file that must live under `root`: opened once (following symlinks), its real
+// path checked from the open descriptor, and read from that same descriptor, so a path swapped
+// after the check cannot leak anything from outside `root`.
+[[nodiscard]] std::expected<FileHead, ContainedError> read_head_inside(
+    const std::filesystem::path& root, const std::filesystem::path& rel, std::size_t limit);
+
+// A new private file `<root>/<rel_dir>/<stem>-<n>.txt` (n = the first free number from 1) holding
+// `text`. Every component of `rel_dir` is created or opened without following symlinks (a
+// symlinked one is an error naming it), and the file is created exclusively with mode 0600
+// relative to that directory, so nothing outside `root` can be written and no earlier file is
+// replaced. Returns the file's path.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+create_private_unique(const std::filesystem::path& root,
+                      const std::filesystem::path& rel_dir,
+                      std::string_view stem,
+                      std::string_view text);
+
 // Creates parent dirs, writes to a fresh temp file beside `path` (created exclusively, so a
 // planted name or symlink is never followed), renames over it. A replaced file keeps its mode;
 // a new one gets 0666 minus the umask (so a umask of 077 keeps spills private).

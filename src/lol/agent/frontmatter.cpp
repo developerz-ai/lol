@@ -59,8 +59,8 @@ std::string_view strip_comment(std::string_view s) {
     return trim(s);
 }
 
-// Splits at commas outside quotes and `{…}` groups: `"a,b", c` → {a,b ; c} and
-// `**/*.{ts,tsx}` stays one glob.
+// Splits at commas outside quotes, `{…}` groups and `[…]` classes: `"a,b", c` → {a,b ; c},
+// `**/*.{ts,tsx}` and `src/file[ab,].ts` stay one glob each.
 std::vector<std::string> split_commas(std::string_view raw) {
     std::vector<std::string> out;
     auto flush = [&](std::size_t from, std::size_t to) {
@@ -71,6 +71,7 @@ std::vector<std::string> split_commas(std::string_view raw) {
     };
     std::size_t start = 0;
     int depth = 0;
+    bool in_class = false;
     char quote = 0;
     for (std::size_t i = 0; i < raw.size(); ++i) {
         const char c = raw[i];
@@ -78,8 +79,12 @@ std::vector<std::string> split_commas(std::string_view raw) {
             if (c == quote) {
                 quote = 0;
             }
+        } else if (in_class) {
+            in_class = c != ']'; // a class ends at its `]`; nothing inside it splits
         } else if (c == '"' || c == '\'') {
             quote = c;
+        } else if (c == '[') {
+            in_class = true;
         } else if (c == '{') {
             ++depth;
         } else if (c == '}' && depth > 0) {

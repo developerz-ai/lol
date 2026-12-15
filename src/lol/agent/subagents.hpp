@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -103,8 +104,19 @@ private:
     };
 
     boost::asio::awaitable<Report> run_member(std::shared_ptr<Member> member, std::string brief);
-    // Dirty or untracked paths (git status) → content hash (0 = gone or unreadable).
-    boost::asio::awaitable<std::map<std::string, std::uint64_t, std::less<>>> tree_state();
+
+    // The checkout as the post-run audit sees it: its root, HEAD, and every dirty or untracked
+    // path (root-relative, git status -z) → content hash (0 = gone).
+    struct TreeState {
+        std::filesystem::path top;
+        std::string head;
+        std::map<std::string, std::uint64_t, std::less<>> files;
+    };
+
+    boost::asio::awaitable<TreeState> tree_state();
+    // Paths committed between two HEADs (git diff --name-only -z).
+    boost::asio::awaitable<std::vector<std::string>> committed_between(const TreeState& before,
+                                                                       const TreeState& after);
     // A name no member holds; the caller holds mu_ and inserts the member under the same lock.
     std::string unique_name_locked(std::string_view role, const std::vector<std::string>& files);
 

@@ -810,3 +810,109 @@ TEST_CASE("ownership: `./src/` and `src` are one claim", "[agent][loop]") {
     CHECK(second.error().find("held by worker:a") != std::string::npos);
     CHECK(own.check_write("worker:a", dir.path() / "src/a.cpp"));
 }
+
+TEST_CASE("loop: a failed reply's calls are never dispatched", "[agent][loop]") {
+    Rig rig;
+    int edits = 0;
+    rig.tools.add("edit", [&](const auto& c, const auto&) {
+        ++edits;
+        return ok(c, "ok");
+    });
+    auto bad = calls({call("e", "edit", {{"path", "a.cpp"}})});
+    bad.stop = lol::provider::StopReason::error;
+    rig.provider.push(bad);
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, rig);
+    });
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(edits == 0);
+}
+
+TEST_CASE("loop: a serial command that changes nothing does not reset repeats", "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: x"); }, true);
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    for (int i = 0; i < 7; ++i) {
+        rig.provider.push(calls({call(std::format("r{}", i), "read", {{"path", "a"}}),
+                                 call(std::format("b{}", i), "bash", {{"command", "true"}})}));
+    }
+    rig.provider.push(calls({call("r7", "read", {{"path", "a"}})}));
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, rig);
+    });
+    auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 9);
+    CHECK(last_text(reqs[8]).find("refused: this exact read call has run 8 times") !=
+          std::string::npos);
+}
+
+TEST_CASE("loop: a malformed streak that crosses the line mid-reply still switches",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "x"); }, true);
+    rig.provider.push(calls({call("m1", "nosuch", {}),
+                             call("m2", "nosuch", {}),
+                             call("m3", "nosuch", {}),
+                             call("r", "read", {{"path", "a"}})}));
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("go");
+        }(ex, rig);
+    });
+    auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(reqs[1].model == "model-b");
+}
+
+TEST_CASE("loop: mail and reminders count against the step cap", "[agent][loop]") {
+    Rig rig;
+    auto inbox = std::make_shared<Mailbox>();
+    const std::string full(std::size_t{60} * 1024, 'f');
+    rig.tools.add(
+        "read",
+        [&](const auto& c, const auto&) {
+            inbox->post(Mail{"worker", std::string(4000, 'm')});
+            return ok(c, full);
+        },
+        true);
+    rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
+    rig.provider.push(say("ok"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  std::shared_ptr<Mailbox> box,
+                  std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services(std::move(box)));
+            auto e = co_await agent.run("read");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, inbox, history);
+    });
+    std::size_t bytes = 0;
+    for (const auto* r : results_of(history[2])) {
+        bytes += r->content.size();
+    }
+    CHECK(bytes <= kStepOutputBudget);
+    CHECK(all_text(history).find(std::string(4000, 'm')) != std::string::npos); // mail kept
+}
+
+TEST_CASE("ownership: a symlinked directory is the same files as its target", "[agent][loop]") {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path() / "real");
+    std::filesystem::create_directory_symlink(dir.path() / "real", dir.path() / "alias");
+    Ownership own(dir.path());
+    REQUIRE(own.claim("worker:a", {"real/a.cpp"}));
+    CHECK_FALSE(own.claim("worker:b", {"alias/a.cpp"}));
+    CHECK_FALSE(own.check_write("worker:b", dir.path() / "alias/a.cpp"));
+    CHECK(own.check_write("worker:a", dir.path() / "alias/a.cpp"));
+}

@@ -102,20 +102,31 @@ std::vector<std::string_view> missing_report_sections(std::string_view report) {
 
 namespace {
 
-// Runs work done on the agent's behalf (evidence, the judge) bound to its Esc. An exception is
-// Esc when the agent says so; otherwise it is a failure, returned with its message.
+// Work done on the agent's behalf (evidence, the judge), bound to its Esc. It starts on the
+// agent's strand, where cancel() emits, so the check, the slot and the emit never race. An
+// exception is Esc when the agent says so; otherwise a failure, returned with its message.
 template <typename T>
 boost::asio::awaitable<std::expected<T, std::string>>
-on_behalf(std::shared_ptr<boost::asio::cancellation_signal> sig, boost::asio::awaitable<T> op) {
-    auto ex = co_await boost::asio::this_coro::executor;
+bound_on_strand(Agent& agent, boost::asio::awaitable<T> op) {
+    if (agent.cancelled()) {
+        co_return std::unexpected(std::string("cancelled"));
+    }
+    const auto sig = agent.signal();
     try {
         co_return co_await boost::asio::co_spawn(
-            ex,
+            agent.strand(),
             std::move(op),
             boost::asio::bind_cancellation_slot(sig->slot(), boost::asio::use_awaitable));
     } catch (const std::exception& e) {
         co_return std::unexpected(std::string(e.what()));
     }
+}
+
+template <typename T>
+boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
+                                                                boost::asio::awaitable<T> op) {
+    co_return co_await boost::asio::co_spawn(
+        agent.strand(), bound_on_strand(agent, std::move(op)), boost::asio::use_awaitable);
 }
 
 } // namespace
@@ -171,7 +182,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         auto pins = goal.pins();
         // Esc during evidence or judging aborts them and ends the drive; a late verdict is dropped.
         auto collected = co_await on_behalf(
-            agent.signal(), judging->evidence.collect(end.text, judging->commands, pins.goal));
+            agent, judging->evidence.collect(end.text, judging->commands, pins.goal));
         if (agent.cancelled()) {
             result.status = RunResult::Status::cancelled;
             co_return result;
@@ -186,7 +197,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         for (int attempt = 0; attempt < 2 && !verdict && !agent.cancelled(); ++attempt) {
             // One retry: a judge that answered prose instead of JSON usually complies next time.
             auto judged = co_await on_behalf(
-                agent.signal(), judging->judge.judge(pins.goal, pins.done_when, evidence));
+                agent, judging->judge.judge(pins.goal, pins.done_when, evidence));
             if (judged) {
                 verdict = std::move(*judged);
             } else {

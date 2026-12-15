@@ -732,3 +732,26 @@ TEST_CASE("task: the audit reads raw pathnames and never opens what a symlink po
     CHECK(out.result.content.find("a\tb.txt") != std::string::npos);
     CHECK(out.result.content.find("link") == std::string::npos); // unchanged: not reported
 }
+
+TEST_CASE("task: the audit sees a commit, and a rename flagged in the worktree column",
+          "[agent][subagents]") {
+    Hive_ h;
+    h.shell.on("git rev-parse --verify", 0, "aaa\n");
+    h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            // What the run leaves behind: a commit of README.md and an unstaged rename a → dst.
+            h.shell.on("git rev-parse --verify", 0, "bbb\n");
+            h.shell.on("git diff --name-only -z aaa bbb", 0, porcelain_z({"README.md"}));
+            h.shell.on("git status --porcelain", 0, porcelain_z({" R dst.txt", "a"}));
+            return calls(
+                {call("b", "bash", {{"command", "git commit -am x && git mv a dst.txt"}})});
+        }
+        return say("done");
+    });
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive,
+                                {{"prompt", "x"}, {"files_owned", boost::json::array{"dst.txt"}}});
+    });
+    CHECK(out.result.content.find("set while it ran (by a command, or by another agent): "
+                                  "README.md, a") != std::string::npos);
+}

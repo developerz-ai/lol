@@ -65,15 +65,38 @@ std::string normalize_claim(std::string_view glob) {
 } // namespace
 
 std::string Ownership::relative(const std::filesystem::path& path) const {
-    auto abs = path.is_absolute() ? path.lexically_normal() : (root_ / path).lexically_normal();
-    return abs.lexically_relative(root_).generic_string();
+    // Through symlinked directories to the real path, so `alias/a.cpp` and `real/a.cpp` are one
+    // file to every claim and check (the root itself resolved the same way).
+    auto abs = path.is_absolute() ? path : root_ / path;
+    std::error_code ec;
+    std::error_code root_ec;
+    auto real = std::filesystem::weakly_canonical(abs, ec);
+    auto root = std::filesystem::weakly_canonical(root_, root_ec);
+    if (ec || root_ec) {
+        return abs.lexically_normal().lexically_relative(root_.lexically_normal()).generic_string();
+    }
+    return real.lexically_relative(root).generic_string();
+}
+
+std::string Ownership::resolve_claim(std::string_view glob) const {
+    // The literal directory part goes through relative() too; the wildcard rest stays as is.
+    auto prefix = literal_prefix(glob);
+    if (prefix.empty()) {
+        return std::string(glob);
+    }
+    auto rest = glob.substr(prefix.size());
+    auto real = relative(std::filesystem::path(std::string(prefix)));
+    if (real.empty() || real == "." || real.starts_with("..")) {
+        return std::string(glob); // outside the root: kept literal, and so matches nothing there
+    }
+    return real + std::string(rest);
 }
 
 std::expected<void, std::string> Ownership::claim(std::string agent,
                                                   std::vector<std::string> globs) {
     // One spelling per set: `./src/`, `src/` and `src` are compared and stored as `src`.
     for (auto& g : globs) {
-        g = normalize_claim(g);
+        g = resolve_claim(normalize_claim(g));
     }
     std::scoped_lock lock(mu_);
     for (const auto& [holder, held] : claims_) {

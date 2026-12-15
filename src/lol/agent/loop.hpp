@@ -57,10 +57,11 @@ struct Services {
 };
 
 inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
-inline constexpr std::size_t kSpillPreview = 2048;  // inline head of a spilled result
-inline constexpr std::size_t kSpillNoticeMax = 512; // room kept for one spill notice
-inline constexpr int kLoopNote = 3;                 // the 3rd identical call gets a reminder
-inline constexpr int kLoopRefuse = 8;               // the 8th is refused
+inline constexpr std::size_t kSpillPreview = 2048;    // inline head of a spilled result
+inline constexpr std::size_t kSpillNoticeMax = 512;   // room kept for one spill notice
+inline constexpr std::size_t kReminderReserve = 8192; // reminders and mail shown with a step
+inline constexpr int kLoopNote = 3;                   // the 3rd identical call gets a reminder
+inline constexpr int kLoopRefuse = 8;                 // the 8th is refused
 inline constexpr int kMalformedSwitch = 3;
 inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut at max_tokens
 
@@ -132,6 +133,7 @@ public:
 
 private:
     boost::asio::awaitable<std::expected<void, std::string>> maybe_compact(bool force);
+    boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>
     run_calls(const std::vector<const provider::ToolCall*>& calls);
     boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call);
@@ -139,7 +141,9 @@ private:
     void after_call(const provider::ToolCall& call,
                     const CallOutcome& outcome,
                     std::vector<std::string>& reminders);
-    void apply_output_budget(std::vector<CallOutcome>& outcomes);
+    void apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved);
+    std::expected<std::filesystem::path, std::string> spill(std::string_view stem,
+                                                            std::string_view text);
     std::vector<std::string> collect_mail();
 
     boost::asio::strand<boost::asio::any_io_executor> strand_;
@@ -150,11 +154,11 @@ private:
     provider::Usage usage_;
     std::size_t model_index_ = 0;
     int malformed_streak_ = 0;
+    bool switch_model_ = false;            // the streak crossed kMalformedSwitch in this reply
     std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
     mutable std::mutex cancel_mu_;
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
-    std::size_t spills_ = 0;   // spill files written: part of each name, so names never collide
     int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive
     int truncated_streak_ = 0; // text replies cut at max_tokens in a row
     std::atomic<bool> cancelled_{false};

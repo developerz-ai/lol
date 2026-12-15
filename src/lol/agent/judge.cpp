@@ -19,9 +19,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// git's empty tree: the diff baseline of a repo that had no commit when the run started.
-constexpr std::string_view kEmptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
 // A recorded command on one ledger line: line breaks and tabs shown escaped.
 std::string one_line(std::string_view command) {
     std::string out;
@@ -94,17 +91,17 @@ bool is_verdict_object(const boost::json::value& v) {
 } // namespace
 
 std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
-    // Prose around the JSON may hold braces of its own. A `{` that starts one complete JSON value
-    // is consumed as a unit (an object nested in it is never a verdict); one that does not is
-    // prose. The first top-level verdict object wins.
+    // Prose around the JSON may hold braces of its own. A `{` or `[` that starts one complete JSON
+    // value is consumed as a unit (an object nested in an object or array is never a verdict);
+    // one that does not is prose. The first top-level verdict object wins.
     std::optional<boost::json::value> found;
     bool any_json = false;
-    for (auto open = text.find('{'); open != std::string_view::npos && !found;) {
+    for (auto open = text.find_first_of("{["); open != std::string_view::npos && !found;) {
         boost::json::stream_parser p;
         boost::system::error_code ec;
         const auto used = p.write_some(text.data() + open, text.size() - open, ec);
         if (ec || !p.done()) {
-            open = text.find('{', open + 1);
+            open = text.find_first_of("{[", open + 1);
             continue;
         }
         auto value = p.release();
@@ -112,7 +109,7 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         if (is_verdict_object(value)) {
             found = std::move(value);
         }
-        open = text.find('{', open + used);
+        open = text.find_first_of("{[", open + used);
     }
     if (!found) {
         if (!any_json) {
@@ -146,7 +143,18 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
 
 void CommandLog::record(CommandRecord record) {
     std::scoped_lock lock(mu_);
+    record.epoch = epoch_;
     records_.push_back(std::move(record));
+}
+
+void CommandLog::note_change() {
+    std::scoped_lock lock(mu_);
+    ++epoch_;
+}
+
+std::uint64_t CommandLog::epoch() const {
+    std::scoped_lock lock(mu_);
+    return epoch_;
 }
 
 std::vector<CommandRecord> CommandLog::last(std::size_t n) const {
@@ -176,15 +184,30 @@ std::optional<int> bash_exit_code(std::string_view result) {
 // ---- evidence --------------------------------------------------------------------------------
 
 std::string Evidence::render() const {
-    std::string out = "Final message:\n";
-    out += final_text.empty() ? "(empty)" : final_text;
+    // The agent's own words, quoted line by line: a heading or a ledger-like row in them can
+    // never pass for one of the sections below.
+    std::string out = "Final message (quoted; claims in it are not evidence):\n";
+    if (final_text.empty()) {
+        out += "> (empty)";
+    }
+    for (std::string_view rest = final_text; !rest.empty();) {
+        auto line = rest.substr(0, rest.find('\n'));
+        rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+        out += "> ";
+        out += line;
+        out += rest.empty() ? "" : "\n";
+    }
     out += "\n\nCommands run this session (cmd → exit code, last 40):\n";
     if (commands.empty()) {
         out += "(none: no command was run in this session)\n";
     }
     for (const auto& c : commands) {
         // One line per record: a multi-line command (a heredoc) cannot fake a row of its own.
-        out += std::format("- [{}] {} → exit {}\n", c.agent, one_line(c.command), c.exit_code);
+        out += std::format("- [{}] {} → exit {}{}\n",
+                           c.agent,
+                           one_line(c.command),
+                           c.exit_code,
+                           c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
     }
     out += "\nDiff vs the run's start commit:\n";
     out += diff_stat.empty() ? "(no changes)\n" : diff_stat + "\n";
@@ -197,13 +220,15 @@ std::string Evidence::render() const {
 
 std::uint64_t Evidence::fingerprint() const {
     auto h = fnv1a(diff_stat);
+    h = fnv1a(std::to_string(diff_hash), h);
     h = fnv1a(pr_states, h);
     h = fnv1a(status_yml, h);
     // The set of outcomes, not their order: re-running the same failing checks in turn is no
     // new evidence.
     std::set<std::string> outcomes;
     for (const auto& c : commands) {
-        outcomes.insert(std::format("{}\x1f{}\x1f{}", c.agent, c.command, c.exit_code));
+        outcomes.insert(
+            std::format("{}\x1f{}\x1f{}\x1f{}", c.agent, c.command, c.exit_code, c.epoch));
     }
     for (const auto& o : outcomes) {
         h = fnv1a(o, h);
@@ -245,8 +270,13 @@ boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell
     }
     // No HEAD yet: inside a repo the baseline is the empty tree, so commits made during the run
     // still show as changes; outside one there is no baseline.
-    auto repo = co_await shell.run("git rev-parse --git-dir", std::move(cwd));
-    co_return repo && repo->exit_code == 0 ? std::string(kEmptyTree) : std::string{};
+    auto repo = co_await shell.run("git rev-parse --git-dir", cwd);
+    if (!repo || repo->exit_code != 0) {
+        co_return std::string{};
+    }
+    // The empty tree's id depends on the repo's object format (SHA-1 or SHA-256): ask git.
+    auto empty = co_await shell.run("git hash-object -t tree /dev/null", std::move(cwd));
+    co_return empty && empty->exit_code == 0 ? std::string(trim(empty->output)) : std::string{};
 }
 
 // GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
@@ -273,6 +303,13 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     auto diff_cmd = start_commit_.empty() ? std::string("git diff --stat")
                                           : std::format("git diff --stat {}", start_commit_);
     auto diff = co_await shell_.run(diff_cmd, cwd_);
+    // The content of the change, hashed: a different fix of the same line is a new attempt even
+    // when its stat reads the same.
+    auto full = co_await shell_.run(
+        start_commit_.empty() ? std::string("git diff") : std::format("git diff {}", start_commit_),
+        cwd_);
+    ev.diff_hash = full && full->exit_code == 0 ? fnv1a(full->output) : 0;
+    ev.epoch = log.epoch();
     auto untracked = co_await shell_.run("git status --porcelain --untracked-files=all", cwd_);
     if (diff && diff->exit_code == 0) {
         ev.diff_stat = std::string(trim(diff->output));

@@ -269,3 +269,46 @@ TEST_CASE("expand: an @ include that resolves outside the repo is not read", "[a
     auto inside = expand(md("c", "See @README.md"), "", sh, root);
     CHECK(inside == "See <file path=\"README.md\">\nhi\n</file>");
 }
+
+TEST_CASE("expand: a failing span names the span as written, never the bound arguments",
+          "[agent][commands]") {
+    FakeShell sh;
+    sh.fail("set --", "spawn failed for set -- 'hunter2' '' ...");
+    TempDir d;
+    auto r = expand(md("ship", "!`deploy $1`"), "hunter2", sh, d.path());
+    REQUIRE_FALSE(r);
+    CHECK(r.error().starts_with("ship: `deploy $1` could not run: "));
+    CHECK(r.error().find("hunter2") == std::string::npos);
+}
+
+TEST_CASE("expand: a placeholder inside $(…) or ${…} in a span is refused, not guessed",
+          "[agent][commands]") {
+    FakeShell sh;
+    TempDir d;
+    auto sub =
+        expand(md("p", "!`printf '%s' \"$(printf '[%s]' $1)\"`"), "\"two words\"", sh, d.path());
+    REQUIRE_FALSE(sub);
+    CHECK(sub.error().find("a placeholder inside $(…), ${…} or `…`") != std::string::npos);
+    auto param = expand(md("p", "!`echo ${X:-$1}`"), "a", sh, d.path());
+    CHECK_FALSE(param);
+    CHECK(sh.commands().empty()); // nothing ran
+}
+
+TEST_CASE("expand: a gemini span honours shell quoting around braces", "[agent][commands]") {
+    RealShell sh;
+    TempDir d;
+    imports::CommandDef g;
+    g.name = "g";
+    g.syntax = imports::CommandDef::Syntax::gemini_toml;
+    g.body = "Got: !{printf '%s' '}'} done";
+    auto out = expand(g, "", sh, d.path());
+    CHECK(out == "Got: } done");
+}
+
+TEST_CASE("expand: an @ref to a file an earlier span creates is included", "[agent][commands]") {
+    RealShell sh;
+    TempDir d;
+    auto out = expand(
+        md("r", "!`printf 'ok' > report.txt` See @report.txt and @absent.txt"), "", sh, d.path());
+    CHECK(out == " See <file path=\"report.txt\">\nok\n</file> and @absent.txt");
+}
