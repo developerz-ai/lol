@@ -235,6 +235,47 @@ TEST_CASE("client: a non-GET is never redirected to another origin", "[net][clie
     CHECK(target.requests().empty());
 }
 
+TEST_CASE("client: a GET with a body is never redirected to another origin", "[net][client]") {
+    FakeServer target([](const Received&) { return ok("moved"); });
+    const FakeServer server([&](const Received&) {
+        return Script{
+            Send{http_response(307, "", std::format("Location: {}\r\n", target.url("/x")))}};
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url(), .body = "private"}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::redirect_refused);
+    CHECK(target.requests().empty());
+}
+
+TEST_CASE("client: an error never repeats the request's query", "[net][client]") {
+    const FakeServer server([](const Received&) { return Script{Close{}}; });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url("/v1/models?key=secret")}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::closed);
+    CHECK(res.error().message.find("/v1/models") != std::string::npos);
+    CHECK(res.error().message.find("secret") == std::string::npos);
+}
+
+TEST_CASE("client: a peer looping on 1xx heads is a protocol error", "[net][client]") {
+    const FakeServer server([](const Received&) {
+        Script script;
+        for (int i = 0; i < 9; ++i) {
+            script.emplace_back(Send{"HTTP/1.1 103 Early Hints\r\n\r\n"});
+        }
+        script.emplace_back(Send{http_response(200, "late")});
+        return script;
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::protocol);
+}
+
 TEST_CASE("client: a proxy refusing CONNECT is Code::proxy", "[net][client][proxy]") {
     const FakeProxy proxy(407);
     const auto ca = TestCa::generate();
@@ -391,6 +432,78 @@ TEST_CASE("client: a POST the pooled connection drops is never sent twice", "[ne
     CHECK(server.requests().size() == 2);
 }
 
+TEST_CASE("client: a PUT answered only by a 1xx before the close is not replayed",
+          "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    const FakeServer server([&](const Received&) {
+        if (++seen == 2) {
+            return Script{Send{"HTTP/1.1 103 Early Hints\r\n\r\n"}, Close{}};
+        }
+        return ok("fresh");
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto put = run(ioc, client.request({.method = Method::put, .url = server.url(), .body = "$"}));
+    REQUIRE_FALSE(put.has_value());
+    CHECK(put.error().code == Code::closed);
+    CHECK(server.requests().size() == 2);
+}
+
+TEST_CASE("client: a 101 connection never goes back to the pool", "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    const FakeServer server([&](const Received&) {
+        if (++seen == 1) {
+            return Script{Send{"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                               "Upgrade: x\r\n\r\n"}};
+        }
+        return ok("http");
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto upgraded = run(ioc, client.request({.url = server.url()}));
+    REQUIRE(upgraded.has_value());
+    CHECK(upgraded->status == 101);
+    auto next = run(ioc, client.request({.url = server.url()}));
+    REQUIRE(next.has_value());
+    CHECK(next->body == "http");
+    CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: a client may outlive the io_context of its pooled sockets",
+          "[net][client][pool]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    HttpsClient client;
+    {
+        asio::io_context first;
+        REQUIRE(run(first, client.request({.url = server.url()})).has_value());
+    } // its pooled socket is closed by the context's shutdown, not later through dead services
+    asio::io_context second;
+    REQUIRE(run(second, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().connects == 2);
+    CHECK(client.stats().reused == 0);
+}
+
+TEST_CASE("client: concurrent lookups of one host share one getaddrinfo",
+          "[net][client][concurrency]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    asio::io_context ioc;
+    HttpsClient client;
+    std::atomic<int> done{0};
+    for (int i = 0; i < 8; ++i) {
+        asio::co_spawn(ioc,
+                       client.request({.url = server.url("/", "localhost")}),
+                       [&](std::exception_ptr e, auto res) {
+                           REQUIRE_FALSE(e);
+                           CHECK(res.has_value());
+                           ++done;
+                       });
+    }
+    ioc.run();
+    CHECK(done == 8);
+    CHECK(client.stats().dns_lookups == 1);
+}
+
 TEST_CASE("client: bytes past a response are never pooled", "[net][client][pool]") {
     std::atomic<int> seen{0};
     const FakeServer server([&](const Received&) {
@@ -424,7 +537,7 @@ TEST_CASE("client: interim 1xx responses are skipped", "[net][client]") {
 TEST_CASE("client: a slow but steady response head is not an idle timeout", "[net][client]") {
     const FakeServer server([](const Received&) {
         Script script{Send{"HTTP/1.1 200 X\r\nContent-Length: 2\r\n"}};
-        for (int i = 0; i < 6; ++i) { // 300 ms of head, never 100 ms without a byte
+        for (int i = 0; i < 12; ++i) { // 600 ms of head, never 250 ms without a byte
             script.emplace_back(Pause{50ms});
             script.emplace_back(Send{std::format("X-Slow-{}: y\r\n", i)});
         }
@@ -433,7 +546,24 @@ TEST_CASE("client: a slow but steady response head is not an idle timeout", "[ne
     });
     asio::io_context ioc;
     HttpsClient client;
-    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 100ms}));
+    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 250ms}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "ok");
+}
+
+TEST_CASE("client: a slow but steady chunk header is not an idle timeout", "[net][client]") {
+    const FakeServer server([](const Received&) {
+        Script script{Send{chunked_head(200, "text/plain")}};
+        for (const char c : std::string_view("000000000002\r\n")) { // 700 ms of framing
+            script.emplace_back(Pause{50ms});
+            script.emplace_back(Send{std::string(1, c)});
+        }
+        script.emplace_back(Send{"ok\r\n" + chunk({})});
+        return script;
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 250ms}));
     REQUIRE(res.has_value());
     CHECK(res->body == "ok");
 }
