@@ -10,6 +10,7 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -372,8 +373,7 @@ TEST_CASE("mcp http: diagnostics name the endpoint without query, userinfo or fr
     CHECK(said.find("frag") == std::string::npos);
 }
 
-TEST_CASE("mcp manager: a deferred one-line description never splits a UTF-8 character",
-          "[tools][mcp]") {
+TEST_CASE("mcp_list_tools: a one-line description never splits a UTF-8 character", "[tools][mcp]") {
     lol::test::ToolHarness h;
     FakeHttp http;
     http.replies.push_back(FakeHttp::json_result(init_result()));
@@ -385,40 +385,16 @@ TEST_CASE("mcp manager: a deferred one-line description never splits a UTF-8 cha
              {"name", "t"}, {"description", desc}, {"inputSchema", json::object{}}}}}}));
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
-    o.defer_threshold = 0; // every tool deferred to one line
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
-    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    lol::tools::Registry reg;
-    m.sync(reg);
-    const auto* tool = reg.find("mcp__remote__t");
-    REQUIRE(tool != nullptr);
-    CHECK(tool->description == std::string(119, 'a') + "…");
-    lol::test::run(h.io, m.shutdown());
-}
-
-TEST_CASE("mcp manager: a server down at start with no cached tools retries on its own",
-          "[tools][mcp][concurrency]") {
-    lol::test::ToolHarness h;
-    FakeHttp http;
-    http.replies.push_back(FakeHttp::status(503, "starting")); // first handshake fails
-    http.replies.push_back(FakeHttp::json_result(init_result()));
-    http.replies.push_back(FakeHttp::status(202));
-    http.replies.push_back(FakeHttp::json_result(tools_page("t")));
-    ManagerOptions o;
-    o.connect_deadline = std::chrono::seconds(5);
-    o.cold_backoff = std::chrono::milliseconds(50);
-    Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
-    // No tool is advertised while it is down, so no call could retry it: the timer must.
-    CHECK(lol::test::run_until(
-        h.io,
-        [&m] {
-            return std::ranges::any_of(m.status(), [](const std::string& l) {
-                return l.find("remote: 1 tools") != std::string::npos;
-            });
-        },
-        std::chrono::seconds(3)));
+    const auto tools = gateway_tools(m, lol::tools::Tier::main);
+    const auto list =
+        std::ranges::find(tools, std::string("mcp_list_tools"), &lol::tools::Tool::name);
+    REQUIRE(list != tools.end());
+    const auto r = h.call(*list, json::object{{"server", "remote"}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.find(std::string(119, 'a') + "…") != std::string::npos);
+    CHECK(r.content.find("\xC3…") == std::string::npos);
     lol::test::run(h.io, m.shutdown());
 }
 

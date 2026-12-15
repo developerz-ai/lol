@@ -141,7 +141,11 @@ std::string first_sentence(std::string_view text) {
         line = line.substr(0, dot + 1);
     }
     if (line.size() > kOneLine) {
-        return std::string(line.substr(0, kOneLine)) + "…";
+        auto cut = kOneLine; // never inside a UTF-8 character
+        while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0U) == 0x80U) {
+            --cut;
+        }
+        return std::string(line.substr(0, cut)) + "…";
     }
     return std::string(line);
 }
