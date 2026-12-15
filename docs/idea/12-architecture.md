@@ -69,7 +69,7 @@ Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, 
 | `bin/test [ctest args]` | the inner loop: debug build, `ctest -LE "slow\|e2e"`, a ccache hit line; `bin/test -R embed` for one area |
 | `bin/check` | the gate, CI runs exactly it: public-tree scan, clang-format, ASan+UBSan+LSan build with `-Werror` + every test, clang-tidy, TSan build + `ctest -L concurrency` |
 | `bin/check <paths>` | the scoped fast gate: public-tree scan, format + clang-tidy on those files, debug build, the tests of the touched modules (ctest label `<module>`); exit 79 |
-| `bin/tidy [--all] [files]` | clang-tidy via `run-clang-tidy`: changed files on a branch/PR, all on main (`clang-analyzer-*` is the static analyzer) |
+| `bin/tidy [--all] [files]` | clang-tidy, one process per file in parallel: changed files on a branch/PR, all on main (`clang-analyzer-*` is the static analyzer) |
 | `bin/mem valgrind\|heaptrack [spec]` | memcheck (definite leaks fail) or a heap profile, of the tests or (`--lol`) of lol |
 | `bin/check-public-tree [--self-test]` | fails on a home path, private host/repo, email, key or token, or third-party source/archives in a tracked file |
 

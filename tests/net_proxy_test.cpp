@@ -108,6 +108,9 @@ TEST_CASE("proxy: NO_PROXY matching", "[net][proxy]") {
              Case{"[::1]", "::1", 80, true},
              Case{"[::1]:80", "::1", 80, true},
              Case{"[::1]:81", "::1", 80, false},
+             Case{"[0:0:0:0:0:0:0:1]", "::1", 80, true}, // compared as addresses, not text
+             Case{"0:0::1", "::1", 80, true},
+             Case{"::2", "::1", 80, false},
              Case{"localhost", "localhost", 80, true},
          }) {
         INFO(c.no_proxy << " vs " << c.host << ":" << c.port);
@@ -143,6 +146,13 @@ TEST_CASE("ca: probe order for a static OpenSSL", "[net][ca]") {
                   probe) == CaSource{.kind = CaSource::Kind::dir, .path = "/env.d"});
         CHECK(lol::net::find_ca_bundle("", env_of({{"SSL_CERT_DIR", "/gone.d"}}), probe) ==
               CaSource{.kind = CaSource::Kind::file, .path = "/etc/ssl/cert.pem"});
+    }
+    SECTION("SSL_CERT_DIR is a ':'-separated list; the directories that exist are kept") {
+        files = {"/etc/ssl/cert.pem"};
+        dirs = {"/etc/ssl/certs", "/opt/corp/ca"};
+        CHECK(lol::net::find_ca_bundle(
+                  "", env_of({{"SSL_CERT_DIR", "/etc/ssl/certs:/gone.d::/opt/corp/ca"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::dir, .path = "/etc/ssl/certs:/opt/corp/ca"});
     }
     SECTION("distro bundles in order: Debian before Fedora before Alpine") {
         files = {"/etc/ssl/cert.pem",

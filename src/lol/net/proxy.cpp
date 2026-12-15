@@ -1,5 +1,8 @@
 #include "lol/net/proxy.hpp"
 
+#include <boost/asio/ip/address.hpp>
+#include <boost/system/error_code.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -37,6 +40,20 @@ bool host_matches(std::string_view pattern, std::string_view host) {
     }
     return host.size() > pattern.size() && host[host.size() - pattern.size() - 1] == '.' &&
            iequals(host.substr(host.size() - pattern.size()), pattern);
+}
+
+// Compares IP literals by value: "[0:0:0:0:0:0:0:1]" and "::1" are one address.
+bool same_address(std::string_view entry, std::string_view host) {
+    if (entry.starts_with('[') && entry.ends_with(']')) {
+        entry = entry.substr(1, entry.size() - 2);
+    }
+    boost::system::error_code ec;
+    const auto a = boost::asio::ip::make_address(entry, ec);
+    if (ec) {
+        return false;
+    }
+    const auto b = boost::asio::ip::make_address(host, ec);
+    return !ec && a == b;
 }
 
 // "host", "host:port", "v6", "[v6]" or "[v6]:port" → host and port (0 = any).
@@ -92,10 +109,7 @@ bool no_proxy_matches(std::string_view no_proxy, std::string_view host, std::uin
         }
         entry = split->first;
         if (is_ip_literal(host)) {
-            if (entry.starts_with('[') && entry.ends_with(']')) {
-                entry = entry.substr(1, entry.size() - 2);
-            }
-            if (entry == host) {
+            if (same_address(entry, host)) {
                 return true;
             }
             continue;

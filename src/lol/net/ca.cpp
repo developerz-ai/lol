@@ -2,6 +2,7 @@
 
 #include <array>
 #include <filesystem>
+#include <ranges>
 #include <string_view>
 #include <system_error>
 
@@ -30,9 +31,17 @@ find_ca_bundle(const std::string& configured, const EnvLookup& env, const PathPr
             return CaSource{.kind = CaSource::Kind::file, .path = file};
         }
     }
-    if (const char* dir = env("SSL_CERT_DIR"); dir != nullptr && *dir != '\0') {
-        if (exists(dir, true)) {
-            return CaSource{.kind = CaSource::Kind::dir, .path = dir};
+    if (const char* dirs = env("SSL_CERT_DIR"); dirs != nullptr && *dirs != '\0') {
+        // A ':'-separated list, as OpenSSL reads it: keep every directory that exists.
+        std::string found;
+        for (const auto part : std::views::split(std::string_view(dirs), ':')) {
+            std::string dir(part.begin(), part.end());
+            if (!dir.empty() && exists(dir, true)) {
+                found += found.empty() ? dir : ":" + dir;
+            }
+        }
+        if (!found.empty()) {
+            return CaSource{.kind = CaSource::Kind::dir, .path = std::move(found)};
         }
     }
     for (const std::string_view bundle : kBundles) {

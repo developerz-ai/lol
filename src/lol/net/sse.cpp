@@ -8,6 +8,7 @@ namespace lol::net {
 namespace {
 
 constexpr std::string_view kDefaultEvent = "message";
+constexpr std::string_view kBom = "\xEF\xBB\xBF"; // UTF-8 byte order mark
 
 Error too_large(std::size_t limit) {
     return make_error(Code::too_large, std::format("server-sent event exceeds {} bytes", limit));
@@ -27,13 +28,33 @@ void SseParser::feed(std::string_view chunk) {
     pos_ = 0;
 }
 
-bool SseParser::over_limit(std::size_t extra) const noexcept {
-    return line_.size() + data_.size() + data_view_.size() + extra > max_event_;
+bool SseParser::over_limit(std::size_t line) const noexcept {
+    // The same sum whether a line arrives whole or split: the line so far, the event's data
+    // so far, and the '\n' a further data line would add.
+    const std::size_t data = data_in_buffer_ ? data_.size() : data_view_.size();
+    return line + data + (data_lines_ > 0 ? 1 : 0) > max_event_;
+}
+
+bool SseParser::skip_bom() {
+    while (bom_seen_ < kBom.size() && pos_ < in_.size() && in_[pos_] == kBom[bom_seen_]) {
+        ++pos_;
+        ++bom_seen_;
+    }
+    if (bom_seen_ == kBom.size()) {
+        bom_done_ = true;
+    } else if (pos_ < in_.size()) {
+        bom_done_ = true;
+        line_.append(kBom.substr(0, bom_seen_)); // a false start: those bytes are text
+    }
+    return bom_done_;
 }
 
 std::expected<std::optional<SseEvent>, Error> SseParser::next() {
     if (reset_pending_) {
         reset_event();
+    }
+    if (!bom_done_ && !skip_bom()) {
+        return std::nullopt; // the chunk ended inside a possible BOM
     }
     while (pos_ < in_.size()) {
         if (skip_lf_) {
@@ -48,7 +69,7 @@ std::expected<std::optional<SseEvent>, Error> SseParser::next() {
         const char* eol = std::find_if(begin, end, [](char c) { return c == '\n' || c == '\r'; });
         const auto segment = std::string_view(begin, static_cast<std::size_t>(eol - begin));
         if (eol == end) {
-            if (over_limit(segment.size())) {
+            if (over_limit(line_.size() + segment.size())) {
                 return std::unexpected(too_large(max_event_));
             }
             line_.append(segment);
@@ -65,13 +86,13 @@ std::expected<std::optional<SseEvent>, Error> SseParser::next() {
                 skip_lf_ = true;
             }
         }
+        if (over_limit(line_.size() + segment.size())) {
+            return std::unexpected(too_large(max_event_));
+        }
         std::optional<SseEvent> event;
         if (line_.empty()) {
             event = process_line(segment, true);
         } else {
-            if (over_limit(segment.size())) {
-                return std::unexpected(too_large(max_event_));
-            }
             line_.append(segment);
             event = process_line(line_, false);
             line_.clear();
@@ -92,6 +113,10 @@ std::expected<std::optional<SseEvent>, Error> SseParser::finish() {
     in_ = {};
     pos_ = 0;
     skip_lf_ = false;
+    if (!bom_done_) {
+        bom_done_ = true;
+        line_.append(kBom.substr(0, bom_seen_)); // the stream ended inside a BOM prefix
+    }
     if (!line_.empty()) {
         // process_line copies what it keeps, so line_ may be cleared afterwards.
         auto event = process_line(line_, false);

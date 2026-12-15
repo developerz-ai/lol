@@ -359,6 +359,96 @@ TEST_CASE("client: a pooled connection the server closed is replaced", "[net][cl
     CHECK(client.stats().connects == 2);
 }
 
+TEST_CASE("client: a GET the pooled connection drops unanswered is retried once",
+          "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    const FakeServer server([&](const Received&) {
+        // The second request arrives on the pooled connection: close it unanswered.
+        return ++seen == 2 ? Script{Close{}} : ok("fresh");
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto second = run(ioc, client.request({.url = server.url()}));
+    REQUIRE(second.has_value());
+    CHECK(second->body == "fresh");
+    CHECK(server.requests().size() == 3);
+    CHECK(client.stats().reused == 1);
+    CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: a POST the pooled connection drops is never sent twice", "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    const FakeServer server(
+        [&](const Received&) { return ++seen == 2 ? Script{Close{}} : ok("fresh"); });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto post =
+        run(ioc, client.request({.method = Method::post, .url = server.url(), .body = "$"}));
+    REQUIRE_FALSE(post.has_value());
+    CHECK(post.error().code == Code::closed);
+    CHECK(server.requests().size() == 2);
+}
+
+TEST_CASE("client: bytes past a response are never pooled", "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    const FakeServer server([&](const Received&) {
+        if (++seen == 1) {
+            return Script{Send{http_response(200, "a") + http_response(200, "stale")}};
+        }
+        return ok("b");
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto second = run(ioc, client.request({.url = server.url()}));
+    REQUIRE(second.has_value());
+    CHECK(second->body == "b");
+    CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: interim 1xx responses are skipped", "[net][client]") {
+    const FakeServer server([](const Received&) {
+        return Script{Send{"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n"},
+                      Send{http_response(200, "final")}};
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url()}));
+    REQUIRE(res.has_value());
+    CHECK(res->status == 200);
+    CHECK(res->body == "final");
+}
+
+TEST_CASE("client: a slow but steady response head is not an idle timeout", "[net][client]") {
+    const FakeServer server([](const Received&) {
+        Script script{Send{"HTTP/1.1 200 X\r\nContent-Length: 2\r\n"}};
+        for (int i = 0; i < 6; ++i) { // 300 ms of head, never 100 ms without a byte
+            script.emplace_back(Pause{50ms});
+            script.emplace_back(Send{std::format("X-Slow-{}: y\r\n", i)});
+        }
+        script.emplace_back(Send{"\r\nok"});
+        return script;
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 100ms}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "ok");
+}
+
+TEST_CASE("client: a Proxy-Authorization header never reaches the origin", "[net][client][proxy]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc,
+                client.request({.url = server.url(),
+                                .headers = {{.name = "Proxy-Authorization", .value = "Basic x"}}}))
+                .has_value());
+    CHECK(server.requests().at(0).header("Proxy-Authorization") == std::nullopt);
+}
+
 TEST_CASE("client: Connection: close is honoured", "[net][client][pool]") {
     const FakeServer server([](const Received&) { return ok("x", "Connection: close\r\n"); });
     asio::io_context ioc;
@@ -402,14 +492,18 @@ TEST_CASE("client: redirects", "[net][client][redirect]") {
         REQUIRE(res.has_value());
         CHECK(res->body == "GET /echo ");
     }
-    SECTION("a GET crosses origins, and credentials stay behind") {
-        auto res =
-            run(ioc,
-                client.request({.url = server.url("/away"),
-                                .headers = {{.name = "Authorization", .value = "Bearer secret"}}}));
+    SECTION("a GET crosses origins; only headers known to be safe follow it") {
+        auto res = run(ioc,
+                       client.request({.url = server.url("/away"),
+                                       .headers = {{.name = "Authorization", .value = "Bearer s"},
+                                                   {.name = "X-Goog-Api-Key", .value = "k"},
+                                                   {.name = "Accept", .value = "text/plain"}}}));
         REQUIRE(res.has_value());
         CHECK(res->body == "GET /far auth=none");
-        CHECK(server.requests().at(0).header("Authorization") == "Bearer secret");
+        CHECK(server.requests().at(0).header("Authorization") == "Bearer s");
+        const auto far = other.requests().at(0);
+        CHECK(far.header("X-Goog-Api-Key") == std::nullopt);
+        CHECK(far.header("Accept") == "text/plain");
     }
     SECTION("follow_redirects=false returns the 3xx") {
         auto res = run(ioc, client.request({.url = server.url("/303"), .follow_redirects = false}));
@@ -555,6 +649,53 @@ TEST_CASE("client: cancellation mid-stream closes the socket within 50 ms",
     }
     REQUIRE(server.peer_closes().size() == 1);
     CHECK(server.peer_closes().at(0) - cancelled_at < 50ms);
+}
+
+TEST_CASE("client: on_chunk cancelling inline is Code::cancelled, not an exception",
+          "[net][client][cancel]") {
+    const FakeServer server([](const Received&) {
+        return Script{
+            Send{chunked_head(200, "text/event-stream")}, Send{chunk("data: 1\n\n")}, AwaitClose{}};
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    asio::cancellation_signal cancel;
+    std::optional<std::expected<lol::net::Response, lol::net::Error>> result;
+    asio::co_spawn(ioc,
+                   client.stream({.url = server.url()},
+                                 [&](std::span<const char>) {
+                                     cancel.emit(asio::cancellation_type::terminal);
+                                     return true;
+                                 }),
+                   asio::bind_cancellation_slot(cancel.slot(), [&](std::exception_ptr e, auto r) {
+                       REQUIRE_FALSE(e);
+                       result.emplace(std::move(r));
+                   }));
+    ioc.run();
+    REQUIRE(result.has_value());
+    const auto outcome = std::move(result).value_or(
+        std::unexpected(lol::net::make_error(Code::closed, "the handler did not run")));
+    REQUIRE_FALSE(outcome.has_value());
+    CHECK(outcome.error().code == Code::cancelled);
+}
+
+TEST_CASE("client: stream() stops reading a non-2xx body at 1 MiB", "[net][client][sse]") {
+    const FakeServer server([](const Received&) {
+        Script script{Send{chunked_head(429, "application/json")}};
+        for (int i = 0; i < 24; ++i) { // 1.5 MiB, then never the final chunk
+            script.emplace_back(Send{chunk(std::string(std::size_t{64} << 10U, 'e'))});
+        }
+        script.emplace_back(AwaitClose{});
+        return script;
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc,
+                   client.stream({.url = server.url(), .idle_timeout = 10s},
+                                 [](std::span<const char>) { return true; }));
+    REQUIRE(res.has_value());
+    CHECK(res->status == 429);
+    CHECK(res->body.size() == std::size_t{1} << 20U);
 }
 
 TEST_CASE("client: HTTPS through a CONNECT proxy with credentials", "[net][client][proxy]") {

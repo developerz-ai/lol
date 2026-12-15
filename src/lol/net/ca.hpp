@@ -13,7 +13,7 @@ struct CaSource {
     enum class Kind : std::uint8_t { file, dir };
 
     Kind kind;
-    std::string path;
+    std::string path; // for `dir`: one or more directories, ':'-separated like SSL_CERT_DIR
 
     friend bool operator==(const CaSource&, const CaSource&) = default;
 };

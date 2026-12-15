@@ -13,7 +13,9 @@ namespace lol::net {
 // Reads an environment variable; nullptr when unset. std::getenv fits.
 using EnvLookup = std::function<const char*(const char*)>;
 
-// HTTPS_PROXY / HTTP_PROXY / NO_PROXY, as curl reads them (upper case wins).
+// HTTPS_PROXY / HTTP_PROXY / NO_PROXY, each upper case first, then lower case. Unlike
+// curl, an upper-case HTTP_PROXY counts too (curl ignores it because of CGI's "httpoxy";
+// lol is never a CGI program).
 // Default-constructed = direct connections; the app passes from_env(std::getenv)
 // so tests stay hermetic whatever the box's environment holds.
 // `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
