@@ -1,0 +1,12 @@
+{
+  "id": "15-optparse-raise-unknown",
+  "kind": "feature",
+  "repo": "https://github.com/ruby/optparse",
+  "base": "ab5073e4d8928814a1e667bb93164d6998bf2558",
+  "gold": "12529653cd35ed38cb0a00d22ec0fe6e0907ce89",
+  "hidden": [
+    "test/optparse/test_optparse.rb"
+  ],
+  "setup": "",
+  "check": "ruby -Ilib -Itest/lib test/optparse/test_optparse.rb -n test_raise_unknown"
+}

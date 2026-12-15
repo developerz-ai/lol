@@ -1,0 +1,12 @@
+{
+  "id": "02-sqlparse-real-name-dotted",
+  "kind": "bugfix",
+  "repo": "https://github.com/andialbrecht/sqlparse",
+  "base": "df8e28495a87954a9d52de70c33ef7225c53b28f",
+  "gold": "f66d12c245412f28c58f045b646eb53c0e691b8b",
+  "hidden": [
+    "tests/test_parse.py"
+  ],
+  "setup": "",
+  "check": "PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_parse.py -k get_real_name"
+}

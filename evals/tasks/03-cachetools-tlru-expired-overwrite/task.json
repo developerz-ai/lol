@@ -1,0 +1,12 @@
+{
+  "id": "03-cachetools-tlru-expired-overwrite",
+  "kind": "bugfix",
+  "repo": "https://github.com/tkem/cachetools",
+  "base": "978d34d40cdbf3b4cbfce104f3166032cc4ea028",
+  "gold": "c0fdf6abab38040947d6fe2e38c507401d5e2350",
+  "hidden": [
+    "tests/test_tlru.py"
+  ],
+  "setup": "",
+  "check": "PYTHONPATH=src uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_tlru.py"
+}

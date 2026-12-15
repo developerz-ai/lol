@@ -1,0 +1,12 @@
+{
+  "id": "11-shellwords-line-continuation",
+  "kind": "bugfix",
+  "repo": "https://github.com/ruby/shellwords",
+  "base": "1c9279d4cae83ee87685d2476b8f1557a350f0ae",
+  "gold": "2e82a3939c80f1e428bd668a304d7e4302b13bcd",
+  "hidden": [
+    "test/test_shellwords.rb"
+  ],
+  "setup": "",
+  "check": "ruby -Ilib test/test_shellwords.rb -n test_backslash_newline"
+}

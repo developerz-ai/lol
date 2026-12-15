@@ -1,0 +1,10 @@
+{
+  "id": "18-cookie-stringify-tests",
+  "kind": "test",
+  "repo": "https://github.com/jshttp/cookie",
+  "base": "8e48f21706cc6f126d9c1da2051d4038a7b5e2d1",
+  "gold": "5e7411a7189ea132ae832edf9725d977cf49dcb0",
+  "hidden": [],
+  "setup": "npm ci --ignore-scripts --no-audit --no-fund",
+  "check": "bash \"$EVAL_TASK_DIR/check.sh\""
+}

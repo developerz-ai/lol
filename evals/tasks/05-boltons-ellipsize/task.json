@@ -1,0 +1,12 @@
+{
+  "id": "05-boltons-ellipsize",
+  "kind": "feature",
+  "repo": "https://github.com/mahmoud/boltons",
+  "base": "580a9c2d12755d472e534ca3e277e8f7e3ada49e",
+  "gold": "673e010d0afabc2f530e8d1f67f0a47c37afa7f4",
+  "hidden": [
+    "tests/test_strutils.py"
+  ],
+  "setup": "",
+  "check": "PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_strutils.py -k ellipsize"
+}

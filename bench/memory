@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Heap profile and leak check of the idle REPL and the 6-subagent streaming run, the same two
+# scenarios bench/run.sh measures for RSS, under three tools:
+#   valgrind massif     peak heap (useful + allocator overhead), from the snapshots
+#   heaptrack           peak heap consumption and total leaked, from heaptrack_print
+#   valgrind memcheck   definite leaks: any definitely-lost byte fails the run
+# Slow (valgrind is 20-50x); not part of bin/check. Run it on a change to memory behaviour:
+#   heavy bench/memory [--lol <path>]
+# Writes build/bench/memory/{memory.json,<scenario>.<tool>.*}; keeps the raw profiles for
+# ms_print / heaptrack_gui.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source bench/lib.sh
+
+lol=""
+while (($#)); do
+  case $1 in
+    --lol) lol=${2:?--lol needs a path}; shift ;;
+    *) echo "usage: bench/memory [--lol <path>]" >&2; exit 2 ;;
+  esac
+  shift
+done
+for tool in valgrind heaptrack heaptrack_print; do
+  command -v "$tool" >/dev/null || { echo "bench/memory: $tool not installed" >&2; exit 2; }
+done
+
+build_harness
+[[ -n $lol ]] || lol=$(build_release_lol)
+out="$PWD/$bench_out/memory"  # absolute: lol runs in a sandbox cwd
+rm -rf "$out"
+mkdir -p "$out"
+
+# One harness run of $1 (idle_rss_mb | stream_rss_mb) under the wrapper $3; logs to $out/$2.log.
+under() {
+  local scenario=$1 name=$2 wrap=$3 slow=$4
+  if ! "$bench_harness" run --lol "$lol" --only "$scenario" --runs 1 --slow "$slow" \
+    --wrap "$wrap" --out "$out/$name.rss.json" 2>"$out/$name.log"; then
+    cat "$out/$name.log" >&2
+    return 1
+  fi
+}
+
+mib() { awk -v b="$1" 'BEGIN { printf "%.3f", b / 1048576 }'; }
+
+# heaptrack_print prints sizes like "12.34M" or "567.89K" or "123B".
+heaptrack_bytes() {
+  awk -v s="$1" 'BEGIN {
+    n = s + 0; u = substr(s, length(s));
+    if (u == "K") n *= 1000; else if (u == "M") n *= 1000000; else if (u == "G") n *= 1000000000;
+    printf "%d", n }'
+}
+
+status=0
+json="{"
+for scenario in idle_rss_mb stream_rss_mb; do
+  s=${scenario%_rss_mb}
+
+  under "$scenario" "$s.massif" "valgrind --tool=massif --massif-out-file=$out/$s.massif.out" 40 ||
+    { echo "bench/memory: $s under massif failed" >&2; status=1; continue; }
+  [[ -s $out/$s.massif.out ]] ||
+    { echo "bench/memory: massif wrote no profile for $s (is --lol a script? valgrind needs the ELF)" >&2; status=1; continue; }
+  massif_peak=$(awk -F= '/^mem_heap_B=/ { h = $2 } /^mem_heap_extra_B=/ { t = h + $2; if (t > m) m = t }
+                         END { printf "%d", m }' "$out/$s.massif.out")
+
+  under "$scenario" "$s.heaptrack" "heaptrack --record-only -o $out/$s.heaptrack" 10 ||
+    { echo "bench/memory: $s under heaptrack failed" >&2; status=1; continue; }
+  heaptrack_print "$(ls "$out/$s".heaptrack*.zst "$out/$s".heaptrack*.gz 2>/dev/null | head -1)" \
+    >"$out/$s.heaptrack.txt"
+  ht_peak=$(sed -nE 's/^peak heap memory consumption: ([0-9.]+[KMG]?B?).*/\1/p' "$out/$s.heaptrack.txt")
+  ht_leak=$(sed -nE 's/^total memory leaked: ([0-9.]+[KMG]?B?).*/\1/p' "$out/$s.heaptrack.txt")
+  [[ -n $ht_peak && -n $ht_leak ]] ||
+    { echo "bench/memory: could not read heaptrack_print output for $s" >&2; status=1; continue; }
+
+  # A definite leak makes valgrind exit 99, which the harness reports as lol failing.
+  if under "$scenario" "$s.memcheck" "valgrind --leak-check=full --errors-for-leak-kinds=definite --error-exitcode=99 --log-file=$out/$s.memcheck.log" 40; then
+    lost=$(sed -nE 's/.*definitely lost: ([0-9,]+) bytes.*/\1/p' "$out/$s.memcheck.log" | tr -d , | head -1)
+    lost=${lost:-0}
+  else
+    lost=$(sed -nE 's/.*definitely lost: ([0-9,]+) bytes.*/\1/p' "$out/$s.memcheck.log" | tr -d , | head -1)
+    echo "bench/memory: $s: memcheck failed (definitely lost: ${lost:-?} bytes), see $out/$s.memcheck.log" >&2
+    status=1
+    lost=${lost:--1}
+  fi
+
+  printf "%-7s massif peak %8s MiB   heaptrack peak %8s   leaked %8s   memcheck definitely lost %s B\n" \
+    "$s" "$(mib "$massif_peak")" "${ht_peak}" "${ht_leak}" "$lost"
+  json+=$(printf '%s\n  "%s": {"massif_peak_mb": %s, "heaptrack_peak_mb": %s, "heaptrack_leaked_mb": %s, "definitely_lost_bytes": %s}' \
+    "$([[ $json == "{" ]] || echo ,)" "$s" "$(mib "$massif_peak")" \
+    "$(mib "$(heaptrack_bytes "${ht_peak%B}")")" "$(mib "$(heaptrack_bytes "${ht_leak%B}")")" "$lost")
+done
+printf '%s\n}\n' "$json" >"$out/memory.json"
+echo "bench/memory: wrote $out/memory.json"
+exit "$status"
