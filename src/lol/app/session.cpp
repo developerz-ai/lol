@@ -244,7 +244,7 @@ std::expected<void, Error> Session::open_store() {
     if (!db) {
         return std::unexpected(setup_error(db.error().message, db.error().fix));
     }
-    db_.emplace(std::move(*db));
+    db_ = std::make_unique<store::Db>(std::move(*db));
     sweep_stale_locks(paths_.locks());
     // A crashed lol's leftovers go before this run starts anything (16 § FS and process).
     if (auto reaped = reap_orphans(*db_); !reaped) {
@@ -363,8 +363,10 @@ std::expected<void, Error> Session::open_net() {
 std::expected<void, Error> Session::choose_models() {
     std::string wanted = launch_.run.model;
     if (wanted.empty()) {
-        if (auto stored = store::kv::get(*db_, kDefaultModelKey); stored && *stored) {
-            wanted = **stored;
+        if (auto stored = store::kv::get(*db_, kDefaultModelKey); stored) {
+            if (const std::optional<std::string>& value = *stored; value.has_value()) {
+                wanted = *value;
+            }
         }
     }
     if (const auto ref = split_ref(wanted);
@@ -415,7 +417,11 @@ std::expected<void, Error> Session::choose_models() {
     if (launch_.run.max_cost_usd) {
         const auto ref = split_ref(main_model_);
         if (ref && !catalog_->find(ref->provider, ref->model)) {
-            (void)block_on(hub_->models(ref->provider)); // fills the catalog; failures show below
+            // Fills the catalog; a model that is still unknown is refused just below.
+            if (auto listed = block_on(hub_->models(ref->provider)); !listed) {
+                log::warn(
+                    "--max-cost: listing {} failed: {}", ref->provider, listed.error().message);
+            }
         }
         const auto info = ref ? catalog_->find(ref->provider, ref->model) : std::nullopt;
         if (!info || !info->pricing) {
@@ -502,8 +508,10 @@ std::expected<void, Error> Session::open_tools() {
     for (const auto& problem : mcp_config.errors) {
         log::warn("mcp: {}", problem);
     }
+    tools::mcp::ManagerOptions mcp_options;
+    mcp_options.cwd = cwd_;
     mcp_ = std::make_unique<tools::mcp::Manager>(
-        io_.get_executor(), tools::mcp::ManagerOptions{.cwd = cwd_}, nullptr, web_http_.get());
+        io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
     if (!mcp_config.servers.empty()) {
         mcp_->start(std::move(mcp_config.servers));
         // The first turn sees the servers that came up in time; later ones join next turn.
@@ -592,7 +600,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         fanout_.add(*ui);
     }
     const auto roots = agent::imports::find_roots(cwd_, home_dir());
-    project_.emplace(agent::ProjectContext::discover(roots, library_));
+    project_ =
+        std::make_unique<agent::ProjectContext>(agent::ProjectContext::discover(roots, library_));
     auto env = block_on(agent::probe_environment(*shell_, cwd_, main_model_, staff_.line()));
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
@@ -857,9 +866,9 @@ Outcome Session::run_line(const std::string& line) {
 
     using S = agent::RunResult::Status;
     Outcome out{.exit = Exit::done, .report = std::move(result.report)};
-    if (over_budget_) {
-        out.exit = Exit::budget;
-    } else if (result.status == S::failed && out.report.starts_with("stopped: --max-turns")) {
+    const bool turns_cap =
+        result.status == S::failed && out.report.starts_with("stopped: --max-turns");
+    if (over_budget_ || turns_cap) {
         out.exit = Exit::budget;
     } else if (result.status == S::done || result.status == S::met) {
         out.exit = Exit::done;

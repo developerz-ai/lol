@@ -173,7 +173,7 @@ private:
     std::vector<std::jthread> threads_;
 
     store::Paths paths_{};
-    std::optional<store::Db> db_; // opened in open_store()
+    std::unique_ptr<store::Db> db_; // opened in open_store()
     std::optional<store::SessionLock> lock_;
     std::int64_t session_id_ = 0;
     std::size_t saved_messages_ = 0;
@@ -207,7 +207,7 @@ private:
     std::unique_ptr<ProcessShell> shell_;
 
     prompt::Library library_;
-    std::optional<agent::ProjectContext> project_;
+    std::unique_ptr<agent::ProjectContext> project_;
     Fanout fanout_;
     class Resolver;
     std::unique_ptr<Resolver> resolver_;

@@ -175,7 +175,7 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     lol->signal(SIGKILL);
     const auto exit = lol->wait(5s);
     REQUIRE(exit.has_value());
-    CHECK(exit->signal == SIGKILL);
+    CHECK((exit.has_value() && exit->signal == SIGKILL));
 
     std::this_thread::sleep_for(3s);
     reaper.reap_orphans(lol->pid());

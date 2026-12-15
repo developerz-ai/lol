@@ -333,8 +333,10 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     const auto size = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{});
     const auto width = run.width ? static_cast<std::size_t>(*run.width) : size.cols;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
-    const ui::Style style{
-        .color = ui::color_enabled(true, std::getenv("NO_COLOR"), std::getenv("TERM"))};
+    const char* const no_color = std::getenv("NO_COLOR");
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
+    const char* const term = std::getenv("TERM");
+    const ui::Style style{.color = ui::color_enabled(true, no_color, term)};
     ui::Screen screen(sink,
                       ui::Screen::Options{.size = size,
                                           .style = style,
@@ -349,7 +351,9 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     ScreenObserver out(screen, style, width);
     auto session = Session::open(Launch{.run = run, .cwd = cwd}, &out);
     if (!session) {
-        (void)screen.close(); // the error below is what matters
+        if (auto closed = screen.close(); !closed) {
+            std::println(stderr, "lol: {}", closed.error().message);
+        }
         std::println(stderr, "lol: {}", session.error().message);
         if (!session.error().fix.empty()) {
             std::println(stderr, "fix: {}", session.error().fix);

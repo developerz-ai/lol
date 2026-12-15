@@ -92,7 +92,9 @@ TEST_CASE("guard: a kill -9 of its owner still kills the owner's groups", "[app]
         if (!guard || group <= 0 || !guard->watch(group)) {
             ::_exit(1);
         }
-        (void)::write(fds[1], &group, sizeof group);
+        if (::write(fds[1], &group, sizeof group) != static_cast<ssize_t>(sizeof group)) {
+            ::_exit(1);
+        }
         for (;;) {
             ::pause();
         }

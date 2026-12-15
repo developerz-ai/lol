@@ -14,7 +14,7 @@ namespace lol::app::log {
 
 namespace {
 
-constexpr std::size_t kFileBytes = 5U * 1024U * 1024U;
+constexpr std::size_t kFileBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kFiles = 5;
 
 std::mutex g_mutex;

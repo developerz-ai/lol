@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <print>
+#include <string>
 #include <thread>
 
 namespace lol::app {
@@ -250,8 +251,9 @@ int run_update(const cli::Update& command) {
 }
 
 std::optional<std::string> newer_release() {
+    const std::string name{update::kNoCheckEnv};
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread of lol writes the env
-    if (update::passive_check_disabled(std::getenv(update::kNoCheckEnv.data()))) {
+    if (update::passive_check_disabled(std::getenv(name.c_str()))) {
         return std::nullopt;
     }
     auto paths = store::Paths::from_env();
