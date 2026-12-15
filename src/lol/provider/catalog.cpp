@@ -142,6 +142,15 @@ std::string normalize_id(std::string_view id) {
     return out;
 }
 
+std::string_view priced_id(std::string_view id) {
+    for (const std::string_view dialect : {"anthropic/", "openai/"}) {
+        if (id.starts_with(dialect) && id.substr(dialect.size()).contains('/')) {
+            return id.substr(dialect.size());
+        }
+    }
+    return id;
+}
+
 std::expected<std::vector<ModelInfo>, std::string> parse_model_list(std::string_view body) {
     boost::system::error_code ec{};
     const auto v = boost::json::parse(body, ec);
@@ -265,9 +274,20 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
     }
     for (auto& m : models) {
         const ModelInfo* own = nullptr;
+        std::optional<Pricing> own_price{};
         if (!seller.empty()) {
-            if (const auto it = dev.find(std::string{seller} + "/" + m.id); it != dev.end()) {
-                own = &it->second;
+            // The exact id first, then its dialect alias; a price may come from the alias when
+            // the exact entry has none.
+            const auto exact = dev.find(std::string{seller} + "/" + m.id);
+            const auto alias = dev.find(std::string{seller} + "/" + std::string{priced_id(m.id)});
+            if (exact != dev.end()) {
+                own = &exact->second;
+            } else if (alias != dev.end()) {
+                own = &alias->second;
+            }
+            if (alias != dev.end() && own != nullptr && own != &alias->second && !own->pricing &&
+                alias->second.pricing) {
+                own_price = alias->second.pricing;
             }
         }
         const ModelInfo* any = own;
@@ -289,7 +309,7 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
             m.max_output = d.max_output;
         }
         if (!m.pricing && own != nullptr) {
-            m.pricing = own->pricing;
+            m.pricing = own->pricing ? own->pricing : own_price;
         }
         if (!m.tools) {
             m.tools = d.tools;
@@ -601,8 +621,22 @@ std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_vi
     if (it == known_.end()) {
         return std::nullopt;
     }
-    const auto m = std::ranges::find(it->second, model, &ModelInfo::id);
-    return m != it->second.end() ? std::optional{*m} : std::nullopt;
+    if (const auto m = std::ranges::find(it->second, model, &ModelInfo::id);
+        m != it->second.end()) {
+        return *m;
+    }
+    // By alias only when exactly one entry matches: two candidates at different rates would
+    // make the cost depend on list order.
+    const ModelInfo* match = nullptr;
+    for (const auto& info : it->second) {
+        if (priced_id(info.id) == priced_id(model)) {
+            if (match != nullptr) {
+                return std::nullopt;
+            }
+            match = &info;
+        }
+    }
+    return match != nullptr ? std::optional{*match} : std::nullopt;
 }
 
 } // namespace lol::provider

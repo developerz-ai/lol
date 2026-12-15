@@ -200,6 +200,8 @@ TEST_CASE("stream: request goes to the dialect's endpoint with streaming on",
     REQUIRE(transport.requests.size() == 1);
     CHECK(transport.requests[0].url == "https://api.openai.com/v1/responses");
     CHECK(lol::net::find_header(transport.requests[0].headers, "accept") == "text/event-stream");
+    // A stale pooled connection that drops the call unanswered gets one fresh retry in net.
+    CHECK(transport.requests[0].replay_unanswered);
 }
 
 TEST_CASE("stream: a key the provider echoes back never reaches the error", "[provider][stream]") {

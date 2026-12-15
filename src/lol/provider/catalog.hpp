@@ -55,6 +55,11 @@ using ModelsDev = std::map<std::string, ModelInfo, std::less<>>;
 // "openai/GPT-5.5:free" → "gpt-5.5": lower case, vendor prefix and ":variant" dropped.
 [[nodiscard]] std::string normalize_id(std::string_view id);
 
+// The id a seller prices: a dialect prefix in front of "<vendor>/<model>" is dropped
+// ("anthropic/openai/gpt-5" → "openai/gpt-5", how OpenRouter's Anthropic-compatible view names
+// models); anything else is returned as is ("openai/gpt-5", "claude-sonnet-4-5").
+[[nodiscard]] std::string_view priced_id(std::string_view id);
+
 // OpenAI ({object: list, data: [{id, created, …}]}), OpenRouter (same + context_length, pricing
 // per token, supported_parameters, top_provider.max_completion_tokens) and Anthropic
 // ({data: [{type: model, id, display_name, created_at, max_input_tokens?, max_tokens?}]}).
@@ -106,7 +111,8 @@ public:
     // Records a context-overflow limit for one model; it outlives the 24 h list cache.
     void learn_context(const Endpoint& endpoint, std::string_view model, std::int64_t context);
 
-    // From the last models() result of that provider.
+    // From the last models() result of that provider: the exact id, else the one entry with the
+    // same priced_id() (a dialect prefix on either side); nothing when that is ambiguous.
     [[nodiscard]] std::optional<ModelInfo> find(std::string_view provider,
                                                 std::string_view model) const;
 
