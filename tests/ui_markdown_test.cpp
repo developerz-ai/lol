@@ -146,14 +146,29 @@ TEST_CASE("ui markdown: streaming in any chunk size renders like the whole text"
 }
 
 TEST_CASE("ui markdown: lists stream like the whole text across blank lines", "[ui]") {
-    for (const std::string_view doc :
-         {"1. first\n\n1. second\n\nafter\n", "- item\n\n  second paragraph of it\n\n- next\n"}) {
+    for (const std::string_view doc : {"1. first\n\n1. second\n\nafter\n",
+                                       "- item\n\n  second paragraph of it\n\n- next\n",
+                                       "  1. First\n\n  1. Second\n",
+                                       "- a\n\n  more of a\n"}) {
         const auto whole = render_markdown(doc, 80, Style{});
-        for (const std::size_t chunk : {1UZ, 5UZ}) {
+        for (const std::size_t chunk : {1UZ, 5UZ, 12UZ}) {
             INFO(doc << " in chunks of " << chunk);
             CHECK(stream_all(doc, chunk, 80) == whole);
         }
     }
+}
+
+TEST_CASE("ui markdown: a long unfinished line is not rescanned on every delta", "[ui]") {
+    BlockScanner scanner;
+    std::string doc;
+    for (int i = 0; i < 1000; ++i) {
+        doc += "word ";
+        scanner.scan(doc);
+    }
+    CHECK(scanner.done() == 0);
+    doc += "\n\nnext";
+    scanner.scan(doc);
+    CHECK(scanner.done() == 5002); // the paragraph and its blank line
 }
 
 TEST_CASE("ui markdown: the open block stays raw until it completes", "[ui]") {

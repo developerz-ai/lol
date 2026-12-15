@@ -1,5 +1,6 @@
 #include "lol/ui/terminal.hpp"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -44,19 +45,23 @@ std::atomic<bool> g_atexit_registered{false};
 
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
-// Async-signal-safe: tcsetattr(3), poll(2) and write(2) only.
+// Async-signal-safe: tcsetattr(3), fcntl(2) and write(2) only.
 void restore_terminal() noexcept {
     if (!g_restore.armed.exchange(false)) {
         return;
     }
-    // The mode first: it cannot block. The reset bytes are best effort and only written when the
-    // terminal takes them now, so a reader that stopped reading cannot hang the exit.
+    // The mode first: it cannot block. The reset bytes are best effort and written non-blocking,
+    // so a terminal that stopped reading cannot hang the exit.
     ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
     // End a synchronized update, reset scroll margins and colours, show the cursor.
     static constexpr std::string_view kReset = "\x1b[?2026l\x1b[r\x1b[0m\x1b[?25h";
-    pollfd p{.fd = g_restore.fd, .events = POLLOUT, .revents = 0};
-    if (::poll(&p, 1, 0) == 1 && (p.revents & POLLOUT) != 0) {
+    const int flags = ::fcntl(g_restore.fd, F_GETFL);
+    if (flags < 0) {
+        return;
+    }
+    if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
         [[maybe_unused]] const auto written = ::write(g_restore.fd, kReset.data(), kReset.size());
+        ::fcntl(g_restore.fd, F_SETFL, flags);
     }
 }
 
@@ -277,8 +282,11 @@ std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::millisecon
     // A terminal sends a key's bytes together, but a read can still end inside them: wait this
     // long for the rest before an ESC counts as the Esc key.
     static constexpr std::chrono::milliseconds kRestOfKey{30};
+    // Longer than any key; a sequence that keeps growing past it is not one.
+    static constexpr std::size_t kMaxPending = 64;
     std::string bytes;
     auto wait = timeout;
+    std::optional<std::chrono::steady_clock::time_point> rest_by; // one deadline for the rest
     while (true) {
         const auto ready = wait_readable(fd, wait);
         if (!ready) {
@@ -303,10 +311,18 @@ std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::millisecon
                 Error{.code = Code::io, .message = "the terminal closed its input", .fix = ""});
         }
         bytes.append(buf.data(), static_cast<std::size_t>(n));
-        if (incomplete_tail(bytes) == 0) {
+        const auto tail = incomplete_tail(bytes);
+        if (tail == 0 || tail > kMaxPending) {
             break;
         }
-        wait = kRestOfKey;
+        const auto now = std::chrono::steady_clock::now();
+        if (!rest_by) {
+            rest_by = now + kRestOfKey;
+        }
+        if (now >= *rest_by) {
+            break;
+        }
+        wait = std::chrono::ceil<std::chrono::milliseconds>(*rest_by - now);
     }
     return decode_keys(bytes);
 }

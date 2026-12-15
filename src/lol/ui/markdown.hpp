@@ -35,6 +35,7 @@ public:
 
 private:
     std::size_t pos_ = 0;                               // start of the first unscanned line
+    std::size_t searched_ = 0;                          // bytes already searched for a newline
     std::size_t done_ = 0;                              // end of the last complete block
     std::optional<std::size_t> blank_end_;              // after a run of blank lines: where it ends
     std::optional<std::pair<char, std::size_t>> fence_; // an open fence: its char and length

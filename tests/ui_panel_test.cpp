@@ -154,6 +154,12 @@ TEST_CASE("ui panel: the agent table drops token columns before it truncates", "
     CHECK(text::width(at30[0]) <= 30);
 }
 
+TEST_CASE("ui panel: an expanded tool output keeps its blank lines", "[ui]") {
+    const ToolLine t{.ok = true, .name = "bash", .summary = "", .output = "a\n\n"};
+    using V = std::vector<std::string>;
+    CHECK(tool_detail(t, 80, 4, Style{}) == V{"  ✓ bash", "    a", "    "});
+}
+
 TEST_CASE("ui panel: a huge tool output shows its head and tail", "[ui]") {
     std::string big;
     for (int i = 0; i < 100'000; ++i) {

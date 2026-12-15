@@ -713,6 +713,12 @@ bool atx_heading(std::string_view line) noexcept {
 // list item, which keeps a loose or `1.`-numbered list one block)?
 // A list item's first line: `-`, `*`, `+` or `1.` / `1)` then a space (or nothing).
 bool list_marker(std::string_view line) noexcept {
+    // Up to three spaces may come before the marker (four make an indented code block).
+    std::size_t indent = 0;
+    while (indent < 3 && indent < line.size() && line[indent] == ' ') {
+        ++indent;
+    }
+    line.remove_prefix(indent);
     if (line.empty()) {
         return false;
     }
@@ -766,8 +772,10 @@ render_markdown(std::string_view markdown, std::size_t width, const Style& style
 
 void BlockScanner::scan(std::string_view markdown) noexcept {
     while (pos_ < markdown.size()) {
-        const auto nl = markdown.find('\n', pos_);
+        // An unfinished line is searched once per byte, not once per feed.
+        const auto nl = markdown.find('\n', std::max(pos_, searched_));
         if (nl == std::string_view::npos) {
+            searched_ = markdown.size();
             return; // an unfinished line decides nothing
         }
         const auto line = markdown.substr(pos_, nl - pos_);
@@ -813,6 +821,7 @@ void BlockScanner::scan(std::string_view markdown) noexcept {
 
 void BlockScanner::drop(std::size_t n) noexcept {
     pos_ -= n;
+    searched_ = searched_ > n ? searched_ - n : 0;
     done_ -= n;
     if (blank_end_) {
         *blank_end_ -= n;

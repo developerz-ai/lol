@@ -10,7 +10,6 @@
 
 #include <array>
 #include <string_view>
-#include <thread>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -213,22 +212,29 @@ TEST_CASE("ui terminal: read_keys decodes, times out, and reports a closed input
 
 TEST_CASE("ui terminal: a key split across reads is joined, a lone Esc is Esc", "[ui]") {
     const Pipe p;
-    REQUIRE(::write(p.w, "ab\x1b", 3) == 3);
-    ssize_t wrote = 0; // Catch2 assertions are not thread-safe: checked after join
-    std::jthread rest{[&] {
-        std::this_thread::sleep_for(10ms);
-        wrote = ::write(p.w, "[A", 2);
-    }};
+    // 255 text bytes then an arrow: the 256-byte read ends after its ESC, the next takes `[A`.
+    // Everything is in the pipe up front, so no thread timing is involved.
+    const auto bytes = std::string(255, 'a') + "\x1b[A";
+    REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
     const auto keys = read_keys(p.r, 100ms);
-    rest.join();
-    CHECK(wrote == 2);
     REQUIRE(keys.has_value());
     using V = std::vector<Key>;
-    CHECK(keys.value_or(V{}) == V{Key{.kind = KeyKind::text, .ch = 'a'},
-                                  Key{.kind = KeyKind::text, .ch = 'b'},
-                                  Key{.kind = KeyKind::up, .ch = 0}});
+    auto want = V(255, Key{.kind = KeyKind::text, .ch = 'a'});
+    want.push_back(Key{.kind = KeyKind::up, .ch = 0});
+    CHECK(keys.value_or(V{}) == want);
 
     REQUIRE(::write(p.w, "\x1b", 1) == 1);
     const auto esc = read_keys(p.r, 100ms);
     CHECK(esc.value_or(V{}) == V{Key{.kind = KeyKind::esc, .ch = 0}});
+}
+
+TEST_CASE("ui terminal: a sequence that never ends does not hold read_keys", "[ui]") {
+    const Pipe p;
+    // An unterminated CSI longer than any key: decoded at once rather than waited on.
+    const auto bytes = "\x1b[" + std::string(100, '1');
+    REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
+    const auto keys = read_keys(p.r, 100ms);
+    REQUIRE(keys.has_value());
+    CHECK(keys.value_or(std::vector<Key>{}) ==
+          std::vector<Key>{Key{.kind = KeyKind::other, .ch = 0}});
 }

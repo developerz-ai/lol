@@ -79,31 +79,40 @@ void add_paths(std::vector<Completion>& out,
     const auto base = slash == std::string_view::npos ? query : query.substr(slash + 1);
     const bool show_hidden = base.starts_with('.');
 
+    const auto slots = kMaxCompletions - std::min(out.size(), kMaxCompletions);
+    if (slots == 0) {
+        return;
+    }
     std::error_code ec;
-    std::filesystem::directory_iterator it{root / std::filesystem::path{dir}, ec};
-    // Names first (no stat), the kind only for the few shown: Tab in a huge directory stays fast.
-    std::vector<std::filesystem::directory_entry> entries;
+    const auto folder = root / std::filesystem::path{dir};
+    std::filesystem::directory_iterator it{folder, ec};
+    // Only the `slots` smallest names are kept (a max-heap), and only they are stat'ed: Tab in a
+    // huge directory stays fast and small.
+    std::vector<std::string> names;
     for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
-        const auto name = it->path().filename().string();
-        if (name.starts_with(base) && (!name.starts_with('.') || show_hidden)) {
-            entries.push_back(*it);
+        auto name = it->path().filename().string();
+        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden)) {
+            continue;
         }
+        if (names.size() == slots) {
+            if (name >= names.front()) {
+                continue;
+            }
+            std::ranges::pop_heap(names);
+            names.back() = std::move(name);
+        } else {
+            names.push_back(std::move(name));
+        }
+        std::ranges::push_heap(names);
     }
     if (ec) {
         return; // an unreadable directory has nothing to offer: not an error to report
     }
-    const auto shown_count =
-        std::min(entries.size(), kMaxCompletions - std::min(out.size(), kMaxCompletions));
-    const auto by_name = [](const auto& a, const auto& b) {
-        return a.path().filename() < b.path().filename();
-    };
-    std::ranges::partial_sort(
-        entries, entries.begin() + static_cast<std::ptrdiff_t>(shown_count), by_name);
-    entries.resize(shown_count);
-    for (const auto& entry : entries) {
+    std::ranges::sort_heap(names);
+    for (const auto& name : names) {
         std::error_code kind_ec;
         const auto shown =
-            entry.path().filename().string() + (entry.is_directory(kind_ec) ? "/" : "");
+            name + (std::filesystem::is_directory(folder / name, kind_ec) ? "/" : "");
         out.push_back({"@" + std::string{dir} + shown, shown, token.size()});
     }
 }

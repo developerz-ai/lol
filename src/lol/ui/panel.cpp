@@ -198,7 +198,12 @@ tool_detail(const ToolLine& tool, std::size_t width, std::size_t max_lines, cons
     const auto count =
         body.empty() ? 0 : static_cast<std::size_t>(std::ranges::count(body, '\n')) + 1;
     if (count <= max_lines) {
-        std::ranges::for_each(text::lines(body), emit);
+        // Every line, blank ones too: `a\n\n` is `a` and an empty line.
+        for (std::size_t at = 0, i = 0; i < count; ++i) {
+            const auto nl = body.find('\n', at);
+            emit(body.substr(at, nl == std::string_view::npos ? std::string_view::npos : nl - at));
+            at = nl + 1;
+        }
         return out;
     }
     // Only the shown head and tail are sliced out: a huge output is scanned, never split whole.
