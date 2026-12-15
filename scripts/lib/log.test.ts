@@ -1,0 +1,188 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { ScriptExit } from './exit';
+import { fakeRunner, line } from './fake-runner';
+import { ctestResult, Digest, digestFile, parseCcacheStats, Steps } from './log';
+
+const digest = (text: string): string[] => {
+  const d = new Digest();
+  for (const l of text.split('\n')) d.push(l);
+  return d.lines();
+};
+
+describe('Digest', () => {
+  test('a keep-going build lists every failed file, then each diagnostic once', () => {
+    const got = digest(
+      [
+        '[1/9] Building CXX object a.o',
+        'FAILED: CMakeFiles/lol_core.dir/src/lol/a.cpp.o',
+        'src/lol/a.cpp:1:1: error: one',
+        'FAILED: CMakeFiles/lol_tests.dir/tests/b_test.cpp.o',
+        'tests/b_test.cpp:2:2: error: two',
+        'src/lol/a.cpp:1:1: error: one',
+        'ninja: build stopped',
+      ].join('\n'),
+    );
+    expect(got).toEqual([
+      'failed to build (2):',
+      '  CMakeFiles/lol_core.dir/src/lol/a.cpp.o',
+      '  CMakeFiles/lol_tests.dir/tests/b_test.cpp.o',
+      'diagnostics:',
+      'src/lol/a.cpp:1:1: error: one',
+      'tests/b_test.cpp:2:2: error: two',
+    ]);
+  });
+
+  test("ctest's noise is not a failure; its failed entries and closing list are", () => {
+    const got = digest(
+      [
+        '      Start 40: maintenance: a missing gh only means no PR info',
+        ' 41/117 Test #40: maintenance: a missing gh ... Passed 3.51 sec',
+        '113/117 Test #121: lib_test ....***Failed   15.50 sec',
+        'The following tests FAILED:',
+        '\t121 - lib_test (Failed)',
+      ].join('\n'),
+    );
+    expect(got.join('\n')).not.toContain('a missing gh');
+    expect(got).toContain('113/117 Test #121: lib_test ....***Failed   15.50 sec');
+    expect(got).toContain('121 - lib_test (Failed)');
+  });
+
+  test('CMake and ninja errors are diagnostics', () => {
+    const got = digest(
+      '-- noise\nCMake Error: CMake was unable to find a build program\nninja: error: loading build.ninja',
+    );
+    expect(got).toEqual([
+      'CMake Error: CMake was unable to find a build program',
+      'ninja: error: loading build.ninja',
+    ]);
+  });
+
+  test('without a recognised line, the tail; colour codes stripped', () => {
+    const lines = Array.from({ length: 30 }, (_, i) => `\x1b[1mline ${i}\x1b[0m`);
+    const got = digest(lines.join('\n'));
+    expect(got).toHaveLength(15);
+    expect(got.at(-1)).toBe('line 29');
+  });
+
+  test('the caps bound memory on a huge log', () => {
+    const lines = Array.from({ length: 5000 }, (_, i) => `src/x${i}.cpp:1:1: error: e${i}`);
+    expect(digest(lines.join('\n'))).toHaveLength(60);
+  });
+});
+
+describe('parseCcacheStats', () => {
+  test('hits are direct + preprocessed; misses counted', () => {
+    expect(
+      parseCcacheStats('direct_cache_hit\t5\npreprocessed_cache_hit\t2\ncache_miss\t3\nfoo\t9\n'),
+    ).toEqual({ hits: 7, misses: 3 });
+  });
+});
+
+describe('Steps', () => {
+  let root: string;
+  let out: string[];
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'lol-steps-'));
+    out = [];
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const steps = (handler: Parameters<typeof fakeRunner>[0], env = {}) => {
+    const fake = fakeRunner(handler);
+    return {
+      fake,
+      steps: new Steps({ script: 'bin/t', root, run: fake.run, env, write: (t) => out.push(t) }),
+    };
+  };
+
+  test('a red step prints the digest, names its log and exits 1', async () => {
+    const { steps: s } = steps(() => ({ code: 3, stdout: 'noise\nsrc/x.cpp:3:7: error: boom\n' }));
+    const error = await s.step('compile', ['ninja']).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ScriptExit);
+    expect((error as ScriptExit).code).toBe(1);
+    expect((error as ScriptExit).message).toContain(
+      `bin/t: compile is red after 0s · log ${relative(root, s.logs)}/01-compile.log`,
+    );
+    expect(out.join('')).toContain('src/x.cpp:3:7: error: boom');
+    expect(out.join('')).not.toContain('noise');
+    expect(readFileSync(join(root, 'tmp/lol/t/last/01-compile.log'), 'utf8')).toContain('noise');
+  });
+
+  test('each run logs to its own dir, so a second run never truncates the first', () => {
+    const a = steps(() => ({})).steps;
+    const b = steps(() => ({})).steps;
+    expect(a.logs).not.toBe(b.logs);
+    expect(a.logs.startsWith(join(root, 'tmp/lol/t/'))).toBe(true);
+  });
+
+  test('a command that never started has no log: its stderr is the digest', async () => {
+    const { steps: s } = steps(() => ({ code: 127, stderr: 'ninja: not found\n', noLog: true }));
+    await s.step('build', ['ninja']).catch(() => undefined);
+    expect(out.join('')).toContain('ninja: not found');
+  });
+
+  test('a step that exits 75 passes 75 through', async () => {
+    const { steps: s } = steps(() => ({
+      code: 75,
+      stdout: 'bin/x: missing ninja: run bin/setup\n',
+    }));
+    const error = (await s.step('setup', ['x']).catch((e: unknown) => e)) as ScriptExit;
+    expect(error.code).toBe(75);
+    expect(error.message).toContain('refused to grade');
+  });
+
+  test('heavy steps are queued through heavy on a shared box, not in CI', async () => {
+    const shared = steps(() => ({}), {});
+    await shared.steps.step('build', ['cmake', '--build'], { heavy: true });
+    const ci = steps(() => ({}), {
+      GITHUB_ACTIONS: 'true',
+      GITHUB_STEP_SUMMARY: join(root, 'sum.md'),
+    });
+    await ci.steps.step('build', ['cmake', '--build'], { heavy: true });
+    expect(line(ci.fake.calls[0] ?? [])).toBe('cmake --build');
+    expect(readFileSync(join(root, 'sum.md'), 'utf8')).toBe('| build | ok | 0s |\n');
+    expect(out.join('')).toContain('::group::bin/t: build');
+    // `heavy` exists only on some boxes: assert the shape, whichever this one is.
+    const first = shared.fake.calls[0] ?? [];
+    expect(line(first).endsWith('cmake --build')).toBe(true);
+  });
+
+  test('the summary is one line: verdict, steps, ccache, logs', async () => {
+    let stats = 'direct_cache_hit\t10\ncache_miss\t5\n';
+    const { steps: s } = steps((argv) => (argv[0] === 'ccache' ? { stdout: stats } : {}));
+    await s.markCcache();
+    await s.step('build', ['ninja']);
+    s.note('tidy: nothing in scope');
+    stats = 'direct_cache_hit\t13\ncache_miss\t6\n';
+    const got = await s.summary('green', '262 tests');
+    expect(got).toMatch(
+      /^bin\/t: green in \d+s \(build 0s, tidy: nothing in scope\) · 262 tests · ccache 3\/4 hit \(75%\) · logs tmp\/lol\/t\/[0-9TZ]+-\d+-[0-9a-f]+\/$/,
+    );
+  });
+
+  test('ctestResult reads the totals and the failed tests line by line', async () => {
+    const file = join(root, 'ctest.log');
+    writeFileSync(
+      file,
+      '90% tests passed, 1 tests failed out of 10\n\nThe following tests FAILED:\n\t  7 - store: opens (Failed)\nErrors while running CTest\n',
+    );
+    expect(await ctestResult(file)).toEqual({
+      passed: '90% tests passed, 1 tests failed out of 10',
+      failed: ['7 - store: opens (Failed)'],
+    });
+  });
+
+  test('digestFile streams a log from disk', async () => {
+    const file = join(root, 'x.log');
+    writeFileSync(file, 'a\nFAILED: b.o\nc.cpp:1:1: error: d');
+    expect(await digestFile(file)).toEqual([
+      'failed to build (1):',
+      '  b.o',
+      'diagnostics:',
+      'c.cpp:1:1: error: d',
+    ]);
+  });
+});

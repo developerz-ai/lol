@@ -1,0 +1,17 @@
+{
+  "name": "lol-dev-scripts",
+  "private": true,
+  "type": "module",
+  "description": "The bin/ scripts' logic: Bun + TypeScript, dev tooling only (nothing ships in lol)",
+  "scripts": {
+    "test": "bun test scripts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "biome check scripts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.15",
+    "@types/bun": "1.4.4",
+    "typescript": "7.0.2"
+  },
+  "engines": { "bun": ">=1.4.5" }
+}

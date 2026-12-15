@@ -10,16 +10,15 @@
       "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
       "cacheVariables": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed",
         "VCPKG_INSTALL_OPTIONS": "--no-print-usage",
         "VCPKG_MANIFEST_FEATURES": "tests"
       }
     },
     {
       "name": "debug",
-      "displayName": "Debug: fast iteration, mold when installed",
+      "displayName": "Debug: fast iteration, mold (else lld), split DWARF",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOL_USE_MOLD": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOL_USE_MOLD": "ON", "LOL_SPLIT_DWARF": "ON", "LOL_PCH": "OFF" }
     },
     {
       "name": "release",

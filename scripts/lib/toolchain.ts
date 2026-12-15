@@ -1,0 +1,95 @@
+// The C++ toolchain the build scripts need, found by probe, not by version string: Clang 19 on
+// GCC 13's libstdc++ has no <print>, so only compiling the library lol uses tells.
+
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Runner } from './exec';
+import { refuse } from './exit';
+
+const PROBE = [
+  '#include <expected>',
+  '#include <generator>',
+  '#include <print>',
+  'int main() { std::println("{}", std::expected<int, int>{1}.value()); }',
+  '',
+].join('\n');
+
+/** In order of preference; a distro's plain c++ is often GCC 13, so it comes last. */
+export const CANDIDATES = [
+  'g++-16',
+  'g++-15',
+  'g++-14',
+  'clang++-22',
+  'clang++-21',
+  'clang++-20',
+  'clang++-19',
+  'g++',
+  'clang++',
+] as const;
+
+/** True when the compiler builds the C++23 library lol needs. */
+export async function cxxOk(run: Runner, cxx: string): Promise<boolean> {
+  const result = await run([cxx, '-std=c++23', '-x', 'c++', '-fsyntax-only', '-'], {
+    input: PROBE,
+  });
+  return result.code === 0;
+}
+
+/** The C compiler that pairs with a C++ one (g++-14 → gcc-14, clang++-19 → clang-19). */
+export const ccFor = (cxx: string): string =>
+  cxx.replace(/^g\+\+/, 'gcc').replace(/^clang\+\+/, 'clang');
+
+/** $CXX when it is capable, else the first capable candidate; undefined when none is. */
+export async function pickCxx(
+  run: Runner,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<{ cxx: string; cc: string } | undefined> {
+  const given = env['CXX'];
+  if (given !== undefined && given !== '') {
+    return (await cxxOk(run, given)) ? { cxx: given, cc: env['CC'] ?? ccFor(given) } : undefined;
+  }
+  for (const cxx of CANDIDATES) {
+    if (Bun.which(cxx) !== null && (await cxxOk(run, cxx)))
+      return { cxx, cc: env['CC'] ?? ccFor(cxx) };
+  }
+  return undefined;
+}
+
+/** pickCxx, or refuse (exit 75) with the install line. */
+export async function needCxx(
+  run: Runner,
+  script: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<{ cxx: string; cc: string }> {
+  const picked = await pickCxx(run, env);
+  if (picked !== undefined) return picked;
+  const old = env['CXX'] === undefined ? '' : `(CXX=${env['CXX']} is too old) `;
+  throw refuse(
+    `${script}: no GCC 14+ or Clang 19+ ${old}on PATH: sudo apt-get install -y g++-14 (or clang-19), or set CXX`,
+  );
+}
+
+/** Refuse (exit 75) naming every missing tool. */
+export function needTools(script: string, tools: readonly string[]): void {
+  const missing = tools.filter((t) => Bun.which(t) === null);
+  if (missing.length > 0) throw refuse(`${script}: missing ${missing.join(' ')}: run bin/setup`);
+}
+
+export const vcpkgRoot = (
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string => env['VCPKG_ROOT'] ?? join(env['HOME'] ?? '', '.cache', 'lol-vcpkg');
+
+/**
+ * Refuse (exit 75) when vcpkg is not bootstrapped; otherwise export VCPKG_ROOT for every child: the
+ * presets read the toolchain file from it, and an unset one points CMake at /scripts/....
+ */
+export function needVcpkg(
+  script: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const root = vcpkgRoot(env);
+  if (!existsSync(join(root, 'vcpkg')))
+    throw refuse(`${script}: no vcpkg at ${root}: run bin/setup`);
+  env['VCPKG_ROOT'] = root;
+  return root;
+}

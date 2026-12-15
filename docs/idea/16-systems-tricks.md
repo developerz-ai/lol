@@ -74,7 +74,7 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 ## Data structures and algorithms (one pick per hot path)
 | Where | Structure / algorithm | Why |
 |---|---|---|
-| Key scrubber (`config/scrub`) | **Aho–Corasick** automaton over all configured key values, built once; plus a compiled regex set for key shapes | every byte of logs, DB writes and display passes through it: O(n) in text length, independent of key count |
+| Key scrubber (`config/scrub`) | **Aho–Corasick** automaton over all configured key values of 8+ characters (no real key is shorter, and a short one such as `x` would redact ordinary text), built once; plus a compiled regex set for key shapes | every byte of logs, DB writes and display passes through it: O(n) in text length, independent of key count |
 | SSE parser (`net/sse`) | **byte-level state machine** over the read buffer, `string_view` slices, partial line carried | zero allocations, no rescans; handles splits at any byte |
 | Tool-call args streaming | Boost.JSON **`stream_parser`** fed per delta; parse only at `ToolCallEnd` | no quadratic re-parse of growing argument strings |
 | Edit matching (`tools/edit`) | **line index**: file split into lines once, each line hashed (xxh3) raw and whitespace-normalised; candidate starts = lines whose hash equals the first `old` line's, then verify the window | O(n) matching instead of substring search per ladder step; the ladder reuses the same index |

@@ -1,0 +1,30 @@
+// The developerz.ai review, from its body: the head it reviewed, its verdict line and finding
+// counts. `<!-- dz-reviewed-head: SHA -->` is how the reviewer marks the commit it read.
+
+export interface DzReview {
+  readonly head: string;
+  readonly verdict: string;
+  readonly critical: number;
+  readonly major: number;
+  readonly minor: number;
+  readonly nit: number;
+}
+
+/** undefined when the body lacks the head marker, the verdict line or the counts line. */
+export function parseDzReview(body: string): DzReview | undefined {
+  const head = /<!-- dz-reviewed-head: ([0-9a-f]{7,40}) -->/.exec(body)?.[1];
+  const verdict = /\*\*Verdict: ([^*]+)\*\*/.exec(body)?.[1]?.trim();
+  const counts = /Critical (\d+) · Major (\d+) · Minor (\d+) · Nit (\d+)/.exec(body);
+  if (head === undefined || verdict === undefined || counts === null) return undefined;
+  return {
+    head,
+    verdict,
+    critical: Number(counts[1]),
+    major: Number(counts[2]),
+    minor: Number(counts[3]),
+    nit: Number(counts[4]),
+  };
+}
+
+/** True when the body carries the reviewer's head marker (it is a review, readable or not). */
+export const isDzReview = (body: string): boolean => body.includes('dz-reviewed-head:');

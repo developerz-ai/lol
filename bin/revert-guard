@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Does this PR, merged onto main, delete lines main added after its base? (a stale-base revert)
+# The logic is scripts/revert-guard.ts; `bin/revert-guard -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/revert-guard: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/revert-guard.ts" "$@"
