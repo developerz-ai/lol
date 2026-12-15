@@ -19,16 +19,13 @@
 #include <sys/socket.h>
 
 #include <boost/asio/as_tuple.hpp>
-#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/execution/context.hpp>
 #include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/post.hpp>
 #include <boost/asio/query.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -250,10 +247,11 @@ namespace detail {
 
 // One getaddrinfo per host:port at a time: callers arriving while it runs wait for its
 // answer instead of starting another, so a stalled DNS server never piles up resolver work.
+// Callers poll for the answer: the DNS thread never posts into a caller's io_context, which
+// may be stopping or dying.
 struct Lookup {
     std::mutex mutex;
     std::optional<std::pair<boost::system::error_code, tcp::resolver::results_type>> result;
-    std::vector<std::weak_ptr<asio::steady_timer>> waiters; // one per waiting coroutine
 };
 
 // The running lookups, keyed by host:port.
@@ -560,37 +558,32 @@ namespace {
 
 using detail::Lookup;
 
-// Runs on a strand: waits for `lookup` to answer, at most `timeout`. getaddrinfo can't be
-// interrupted, so on a deadline or a cancellation the lookup is left to finish on its own.
+// Waits for `lookup` to answer, at most `timeout`, polling with a backoff of 1 to 20 ms.
+// getaddrinfo can't be interrupted, so on a deadline or a cancellation the lookup is left to
+// finish on its own.
 asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
 await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::milliseconds timeout) {
-    const auto wake =
-        std::make_shared<asio::steady_timer>(co_await asio::this_coro::executor, timeout);
-    bool answered = false;
-    {
-        const std::scoped_lock lock(lookup->mutex);
-        answered = lookup->result.has_value();
-        if (!answered) {
-            lookup->waiters.emplace_back(wake);
-        }
-    }
-    if (!answered) {
-        (void)co_await wake->async_wait(kTuple);
-        // Leaving, answered or not: a stalled lookup keeps no trace of this caller.
-        const std::scoped_lock lock(lookup->mutex);
-        std::erase_if(lookup->waiters, [&](const auto& weak) {
-            const auto timer = weak.lock();
-            return !timer || timer == wake;
-        });
-    }
-    if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-        asio::cancellation_type::none) {
-        co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
-    }
+    using std::chrono::milliseconds;
+    const auto deadline = Clock::now() + timeout;
+    asio::steady_timer tick(co_await asio::this_coro::executor);
+    milliseconds pause{1};
     std::optional<std::pair<boost::system::error_code, tcp::resolver::results_type>> result;
-    {
-        const std::scoped_lock lock(lookup->mutex);
-        result = lookup->result;
+    for (;;) {
+        {
+            const std::scoped_lock lock(lookup->mutex);
+            result = lookup->result;
+        }
+        const auto now = Clock::now();
+        if (result || now >= deadline) {
+            break;
+        }
+        tick.expires_at(std::min(now + pause, deadline));
+        (void)co_await tick.async_wait(kTuple);
+        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+            asio::cancellation_type::none) {
+            co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
+        }
+        pause = std::min(pause * 2, milliseconds{20});
     }
     if (!result) {
         co_return std::unexpected(
@@ -644,7 +637,6 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
     if (auto hit = cached(key)) {
         co_return std::move(*hit);
     }
-    auto ex = co_await asio::this_coro::executor;
     std::shared_ptr<Lookup> lookup;
     bool start = false;
     {
@@ -691,26 +683,15 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                     }
                     cache(key, std::move(endpoints)); // before leaving `running`
                 }
-                std::vector<std::weak_ptr<asio::steady_timer>> waiters;
                 {
                     const std::scoped_lock lock(lookup->mutex);
                     lookup->result.emplace(ec, std::move(results));
-                    waiters.swap(lookup->waiters);
                 }
-                {
-                    const std::scoped_lock lock(lookups.mutex);
-                    lookups.running.erase(key);
-                }
-                for (const auto& weak : waiters) {
-                    if (const auto timer = weak.lock()) {
-                        asio::post(timer->get_executor(), [timer] { timer->cancel(); });
-                    }
-                }
+                const std::scoped_lock lock(lookups.mutex);
+                lookups.running.erase(key);
             });
     }
-    auto found = co_await asio::co_spawn(asio::make_strand(ex),
-                                         await_lookup(lookup, host, options.connect_timeout),
-                                         asio::use_awaitable);
+    auto found = co_await await_lookup(lookup, host, options.connect_timeout);
     if (!found) {
         co_return std::unexpected(std::move(found.error()));
     }
