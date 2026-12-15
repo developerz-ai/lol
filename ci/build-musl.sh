@@ -9,6 +9,7 @@ set -eu
 apk add --no-cache build-base cmake ninja-build git curl zip unzip tar pkgconf linux-headers \
     perl bash ccache jq file
 
+export PATH="/usr/lib/ninja-build/bin:$PATH" # where Alpine's ninja-build puts `ninja`
 export VCPKG_FORCE_SYSTEM_BINARIES=1 # vcpkg ships no musl or arm64 tool binaries
 export VCPKG_ROOT=/opt/vcpkg
 baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
