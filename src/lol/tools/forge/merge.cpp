@@ -1,6 +1,8 @@
 // pr_merge (contracts § 3b): checks the PR's status right before every merge and merges only that
 // green head (--match-head-commit), so neither a push nor a regressed check, review or thread
-// between the check and the merge can land; admin or not, the gate is the same.
+// between the check and the merge can land. admin waives one thing of that gate, the review of a
+// bot that had its 15 minutes and never reviewed the head (decision 007: a review rule, never a red
+// check or an open finding). Before that the review may still come, so admin waits too.
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
@@ -31,7 +33,11 @@ asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
         co_return fail(std::format("not merged: {}", s.error()));
     }
     const auto block = co_await settle_status(*gh, *s, ctx.cwd);
-    if (s->decision.verdict != Verdict::green || s->facts.state != "OPEN") {
+    const bool admin = opt_bool(args, "admin");
+    const auto& unreviewed = s->decision.missing_reviews;
+    const bool waivable = s->decision.verdict == Verdict::stalled && !unreviewed.empty();
+    const bool mergeable = s->decision.verdict == Verdict::green || (admin && waivable);
+    if (!mergeable || s->facts.state != "OPEN") {
         co_return fail(std::format("not merged: PR #{} is not green\n{}", *pr, block));
     }
     const auto sha = s->facts.head_sha;
@@ -46,7 +52,7 @@ asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
                                   "--delete-branch",
                                   "--match-head-commit",
                                   sha};
-    if (opt_bool(args, "admin")) {
+    if (admin) {
         argv.emplace_back("--admin");
     }
     auto merged = co_await run_text(*gh, std::move(argv), ctx.cwd);
@@ -60,36 +66,44 @@ asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
         }
         co_return fail(std::format("not merged: {}\n{}", merged.error(), now));
     }
+    const auto waived = unreviewed.empty()
+                            ? std::string()
+                            : std::format("\nmerged without the review of {} (admin): say so, and "
+                                          "why, in the report",
+                                          unreviewed);
     // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
     std::vector<std::string> view_argv{
         "pr", "view", std::to_string(*pr), "--json", "state,mergeCommit,url"};
     auto view = co_await run_json(*gh, std::move(view_argv), ctx.cwd);
     if (!view) {
         co_return ok(std::format("gh accepted the merge of PR #{} at head {} via {}, but its state "
-                                 "could not be read back ({}): check with pr_status",
+                                 "could not be read back ({}): check with pr_status{}",
                                  *pr,
                                  sha,
                                  method,
-                                 view.error()));
+                                 view.error(),
+                                 waived));
     }
     const auto merge_sha = str_at(*view, {"mergeCommit", "oid"});
     const auto state = str_at(*view, {"state"});
     if (state != "MERGED") {
         // A merge queue (or auto-merge) took it: nothing is merged and the branch still exists.
         co_return ok(std::format("PR #{} queued to merge (state {}) at head {} via {}; not merged "
-                                 "yet, branch kept until it lands\n{}",
+                                 "yet, branch kept until it lands\n{}{}",
                                  *pr,
                                  state.empty() ? "unknown" : state,
                                  sha,
                                  method,
-                                 str_at(*view, {"url"})));
+                                 str_at(*view, {"url"}),
+                                 waived));
     }
-    co_return ok(std::format("PR #{} merged: merge sha {} (head {} via {}); branch deleted\n{}",
+    co_return ok(std::format("PR #{} merged: merge sha {} (head {} via {}); branch deleted\n{}{}",
                              *pr,
                              merge_sha.empty() ? "pending" : merge_sha,
                              sha,
                              method,
-                             str_at(*view, {"url"})));
+                             str_at(*view, {"url"}),
+                             waived));
 }
 
 } // namespace
@@ -124,7 +138,9 @@ Tool pr_merge_tool() {
             "Merge a PR (default: the current branch's): checks its status now and merges only "
             "that green head, then deletes the branch. Returns the merge sha, or "
             "the refusal with the current verdict so you know what to fix. admin:true only "
-            "when the repo's instructions or the user allow it.",
+            "when the repo's instructions or the user allow it. A missing bot review (verdict "
+            "stalled) it waives only when the user explicitly asked to merge without that review; "
+            "never a red check or an open finding.",
         .schema = schema(kSchema),
         .run = run_pr_merge,
     };

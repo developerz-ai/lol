@@ -7,6 +7,7 @@
 #include <cctype>
 #include <charconv>
 #include <format>
+#include <map>
 #include <utility>
 
 namespace lol::tools::forge {
@@ -123,6 +124,90 @@ std::int64_t int_at(const json::value& v, std::initializer_list<std::string_view
     return p != nullptr && p->is_int64() ? p->as_int64() : 0;
 }
 
+struct BotReview {
+    std::string login;
+    std::string oid; // the commit it reviewed
+};
+
+// The latest reviews of a PR by bots whose app posted a check of its own on the reviewed commit.
+std::vector<BotReview> bot_reviews(const json::value& pr) {
+    std::vector<BotReview> out;
+    const auto* reviews = at(pr, {"latestReviews", "nodes"});
+    if (reviews == nullptr || !reviews->is_array()) {
+        return out;
+    }
+    for (const auto& r : reviews->as_array()) {
+        auto login = str_at(r, {"author", "login"});
+        const auto* suites = at(r, {"commit", "checkSuites", "nodes"});
+        if (str_at(r, {"author", "__typename"}) != "Bot" || login.empty() || suites == nullptr ||
+            !suites->is_array()) {
+            continue;
+        }
+        // GitHub opens an empty suite for every installed app: only one with runs counts.
+        const bool own_check = std::ranges::any_of(suites->as_array(), [&](const auto& s) {
+            return str_at(s, {"app", "slug"}) == login &&
+                   int_at(s, {"checkRuns", "totalCount"}) > 0;
+        });
+        if (own_check) {
+            out.push_back({.login = std::move(login), .oid = str_at(r, {"commit", "oid"})});
+        }
+    }
+    return out;
+}
+
+// The expected reviews missing on this head, every one named, or nothing. All else is green.
+std::optional<Decision>
+missing_reviews(const PrFacts& f, std::optional<TimePoint> head_since, TimePoint now) {
+    std::string names;
+    std::string details;
+    for (const auto& r : f.reviewers) {
+        const Check* own = nullptr;
+        for (const auto& c : f.checks) {
+            if (c.app == r.login && (own == nullptr || c.conclusion == "SUCCESS")) {
+                own = &c;
+            }
+        }
+        if (r.reviewed_head || (own != nullptr && own->conclusion == "SUCCESS")) {
+            continue;
+        }
+        names += (names.empty() ? "" : ", ") + r.login;
+        details += std::format(
+            "{}{}: {} (expected because {})",
+            details.empty() ? "" : "; ",
+            r.login,
+            own == nullptr
+                ? std::string("it has not started on this head")
+                : std::format("its check ended {} without a review of this head", own->conclusion),
+            r.evidence);
+    }
+    if (names.empty()) {
+        return std::nullopt;
+    }
+    // Some bots start only once CI is green, so the wait runs from the last check, not the push,
+    // and never from before the PR existed. GitHub's times, not when lol first saw the head: a new
+    // session must not start the wait over.
+    std::optional<TimePoint> since;
+    for (const auto& c : f.checks) {
+        since = std::max(since, c.completed ? c.completed : c.started);
+    }
+    since = since ? std::max(since, f.opened) : head_since;
+    const auto waited = since ? now - *since : TimePoint::duration::zero();
+    if (waited >= kNoReviewStall) {
+        return Decision{.verdict = Verdict::stalled,
+                        .reason = std::format(
+                            "no review from {} 15 min after the checks finished. {}. Re-request "
+                            "it, or report it: the user can ask to merge without it",
+                            names,
+                            details),
+                        .missing_reviews = names};
+    }
+    const auto left = std::chrono::ceil<std::chrono::minutes>(kNoReviewStall - waited).count();
+    return Decision{.verdict = Verdict::pending,
+                    .reason = std::format(
+                        "waiting for the review of {}, {} min left. {}", names, left, details),
+                    .missing_reviews = names};
+}
+
 } // namespace
 
 Check check_from_json(const json::value& node) {
@@ -135,6 +220,7 @@ Check check_from_json(const json::value& node) {
         return c;
     }
     c.name = str_at(node, {"name"});
+    c.app = str_at(node, {"checkSuite", "app", "slug"});
     const auto status = str_at(node, {"status"});
     c.conclusion = str_at(node, {"conclusion"});
     c.state = check_run_state(status, c.conclusion);
@@ -279,6 +365,9 @@ Decision decide(const PrFacts& f, TimePoint now) {
         return {.verdict = Verdict::unmergeable,
                 .reason = "the check list could not be read in full; no verdict from part of it"};
     }
+    if (auto missing = missing_reviews(f, head_since, now)) {
+        return std::move(*missing);
+    }
     return {.verdict = Verdict::green,
             .reason = std::format("all {} checks passed; mergeable", f.checks.size())};
 }
@@ -309,6 +398,7 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
             }
         }
     }
+    f.opened = parse_time(str_at(pr, {"createdAt"}));
     const auto* commits = at(pr, {"commits", "nodes"});
     if (commits != nullptr && commits->is_array() && !commits->as_array().empty()) {
         const auto& commit = commits->as_array().back();
@@ -330,7 +420,37 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     if (f.number == 0 || f.head_sha.empty()) {
         return std::unexpected(std::string("the response has no PR number or head sha"));
     }
+    for (auto& r : bot_reviews(pr)) {
+        const bool head = r.oid == f.head_sha;
+        f.reviewers.push_back(Reviewer{.login = std::move(r.login),
+                                       .evidence = "it reviewed an earlier commit of this PR",
+                                       .reviewed_head = head});
+    }
     return f;
+}
+
+void expect_usual_reviewers(PrFacts& facts, const json::value& merged) {
+    if (!merged.is_array()) {
+        return;
+    }
+    const auto& prs = merged.as_array();
+    std::map<std::string, std::size_t> reviewed;
+    for (const auto& pr : prs) {
+        for (const auto& r : bot_reviews(pr)) {
+            if (r.oid == str_at(pr, {"headRefOid"})) {
+                ++reviewed[r.login];
+            }
+        }
+    }
+    for (const auto& [login, n] : reviewed) {
+        if (n * 2 > prs.size() &&
+            std::ranges::find(facts.reviewers, login, &Reviewer::login) == facts.reviewers.end()) {
+            facts.reviewers.push_back(Reviewer{
+                .login = login,
+                .evidence = std::format("it reviewed {} of the last {} merged PRs", n, prs.size()),
+                .reviewed_head = false});
+        }
+    }
 }
 
 std::string render_status(const PrFacts& f, const Decision& d) {

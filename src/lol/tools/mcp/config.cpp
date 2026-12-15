@@ -255,6 +255,7 @@ void mix(std::string& acc, std::string_view field) {
 
 std::string config_hash(const ServerConfig& c) {
     std::string acc;
+    mix(acc, c.name);
     mix(acc, c.kind == Kind::stdio ? "stdio" : "http");
     mix(acc, c.command);
     // Each list is tagged and counted, so `args: ["MODE"]` and an env key MODE never collide.

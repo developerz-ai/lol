@@ -10,6 +10,8 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
+#include <memory>
 #include <sstream>
 #include <thread>
 
@@ -296,4 +298,144 @@ TEST_CASE("mcp manager: destruction leaves no server process behind", "[tools][m
     }
     CHECK(lol::tools::group_members(pgid).empty());
     CHECK(lol::tools::zombie_children().empty());
+}
+
+namespace {
+
+// Every server process a manager started, in order.
+struct Spawned {
+    std::vector<pid_t> pids;
+
+    void watch(ManagerOptions& o) {
+        o.stdio.hooks.on_spawn = [this](pid_t pgid, std::string_view /*cmd*/) {
+            pids.push_back(pgid);
+            return std::uint64_t{0};
+        };
+    }
+};
+
+bool group_gone(pid_t pgid) {
+    return group_members(pgid).empty();
+}
+
+// A server that outlives its stdin: closing it takes the whole exit window, then the kill ladder.
+ServerConfig stubborn(std::string_view revision) {
+    return fake_stdio("s", {{"FAKE_MCP_IGNORE_EOF", "1"}, {"REVISION", std::string(revision)}});
+}
+
+} // namespace
+
+TEST_CASE("mcp manager: a third config waits for the first server to be gone too",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Spawned spawned;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 1000ms, .kill_grace = 300ms, .hooks = {}};
+    spawned.watch(o);
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    m.start({stubborn("1")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "s: 8 tools"); }));
+    REQUIRE(spawned.pids.size() == 1);
+    const auto first = spawned.pids[0];
+    m.reconcile({stubborn("2")}); // waits for the first to release its port or lock
+    h.io.restart();
+    h.io.run_for(100ms);
+    REQUIRE_FALSE(group_gone(first));
+    m.reconcile({stubborn("3")}); // replaces the waiting second
+    REQUIRE(lol::test::run_until(h.io, [&spawned] { return spawned.pids.size() >= 2; }));
+    CHECK(group_gone(first)); // nothing else may start while it lives
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    CHECK(has_line(m.status(), "s: 8 tools"));
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a server removed and added back waits for its old process",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Spawned spawned;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 1000ms, .kill_grace = 300ms, .hooks = {}};
+    spawned.watch(o);
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    m.start({stubborn("1")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "s: 8 tools"); }));
+    const auto first = spawned.pids.at(0);
+    m.reconcile({});
+    h.io.restart();
+    h.io.run_for(100ms);
+    m.reconcile({stubborn("1")});
+    REQUIRE(lol::test::run_until(h.io, [&spawned] { return spawned.pids.size() >= 2; }));
+    CHECK(group_gone(first));
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: shutdown waits for servers a reload is still closing",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Spawned spawned;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 1000ms, .kill_grace = 300ms, .hooks = {}};
+    spawned.watch(o);
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    m.start({stubborn("1")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "s: 8 tools"); }));
+    m.reconcile({});
+    h.io.restart();
+    h.io.run_for(100ms);
+    REQUIRE_FALSE(group_gone(spawned.pids.at(0)));
+    lol::test::run(h.io, m.shutdown());
+    CHECK(group_gone(spawned.pids.at(0)));
+}
+
+TEST_CASE("mcp manager: shutdown waits for a server whose handshake just failed",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Spawned spawned;
+    auto o = fast_options();
+    o.connect_deadline = 400ms;
+    o.cold_tries = 1;
+    o.stdio = {.exit_wait = 1000ms, .kill_grace = 300ms, .hooks = {}};
+    spawned.watch(o);
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    m.start({fake_stdio("s", {{"FAKE_MCP_SILENT", "1"}, {"FAKE_MCP_IGNORE_EOF", "1"}})});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "s: down"); }));
+    REQUIRE_FALSE(group_gone(spawned.pids.at(0)));
+    lol::test::run(h.io, m.shutdown());
+    CHECK(group_gone(spawned.pids.at(0)));
+}
+
+TEST_CASE("mcp manager: destruction kills servers a reload is still closing",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    Spawned spawned;
+    auto h = std::make_unique<lol::test::ToolHarness>();
+    {
+        auto o = fast_options();
+        o.stdio = {.exit_wait = 5000ms, .kill_grace = 300ms, .hooks = {}};
+        spawned.watch(o);
+        Manager m(h->io.get_executor(), o, nullptr, nullptr);
+        m.start({stubborn("1")});
+        REQUIRE(lol::test::run_until(h->io, [&m] { return has_line(m.status(), "s: 8 tools"); }));
+        m.reconcile({});
+        h->io.restart();
+        h->io.run_for(100ms);
+        REQUIRE_FALSE(group_gone(spawned.pids.at(0)));
+    }
+    CHECK(group_gone(spawned.pids.at(0))); // the manager owned it
+    h.reset();
+    CHECK(group_gone(spawned.pids.at(0))); // and nothing is left once its io_context is gone
 }

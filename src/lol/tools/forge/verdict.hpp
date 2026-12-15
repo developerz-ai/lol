@@ -24,7 +24,7 @@ enum class Verdict : std::uint8_t {
     infra,       // every failed job recorded zero steps: never ran; re-run once, no fix attempt
     threads,     // unresolved review threads
     unmergeable, // conflicts, behind, blocked by rules, draft
-    stalled,     // no checks registered for 15 min, or pending for more than 2 h
+    stalled,     // no checks, or no expected bot review, for 15 min; or pending for more than 2 h
     billing,     // a check annotation names a billing/account lock: a money stop
 };
 
@@ -42,6 +42,16 @@ struct Check {
     std::vector<std::string> annotations;
     std::int64_t run_id = 0; // workflow run (for `gh run rerun`)
     std::int64_t job_id = 0; // check run databaseId = Actions job id (for its log)
+    std::string app;         // slug of the GitHub App that posted it; empty for a status context
+};
+
+// A review bot that takes part in this PR: a Bot account whose app also posts a check of its own
+// on what it reviews, so its absence on a head means "not yet", never "not here". A bot without
+// such a check reviews once and is not waited for; people are review_decision's business.
+struct Reviewer {
+    std::string login;
+    std::string evidence;       // why its review is expected, for the reason line
+    bool reviewed_head = false; // its latest review is of this head
 };
 
 struct PrFacts {
@@ -53,6 +63,7 @@ struct PrFacts {
     std::string merge_state; // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
     std::string review_decision;
     bool draft = false;
+    std::optional<TimePoint> opened;
     std::optional<TimePoint> head_committed;
     std::optional<TimePoint>
         head_seen;                  // when lol first saw this head; the stall clocks run from it
@@ -60,14 +71,18 @@ struct PrFacts {
     std::string checks_cursor;      // where the next page of contexts starts
     std::vector<Check> checks;
     int unresolved_threads = 0;
+    std::vector<Reviewer> reviewers;
 };
 
 struct Decision {
     Verdict verdict = Verdict::pending;
     std::string reason; // one line: why this verdict
+    // Non-empty: everything else is green and only the reviews of these bots ("a, b") are missing.
+    std::string missing_reviews{};
 };
 
 inline constexpr auto kNoChecksStall = std::chrono::minutes(15);
+inline constexpr auto kNoReviewStall = std::chrono::minutes(15); // after the last check finished
 inline constexpr auto kPendingStall = std::chrono::hours(2);
 
 [[nodiscard]] Decision decide(const PrFacts& facts, TimePoint now);
@@ -78,6 +93,10 @@ inline constexpr auto kPendingStall = std::chrono::hours(2);
 // The pullRequest object of the status GraphQL query → facts. Missing optional branches are fine;
 // a response without a pullRequest is an error.
 [[nodiscard]] std::expected<PrFacts, std::string> facts_from_json(const boost::json::value& pr);
+
+// Adds the review bots that reviewed the merged head of more than half of the repo's recent merged
+// PRs (`merged`: their nodes): on a new PR that history is the only sign one is still to come.
+void expect_usual_reviewers(PrFacts& facts, const boost::json::value& merged);
 
 // One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.
 [[nodiscard]] Check check_from_json(const boost::json::value& node);

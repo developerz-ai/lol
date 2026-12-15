@@ -344,22 +344,31 @@ private:
         stack_.push_back(raw);
     }
 
+    // `</script>` closes it; `</scripture>` inside a string does not: the name must end.
+    [[nodiscard]] bool names_tag(std::size_t at, std::string_view tag) const {
+        const auto after = at + tag.size();
+        return ieq_prefix(html_, at, tag) &&
+               (after >= html_.size() ||
+                std::isalnum(static_cast<unsigned char>(html_[after])) == 0);
+    }
+
+    // Raw text ends at the first end tag of its name, except that templates nest.
     [[nodiscard]] std::size_t find_close(std::string_view tag) const {
-        auto at = pos_;
-        for (;;) {
-            at = html_.find("</", at);
-            if (at == std::string_view::npos) {
-                return html_.size();
+        const bool nests = tag == "template";
+        std::size_t depth = 1;
+        for (auto at = html_.find('<', pos_); at != std::string_view::npos;
+             at = html_.find('<', at + 1)) {
+            const bool end = at + 1 < html_.size() && html_[at + 1] == '/';
+            if (!names_tag(at + (end ? 2 : 1), tag)) {
+                continue;
             }
-            // `</script>` closes it; `</scripture>` inside a string does not: the name must end.
-            const auto after = at + 2 + tag.size();
-            if (ieq_prefix(html_, at + 2, tag) &&
-                (after >= html_.size() ||
-                 std::isalnum(static_cast<unsigned char>(html_[after])) == 0)) {
+            if (!end) {
+                depth += nests ? 1 : 0;
+            } else if (--depth == 0) {
                 return at;
             }
-            at += 2;
         }
+        return html_.size();
     }
 
     void close(std::string_view tag) {
@@ -463,19 +472,28 @@ bool content_header(const Node& n) {
     return false;
 }
 
-bool boilerplate(const Node& n) {
+// Never shown, or page chrome by its tag alone: dropped inside lists, tables and code too, where a
+// class name says nothing (a highlighter's token, a menu-like list that is the content).
+bool unseen(const Node& n) {
+    if (n.is_text()) {
+        return false;
+    }
     if ((in(n.tag, kDrop) && !content_header(n)) || n.has_attr("hidden") ||
         n.attr("aria-hidden") == "true") {
+        return true;
+    }
+    const auto style = lower(n.attr("style"));
+    return style.find("display:none") != std::string::npos ||
+           style.find("display: none") != std::string::npos;
+}
+
+bool boilerplate(const Node& n) {
+    if (unseen(n)) {
         return true;
     }
     const auto role = n.attr("role");
     if (role == "navigation" || role == "banner" || role == "contentinfo" ||
         role == "complementary") {
-        return true;
-    }
-    const auto style = lower(n.attr("style"));
-    if (style.find("display:none") != std::string::npos ||
-        style.find("display: none") != std::string::npos) {
         return true;
     }
     for (const auto attr : {n.attr("class"), n.attr("id")}) {
@@ -516,7 +534,9 @@ std::size_t content_length(const Node& n) {
 std::size_t link_length(const Node& n) {
     std::size_t total = 0;
     for (const auto* a : find_all(n, "a")) {
-        total += text_of(*a).size();
+        if (!pruned(*a)) { // content_length leaves the same parts out
+            total += content_length(*a);
+        }
     }
     return total;
 }
@@ -537,7 +557,7 @@ const Node* densest(const Node& root) {
     for (const auto* tag : {"p", "pre", "td", "li"}) {
         for (const auto* p : find_all(root, tag)) {
             const auto text = text_of(*p);
-            if (text.size() < 25 || p->parent == nullptr) {
+            if (text.size() < 25 || p->parent == nullptr || pruned(*p)) {
                 continue;
             }
             const double s = 1.0 + static_cast<double>(std::ranges::count(text, ',')) +
@@ -579,6 +599,20 @@ const Node* first_or_largest(const Node& root, std::string_view tag) {
         }
     }
     return best;
+}
+
+// The text of a code sample as shown: no copy button, no hidden line-number gutter.
+std::string code_text(const Node& n) {
+    if (n.is_text()) {
+        return n.text;
+    }
+    std::string out = n.tag == "br" ? "\n" : "";
+    for (const auto& c : n.children) {
+        if (!unseen(*c)) {
+            out += code_text(*c);
+        }
+    }
+    return out;
 }
 
 class Markdown {
@@ -699,8 +733,7 @@ private:
             return std::format("*{}*", trimmed);
         }
         if (n.tag == "code" || n.tag == "kbd" || n.tag == "samp" || n.tag == "tt") {
-            std::string raw;
-            raw_text(n, raw);
+            const auto raw = code_text(n);
             // A delimiter longer than any backtick run inside, padded when the code touches one.
             const auto code = collapse(raw);
             const std::string ticks(backtick_run(code) + 1, '`');
@@ -715,7 +748,7 @@ private:
         int index = 1;
         const bool ordered = n.tag == "ol";
         for (const auto& c : n.children) {
-            if (c->is_text() || c->tag != "li") {
+            if (c->is_text() || c->tag != "li" || unseen(*c)) {
                 continue;
             }
             const auto marker = ordered ? std::format("{}. ", index++) : std::string("- ");
@@ -762,9 +795,12 @@ private:
         std::size_t width = 0;
         bool cut = false;
         for (const auto* tr : trs) {
+            if (unseen(*tr)) {
+                continue;
+            }
             std::vector<std::string> cells;
             for (const auto& td : tr->children) {
-                if (td->tag != "td" && td->tag != "th") {
+                if ((td->tag != "td" && td->tag != "th") || unseen(*td)) {
                     continue;
                 }
                 if (cells.size() >= kMaxTableColumns) {
@@ -860,8 +896,7 @@ private:
             return list(n);
         }
         if (t == "pre") {
-            std::string raw;
-            raw_text(n, raw);
+            auto raw = code_text(n);
             while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
                 raw.pop_back();
             }

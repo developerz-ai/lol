@@ -251,15 +251,18 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
     }
     auto saved = save(req.dir, std::format("{}.{}", id, ext), content);
     const auto saved_note = saved ? saved->string() : std::format("not saved: {}", saved.error());
+    bool delivered = true;
     if (!req.question.empty()) {
         // The page never enters the main context on a question: without an answer the agent
         // gets the saved path, and reads the page only if it decides to.
         if (req.summarizer == nullptr) {
+            delivered = saved.has_value();
             content = std::format(
                 "(question not answered: no summarizer configured; the page is at {})", saved_note);
         } else if (auto answer = co_await req.summarizer->answer(req.question, content); answer) {
             content = std::move(*answer);
         } else {
+            delivered = saved.has_value();
             content = std::format(
                 "(question not answered: {}; the page is at {})", answer.error(), saved_note);
         }
@@ -273,7 +276,9 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
         head += std::format("\ntitle: {}", title);
     }
     head += std::format("\nsaved: {}", saved_note);
-    co_return Item{.text = std::format("{}\n\n{}", head, content), .ok = f.status < 400};
+    // Neither an answer nor a file: the page reached no one.
+    co_return Item{.text = std::format("{}\n\n{}", head, content),
+                   .ok = f.status < 400 && delivered};
 }
 
 asio::awaitable<ToolResult>

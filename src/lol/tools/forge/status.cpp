@@ -23,18 +23,32 @@ constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
-        checkSuite { workflowRun { databaseId } }
+        checkSuite { app { slug } workflowRun { databaseId } }
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
       ... on StatusContext { context state createdAt })";
+
+// The latest review of each reviewer, with the apps that ran checks on the commit it reviewed.
+constexpr std::string_view kReviewsFragment = R"(
+fragment reviews on PullRequest {
+  latestReviews(first: 20) { nodes {
+    author { __typename login }
+    commit { oid checkSuites(first: 20) { nodes { app { slug } checkRuns { totalCount } } } }
+  } }
+})";
+
+// The repo's recent merged PRs: which review bot usually takes part (verdict.hpp, Reviewer).
+constexpr std::string_view kRecentMerged =
+    "recent: pullRequests(states: MERGED, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) "
+    "{ nodes { headRefOid ...reviews } }";
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
 
 std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
-  number url state headRefOid mergeable mergeStateStatus reviewDecision isDraft
+  number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
@@ -113,12 +127,17 @@ std::string status_query(bool by_branch) {
         return std::format(
             "query($owner: String!, $name: String!, $branch: String!) {{ repository(owner: $owner, "
             "name: $name) {{ pullRequests(headRefName: $branch, first: 1, orderBy: {{field: "
-            "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} }} }}{}",
+            "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} {} }} }}{}{}",
+            kRecentMerged,
+            kReviewsFragment,
             status_fragment());
     }
-    return std::format("query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: "
-                       "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} }} }}{}",
-                       status_fragment());
+    return std::format(
+        "query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: "
+        "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} {} }} }}{}{}",
+        kRecentMerged,
+        kReviewsFragment,
+        status_fragment());
 }
 
 asio::awaitable<std::expected<Status, std::string>>
@@ -162,6 +181,9 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         co_return std::unexpected(facts.error());
     }
     facts->head_seen = gh.state().first_seen(facts->number, facts->head_sha);
+    if (const auto* merged = at(*v, {"data", "repository", "recent", "nodes"}); merged != nullptr) {
+        expect_usual_reviewers(*facts, *merged);
+    }
     // Over 100 checks: page the rest, so a long check list can still be judged green.
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
         co_return std::unexpected(paged.error());

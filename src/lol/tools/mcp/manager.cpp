@@ -6,7 +6,9 @@
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
@@ -113,6 +115,10 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     bool dirty = false;
     bool stopped = false;
     std::uint64_t next_gen = 0;
+    // Clients no longer in `servers` whose close() still runs (a reload retired them, or their
+    // handshake failed). Still ours: shutdown waits for them, the destructor kills them.
+    std::vector<std::shared_ptr<Client>> closing;
+    std::vector<asio::steady_timer*> closing_waiters; // cancelled once `closing` is empty
 
     // ---- connect -------------------------------------------------------------------------------
 
@@ -217,6 +223,19 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         out.emplace_back(s.config.name, s.gen);
     }
 
+    // Closes a client that is already in `closing`, and takes it out.
+    static asio::awaitable<void> close_retired(std::shared_ptr<Impl> self,
+                                               std::shared_ptr<Client> client) {
+        co_await client->transport().close();
+        const std::scoped_lock lock(self->mu);
+        std::erase(self->closing, client);
+        if (self->closing.empty()) {
+            for (auto* w : self->closing_waiters) {
+                w->cancel();
+            }
+        }
+    }
+
     // A server leaving the config, or the old instance of one being replaced: the replacement's
     // connect (at most one entry) waits for this close.
     struct Retired {
@@ -310,9 +329,12 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 }
                 self->wake(s);
             }
+            if (!keep) {
+                self->closing.push_back(client);
+            }
         }
         if (!keep) {
-            co_await client->transport().close();
+            co_await close_retired(self, client);
         }
     }
 
@@ -439,6 +461,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         self->begin_connect(placed, pending);
                     }
                 }
+                for (const auto& r : to_close) {
+                    self->closing.push_back(r.client);
+                }
             }
             // Old servers close side by side. A replacement connects once its own predecessor is
             // gone (it may need the port or lock that one holds); every other server connects now.
@@ -450,9 +475,24 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 }
             }
             self->spawn(pending);
-            for (auto& r : to_close) {
-                asio::co_spawn(
-                    self->strand, close_then_connect(self, std::move(r)), asio::detached);
+            // The next config is read only once these are gone: it may replace or bring back a
+            // server whose old process still holds that port or lock.
+            if (!to_close.empty()) {
+                using Op = decltype(asio::co_spawn(
+                    self->strand, close_then_connect(self, Retired{}), asio::deferred));
+                std::vector<Op> ops;
+                for (auto& r : to_close) {
+                    ops.push_back(asio::co_spawn(
+                        self->strand, close_then_connect(self, std::move(r)), asio::deferred));
+                }
+                auto [order, errors] =
+                    co_await asio::experimental::make_parallel_group(std::move(ops))
+                        .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+                for (const auto& e : errors) {
+                    if (e) {
+                        std::rethrow_exception(e); // a close never throws; a bug surfaces
+                    }
+                }
             }
             const std::scoped_lock lock(self->mu);
             if (!self->dirty) {
@@ -463,7 +503,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     }
 
     static asio::awaitable<void> close_then_connect(std::shared_ptr<Impl> self, Retired r) {
-        co_await r.client->transport().close();
+        co_await close_retired(self, r.client);
         self->spawn(r.successor);
     }
 
@@ -485,6 +525,18 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         for (auto& c : clients) {
             co_await c->transport().close();
         }
+        // Retired ones are closing on their own (bounded by the same ladder): wait for the last.
+        asio::steady_timer all_closed(self->strand, Clock::time_point::max());
+        {
+            const std::scoped_lock lock(self->mu);
+            if (self->closing.empty()) {
+                co_return;
+            }
+            self->closing_waiters.push_back(&all_closed);
+        }
+        (void)co_await all_closed.async_wait(asio::as_tuple(asio::use_awaitable));
+        const std::scoped_lock lock(self->mu);
+        std::erase(self->closing_waiters, &all_closed);
     }
 
     // ---- calls ---------------------------------------------------------------------------------
@@ -723,6 +775,7 @@ Manager::~Manager() {
     {
         const std::scoped_lock lock(impl_->mu);
         impl_->stopped = true;
+        clients = impl_->closing;
         for (auto& [name, s] : impl_->servers) {
             if (s.client) {
                 clients.push_back(s.client);

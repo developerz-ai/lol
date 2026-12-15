@@ -159,3 +159,13 @@ TEST_CASE("mcp config: ConfigWatch sees create, edit and delete", "[tools][mcp]"
     std::filesystem::remove(f);
     CHECK(w.changed());
 }
+
+TEST_CASE("mcp config: two accounts on one server never share a cached tool list", "[tools][mcp]") {
+    ServerConfig work;
+    work.name = "tracker-work";
+    work.kind = Kind::http;
+    work.url = "https://tracker.example.test/mcp";
+    auto personal = work;
+    personal.name = "tracker-personal";
+    CHECK(config_hash(work) != config_hash(personal));
+}
