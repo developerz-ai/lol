@@ -1,0 +1,147 @@
+#include "lol/net/proxy.hpp"
+
+#include <boost/asio/ip/address.hpp>
+#include <boost/system/error_code.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <utility>
+
+namespace lol::net {
+
+namespace {
+
+std::string first_set(const EnvLookup& env, const char* upper, const char* lower) {
+    for (const char* name : {upper, lower}) {
+        if (const char* value = env(name); value != nullptr && *value != '\0') {
+            return value;
+        }
+    }
+    return {};
+}
+
+bool iequals(std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) ==
+               std::tolower(static_cast<unsigned char>(y));
+    });
+}
+
+bool host_matches(std::string_view pattern, std::string_view host) {
+    if (pattern.starts_with('.')) {
+        pattern.remove_prefix(1);
+    }
+    if (pattern.starts_with('[') && pattern.ends_with(']')) {
+        pattern = pattern.substr(1, pattern.size() - 2);
+    }
+    if (iequals(pattern, host)) {
+        return true;
+    }
+    return host.size() > pattern.size() && host[host.size() - pattern.size() - 1] == '.' &&
+           iequals(host.substr(host.size() - pattern.size()), pattern);
+}
+
+// Compares IP literals by value: "[0:0:0:0:0:0:0:1]" and "::1" are one address.
+bool same_address(std::string_view entry, std::string_view host) {
+    if (entry.starts_with('[') && entry.ends_with(']')) {
+        entry = entry.substr(1, entry.size() - 2);
+    }
+    boost::system::error_code ec;
+    const auto a = boost::asio::ip::make_address(entry, ec);
+    if (ec) {
+        return false;
+    }
+    const auto b = boost::asio::ip::make_address(host, ec);
+    return !ec && a == b;
+}
+
+// "host", "host:port", "v6", "[v6]" or "[v6]:port" → host and port (0 = any).
+// nullopt when the port is not a number.
+std::optional<std::pair<std::string_view, std::uint16_t>> split_port(std::string_view entry) {
+    std::size_t colon = std::string_view::npos;
+    if (entry.starts_with('[')) {
+        const auto close = entry.find(']');
+        if (close != std::string_view::npos && close + 1 < entry.size() &&
+            entry[close + 1] == ':') {
+            colon = close + 1;
+        }
+    } else if (entry.find(':') == entry.rfind(':')) { // a bare IPv6 literal has several
+        colon = entry.find(':');
+    }
+    if (colon == std::string_view::npos) {
+        return std::pair{entry, std::uint16_t{0}};
+    }
+    std::uint16_t port = 0;
+    const auto digits = entry.substr(colon + 1);
+    const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), port);
+    if (ec != std::errc{} || ptr != digits.data() + digits.size() || port == 0) {
+        return std::nullopt;
+    }
+    return std::pair{entry.substr(0, colon), port};
+}
+
+} // namespace
+
+ProxyConfig ProxyConfig::from_env(const EnvLookup& env) {
+    return {
+        .https = first_set(env, "HTTPS_PROXY", "https_proxy"),
+        .http = first_set(env, "HTTP_PROXY", "http_proxy"),
+        .no_proxy = first_set(env, "NO_PROXY", "no_proxy"),
+    };
+}
+
+bool no_proxy_matches(std::string_view no_proxy, std::string_view host, std::uint16_t port) {
+    std::size_t pos = 0;
+    while (pos < no_proxy.size()) {
+        const auto end = no_proxy.find_first_of(", ", pos);
+        auto entry = no_proxy.substr(pos, end == std::string_view::npos ? end : end - pos);
+        pos = end == std::string_view::npos ? no_proxy.size() : end + 1;
+        if (entry.empty()) {
+            continue;
+        }
+        if (entry == "*") {
+            return true;
+        }
+        const auto split = split_port(entry);
+        if (!split || (split->second != 0 && split->second != port)) {
+            continue;
+        }
+        entry = split->first;
+        if (is_ip_literal(host)) {
+            if (same_address(entry, host)) {
+                return true;
+            }
+            continue;
+        }
+        if (host_matches(entry, host)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::expected<std::optional<Url>, Error> proxy_for(const ProxyConfig& config, const Url& target) {
+    const std::string& raw = target.tls ? config.https : config.http;
+    if (raw.empty() || no_proxy_matches(config.no_proxy, target.host, target.port)) {
+        return std::optional<Url>{};
+    }
+    // curl accepts "host:port" without a scheme; so do we.
+    auto proxy = parse_url(raw.find("://") == std::string::npos ? "http://" + raw : raw);
+    if (!proxy) {
+        return std::unexpected(make_error(
+            Code::proxy,
+            "bad proxy URL in " + std::string(target.tls ? "HTTPS_PROXY" : "HTTP_PROXY") + ": " +
+                proxy.error().message,
+            "unset it or set it to http://host:port"));
+    }
+    if (proxy->tls) {
+        return std::unexpected(
+            make_error(Code::proxy,
+                       "https:// proxies are not supported",
+                       "use the proxy's http:// address; the tunnel is still TLS"));
+    }
+    return std::optional<Url>{std::move(*proxy)};
+}
+
+} // namespace lol::net

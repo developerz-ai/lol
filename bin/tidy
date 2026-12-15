@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # clang-tidy (.clang-tidy: bugprone, clang-analyzer, concurrency, cppcoreguidelines, performance,
-# ...) over lol's own sources, through run-clang-tidy and a configured preset's compile database.
+# ...) over lol's own sources, one clang-tidy per file in parallel, with a configured preset's
+# compile database.
 #
 # Usage: bin/tidy [--preset <name>] [--all] [file...]
 #   file...        exactly these files
@@ -10,7 +11,7 @@
 #   --preset       compile database to use (default: debug); configure it first
 # Env:   LOL_TIDY=all|changed overrides the scope · LOL_JOBS parallel jobs (default 4)
 #
-# Exit codes: 0 clean · 75 no clang-tidy, run-clang-tidy or compile database · other: findings
+# Exit codes: 0 clean · 75 no clang-tidy or compile database · other: findings
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source bin/lib.sh
@@ -29,11 +30,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 need clang-tidy git
-version=$(clang-tidy --version | sed -n 's/.*version \([0-9]*\).*/\1/p')
-# The runner matching clang-tidy's version first: an unversioned run-clang-tidy can belong to an
-# older LLVM and default to its own clang-tidy, which may not parse the current libstdc++.
-runner=$(command -v "run-clang-tidy-$version" || command -v run-clang-tidy || true)
-[[ -n $runner ]] || { echo "bin/tidy: missing run-clang-tidy (or run-clang-tidy-$version)" >&2; exit 75; }
 db=build/$preset
 [[ -f $db/compile_commands.json ]] || { echo "bin/tidy: no $db/compile_commands.json: cmake --preset $preset" >&2; exit 75; }
 
@@ -74,9 +70,8 @@ if [[ ${#files[@]} -eq 0 ]]; then
     exit 0
 fi
 
-# run-clang-tidy takes regexes over the database's absolute paths: anchor each file exactly.
 root=$(pwd)
-regexes=()
+targets=()
 for f in "${files[@]}"; do
     if ! grep -qF "\"$root/$f\"" "$db/compile_commands.json"; then
         # Named on the command line: an error. Found by scope: a file this preset does not build
@@ -88,9 +83,67 @@ for f in "${files[@]}"; do
         echo "bin/tidy: $f is not built by the $preset preset, not checked here" >&2
         continue
     fi
-    regexes+=("^$(sed 's/[.[\*^$()+?{|]/\\&/g' <<< "$root/$f")\$")
+    targets+=("$f")
 done
-[[ ${#regexes[@]} -gt 0 ]] || { echo "bin/tidy: nothing in scope is built by the $preset preset" >&2; exit 0; }
-echo "bin/tidy: ${#regexes[@]} file(s), $preset database" >&2
+[[ ${#targets[@]} -gt 0 ]] || { echo "bin/tidy: nothing in scope is built by the $preset preset" >&2; exit 0; }
+echo "bin/tidy: ${#targets[@]} file(s), $preset database" >&2
+
+# One clang-tidy per file, so each file's exit status is judged against its own output.
 # GCC-only warning flags in a GCC database are unknown to clang: not a finding.
-"$runner" -quiet -clang-tidy-binary "$(command -v clang-tidy)" -p "$db" -j "${LOL_JOBS:-4}" -extra-arg=-Wno-unknown-warning-option "${regexes[@]}"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+for i in "${!targets[@]}"; do printf '%s\0%s\0' "$i" "${targets[$i]}"; done |
+    xargs -0 -n 2 -P "${LOL_JOBS:-4}" sh -c \
+        'clang-tidy -p "$0" --quiet --extra-arg=-Wno-unknown-warning-option "$3" >"$1/$2.log" 2>&1
+         echo $? >"$1/$2.status"' "$db" "$out"
+
+# Two verified analyzer false positives inside third-party headers are still reported when their
+# path passes through our code (such a note overrides HeaderFilterRegex), and the header can be
+# neither fixed nor NOLINTed from here, so exactly these are dropped with their notes:
+#   boost/asio/   core.CallAndMessage, core.NullDereference: the analyzer does not model C++20
+#                 coroutine promises, so every co_await sees an "uninitialized" frame pointer
+#   catch2/       optin.core.EnumCastOutOfRange: REQUIRE_FALSE ORs ResultDisposition flags
+# Any other finding, in any file, stays.
+# filter <log>: prints the log without those findings; the last line is "<errors> <dropped>".
+filter() {
+    awk -v src="$root/src/" -v tests="$root/tests/" '
+        /^\/[^:]+:[0-9]+:[0-9]+: (warning|error): / {
+            path = substr($0, 1, index($0, ":") - 1)
+            ours = index(path, src) == 1 || index(path, tests) == 1
+            asio = index(path, "/include/boost/asio/") > 0 &&
+                $0 ~ /\[clang-analyzer-core\.(CallAndMessage|NullDereference)[],]/
+            catch2 = index(path, "/include/catch2/") > 0 &&
+                $0 ~ /\[clang-analyzer-optin\.core\.EnumCastOutOfRange[],]/
+            drop = !ours && (asio || catch2)
+            if (drop) dropped++
+            else if ($0 ~ /: error: /) errors++
+        }
+        /^[0-9]+ (warnings?|errors?)( and [0-9]+ errors?)? generated|^Suppressed |^Use -header-filter/ {
+            drop = 0
+        }
+        /^Error while processing / { errors++ }
+        !drop { print }
+        END { print errors + 0, dropped + 0 }
+    ' "$1"
+}
+
+status=0
+dropped_total=0
+for i in "${!targets[@]}"; do
+    code=$(cat "$out/$i.status")
+    [[ $code -eq 0 ]] && { cat "$out/$i.log"; continue; }
+    filtered=$(filter "$out/$i.log")
+    read -r errors dropped <<<"${filtered##*$'\n'}"
+    printf '%s\n' "${filtered%$'\n'*}"
+    dropped_total=$((dropped_total + dropped))
+    # Green only when clang-tidy ran to completion (exit 1 = findings) and every error it
+    # reported was a dropped third-party finding. A crash, a signal or one kept error is red.
+    if [[ $code -ne 1 || $errors -gt 0 || $dropped -eq 0 ]]; then
+        echo "bin/tidy: ${targets[$i]} is red (clang-tidy exit $code)" >&2
+        status=1
+    fi
+done
+if [[ $dropped_total -gt 0 ]]; then
+    echo "bin/tidy: dropped $dropped_total clang-analyzer finding(s) located in third-party headers" >&2
+fi
+exit "$status"

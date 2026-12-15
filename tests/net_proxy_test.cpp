@@ -1,0 +1,167 @@
+#include "lol/net/ca.hpp"
+#include "lol/net/proxy.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <map>
+#include <set>
+#include <string>
+
+using lol::net::CaSource;
+using lol::net::Code;
+using lol::net::ProxyConfig;
+
+namespace {
+
+lol::net::EnvLookup env_of(std::map<std::string, std::string> vars) {
+    return [vars = std::move(vars)](const char* name) -> const char* {
+        const auto it = vars.find(name);
+        return it == vars.end() ? nullptr : it->second.c_str();
+    };
+}
+
+lol::net::Url url(const char* text) {
+    auto parsed = lol::net::parse_url(text);
+    REQUIRE(parsed.has_value());
+    return *parsed;
+}
+
+} // namespace
+
+TEST_CASE("proxy: a bad proxy URL is an error, never a silent bypass", "[net][proxy]") {
+    const ProxyConfig config{.https = "http://[broken", .http = {}, .no_proxy = {}};
+    auto proxy = lol::net::proxy_for(config, url("https://api.x.com/"));
+    REQUIRE_FALSE(proxy.has_value());
+    CHECK(proxy.error().code == Code::proxy);
+    CHECK_FALSE(proxy.error().fix.empty());
+}
+
+TEST_CASE("proxy: https:// proxies are refused with a fix", "[net][proxy]") {
+    const ProxyConfig config{.https = "https://proxy:443", .http = {}, .no_proxy = {}};
+    auto proxy = lol::net::proxy_for(config, url("https://api.x.com/"));
+    REQUIRE_FALSE(proxy.has_value());
+    CHECK(proxy.error().code == Code::proxy);
+}
+
+TEST_CASE("proxy: from_env reads upper case first, then lower", "[net][proxy]") {
+    const auto config = ProxyConfig::from_env(env_of({{"HTTPS_PROXY", "http://up:1"},
+                                                      {"https_proxy", "http://low:1"},
+                                                      {"http_proxy", "http://plain:2"},
+                                                      {"no_proxy", "localhost"}}));
+    CHECK(config.https == "http://up:1");
+    CHECK(config.http == "http://plain:2");
+    CHECK(config.no_proxy == "localhost");
+    CHECK(ProxyConfig::from_env(env_of({{"HTTPS_PROXY", ""}})).https.empty());
+}
+
+TEST_CASE("proxy: picks the proxy by scheme and honours NO_PROXY", "[net][proxy]") {
+    const ProxyConfig config{
+        .https = "corp:3128", .http = "http://web:8080", .no_proxy = "internal.x"};
+    auto https = lol::net::proxy_for(config, url("https://api.x.com/"));
+    REQUIRE(https.has_value());
+    REQUIRE(https->has_value());
+    CHECK(https->value_or(lol::net::Url{}).authority() == "corp:3128"); // scheme-less, like curl
+
+    auto http = lol::net::proxy_for(config, url("http://api.x.com/"));
+    REQUIRE(http.has_value());
+    REQUIRE(http->has_value());
+    CHECK(http->value_or(lol::net::Url{}).authority() == "web:8080");
+
+    auto bypass = lol::net::proxy_for(config, url("https://a.internal.x/"));
+    REQUIRE(bypass.has_value());
+    CHECK_FALSE(bypass->has_value());
+
+    auto direct = lol::net::proxy_for(ProxyConfig{}, url("https://api.x.com/"));
+    REQUIRE(direct.has_value());
+    CHECK_FALSE(direct->has_value());
+}
+
+TEST_CASE("proxy: NO_PROXY matching", "[net][proxy]") {
+    struct Case {
+        Case(const char* n, const char* h, std::uint16_t p, bool m)
+            : no_proxy(n), host(h), port(p), match(m) {}
+
+        const char* no_proxy;
+        const char* host;
+        std::uint16_t port;
+        bool match;
+    };
+
+    for (const auto& c : {
+             Case{"", "a.com", 443, false},
+             Case{"*", "a.com", 443, true},
+             Case{"a.com", "a.com", 443, true},
+             Case{"a.com", "x.a.com", 443, true},
+             Case{".a.com", "x.a.com", 443, true},
+             Case{".a.com", "a.com", 443, true},
+             Case{"a.com", "ba.com", 443, false},
+             Case{"A.COM", "a.com", 443, true},
+             Case{"b.com, a.com", "a.com", 443, true},
+             Case{"b.com,,a.com", "a.com", 443, true},
+             Case{"a.com:8443", "a.com", 443, false},
+             Case{"a.com:8443", "a.com", 8443, true},
+             Case{"a.com:nope", "a.com", 443, false},
+             Case{"127.0.0.1", "127.0.0.1", 80, true},
+             Case{"127.0.0.1", "127.0.0.2", 80, false},
+             Case{"0.0.1", "127.0.0.1", 80, false}, // IPs never suffix-match
+             Case{"::1", "::1", 80, true},
+             Case{"[::1]", "::1", 80, true},
+             Case{"[::1]:80", "::1", 80, true},
+             Case{"[::1]:81", "::1", 80, false},
+             Case{"[0:0:0:0:0:0:0:1]", "::1", 80, true}, // compared as addresses, not text
+             Case{"0:0::1", "::1", 80, true},
+             Case{"::2", "::1", 80, false},
+             Case{"localhost", "localhost", 80, true},
+         }) {
+        INFO(c.no_proxy << " vs " << c.host << ":" << c.port);
+        CHECK(lol::net::no_proxy_matches(c.no_proxy, c.host, c.port) == c.match);
+    }
+}
+
+TEST_CASE("ca: probe order for a static OpenSSL", "[net][ca]") {
+    std::set<std::string> files;
+    std::set<std::string> dirs;
+    const lol::net::PathProbe probe = [&](const std::string& path, bool dir) {
+        return dir ? dirs.contains(path) : files.contains(path);
+    };
+
+    SECTION("nothing found falls back to OpenSSL defaults") {
+        CHECK_FALSE(lol::net::find_ca_bundle("", env_of({}), probe).has_value());
+    }
+    SECTION("configured ca_file wins even when missing, so loading fails loudly") {
+        files = {"/etc/ssl/certs/ca-certificates.crt"};
+        CHECK(lol::net::find_ca_bundle(
+                  "/my/ca.pem", env_of({{"SSL_CERT_FILE", "/env.pem"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/my/ca.pem"});
+    }
+    SECTION("SSL_CERT_FILE, then SSL_CERT_DIR, when they exist") {
+        files = {"/env.pem", "/etc/ssl/cert.pem"};
+        dirs = {"/env.d"};
+        CHECK(lol::net::find_ca_bundle(
+                  "", env_of({{"SSL_CERT_FILE", "/env.pem"}, {"SSL_CERT_DIR", "/env.d"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/env.pem"});
+        CHECK(lol::net::find_ca_bundle(
+                  "",
+                  env_of({{"SSL_CERT_FILE", "/gone.pem"}, {"SSL_CERT_DIR", "/env.d"}}),
+                  probe) == CaSource{.kind = CaSource::Kind::dir, .path = "/env.d"});
+        CHECK(lol::net::find_ca_bundle("", env_of({{"SSL_CERT_DIR", "/gone.d"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/etc/ssl/cert.pem"});
+    }
+    SECTION("SSL_CERT_DIR is a ':'-separated list; the directories that exist are kept") {
+        files = {"/etc/ssl/cert.pem"};
+        dirs = {"/etc/ssl/certs", "/opt/corp/ca"};
+        CHECK(lol::net::find_ca_bundle(
+                  "", env_of({{"SSL_CERT_DIR", "/etc/ssl/certs:/gone.d::/opt/corp/ca"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::dir, .path = "/etc/ssl/certs:/opt/corp/ca"});
+    }
+    SECTION("distro bundles in order: Debian before Fedora before Alpine") {
+        files = {"/etc/ssl/cert.pem",
+                 "/etc/pki/tls/certs/ca-bundle.crt",
+                 "/etc/ssl/certs/ca-certificates.crt"};
+        CHECK(lol::net::find_ca_bundle("", env_of({}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/etc/ssl/certs/ca-certificates.crt"});
+        files.erase("/etc/ssl/certs/ca-certificates.crt");
+        CHECK(lol::net::find_ca_bundle("", env_of({}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/etc/pki/tls/certs/ca-bundle.crt"});
+    }
+}
