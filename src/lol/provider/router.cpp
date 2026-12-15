@@ -2,10 +2,15 @@
 
 #include <algorithm>
 #include <utility>
+#include <vector>
 
 namespace lol::provider {
 
 namespace {
+
+Error cancelled() {
+    return Error{.kind = ErrorKind::cancelled, .message = "cancelled while waiting to retry"};
+}
 
 constexpr double kPerMillion = 1'000'000.0;
 
@@ -15,11 +20,15 @@ void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
 
 } // namespace
 
-double cost_of(const Usage& usage, const Pricing& pricing) {
+std::optional<double> cost_of(const Usage& usage, const Pricing& pricing) {
+    if ((usage.cache_read > 0 && !pricing.cache_read) ||
+        (usage.cache_write > 0 && !pricing.cache_write)) {
+        return std::nullopt;
+    }
     return (static_cast<double>(usage.in) * pricing.in +
             static_cast<double>(usage.out) * pricing.out +
-            static_cast<double>(usage.cache_read) * pricing.cache_read +
-            static_cast<double>(usage.cache_write) * pricing.cache_write) /
+            static_cast<double>(usage.cache_read) * pricing.cache_read.value_or(0) +
+            static_cast<double>(usage.cache_write) * pricing.cache_write.value_or(0)) /
            kPerMillion;
 }
 
@@ -52,7 +61,10 @@ void Router::report_usage(const Target& target, const Message& message) const {
                        .provider = target.provider->name(),
                        .model = target.model,
                        .usage = message.usage};
-    if (deps_.catalog != nullptr) {
+    const auto& u = message.usage;
+    const bool reported = u.in != 0 || u.out != 0 || u.cache_read != 0 || u.cache_write != 0;
+    // No usage event: the turn's size is unknown, so its cost is too (never a made-up $0).
+    if (deps_.catalog != nullptr && reported) {
         if (const auto info = deps_.catalog->find(target.provider->name(), target.model);
             info && info->pricing) {
             record.cost_usd = cost_of(message.usage, *info->pricing);
@@ -65,50 +77,89 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                                                                      EventSink& sink) {
     while (true) {
         std::optional<Error> last{};
+        std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
         std::optional<SystemTime> earliest_reset{};
-
+        std::vector<const Target*> pass{};
         for (const auto& target : targets_) {
-            const auto& name = target.provider->name();
-            if (const auto until = deps_.gauge.exhausted_until(name, deps_.clock.now())) {
-                keep_earliest(earliest_reset, *until);
-                continue;
-            }
-            if (last && deps_.listener != nullptr) {
-                deps_.listener->on_failover(*last, target);
-            }
-            request.model = target.model;
+            pass.push_back(&target);
+        }
 
-            bool out_of_fuel = false;
-            for (std::size_t attempt = 0;; ++attempt) {
-                auto result = co_await target.provider->stream(request, sink);
-                if (result) {
-                    report_usage(target, *result);
-                    co_return std::move(*result);
+        while (!pass.empty()) {
+            std::vector<const Target*> skipped{};
+            for (const auto* target : pass) {
+                const auto& name = target->provider->name();
+                if (const auto until = deps_.gauge.exhausted_until(name, deps_.clock.now())) {
+                    keep_earliest(earliest_reset, *until);
+                    skipped.push_back(target);
+                    continue;
                 }
-                Error error = std::move(result.error());
-                if (error.output_started || error.kind == ErrorKind::cancelled) {
-                    co_return std::unexpected(std::move(error)); // never retry after output
+                if (last && deps_.listener != nullptr) {
+                    deps_.listener->on_failover(*last, *target);
                 }
-                const auto now = deps_.clock.now();
-                if (const auto reset = usage_limit_reset(error, now)) {
-                    deps_.gauge.mark_exhausted(name, *reset); // a wait, not a failure: no retries
-                    keep_earliest(earliest_reset, *reset);
-                    out_of_fuel = true;
-                    last = std::move(error);
-                    break;
+                request.model = target->model;
+
+                bool out_of_fuel = false;
+                for (std::size_t attempt = 0;; ++attempt) {
+                    auto result = co_await target->provider->stream(request, sink);
+                    if (result) {
+                        report_usage(*target, *result);
+                        co_return std::move(*result);
+                    }
+                    Error error = std::move(result.error());
+                    const auto now = deps_.clock.now();
+                    const auto reset = error.kind == ErrorKind::cancelled
+                                           ? std::nullopt
+                                           : usage_limit_reset(error, now);
+                    if (reset) {
+                        // Recorded even when output already went out: the next turn must not
+                        // call a provider that is out of fuel.
+                        deps_.gauge.mark_exhausted(name, *reset);
+                    }
+                    if (error.output_started || error.kind == ErrorKind::cancelled) {
+                        co_return std::unexpected(std::move(error)); // never retry after output
+                    }
+                    if (reset) { // a wait, not a failure: no retries
+                        keep_earliest(earliest_reset, *reset);
+                        out_of_fuel = true;
+                        last = std::move(error);
+                        break;
+                    }
+                    if (!is_retryable(error) || attempt == kBackoff.size()) {
+                        last = std::move(error);
+                        break;
+                    }
+                    const auto delay =
+                        retry_after(error.headers, now).value_or(kBackoff.at(attempt));
+                    if (!co_await deps_.clock.sleep_for(delay)) {
+                        co_return std::unexpected(cancelled());
+                    }
                 }
-                if (!is_retryable(error) || attempt == kBackoff.size()) {
-                    last = std::move(error);
-                    break;
+                if (out_of_fuel) {
+                    skipped.push_back(target); // its quota may be back after the others' backoffs
+                } else {
+                    if (!can_fail_over(*last)) {
+                        co_return std::unexpected(std::move(*last)); // a 400 fails anywhere
+                    }
+                    failed = last;
                 }
-                const auto delay = retry_after(error.headers, now).value_or(kBackoff.at(attempt));
-                co_await deps_.clock.sleep_for(delay);
             }
-            if (!out_of_fuel && !can_fail_over(*last)) {
-                co_return std::unexpected(std::move(*last)); // e.g. a 400: elsewhere fails the same
+            // The backoffs took time: a target skipped for fuel may have its quota back. Give
+            // those one more try before giving up.
+            pass.clear();
+            if (failed) {
+                for (const auto* target : skipped) {
+                    if (!deps_.gauge.exhausted_until(target->provider->name(), deps_.clock.now())) {
+                        pass.push_back(target);
+                    }
+                }
             }
         }
 
+        // Park only when every target is out of fuel: a target that failed otherwise has had
+        // its retries, and waiting for another's quota would retry it forever.
+        if (failed) {
+            co_return std::unexpected(std::move(*failed));
+        }
         if (!earliest_reset) {
             co_return std::unexpected(
                 last ? std::move(*last)
@@ -119,7 +170,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
         }
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(*earliest_reset - deps_.clock.now());
-        co_await deps_.clock.sleep_for(std::max(wait, std::chrono::milliseconds{0}));
+        if (!co_await deps_.clock.sleep_for(std::max(wait, std::chrono::milliseconds{0}))) {
+            co_return std::unexpected(cancelled());
+        }
     }
 }
 

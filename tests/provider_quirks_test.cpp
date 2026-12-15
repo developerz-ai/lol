@@ -127,6 +127,9 @@ TEST_CASE("endpoint URL helpers", "[provider][endpoint]") {
     CHECK(api_root("https://router.example.com") == "https://router.example.com/v1");
     CHECK(api_root("https://api.z.ai/api/anthropic") == "https://api.z.ai/api/anthropic/v1");
     CHECK(api_root("https://x.example/vision") == "https://x.example/vision/v1");
+    CHECK(api_root("https://v1") == "https://v1/v1"); // a host, not a version
+    CHECK(api_root("https://llm.example.test/v1beta/openai/") ==
+          "https://llm.example.test/v1beta/openai"); // an explicit root is kept
 
     CHECK(dialect_from_string("openai-responses") == Dialect::openai_responses);
     CHECK_FALSE(dialect_from_string("gemini").has_value());
@@ -137,4 +140,195 @@ TEST_CASE("endpoint URL helpers", "[provider][endpoint]") {
     CHECK(a[0].name == "x-api-key");
     CHECK(a[1].value == "2023-06-01");
     CHECK(auth_headers(Dialect::openai_chat, "k").front().value == "Bearer k");
+}
+
+TEST_CASE("endpoint: plain http is refused except to a local model", "[provider][endpoint]") {
+    const auto at = [](std::string base) {
+        return check_endpoint(Endpoint{.name = "p", .base_url = std::move(base), .key = "k"});
+    };
+    const auto remote = at("http://llm.example.test/v1");
+    REQUIRE_FALSE(remote.has_value());
+    CHECK(remote.error().kind == ErrorKind::config);
+    CHECK_FALSE(at("ftp://llm.example.test").has_value());
+    CHECK(at("https://llm.example.test/v1").has_value());
+    CHECK(at("http://localhost:8000/v1").has_value());
+    CHECK(at("http://127.0.0.1:8000/v1").has_value());
+    CHECK(at("http://[::1]:8000/v1").has_value());
+    CHECK_FALSE(at("http://127.0.0.1.example.test/v1").has_value()); // a name, not an address
+    CHECK_FALSE(at("http://127.evil.example.test/v1").has_value());
+}
+
+TEST_CASE("endpoint: API paths keep the base query; cache identities drop credentials",
+          "[provider][endpoint]") {
+    CHECK(api_url("https://x.example.test/v1?api-version=1", "/chat/completions") ==
+          "https://x.example.test/v1/chat/completions?api-version=1");
+    CHECK(api_url("https://x.example.test/openai#frag", "/models") ==
+          "https://x.example.test/openai/v1/models");
+    CHECK(api_url("https://x.example.test/v1/", "/models") == "https://x.example.test/v1/models");
+
+    CHECK(api_url("https://x.example.test/v1?tenant=work", "/models?limit=1000") ==
+          "https://x.example.test/v1/models?limit=1000&tenant=work");
+
+    const auto keyed = endpoint_identity("https://user:secret@example.com/v1/?key=secret#f");
+    CHECK(keyed.starts_with("https://example.com/v1?#"));
+    CHECK(keyed.size() == std::string_view{"https://example.com/v1?#"}.size() + 16);
+    CHECK(keyed.find("secret") == std::string::npos);
+    CHECK(endpoint_identity("https://x.example.test") == "https://x.example.test");
+    // A tenant tells two endpoints apart; no query value shows, whatever its name or spelling.
+    CHECK(endpoint_identity("https://x.example.test/v1?tenant=work") !=
+          endpoint_identity("https://x.example.test/v1?tenant=home"));
+    for (const auto* url : {"https://x.example.test/v1?client_secret=abc123",
+                            "https://x.example.test/v1?%74oken=abc123"}) {
+        CAPTURE(url);
+        CHECK(endpoint_identity(url).find("abc123") == std::string::npos);
+    }
+    // A credential's value is not even hashed: two tokens give the same identity, so the digest
+    // cannot be brute-forced back to a short token.
+    CHECK(endpoint_identity("https://x.example.test/v1?tenant=a&token=1234") ==
+          endpoint_identity("https://x.example.test/v1?tenant=a&token=9876"));
+    // Long non-secret values still separate tenants.
+    CHECK(endpoint_identity("https://x.example.test/v1?tenant=workspace-a") !=
+          endpoint_identity("https://x.example.test/v1?tenant=workspace-b"));
+    CHECK(endpoint_identity("https://x.example.test/v1?namespace=team-a") !=
+          endpoint_identity("https://x.example.test/v1?namespace=team-b"));
+    // An unknown parameter (a login code) adds its name only: its value is not even hashed.
+    CHECK(endpoint_identity("https://x.example.test/v1?code=12345678") ==
+          endpoint_identity("https://x.example.test/v1?code=87654321"));
+    // A credential-like name hides its value, whatever its length.
+    CHECK(endpoint_identity("https://x.example.test/v1?client_secret=abc") ==
+          endpoint_identity("https://x.example.test/v1?client_secret=xyz"));
+}
+
+TEST_CASE("redaction: every secret an endpoint carries, short keys as whole tokens",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p",
+                     .base_url = "https://user:pa55word@example.com/v1?sig=abcdefghij",
+                     .key = "short7k"};
+    CHECK(redact("bad key short7k, sig abcdefghij, pw pa55word", e) ==
+          "bad key [redacted], sig [redacted], pw [redacted]");
+    CHECK(redact("ashort7kb stays", e) == "ashort7kb stays"); // inside a word: not the key
+    CHECK(redact("anything", std::string_view{}) == "anything");
+
+    // Decoded and JSON-escaped spellings, and a long value under any parameter name.
+    const Endpoint encoded{
+        .name = "p",
+        .base_url = "https://example.com/v1?access_token=a%2Bb%2Fc12345&client_secret=xyzxyzxyz1",
+        .key = R"(k\ey"0123456)"};
+    CHECK(redact("token a+b/c12345 and a%2Bb%2Fc12345, secret xyzxyzxyz1", encoded) ==
+          "token [redacted] and [redacted], secret [redacted]");
+    CHECK(redact(R"({"error":"bad key k\\ey\"0123456"})", encoded) ==
+          R"({"error":"bad key [redacted]"})");
+    // A whole userinfo is a credential too; "code" is a credential name at any length.
+    const Endpoint bare{
+        .name = "p", .base_url = "https://tok3nvalue@example.com/v1?code=abc", .key = "k"};
+    CHECK(redact("bad tok3nvalue, code abc", bare) == "bad [redacted], code [redacted]");
+    // Any query value of 4+ characters stays out of diagnostics, whatever it is called.
+    const Endpoint six{
+        .name = "p", .base_url = "https://example.com/v1?client_id=abc123", .key = "k"};
+    CHECK(redact("unknown client abc123", six) == "unknown client [redacted]");
+    // Unicode escapes in a JSON body are decoded before matching.
+    CHECK(redact(R"({"error":"key \u0073hort7k"})", e) == R"({"error":"key [redacted]"})");
+    // Linear in the number of matches.
+    std::string many{};
+    for (int i = 0; i < 20000; ++i) {
+        many += "k ";
+    }
+    CHECK(redact(many, "k").starts_with("[redacted] [redacted]"));
+
+    const auto kept = decision_headers({{"Retry-After", "3"},
+                                        {"x-ratelimit-reset-tokens", "1s"},
+                                        {"x-echo-key", "short7k"},
+                                        {"x-ratelimit-short7k", "1"}, // the key in a name
+                                        {"set-cookie", "a=b"}},
+                                       e);
+    REQUIRE(kept.size() == 2);
+    CHECK(kept[0].name == "Retry-After");
+    CHECK(kept[1].name == "x-ratelimit-reset-tokens");
+}
+
+TEST_CASE("quirks: a refused active field switches even without the other name",
+          "[provider][quirks]") {
+    Quirks q{.max_tokens_field = MaxTokensField::max_tokens};
+    CHECK(learn_from_400(R"({"error":{"message":"Unknown parameter: 'max_tokens'."}})", q));
+    CHECK(q.max_tokens_field == MaxTokensField::max_completion_tokens);
+    CHECK(learn_from_400(
+        R"({"error":{"message":"Unsupported parameter: 'max_completion_tokens'."}})", q));
+    CHECK(q.max_tokens_field == MaxTokensField::max_tokens);
+
+    Quirks r{.thinking = ThinkingFormat::openai};
+    CHECK(learn_from_400(R"({"error":{"message":"Unsupported parameter: 'reasoning'."}})", r));
+    CHECK(r.thinking == ThinkingFormat::none);
+}
+
+TEST_CASE("quirks: a value error never switches the token field; require_parameters stays",
+          "[provider][quirks]") {
+    auto openai = quirks_for_host("api.openai.com");
+    const auto before = openai;
+    CHECK_FALSE(learn_from_400(R"({"error":{"message":"Invalid value for 'max_completion_tokens': )"
+                               R"(must be at least 1","type":"invalid_request_error"}})",
+                               openai));
+    CHECK(openai == before);
+
+    auto openrouter = quirks_for_host("openrouter.ai");
+    CHECK_FALSE(learn_from_400("unsupported parameter: require_parameters", openrouter));
+    CHECK(openrouter.require_parameters);
+}
+
+TEST_CASE("decision headers keep typed values unredacted and drop leaking ones",
+          "[provider][endpoint]") {
+    const Endpoint e{
+        .name = "p", .base_url = "https://example.com/v1?tenant=3600", .key = "sk-test-0123456789"};
+    const auto kept = decision_headers({{"retry-after", "3600"},
+                                        {"x-ratelimit-reset-tokens", "sk-test-0123456789"},
+                                        {"x-ratelimit-reset-requests", "<html>"}},
+                                       e);
+    REQUIRE(kept.size() == 1);
+    CHECK(kept[0].value == "3600");
+}
+
+TEST_CASE("redaction: a userinfo password keeps its literal plus when decoded",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://u:a+b%2Fcdefgh@example.com/v1", .key = "k"};
+    CHECK(redact("pw a+b/cdefgh", e) == "pw [redacted]");
+}
+
+TEST_CASE("decision headers must have their own format and never echo a key",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://example.com/v1", .key = "1234567"};
+    const auto kept =
+        decision_headers({{"retry-after", "1234567"},
+                          {"retry-after-ms", "abcdefg"},
+                          {"anthropic-ratelimit-tokens-reset", "2026-12-14T12:30:00Z"},
+                          {"x-ratelimit-reset-tokens", "6m0s"},
+                          {"retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"}},
+                         e);
+    REQUIRE(kept.size() == 3);
+    CHECK(kept[0].name == "anthropic-ratelimit-tokens-reset");
+    CHECK(kept[1].value == "6m0s");
+    CHECK(kept[2].value == "Wed, 21 Oct 2015 07:28:00 GMT");
+}
+
+TEST_CASE("decision headers: short query credentials are dropped, header names in any case",
+          "[provider][endpoint]") {
+    const Endpoint e{
+        .name = "p", .base_url = "https://example.com/v1?api_key=1234567&tenant=3600", .key = "k"};
+    const auto kept =
+        decision_headers({{"Retry-After", "1234567"},
+                          {"retry-after-ms", "3600"},
+                          {"Anthropic-RateLimit-Tokens-Reset", "2026-12-14T12:30:00Z"}},
+                         e);
+    REQUIRE(kept.size() == 2);
+    CHECK(kept[0].value == "3600");
+    CHECK(kept[1].name == "Anthropic-RateLimit-Tokens-Reset");
+}
+
+TEST_CASE("decision headers: a credential inside a value drops the header",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://example.com/v1", .key = "1234567"};
+    CHECK(decision_headers({{"retry-after-ms", "1234567.0"}}, e).empty());
+}
+
+TEST_CASE("decision headers: pwd is a credential name", "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://example.com/v1?pwd=7654321", .key = "k"};
+    CHECK(decision_headers({{"retry-after-ms", "7654321.0"}}, e).empty());
 }

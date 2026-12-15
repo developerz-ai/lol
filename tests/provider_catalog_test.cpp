@@ -78,7 +78,7 @@ TEST_CASE("parse_model_list reads every source's shape", "[provider][catalog]") 
     REQUIRE(claude.pricing.has_value());
     CHECK_THAT(must(claude.pricing).in, Catch::Matchers::WithinAbs(3.0, 1e-9));
     CHECK_THAT(must(claude.pricing).out, Catch::Matchers::WithinAbs(15.0, 1e-9));
-    CHECK_THAT(must(claude.pricing).cache_write, Catch::Matchers::WithinAbs(3.75, 1e-9));
+    CHECK_THAT(must(must(claude.pricing).cache_write), Catch::Matchers::WithinAbs(3.75, 1e-9));
     CHECK((*openrouter)[1].tools == false);
     CHECK((*openrouter)[1].pricing == Pricing{}); // free is a price: $0, not unknown
 
@@ -93,12 +93,13 @@ TEST_CASE("parse_model_list reads every source's shape", "[provider][catalog]") 
 TEST_CASE("models.dev: first-party entry wins, enrich fills only unknowns", "[provider][catalog]") {
     const auto dev = parse_models_dev(kModelsDev);
     REQUIRE(dev.has_value());
-    REQUIRE(dev->contains("gpt-test"));
-    CHECK(dev->at("gpt-test").name == "GPT Test");
+    REQUIRE(dev->contains("openai/gpt-test"));
+    REQUIRE(dev->contains("openrouter/openai/gpt-test"));
+    CHECK(dev->at("openai/gpt-test").name == "GPT Test");
 
     auto models = *parse_model_list(kOpenAiList);
     models.push_back(ModelInfo{.id = "openai/GPT-Test:beta", .context = 5});
-    enrich(models, *dev);
+    enrich(models, *dev, "openai");
     CHECK(models[0].context == 400000);
     CHECK(models[0].max_output == 128000);
     CHECK(models[0].tools == true);
@@ -162,7 +163,7 @@ TEST_CASE("catalog: fetch, enrich, cache 24 h, learn limits", "[provider][catalo
     CHECK(cached->models == first->models);
     CHECK(t.requests.size() == 2); // no network
 
-    catalog.learn_context("openai", "gpt-test", 272000);
+    catalog.learn_context(openai, "gpt-test", 272000);
     CHECK(must(catalog.find("openai", "gpt-test")).context == 272000);
     CHECK_FALSE(catalog.find("openai", "nope").has_value());
     CHECK_FALSE(catalog.find("other", "gpt-test").has_value());
@@ -255,4 +256,155 @@ TEST_CASE("probe: Anthropic itself, OpenAI itself, and a list that is missing",
     t.push(response(404, "not found"));
     CHECK(*run(probe(t, kv, ep("local", "http://localhost:8000/v1"))) ==
           Capabilities{.openai_chat = true});
+}
+
+TEST_CASE("probe: a transient failure is not cached as an answer", "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    const auto router = ep("mar", "https://router.example.test");
+
+    t.push(response(503, "busy")); // /models down: an error, nothing cached
+    const auto down = run(probe(t, kv, router));
+    REQUIRE_FALSE(down.has_value());
+    CHECK(down.error().status == 503);
+    CHECK(kv.values.empty());
+
+    t.push(ok(kOpenRouterList)); // /messages busy: answered for now, asked again next time
+    t.push(response(503, "busy"));
+    CHECK(*run(probe(t, kv, router)) == Capabilities{.openai_chat = true});
+    CHECK(kv.values.empty());
+
+    t.push(ok(kOpenRouterList));
+    t.push(ok(R"({"type":"message","content":[]})"));
+    CHECK(*run(probe(t, kv, router)) == Capabilities{.anthropic = true, .openai_chat = true});
+    CHECK(t.requests.size() == 5);
+    CHECK(kv.values.size() == 1);
+}
+
+TEST_CASE("probe and catalog: credentials in the base URL never reach a cache key",
+          "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto keyed = ep("mar", "https://user:s3cret@example.com/v1?key=s3cret");
+    t.push(ok(kOpenAiList));
+    REQUIRE(run(probe(t, kv, keyed)).has_value());
+    CHECK(t.requests[0].url == "https://user:s3cret@example.com/v1/models?key=s3cret");
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(keyed)).has_value());
+    catalog.learn_context(keyed, "gpt-test", 1000);
+    for (const auto& [key, value] : kv.values) {
+        CAPTURE(key);
+        CHECK(key.find("s3cret") == std::string::npos);
+    }
+}
+
+TEST_CASE("catalog: a non-Anthropic list is one page; stalled paging is an error",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(R"({"data":[{"id":"m"}],"has_more":true,"last_id":"m"})"));
+    t.push(ok(kModelsDev));
+    const auto one = run(catalog.models(ep("compat", "https://llm.example.test/v1")));
+    REQUIRE(one.has_value());
+    CHECK(one->models.size() == 1);
+    CHECK(t.requests.size() == 2);
+
+    t.push(ok(R"({"data":[{"id":"a"}],"has_more":true,"last_id":"a"})"));
+    t.push(ok(R"({"data":[{"id":"a"}],"has_more":true,"last_id":"a"})"));
+    const auto stalled =
+        run(catalog.models(ep("anthropic", "https://api.anthropic.com", Dialect::anthropic)));
+    REQUIRE_FALSE(stalled.has_value());
+    CHECK(stalled.error().message == "model list pagination did not advance");
+}
+
+TEST_CASE("catalog: enrichment is retried after a models.dev outage; resellers keep their prices",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    t.push(ok(kOpenAiList));
+    t.push(net_error(lol::net::Code::resolve, "no dns"));
+    const auto bare = run(catalog.models(openai));
+    REQUIRE(bare.has_value());
+    CHECK(bare->metadata_error.has_value());
+    CHECK(bare->models[0].context == 0);
+
+    t.push(ok(kModelsDev)); // the list is cached; only models.dev is asked again
+    const auto enriched = run(catalog.models(openai));
+    REQUIRE(enriched.has_value());
+    CHECK_FALSE(enriched->metadata_error.has_value());
+    CHECK(enriched->models[0].context == 400000);
+    CHECK(t.requests.size() == 3);
+
+    std::vector<ModelInfo> resold{ModelInfo{.id = "reseller/gpt-test"}};
+    enrich(resold, *parse_models_dev(kModelsDev), "openrouter");
+    CHECK(resold[0].context == 400000);         // limits carry over
+    CHECK_FALSE(resold[0].pricing.has_value()); // the first party's price does not
+}
+
+TEST_CASE("enrich prices only from the serving seller's own entry", "[provider][catalog]") {
+    const auto parsed = parse_models_dev(kModelsDev);
+    REQUIRE(parsed.has_value());
+    const auto& dev = *parsed;
+    // A local server listing the same id: limits help, OpenAI's price would be a made-up cost.
+    std::vector<ModelInfo> local{ModelInfo{.id = "gpt-test"}};
+    enrich(local, dev, models_dev_seller(ep("local", "http://localhost:8000/v1")));
+    CHECK(local[0].context == 400000);
+    CHECK_FALSE(local[0].pricing.has_value());
+
+    std::vector<ModelInfo> direct{ModelInfo{.id = "gpt-test"}};
+    enrich(direct, dev, models_dev_seller(ep("openai", "https://api.openai.com/v1")));
+    CHECK(direct[0].pricing == Pricing{.in = 1.25, .out = 10, .cache_read = 0.125});
+
+    CHECK(models_dev_seller(ep("zai", "https://api.z.ai/api/coding/paas/v4")) == "zai-coding-plan");
+    CHECK(models_dev_seller(ep("x", "https://llm.example.com/v1")).empty());
+}
+
+TEST_CASE("probe: a 200 that is no model list or no message is not cached", "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    const auto maintenance = ep("m", "https://llm.example.test/v1");
+    t.push(ok("<html>maintenance</html>"));
+    CHECK(*run(probe(t, kv, maintenance)) == Capabilities{.openai_chat = true});
+    CHECK(kv.values.empty());
+
+    const auto router = ep("r", "https://router.example.test");
+    t.push(ok(kOpenRouterList));
+    t.push(ok("<html>fallback</html>")); // /messages answered by a catch-all page
+    CHECK(*run(probe(t, kv, router)) == Capabilities{.openai_chat = true});
+    CHECK(kv.values.empty());
+}
+
+TEST_CASE("catalog: cancelling the models.dev fetch cancels the call", "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(net_error(lol::net::Code::cancelled, "cancelled"));
+    const auto r = run(catalog.models(ep("openai", "https://api.openai.com/v1")));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::cancelled);
+}
+
+TEST_CASE("catalog: endpoints that differ by tenant keep separate lists", "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(ep("p", "https://llm.example.test/v1?tenant=work"))).has_value());
+    t.push(ok(R"({"data":[{"id":"home-model"}]})"));
+    const auto home = run(catalog.models(ep("p", "https://llm.example.test/v1?tenant=home")));
+    REQUIRE(home.has_value());
+    REQUIRE(home->models.size() == 1);
+    CHECK(home->models[0].id == "home-model");
 }

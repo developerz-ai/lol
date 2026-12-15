@@ -4,6 +4,11 @@
 
 #include "support/provider_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -214,15 +219,21 @@ TEST_CASE("router: a failover drops thinking the next provider did not produce",
 
 TEST_CASE("router: cost from catalog prices", "[provider][router]") {
     CHECK_THAT(
-        cost_of(Usage{.in = 1'000'000, .out = 500'000, .cache_read = 2'000'000, .cache_write = 0},
-                Pricing{.in = 3, .out = 15, .cache_read = 0.3, .cache_write = 3.75}),
+        must(cost_of(
+            Usage{.in = 1'000'000, .out = 500'000, .cache_read = 2'000'000, .cache_write = 0},
+            Pricing{.in = 3, .out = 15, .cache_read = 0.3, .cache_write = 3.75})),
         Catch::Matchers::WithinAbs(3 + 7.5 + 0.6, 1e-9));
+    // Cached tokens with no published cache price: unknown, not free.
+    CHECK_FALSE(cost_of(Usage{.in = 0, .out = 0, .cache_read = 100}, Pricing{.in = 3, .out = 15}));
+    CHECK(cost_of(Usage{.in = 10}, Pricing{.in = 3, .out = 15}).has_value());
 
     World w;
     MemoryKv kv;
     Catalog catalog(w.transport, kv, w.clock);
-    w.transport.push(response(
-        200, R"({"data":[{"id":"glm","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})"));
+    w.transport.push(
+        response(200,
+                 R"({"data":[{"id":"glm","pricing":{"prompt":"0.000001","completion":"0.000002",)"
+                 R"("input_cache_read":"0.0000001"}}]})"));
     w.transport.push(response(200, "{}")); // models.dev
     REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
     w.transport.push_fixture("zai/text.sse");
@@ -232,5 +243,129 @@ TEST_CASE("router: cost from catalog prices", "[provider][router]") {
     REQUIRE(w.listener.usage.size() == 1);
     REQUIRE(w.listener.usage[0].cost_usd.has_value());
     CHECK_THAT(must(w.listener.usage[0].cost_usd),
-               Catch::Matchers::WithinAbs((12 * 1.0 + 5 * 2.0) / 1e6, 1e-12));
+               Catch::Matchers::WithinAbs((12 * 1.0 + 5 * 2.0 + 100 * 0.1) / 1e6, 1e-12));
+}
+
+TEST_CASE("router: no park while another target failed for a reason other than fuel",
+          "[provider][router]") {
+    World w;
+    w.transport.push_fixture("router/429-usage-limit.http");
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(503));
+    }
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 503);
+    CHECK(w.listener.parks.empty());
+    CHECK(w.transport.pending() == 0);
+}
+
+TEST_CASE("router: cancelling a backoff wait returns cancelled, not an exception",
+          "[provider][router]") {
+    FakeTransport transport;
+    SystemClock clock;
+    FuelGauge gauge;
+    Provider provider{endpoint("zai"), {.transport = transport}};
+    transport.push(status(503));
+    auto router = Router::create({{&provider, "glm"}}, {.clock = clock, .gauge = gauge});
+    REQUIRE(router.has_value());
+
+    boost::asio::io_context io;
+    boost::asio::cancellation_signal cancel;
+    std::exception_ptr thrown;
+    std::optional<std::expected<Message, Error>> result;
+    RecordingSink sink;
+    boost::asio::co_spawn(
+        io,
+        router->stream(hello(), sink),
+        boost::asio::bind_cancellation_slot(
+            cancel.slot(), [&](std::exception_ptr e, std::expected<Message, Error> r) {
+                thrown = e;
+                result = std::move(r);
+            }));
+    boost::asio::steady_timer soon(io, milliseconds{20});
+    soon.async_wait([&](boost::system::error_code /*ec*/) {
+        cancel.emit(boost::asio::cancellation_type::terminal);
+    });
+    io.run();
+    CHECK_FALSE(thrown);
+    const auto& outcome = must(result);
+    REQUIRE_FALSE(outcome.has_value());
+    CHECK(outcome.error().kind == ErrorKind::cancelled);
+    CHECK(transport.requests.size() == 1);
+}
+
+TEST_CASE("router: a target skipped for fuel is tried again once its quota is back",
+          "[provider][router]") {
+    World w;
+    w.gauge.mark_exhausted("zai", w.clock.now() + seconds{5});
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(503)); // openrouter: 1+2+4+8 s of backoff, then gives up
+    }
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->provider == "zai");
+    CHECK(w.listener.parks.empty());
+}
+
+TEST_CASE("router: a quota error after output still marks the provider exhausted",
+          "[provider][router]") {
+    World w;
+    w.transport.push(response(
+        200,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"
+        "data: "
+        "{\"error\":{\"code\":429,\"message\":\"limit\",\"resetAt\":\"2026-12-14T13:00:00Z\"}}"
+        "\n\n"));
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().output_started);
+    CHECK(w.transport.requests.size() == 1); // never retried after output
+    CHECK(w.gauge.exhausted_until("zai", w.clock.now()) ==
+          std::optional{must(parse_rfc3339("2026-12-14T13:00:00Z"))});
+}
+
+TEST_CASE("router: a turn without a usage event has no cost", "[provider][router]") {
+    World w;
+    MemoryKv kv;
+    Catalog catalog(w.transport, kv, w.clock);
+    w.transport.push(response(
+        200, R"({"data":[{"id":"glm","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})"));
+    w.transport.push(response(200, "{}")); // models.dev
+    REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
+    w.transport.push(response(200,
+                              "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},"
+                              "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    auto router = w.router({{&w.first, "glm"}}, &catalog);
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    CHECK_FALSE(w.listener.usage[0].cost_usd.has_value());
+}
+
+TEST_CASE("router: a target that hit its quota this turn is tried again once it is back",
+          "[provider][router]") {
+    World w;
+    auto limited = status(429);
+    limited.headers = {{"retry-after", "61"}}; // a quota wait: no retries on zai
+    w.transport.push(std::move(limited));
+    for (int i = 0; i < 5; ++i) {
+        auto busy = status(503);
+        busy.headers = {{"retry-after", "30"}}; // openrouter waits 4 × 30 s, then gives up
+        w.transport.push(std::move(busy));
+    }
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->provider == "zai");
+    CHECK(w.listener.parks.empty());
 }

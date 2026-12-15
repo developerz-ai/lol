@@ -48,18 +48,23 @@ std::string lower(std::string_view s) {
 }
 
 // A 400 we learn from complains about a parameter, not about the prompt.
-bool names_a_bad_parameter(std::string_view body) {
-    static constexpr std::array<std::string_view, 9> kMarkers{"unsupported",
+// The parameter itself is refused (not its value).
+bool names_an_unsupported_parameter(std::string_view body) {
+    static constexpr std::array<std::string_view, 8> kMarkers{"unsupported",
                                                               "not supported",
                                                               "unknown",
                                                               "unrecognized",
                                                               "extra",
                                                               "not permitted",
                                                               "not allowed",
-                                                              "invalid",
                                                               "does not support"};
     return std::ranges::any_of(kMarkers,
                                [&](std::string_view m) { return body.find(m) != body.npos; });
+}
+
+// Refused, or one of its values refused ("invalid value: 'developer'").
+bool names_a_bad_parameter(std::string_view body) {
+    return names_an_unsupported_parameter(body) || body.find("invalid") != body.npos;
 }
 
 bool mentions(std::string_view body, std::string_view param) {
@@ -106,16 +111,21 @@ bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
     const Quirks before = quirks;
 
     // "'max_tokens' is not supported … use 'max_completion_tokens'": the first named is the bad
-    // one. A complaint naming only max_tokens is about its value, not its name: left alone.
+    // one. Only a refused name switches fields: "invalid value for max_completion_tokens: must
+    // be at least 1" is about the value, and the other spelling would fail the same way.
+    // With one name in the message, that one is refused; with both, the first.
     const auto max_tokens_at = body.find("max_tokens");
     const auto completion_at = body.find("max_completion_tokens");
-    if (max_tokens_at != body.npos && completion_at != body.npos && max_tokens_at < completion_at &&
-        quirks.max_tokens_field == MaxTokensField::max_tokens) {
-        quirks.max_tokens_field = MaxTokensField::max_completion_tokens;
-    } else if (completion_at != body.npos &&
-               (max_tokens_at == body.npos || completion_at < max_tokens_at) &&
-               quirks.max_tokens_field == MaxTokensField::max_completion_tokens) {
-        quirks.max_tokens_field = MaxTokensField::max_tokens;
+    if (names_an_unsupported_parameter(body) &&
+        (max_tokens_at != body.npos || completion_at != body.npos)) {
+        const auto refused_field = max_tokens_at < completion_at
+                                       ? MaxTokensField::max_tokens
+                                       : MaxTokensField::max_completion_tokens;
+        if (quirks.max_tokens_field == refused_field) {
+            quirks.max_tokens_field = refused_field == MaxTokensField::max_tokens
+                                          ? MaxTokensField::max_completion_tokens
+                                          : MaxTokensField::max_tokens;
+        }
     }
 
     if (mentions(body, "stream_options")) {
@@ -127,10 +137,13 @@ bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
     if (mentions(body, "prompt_cache_key")) {
         quirks.prompt_cache_key = false;
     }
+    // ThinkingFormat::openai is reasoning_effort in Chat and a reasoning object in Responses: a
+    // refusal naming either turns it off.
     if (mentions(body, "reasoning_content")) {
         quirks.replay_reasoning = false;
-    } else if ((quirks.thinking == ThinkingFormat::openai && mentions(body, "reasoning_effort")) ||
-               (quirks.thinking == ThinkingFormat::openrouter && mentions(body, "reasoning")) ||
+    } else if (((quirks.thinking == ThinkingFormat::openai ||
+                 quirks.thinking == ThinkingFormat::openrouter) &&
+                mentions(body, "reasoning")) ||
                (quirks.thinking == ThinkingFormat::thinking_object && mentions(body, "thinking")) ||
                (quirks.thinking == ThinkingFormat::qwen && mentions(body, "enable_thinking"))) {
         quirks.thinking = ThinkingFormat::none;
@@ -138,9 +151,8 @@ bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
     if (mentions(body, "cache_control")) {
         quirks.claude_cache_control = false;
     }
-    if (mentions(body, "require_parameters")) {
-        quirks.require_parameters = false;
-    }
+    // require_parameters is never learned away: it is what keeps OpenRouter from routing to a
+    // backend that silently drops a parameter (contracts § 2). A refusal surfaces as the 400.
     return quirks != before;
 }
 

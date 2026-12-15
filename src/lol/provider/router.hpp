@@ -62,8 +62,9 @@ struct RouterDeps {
     RouterListener* listener = nullptr;
 };
 
-// Cost of one call from per-million prices.
-[[nodiscard]] double cost_of(const Usage& usage, const Pricing& pricing);
+// Cost of one call from per-million prices; nullopt when the call used a token class (cache
+// read or write) whose price is unknown.
+[[nodiscard]] std::optional<double> cost_of(const Usage& usage, const Pricing& pricing);
 
 class Router {
 public:

@@ -7,8 +7,10 @@
 #include "lol/provider/message.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -19,11 +21,13 @@ struct TextDelta {
 };
 
 // Thinking text and/or signature arrive in pieces; `redacted` marks an opaque block whose
-// payload is carried in `signature`.
+// payload is carried in `signature`. `block_start` marks the first piece of a new block, so two
+// adjacent blocks keep their own signatures and payloads.
 struct ThinkingDelta {
     std::string_view text{};
     std::string_view signature{};
     bool redacted = false;
+    bool block_start = false;
 };
 
 struct ToolCallStart {
@@ -63,7 +67,8 @@ using StreamEvent = std::variant<TextDelta,
                                  UsageEvent,
                                  ProviderError>;
 
-// True for events that carry model output (the "first byte" the retry rule keys on).
+// True for events that carry model output (the "first byte" the retry rule keys on): non-empty
+// text, thinking or argument pieces, and tool call starts.
 [[nodiscard]] bool is_output(const StreamEvent& event);
 
 class EventSink {
@@ -78,8 +83,8 @@ public:
     virtual void on_event(const StreamEvent& event) = 0;
 };
 
-// Folds events into an assistant Message: consecutive text (or thinking) deltas join one part,
-// tool calls are keyed by id in start order, args are parsed once at ToolCallEnd.
+// Folds events into an assistant Message: consecutive text (or same-block thinking) deltas join
+// one part, tool calls are keyed by id in start order, args are parsed once at ToolCallEnd.
 class Assembler final : public EventSink {
 public:
     void on_event(const StreamEvent& event) override;
@@ -93,12 +98,24 @@ public:
     [[nodiscard]] Message take();
 
 private:
-    ToolCall* find_call(std::string_view id);
-    void close_call(ToolCall& call, std::string& raw);
+    struct Call {
+        std::size_t part = 0; // index into message_.parts
+        std::string args{};   // fragments until ToolCallEnd
+        bool open = true;
+    };
+
+    struct IdHash {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view id) const noexcept {
+            return std::hash<std::string_view>{}(id);
+        }
+    };
+
+    void close_call(Call& call);
 
     Message message_{.role = Role::assistant};
-    std::vector<std::string> pending_args_{}; // parallel to open_ids_
-    std::vector<std::string> open_ids_{};
+    std::unordered_map<std::string, Call, IdHash, std::equal_to<>> calls_{};
     bool stopped_ = false;
     bool failed_ = false;
 };

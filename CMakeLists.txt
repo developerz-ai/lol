@@ -89,6 +89,13 @@ target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
 # cannot suppress there); our own sources keep the warning.
 set_source_files_properties(src/boost_impl.cpp PROPERTIES
   COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-null-dereference>")
+# GCC (PR 109224, still in 14 and 16) inlines Asio's awaitable-frame operator new down to
+# aligned_alloc in a coroutine's ramp at -O2 and then reports the frame's own operator delete as a
+# mismatch. Which coroutine trips it depends on inlining, so it is silenced for the provider's
+# coroutine sources as a whole, GCC only; Clang and every other source keep the warning.
+file(GLOB LOL_PROVIDER_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol/provider/*.cpp)
+set_source_files_properties(${LOL_PROVIDER_SOURCES} PROPERTIES
+  COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-mismatched-new-delete>")
 target_link_libraries(lol_core
   PUBLIC lol_options
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex

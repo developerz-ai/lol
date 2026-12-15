@@ -1,6 +1,7 @@
 #include "lol/provider/error.hpp"
 
 #include <array>
+#include <cctype>
 #include <format>
 #include <utility>
 
@@ -52,6 +53,38 @@ bool can_fail_over(const Error& error) {
         return false;
     }
     return error.status == 401 || error.status == 402 || error.status == 403 || error.status == 404;
+}
+
+std::string redact(std::string text, std::string_view secret) {
+    constexpr std::string_view kMark = "[redacted]";
+    // A long secret is replaced wherever it appears. A short one only where it stands alone as a
+    // token, so a seven-character key echoed back is hidden while "k" inside a word is not.
+    constexpr std::size_t kLong = 8;
+    const auto word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
+    };
+    if (secret.empty() || text.find(secret) == std::string::npos) {
+        return text;
+    }
+    // One pass into a new buffer: linear however often the secret repeats.
+    std::string out{};
+    out.reserve(text.size());
+    std::size_t done = 0;
+    for (auto at = text.find(secret); at != std::string::npos;) {
+        const auto end = at + secret.size();
+        const bool alone =
+            (at == 0 || !word(text[at - 1])) && (end == text.size() || !word(text[end]));
+        if (secret.size() >= kLong || alone) {
+            out.append(text, done, at - done);
+            out += kMark;
+            done = end;
+            at = text.find(secret, end);
+        } else {
+            at = text.find(secret, at + 1);
+        }
+    }
+    out.append(text, done);
+    return out;
 }
 
 std::string describe(const Error& error) {

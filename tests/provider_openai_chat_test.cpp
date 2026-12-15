@@ -213,3 +213,74 @@ TEST_CASE("chat decoder: an error mid-stream", "[provider][chat]") {
     const auto lines = decode_fixture(Dialect::openai_chat, "openrouter/error.sse");
     CHECK(lines.back() == "error:502");
 }
+
+TEST_CASE("chat decoder: a cut-off call stops on length, a refusal stops as refusal",
+          "[provider][chat]") {
+    auto decoder = make_decoder(Dialect::openai_chat);
+    RecordingSink cut;
+    decoder->on_event(
+        "message",
+        R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"pa"}}]}}]})",
+        cut);
+    decoder->on_event(
+        "message", R"({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]})", cut);
+    CHECK(cut.lines.back() == "stop:max_tokens");
+
+    auto refusing = make_decoder(Dialect::openai_chat);
+    RecordingSink no;
+    refusing->on_event("message",
+                       R"({"choices":[{"index":0,"delta":{"refusal":"I can't help with that."}}]})",
+                       no);
+    refusing->on_event(
+        "message", R"({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})", no);
+    CHECK(no.lines == std::vector<std::string>{"text:I can't help with that.", "stop:refusal"});
+}
+
+TEST_CASE("chat encoder: tool images follow the whole run of tool replies", "[provider][chat]") {
+    const auto ep = endpoint_for("vllm", "http://127.0.0.1:8000/v1");
+    Request req{.model = "m",
+                .messages = {Message{.role = Role::assistant,
+                                     .parts = {ToolCall{.id = "a", .name = "shot"},
+                                               ToolCall{.id = "b", .name = "read"}}},
+                             Message{.role = Role::tool,
+                                     .parts = {ToolResult{.call_id = "a", .content = "png"},
+                                               Image{.media_type = "image/png", .base64 = "P"}}},
+                             Message{.role = Role::tool,
+                                     .parts = {ToolResult{.call_id = "b", .content = "text"}}}}};
+    const auto body = body_of(encode_openai_chat(ep, req));
+    const auto& m = body.at("messages").as_array();
+    REQUIRE(m.size() == 4);
+    CHECK(m[1].at("role") == "tool");
+    CHECK(m[2].at("role") == "tool");
+    CHECK(m[2].at("tool_call_id") == "b");
+    CHECK(m[3].at("role") == "user");
+    CHECK(m[3].at("content").as_array()[0].at("image_url").at("url") == "data:image/png;base64,P");
+}
+
+TEST_CASE("chat decoder: the legacy function_call delta is a tool call", "[provider][chat]") {
+    auto decoder = make_decoder(Dialect::openai_chat);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"choices":[{"index":0,"delta":{"function_call":{"name":"read","arguments":"{\"path\":"}}}]})",
+        sink);
+    decoder->on_event(
+        "", R"({"choices":[{"index":0,"delta":{"function_call":{"arguments":"\"a\"}"}}}]})", sink);
+    decoder->on_event(
+        "", R"({"choices":[{"index":0,"delta":{},"finish_reason":"function_call"}]})", sink);
+    decoder->finish(sink);
+    const auto starts = std::ranges::count_if(
+        sink.lines, [](const std::string& l) { return l.starts_with("tool_start:"); });
+    CHECK(starts == 1);
+    CHECK(std::ranges::find(sink.lines, "stop:tool_use") != sink.lines.end());
+}
+
+TEST_CASE("chat decoder: hostile token counts never overflow", "[provider][chat]") {
+    auto decoder = make_decoder(Dialect::openai_chat);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"choices":[],"usage":{"prompt_tokens":9223372036854775807,"completion_tokens":1,"prompt_cache_hit_tokens":-1}})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, "usage:9223372036854775807/1/0/0") != sink.lines.end());
+}

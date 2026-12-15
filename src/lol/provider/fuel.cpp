@@ -36,7 +36,15 @@ std::optional<int> digits(std::string_view s, std::size_t pos, std::size_t width
     return value;
 }
 
+// Years a provider timestamp may carry. SystemTime counts nanoseconds from 1970 and holds about
+// ±292 years; keeping dates inside 1970–2200 leaves room for offsets and for `t - now`.
+constexpr int kFirstYear = 1970;
+constexpr int kLastYear = 2200;
+
 std::optional<SystemTime> make_time(int y, int mo, int d, int h, int mi, int s) {
+    if (y < kFirstYear || y > kLastYear) {
+        return std::nullopt;
+    }
     const std::chrono::year_month_day ymd{std::chrono::year{y},
                                           std::chrono::month{static_cast<unsigned>(mo)},
                                           std::chrono::day{static_cast<unsigned>(d)}};
@@ -56,6 +64,30 @@ std::optional<double> to_double(std::string_view s) {
     double v = 0;
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
     return ec == std::errc{} && ptr == s.data() + s.size() ? std::optional{v} : std::nullopt;
+}
+
+// A wait in milliseconds the clock can hold: finite, not negative, at most a century. Providers'
+// numbers are untrusted; an out-of-range one is no hint at all, never an undefined cast.
+std::optional<milliseconds> to_wait(double ms) {
+    constexpr double kCentury = 100.0 * 365 * 24 * 3600 * 1000;
+    if (!std::isfinite(ms) || ms < 0 || ms > kCentury) {
+        return std::nullopt;
+    }
+    return milliseconds{std::llround(ms)};
+}
+
+// A Unix timestamp in seconds or milliseconds (told apart by size), within what SystemTime
+// (nanoseconds since 1970) can represent.
+std::optional<SystemTime> from_unix(std::int64_t value) {
+    constexpr std::int64_t kMaxSeconds = 4'000'000'000; // year 2096
+    constexpr std::int64_t kMinMillis = 1'000'000'000'000;
+    if (value > 0 && value < kMaxSeconds) {
+        return SystemTime{seconds{value}};
+    }
+    if (value >= kMinMillis && value < kMaxSeconds * 1000) {
+        return SystemTime{milliseconds{value}};
+    }
+    return std::nullopt;
 }
 
 // A reset header is either RFC 3339 (Anthropic) or a duration from now (OpenAI style).
@@ -80,8 +112,10 @@ std::optional<SystemTime> reset_in_json(const boost::json::value& v) {
                         return t;
                     }
                 }
-                if (const auto* i = value.if_int64()) { // unix seconds
-                    return SystemTime{seconds{*i}};
+                if (const auto* i = value.if_int64()) {
+                    if (auto t = from_unix(*i)) {
+                        return t;
+                    }
                 }
             }
             if (auto t = reset_in_json(value)) {
@@ -149,13 +183,13 @@ Error http_error(net::Response& r, const Endpoint& endpoint) {
     return Error{.kind = ErrorKind::http,
                  .status = static_cast<int>(r.status),
                  .message = "fuel reading failed",
-                 .body = std::move(r.body),
-                 .headers = std::move(r.headers),
+                 .body = redact(std::move(r.body), endpoint),
+                 .headers = decision_headers(std::move(r.headers), endpoint),
                  .provider = endpoint.name};
 }
 
 std::string pool_url(const Endpoint& endpoint, std::string_view pool, std::string_view leaf) {
-    return std::format("{}/pools/{}/{}", api_root(endpoint.base_url), pool, leaf);
+    return api_url(endpoint.base_url, std::format("/pools/{}/{}", pool, leaf));
 }
 
 } // namespace
@@ -267,13 +301,15 @@ std::optional<milliseconds> parse_duration(std::string_view text) {
         }
         total_ms += *number * unit;
     }
-    return milliseconds{static_cast<std::int64_t>(std::llround(total_ms))};
+    return to_wait(total_ms);
 }
 
 std::optional<milliseconds> retry_after(std::span<const net::Header> headers, SystemTime now) {
     if (const auto ms = net::find_header(headers, "retry-after-ms")) {
         if (const auto v = to_double(*ms)) {
-            return milliseconds{static_cast<std::int64_t>(*v)};
+            if (const auto wait = to_wait(*v)) {
+                return wait; // an unusable value falls through to Retry-After
+            }
         }
     }
     const auto value = net::find_header(headers, "retry-after");
@@ -281,7 +317,7 @@ std::optional<milliseconds> retry_after(std::span<const net::Header> headers, Sy
         return std::nullopt;
     }
     if (const auto v = to_double(*value)) {
-        return milliseconds{static_cast<std::int64_t>(*v * 1000)};
+        return to_wait(*v * 1000);
     }
     if (const auto at = parse_http_date(*value)) {
         return std::max(milliseconds{0}, std::chrono::duration_cast<milliseconds>(*at - now));
@@ -289,30 +325,53 @@ std::optional<milliseconds> retry_after(std::span<const net::Header> headers, Sy
     return std::nullopt;
 }
 
+namespace {
+
+// Request and token windows, Anthropic's and OpenAI's spelling.
+struct Window {
+    std::string_view limit, remaining, reset;
+};
+
+constexpr std::array<Window, 6> kWindows{{
+    {"anthropic-ratelimit-requests-limit",
+     "anthropic-ratelimit-requests-remaining",
+     "anthropic-ratelimit-requests-reset"},
+    {"anthropic-ratelimit-tokens-limit",
+     "anthropic-ratelimit-tokens-remaining",
+     "anthropic-ratelimit-tokens-reset"},
+    {"anthropic-ratelimit-input-tokens-limit",
+     "anthropic-ratelimit-input-tokens-remaining",
+     "anthropic-ratelimit-input-tokens-reset"},
+    {"anthropic-ratelimit-output-tokens-limit",
+     "anthropic-ratelimit-output-tokens-remaining",
+     "anthropic-ratelimit-output-tokens-reset"},
+    {"x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests"},
+    {"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"},
+}};
+
+// The latest reset among windows at zero: quota decisions need every exhausted window (a request
+// window back in 1 s does not help while the token window is empty for an hour).
+std::optional<SystemTime> latest_exhausted_reset(std::span<const net::Header> headers,
+                                                 SystemTime now) {
+    std::optional<SystemTime> latest{};
+    for (const auto& w : kWindows) {
+        const auto remaining_text = net::find_header(headers, w.remaining);
+        const auto remaining = remaining_text ? to_double(*remaining_text) : std::nullopt;
+        const auto reset_text = net::find_header(headers, w.reset);
+        if (!remaining || *remaining > 0 || !reset_text) {
+            continue;
+        }
+        if (const auto reset = parse_reset(*reset_text, now)) {
+            latest = latest ? std::max(*latest, *reset) : *reset;
+        }
+    }
+    return latest;
+}
+
+} // namespace
+
 std::optional<FuelReading> reading_from_rate_limit_headers(std::span<const net::Header> headers,
                                                            SystemTime now) {
-    struct Window {
-        std::string_view limit, remaining, reset;
-    };
-
-    static constexpr std::array<Window, 6> kWindows{{
-        {"anthropic-ratelimit-requests-limit",
-         "anthropic-ratelimit-requests-remaining",
-         "anthropic-ratelimit-requests-reset"},
-        {"anthropic-ratelimit-tokens-limit",
-         "anthropic-ratelimit-tokens-remaining",
-         "anthropic-ratelimit-tokens-reset"},
-        {"anthropic-ratelimit-input-tokens-limit",
-         "anthropic-ratelimit-input-tokens-remaining",
-         "anthropic-ratelimit-input-tokens-reset"},
-        {"anthropic-ratelimit-output-tokens-limit",
-         "anthropic-ratelimit-output-tokens-remaining",
-         "anthropic-ratelimit-output-tokens-reset"},
-        {"x-ratelimit-limit-requests",
-         "x-ratelimit-remaining-requests",
-         "x-ratelimit-reset-requests"},
-        {"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"},
-    }};
     std::optional<FuelReading> scarcest{};
     for (const auto& w : kWindows) {
         const auto limit_text = net::find_header(headers, w.limit);
@@ -354,6 +413,11 @@ std::optional<FuelReading> reading_from_openrouter_key(std::string_view body, Sy
     if (!limit || !remaining || *limit <= 0) {
         return std::nullopt; // no spending limit on this key: nothing to run out of
     }
+    constexpr double kMaxDollars = 1e12; // anything larger is not a balance
+    if (!std::isfinite(*limit) || !std::isfinite(*remaining) || *limit > kMaxDollars ||
+        std::abs(*remaining) > kMaxDollars) {
+        return std::nullopt;
+    }
     return FuelReading{
         .label = std::format("OR ${} left", static_cast<long long>(std::floor(*remaining))),
         .left_fraction = std::clamp(*remaining / *limit, 0.0, 1.0),
@@ -390,27 +454,31 @@ std::optional<FuelReading> reading_from_pool_status(std::string_view body) {
 }
 
 std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
-    if (error.status != 429 && error.status != 402) {
+    if (error.status != 429 && error.status != 402 && error.status != 529) { // 529: overloaded
         return std::nullopt;
     }
-    std::optional<SystemTime> reset{};
+    // Every source is checked: a short Retry-After (retry in 5 s) can sit next to a body that
+    // says the account's quota resets in an hour, and the quota is what decides.
+    const auto long_enough = [&](std::optional<SystemTime> t) {
+        return t && *t - now >= kLongWait ? t : std::nullopt;
+    };
     if (const auto wait = retry_after(error.headers, now)) {
-        reset = now + *wait;
-    }
-    if (!reset) {
-        boost::system::error_code ec{};
-        const auto v = boost::json::parse(error.body, ec);
-        reset = ec ? reset_in_text(error.body) : reset_in_json(v);
-    }
-    if (!reset) {
-        if (const auto r = reading_from_rate_limit_headers(error.headers, now); r && r->exhausted) {
-            reset = r->reset_at;
+        if (auto t = long_enough(now + *wait)) {
+            return t;
         }
     }
-    if (reset && *reset - now >= kLongWait) {
-        return reset;
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(error.body, ec);
+    if (!ec) {
+        if (auto t = long_enough(reset_in_json(v))) {
+            return t;
+        }
     }
-    return std::nullopt;
+    // Plain text, or a JSON message string: "usage limit reached, resets at …".
+    if (auto t = long_enough(reset_in_text(error.body))) {
+        return t;
+    }
+    return long_enough(latest_exhausted_reset(error.headers, now));
 }
 
 void FuelGauge::update(std::string_view provider, FuelReading reading) {
@@ -450,7 +518,10 @@ std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
 read_openrouter_key(Transport& transport, const Endpoint& endpoint, SystemTime now) {
-    auto r = co_await transport.request(http_get(api_root(endpoint.base_url) + "/key",
+    if (auto safe = check_endpoint(endpoint); !safe) {
+        co_return std::unexpected(std::move(safe.error()));
+    }
+    auto r = co_await transport.request(http_get(api_url(endpoint.base_url, "/key"),
                                                  auth_headers(Dialect::openai_chat, endpoint.key)));
     if (!r) {
         co_return std::unexpected(fetch_error(r.error(), endpoint));
@@ -463,6 +534,9 @@ read_openrouter_key(Transport& transport, const Endpoint& endpoint, SystemTime n
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
 read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_view pool) {
+    if (auto safe = check_endpoint(endpoint); !safe) {
+        co_return std::unexpected(std::move(safe.error()));
+    }
     auto r = co_await transport.request(
         http_get(pool_url(endpoint, pool, "status"), auth_headers(endpoint.dialect, endpoint.key)));
     if (!r) {
@@ -474,18 +548,13 @@ read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_vie
     co_return reading_from_pool_status(r->body);
 }
 
-// GCC (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in
-// this coroutine's ramp under -O2 and then reports the frame's own operator delete as
-// a mismatch. It is the pair Asio declares; the false positive is scoped to this one
-// function so the warning still guards every other allocation.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-#endif
 boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& transport,
                                                                      const Endpoint& endpoint,
                                                                      std::string_view pool,
                                                                      FuelGauge& gauge) {
+    if (auto safe = check_endpoint(endpoint); !safe) {
+        co_return std::unexpected(std::move(safe.error()));
+    }
     net::SseParser parser{};
     std::optional<Error> broken{};
     const auto apply = [&](const net::SseEvent& event) {
@@ -529,8 +598,5 @@ boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& 
     }
     co_return std::expected<void, Error>{};
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 } // namespace lol::provider

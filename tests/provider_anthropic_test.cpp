@@ -6,6 +6,8 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+
 using namespace lol::provider;
 using lol::provider::testing::RecordingSink;
 
@@ -173,4 +175,19 @@ TEST_CASE("anthropic decoder replays recorded streams", "[provider][anthropic]")
     CHECK(thinking[4] == "thinking::EqQBCgIYAhIM1gbcDa9GJwZA2b3h");
     const auto error = replay("anthropic/error.sse");
     CHECK(error.back() == "error:529");
+}
+
+TEST_CASE("anthropic decoder: a body cut after message_delta claims no stop",
+          "[provider][anthropic]") {
+    auto decoder = make_decoder(Dialect::anthropic);
+    RecordingSink sink;
+    decoder->on_event(
+        "message_delta",
+        R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}})",
+        sink);
+    decoder->finish(sink);
+    CHECK(std::ranges::none_of(sink.lines,
+                               [](const std::string& l) { return l.starts_with("stop:"); }));
+    decoder->on_event("message_stop", R"({"type":"message_stop"})", sink);
+    CHECK(sink.lines.back() == "stop:end_turn");
 }

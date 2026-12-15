@@ -24,12 +24,13 @@
 
 namespace lol::provider {
 
-// USD per million tokens.
+// USD per million tokens. A cache price the provider does not publish stays unknown, never 0:
+// a turn that used that token class then has no cost rather than a wrong one.
 struct Pricing {
     double in = 0;
     double out = 0;
-    double cache_read = 0;
-    double cache_write = 0;
+    std::optional<double> cache_read{};
+    std::optional<double> cache_write{};
 
     bool operator==(const Pricing&) const = default;
 };
@@ -47,7 +48,8 @@ struct ModelInfo {
     bool operator==(const ModelInfo&) const = default;
 };
 
-// models.dev, reduced to what lol reads, keyed by normalize_id().
+// models.dev, reduced to what lol reads, keyed "<models.dev provider id>/<model id>" exactly
+// ("openai/gpt-5", "openrouter/openai/gpt-5").
 using ModelsDev = std::map<std::string, ModelInfo, std::less<>>;
 
 // "openai/GPT-5.5:free" → "gpt-5.5": lower case, vendor prefix and ":variant" dropped.
@@ -63,8 +65,13 @@ parse_model_list(std::string_view body);
 // limit: {context, output}, cost: {input, output, cache_read, cache_write}, release_date}}}}.
 [[nodiscard]] std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body);
 
-// Fills fields the provider's list left unknown; the provider's own values win.
-void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev);
+// The models.dev provider id of the seller behind an endpoint ("" when unknown).
+[[nodiscard]] std::string models_dev_seller(const Endpoint& endpoint);
+
+// Fills fields the provider's list left unknown; the provider's own values win. Limits and names
+// come from any entry of the same model; a price only from `seller`'s entry for that exact id, so
+// an unknown seller (a local server, a router lol has no table for) never gets someone else's.
+void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller);
 
 // The real context limit a context-overflow error states, e.g. "maximum context length is
 // 131072 tokens" or "prompt is too long: 210000 tokens > 200000 maximum".
@@ -76,6 +83,7 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev);
 struct CatalogResult {
     std::vector<ModelInfo> models{};
     // models.dev could not be read: the list is unenriched this time, and the caller says so.
+    // The raw list is cached apart from models.dev, so the next call tries enrichment again.
     std::optional<Error> metadata_error{};
 };
 
@@ -88,6 +96,7 @@ public:
         : transport_(transport), cache_(cache), clock_(clock) {}
 
     // The provider's models, enriched and with learned limits applied; from cache when fresh.
+    // Caches are keyed by provider name and endpoint_identity(): a changed URL refetches.
     [[nodiscard]] boost::asio::awaitable<std::expected<CatalogResult, Error>>
     models(const Endpoint& endpoint);
 
@@ -95,7 +104,7 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<ModelsDev, Error>> models_dev();
 
     // Records a context-overflow limit for one model; it outlives the 24 h list cache.
-    void learn_context(std::string_view provider, std::string_view model, std::int64_t context);
+    void learn_context(const Endpoint& endpoint, std::string_view model, std::int64_t context);
 
     // From the last models() result of that provider.
     [[nodiscard]] std::optional<ModelInfo> find(std::string_view provider,
@@ -103,7 +112,9 @@ public:
 
 private:
     [[nodiscard]] std::optional<std::vector<ModelInfo>> cached_list(std::string_view key) const;
-    void apply_learned(std::string_view provider, std::vector<ModelInfo>& models) const;
+    void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
+    fetch_list(const Endpoint& endpoint);
     void remember(std::string_view provider, const std::vector<ModelInfo>& models);
 
     Transport& transport_;

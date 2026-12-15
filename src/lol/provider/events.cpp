@@ -2,7 +2,6 @@
 
 #include <boost/json/parse.hpp>
 
-#include <algorithm>
 #include <utility>
 
 namespace lol::provider {
@@ -29,32 +28,33 @@ void merge_usage(Usage& into, const Usage& reading) {
 } // namespace
 
 bool is_output(const StreamEvent& event) {
-    return std::holds_alternative<TextDelta>(event) ||
-           std::holds_alternative<ThinkingDelta>(event) ||
-           std::holds_alternative<ToolCallStart>(event) ||
-           std::holds_alternative<ToolCallArgsDelta>(event);
+    return std::visit(
+        Overloaded{
+            [](const TextDelta& e) { return !e.text.empty(); },
+            [](const ThinkingDelta& e) { return !e.text.empty() || !e.signature.empty(); },
+            [](const ToolCallStart& /*e*/) { return true; },
+            [](const ToolCallArgsDelta& e) { return !e.json_fragment.empty(); },
+            [](const auto& /*other*/) { return false; },
+        },
+        event);
 }
 
-ToolCall* Assembler::find_call(std::string_view id) {
-    for (auto& part : message_.parts) {
-        if (auto* call = std::get_if<ToolCall>(&part); call != nullptr && call->id == id) {
-            return call;
-        }
-    }
-    return nullptr;
-}
-
-void Assembler::close_call(ToolCall& call, std::string& raw) {
+void Assembler::close_call(Call& call) {
+    call.open = false;
+    auto& tool = std::get<ToolCall>(message_.parts.at(call.part));
+    std::string raw = std::exchange(call.args, std::string{});
     if (raw.empty()) {
-        call.args = {};
+        tool.args = {};
         return;
     }
+    boost::json::parse_options options{};
+    options.max_depth = kMaxArgsDepth;
     boost::system::error_code ec{};
-    auto parsed = boost::json::parse(raw, ec);
+    auto parsed = boost::json::parse(raw, ec, {}, options);
     if (!ec && parsed.is_object()) {
-        call.args = std::move(parsed.get_object());
+        tool.args = std::move(parsed.get_object());
     } else {
-        call.raw_args = std::move(raw);
+        tool.raw_args = std::move(raw);
     }
 }
 
@@ -74,7 +74,7 @@ void Assembler::on_event(const StreamEvent& event) {
             },
             [&](const ThinkingDelta& e) {
                 auto* last = parts.empty() ? nullptr : std::get_if<Thinking>(&parts.back());
-                if (last == nullptr || last->redacted != e.redacted) {
+                if (last == nullptr || last->redacted != e.redacted || e.block_start) {
                     parts.emplace_back(Thinking{.redacted = e.redacted});
                     last = &std::get<Thinking>(parts.back());
                 }
@@ -82,31 +82,21 @@ void Assembler::on_event(const StreamEvent& event) {
                 last->signature += e.signature;
             },
             [&](const ToolCallStart& e) {
-                if (find_call(e.id) != nullptr) {
+                if (calls_.contains(e.id)) {
                     return;
                 }
+                calls_.emplace(std::string{e.id}, Call{.part = parts.size()});
                 parts.emplace_back(ToolCall{.id = std::string{e.id}, .name = std::string{e.name}});
-                open_ids_.emplace_back(e.id);
-                pending_args_.emplace_back();
             },
             [&](const ToolCallArgsDelta& e) {
-                const auto it = std::ranges::find(open_ids_, e.id);
-                if (it != open_ids_.end()) {
-                    pending_args_[static_cast<std::size_t>(it - open_ids_.begin())] +=
-                        e.json_fragment;
+                if (const auto it = calls_.find(e.id); it != calls_.end() && it->second.open) {
+                    it->second.args += e.json_fragment;
                 }
             },
             [&](const ToolCallEnd& e) {
-                const auto it = std::ranges::find(open_ids_, e.id);
-                if (it == open_ids_.end()) {
-                    return;
+                if (const auto it = calls_.find(e.id); it != calls_.end() && it->second.open) {
+                    close_call(it->second);
                 }
-                const auto i = static_cast<std::size_t>(it - open_ids_.begin());
-                if (auto* call = find_call(e.id)) {
-                    close_call(*call, pending_args_[i]);
-                }
-                open_ids_.erase(it);
-                pending_args_.erase(pending_args_.begin() + static_cast<std::ptrdiff_t>(i));
             },
             [&](const Stop& e) {
                 message_.stop = e.reason;
@@ -122,10 +112,12 @@ void Assembler::on_event(const StreamEvent& event) {
 }
 
 Message Assembler::take() {
-    while (!open_ids_.empty()) {
-        const std::string id = open_ids_.front();
-        on_event(ToolCallEnd{id});
+    for (auto& [id, call] : calls_) {
+        if (call.open) {
+            close_call(call);
+        }
     }
+    calls_.clear();
     Message out = std::exchange(message_, Message{.role = Role::assistant});
     stopped_ = false;
     failed_ = false;

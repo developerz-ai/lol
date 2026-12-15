@@ -44,7 +44,8 @@ private:
     static constexpr std::size_t kArenaBytes = 8192;
     std::array<unsigned char, kArenaBytes> buffer_{};
     boost::json::monotonic_resource arena_{buffer_.data(), buffer_.size()};
-    boost::json::value value_{};
+    // Same resource as the parse, so assigning the parsed value moves it instead of copying.
+    boost::json::value value_ = boost::json::value(boost::json::storage_ptr(&arena_));
     bool ok_ = false;
 };
 

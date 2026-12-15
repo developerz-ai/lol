@@ -64,13 +64,13 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
       "input": [
         {"role": "user", "content": [{"type": "input_text", "text": "look"},
                                      {"type": "input_image", "image_url": "data:image/png;base64,AAA"}]},
-        {"role": "assistant", "content": [{"type": "output_text", "text": "Reading."}]},
+        {"role": "assistant", "content": "Reading."},
         {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"a\"}"},
         {"type": "function_call_output", "call_id": "call_1", "output": "data"},
         {"role": "developer", "content": [{"type": "input_text", "text": "context at 75 %"}]}
       ],
       "tools": [{"type": "function", "name": "read", "description": "Read a file",
-                 "parameters": {"type": "object"}}],
+                 "parameters": {"type": "object"}, "strict": false}],
       "reasoning": {"effort": "medium", "summary": "auto"},
       "prompt_cache_key": "session-1"
     })");
@@ -105,4 +105,317 @@ TEST_CASE("responses decoder: arguments only in .done still arrive", "[provider]
         sink);
     CHECK(sink.lines == std::vector<std::string>{
                             "tool_start:c:glob", R"(tool_args:c:{"pattern":"*"})", "tool_end:c"});
+}
+
+TEST_CASE("responses decoder: an empty delta does not hide the final arguments",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "", R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":""})", sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"pattern\":\"*\"}"})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, R"(tool_args:c:{"pattern":"*"})") != sink.lines.end());
+}
+
+TEST_CASE("responses decoder: arguments only in the finished item still arrive",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:glob", R"(tool_args:c:{"pattern":"*"})", "tool_end:c"});
+}
+
+TEST_CASE("responses decoder: hostile token counts never go negative", "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"usage":{"input_tokens":9223372036854775807,"output_tokens":-5,"input_tokens_details":{"cached_tokens":-1}}}})",
+        sink);
+    CHECK(sink.lines ==
+          std::vector<std::string>{"usage:9223372036854775807/0/0/0", "stop:end_turn"});
+}
+
+TEST_CASE("responses decoder: an empty arguments-done waits for the finished item",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":""})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:glob", R"(tool_args:c:{"pattern":"*"})", "tool_end:c"});
+}
+
+TEST_CASE("responses decoder: the final arguments complete a partial delta",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"pattern\":\"*\"}"})",
+        sink);
+    CHECK(sink.lines ==
+          std::vector<std::string>{
+              "tool_start:c:glob", "tool_args:c:{", R"(tool_args:c:"pattern":"*"})", "tool_end:c"});
+}
+
+TEST_CASE("responses decoder: a partial delta and an empty done wait for the finished item",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":""})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}})",
+        sink);
+    CHECK(sink.lines ==
+          std::vector<std::string>{
+              "tool_start:c:glob", "tool_args:c:{", R"(tool_args:c:"pattern":"*"})", "tool_end:c"});
+}
+
+TEST_CASE("responses decoder: final arguments that contradict the deltas fail the turn",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"read"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"path\":\"a\"}"})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
+}
+
+TEST_CASE("responses decoder: a finished item contradicting closed arguments fails the turn",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"read"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"read","arguments":"{\"path\":\"a\"}"}})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
+}
+
+TEST_CASE("responses decoder: the same arguments written differently are no contradiction",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"read"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"path\":\"a\"}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"read","arguments":"{ \"path\": \"a\" }"}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:read", R"(tool_args:c:{"path":"a"})", "tool_end:c"});
+}
+
+TEST_CASE("responses encoder: system turns use the system role when developer is refused",
+          "[provider][responses]") {
+    auto ep = openai_endpoint();
+    ep.quirks.developer_role = false;
+    const Request req{.model = "gpt-test",
+                      .messages = {Message{.role = Role::system, .parts = {Text{"note"}}}},
+                      .max_tokens = 10};
+    const auto body = boost::json::parse(encode_openai_responses(ep, req).body);
+    CHECK(body.at("input").at(0).at("role") == "system");
+}
+
+TEST_CASE("responses decoder: open calls take their arguments from the terminal output",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"tool_start:c:glob",
+                                                 "tool_args:c:{",
+                                                 R"(tool_args:c:"pattern":"*"})",
+                                                 "tool_end:c",
+                                                 "stop:tool_use"});
+}
+
+TEST_CASE("responses decoder: an empty finished item leaves the call to the terminal output",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":""}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","arguments":"{\"pattern\":\"*\"}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"tool_start:c:glob",
+                                                 "tool_args:c:{",
+                                                 R"(tool_args:c:"pattern":"*"})",
+                                                 "tool_end:c",
+                                                 "stop:tool_use"});
+}
+
+TEST_CASE("responses decoder: terminal output contradicting a closed call fails the turn",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"read"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","arguments":"{\"path\":\"a\"}"}]}})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
+}
+
+TEST_CASE("responses decoder: a call only in the terminal output is rebuilt",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"tool_start:c:glob",
+                                                 R"(tool_args:c:{"pattern":"*"})",
+                                                 "tool_end:c",
+                                                 "stop:tool_use"});
+}
+
+TEST_CASE("responses decoder: terminal calls without an item id match by call_id",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event("",
+                      R"({"type":"response.completed","response":{"output":[)"
+                      R"({"type":"function_call","call_id":"a","name":"glob","arguments":"{}"},)"
+                      R"({"type":"function_call","call_id":"b","name":"glob","arguments":"{}"},)"
+                      R"({"type":"function_call","name":"glob","arguments":"{}"}]}})",
+                      sink);
+    CHECK(sink.lines == std::vector<std::string>{"tool_start:a:glob",
+                                                 "tool_args:a:{}",
+                                                 "tool_end:a",
+                                                 "tool_start:b:glob",
+                                                 "tool_args:b:{}",
+                                                 "tool_end:b",
+                                                 "error:0",
+                                                 "stop:tool_use"});
+}
+
+TEST_CASE("responses decoder: a call announced by call_id is not started twice",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:glob", "tool_args:c:{}", "tool_end:c", "stop:tool_use"});
+}
+
+TEST_CASE("responses decoder: a terminal-only call without call_id fails the turn",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","name":"glob","arguments":"{}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"error:0", "stop:end_turn"});
 }
