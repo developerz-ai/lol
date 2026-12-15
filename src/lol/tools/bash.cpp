@@ -155,6 +155,15 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     co_return std::nullopt;
 }
 
+asio::awaitable<std::string> log_note_of(const std::shared_ptr<Job>& job) {
+    co_return co_await asio::co_spawn(
+        job->strand(),
+        [](std::shared_ptr<Job> j) -> asio::awaitable<std::string> {
+            co_return j->output().log_note();
+        }(job),
+        asio::use_awaitable);
+}
+
 asio::awaitable<std::string> tail_of(const std::shared_ptr<Job>& job) {
     co_return co_await asio::co_spawn(
         job->strand(),
@@ -243,11 +252,12 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
             co_return fail(adopted.error());
         }
         owner.release();
+        const auto log = co_await log_note_of(*job);
         co_return ok(std::format("task {} started (pgid {}); a reminder arrives when it exits\n"
-                                 "output: {}\nstop it: kill -TERM -{}",
+                                 "{}\nstop it: kill -TERM -{}",
                                  id,
                                  (*job)->pgid(),
-                                 (*job)->log_path().string(),
+                                 log,
                                  (*job)->pgid()));
     }
     if (co_await (*job)->wait_for(svc.bash.foreground_window)) {

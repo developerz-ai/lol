@@ -339,16 +339,23 @@ std::string OutputCapture::render() const {
         out += '\n';
     }
     if (truncated()) {
-        if (spill_error_.empty()) {
-            out += std::format("full output: {}\n", spill_path_.string());
-        } else {
-            out += std::format("full output not saved: {}\n", spill_error_);
-        }
+        out += log_note();
+        out += '\n';
     }
     if (!out.empty() && out.back() == '\n') {
         out.pop_back();
     }
     return out;
+}
+
+std::string OutputCapture::log_note() const {
+    if (binary_) {
+        return "no log: the output is binary";
+    }
+    if (!spill_error_.empty()) {
+        return std::format("full output not saved: {}", spill_error_);
+    }
+    return std::format("full output: {}", spill_path_.string());
 }
 
 std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_bytes) const {
