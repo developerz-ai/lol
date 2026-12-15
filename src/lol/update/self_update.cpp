@@ -122,6 +122,7 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
             .message = std::format("SHA256SUMS of {} does not list {}", release->tag, asset_name),
             .fix = {}});
     }
+    const std::string signed_sum = want->value_or(std::string{});
     auto gz = download(http, *release, asset_name, kBinaryLimit);
     if (!gz) {
         return std::unexpected(gz.error());
@@ -130,7 +131,7 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     if (!got) {
         return std::unexpected(got.error());
     }
-    if (*got != **want) {
+    if (*got != signed_sum) {
         return std::unexpected(
             Error{.code = Code::bad_checksum,
                   .message = std::format("{} checksum mismatch; nothing was installed", asset_name),
