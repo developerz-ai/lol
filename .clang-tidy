@@ -7,6 +7,10 @@ Checks: >
   cert-err33-c,
   cert-err58-cpp,
   clang-analyzer-*,
+  # Flags every bit-flag enum by design: a value that ORs enumerators is "out of range", so it
+  # fires on Catch2's ResultDisposition (every REQUIRE_FALSE/CHECK_FALSE) and Boost.Regex's
+  # match_flag_type, neither of which lol can change.
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
   concurrency-*,
   cppcoreguidelines-*,
   -cppcoreguidelines-avoid-magic-numbers,

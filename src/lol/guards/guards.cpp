@@ -524,7 +524,7 @@ bool random_looking(std::string_view body) {
         std::size_t n = 0;
         for (const char c : body) {
             const auto i = static_cast<unsigned char>(c);
-            n += seen.test(i) ? 0 : 1;
+            n += seen.test(i) ? 0UZ : 1UZ;
             seen.set(i);
         }
         return n;
