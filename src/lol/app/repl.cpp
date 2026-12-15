@@ -8,6 +8,7 @@
 #include "lol/app/title.hpp"
 #include "lol/ui/markdown.hpp"
 #include "lol/ui/panel.hpp"
+#include "lol/ui/picker.hpp"
 #include "lol/ui/screen.hpp"
 #include "lol/ui/status.hpp"
 #include "lol/ui/style.hpp"
@@ -16,12 +17,14 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <print>
+#include <span>
 #include <thread>
 
 namespace lol::app {
@@ -347,6 +350,36 @@ private:
     std::jthread worker_; // last: stops and joins before the rest goes
 };
 
+// A bare `lol -r` with a choice to make: the `/resume` picker, newest first.
+std::expected<std::size_t, Error>
+pick_session(ui::Screen& screen, const ui::Style& style, std::span<const store::Session> sessions) {
+    const auto now = std::chrono::system_clock::now();
+    std::vector<ui::SessionSummary> summaries;
+    summaries.reserve(sessions.size());
+    for (const auto& s : sessions) {
+        const auto spent = s.tokens.in + s.tokens.out + s.tokens.cached + s.tokens_subs;
+        summaries.push_back(
+            {.age = std::chrono::duration_cast<std::chrono::seconds>(now - s.updated_at),
+             .title = s.title.empty() ? s.model : s.title,
+             .status = s.status,
+             .tokens = static_cast<std::uint64_t>(std::max<std::int64_t>(spent, 0))});
+    }
+    auto keys = ui::TtyKeys::open(STDIN_FILENO);
+    if (!keys) {
+        return std::unexpected(
+            Error{.exit = Exit::config, .message = keys.error().message, .fix = {}});
+    }
+    ui::Picker picker{"/resume", ui::resume_rows(summaries, screen.size().cols), true};
+    auto picked = ui::run_picker(screen, **keys, picker, style);
+    screen.set_frame({});
+    if (!picked) {
+        return std::unexpected(Error{.exit = Exit::config,
+                                     .message = picked.error().message,
+                                     .fix = "pick one: lol -r <n>, or start one: lol"});
+    }
+    return *picked;
+}
+
 } // namespace
 
 int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
@@ -382,7 +415,10 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         return code(Exit::config);
     }
     ScreenObserver out(screen, style, width);
-    auto session = Session::open(Launch{.run = run, .cwd = cwd}, &out);
+    const auto pick = [&screen, &style](std::span<const store::Session> sessions) {
+        return pick_session(screen, style, sessions);
+    };
+    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = pick}, &out);
     if (!session) {
         if (auto closed = screen.close(); !closed) {
             std::println(stderr, "lol: {}", closed.error().message);

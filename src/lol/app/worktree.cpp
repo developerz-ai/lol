@@ -141,10 +141,11 @@ std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunComm
     if (!common) {
         return std::unexpected(common.error());
     }
-    if (!*common) {
+    const std::optional<fs::path> git_dir = std::move(*common);
+    if (!git_dir) {
         return false; // not a git repository: nothing to hide, nothing written
     }
-    const fs::path exclude = **common / "info" / "exclude";
+    const fs::path exclude = *git_dir / "info" / "exclude";
     auto text = read_if_exists(exclude);
     if (!text) {
         return std::unexpected(text.error());
@@ -192,10 +193,11 @@ ignore_in_tree(const fs::path& tree, const std::string& name, const RunCommand& 
     if (!common) {
         return std::unexpected(common.error());
     }
-    if (!*common) {
+    const std::optional<fs::path> git_dir = std::move(*common);
+    if (!git_dir) {
         return false;
     }
-    const fs::path exclude = **common / "info" / "exclude";
+    const fs::path exclude = *git_dir / "info" / "exclude";
     auto existing = read_if_exists(exclude);
     if (!existing) {
         return std::unexpected(existing.error());
@@ -349,8 +351,9 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
     if (!top) {
         return std::unexpected(top.error());
     }
+    const std::optional<fs::path> top_dir = std::move(*top);
     std::error_code ec;
-    if (!*top || !fs::equivalent(**top, wt.path, ec)) {
+    if (!top_dir || !fs::equivalent(*top_dir, wt.path, ec)) {
         return not_ours("exists but is not a git worktree");
     }
     auto mine = rev_parse_path(run, repo_root, "--git-common-dir");
@@ -358,7 +361,9 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
     if (!mine || !theirs) {
         return std::unexpected(!mine ? mine.error() : theirs.error());
     }
-    if (!*mine || !*theirs || !fs::equivalent(**mine, **theirs, ec)) {
+    const std::optional<fs::path> my_git = std::move(*mine);
+    const std::optional<fs::path> their_git = std::move(*theirs);
+    if (!my_git || !their_git || !fs::equivalent(*my_git, *their_git, ec)) {
         return not_ours("is a checkout of another repository, not a worktree of this one");
     }
     auto branch = git_ok(run, wt.path, {"branch", "--show-current"});
@@ -420,17 +425,18 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
     wt.copied_env = std::move(*copied);
     // Setup runs until it has succeeded once: a failed setup leaves the checkout behind, and the
     // next `lol -w` for the name must not reuse it without its deps.
-    auto git_dir = rev_parse_path(run, wt.path, "--git-dir");
-    if (!git_dir) {
-        return std::unexpected(git_dir.error());
+    auto found = rev_parse_path(run, wt.path, "--git-dir");
+    if (!found) {
+        return std::unexpected(found.error());
     }
-    if (!*git_dir) {
+    const std::optional<fs::path> git_dir = std::move(*found);
+    if (!git_dir) {
         return std::unexpected(
             Error{.exit = Exit::stopped,
                   .message = std::format("cannot find the git dir of {}", wt.path.string()),
                   .fix = {}});
     }
-    const fs::path marker = **git_dir / kSetupDone;
+    const fs::path marker = *git_dir / kSetupDone;
     if (fs::exists(marker)) {
         return wt;
     }

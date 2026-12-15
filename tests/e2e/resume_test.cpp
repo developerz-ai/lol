@@ -1,0 +1,120 @@
+// A bare `lol -r`: the session picker on a terminal, the list without one.
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/scripted_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstddef>
+#include <string_view>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+ScriptedModel two_turns() {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({
+        {Say{"first answer\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+        {Say{"answer after resume\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+std::size_t count(std::string_view text, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string_view::npos;
+         at = text.find(needle, at + needle.size())) {
+        ++n;
+    }
+    return n;
+}
+
+// Two finished sessions in `repo`: OLDER-GOAL, then NEWER-GOAL.
+void two_sessions(const LolWorld& world, const FixtureRepo& repo) {
+    for (const auto* goal : {"OLDER-GOAL say hello", "NEWER-GOAL say hello"}) {
+        const auto ran = world.run(repo.root(), {"-p", goal});
+        REQUIRE(ran.has_value());
+        INFO(show(*ran));
+        REQUIRE(ran->exit.code == 0);
+    }
+}
+
+} // namespace
+
+TEST_CASE("e2e: Esc in the lol -r picker exits 2 and starts no session", "[e2e]") {
+    const auto model = two_turns();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    two_sessions(world, *repo);
+
+    auto lol = world.start(repo->root(), {"-r"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const bool shown = lol->wait_for_output("OLDER-GOAL", 60s);
+    INFO(lol->out());
+    REQUIRE(shown);
+    REQUIRE(lol->write("\x1b"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 2);
+
+    // Without a terminal the same flag lists the choices: still the two, newest first.
+    const auto listed = world.run(repo->root(), {"-r", "-p", "go on"});
+    REQUIRE(listed.has_value());
+    INFO(show(*listed));
+    CHECK(listed->exit.code == 2);
+    CHECK(listed->err.contains("2 sessions here"));
+    CHECK(listed->err.contains("1  NEWER-GOAL"));
+    CHECK(listed->err.contains("2  OLDER-GOAL"));
+    CHECK(listed->err.contains("lol -r <n>"));
+}
+
+TEST_CASE("e2e: lol -r on a terminal picks a session, newest first, and resumes it", "[e2e]") {
+    const auto model = two_turns();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    two_sessions(world, *repo);
+
+    auto lol = world.start(repo->root(), {"-r"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const bool shown = lol->wait_for_output("OLDER-GOAL", 60s);
+    INFO(lol->out());
+    REQUIRE(shown);
+    CHECK(lol->out().find("NEWER-GOAL") < lol->out().find("OLDER-GOAL"));
+    REQUIRE(lol->write("\x1b[B\r")); // down to the older one, Enter
+    REQUIRE(lol->wait_for_output("lol · ", 30s));
+    // Two more prompt marks after the banner (the Screen's, then the editor's own): the editor
+    // owns the tty now. The picker draws the same mark, so count from the banner on.
+    const auto drawn =
+        count(std::string_view{lol->out()}.substr(0, lol->out().find("lol · ")), "❯");
+    REQUIRE(lol->wait_for_output("❯", 30s, drawn + 2));
+    const auto before = (*provider)->requests().size();
+    REQUIRE(lol->write("RESUMED-LINE go on\r"));
+    const bool answered = lol->wait_for_output("answer after resume", 30s);
+    INFO(lol->out());
+    CHECK(answered);
+
+    bool continued = false;
+    const auto requests = (*provider)->requests();
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& body = requests[i].body;
+        CHECK_FALSE(body.contains("NEWER-GOAL"));
+        continued = continued || (body.contains("OLDER-GOAL") && body.contains("RESUMED-LINE"));
+    }
+    CHECK(continued);
+    REQUIRE(lol->write("/exit\r"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+}

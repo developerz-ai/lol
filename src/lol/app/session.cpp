@@ -1,5 +1,6 @@
 #include "lol/app/session.hpp"
 
+#include "lol/agent/history.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/reaper.hpp"
@@ -622,43 +623,63 @@ std::expected<void, Error> Session::open_tools() {
     return {};
 }
 
-std::expected<void, Error> Session::open_record() {
-    const std::scoped_lock lock(db_mutex_);
-    const auto locks_dir = paths_.locks();
-    const bool resuming = !launch_.run.resume.empty();
-    if (resuming) {
+std::expected<std::int64_t, Error> Session::choose_resumed() {
+    std::vector<store::Session> recent;
+    {
+        const std::scoped_lock lock(db_mutex_);
         const auto scope = store::scope_of(cwd_.string(), repo_root_.string());
-        auto recent = store::sessions::latest(*db_, scope);
-        if (!recent) {
-            return std::unexpected(setup_error(recent.error().message, recent.error().fix));
+        auto listed = store::sessions::latest(*db_, scope);
+        if (!listed) {
+            return std::unexpected(setup_error(listed.error().message, listed.error().fix));
         }
-        if (recent->empty()) {
-            return std::unexpected(setup_error("no session to resume here", "start one: lol"));
-        }
-        std::size_t index = 0;
-        if (launch_.run.resume == "pick") {
-            // A bare -r with a choice to make names the choices instead of guessing one.
-            if (recent->size() > 1) {
-                std::string listing;
-                for (std::size_t i = 0; i < recent->size(); ++i) {
-                    const auto& r = (*recent)[i];
-                    listing +=
-                        std::format("\n  {}  {}", i + 1, r.title.empty() ? r.model : r.title);
-                }
-                return std::unexpected(
-                    setup_error(std::format("{} sessions here:{}", recent->size(), listing),
-                                "pick one: lol -r <n>"));
+        recent = std::move(*listed);
+    }
+    if (recent.empty()) {
+        return std::unexpected(setup_error("no session to resume here", "start one: lol"));
+    }
+    std::size_t index = 0;
+    if (launch_.run.resume == "pick") {
+        if (recent.size() > 1 && launch_.pick) {
+            // Not under db_mutex_: the user may take minutes, and MCP servers record there.
+            auto picked = launch_.pick(recent);
+            if (!picked) {
+                return std::unexpected(std::move(picked.error()));
             }
-        } else if (launch_.run.resume != "last") {
-            index = static_cast<std::size_t>(std::stoi(launch_.run.resume)) - 1;
-        }
-        if (index >= recent->size()) {
+            index = *picked;
+        } else if (recent.size() > 1) {
+            // No terminal to ask on: name the choices instead of guessing one.
+            std::string listing;
+            for (std::size_t i = 0; i < recent.size(); ++i) {
+                const auto& r = recent[i];
+                listing += std::format("\n  {}  {}", i + 1, r.title.empty() ? r.model : r.title);
+            }
             return std::unexpected(
-                setup_error(std::format("no session {} here ({} kept)", index + 1, recent->size()),
+                setup_error(std::format("{} sessions here:{}", recent.size(), listing),
                             "pick one: lol -r <n>"));
         }
-        session_id_ = (*recent)[index].id;
-    } else {
+    } else if (launch_.run.resume != "last") {
+        index = static_cast<std::size_t>(std::stoi(launch_.run.resume)) - 1;
+    }
+    if (index >= recent.size()) {
+        return std::unexpected(
+            setup_error(std::format("no session {} here ({} kept)", index + 1, recent.size()),
+                        "pick one: lol -r <n>"));
+    }
+    return recent[index].id;
+}
+
+std::expected<void, Error> Session::open_record() {
+    const bool resuming = !launch_.run.resume.empty();
+    if (resuming) {
+        auto chosen = choose_resumed();
+        if (!chosen) {
+            return std::unexpected(std::move(chosen.error()));
+        }
+        session_id_ = *chosen;
+    }
+    const std::scoped_lock lock(db_mutex_);
+    const auto locks_dir = paths_.locks();
+    if (!resuming) {
         auto created = store::sessions::create(*db_,
                                                store::NewSession{.parent_id = std::nullopt,
                                                                  .cwd = cwd_.string(),
@@ -684,10 +705,12 @@ std::expected<void, Error> Session::open_record() {
     }
     // Under the lock: retention may have deleted the session between the listing and the lock,
     // and the previous holder may have saved more turns before it let go.
-    if (auto still = store::sessions::get(*db_, session_id_); !still) {
+    auto still = store::sessions::get(*db_, session_id_);
+    if (!still) {
         lock_.reset();
         return std::unexpected(setup_error(still.error().message, "start one: lol"));
     }
+    titled_ = !still->title.empty();
     auto stored = store::messages::list(*db_, session_id_);
     if (!stored) {
         return std::unexpected(setup_error(stored.error().message, stored.error().fix));
@@ -919,6 +942,7 @@ Outcome Session::run_line(const std::string& line) {
         return Outcome{.exit = Exit::budget,
                        .report = "stopped: --max-cost reached earlier in this session"};
     }
+    title_session(line);
     auto invocation = agent::parse_input(line, project_->commands);
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_).string();
@@ -1059,6 +1083,19 @@ void Session::on_exit(std::uint64_t token) noexcept {
     } catch (const std::exception& e) {
         log::warn("forgetting process group: {}", e.what());
     }
+}
+
+void Session::title_session(std::string_view line) {
+    if (titled_) {
+        return;
+    }
+    const auto title = scrubber_->scrub(std::string{agent::first_line(line, 80)});
+    const std::scoped_lock lock(db_mutex_);
+    if (auto ok = store::sessions::set_title(*db_, session_id_, title); !ok) {
+        log::warn("session title: {}", ok.error().message);
+        return; // the next line tries again
+    }
+    titled_ = true;
 }
 
 void Session::save_history() {

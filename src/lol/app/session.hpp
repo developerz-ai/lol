@@ -30,6 +30,7 @@
 #include "lol/store/db.hpp"
 #include "lol/store/paths.hpp"
 #include "lol/store/session_lock.hpp"
+#include "lol/store/sessions.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/tasks.hpp"
@@ -42,11 +43,14 @@
 #include <boost/asio/use_future.hpp>
 
 #include <atomic>
+#include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,10 +61,15 @@ class ProcessGhRunner;
 
 namespace lol::app {
 
+// Asks the user which session a bare `-r` resumes (newest first): its index, or why none.
+using PickSession =
+    std::function<std::expected<std::size_t, Error>(std::span<const store::Session>)>;
+
 // How a session starts: the parsed flags and where lol was run.
 struct Launch {
     cli::Run run;
     std::filesystem::path cwd;
+    PickSession pick; // empty without a terminal: a bare `-r` then lists the choices
 };
 
 // The outcome of one judged or plain run, mapped to lol's exit codes (contracts § 13).
@@ -149,7 +158,11 @@ private:
     [[nodiscard]] std::expected<void, Error> open_tools();
     [[nodiscard]] std::expected<void, Error> open_agent(agent::Observer* ui);
     [[nodiscard]] std::expected<void, Error> open_record();
+    // The session `-c` / `-r` names here.
+    [[nodiscard]] std::expected<std::int64_t, Error> choose_resumed();
     void start_background();
+    // The first line typed names the session in the `-r` picker.
+    void title_session(std::string_view line);
     void save_history();
     [[nodiscard]] Error scrubbed(Error error) const;
     // Appends what `history` holds past the saved prefix (any thread; under db_mutex_).
@@ -180,6 +193,7 @@ private:
     std::optional<store::SessionLock> lock_;
     std::int64_t session_id_ = 0;
     std::size_t saved_messages_ = 0;
+    bool titled_ = false;
 
     config::Config config_{};
     std::vector<config::Provider> providers_;
