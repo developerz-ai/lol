@@ -2,6 +2,7 @@
 
 #include "lol/net/proxy.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -9,10 +10,10 @@
 namespace lol::net {
 
 struct CaSource {
-    enum class Kind { file, dir };
+    enum class Kind : std::uint8_t { file, dir };
 
     Kind kind;
-    std::string path;
+    std::string path; // for `dir`: one or more directories, ':'-separated like SSL_CERT_DIR
 
     friend bool operator==(const CaSource&, const CaSource&) = default;
 };

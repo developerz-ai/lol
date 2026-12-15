@@ -21,6 +21,7 @@ enum class ErrorKind : std::uint8_t {
     stream,    // an error event inside a 2xx stream
     truncated, // the body ended without a stop
     config,    // nothing to call (empty model list, mixed profiles)
+    store,     // lol.db could not be read or written
 };
 
 struct Error {

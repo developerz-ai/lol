@@ -5,6 +5,8 @@
 #include <boost/url/parse.hpp>
 #include <boost/url/url.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <format>
 
 namespace lol::net {
@@ -13,8 +15,32 @@ namespace {
 
 namespace urls = boost::urls;
 
+// The URL with any userinfo replaced by "***": an error message must never carry the
+// proxy password, even when the URL failed to parse.
+std::string redacted(std::string_view text) {
+    const auto scheme_end = text.find("://");
+    const std::size_t start = scheme_end == std::string_view::npos ? 0 : scheme_end + 3;
+    const auto authority_end = text.find_first_of("/?#", start);
+    const auto authority = text.substr(
+        start,
+        authority_end == std::string_view::npos ? std::string_view::npos : authority_end - start);
+    const auto at = authority.rfind('@');
+    if (at == std::string_view::npos) {
+        return std::string(text);
+    }
+    return std::format("{}***{}", text.substr(0, start), text.substr(start + at));
+}
+
 Error bad_url(std::string_view text, std::string_view why) {
-    return {Code::bad_url, std::format("bad URL '{}': {}", text, why), {}};
+    return make_error(Code::bad_url, std::format("bad URL '{}': {}", redacted(text), why));
+}
+
+// A registered name as DNS knows it: letters, digits, '-', '.', '_'. Anything else (a
+// percent-decoded control byte, a space, a slash) would corrupt the Host header or request line.
+bool valid_host_name(std::string_view host) {
+    return std::ranges::all_of(host, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '.' || c == '_';
+    });
 }
 
 std::string bracketed(const Url& url) {
@@ -56,6 +82,13 @@ std::expected<Url, Error> parse_url(std::string_view text) {
     case urls::host_type::name:
     case urls::host_type::none:
         url.host = view.host();
+        if (!valid_host_name(url.host)) {
+            return std::unexpected(bad_url(text, "the host has characters a host name can't"));
+        }
+        // DNS names are case-insensitive: one spelling keeps one pool key and one origin.
+        std::ranges::transform(url.host, url.host.begin(), [](char c) {
+            return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        });
         break;
     }
     if (view.has_port()) {
@@ -80,6 +113,11 @@ std::expected<Url, Error> parse_url(std::string_view text) {
 std::expected<std::string, Error> join_url(std::string_view base, std::string_view path) {
     if (!path.starts_with('/')) {
         return std::unexpected(bad_url(path, "API path must start with '/'"));
+    }
+    // Validated before use: Boost.URL's setters throw on a malformed percent escape.
+    if (auto ref = urls::parse_relative_ref(path); !ref || ref->has_fragment()) {
+        return std::unexpected(
+            bad_url(path, ref ? "API path has a fragment" : ref.error().message()));
     }
     auto parsed = urls::parse_uri(base);
     if (!parsed) {

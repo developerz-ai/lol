@@ -1,0 +1,280 @@
+#include "lol/store/sessions.hpp"
+#include "lol/store/usage.hpp"
+
+#include "support/store_fakes.hpp"
+
+#include <SQLiteCpp/Database.h>
+#include <catch2/catch_test_macros.hpp>
+
+#include <format>
+#include <random>
+
+using namespace lol::store;
+using lol::store::test::FakeClock;
+using lol::store::test::TempDir;
+
+namespace {
+
+NewSession in_repo(const std::string& repo, std::optional<std::int64_t> parent = std::nullopt) {
+    return NewSession{.parent_id = parent,
+                      .cwd = repo + "/src",
+                      .repo_root = repo,
+                      .branch = "main",
+                      .title = "",
+                      .model = "m",
+                      .models_json = "[]"};
+}
+
+UsageRow usage_of(std::int64_t session, std::int64_t in, std::optional<double> cost) {
+    return UsageRow{.session_id = session,
+                    .profile = "work",
+                    .provider = "or",
+                    .model = "m",
+                    .tokens = {.in = in, .out = in / 2, .cached = in / 4},
+                    .cost_usd = cost};
+}
+
+struct Fixture {
+    TempDir dir;
+    FakeClock clock;
+    Db db = Db::open(dir.path() / "lol.db").value();
+};
+
+} // namespace
+
+TEST_CASE("sessions: unknown ids are not_found errors", "[store]") {
+    Fixture f;
+    CHECK(sessions::get(f.db, 42).error().code == Code::not_found);
+    CHECK(sessions::set_title(f.db, 42, "x").error().code == Code::not_found);
+    CHECK(sessions::remove(f.db, 42).error().code == Code::not_found);
+    CHECK(messages::append(f.db, 42, {.role = "user", .content_json = "{}"}, f.clock.at())
+              .error()
+              .code == Code::not_found);
+    CHECK(messages::update(f.db, 42, "{}", true, {}, f.clock.at()).error().code == Code::not_found);
+    CHECK(usage::record(f.db, usage_of(42, 1, 1.0), f.clock.at()).error().code == Code::not_found);
+}
+
+TEST_CASE("sessions: a subagent session needs an existing parent", "[store]") {
+    Fixture f;
+    auto orphan = sessions::create(f.db, in_repo("/r", 999), f.clock.at());
+    REQUIRE_FALSE(orphan);
+    CHECK(orphan.error().code == Code::sqlite); // foreign key
+}
+
+TEST_CASE("sessions: create, read back, scope is the repo root (else cwd)", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const Session s = sessions::get(f.db, id).value();
+    CHECK(s.scope == "/r");
+    CHECK(s.cwd == "/r/src");
+    CHECK(s.status == "active");
+    CHECK_FALSE(s.cost_usd);
+    CHECK(scope_of("/tmp/x", "") == "/tmp/x");
+
+    REQUIRE(sessions::set_title(f.db, id, "fix the parser"));
+    REQUIRE(sessions::set_status(f.db, id, "done"));
+    REQUIRE(sessions::set_model(f.db, id, "b", R"(["a","b"])"));
+    const Session t = sessions::get(f.db, id).value();
+    CHECK(t.title == "fix the parser");
+    CHECK(t.status == "done");
+    CHECK(t.model == "b");
+    CHECK(t.models_json == R"(["a","b"])");
+}
+
+TEST_CASE("sessions: latest lists the newest first, by last use", "[store]") {
+    Fixture f;
+    const auto a = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    f.clock.advance(std::chrono::seconds(1));
+    const auto b = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    f.clock.advance(std::chrono::seconds(1));
+    REQUIRE(messages::append(f.db, a, {.role = "user", .content_json = "{}"}, f.clock.at()));
+    const auto latest = sessions::latest(f.db, "/r").value();
+    REQUIRE(latest.size() == 2);
+    CHECK(latest[0].id == a);
+    CHECK(latest[1].id == b);
+    CHECK(sessions::latest(f.db, "/other").value().empty());
+}
+
+TEST_CASE("retention: 6 sessions in one repo leave the latest 4, usage totals unchanged",
+          "[store]") {
+    Fixture f;
+    std::vector<std::int64_t> ids;
+    for (int i = 0; i < 6; ++i) {
+        const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+        ids.push_back(id);
+        const auto sub = sessions::create(f.db, in_repo("/r", id), f.clock.at()).value().id;
+        REQUIRE(usage::record(f.db, usage_of(id, 100, 0.5), f.clock.at()));
+        REQUIRE(usage::record(f.db, usage_of(sub, 10, std::nullopt), f.clock.at()));
+        REQUIRE(messages::append(f.db, sub, {.role = "user", .content_json = "{}"}, f.clock.at()));
+        f.clock.advance(std::chrono::hours(1));
+    }
+    // An unrelated repo is untouched.
+    REQUIRE(sessions::create(f.db, in_repo("/other"), f.clock.at()));
+
+    const auto kept = sessions::latest(f.db, "/r", 10).value();
+    REQUIRE(kept.size() == 4);
+    CHECK(kept.back().id == ids[2]);
+    CHECK(sessions::get(f.db, ids[0]).error().code == Code::not_found);
+    CHECK(sessions::latest(f.db, "/other").value().size() == 1);
+
+    const auto totals = usage::totals(f.db, f.clock.at() - std::chrono::days(30)).value();
+    REQUIRE(totals.size() == 1);
+    CHECK(totals[0].tokens.in == 6 * 110);
+    CHECK(totals[0].tokens.out == 6 * 55);
+    CHECK(totals[0].tokens.cached == 6 * 27);
+    CHECK(totals[0].cost_usd == 3.0);
+
+    // Children, messages and usage of pruned sessions are gone with them (cascade).
+    SQLite::Statement orphans(f.db.raw(),
+                              "SELECT (SELECT COUNT(*) FROM sessions WHERE scope = '/r'),"
+                              " (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM usage)");
+    REQUIRE(orphans.executeStep());
+    CHECK(orphans.getColumn(0).getInt() == 8); // 4 kept + their 4 subagents
+    CHECK(orphans.getColumn(1).getInt() == 4);
+    CHECK(orphans.getColumn(2).getInt() == 8);
+}
+
+TEST_CASE("retention: create reports the pruned ids, subagents included", "[store]") {
+    Fixture f;
+    const auto first = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto sub = sessions::create(f.db, in_repo("/r", first), f.clock.at()).value().id;
+    for (int i = 0; i < 3; ++i) {
+        f.clock.advance(std::chrono::seconds(1));
+        CHECK(sessions::create(f.db, in_repo("/r"), f.clock.at()).value().pruned.empty());
+    }
+    f.clock.advance(std::chrono::seconds(1));
+    const auto fifth = sessions::create(f.db, in_repo("/r"), f.clock.at()).value();
+    CHECK(fifth.pruned == std::vector<std::int64_t>{first, sub});
+}
+
+TEST_CASE("counter caches equal SUM() over rows after 1k random inserts, with subagent rollup",
+          "[store]") {
+    Fixture f;
+    std::vector<std::int64_t> ids;
+    ids.push_back(sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id);
+    std::mt19937 rng(7);
+    for (int i = 0; i < 1000; ++i) {
+        const auto pick = std::uniform_int_distribution<std::size_t>(0, ids.size() - 1)(rng);
+        switch (std::uniform_int_distribution<int>(0, 9)(rng)) {
+        case 0: // spawn a subagent under a random session (nesting up to many levels)
+            ids.push_back(
+                sessions::create(f.db, in_repo("/r", ids[pick]), f.clock.at()).value().id);
+            break;
+        case 1:
+        case 2:
+        case 3:
+            REQUIRE(messages::append(
+                f.db, ids[pick], {.role = "assistant", .content_json = "{}"}, f.clock.at()));
+            break;
+        default: {
+            const auto in = std::uniform_int_distribution<std::int64_t>(0, 5000)(rng);
+            const bool priced = std::uniform_int_distribution<int>(0, 3)(rng) != 0;
+            REQUIRE(usage::record(
+                f.db,
+                usage_of(ids[pick],
+                         in,
+                         priced ? std::optional(static_cast<double>(in) * 1e-6) : std::nullopt),
+                f.clock.at()));
+        }
+        }
+    }
+    // Recompute every cache from the rows; compare with what the inserts maintained.
+    SQLite::Statement check(f.db.raw(), R"sql(
+WITH RECURSIVE tree(root, id) AS (
+    SELECT id, id FROM sessions
+    UNION ALL SELECT tree.root, s.id FROM sessions s JOIN tree ON s.parent_id = tree.id)
+SELECT s.id,
+       s.message_count = (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
+       s.tokens_in = (SELECT COALESCE(SUM(tokens_in), 0) FROM usage u WHERE u.session_id = s.id),
+       s.tokens_out = (SELECT COALESCE(SUM(tokens_out), 0) FROM usage u WHERE u.session_id = s.id),
+       s.tokens_cached = (SELECT COALESCE(SUM(tokens_cached), 0) FROM usage u WHERE u.session_id = s.id),
+       s.tokens_subs = (SELECT COALESCE(SUM(u.tokens_in + u.tokens_out + u.tokens_cached), 0)
+                        FROM tree t JOIN usage u ON u.session_id = t.id
+                        WHERE t.root = s.id AND t.id != s.id),
+       abs(COALESCE(s.cost_usd, -1) - COALESCE((SELECT SUM(u.cost_usd) FROM tree t
+                        JOIN usage u ON u.session_id = t.id WHERE t.root = s.id), -1)) < 1e-9
+FROM sessions s)sql");
+    int rows = 0;
+    while (check.executeStep()) {
+        ++rows;
+        INFO("session " << check.getColumn(0).getInt64());
+        for (int col = 1; col <= 6; ++col) {
+            CHECK(check.getColumn(col).getInt() == 1);
+        }
+    }
+    CHECK(rows == static_cast<int>(ids.size()));
+    CHECK(ids.size() > 50);
+}
+
+TEST_CASE("messages: seq follows insertion, partial ones are listed as partial", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto m1 =
+        messages::append(f.db, id, {.role = "user", .content_json = R"({"t":1})"}, f.clock.at())
+            .value();
+    const auto m2 = messages::append(f.db,
+                                     id,
+                                     {.role = "assistant",
+                                      .content_json = "null",
+                                      .model = "m",
+                                      .tokens = {},
+                                      .snapshot_tree = std::nullopt,
+                                      .complete = false},
+                                     f.clock.at())
+                        .value();
+    REQUIRE(messages::set_snapshot(f.db, m1, "abc123"));
+    auto list = messages::list(f.db, id).value();
+    REQUIRE(list.size() == 2);
+    CHECK(list[0].seq == 1);
+    CHECK(list[0].snapshot_tree == "abc123");
+    CHECK(list[1].seq == 2);
+    CHECK_FALSE(list[1].complete);
+
+    REQUIRE(messages::update(
+        f.db, m2, R"({"t":2})", true, {.in = 5, .out = 6, .cached = 7}, f.clock.at()));
+    list = messages::list(f.db, id).value();
+    CHECK(list[1].complete);
+    CHECK(list[1].content_json == R"({"t":2})");
+    CHECK(list[1].tokens == Tokens{.in = 5, .out = 6, .cached = 7});
+    CHECK(sessions::get(f.db, id).value().message_count == 2);
+}
+
+TEST_CASE("usage: totals include live rows and rollups, unknown costs stay unknown", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    REQUIRE(usage::record(f.db, usage_of(id, 100, std::nullopt), f.clock.at()));
+    auto totals = usage::totals(f.db, f.clock.at() - std::chrono::hours(1)).value();
+    REQUIRE(totals.size() == 1);
+    CHECK_FALSE(totals[0].cost_usd);
+    CHECK_FALSE(sessions::get(f.db, id).value().cost_usd);
+
+    REQUIRE(usage::record(f.db, usage_of(id, 100, 0.25), f.clock.at()));
+    CHECK(sessions::get(f.db, id).value().cost_usd == 0.25);
+    REQUIRE(sessions::remove(f.db, id));
+    totals = usage::totals(f.db, f.clock.at() - std::chrono::hours(1)).value();
+    REQUIRE(totals.size() == 1);
+    CHECK(totals[0].tokens.in == 200);
+    CHECK(totals[0].cost_usd == 0.25);
+    CHECK(usage::totals(f.db, f.clock.at() + std::chrono::days(2)).value().empty());
+}
+
+TEST_CASE("a DB of 4 sessions x 500 messages stays under 20 MB", "[store][slow]") {
+    Fixture f;
+    // A realistic mix: mostly short turns, some tool results near the 50 KB truncation cap.
+    const std::string small(1500, 'a');
+    const std::string big(20000, 'b');
+    for (int s = 0; s < 4; ++s) {
+        const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+        auto txn = Txn::begin(f.db);
+        REQUIRE(txn);
+        for (int m = 0; m < 500; ++m) {
+            const std::string body = std::format(R"({{"text":"{}"}})", m % 25 == 0 ? big : small);
+            REQUIRE(messages::append(
+                f.db, id, {.role = "assistant", .content_json = body}, f.clock.at()));
+        }
+        REQUIRE(txn->commit());
+        f.clock.advance(std::chrono::minutes(1));
+    }
+    REQUIRE(f.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"));
+    CHECK(std::filesystem::file_size(f.db.path()) < 20U * 1024U * 1024U);
+}

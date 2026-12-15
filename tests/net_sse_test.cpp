@@ -7,6 +7,7 @@
 #include <format>
 #include <fstream>
 #include <memory_resource>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -21,6 +22,9 @@ using lol::net::SseParser;
 using namespace std::string_view_literals;
 
 struct Ev {
+    Ev(std::string_view e, std::string_view d, std::string_view i = {})
+        : event(e), data(d), id(i) {}
+
     std::string event;
     std::string data;
     std::string id;
@@ -29,7 +33,7 @@ struct Ev {
 };
 
 Ev copy(const SseEvent& e) {
-    return {std::string(e.event), std::string(e.data), std::string(e.id)};
+    return {e.event, e.data, e.id};
 }
 
 // Parses `input` fed in the given pieces, then finish().
@@ -41,19 +45,21 @@ std::vector<Ev> parse_pieces(const std::vector<std::string_view>& pieces) {
         for (;;) {
             auto ev = parser.next();
             REQUIRE(ev.has_value());
-            if (!*ev) {
+            const auto& event = *ev;
+            if (!event) {
                 break;
             }
-            out.push_back(copy(**ev));
+            out.push_back(copy(*event));
         }
     }
     for (;;) {
         auto ev = parser.finish();
         REQUIRE(ev.has_value());
-        if (!*ev) {
+        const auto& event = *ev;
+        if (!event) {
             break;
         }
-        out.push_back(copy(**ev));
+        out.push_back(copy(*event));
     }
     return out;
 }
@@ -66,15 +72,58 @@ void check_all_splits(std::string_view input, const std::vector<Ev>& want) {
         CHECK(parse_pieces({input.substr(0, cut), input.substr(cut)}) == want);
     }
     std::vector<std::string_view> bytes;
+    bytes.reserve(input.size());
     for (std::size_t i = 0; i < input.size(); ++i) {
         bytes.push_back(input.substr(i, 1));
     }
     CHECK(parse_pieces(bytes) == want);
 }
 
+// The outcome of parsing `pieces` under a `max_event` limit: the first error, or nullopt.
+std::optional<Code> verdict(const std::vector<std::string_view>& pieces, std::size_t max_event) {
+    SseParser parser(std::pmr::get_default_resource(), max_event);
+    for (const auto piece : pieces) {
+        parser.feed(piece);
+        for (;;) {
+            auto ev = parser.next();
+            if (!ev) {
+                return ev.error().code;
+            }
+            if (!*ev) {
+                break;
+            }
+        }
+    }
+    for (;;) {
+        auto ev = parser.finish();
+        if (!ev) {
+            return ev.error().code;
+        }
+        if (!*ev) {
+            return std::nullopt;
+        }
+    }
+}
+
+void check_verdict_all_splits(std::string_view input,
+                              std::size_t max_event,
+                              std::optional<Code> want) {
+    CHECK(verdict({input}, max_event) == want);
+    for (std::size_t cut = 1; cut < input.size(); ++cut) {
+        INFO("split at " << cut);
+        CHECK(verdict({input.substr(0, cut), input.substr(cut)}, max_event) == want);
+    }
+    std::vector<std::string_view> bytes;
+    bytes.reserve(input.size());
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        bytes.push_back(input.substr(i, 1));
+    }
+    CHECK(verdict(bytes, max_event) == want);
+}
+
 std::string read_fixture(std::string_view name) {
     const auto path = std::filesystem::path(LOL_SOURCE_DIR) / "tests" / "net_fixtures" / name;
-    std::ifstream in(path, std::ios::binary);
+    const std::ifstream in(path, std::ios::binary);
     REQUIRE(in.good());
     std::ostringstream text;
     text << in.rdbuf();
@@ -103,43 +152,41 @@ private:
 
 } // namespace
 
-TEST_CASE("sse: a line longer than the limit is an error, not unbounded memory", "[net][sse]") {
-    SseParser parser(std::pmr::get_default_resource(), 16);
-    const std::string line = "data: " + std::string(32, 'x'); // no newline: stays partial
-    parser.feed(line);
-    auto ev = parser.next();
-    REQUIRE_FALSE(ev.has_value());
-    CHECK(ev.error().code == Code::too_large);
-}
+TEST_CASE("sse: the size limit gives one verdict however the bytes are split", "[net][sse]") {
+    struct Case {
+        Case(const char* n, std::string in, std::size_t m, std::optional<Code> w)
+            : name(n), input(std::move(in)), max_event(m), want(w) {}
 
-TEST_CASE("sse: an event built from many data lines over the limit is an error", "[net][sse]") {
-    SseParser parser(std::pmr::get_default_resource(), 64);
-    std::string input;
+        const char* name;
+        std::string input;
+        std::size_t max_event;
+        std::optional<Code> want;
+    };
+
+    std::string many_lines;
     for (int i = 0; i < 20; ++i) {
-        input += "data: 0123456789\n";
+        many_lines += "data: 0123456789\n";
     }
-    std::string_view rest = input;
-    bool failed = false;
-    // Split mid-line so the partial-line path sees the overflow.
-    for (std::size_t at = 0; at < rest.size() && !failed; at += 7) {
-        parser.feed(rest.substr(at, 7));
-        for (;;) {
-            auto ev = parser.next();
-            if (!ev) {
-                CHECK(ev.error().code == Code::too_large);
-                failed = true;
-                break;
-            }
-            if (!*ev) {
-                break;
-            }
+    const std::vector<Case> cases = {
+        {"a line at the limit", "data: 0123456789\n\n", 16, std::nullopt},
+        {"a line one byte over", "data: 0123456789x\n\n", 16, Code::too_large},
+        {"a line that never ends", "data: " + std::string(32, 'x'), 16, Code::too_large},
+        {"two lines over together", "data: 0123456789\ndata: 0123456789\n\n", 16, Code::too_large},
+        {"a comment over the limit", ": " + std::string(20, 'c') + "\n", 16, Code::too_large},
+        {"many data lines", many_lines + "\n", 64, Code::too_large},
+    };
+    for (const auto& c : cases) {
+        SECTION(c.name) {
+            check_verdict_all_splits(c.input, c.max_event, c.want);
         }
     }
-    CHECK(failed);
 }
 
 TEST_CASE("sse: edge cases parse the same at every chunk split", "[net][sse]") {
     struct Case {
+        Case(const char* n, std::string_view in, std::vector<Ev> w)
+            : name(n), input(in), want(std::move(w)) {}
+
         const char* name;
         std::string_view input;
         std::vector<Ev> want;
@@ -181,6 +228,18 @@ TEST_CASE("sse: edge cases parse the same at every chunk split", "[net][sse]") {
          {{"e", "z", ""}}},
         {"trailing CR at end of stream", "data: q\r", {{"message", "q", ""}}},
         {"empty stream", "", {}},
+        {"a leading UTF-8 BOM is skipped",
+         "\xEF\xBB\xBF"
+         "data: hi\n\n",
+         {{"message", "hi", ""}}},
+        {"only the first BOM is skipped",
+         "\xEF\xBB\xBF\xEF\xBB\xBF"
+         "data: a\n\ndata: b\n\n",
+         {{"message", "b", ""}}},
+        {"a BOM prefix that is not a BOM stays text",
+         "\xEF"
+         "data: a\n\ndata: b\n\n",
+         {{"message", "b", ""}}},
     };
     for (const auto& c : cases) {
         SECTION(c.name) {
@@ -215,8 +274,9 @@ TEST_CASE("sse: an event inside one chunk is a view into that chunk", "[net][sse
     parser.feed(chunk);
     auto ev = parser.next();
     REQUIRE(ev.has_value());
-    REQUIRE(ev->has_value());
-    const auto data = (*ev)->data;
+    const auto& event = *ev;
+    REQUIRE(event.has_value());
+    const auto data = event.value_or(SseEvent{}).data;
     CHECK(data == "zero-copy");
     CHECK(data.data() >= chunk.data());
     CHECK(data.data() < chunk.data() + chunk.size());
@@ -270,7 +330,7 @@ TEST_CASE("sse: random bytes at random splits parse like one chunk", "[net][sse]
         }
         std::vector<std::string_view> pieces;
         for (std::size_t at = 0; at < input.size();) {
-            const std::size_t n = 1 + rng() % 17;
+            const std::size_t n = 1 + (rng() % 17);
             pieces.push_back(std::string_view(input).substr(at, n));
             at += n;
         }

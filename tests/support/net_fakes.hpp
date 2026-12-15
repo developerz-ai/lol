@@ -162,7 +162,7 @@ inline Cert make_cert(EVP_PKEY* key,
 }
 
 inline std::string to_pem(X509* cert) {
-    Bio bio(BIO_new(BIO_s_mem()));
+    const Bio bio(BIO_new(BIO_s_mem()));
     check(PEM_write_bio_X509(bio.get(), cert) == 1, "PEM cert");
     char* data = nullptr;
     const long n = BIO_get_mem_data(bio.get(), &data);
@@ -170,7 +170,7 @@ inline std::string to_pem(X509* cert) {
 }
 
 inline std::string to_pem(EVP_PKEY* key) {
-    Bio bio(BIO_new(BIO_s_mem()));
+    const Bio bio(BIO_new(BIO_s_mem()));
     check(PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) == 1,
           "PEM key");
     char* data = nullptr;
@@ -191,8 +191,9 @@ struct TestCa {
         auto ca = detail::make_cert(ca_key.get(), "lol test CA", nullptr, ca_key.get(), 1, nullptr);
         auto leaf_key = detail::make_key();
         auto leaf = detail::make_cert(leaf_key.get(), "localhost", ca.get(), ca_key.get(), 2, san);
-        return {
-            detail::to_pem(ca.get()), detail::to_pem(leaf.get()), detail::to_pem(leaf_key.get())};
+        return {.ca_pem = detail::to_pem(ca.get()),
+                .leaf_pem = detail::to_pem(leaf.get()),
+                .leaf_key_pem = detail::to_pem(leaf_key.get())};
     }
 
     // Writes the CA to `dir/<name>` and returns the path, for ClientOptions::ca_file.
@@ -346,16 +347,18 @@ private:
 
     template <class Stream>
     asio::awaitable<void> serve(Stream& stream) {
-        constexpr auto tuple = asio::as_tuple(asio::use_awaitable);
+        constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
         beast::flat_buffer buffer;
         for (;;) {
             http::request<http::string_body> req;
-            auto [ec, n] = co_await http::async_read(stream, buffer, req, tuple);
+            auto [ec, n] = co_await http::async_read(stream, buffer, req, kTuple);
             if (ec) {
                 co_return;
             }
-            Received got{
-                std::string(req.method_string()), std::string(req.target()), {}, req.body()};
+            Received got{.method = std::string(req.method_string()),
+                         .target = std::string(req.target()),
+                         .headers = {},
+                         .body = req.body()};
             for (const auto& field : req) {
                 got.headers.emplace_back(std::string(field.name_string()),
                                          std::string(field.value()));
@@ -367,19 +370,20 @@ private:
             for (auto& action : handler_(got)) {
                 if (auto* send = std::get_if<Send>(&action)) {
                     auto [wec, wn] =
-                        co_await asio::async_write(stream, asio::buffer(send->bytes), tuple);
+                        co_await asio::async_write(stream, asio::buffer(send->bytes), kTuple);
                     if (wec) {
                         co_return;
                     }
                 } else if (auto* pause = std::get_if<Pause>(&action)) {
                     asio::steady_timer timer(ioc_, pause->duration);
-                    (void)co_await timer.async_wait(tuple);
+                    (void)co_await timer.async_wait(kTuple);
                 } else if (std::holds_alternative<Close>(action)) {
                     co_return;
                 } else {
                     std::array<char, 256> sink{};
                     for (;;) {
-                        auto [rec, rn] = co_await stream.async_read_some(asio::buffer(sink), tuple);
+                        auto [rec, rn] =
+                            co_await stream.async_read_some(asio::buffer(sink), kTuple);
                         if (rec) {
                             break;
                         }
@@ -463,14 +467,14 @@ private:
 
     static asio::awaitable<void> pump(std::shared_ptr<tcp::socket> from,
                                       std::shared_ptr<tcp::socket> to) {
-        constexpr auto tuple = asio::as_tuple(asio::use_awaitable);
+        constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
         std::array<char, 16384> buf{};
         for (;;) {
-            auto [ec, n] = co_await from->async_read_some(asio::buffer(buf), tuple);
+            auto [ec, n] = co_await from->async_read_some(asio::buffer(buf), kTuple);
             if (ec) {
                 break;
             }
-            auto [wec, wn] = co_await asio::async_write(*to, asio::buffer(buf.data(), n), tuple);
+            auto [wec, wn] = co_await asio::async_write(*to, asio::buffer(buf.data(), n), kTuple);
             if (wec) {
                 break;
             }
@@ -480,13 +484,15 @@ private:
     }
 
     asio::awaitable<void> session(std::shared_ptr<tcp::socket> client) {
-        constexpr auto tuple = asio::as_tuple(asio::use_awaitable);
+        constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
         beast::flat_buffer buffer;
         http::request<http::string_body> req;
-        if (auto [ec, n] = co_await http::async_read(*client, buffer, req, tuple); ec) {
+        if (auto [ec, n] = co_await http::async_read(*client, buffer, req, kTuple); ec) {
             co_return;
         }
-        Seen seen{std::string(req.method_string()), std::string(req.target()), std::nullopt};
+        Seen seen{.method = std::string(req.method_string()),
+                  .target = std::string(req.target()),
+                  .proxy_authorization = std::nullopt};
         if (auto it = req.find(http::field::proxy_authorization); it != req.end()) {
             seen.proxy_authorization = std::string(it->value());
         }
@@ -496,26 +502,26 @@ private:
         }
         if (req.method() != http::verb::connect) {
             const auto reply = http_response(200, forward_body_, "Connection: close\r\n");
-            (void)co_await asio::async_write(*client, asio::buffer(reply), tuple);
+            (void)co_await asio::async_write(*client, asio::buffer(reply), kTuple);
             co_return;
         }
         if (connect_status_ != 200) {
             const auto reply = http_response(connect_status_, "denied", "Connection: close\r\n");
-            (void)co_await asio::async_write(*client, asio::buffer(reply), tuple);
+            (void)co_await asio::async_write(*client, asio::buffer(reply), kTuple);
             co_return;
         }
         const std::string target(req.target());
         const auto colon = target.rfind(':');
         auto upstream = std::make_shared<tcp::socket>(ioc_);
-        tcp::endpoint ep(asio::ip::make_address(target.substr(0, colon)),
-                         static_cast<std::uint16_t>(std::stoi(target.substr(colon + 1))));
-        if (auto [ec] = co_await upstream->async_connect(ep, tuple); ec) {
+        const tcp::endpoint ep(asio::ip::make_address(target.substr(0, colon)),
+                               static_cast<std::uint16_t>(std::stoi(target.substr(colon + 1))));
+        if (auto [ec] = co_await upstream->async_connect(ep, kTuple); ec) {
             const auto reply = http_response(502);
-            (void)co_await asio::async_write(*client, asio::buffer(reply), tuple);
+            (void)co_await asio::async_write(*client, asio::buffer(reply), kTuple);
             co_return;
         }
         const std::string ok = "HTTP/1.1 200 Connection Established\r\n\r\n";
-        (void)co_await asio::async_write(*client, asio::buffer(ok), tuple);
+        (void)co_await asio::async_write(*client, asio::buffer(ok), kTuple);
         asio::co_spawn(ioc_, pump(client, upstream), asio::detached);
         co_await pump(upstream, client);
     }

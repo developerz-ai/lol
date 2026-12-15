@@ -13,9 +13,14 @@ namespace lol::net {
 // Reads an environment variable; nullptr when unset. std::getenv fits.
 using EnvLookup = std::function<const char*(const char*)>;
 
-// HTTPS_PROXY / HTTP_PROXY / NO_PROXY, as curl reads them (upper case wins).
+// HTTPS_PROXY / HTTP_PROXY / NO_PROXY, each upper case first, then lower case. Unlike
+// curl, an upper-case HTTP_PROXY counts too (curl ignores it because of CGI's "httpoxy";
+// lol is never a CGI program).
 // Default-constructed = direct connections; the app passes from_env(std::getenv)
 // so tests stay hermetic whatever the box's environment holds.
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ProxyConfig {
     std::string https{}; // proxy URL for https:// targets (tunnelled with CONNECT)
     std::string http{};  // proxy URL for http:// targets (absolute-form requests)
@@ -23,6 +28,8 @@ struct ProxyConfig {
 
     [[nodiscard]] static ProxyConfig from_env(const EnvLookup& env);
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // The proxy to use for `target`, or nullopt for a direct connection.
 // A configured but unparsable proxy URL is an error, never a silent bypass.

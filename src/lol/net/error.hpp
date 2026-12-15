@@ -1,12 +1,14 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace lol::net {
 
 // Contracts § 13 shape (`code`, `message`, `fix`), scoped to the network layer.
-enum class Code {
+enum class Code : std::uint8_t {
     bad_url,            // unparsable or unsupported URL
     resolve,            // DNS lookup failed
     connect,            // no endpoint accepted the TCP connection
@@ -26,6 +28,10 @@ struct Error {
     std::string message;
     std::string fix; // a command or config line that fixes it, when known
 };
+
+[[nodiscard]] inline Error make_error(Code code, std::string message, std::string fix = {}) {
+    return Error{.code = code, .message = std::move(message), .fix = std::move(fix)};
+}
 
 [[nodiscard]] constexpr std::string_view to_string(Code code) noexcept {
     switch (code) {

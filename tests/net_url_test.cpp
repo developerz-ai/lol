@@ -15,11 +15,26 @@ TEST_CASE("url: rejects what a connection can't use", "[net][url]") {
                                        "http://:80/",
                                        "https://h:0/",
                                        "https://h:99999/",
-                                       "file:///etc/passwd"}) {
+                                       "file:///etc/passwd",
+                                       "http://a%0d%0aX-Evil:%201/",
+                                       "http://a%20b/",
+                                       "http://a%2Fb/"}) {
         INFO(bad);
         auto url = lol::net::parse_url(bad);
         REQUIRE_FALSE(url.has_value());
         CHECK(url.error().code == Code::bad_url);
+    }
+}
+
+TEST_CASE("url: an error never repeats the URL's credentials", "[net][url]") {
+    for (const std::string_view bad : {"http://user:secret@proxy:99999",
+                                       "http://user:secret@proxy:nope/x",
+                                       "user:secret@proxy:99999"}) {
+        INFO(bad);
+        auto url = lol::net::parse_url(bad);
+        REQUIRE_FALSE(url.has_value());
+        CHECK(url.error().message.find("secret") == std::string::npos);
+        CHECK(url.error().message.find("***") != std::string::npos);
     }
 }
 
@@ -47,10 +62,18 @@ TEST_CASE("url: splits scheme, host, port and target", "[net][url]") {
     auto auth = lol::net::parse_url("http://us%40er:p%3Ass@proxy:3128");
     REQUIRE(auth.has_value());
     CHECK(auth->userinfo == "us@er:p:ss");
+
+    auto upper = lol::net::parse_url("https://API.Example.COM/X");
+    REQUIRE(upper.has_value());
+    CHECK(upper->host == "api.example.com"); // one origin, one pool key
+    CHECK(upper->target == "/X");            // paths stay case-sensitive
 }
 
 TEST_CASE("url: join_url handles base paths and /v1", "[net][url]") {
     struct Case {
+        Case(std::string_view b, std::string_view p, std::string_view w)
+            : base(b), path(p), want(w) {}
+
         std::string_view base;
         std::string_view path;
         std::string_view want;
@@ -79,10 +102,19 @@ TEST_CASE("url: join_url handles base paths and /v1", "[net][url]") {
     CHECK_FALSE(lol::net::join_url("https://h", "relative").has_value());
     CHECK_FALSE(lol::net::join_url("ftp://h", "/x").has_value());
     CHECK_FALSE(lol::net::join_url("::", "/x").has_value());
+    for (const std::string_view bad : {"/%", "/m?q=%", "/a%zz", "/m#frag"}) {
+        INFO(bad);
+        auto joined = lol::net::join_url("https://h/v1", bad); // an error, never a throw
+        REQUIRE_FALSE(joined.has_value());
+        CHECK(joined.error().code == Code::bad_url);
+    }
 }
 
 TEST_CASE("url: resolve_url follows Location semantics", "[net][url]") {
     struct Case {
+        Case(std::string_view b, std::string_view r, std::string_view w)
+            : base(b), ref(r), want(w) {}
+
         std::string_view base;
         std::string_view ref;
         std::string_view want;

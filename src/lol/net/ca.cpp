@@ -2,6 +2,7 @@
 
 #include <array>
 #include <filesystem>
+#include <ranges>
 #include <string_view>
 #include <system_error>
 
@@ -23,22 +24,30 @@ std::optional<CaSource>
 find_ca_bundle(const std::string& configured, const EnvLookup& env, const PathProbe& exists) {
     if (!configured.empty()) {
         // An explicit setting wins even when missing: loading it then fails loudly.
-        return CaSource{CaSource::Kind::file, configured};
+        return CaSource{.kind = CaSource::Kind::file, .path = configured};
     }
     if (const char* file = env("SSL_CERT_FILE"); file != nullptr && *file != '\0') {
         if (exists(file, false)) {
-            return CaSource{CaSource::Kind::file, file};
+            return CaSource{.kind = CaSource::Kind::file, .path = file};
         }
     }
-    if (const char* dir = env("SSL_CERT_DIR"); dir != nullptr && *dir != '\0') {
-        if (exists(dir, true)) {
-            return CaSource{CaSource::Kind::dir, dir};
+    if (const char* dirs = env("SSL_CERT_DIR"); dirs != nullptr && *dirs != '\0') {
+        // A ':'-separated list, as OpenSSL reads it: keep every directory that exists.
+        std::string found;
+        for (const auto part : std::views::split(std::string_view(dirs), ':')) {
+            std::string dir(part.begin(), part.end());
+            if (!dir.empty() && exists(dir, true)) {
+                found += found.empty() ? dir : ":" + dir;
+            }
+        }
+        if (!found.empty()) {
+            return CaSource{.kind = CaSource::Kind::dir, .path = std::move(found)};
         }
     }
     for (const std::string_view bundle : kBundles) {
         std::string path(bundle);
         if (exists(path, false)) {
-            return CaSource{CaSource::Kind::file, std::move(path)};
+            return CaSource{.kind = CaSource::Kind::file, .path = std::move(path)};
         }
     }
     return std::nullopt;
