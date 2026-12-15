@@ -616,8 +616,8 @@ void Manager::sync(Registry& registry) {
             tool.name = wire;
             tool.description = defer ? one_line(t.description) : t.description;
             tool.schema = defer ? json::object{{"type", "object"}} : t.input_schema;
-            tool.run = [weak, server = server, raw = t.name, wire](const Args& args, Ctx& ctx) {
-                return call_tool(weak, server, raw, wire, args, ctx);
+            tool.run = [weak, srv = server, raw = t.name, wire](const Args& args, Ctx& ctx) {
+                return call_tool(weak, srv, raw, wire, args, ctx);
             };
             if (defer) {
                 impl_->deferred_tools.emplace(wire, ToolRef{server, t.name});

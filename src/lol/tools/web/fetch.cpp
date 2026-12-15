@@ -459,7 +459,7 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::fetch(Http& htt
         auto resolved = resolve_url(out.final_url, *next);
         if (!resolved) {
             co_return std::unexpected(
-                std::format("bad redirect target {:?} from {}", *next, out.final_url));
+                std::format("bad redirect target " {} " from {}", *next, out.final_url));
         }
         out.final_url = std::move(*resolved);
     }

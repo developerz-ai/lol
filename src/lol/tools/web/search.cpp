@@ -405,7 +405,7 @@ make_search_backend(const SearchConfig& c, Http& http) {
         auto base = boost::urls::parse_uri(c.url);
         if (!base) {
             return std::unexpected(std::format(
-                "searxng needs a URL: [search] searxng = \"https://your-searxng/\" (got {:?})",
+                "searxng needs a URL: [search] searxng = \"https://your-searxng/\" (got \"{}\")",
                 c.url));
         }
         std::string root(base->buffer());
@@ -478,7 +478,7 @@ make_search_backend(const SearchConfig& c, Http& http) {
             &parse_jina);
     }
     return std::unexpected(std::format(
-        "unknown search backend {:?}; use duckduckgo, searxng, brave, tavily, exa or jina",
+        "unknown search backend \"{}\"; use duckduckgo, searxng, brave, tavily, exa or jina",
         c.backend));
 }
 
