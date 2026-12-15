@@ -291,9 +291,16 @@ private:
                     detail::malformed("function call without an id", out);
                     continue;
                 }
-                auto* call = !id.empty() ? find(id) : find_by_call_id(call_id);
+                auto* call = id.empty() ? nullptr : find(id);
+                if (call == nullptr && !call_id.empty()) {
+                    call = find_by_call_id(call_id); // announced without the item id
+                }
                 const auto arguments = json::string_at(*item, "arguments");
                 if (call == nullptr) { // never announced: rebuilt from the terminal item
+                    if (call_id.empty()) {
+                        detail::malformed("function call without a call_id", out);
+                        continue;
+                    }
                     call = &start_call(*item, out);
                 }
                 if (!call->closed) {

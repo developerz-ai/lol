@@ -327,3 +327,8 @@ TEST_CASE("decision headers: a credential inside a value drops the header",
     const Endpoint e{.name = "p", .base_url = "https://example.com/v1", .key = "1234567"};
     CHECK(decision_headers({{"retry-after-ms", "1234567.0"}}, e).empty());
 }
+
+TEST_CASE("decision headers: pwd is a credential name", "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://example.com/v1?pwd=7654321", .key = "k"};
+    CHECK(decision_headers({{"retry-after-ms", "7654321.0"}}, e).empty());
+}

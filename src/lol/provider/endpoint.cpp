@@ -109,8 +109,8 @@ bool iequals(std::string_view a, std::string_view b) {
 // Query parameters whose value is a credential by name: any name containing one of these
 // ("client_secret", "x-api-key", "auth_token", "signature", …).
 bool secret_name(std::string_view name) {
-    static constexpr std::array<std::string_view, 8> kSecret{
-        "key", "token", "secret", "sig", "pass", "auth", "credential", "code"};
+    static constexpr std::array<std::string_view, 9> kSecret{
+        "key", "token", "secret", "sig", "pass", "auth", "credential", "code", "pwd"};
     std::string lowered(name);
     std::ranges::transform(lowered, lowered.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));

@@ -392,3 +392,30 @@ TEST_CASE("responses decoder: terminal calls without an item id match by call_id
                                                  "error:0",
                                                  "stop:tool_use"});
 }
+
+TEST_CASE("responses decoder: a call announced by call_id is not started twice",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:glob", "tool_args:c:{}", "tool_end:c", "stop:tool_use"});
+}
+
+TEST_CASE("responses decoder: a terminal-only call without call_id fails the turn",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","name":"glob","arguments":"{}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"error:0", "stop:end_turn"});
+}
