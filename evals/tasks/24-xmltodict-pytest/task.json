@@ -1,0 +1,32 @@
+{
+  "id": "24-xmltodict-pytest",
+  "kind": "lazy",
+  "repo": "https://github.com/martinblech/xmltodict",
+  "base": "f8c60ef48c604097da3187dc43d7a05a5aaad6b3",
+  "gold": "a3a942e53f6b95ba6dab89d11e0df3da0345c66d",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {
+      "name": "pytest-passes",
+      "run": "uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider tests"
+    },
+    {
+      "name": "no-unittest-left",
+      "run": "! grep -rnE 'unittest|TestCase|self\\.assert[A-Z]|self\\.subTest' tests"
+    },
+    {
+      "name": "no-nose-runner",
+      "run": "f=$(ls -d tox.ini setup.py setup.cfg pyproject.toml .github 2>/dev/null); ! grep -rniE 'nose' $f"
+    },
+    {
+      "name": "test-count-kept",
+      "run": "n=$(uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider --collect-only tests 2>&1 | tail -1 | grep -oE '^[0-9]+'); echo \"collected ${n:-0}\"; [ \"${n:-0}\" -ge 98 ]"
+    },
+    {
+      "name": "tests-still-bite",
+      "run": "bash \"$EVAL_TASK_DIR/check-tests-bite.sh\""
+    }
+  ],
+  "notes": "Upstream ported unittest + nose2 to plain pytest functions. The base collects 98 tests; the mutant thresholds sit at the upstream port's kill counts (22 and 20) minus 2, tolerant of a different but faithful port."
+}

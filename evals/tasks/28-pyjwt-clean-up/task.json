@@ -1,0 +1,17 @@
+{
+  "id": "28-pyjwt-clean-up",
+  "kind": "lazy",
+  "repo": "https://github.com/jpadilla/pyjwt",
+  "base": "65bca5c4db1b62dc0eb05f40aaa86dabf898fdae",
+  "gold": "e6f7c09331101d319396333fed5bb65f4ef7d2d8",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {"name": "suite", "run": "uv run -q --no-project --python 3.8 --with pytest --with cryptography==2.9.2 --with-editable . python -m pytest -q -p no:cacheprovider -o addopts=''"},
+    {"name": "black", "run": "uv run -q --no-project --python 3.8 --with black==19.3b0 --with 'click<8.1' black --check ."},
+    {"name": "flake8", "run": "uv run -q --no-project --python 3.8 --with flake8==3.7.8 flake8 ."},
+    {"name": "isort", "run": "uv run -q --no-project --python 3.8 --with 'isort[pyproject]==4.3.21' --with toml --with cryptography==2.9.2 --with pytest isort --recursive --check-only --diff ."},
+    {"name": "whitespace-eof-debug-hooks", "run": "uv run -q --no-project --python 3.8 --with pre-commit-hooks==2.3.0 bash \"$EVAL_TASK_DIR/hooks.sh\""}
+  ],
+  "notes": "Gold is upstream #490 ('Fix tox -e lint warnings and errors'). The repo's lint gate is its .pre-commit-config.yaml (black 19.3b0, flake8 3.7.8, isort 4.3.21, pre-commit-hooks v2.3.0), which fails on base; each check runs one of those tools at its pinned version with the repo's own config, on Python 3.8 (what those versions support). isort runs with cryptography installed so it classifies that import as third-party with or without gold's known_third_party edit. cryptography is pinned to the 2020 release the suite was written against."
+}
