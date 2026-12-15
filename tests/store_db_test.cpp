@@ -1,0 +1,124 @@
+#include "lol/store/db.hpp"
+#include "lol/store/kv.hpp"
+
+#include "support/store_fakes.hpp"
+
+#include <SQLiteCpp/Database.h>
+#include <catch2/catch_test_macros.hpp>
+
+using namespace lol::store;
+using lol::store::test::Child;
+using lol::store::test::TempDir;
+
+TEST_CASE("a DB from a newer lol is refused, not migrated down", "[store]") {
+    TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    {
+        SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        raw.exec("PRAGMA user_version = 999");
+    }
+    auto db = Db::open(path);
+    REQUIRE_FALSE(db);
+    CHECK(db.error().code == Code::newer_schema);
+    CHECK(db.error().fix == "lol update");
+}
+
+TEST_CASE("a file that is not a database is reported as damaged with a fix", "[store]") {
+    TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    lol::store::test::write_file(path, std::string(4096, 'x'));
+    auto db = Db::open(path);
+    REQUIRE_FALSE(db);
+    CHECK(db.error().code == Code::corrupt);
+    CHECK_FALSE(db.error().fix.empty());
+}
+
+TEST_CASE("open creates the dir, enables WAL and migrates to the latest version", "[store]") {
+    TempDir dir;
+    const auto path = dir.path() / "nested" / ".lol" / "lol.db";
+    auto db = Db::open(path);
+    REQUIRE(db);
+    CHECK(std::filesystem::exists(path));
+    CHECK(db->user_version() == schema_version());
+    CHECK(db->raw().execAndGet("PRAGMA journal_mode").getString() == "wal");
+    CHECK(db->raw().execAndGet("PRAGMA foreign_keys").getInt() == 1);
+    CHECK(db->raw().execAndGet("PRAGMA synchronous").getInt() == 1); // NORMAL
+}
+
+TEST_CASE("reopening an up-to-date DB keeps its data", "[store]") {
+    TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    {
+        auto db = Db::open(path);
+        REQUIRE(db);
+        REQUIRE(kv::set(*db, "k", "v"));
+    }
+    auto db = Db::open(path);
+    REQUIRE(db);
+    CHECK(kv::get(*db, "k").value() == "v");
+}
+
+TEST_CASE("a transaction rolls back unless committed", "[store]") {
+    TempDir dir;
+    auto db = Db::open(dir.path() / "lol.db");
+    REQUIRE(db);
+    {
+        auto txn = Txn::begin(*db);
+        REQUIRE(txn);
+        REQUIRE(kv::set(*db, "dropped", "1"));
+    }
+    CHECK_FALSE(kv::get(*db, "dropped").value());
+    {
+        auto txn = Txn::begin(*db);
+        REQUIRE(txn);
+        REQUIRE(kv::set(*db, "kept", "1"));
+        REQUIRE(txn->commit());
+        CHECK(txn->commit().error().code == Code::invalid);
+    }
+    CHECK(kv::get(*db, "kept").value() == "1");
+}
+
+TEST_CASE("a nested transaction is a savepoint: its rollback keeps the outer work", "[store]") {
+    TempDir dir;
+    auto db = Db::open(dir.path() / "lol.db");
+    REQUIRE(db);
+    auto outer = Txn::begin(*db);
+    REQUIRE(outer);
+    REQUIRE(kv::set(*db, "outer", "1"));
+    {
+        auto inner = Txn::begin(*db);
+        REQUIRE(inner);
+        REQUIRE(kv::set(*db, "inner", "1"));
+    }
+    REQUIRE(outer->commit());
+    CHECK(kv::get(*db, "outer").value() == "1");
+    CHECK_FALSE(kv::get(*db, "inner").value());
+}
+
+TEST_CASE("a SQL error comes back as an Error, never an exception", "[store]") {
+    TempDir dir;
+    auto db = Db::open(dir.path() / "lol.db");
+    REQUIRE(db);
+    auto bad = db->exec("SELECT * FROM no_such_table");
+    REQUIRE_FALSE(bad);
+    CHECK(bad.error().code == Code::sqlite);
+}
+
+TEST_CASE("two processes opening a fresh DB at once both migrate it safely",
+          "[store][concurrency]") {
+    TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    auto opener = [&] {
+        for (int i = 0; i < 20; ++i) {
+            auto db = Db::open(path);
+            if (!db || db->user_version() != schema_version()) {
+                return 1;
+            }
+        }
+        return 0;
+    };
+    Child a(opener);
+    Child b(opener);
+    CHECK(a.wait() == 0);
+    CHECK(b.wait() == 0);
+}
