@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
+include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
+
 project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
 
 # Sources and tests are globbed: a slice adds src/lol/<module>/*.cpp or tests/<name>_test.cpp and
@@ -8,8 +10,10 @@ project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGU
 # ---- options ----------------------------------------------------------------
 option(LOL_BUILD_TESTS "Build unit tests" ON)
 option(LOL_WERROR "Treat warnings as errors (CI)" OFF)
-option(LOL_USE_MOLD "Link with mold when it is installed (Linux dev builds)" OFF)
+option(LOL_USE_MOLD "Link with mold, else lld, when installed (Linux dev builds)" OFF)
+option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF)
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
+option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; measured, off by default)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
 set(LOL_VERSION_STRING "${PROJECT_VERSION}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
 
@@ -22,12 +26,6 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "In-source builds are not allowed; use a preset: cmake --preset debug")
-endif()
-
-# ccache when installed and no launcher was chosen.
-find_program(LOL_CCACHE ccache)
-if(LOL_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
-  set(CMAKE_CXX_COMPILER_LAUNCHER ${LOL_CCACHE})
 endif()
 
 # ---- dependencies (all from the vcpkg manifest) -------------------------------
@@ -67,15 +65,7 @@ if(LOL_SANITIZE)
   target_link_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE})
 endif()
 
-if(LOL_USE_MOLD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_program(LOL_MOLD mold)
-  if(LOL_MOLD)
-    # CMake >= 3.29 could use CMAKE_LINKER_TYPE=MOLD; this works on 3.28 too.
-    target_link_options(lol_options INTERFACE -fuse-ld=mold)
-  else()
-    message(STATUS "lol: mold not found, linking with the default linker")
-  endif()
-endif()
+include(cmake/speed.cmake) # ccache across worktrees, mold or lld, split DWARF
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(lol_options INTERFACE -ffunction-sections -fdata-sections)
@@ -194,3 +184,6 @@ if(LOL_BUILD_TESTS)
   add_test(NAME unknown_flag_fails COMMAND lol --nope)
   set_tests_properties(unknown_flag_fails PROPERTIES WILL_FAIL TRUE)
 endif()
+
+# ---- precompiled headers (cmake/pch.cmake) -----------------------------------------------
+include(cmake/pch.cmake)

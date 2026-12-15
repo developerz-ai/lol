@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Wait for a PR's verdict (pr_status vocabulary) on GitHub's event stream; one summary, no polling.
+# The logic is scripts/pr-wait.ts; `bin/pr-wait -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/pr-wait: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/pr-wait.ts" "$@"

@@ -1,0 +1,66 @@
+import { describe, expect, test } from 'bun:test';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CASES, selfTest } from './check-public-tree';
+import { run } from './lib/exec';
+
+const cli = join(import.meta.dir, 'check-public-tree.ts');
+
+describe('check-public-tree', () => {
+  test('a planted finding in a tracked file fails with its path and rule', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lol-public-tree-'));
+    try {
+      // The CLI scans the repository it lives in, so the throwaway repo gets its own copy.
+      mkdirSync(join(dir, 'scripts', 'lib'), { recursive: true });
+      cpSync(cli, join(dir, 'scripts', 'check-public-tree.ts'));
+      for (const lib of ['public-tree', 'exit', 'args', 'exec']) {
+        cpSync(join(import.meta.dir, 'lib', `${lib}.ts`), join(dir, 'scripts', 'lib', `${lib}.ts`));
+      }
+      writeFileSync(join(dir, 'notes.md'), `mail jane${'@'}corp.io\n`);
+      symlinkSync('/ho' + 'me/someone/x', join(dir, 'link'));
+      const env = {
+        HOME: dir,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+        GIT_INDEX_FILE: undefined,
+        GIT_DIR: undefined,
+        PUBLIC_TREE_PRIVATE_WORDS: undefined,
+      };
+      for (const argv of [
+        ['git', 'init', '-q'],
+        ['git', 'add', '-A'],
+        ['git', 'commit', '-qm', 'plant'],
+      ]) {
+        expect((await run(argv, { cwd: dir, env })).code).toBe(0);
+      }
+
+      const result = await run(['bun', join(dir, 'scripts', 'check-public-tree.ts')], {
+        cwd: dir,
+        env,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('scanned 6 tracked files and 1 symlink targets');
+      expect(result.stderr).toContain("link: someone's home directory\n");
+      expect(result.stderr).toContain('notes.md: email address\n');
+      expect(result.stderr).not.toContain('corp.io');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('the self-test passes every fixture case', async () => {
+    expect(selfTest()).toEqual([]);
+    const result = await run(['bun', cli, '--self-test']);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(`check-public-tree self-test: all ${CASES.length} cases pass\n`);
+  }, 30_000); // a bun start on a loaded shared box
+
+  test('an unknown option is refused as bad usage', async () => {
+    const result = await run(['bun', cli, '--selftest']);
+    expect(result.code).toBe(64);
+  });
+});

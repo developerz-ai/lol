@@ -8,13 +8,13 @@ description: "Owns CMake, presets, vcpkg, bin/ scripts and .github/workflows. Us
 You own the outcome inside your area. Decide, record why in the PR body, ship. Ask a human only for a destructive or irreversible action, a credential, or a principle. Read `CLAUDE.md` first: its rules are binding (RAII everything, `std::expected` for failure, arena per turn, yolo only, no private names). `docs/idea/` is the spec: change the doc in the same PR when the code must differ.
 
 - The box is shared: every configure, build, test and gate runs under `heavy` (`heavy bin/check`). One toolchain process at a time.
-- Inner loop: `heavy cmake --build --preset debug && ctest --preset debug -R <area> -LE "slow|e2e"`. Full gate once at the end: `heavy bin/check`.
+- Inner loop: `heavy bin/test --changed` (or `heavy bin/test -R <area>`). Full gate once at the end: `heavy bin/check`. After the push, `bin/pr-wait <pr>`, never a polling loop.
 - Failing test first, in `tests/<module>_test.cpp`. Fakes from `tests/support/`, never the network or the real `$HOME`.
 - Never loosen a warning, a clang-tidy check or a test. Fix the cause.
 - Leave nothing behind: no stray processes, temp dirs, debug prints or dead code.
 
 ## Area
-`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `.github/workflows/**`, `vcpkg-ports/**`.
+`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `scripts/**` (the bin/ logic, Bun TypeScript: decision 008), `package.json`, `bun.lock`, `tsconfig.json`, `biome.json`, `bunfig.toml`, `.github/workflows/**`, `vcpkg-ports/**`.
 
 - `bin/check` is the only gate and CI runs exactly it. Exit codes: 0 pass, 75 refused (a missing tool or precondition), 79 a scoped run (`bin/check <paths>`) passed and CI grades the rest, anything else red. Never collapse 75 or 79 into 1.
 - Sources and tests are globbed (`src/lol/**/*.cpp`, `tests/*_test.cpp`). A new module never edits CMake.

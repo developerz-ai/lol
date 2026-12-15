@@ -9,6 +9,7 @@
 #
 # Exit codes: 0 clean · 75 the tool or vcpkg is missing · other: errors found or the build failed
 set -euo pipefail
+case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
 source bin/lib.sh
 
@@ -20,8 +21,8 @@ case $tool in
 esac
 need_vcpkg
 need_cxx
-[[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING
-step build cmake --build --preset debug
+configure debug
+step build build debug
 
 target=(build/debug/lol_tests)
 if [[ ${1:-} == --lol ]]; then

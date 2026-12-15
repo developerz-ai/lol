@@ -22,7 +22,7 @@ $ARGUMENTS
 4. Build primitive-first, failing test first (Catch2, `tests/<module>_test.cpp`, fakes from `tests/support/`).
 5. **Prove it**: `heavy bin/check` (format, clang-tidy, build, ctest, asan). Red → fix the cause; never loosen a warning, a tidy check or a test.
 6. Fresh-context cleanup pass over the diff: debug prints, dead code, stray files, tests of the standard library.
-7. Branch `<type>/<slug>`, conventional commit, push, one PR (big is fine, one area). Watch CI, fix red, merge on green (`gh pr merge --squash`), `git fetch`.
+7. Branch `<type>/<slug>`, conventional commit, push, one PR (big is fine, one area). Wait with `bin/pr-wait <pr>` (no polling loops) and act on its verdict: **pending** (exit 2) → run it again, same head, no push; **infra** → re-run the failed jobs (`gh run rerun <run> --failed`), no push; **failing** → fix the cause, push, wait; **threads** → fix what needs code (push), reply on every thread, `bin/pr-resolve <pr>`, wait (no push needed when only replies were missing); **green** → run the merge line it prints (`gh pr merge … --match-head-commit <verified sha>`: a later push makes the merge fail instead of landing unreviewed), then `git fetch`.
 8. Re-check the original symptom on `main`; leave `docs/idea/`, `status.yml` and README true.
 9. Report: changed · verified (commands) · PR · deferred + why (never omitted).
 

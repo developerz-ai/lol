@@ -3,6 +3,10 @@
 /out/
 /vcpkg_installed/
 compile_commands.json
+# ctest or cmake run from the repo root instead of through a preset
+/Testing/
+/CMakeFiles/
+/CMakeCache.txt
 .cache/
 
 # scratch (lol and agents write here)
@@ -22,3 +26,6 @@ compile_commands.json
 .vscode/
 *.swp
 .DS_Store
+
+# dev scripts (bun install)
+/node_modules/

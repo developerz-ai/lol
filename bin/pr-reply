@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Answer review threads in batches from a JSON file (one GraphQL mutation per 10), then resolve them.
+# The logic is scripts/pr-reply.ts; `bin/pr-reply -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/pr-reply: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/pr-reply.ts" "$@"
