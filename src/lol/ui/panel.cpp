@@ -104,18 +104,21 @@ agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& styl
         std::string_view name, model, in, out, cached, cost, elapsed;
     };
 
-    // Narrow terminals drop the token split first (cached, then in/out): cost and time stay.
-    std::size_t detail = 3; // token columns shown: 3 = in out cached, 2 = in out, 0 = none
+    // Narrow terminals drop the token split first (cached, then in/out), then cost: time stays.
+    std::size_t detail = 4; // 4 = in out cached cost, 3 = in out cost, 1 = cost, 0 = none
     const auto line = [&](std::string_view mark, const Cells& c) {
         auto l =
             std::format(" {} {}  {}", mark, text::fit(c.name, name_w), text::fit(c.model, model_w));
-        if (detail >= 2) {
+        if (detail >= 3) {
             l += " " + text::fit_right(c.in, 6) + " " + text::fit_right(c.out, 6);
         }
-        if (detail >= 3) {
+        if (detail >= 4) {
             l += " " + text::fit_right(c.cached, 6);
         }
-        l += " " + text::fit_right(c.cost, 7) + " " + text::fit_right(c.elapsed, 6);
+        if (detail >= 1) {
+            l += " " + text::fit_right(c.cost, 7);
+        }
+        l += " " + text::fit_right(c.elapsed, 6);
         return l;
     };
     const Cells header{.name = "agent",
@@ -125,7 +128,7 @@ agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& styl
                        .cached = "cached",
                        .cost = "cost",
                        .elapsed = "time"};
-    for (const auto d : {3UZ, 2UZ, 0UZ}) {
+    for (const auto d : {4UZ, 3UZ, 1UZ, 0UZ}) {
         detail = d;
         if (text::width(line(" ", header)) <= width) {
             break;

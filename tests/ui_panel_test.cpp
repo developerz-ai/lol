@@ -145,6 +145,13 @@ TEST_CASE("ui panel: the agent table drops token columns before it truncates", "
     const auto at60 = agent_table(rows, 60, Style{});
     CHECK(at60[0].find("cost") != std::string::npos);
     CHECK(at60[1].find("$1.20") != std::string::npos);
+    // 18 columns before the numbers: cost (8) and time (7) do not both fit in 30.
+    rows[0].name = "an-agent";
+    rows[0].model = "glm";
+    const auto at30 = agent_table(rows, 30, Style{});
+    CHECK(at30[0].ends_with(" time")); // cost went too; time stays whole
+    CHECK(at30[0].find("cost") == std::string::npos);
+    CHECK(text::width(at30[0]) <= 30);
 }
 
 TEST_CASE("ui panel: a huge tool output shows its head and tail", "[ui]") {

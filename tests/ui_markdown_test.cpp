@@ -123,8 +123,9 @@ TEST_CASE("ui markdown: complete_prefix finds where finished blocks end", "[ui]"
     CHECK(complete_prefix("") == 0);
     CHECK(complete_prefix("partial paragraph") == 0);
     CHECK(complete_prefix("para\nstill para\n") == 0);
-    CHECK(complete_prefix("para\n\nnext") == 0); // the next line decides; it is unfinished
+    CHECK(complete_prefix("para\n\n") == 6); // a blank line ends a paragraph at once
     CHECK(complete_prefix("para\n\nnext\n") == 6);
+    CHECK(complete_prefix("- a\n\n") == 0);        // a list waits for the next line
     CHECK(complete_prefix("- a\n\n- b\n") == 0);   // a loose list goes on
     CHECK(complete_prefix("1. a\n\n1. b\n") == 0); // so does a `1.` `1.` list
     CHECK(complete_prefix("- a\n\n  more of a\n\nafter\n") == 18);
@@ -160,11 +161,10 @@ TEST_CASE("ui markdown: the open block stays raw until it completes", "[ui]") {
     CHECK(stream.feed("Some **bold").empty());
     CHECK(stream.pending() == "Some **bold");
     CHECK(stream.feed("** text\n").empty());
-    CHECK(stream.feed("\nNext").empty()); // a blank line ends nothing until the next line shows
-    const auto done = stream.feed("\n");
+    const auto done = stream.feed("\nNext");
     using V = std::vector<std::string>;
     CHECK(done == V{"Some bold text"});
-    CHECK(stream.pending() == "Next\n");
+    CHECK(stream.pending() == "Next");
     CHECK(stream.finish() == V{"", "Next"});
     CHECK(stream.pending().empty());
 }

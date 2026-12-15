@@ -711,9 +711,10 @@ bool atx_heading(std::string_view line) noexcept {
 
 // After a blank line: does `line` keep the block above open (indented continuation, or another
 // list item, which keeps a loose or `1.`-numbered list one block)?
-bool continues_block(std::string_view line) noexcept {
-    if (line.front() == ' ' || line.front() == '\t') {
-        return true;
+// A list item's first line: `-`, `*`, `+` or `1.` / `1)` then a space (or nothing).
+bool list_marker(std::string_view line) noexcept {
+    if (line.empty()) {
+        return false;
     }
     const auto marker_end = [&](std::size_t at) {
         return at == line.size() || line[at] == ' ' || line[at] == '\t';
@@ -727,6 +728,11 @@ bool continues_block(std::string_view line) noexcept {
     }
     return digits > 0 && digits < line.size() && (line[digits] == '.' || line[digits] == ')') &&
            marker_end(digits + 1);
+}
+
+// After a blank line inside a list: an indented line or another item keeps the list going.
+bool continues_list(std::string_view line) noexcept {
+    return line.front() == ' ' || line.front() == '\t' || list_marker(line);
 }
 
 } // namespace
@@ -778,15 +784,24 @@ void BlockScanner::scan(std::string_view markdown) noexcept {
             continue;
         }
         if (blank(line)) {
-            blank_end_ = pos_;
+            if (list_) {
+                blank_end_ = pos_; // a loose list may go on: the next line decides
+            } else {
+                done_ = pos_; // nothing after a blank line continues a paragraph
+            }
             continue;
         }
         if (blank_end_) {
-            if (!continues_block(line)) {
+            if (!continues_list(line)) {
                 done_ = *blank_end_;
+                list_ = false;
             }
             blank_end_.reset();
         }
+        if (done_ == pos_ - line.size() - 1) {
+            list_ = false; // this line starts a block
+        }
+        list_ = list_ || list_marker(line);
         if (f) {
             fence_ = f;
             fence_top_ = !line.empty() && line.front() == f->first;

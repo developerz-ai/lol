@@ -39,6 +39,7 @@ private:
     std::optional<std::size_t> blank_end_;              // after a run of blank lines: where it ends
     std::optional<std::pair<char, std::size_t>> fence_; // an open fence: its char and length
     bool fence_top_ = false;                            // ... opened at column 0
+    bool list_ = false;                                 // the open block holds a list
 };
 
 // Bytes at the front of `markdown` that form complete blocks (see BlockScanner).
