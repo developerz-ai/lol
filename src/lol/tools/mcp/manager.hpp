@@ -115,8 +115,8 @@ public:
     call(std::string id, std::string tool, boost::json::object args, Tier tier = Tier::main);
 
     // Results kept for the session (handles r1, r2, …): keep() appends one to an unnamed file on
-    // `dir`'s disk (one file for all of them, gone with the Manager) and names it. kept_size is nullopt for no such handle;
-    // read_kept returns at most `length` bytes from `offset`.
+    // `dir`'s disk (one file for all of them, gone with the Manager) and names it. kept_size is
+    // nullopt for no such handle; read_kept returns at most `length` bytes from `offset`.
     [[nodiscard]] std::expected<std::string, std::string> keep(const std::filesystem::path& dir,
                                                                std::string_view text);
     [[nodiscard]] std::optional<std::size_t> kept_size(std::string_view handle) const;
