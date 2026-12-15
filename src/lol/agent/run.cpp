@@ -120,6 +120,14 @@ on_behalf(std::shared_ptr<boost::asio::cancellation_signal> sig, boost::asio::aw
 
 } // namespace
 
+// GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
+// coroutine's ramp under -O2 and then reports the frame's own operator delete as a mismatch. It
+// is the pair Asio declares; the false positive is scoped to this one function, as in
+// src/lol/provider/fuel.cpp.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 boost::asio::awaitable<RunResult>
 drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& observer) {
     RunResult result;
@@ -213,5 +221,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         prompt = std::move(climb.turn);
     }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 } // namespace lol::agent
