@@ -43,7 +43,13 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
     if (!args.empty()) {
         const auto first = args.front();
         if (first == "update") {
-            return Update{};
+            if (args.size() == 1) {
+                return Update{};
+            }
+            if (args.size() == 2 && args[1] == "--pre") {
+                return Update{.pre = true};
+            }
+            return std::unexpected(ParseError{"lol update takes only --pre"});
         }
         if (first == "init") {
             return Init{};
@@ -141,7 +147,7 @@ std::string_view help_text() {
   lol --width <n>         at most n subagents at once (default 6)
   lol init                add providers (url + key), pick the default model
   lol models [profile]    list models each provider serves
-  lol update              self-update from GitHub Releases
+  lol update [--pre]      self-update from GitHub Releases (--pre: include pre-releases)
   lol -v                  version
 
 In the REPL: /planx  /feature  /init  /resume  /model

@@ -14,7 +14,9 @@ struct Help {};
 
 struct Version {};
 
-struct Update {};
+struct Update {
+    bool pre = false; // --pre: consider pre-releases
+};
 
 struct Init {};
 

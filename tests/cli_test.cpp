@@ -49,6 +49,13 @@ TEST_CASE("cli: subcommands and info flags", "[cli]") {
     CHECK(std::holds_alternative<Help>(*parse(Args{"-h"})));
     CHECK(std::holds_alternative<Init>(*parse(Args{"init"})));
     CHECK(std::holds_alternative<Update>(*parse(Args{"update"})));
+    CHECK_FALSE(std::get<Update>(*parse(Args{"update"})).pre);
+    CHECK_FALSE(parse(Args{"update", "--nope"}).has_value());
+    CHECK_FALSE(parse(Args{"update", "--pre", "x"}).has_value());
+    const auto pre = parse(Args{"update", "--pre"});
+    REQUIRE(pre.has_value());
+    REQUIRE(std::holds_alternative<Update>(*pre));
+    CHECK(std::get<Update>(*pre).pre);
 
     const auto models = parse(Args{"models", "work"});
     REQUIRE(models.has_value());
@@ -112,6 +119,7 @@ TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
                              "init",
                              "models",
                              "update",
+                             "--pre",
                              "-v"}) {
         INFO(flag);
         CHECK(help.find(flag) != std::string_view::npos);
