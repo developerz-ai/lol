@@ -121,11 +121,11 @@ private:
     [[nodiscard]] int watch_ancestor(const std::filesystem::path& dir);
 
     // Reads pending events (a bounded number of reads); adds watched files that changed. True
-    // when the structure may have changed (a watched directory went away, an ancestor woke, or
-    // events were lost), so reconcile() must run even with nothing reported.
+    // when any dependency was touched (also of a file already reported this burst), a watched
+    // directory went away, an ancestor woke, or events were lost: reconcile() must run.
     [[nodiscard]] std::expected<bool, Error> drain(Changed& changed);
 
-    // drain(), then reconcile() when anything was reported or the structure moved.
+    // drain(), then reconcile() when a dependency was touched.
     [[nodiscard]] std::expected<void, Error> collect(Changed& changed);
 
     // Polls the fd; true when readable.

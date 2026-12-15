@@ -321,6 +321,7 @@ std::expected<bool, Error> FileWatcher::drain(Changed& changed) {
             if (const auto watched = dir->second.names.find(name);
                 watched != dir->second.names.end()) {
                 changed.insert(watched->second.begin(), watched->second.end());
+                moved = true; // a dependency changed, even of a file already reported
             }
         }
     }
@@ -328,13 +329,12 @@ std::expected<bool, Error> FileWatcher::drain(Changed& changed) {
 }
 
 std::expected<void, Error> FileWatcher::collect(Changed& changed) {
-    const auto before = changed.size();
     auto moved = drain(changed);
     if (!moved) {
         return std::unexpected(std::move(moved.error()));
     }
-    // A reported entry may be a directory or link on some file's way: resolve them all again.
-    if (*moved || changed.size() != before || incomplete_) {
+    // A touched entry may be a directory or link on some file's way: resolve them all again.
+    if (*moved || incomplete_) {
         reconcile(changed);
     }
     return {};

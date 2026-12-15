@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <thread>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -603,6 +604,41 @@ TEST_CASE("watch: two files through a re-pointed directory link, the old target 
     CHECK(unrelated->empty());
     write(dir.path() / "b" / "config.toml", "[z]\n");
     REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+}
+
+TEST_CASE("watch: a link re-pointed during the debounce of its own edit is followed",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    for (const auto* sub : {"a", "b"}) {
+        std::filesystem::create_directories(dir.path() / sub);
+        write(dir.path() / sub / "config.toml", "[x]\n");
+    }
+    const auto config = dir.path() / "config.toml";
+    std::filesystem::create_symlink(dir.path() / "a" / "config.toml", config);
+    auto watcher = FileWatcher::create(2s); // room for the writer below to land in the burst
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    write(dir.path() / "a" / "config.toml", "[y]\n"); // starts the burst: config reported
+    // Once wait() has drained that edit (the fd is no longer readable), re-point the link: the
+    // second drain reports config again, which must still move the watches to b. If the writer
+    // is late, the re-point lands in the next wait instead, and the test holds either way.
+    std::jthread writer{[&] {
+        pollfd pending{.fd = watcher->fd(), .events = POLLIN, .revents = 0};
+        for (int i = 0; i < 5000 && ::poll(&pending, 1, 0) == 1; ++i) {
+            std::this_thread::sleep_for(1ms);
+        }
+        std::filesystem::create_symlink(dir.path() / "b" / "config.toml", dir.path() / "link.new");
+        std::filesystem::rename(dir.path() / "link.new", config);
+    }};
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    writer.join();
+    (void)watcher->wait(0ms); // a late re-point, if any
+
+    write(dir.path() / "b" / "config.toml", "[z]\n"); // the final target is watched
+    const auto edited = watcher->wait(kEvent);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{config});
 }
 
 TEST_CASE("watch: queued edits are reported without waiting on the timeout", "[config][watch]") {
