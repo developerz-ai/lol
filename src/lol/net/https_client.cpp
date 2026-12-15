@@ -197,8 +197,8 @@ struct Connection {
                asio::execution_context* context,
                Transport t)
         : key(std::move(pool_key))
-        , host(std::move(tls_host))
         , owner(context)
+        , host(std::move(tls_host))
         , transport(std::move(t)) {}
 
     std::string key;
@@ -551,6 +551,8 @@ void ClientCore::release(std::unique_ptr<Connection> conn) {
 }
 
 namespace {
+
+using detail::Lookup;
 
 // Runs on a strand: waits for `lookup` to answer, at most `timeout`. getaddrinfo can't be
 // interrupted, so on a deadline or a cancellation the lookup is left to finish on its own.
