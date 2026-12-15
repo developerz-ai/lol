@@ -138,3 +138,44 @@ TEST_CASE("endpoint URL helpers", "[provider][endpoint]") {
     CHECK(a[1].value == "2023-06-01");
     CHECK(auth_headers(Dialect::openai_chat, "k").front().value == "Bearer k");
 }
+
+TEST_CASE("endpoint: plain http is refused except to a local model", "[provider][endpoint]") {
+    const auto at = [](std::string base) {
+        return check_endpoint(Endpoint{.name = "p", .base_url = std::move(base), .key = "k"});
+    };
+    const auto remote = at("http://llm.example.test/v1");
+    REQUIRE_FALSE(remote.has_value());
+    CHECK(remote.error().kind == ErrorKind::config);
+    CHECK_FALSE(at("ftp://llm.example.test").has_value());
+    CHECK(at("https://llm.example.test/v1").has_value());
+    CHECK(at("http://localhost:8000/v1").has_value());
+    CHECK(at("http://127.0.0.1:8000/v1").has_value());
+    CHECK(at("http://[::1]:8000/v1").has_value());
+}
+
+TEST_CASE("endpoint: API paths keep the base query; cache identities drop credentials",
+          "[provider][endpoint]") {
+    CHECK(api_url("https://x.example.test/v1?api-version=1", "/chat/completions") ==
+          "https://x.example.test/v1/chat/completions?api-version=1");
+    CHECK(api_url("https://x.example.test/openai#frag", "/models") ==
+          "https://x.example.test/openai/v1/models");
+    CHECK(api_url("https://x.example.test/v1/", "/models") == "https://x.example.test/v1/models");
+
+    CHECK(endpoint_identity("https://user:secret@example.com/v1/?key=secret#f") ==
+          "https://example.com/v1");
+    CHECK(endpoint_identity("https://x.example.test") == "https://x.example.test");
+}
+
+TEST_CASE("quirks: a value error never switches the token field; require_parameters stays",
+          "[provider][quirks]") {
+    auto openai = quirks_for_host("api.openai.com");
+    const auto before = openai;
+    CHECK_FALSE(learn_from_400(R"({"error":{"message":"Invalid value for 'max_completion_tokens': )"
+                               R"(must be at least 1","type":"invalid_request_error"}})",
+                               openai));
+    CHECK(openai == before);
+
+    auto openrouter = quirks_for_host("openrouter.ai");
+    CHECK_FALSE(learn_from_400("unsupported parameter: require_parameters", openrouter));
+    CHECK(openrouter.require_parameters);
+}

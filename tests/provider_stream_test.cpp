@@ -201,3 +201,49 @@ TEST_CASE("stream: request goes to the dialect's endpoint with streaming on",
     CHECK(transport.requests[0].url == "https://api.openai.com/v1/responses");
     CHECK(lol::net::find_header(transport.requests[0].headers, "accept") == "text/event-stream");
 }
+
+TEST_CASE("stream: a key the provider echoes back never reaches the error", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(response(401, R"({"error":"invalid key sk-test-0123456789 for this route"})"));
+    auto ep = chat_endpoint();
+    ep.key = "sk-test-0123456789";
+    Provider p(ep, {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().body.find("sk-test") == std::string::npos);
+    CHECK(describe(r.error()).find("[redacted]") != std::string::npos);
+    CHECK(redact("aaa", "a") == "aaa"); // too short to be a key
+}
+
+TEST_CASE("stream: a key is never sent over plain http to a remote host", "[provider][stream]") {
+    FakeTransport transport;
+    Provider p(chat_endpoint("http://llm.example.test/v1"), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::config);
+    CHECK(transport.requests.empty());
+}
+
+TEST_CASE("stream: a turn that outgrows its byte budget is stopped", "[provider][stream][slow]") {
+    FakeTransport transport;
+    transport.chunk_size = std::size_t{1} << 20U;
+    const std::string piece(std::size_t{60} << 10U, 'x');
+    const std::string event =
+        R"(data: {"choices":[{"index":0,"delta":{"content":")" + piece + "\"}}]}\n\n";
+    std::string body;
+    constexpr std::size_t kEvents = 600; // ~35 MiB, over the 32 MiB budget
+    body.reserve(event.size() * kEvents);
+    for (std::size_t i = 0; i < kEvents; ++i) {
+        body += event;
+    }
+    transport.push(response(200, std::move(body)));
+    Provider p(chat_endpoint(), {.transport = transport});
+    NullSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::stream);
+    CHECK(r.error().message == "turn output over 32 MiB");
+    CHECK(r.error().output_started);
+}

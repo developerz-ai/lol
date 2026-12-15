@@ -67,6 +67,10 @@ TEST_CASE("refresh_catalog: a failed listing keeps the stored list as it was",
     Catalog catalog(t, kv, clock);
     const std::vector<Endpoint> endpoints{ep("openai", "https://api.openai.com/v1"),
                                           ep("openrouter", "https://openrouter.ai/api/v1")};
+    const auto day_ago = clock.now() - std::chrono::hours{25};
+    const std::vector<lol::store::catalog::Model> old{
+        {.provider = "openai", .id = "old-model", .context = 1, .price_in = {}, .price_out = {}}};
+    REQUIRE(lol::store::catalog::put(db, "work", old, day_ago).has_value());
     t.push(response(200, std::string{kList}));
     t.push(net_error(lol::net::Code::resolve, "no dns")); // models.dev: not fatal
     t.push(response(401, "bad key"));                     // the second provider's list
@@ -76,7 +80,11 @@ TEST_CASE("refresh_catalog: a failed listing keeps the stored list as it was",
     CHECK(r.error().status == 401);
     const auto fetched = lol::store::catalog::fetched_at(db, "work");
     REQUIRE(fetched.has_value());
-    CHECK_FALSE(fetched->has_value());
+    CHECK(*fetched == day_ago);
+    const auto kept = lol::store::catalog::list(db, "work");
+    REQUIRE(kept.has_value());
+    REQUIRE(kept->size() == 1);
+    CHECK(kept->at(0).id == "old-model");
 }
 
 TEST_CASE("refresh_catalog: stale lists are refetched into lol.db, fresh ones are not",

@@ -5,6 +5,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <format>
 #include <memory_resource>
 #include <optional>
 #include <utility>
@@ -15,13 +16,39 @@ namespace {
 
 constexpr std::size_t kTurnArenaBytes = std::size_t{64} << 10U;
 
+// Text, thinking and argument bytes one turn may produce. The SSE parser caps each event; this
+// caps their sum, so a provider that never stops cannot grow the message until memory runs out.
+constexpr std::size_t kMaxTurnBytes = std::size_t{32} << 20U;
+
+std::size_t payload_bytes(const StreamEvent& event) {
+    if (const auto* e = std::get_if<TextDelta>(&event)) {
+        return e->text.size();
+    }
+    if (const auto* e = std::get_if<ThinkingDelta>(&event)) {
+        return e->text.size() + e->signature.size();
+    }
+    if (const auto* e = std::get_if<ToolCallArgsDelta>(&event)) {
+        return e->json_fragment.size();
+    }
+    return 0;
+}
+
 // Forwards to the caller and the assembler, and remembers what the router must know: whether
-// output started and the first in-stream error.
+// output started, the first in-stream error, and whether the turn outgrew kMaxTurnBytes (then
+// nothing more is forwarded and reading stops).
 class TurnSink final : public EventSink {
 public:
     TurnSink(EventSink& caller, Assembler& assembler) : caller_(caller), assembler_(assembler) {}
 
     void on_event(const StreamEvent& event) override {
+        if (over_budget_) {
+            return;
+        }
+        bytes_ += payload_bytes(event);
+        if (bytes_ > kMaxTurnBytes) {
+            over_budget_ = true;
+            return;
+        }
         if (is_output(event)) {
             output_started_ = true;
         }
@@ -34,12 +61,16 @@ public:
 
     [[nodiscard]] bool output_started() const { return output_started_; }
 
+    [[nodiscard]] bool over_budget() const { return over_budget_; }
+
     [[nodiscard]] const std::optional<std::pair<int, std::string>>& error() const { return error_; }
 
 private:
     EventSink& caller_;
     Assembler& assembler_;
     bool output_started_ = false;
+    bool over_budget_ = false;
+    std::size_t bytes_ = 0;
     std::optional<std::pair<int, std::string>> error_{};
 };
 
@@ -78,19 +109,18 @@ Endpoint Provider::endpoint() const {
     return endpoint_;
 }
 
-bool Provider::learn(std::string_view body) {
-    std::string snapshot{};
-    std::string host{};
-    {
-        const std::scoped_lock lock(mutex_);
-        if (!learn_from_400(body, endpoint_.quirks)) {
-            return false;
-        }
-        snapshot = boost::json::serialize(to_json(endpoint_.quirks));
-        host = host_of(endpoint_.base_url);
+bool Provider::learn(std::string_view body, const Quirks& tried) {
+    const std::scoped_lock lock(mutex_);
+    if (endpoint_.quirks != tried) {
+        return true; // another turn already learned from this 400: re-send with what it found
     }
+    if (!learn_from_400(body, endpoint_.quirks)) {
+        return false;
+    }
+    // Persisted under the lock, so an older snapshot can never overwrite a newer one.
     if (deps_.cache != nullptr) {
-        deps_.cache->put(quirks_cache_key(host), snapshot);
+        deps_.cache->put(quirks_cache_key(host_of(endpoint_.base_url)),
+                         boost::json::serialize(to_json(endpoint_.quirks)));
     }
     return true;
 }
@@ -102,6 +132,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
     for (int attempt = 1;; ++attempt) {
         const Endpoint endpoint = this->endpoint();
         Error base{.provider = name_, .model = request.model};
+        if (auto safe = check_endpoint(endpoint); !safe) {
+            co_return std::unexpected(std::move(safe.error()));
+        }
 
         std::pmr::monotonic_buffer_resource arena(kTurnArenaBytes);
         net::SseParser parser(&arena);
@@ -121,8 +154,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                     return true;
                 }
                 decoder->on_event((*next)->event, (*next)->data, turn);
-                if (turn.error()) {
-                    return false; // an error event ends the turn; stop reading
+                if (turn.error() || turn.over_budget()) {
+                    return false; // an error event or a runaway turn ends it; stop reading
                 }
             }
         };
@@ -148,13 +181,19 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         }
         if (!is_2xx(response->status)) {
             if (response->status == 400 && attempt < kAttempts && dialect_ != Dialect::anthropic &&
-                learn(response->body)) {
+                learn(response->body, endpoint.quirks)) {
                 continue;
             }
             base.kind = ErrorKind::http;
             base.status = static_cast<int>(response->status);
-            base.body = std::move(response->body);
+            base.body = redact(std::move(response->body), endpoint.key);
             base.headers = std::move(response->headers);
+            co_return std::unexpected(std::move(base));
+        }
+        if (turn.over_budget()) {
+            base.kind = ErrorKind::stream;
+            base.output_started = turn.output_started();
+            base.message = std::format("turn output over {} MiB", kMaxTurnBytes >> 20U);
             co_return std::unexpected(std::move(base));
         }
         if (!turn.error() && !parse_error) {
@@ -172,7 +211,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             base.kind = ErrorKind::stream;
             base.status = e->first;
             base.message = e->first == 0 ? "malformed stream event" : "error event in stream";
-            base.body = e->second;
+            base.body = redact(e->second, endpoint.key);
             co_return std::unexpected(std::move(base));
         }
         if (!assembler.stopped()) {

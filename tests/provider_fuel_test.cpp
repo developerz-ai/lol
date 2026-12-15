@@ -53,6 +53,20 @@ TEST_CASE("time parsers", "[provider][fuel]") {
     CHECK(parse_duration("1h2m3.5s") == milliseconds{3'723'500});
 }
 
+TEST_CASE("retry_after: values the clock cannot hold are no hint", "[provider][fuel]") {
+    const auto now = at("2026-12-14T12:00:00Z");
+    for (const auto* v : {"inf", "nan", "-5", "1e300"}) {
+        CAPTURE(v);
+        CHECK_FALSE(retry_after(std::vector<lol::net::Header>{{"retry-after", v}}, now));
+        CHECK_FALSE(retry_after(std::vector<lol::net::Header>{{"retry-after-ms", v}}, now));
+    }
+    CHECK_FALSE(parse_duration("99999999999999999999h").has_value());
+    CHECK_FALSE(
+        reading_from_openrouter_key(R"({"data":{"limit":1e308,"limit_remaining":1e308}})", now));
+    CHECK_FALSE(
+        usage_limit_reset(Error{.status = 429, .body = R"({"resetAt":9223372036854775807})"}, now));
+}
+
 TEST_CASE("retry_after", "[provider][fuel]") {
     const auto now = at("2026-12-14T12:00:00Z");
     CHECK_FALSE(retry_after({}, now).has_value());
@@ -160,6 +174,18 @@ TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
               now) == at("2026-12-14T13:00:00Z"));
     CHECK(usage_limit_reset(Error{.status = 402, .body = R"({"resets_at":1797253200})"}, now) ==
           at("2026-12-14T13:00:00Z"));
+    CHECK(usage_limit_reset(Error{.status = 429, .body = R"({"resetAt":1797253200000})"}, now) ==
+          at("2026-12-14T13:00:00Z")); // milliseconds
+    // A short Retry-After next to a body naming the quota reset: the quota decides.
+    CHECK(usage_limit_reset(Error{.status = 429,
+                                  .body = R"({"resetAt":"2026-12-14T13:00:00Z"})",
+                                  .headers = {{"retry-after", "5"}}},
+                            now) == at("2026-12-14T13:00:00Z"));
+    // JSON whose only reset is in the message text.
+    CHECK(usage_limit_reset(Error{.status = 429,
+                                  .body = R"({"error":{"message":"usage limit reached, resets at )"
+                                          R"(2026-12-14T13:00:00Z"}})"},
+                            now) == at("2026-12-14T13:00:00Z"));
     CHECK(usage_limit_reset(
               Error{.status = 429,
                     .body = "Claude usage limit reached · resets at 2026-12-14T13:00:00Z"},

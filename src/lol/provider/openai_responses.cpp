@@ -91,10 +91,13 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
     if (!request.tools.empty()) {
         boost::json::array tools{};
         for (const auto& t : request.tools) {
+            // strict: false keeps the caller's schema as written; strict mode would make every
+            // optional property required.
             tools.push_back({{"type", "function"},
                              {"name", t.name},
                              {"description", t.description},
-                             {"parameters", t.schema}});
+                             {"parameters", t.schema},
+                             {"strict", false}});
         }
         body["tools"] = std::move(tools);
     }
@@ -105,7 +108,7 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
     if (endpoint.quirks.prompt_cache_key && !request.cache_key.empty()) {
         body["prompt_cache_key"] = request.cache_key;
     }
-    return detail::json_post(api_root(endpoint.base_url) + "/responses",
+    return detail::json_post(api_url(endpoint.base_url, "/responses"),
                              body,
                              auth_headers(Dialect::openai_responses, endpoint.key));
 }

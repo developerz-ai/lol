@@ -3,11 +3,13 @@
 // One configured provider as the wire layer sees it: where, how to authenticate, which dialect.
 
 #include "lol/net/https_client.hpp"
+#include "lol/provider/error.hpp"
 #include "lol/provider/quirks.hpp"
 
 #include <boost/json/object.hpp>
 
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,6 +38,17 @@ struct Endpoint {
 // The versioned API root: a base ending in "/v<digits>" is used as is, anything else gets "/v1".
 // "https://openrouter.ai/api/v1" stays; "https://router.example.com" → ".../v1".
 [[nodiscard]] std::string api_root(std::string_view base_url);
+
+// An API path under the versioned root, with the base URL's query kept after it:
+// ("https://x.test/v1?api-version=1", "/models") → "https://x.test/v1/models?api-version=1".
+[[nodiscard]] std::string api_url(std::string_view base_url, std::string_view path);
+
+// The base URL without userinfo, query or fragment: what cache keys may hold. A key in the
+// URL ("?key=…", "user:pass@") must never reach lol.db.
+[[nodiscard]] std::string endpoint_identity(std::string_view base_url);
+
+// Refuses to send the key in clear text: https, or http to a loopback host (a local model).
+[[nodiscard]] std::expected<void, Error> check_endpoint(const Endpoint& endpoint);
 
 // Anthropic dialect: x-api-key + anthropic-version; OpenAI dialects: Bearer.
 [[nodiscard]] std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key);

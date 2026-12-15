@@ -64,11 +64,12 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
         const auto in = json::number_at(*p, "prompt");
         const auto out = json::number_at(*p, "completion");
         if (in && out) {
+            const auto per_million = [](double per_token) { return per_token * kPerMillion; };
             info.pricing = Pricing{
-                .in = *in * kPerMillion,
-                .out = *out * kPerMillion,
-                .cache_read = json::number_at(*p, "input_cache_read").value_or(0) * kPerMillion,
-                .cache_write = json::number_at(*p, "input_cache_write").value_or(0) * kPerMillion};
+                .in = per_million(*in),
+                .out = per_million(*out),
+                .cache_read = json::number_at(*p, "input_cache_read").transform(per_million),
+                .cache_write = json::number_at(*p, "input_cache_write").transform(per_million)};
         }
     }
     if (const auto* params = json::array_at(m, "supported_parameters")) {
@@ -112,12 +113,13 @@ std::optional<std::int64_t> number_before(std::string_view text, std::string_vie
     return ec == std::errc{} && begin < end && value > 0 ? std::optional{value} : std::nullopt;
 }
 
-std::string list_key(std::string_view provider) {
-    return "catalog:" + std::string{provider};
+std::string list_key(const Endpoint& endpoint) {
+    return std::format("catalog:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
 }
 
-std::string context_key(std::string_view provider, std::string_view model) {
-    return std::format("context:{}:{}", provider, model);
+// One record per endpoint ({model: limit}): a cached list costs one lookup, not one per model.
+std::string context_key(const Endpoint& endpoint) {
+    return std::format("context:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
 }
 
 Error fetch_error(const net::Error& e, std::string_view provider) {
@@ -188,13 +190,6 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
                 continue;
             }
             const std::string_view raw_id = model_id;
-            auto key = normalize_id(raw_id);
-            // First-party entries (bare ids) win over resellers' "vendor/id" copies.
-            if (const auto it = out.find(key);
-                it != out.end() && (raw_id.find('/') != std::string_view::npos ||
-                                    it->second.id.find('/') == std::string::npos)) {
-                continue;
-            }
             ModelInfo info{.id = std::string{raw_id},
                            .name = std::string{json::string_at(*m, "name")}};
             if (const auto* limit = json::object_at(*m, "limit")) {
@@ -205,11 +200,10 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
                 const auto in = json::number_at(*cost, "input");
                 const auto out_cost = json::number_at(*cost, "output");
                 if (in && out_cost) {
-                    info.pricing =
-                        Pricing{.in = *in,
-                                .out = *out_cost,
-                                .cache_read = json::number_at(*cost, "cache_read").value_or(0),
-                                .cache_write = json::number_at(*cost, "cache_write").value_or(0)};
+                    info.pricing = Pricing{.in = *in,
+                                           .out = *out_cost,
+                                           .cache_read = json::number_at(*cost, "cache_read"),
+                                           .cache_write = json::number_at(*cost, "cache_write")};
                 }
             }
             if (const auto* t = m->if_contains("tool_call"); t != nullptr && t->is_bool()) {
@@ -223,7 +217,13 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
                     info.created = unix_seconds(*t);
                 }
             }
-            out.insert_or_assign(std::move(key), std::move(info));
+            const bool reseller = raw_id.find('/') != std::string_view::npos;
+            // First-party entries (bare ids) win the normalized key over resellers' copies.
+            auto key = normalize_id(raw_id);
+            if (const auto it = out.find(key);
+                it == out.end() || (!reseller && it->second.id.find('/') != std::string::npos)) {
+                out.insert_or_assign(std::move(key), std::move(info));
+            }
         }
     }
     return out;
@@ -236,6 +236,10 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev) {
             continue;
         }
         const auto& d = it->second;
+        // A reseller's "vendor/x" matched to the first party's "x": limits and names carry over,
+        // the price does not (the reseller sets its own). Unknown beats wrong.
+        const bool same_seller =
+            m.id.find('/') == std::string::npos || d.id.find('/') != std::string::npos;
         if (m.name.empty()) {
             m.name = d.name;
         }
@@ -245,7 +249,7 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev) {
         if (m.max_output == 0) {
             m.max_output = d.max_output;
         }
-        if (!m.pricing) {
+        if (!m.pricing && same_seller) {
             m.pricing = d.pricing;
         }
         if (!m.tools) {
@@ -282,11 +286,15 @@ boost::json::value to_json(const ModelInfo& m) {
                           {"context", m.context},
                           {"max_output", m.max_output},
                           {"created", m.created}};
-    if (m.pricing) {
-        o["pricing"] = {{"in", m.pricing->in},
-                        {"out", m.pricing->out},
-                        {"cache_read", m.pricing->cache_read},
-                        {"cache_write", m.pricing->cache_write}};
+    if (const auto& p = m.pricing) {
+        boost::json::object price{{"in", p->in}, {"out", p->out}};
+        if (p->cache_read) {
+            price["cache_read"] = *p->cache_read;
+        }
+        if (p->cache_write) {
+            price["cache_write"] = *p->cache_write;
+        }
+        o["pricing"] = std::move(price);
     }
     if (m.tools) {
         o["tools"] = *m.tools;
@@ -310,8 +318,8 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
     if (const auto* p = json::object_at(*o, "pricing")) {
         m.pricing = Pricing{.in = json::number_at(*p, "in").value_or(0),
                             .out = json::number_at(*p, "out").value_or(0),
-                            .cache_read = json::number_at(*p, "cache_read").value_or(0),
-                            .cache_write = json::number_at(*p, "cache_write").value_or(0)};
+                            .cache_read = json::number_at(*p, "cache_read"),
+                            .cache_write = json::number_at(*p, "cache_write")};
     }
     if (const auto* t = o->if_contains("tools"); t != nullptr && t->is_bool()) {
         m.tools = t->get_bool();
@@ -349,14 +357,20 @@ std::optional<std::vector<ModelInfo>> Catalog::cached_list(std::string_view key)
     return out;
 }
 
-void Catalog::apply_learned(std::string_view provider, std::vector<ModelInfo>& models) const {
+void Catalog::apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const {
+    const auto raw = cache_.get(context_key(endpoint));
+    if (!raw) {
+        return;
+    }
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(*raw, ec);
+    const auto* learned = ec ? nullptr : v.if_object();
+    if (learned == nullptr) {
+        return;
+    }
     for (auto& m : models) {
-        if (const auto raw = cache_.get(context_key(provider, m.id))) {
-            std::int64_t limit = 0;
-            const auto [ptr, ec] = std::from_chars(raw->data(), raw->data() + raw->size(), limit);
-            if (ec == std::errc{} && limit > 0) {
-                m.context = limit;
-            }
+        if (const auto limit = json::int_at(*learned, m.id); limit && *limit > 0) {
+            m.context = *limit;
         }
     }
 }
@@ -415,26 +429,27 @@ boost::asio::awaitable<std::expected<ModelsDev, Error>> Catalog::models_dev() {
     co_return std::move(*parsed);
 }
 
-boost::asio::awaitable<std::expected<CatalogResult, Error>>
-Catalog::models(const Endpoint& endpoint) {
-    if (auto cached = cached_list(list_key(endpoint.name))) {
-        apply_learned(endpoint.name, *cached);
-        remember(endpoint.name, *cached);
-        co_return CatalogResult{.models = std::move(*cached)};
-    }
-
+boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
+Catalog::fetch_list(const Endpoint& endpoint) {
     std::vector<ModelInfo> models{};
-    std::string after{}; // Anthropic pagination
-    for (int page = 0; page < kMaxPages; ++page) {
-        std::string url = api_root(endpoint.base_url) + "/models";
+    std::string after{}; // Anthropic pagination; other lists come in one page
+    for (int page = 0;; ++page) {
+        if (page == kMaxPages) {
+            co_return std::unexpected(
+                Error{.kind = ErrorKind::http,
+                      .status = 200,
+                      .message = std::format("model list still has more after {} pages", kMaxPages),
+                      .provider = endpoint.name});
+        }
+        std::string path = "/models";
         if (endpoint.dialect == Dialect::anthropic) {
-            url += "?limit=1000";
+            path += "?limit=1000";
             if (!after.empty()) {
-                url += "&after_id=" + after;
+                path += "&after_id=" + after;
             }
         }
-        auto r = co_await transport_.request(
-            http_get(std::move(url), auth_headers(endpoint.dialect, endpoint.key)));
+        auto r = co_await transport_.request(http_get(
+            api_url(endpoint.base_url, path), auth_headers(endpoint.dialect, endpoint.key)));
         if (!r) {
             co_return std::unexpected(fetch_error(r.error(), endpoint.name));
         }
@@ -442,7 +457,7 @@ Catalog::models(const Endpoint& endpoint) {
             co_return std::unexpected(Error{.kind = ErrorKind::http,
                                             .status = static_cast<int>(r->status),
                                             .message = "model list",
-                                            .body = std::move(r->body),
+                                            .body = redact(std::move(r->body), endpoint.key),
                                             .headers = std::move(r->headers),
                                             .provider = endpoint.name});
         }
@@ -454,14 +469,49 @@ Catalog::models(const Endpoint& endpoint) {
                                             .provider = endpoint.name});
         }
         std::ranges::move(*parsed, std::back_inserter(models));
+        if (endpoint.dialect != Dialect::anthropic) {
+            co_return models;
+        }
         boost::system::error_code ec{};
         const auto v = boost::json::parse(r->body, ec);
         const auto* o = ec ? nullptr : v.if_object();
-        if (o == nullptr || !json::bool_at(*o, "has_more") ||
-            json::string_at(*o, "last_id").empty()) {
-            break;
+        if (o == nullptr || !json::bool_at(*o, "has_more")) {
+            co_return models;
         }
-        after = json::string_at(*o, "last_id");
+        const auto next = json::string_at(*o, "last_id");
+        if (next.empty() || next == after) {
+            co_return std::unexpected(Error{.kind = ErrorKind::http,
+                                            .status = 200,
+                                            .message = "model list pagination did not advance",
+                                            .provider = endpoint.name});
+        }
+        after = next;
+    }
+}
+
+boost::asio::awaitable<std::expected<CatalogResult, Error>>
+Catalog::models(const Endpoint& endpoint) {
+    if (auto safe = check_endpoint(endpoint); !safe) {
+        co_return std::unexpected(std::move(safe.error()));
+    }
+    // The raw list is what is cached; enrichment runs on every call, so a models.dev outage
+    // during one refetch does not leave the list unenriched for a day.
+    std::vector<ModelInfo> models{};
+    if (auto cached = cached_list(list_key(endpoint))) {
+        models = std::move(*cached);
+    } else {
+        auto fetched = co_await fetch_list(endpoint);
+        if (!fetched) {
+            co_return std::unexpected(std::move(fetched.error()));
+        }
+        models = std::move(*fetched);
+        boost::json::array stored{};
+        for (const auto& m : models) {
+            stored.push_back(to_json(m));
+        }
+        cache_.put(list_key(endpoint),
+                   boost::json::serialize(boost::json::object{
+                       {"fetched_at", unix_seconds(clock_.now())}, {"models", std::move(stored)}}));
     }
 
     CatalogResult result{};
@@ -471,27 +521,28 @@ Catalog::models(const Endpoint& endpoint) {
     } else {
         result.metadata_error = std::move(dev.error());
     }
-
-    boost::json::array stored{};
-    for (const auto& m : models) {
-        stored.push_back(to_json(m));
-    }
-    cache_.put(list_key(endpoint.name),
-               boost::json::serialize(boost::json::object{
-                   {"fetched_at", unix_seconds(clock_.now())}, {"models", std::move(stored)}}));
-
-    apply_learned(endpoint.name, models);
+    apply_learned(endpoint, models);
     remember(endpoint.name, models);
     result.models = std::move(models);
     co_return result;
 }
 
-void Catalog::learn_context(std::string_view provider,
+void Catalog::learn_context(const Endpoint& endpoint,
                             std::string_view model,
                             std::int64_t context) {
-    cache_.put(context_key(provider, model), std::to_string(context));
+    const auto key = context_key(endpoint);
+    boost::json::object learned{};
+    if (const auto raw = cache_.get(key)) {
+        boost::system::error_code ec{};
+        auto v = boost::json::parse(*raw, ec);
+        if (auto* o = ec ? nullptr : v.if_object()) {
+            learned = std::move(*o);
+        }
+    }
+    learned[model] = context;
+    cache_.put(key, boost::json::serialize(learned));
     const std::scoped_lock lock(mutex_);
-    if (const auto it = known_.find(provider); it != known_.end()) {
+    if (const auto it = known_.find(endpoint.name); it != known_.end()) {
         for (auto& m : it->second) {
             if (m.id == model) {
                 m.context = context;

@@ -5,6 +5,8 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <string>
+
 using namespace lol::provider;
 
 namespace {
@@ -48,6 +50,33 @@ TEST_CASE("a message round-trips through its store JSON exactly", "[provider][me
     const auto back = message_from_json(boost::json::parse(text));
     REQUIRE(back.has_value());
     CHECK(*back == original);
+}
+
+TEST_CASE("tool args at the nesting limit still round-trip through the store form",
+          "[provider][message]") {
+    const auto nested = [](std::size_t depth) {
+        std::string args;
+        for (std::size_t i = 0; i < depth; ++i) {
+            args += R"({"a":)";
+        }
+        args += "1";
+        args.append(depth, '}');
+        return args;
+    };
+    Assembler too_deep;
+    too_deep.on_event(ToolCallStart{"c1", "bash"});
+    too_deep.on_event(ToolCallArgsDelta{"c1", nested(kMaxArgsDepth + 1)});
+    CHECK_FALSE(std::get<ToolCall>(too_deep.take().parts.at(0)).raw_args.empty());
+
+    Assembler a;
+    a.on_event(ToolCallStart{"c1", "bash"});
+    a.on_event(ToolCallArgsDelta{"c1", nested(kMaxArgsDepth)});
+    const auto message = a.take();
+    REQUIRE(std::get<ToolCall>(message.parts.at(0)).raw_args.empty());
+    const auto back = parse_message(boost::json::serialize(to_json(message)));
+    REQUIRE(back.has_value());
+    CHECK(*back == message);
+    CHECK_FALSE(parse_message("{").has_value());
 }
 
 TEST_CASE("text_of joins only text parts", "[provider][message]") {
@@ -120,9 +149,53 @@ TEST_CASE("assembler: a tool call with no args gets an empty object", "[provider
     CHECK(call.raw_args.empty());
 }
 
+TEST_CASE("assembler: adjacent thinking blocks keep their own signatures and payloads",
+          "[provider][assembler]") {
+    Assembler a;
+    a.on_event(ThinkingDelta{.signature = "a", .redacted = true, .block_start = true});
+    a.on_event(ThinkingDelta{.signature = "b", .redacted = true, .block_start = true});
+    a.on_event(ThinkingDelta{.text = "one", .block_start = true});
+    a.on_event(ThinkingDelta{.signature = "s1"});
+    a.on_event(ThinkingDelta{.text = "two", .block_start = true});
+    a.on_event(ThinkingDelta{.text = " more"});
+    const auto m = a.take();
+    REQUIRE(m.parts.size() == 4);
+    CHECK(std::get<Thinking>(m.parts[0]) == Thinking{.signature = "a", .redacted = true});
+    CHECK(std::get<Thinking>(m.parts[1]) == Thinking{.signature = "b", .redacted = true});
+    CHECK(std::get<Thinking>(m.parts[2]) == Thinking{.text = "one", .signature = "s1"});
+    CHECK(std::get<Thinking>(m.parts[3]) == Thinking{.text = "two more"});
+}
+
+TEST_CASE("assembler: many parallel calls keep start order and their own args",
+          "[provider][assembler]") {
+    Assembler a;
+    constexpr int kCalls = 200;
+    for (int i = 0; i < kCalls; ++i) {
+        a.on_event(ToolCallStart{"c" + std::to_string(i), "read"});
+    }
+    for (int i = kCalls - 1; i >= 0; --i) {
+        const auto id = "c" + std::to_string(i);
+        a.on_event(ToolCallArgsDelta{id, R"({"n":)" + std::to_string(i) + "}"});
+        a.on_event(ToolCallEnd{id});
+    }
+    a.on_event(ToolCallStart{"c0", "again"}); // a repeated start is ignored
+    const auto m = a.take();
+    REQUIRE(m.parts.size() == kCalls);
+    for (int i = 0; i < kCalls; ++i) {
+        const auto& call = std::get<ToolCall>(m.parts[static_cast<std::size_t>(i)]);
+        CHECK(call.id == "c" + std::to_string(i));
+        CHECK(call.args.at("n") == i);
+    }
+}
+
 TEST_CASE("is_output counts only model output", "[provider][assembler]") {
+    CHECK_FALSE(is_output(TextDelta{""})); // an empty block start is not a first byte
+    CHECK_FALSE(is_output(ThinkingDelta{.block_start = true}));
+    CHECK_FALSE(is_output(ToolCallArgsDelta{"c1", ""}));
     CHECK(is_output(TextDelta{"x"}));
-    CHECK(is_output(ThinkingDelta{}));
+    CHECK(is_output(ThinkingDelta{.text = "t"}));
+    CHECK(is_output(ThinkingDelta{.signature = "s"}));
+    CHECK(is_output(ToolCallArgsDelta{"c1", "{"}));
     CHECK(is_output(ToolCallStart{}));
     CHECK_FALSE(is_output(UsageEvent{}));
     CHECK_FALSE(is_output(Stop{}));

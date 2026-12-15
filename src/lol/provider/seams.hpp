@@ -52,7 +52,9 @@ public:
     virtual ~Clock() = default;
 
     [[nodiscard]] virtual SystemTime now() const = 0;
-    virtual boost::asio::awaitable<void> sleep_for(std::chrono::milliseconds duration) = 0;
+    // False when the awaiting coroutine was cancelled before the time was up.
+    [[nodiscard]] virtual boost::asio::awaitable<bool>
+    sleep_for(std::chrono::milliseconds duration) = 0;
 };
 
 // system_clock for now(); a steady_timer on the awaiting coroutine's executor for sleeps, so a
@@ -61,7 +63,8 @@ class SystemClock final : public Clock {
 public:
     [[nodiscard]] SystemTime now() const override { return std::chrono::system_clock::now(); }
 
-    boost::asio::awaitable<void> sleep_for(std::chrono::milliseconds duration) override;
+    [[nodiscard]] boost::asio::awaitable<bool>
+    sleep_for(std::chrono::milliseconds duration) override;
 };
 
 // String key → string value, persisted (lol.db `kv` in production). Values that expire carry

@@ -54,6 +54,20 @@ bool can_fail_over(const Error& error) {
     return error.status == 401 || error.status == 402 || error.status == 403 || error.status == 404;
 }
 
+std::string redact(std::string text, std::string_view secret) {
+    constexpr std::string_view kMark = "[redacted]";
+    // Real keys are long; replacing a few characters would garble text and protect nothing.
+    constexpr std::size_t kMinSecret = 8;
+    if (secret.size() < kMinSecret) {
+        return text;
+    }
+    for (auto at = text.find(secret); at != std::string::npos;
+         at = text.find(secret, at + kMark.size())) {
+        text.replace(at, secret.size(), kMark);
+    }
+    return text;
+}
+
 std::string describe(const Error& error) {
     constexpr std::size_t kBodyCut = 300;
     std::string out = error.provider.empty() ? std::string{}

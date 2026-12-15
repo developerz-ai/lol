@@ -48,7 +48,8 @@ public:
     stream(const Request& request, EventSink& sink);
 
 private:
-    [[nodiscard]] bool learn(std::string_view body);
+    // Learns from a 400 to the encoding made with `tried`; true when a re-send may succeed.
+    [[nodiscard]] bool learn(std::string_view body, const Quirks& tried);
 
     std::string name_{};
     std::string profile_{};

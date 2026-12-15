@@ -7,6 +7,10 @@ namespace lol::provider {
 
 namespace {
 
+Error cancelled() {
+    return Error{.kind = ErrorKind::cancelled, .message = "cancelled while waiting to retry"};
+}
+
 constexpr double kPerMillion = 1'000'000.0;
 
 void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
@@ -15,11 +19,15 @@ void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
 
 } // namespace
 
-double cost_of(const Usage& usage, const Pricing& pricing) {
+std::optional<double> cost_of(const Usage& usage, const Pricing& pricing) {
+    if ((usage.cache_read > 0 && !pricing.cache_read) ||
+        (usage.cache_write > 0 && !pricing.cache_write)) {
+        return std::nullopt;
+    }
     return (static_cast<double>(usage.in) * pricing.in +
             static_cast<double>(usage.out) * pricing.out +
-            static_cast<double>(usage.cache_read) * pricing.cache_read +
-            static_cast<double>(usage.cache_write) * pricing.cache_write) /
+            static_cast<double>(usage.cache_read) * pricing.cache_read.value_or(0) +
+            static_cast<double>(usage.cache_write) * pricing.cache_write.value_or(0)) /
            kPerMillion;
 }
 
@@ -65,6 +73,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                                                                      EventSink& sink) {
     while (true) {
         std::optional<Error> last{};
+        std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
         std::optional<SystemTime> earliest_reset{};
 
         for (const auto& target : targets_) {
@@ -102,13 +111,23 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                     break;
                 }
                 const auto delay = retry_after(error.headers, now).value_or(kBackoff.at(attempt));
-                co_await deps_.clock.sleep_for(delay);
+                if (!co_await deps_.clock.sleep_for(delay)) {
+                    co_return std::unexpected(cancelled());
+                }
             }
-            if (!out_of_fuel && !can_fail_over(*last)) {
-                co_return std::unexpected(std::move(*last)); // e.g. a 400: elsewhere fails the same
+            if (!out_of_fuel) {
+                if (!can_fail_over(*last)) {
+                    co_return std::unexpected(std::move(*last)); // a 400: elsewhere fails the same
+                }
+                failed = last;
             }
         }
 
+        // Park only when every target is out of fuel: a target that failed otherwise has had
+        // its retries, and waiting for another's quota would retry it forever.
+        if (failed) {
+            co_return std::unexpected(std::move(*failed));
+        }
         if (!earliest_reset) {
             co_return std::unexpected(
                 last ? std::move(*last)
@@ -119,7 +138,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
         }
         const auto wait =
             std::chrono::ceil<std::chrono::milliseconds>(*earliest_reset - deps_.clock.now());
-        co_await deps_.clock.sleep_for(std::max(wait, std::chrono::milliseconds{0}));
+        if (!co_await deps_.clock.sleep_for(std::max(wait, std::chrono::milliseconds{0}))) {
+            co_return std::unexpected(cancelled());
+        }
     }
 }
 

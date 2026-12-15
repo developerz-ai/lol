@@ -7,7 +7,9 @@
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -35,7 +37,8 @@ namespace lol::provider::json {
     return s != nullptr ? std::string_view{*s} : std::string_view{};
 }
 
-// Integers, and doubles that hold an integer (some providers send `12.0`).
+// Integers, and doubles that hold an integer (some providers send `12.0`). Anything outside
+// the signed 64-bit range, fractional or non-finite is not an integer: nullopt.
 [[nodiscard]] inline std::optional<std::int64_t> int_at(const boost::json::object& o,
                                                         std::string_view key) {
     const auto* v = o.if_contains(key);
@@ -46,9 +49,17 @@ namespace lol::provider::json {
         return *i;
     }
     if (const auto* u = v->if_uint64()) {
+        if (*u > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return std::nullopt;
+        }
         return static_cast<std::int64_t>(*u);
     }
     if (const auto* d = v->if_double()) {
+        // 2^63 is exact as a double; the half-open range keeps the cast defined.
+        constexpr double kLimit = 9223372036854775808.0;
+        if (!std::isfinite(*d) || *d < -kLimit || *d >= kLimit || std::trunc(*d) != *d) {
+            return std::nullopt;
+        }
         return static_cast<std::int64_t>(*d);
     }
     return std::nullopt;

@@ -97,6 +97,12 @@ struct Message {
 [[nodiscard]] std::string_view to_string(Role role);
 [[nodiscard]] std::string_view to_string(StopReason reason);
 
+// Nesting a model may use in tool arguments, and what the store form adds around them
+// (message → parts → part → args): every message the assembler accepts can be stored and read
+// back through parse_message().
+inline constexpr std::size_t kMaxArgsDepth = 32;
+inline constexpr std::size_t kMaxMessageDepth = kMaxArgsDepth + 4;
+
 // Store form (`messages.content_json`, contracts § 11). Round-trips exactly.
 [[nodiscard]] boost::json::value to_json(const Message& message);
 
@@ -105,6 +111,9 @@ struct DecodeError {
 };
 
 [[nodiscard]] std::expected<Message, DecodeError> message_from_json(const boost::json::value& json);
+
+// Parses the store text with kMaxMessageDepth, then message_from_json().
+[[nodiscard]] std::expected<Message, DecodeError> parse_message(std::string_view text);
 
 // Convenience: all text parts concatenated.
 [[nodiscard]] std::string text_of(const Message& message);

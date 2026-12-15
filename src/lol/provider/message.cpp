@@ -2,6 +2,8 @@
 
 #include "lol/provider/json_util.hpp"
 
+#include <boost/json/parse.hpp>
+
 #include <array>
 #include <format>
 #include <utility>
@@ -153,6 +155,17 @@ std::expected<Message, DecodeError> message_from_json(const boost::json::value& 
         m.parts.push_back(std::move(*part));
     }
     return m;
+}
+
+std::expected<Message, DecodeError> parse_message(std::string_view text) {
+    boost::json::parse_options options{};
+    options.max_depth = kMaxMessageDepth;
+    boost::system::error_code ec{};
+    const auto json = boost::json::parse(text, ec, {}, options);
+    if (ec) {
+        return std::unexpected(DecodeError{"message is not JSON: " + ec.message()});
+    }
+    return message_from_json(json);
 }
 
 std::string text_of(const Message& message) {

@@ -6,6 +6,7 @@
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <utility>
 
@@ -91,11 +92,14 @@ Dialect pick_dialect(const Capabilities& caps, std::string_view model) {
 }
 
 std::string probe_cache_key(std::string_view name, std::string_view base_url) {
-    return std::format("probe:{}:{}", name, base_url);
+    return std::format("probe:{}:{}", name, endpoint_identity(base_url));
 }
 
 boost::asio::awaitable<std::expected<Capabilities, Error>>
 probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
+    if (auto safe = check_endpoint(endpoint); !safe) {
+        co_return std::unexpected(std::move(safe.error()));
+    }
     const auto key = probe_cache_key(endpoint.name, endpoint.base_url);
     if (const auto raw = cache.get(key)) {
         boost::system::error_code ec{};
@@ -111,8 +115,8 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
     auto headers = auth_headers(Dialect::anthropic, endpoint.key);
     std::ranges::move(auth_headers(Dialect::openai_chat, endpoint.key),
                       std::back_inserter(headers));
-    const auto root = api_root(endpoint.base_url);
-    auto list = co_await transport.request(http_get(root + "/models", headers));
+    auto list =
+        co_await transport.request(http_get(api_url(endpoint.base_url, "/models"), headers));
     if (!list) {
         co_return std::unexpected(transport_error(list.error(), endpoint));
     }
@@ -120,19 +124,30 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
         co_return std::unexpected(Error{.kind = ErrorKind::http,
                                         .status = static_cast<int>(list->status),
                                         .message = "the key was refused",
-                                        .body = std::move(list->body),
+                                        .body = redact(std::move(list->body), endpoint.key),
                                         .provider = endpoint.name});
     }
 
+    // No list endpoint (404/405) is an answer: assume Chat. Anything else non-2xx (429, 5xx)
+    // says nothing about the endpoint and must not be cached as if it did.
+    const bool listed = list->status >= 200 && list->status < 300;
+    if (!listed && list->status != 404 && list->status != 405) {
+        co_return std::unexpected(Error{.kind = ErrorKind::http,
+                                        .status = static_cast<int>(list->status),
+                                        .message = "the model list is unavailable",
+                                        .body = redact(std::move(list->body), endpoint.key),
+                                        .provider = endpoint.name});
+    }
     Capabilities caps{};
-    const auto shape = list->status == 200 ? model_list_shape(list->body) : ListShape::unknown;
+    bool conclusive = true;
+    const auto shape = listed ? model_list_shape(list->body) : ListShape::unknown;
     if (shape == ListShape::anthropic) {
         caps.anthropic = true;
     } else {
         caps.openai_chat = true;
         caps.openai_responses = host_of(endpoint.base_url) == "api.openai.com";
         // A router listing Claude models may also speak the Anthropic format: one token to see.
-        if (const auto claude = list->status == 200 ? first_claude_id(list->body) : std::string{};
+        if (const auto claude = listed ? first_claude_id(list->body) : std::string{};
             !claude.empty()) {
             const boost::json::object body{
                 {"model", claude},
@@ -140,18 +155,24 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
                 {"messages", boost::json::array{{{"role", "user"}, {"content", "hi"}}}}};
             auto h = auth_headers(Dialect::anthropic, endpoint.key);
             h.push_back({"content-type", "application/json"});
-            auto one =
-                co_await transport.request(net::Request{.method = net::Method::post,
-                                                        .url = root + "/messages",
-                                                        .headers = std::move(h),
-                                                        .body = boost::json::serialize(body)});
+            auto one = co_await transport.request(
+                net::Request{.method = net::Method::post,
+                             .url = api_url(endpoint.base_url, "/messages"),
+                             .headers = std::move(h),
+                             .body = boost::json::serialize(body)});
             if (!one) {
                 co_return std::unexpected(transport_error(one.error(), endpoint));
             }
             caps.anthropic = one->status >= 200 && one->status < 300;
+            // 400/401/403/404/405: the Messages API is refused. 429 or 5xx: no answer yet, so
+            // use the result for now and probe again next time.
+            constexpr std::array<unsigned, 6> kRefused{400, 401, 403, 404, 405, 422};
+            conclusive = caps.anthropic || std::ranges::contains(kRefused, one->status);
         }
     }
-    cache.put(key, boost::json::serialize(to_json(caps)));
+    if (conclusive) {
+        cache.put(key, boost::json::serialize(to_json(caps)));
+    }
     co_return caps;
 }
 

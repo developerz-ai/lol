@@ -46,4 +46,9 @@ struct Error {
 // "anthropic/claude-x: 429 rate limited" — one line for the user; the body is cut to 300 bytes.
 [[nodiscard]] std::string describe(const Error& error);
 
+// Replaces every occurrence of `secret` (8 characters or more) with "[redacted]". Bodies a provider
+// sends back may echo the key; every Error built from a response goes through this with the
+// endpoint's key before it leaves the provider layer.
+[[nodiscard]] std::string redact(std::string text, std::string_view secret);
+
 } // namespace lol::provider

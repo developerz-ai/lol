@@ -70,7 +70,7 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
         {"role": "developer", "content": [{"type": "input_text", "text": "context at 75 %"}]}
       ],
       "tools": [{"type": "function", "name": "read", "description": "Read a file",
-                 "parameters": {"type": "object"}}],
+                 "parameters": {"type": "object"}, "strict": false}],
       "reasoning": {"effort": "medium", "summary": "auto"},
       "prompt_cache_key": "session-1"
     })");

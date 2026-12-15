@@ -190,10 +190,10 @@ public:
 
     void advance(std::chrono::milliseconds d) { now_ += d; }
 
-    boost::asio::awaitable<void> sleep_for(std::chrono::milliseconds duration) override {
+    boost::asio::awaitable<bool> sleep_for(std::chrono::milliseconds duration) override {
         sleeps.push_back(duration);
         now_ += duration;
-        co_return;
+        co_return true;
     }
 
 private:

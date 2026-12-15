@@ -60,6 +60,56 @@ std::string api_root(std::string_view base_url) {
     return std::string{base_url} + "/v1";
 }
 
+std::string api_url(std::string_view base_url, std::string_view path) {
+    const auto cut = base_url.find_first_of("?#");
+    const auto query = cut == std::string_view::npos ? std::string_view{} : base_url.substr(cut);
+    std::string url = api_root(base_url.substr(0, cut)) + std::string{path};
+    if (query.starts_with('?')) {
+        url += query.substr(0, query.find('#'));
+    }
+    return url;
+}
+
+std::string endpoint_identity(std::string_view base_url) {
+    base_url = base_url.substr(0, base_url.find_first_of("?#"));
+    std::string_view scheme{};
+    if (const auto at = base_url.find("://"); at != std::string_view::npos) {
+        scheme = base_url.substr(0, at + 3);
+        base_url.remove_prefix(at + 3);
+    }
+    const auto slash = base_url.find('/');
+    auto authority = base_url.substr(0, slash);
+    if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
+        authority.remove_prefix(at + 1);
+    }
+    auto path = slash == std::string_view::npos ? std::string_view{} : base_url.substr(slash);
+    while (path.ends_with('/')) {
+        path.remove_suffix(1);
+    }
+    std::string out{scheme};
+    out += authority;
+    out += path;
+    return out;
+}
+
+std::expected<void, Error> check_endpoint(const Endpoint& endpoint) {
+    const std::string_view url = endpoint.base_url;
+    if (url.starts_with("https://")) {
+        return {};
+    }
+    const auto host = host_of(url);
+    const bool loopback = host == "localhost" || host == "::1" || host.starts_with("127.");
+    if (url.starts_with("http://") && loopback) {
+        return {};
+    }
+    return std::unexpected(
+        Error{.kind = ErrorKind::config,
+              .message = "provider \"" + endpoint.name +
+                         "\" must use https:// (plain http is only for a local model on "
+                         "localhost); the key is never sent in clear text",
+              .provider = endpoint.name});
+}
+
 std::vector<net::Header> auth_headers(Dialect dialect, std::string_view key) {
     if (dialect == Dialect::anthropic) {
         return {{"x-api-key", std::string{key}}, {"anthropic-version", "2023-06-01"}};

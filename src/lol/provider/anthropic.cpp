@@ -7,6 +7,7 @@
 #include "lol/provider/json_util.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <ranges>
 #include <utility>
 #include <vector>
@@ -148,7 +149,7 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
         body["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
     }
 
-    return detail::json_post(api_root(endpoint.base_url) + "/messages",
+    return detail::json_post(api_url(endpoint.base_url, "/messages"),
                              body,
                              auth_headers(Dialect::anthropic, endpoint.key));
 }
@@ -206,15 +207,19 @@ public:
             }
             if (const auto* d = json::object_at(*o, "delta")) {
                 if (const auto reason = json::string_at(*d, "stop_reason"); !reason.empty()) {
-                    out.on_event(Stop{map_stop(reason)});
+                    stop_ = map_stop(reason); // reported at message_stop: the body may end first
                 }
+            }
+        } else if (type == "message_stop") {
+            if (stop_) {
+                out.on_event(Stop{*stop_});
             }
         } else if (type == "error") {
             const auto* e = json::object_at(*o, "error");
             const auto kind = e != nullptr ? json::string_at(*e, "type") : std::string_view{};
             out.on_event(ProviderError{detail::status_for_error_type(kind), data});
         }
-        // ping, message_stop: nothing to map.
+        // ping: nothing to map.
     }
 
     void finish(EventSink& /*out*/) override {}
@@ -231,10 +236,12 @@ private:
             out.on_event(TextDelta{json::string_at(*block, "text")});
         } else if (kind == "thinking") {
             out.on_event(ThinkingDelta{.text = json::string_at(*block, "thinking"),
-                                       .signature = json::string_at(*block, "signature")});
+                                       .signature = json::string_at(*block, "signature"),
+                                       .block_start = true});
         } else if (kind == "redacted_thinking") {
-            out.on_event(
-                ThinkingDelta{.signature = json::string_at(*block, "data"), .redacted = true});
+            out.on_event(ThinkingDelta{.signature = json::string_at(*block, "data"),
+                                       .redacted = true,
+                                       .block_start = true});
         } else if (kind == "tool_use") {
             tools_.push_back({index, std::string{json::string_at(*block, "id")}});
             out.on_event(ToolCallStart{tools_.back().id, json::string_at(*block, "name")});
@@ -271,6 +278,7 @@ private:
     };
 
     std::vector<OpenTool> tools_{};
+    std::optional<StopReason> stop_{};
 };
 
 } // namespace
