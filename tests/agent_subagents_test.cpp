@@ -6,6 +6,7 @@
 #pragma GCC diagnostic ignored "-Wnull-dereference"
 #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 #endif
+#include "lol/agent/compact.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
 
@@ -264,6 +265,29 @@ TEST_CASE("task: overlapping file sets are refused at spawn", "[agent][subagents
     CHECK(out.result.is_error);
     CHECK(out.result.content == "files_owned src/net/** overlaps src/** held by worker:src; two "
                                 "agents never write one file");
+}
+
+TEST_CASE("task: after a staff change new members use the new prompt; the hive stays",
+          "[agent][subagents]") {
+    Hive_ h;
+    std::mutex mutex;
+    std::vector<std::string> systems;
+    h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        const std::scoped_lock lock(mutex);
+        systems.push_back(req.system);
+        return say("done");
+    });
+    Compactor compactor{h.provider, "new-m", "compact", 0};
+    with_hive(h, [&compactor](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> held, Compactor& next) -> asio::awaitable<CallOutcome> {
+            (void)co_await task(held, {{"role", "explore"}, {"prompt", "TASK=before"}});
+            held->use(next, "NEW SYSTEM");
+            co_return co_await task(held, {{"role", "explore"}, {"prompt", "TASK=after"}}, "t2");
+        }(std::move(hive), compactor);
+    });
+    REQUIRE(systems.size() == 2);
+    CHECK(systems[0].starts_with("SYSTEM"));
+    CHECK(systems[1].starts_with("NEW SYSTEM"));
 }
 
 TEST_CASE("task: the width cap holds", "[agent][subagents][concurrency]") {

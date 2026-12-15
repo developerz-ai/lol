@@ -1,4 +1,7 @@
 // A bare `lol -r`: the session picker on a terminal, the list without one.
+#include "lol/store/db.hpp"
+#include "lol/store/sessions.hpp"
+
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -46,6 +49,21 @@ void two_sessions(const LolWorld& world, const FixtureRepo& repo) {
         INFO(show(*ran));
         REQUIRE(ran->exit.code == 0);
     }
+}
+
+// The newest session's messages, as lol.db holds them.
+std::vector<lol::store::StoredMessage> stored_messages(const LolWorld& world) {
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto scopes = lol::store::sessions::scopes(*db);
+    REQUIRE(scopes.has_value());
+    REQUIRE(scopes->size() == 1);
+    const auto recent = lol::store::sessions::latest(*db, scopes->front());
+    REQUIRE(recent.has_value());
+    REQUIRE_FALSE(recent->empty());
+    auto messages = lol::store::messages::list(*db, recent->front().id);
+    REQUIRE(messages.has_value());
+    return std::move(*messages);
 }
 
 } // namespace
@@ -198,10 +216,18 @@ TEST_CASE("e2e: a line that joined an unanswered one is there after a resume", "
     REQUIRE(failed.has_value());
     INFO(show(*failed));
     CHECK(failed->exit.code == 1);
+    const auto unanswered = stored_messages(world);
+    REQUIRE(unanswered.size() == 1);
     const auto joined = world.run(repo->root(), {"-c", "-p", "JOINED-LINE go"});
     REQUIRE(joined.has_value());
     INFO(show(*joined));
     CHECK(joined->exit.code == 0);
+    // Its row was updated in place: a rewrite of the history would have created it again.
+    const auto answered = stored_messages(world);
+    REQUIRE(answered.size() == 2);
+    CHECK(answered[0].content_json.contains("JOINED-LINE"));
+    CHECK(answered[0].id == unanswered[0].id);
+    CHECK(answered[0].created_at == unanswered[0].created_at);
 
     const auto before = (*provider)->requests().size();
     const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
