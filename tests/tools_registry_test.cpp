@@ -242,7 +242,7 @@ TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
     boost::asio::io_context io;
     mcp::Manager manager(io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr);
     for (auto& t : mcp::gateway_tools(manager, Tier::main)) {
-        const bool added = registry.add(std::move(t));
+        const auto added = registry.add(std::move(t));
         REQUIRE(added);
     }
     const auto rows = contract_rows();

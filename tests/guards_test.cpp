@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <fstream>
 #include <string>
 #include <variant>
 
@@ -550,6 +551,7 @@ std::string home_path() {
 TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write", "[guards]") {
     const auto cmd = GENERATE(std::string(R"x(gh pr create --title t --body "out: $(bin/check)")x"),
                               std::string(R"x(gh pr edit 3 --body "x")x"),
+                              std::string(R"x(gh pr edit 3 --title "at $(pwd)")x"),
                               std::string(R"x(gh pr comment 3 --body "x")x"),
                               std::string(R"x(gh pr review 3 --comment -b "x")x"),
                               std::string(R"x(gh issue create --title t --body "$(cat log)")x"),
@@ -573,6 +575,10 @@ TEST_CASE("guards: the gh refusal names the exact pr_write action", "[guards]") 
 
 TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
     const auto cmd = GENERATE(std::string("gh pr view 3"),
+                              std::string("gh pr edit 3 --add-label bug --title 'fix: `x`'"),
+                              std::string("gh pr edit 3 --body-file tmp/lol/pr.md"),
+                              std::string("gh pr comment 3 --body-file tmp/lol/c.md"),
+                              std::string("gh pr review 3 --approve"),
                               std::string("gh pr list --state open"),
                               std::string("gh run view 7 --log-failed"),
                               std::string("gh issue create --title t --body-file tmp/lol/issue.md"),
@@ -614,4 +620,23 @@ TEST_CASE("guards: a commit message with a substitution or a home path is refuse
     const auto home = commit_plan("git commit -m 'see " + home_path() + "'", dir.path());
     CHECK(home.refusal.contains("home directory"));
     CHECK(commit_plan("git commit -m 'fix: plain words'", dir.path()).refusal.empty());
+    CHECK(commit_plan(R"x(git commit -am "${HOME}")x", dir.path()).refusal.contains("shell sub"));
+}
+
+TEST_CASE("guards: a commit message file is scanned like an inline message", "[guards]") {
+    lol::test::TempDir dir;
+    std::ofstream(dir.path() / "bad.txt") << "fix: x\n\nsee " << home_path() << "\n";
+    std::ofstream(dir.path() / "good.txt") << "fix: `x` and $(y)\n";
+    CHECK(commit_plan("git commit -F bad.txt", dir.path()).refusal.contains("line 3"));
+    CHECK(commit_plan("git commit --file=bad.txt", dir.path()).refusal.contains("line 3"));
+    CHECK(commit_plan("git commit -F good.txt", dir.path()).refusal.empty());
+}
+
+TEST_CASE("guards: literal code in a commit message and a path argument are fine", "[guards]") {
+    const auto cmd = GENERATE(std::string("git commit -m 'fix: `foo` reads ${HOME} and $(pwd)'"),
+                              std::string(R"x(git commit -m "fix: \`foo\` reads \${HOME}")x"),
+                              "git commit -F " + home_path() + "/repo/tmp/lol/msg.txt",
+                              "git commit -m 'fix: x' -- " + home_path() + "/repo/a.cpp");
+    CAPTURE(cmd);
+    CHECK(commit_plan(cmd, "/r").refusal.empty());
 }

@@ -90,12 +90,19 @@ std::size_t skip_heredoc_body(std::string_view text, std::size_t from, const Her
 
 // Splits a command line into simple commands (at ; & | && || newlines, $( ) and backticks), each
 // a list of words with quotes removed. Here-document bodies are data, never commands. Not a shell
-// parser: enough to see what a command runs.
-std::vector<Words> simple_commands(std::string_view text) {
+// parser: enough to see what a command runs. `expands`, when given, says per command whether the
+// shell would expand a `$(…)`, backticks or `${…}` in it (single quotes and backslashes keep them
+// literal).
+std::vector<Words> simple_commands(std::string_view text, std::vector<bool>* expands = nullptr) {
     std::vector<Words> out;
     Words words;
     std::string word;
     bool in_word = false;
+    bool expanding = false;
+    const auto expansion_at = [text](std::size_t i) {
+        const auto two = text.substr(i, 2);
+        return text[i] == '`' || two == "$(" || two == "${";
+    };
     auto end_word = [&] {
         if (in_word) {
             words.push_back(std::exchange(word, {}));
@@ -106,7 +113,11 @@ std::vector<Words> simple_commands(std::string_view text) {
         end_word();
         if (!words.empty()) {
             out.push_back(std::exchange(words, {}));
+            if (expands != nullptr) {
+                expands->push_back(expanding);
+            }
         }
+        expanding = false;
     };
     char quote = 0;
     std::vector<Heredoc> pending; // opened on this line, their bodies start after the newline
@@ -126,10 +137,12 @@ std::vector<Words> simple_commands(std::string_view text) {
             } else if (c == '\\' && i + 1 < text.size()) {
                 word.push_back(text[++i]);
             } else {
+                expanding = expanding || expansion_at(i);
                 word.push_back(c);
             }
             continue;
         }
+        expanding = expanding || expansion_at(i);
         switch (c) {
         case '\'':
         case '"':
@@ -491,7 +504,7 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
 // GitHub text written through a shell: `gh pr create --body "…$(…)…"` expands substitutions and
 // variables inside double quotes, so command output (local paths, env values) lands in a public
 // PR. pr_write takes the text as a tool argument, which no shell ever sees, and scans it first.
-std::optional<Redirect> check_gh(const Words& w) {
+std::optional<Redirect> check_gh(const Words& w, bool expands) {
     const auto i = command_index(w);
     if (i + 2 >= w.size() || basename(w[i]) != "gh") {
         return std::nullopt;
@@ -504,22 +517,32 @@ std::optional<Redirect> check_gh(const Words& w) {
             return a == flag || a.starts_with(std::string(flag) + "=");
         });
     };
-    if (noun == "pr" && (verb == "create" || verb == "edit")) {
-        return Redirect{std::format(
-            "not run: `gh pr {}` puts shell-expanded text into a public PR. Use pr_write "
-            "{{action: \"create\", title, body}}: the text is a tool argument no shell touches, "
-            "and lol checks it for secrets and local paths before posting.",
-            verb)};
+    if (noun == "pr" && verb == "create") {
+        return Redirect{std::string(
+            "not run: `gh pr create` puts shell-expanded text into a public PR. Use pr_write "
+            "{action: \"create\", title, body}: the text is a tool argument no shell touches, "
+            "and lol checks it for secrets and local paths before posting.")};
     }
-    if (noun == "pr" && (verb == "comment" || verb == "review")) {
+    const bool inline_body = has("--body") || has("-b");
+    const bool from_file = has("--body-file") || has("-F");
+    // Labels, reviewers, a literal title: no tool does these, and no output can leak through them.
+    if (noun == "pr" && verb == "edit" && (inline_body || expands)) {
+        return Redirect{std::string(
+            "not run: `gh pr edit` with inline text expands `$(…)`, backticks and variables into a "
+            "public PR. Write the body with the write tool (under tmp/lol/), then run `gh pr edit "
+            "… "
+            "--body-file <that file>`; give a title in single quotes.")};
+    }
+    if (noun == "pr" &&
+        ((verb == "comment" && !from_file) || (verb == "review" && (inline_body || expands)))) {
         return Redirect{std::format(
             "not run: `gh pr {}` puts shell-expanded text into a public PR. Answer review threads "
             "with pr_write {{action: \"reply\", replies: [{{thread_id, body}}]}}: no shell touches "
-            "the text, and lol checks it before posting.",
+            "the text, and lol checks it before posting. For text outside a thread, write it with "
+            "the write tool (under tmp/lol/) and pass `--body-file <that file>`.",
             verb)};
     }
-    if (noun == "issue" && (verb == "create" || verb == "comment") && !has("--body-file") &&
-        !has("-F")) {
+    if (noun == "issue" && (verb == "create" || verb == "comment") && !from_file) {
         return Redirect{std::format(
             "not run: `gh issue {}` with inline text expands `$(…)`, backticks and variables into "
             "a public issue. Write the text with the write tool (under tmp/lol/), then run `gh "
@@ -543,8 +566,10 @@ std::optional<Redirect> check_gh(const Words& w) {
 }
 
 Verdict inspect_one(std::string_view command, const Where& where, int depth) {
-    const auto commands = simple_commands(command);
-    for (const auto& w : commands) {
+    std::vector<bool> expands;
+    const auto commands = simple_commands(command, &expands);
+    for (std::size_t at = 0; at < commands.size(); ++at) {
+        const auto& w = commands[at];
         const auto i = command_index(w);
         if (depth < 3 && i + 2 < w.size()) {
             const auto shell = basename(w[i]);
@@ -554,7 +579,7 @@ Verdict inspect_one(std::string_view command, const Where& where, int depth) {
                 }
             }
         }
-        if (auto r = check_gh(w)) {
+        if (auto r = check_gh(w, expands[at])) {
             return *r;
         }
         const auto g = git_call(w, where.cwd);
@@ -1032,12 +1057,61 @@ CommitScope commit_scope(std::string_view command) {
     return scope;
 }
 
+namespace {
+
+// The message a commit would record: its -m texts and the file -F names (an unreadable one adds
+// nothing: git reports it). Paths and other arguments are not public text.
+std::string commit_message(const GitCall& g) {
+    std::string out;
+    const auto add = [&](char option, std::string_view value) {
+        if (option == 'm') {
+            out += value;
+            out += '\n';
+        } else if (value != "-") {
+            const std::filesystem::path p(value);
+            if (const auto text = tools::read_file(p.is_absolute() ? p : g.dir / p)) {
+                out += *text;
+                out += '\n';
+            }
+        }
+    };
+    for (std::size_t i = 0; i < g.args.size(); ++i) {
+        const std::string_view a = g.args[i];
+        if (a == "--") {
+            break; // paths from here on
+        }
+        const bool more = i + 1 < g.args.size();
+        if (a.starts_with("--message=")) {
+            add('m', a.substr(10));
+        } else if (a.starts_with("--file=")) {
+            add('F', a.substr(7));
+        } else if ((a == "--message" || a == "--file") && more) {
+            add(a == "--message" ? 'm' : 'F', g.args[++i]);
+        } else if (a.starts_with('-') && !a.starts_with("--")) {
+            // A cluster (-am, -m<text>): the first option that takes a value ends it.
+            const auto k = a.find_first_of("mFCctuS", 1);
+            if (k == std::string_view::npos || (a[k] != 'm' && a[k] != 'F')) {
+                continue;
+            }
+            if (k + 1 < a.size()) {
+                add(a[k], a.substr(k + 1));
+            } else if (more) {
+                add(a[k], g.args[++i]);
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd) {
     static constexpr std::string_view kWhy =
         "not run: `git commit` must run alone in its bash call (after `cd <dir> &&` at most), so "
         "lol can check exactly what it commits for secrets.";
     CommitPlan plan;
-    const auto commands = simple_commands(command);
+    std::vector<bool> expands;
+    const auto commands = simple_commands(command, &expands);
     std::vector<std::size_t> commits;
     bool hidden = false;
     for (std::size_t k = 0; k < commands.size(); ++k) {
@@ -1109,12 +1183,7 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     plan.dir = g->dir;
     // The message is public text: a substitution in it pastes command output (local paths, env
     // values) into the history, and lol only sees the literal words before the shell runs.
-    std::string words;
-    for (const auto& a : g->args) {
-        words += a;
-        words += ' ';
-    }
-    if (words.contains("$(") || words.contains('`') || words.contains("${")) {
+    if (expands[at]) {
         plan.refusal = std::string(
             "not run: this commit has a shell substitution (`$(…)`, backticks or `${…}`), which "
             "pastes command output into a public commit message. Write the message literally in "
@@ -1122,7 +1191,7 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
             "run `git commit -F <file>`.");
         return plan;
     }
-    if (auto bad = scan_public_text(words)) {
+    if (auto bad = scan_public_text(commit_message(*g))) {
         plan.refusal = std::format("not run: the commit message is public text; {}", *bad);
         return plan;
     }
