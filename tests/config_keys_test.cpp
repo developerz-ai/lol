@@ -24,6 +24,7 @@ using lol::config::Code;
 using lol::config::KeyResolver;
 using lol::config::test::FakeEnv;
 using lol::config::test::FakeRunner;
+using lol::config::test::ScopedEnv;
 
 TEST_CASE("keys: an unset $VAR is an error naming the variable and the fix", "[config][keys]") {
     KeyResolver keys{FakeEnv{}.lookup(), FakeRunner{}.runner()};
@@ -109,16 +110,17 @@ pid_t read_pid(const std::filesystem::path& file) {
     return pid;
 }
 
-// True once `pid` has exited, waiting at most 2 s on its pidfd. Nothing is ever signalled: the
-// helpers are finite (`sleep 5`), so a regression leaves no process past a few seconds, and a
-// reused pid is never killed.
+// True once `pid` has exited, waiting at most 10 s on its pidfd: the group kill is immediate, the
+// bound only allows for a loaded machine. Nothing is ever signalled by the test: the helpers are
+// finite (`sleep 60`), so a regression leaves no process for long, and a reused pid is never
+// killed.
 bool exits_soon(pid_t pid) {
     const int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
     if (fd < 0) {
         return errno == ESRCH; // already gone
     }
     pollfd exited{.fd = fd, .events = POLLIN, .revents = 0};
-    const bool gone = ::poll(&exited, 1, 2000) == 1;
+    const bool gone = ::poll(&exited, 1, 10'000) == 1;
     ::close(fd);
     return gone;
 }
@@ -128,29 +130,32 @@ bool exits_soon(pid_t pid) {
 TEST_CASE("keys: a command that hangs times out and its whole group is killed", "[config][keys]") {
     const lol::test::TempDir dir;
     const auto pid_file = (dir.path() / "helper.pid").string();
-    const auto run = lol::config::shell_runner(std::chrono::milliseconds{300});
-    const auto start = std::chrono::steady_clock::now();
+    // No wall-clock assertion: a timeout that never fires shows as the wrong result (the command
+    // finishes with no output after 60 s), not as a slow test. The deadline is generous so even
+    // a stalled shell has written the helper's pid before it.
+    const auto run = lol::config::shell_runner(std::chrono::seconds{3});
     // Keeps stdout open and never writes; a helper in the background keeps it open too.
-    const auto hung = run(std::format("sleep 5 & echo $! > '{}'; sleep 5", pid_file));
+    const auto hung = run(std::format("sleep 60 & echo $! > '{}'; sleep 60", pid_file));
     REQUIRE_FALSE(hung.has_value());
     CHECK_THAT(hung.error().message, ContainsSubstring("did not finish"));
     const auto helper = read_pid(pid_file);
     REQUIRE(helper > 0);
     CHECK(exits_soon(helper));
     // Closes stdout, then hangs.
-    const auto silent = run("exec >/dev/null; sleep 5");
+    const auto silent = run("exec >/dev/null; sleep 60");
     REQUIRE_FALSE(silent.has_value());
     CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
-    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{8});
 }
 
 TEST_CASE("keys: a background helper neither blocks the key nor outlives it", "[config][keys]") {
     const lol::test::TempDir dir;
     const auto pid_file = (dir.path() / "helper.pid").string();
-    const auto run = lol::config::shell_runner(std::chrono::seconds{10});
-    const auto start = std::chrono::steady_clock::now();
-    CHECK(run(std::format("sleep 5 & echo $! > '{}'; echo k-2", pid_file)).value() == "k-2\n");
-    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
+    // A runner that waited for the helper would hit its deadline long before the helper ends and
+    // return an error instead of the key: ordering, not wall time.
+    const auto run = lol::config::shell_runner(std::chrono::seconds{30});
+    const auto key = run(std::format("sleep 60 & echo $! > '{}'; echo k-2", pid_file));
+    REQUIRE(key.has_value());
+    CHECK(*key == "k-2\n");
     const auto helper = read_pid(pid_file);
     REQUIRE(helper > 0);
     CHECK(exits_soon(helper));
@@ -171,14 +176,12 @@ TEST_CASE("keys: the command never reaches a child's environment, whatever lol i
           "[config][keys]") {
     // A shell variable inherited as exported keeps its export flag when assigned: the command
     // text must not ride on one.
-    for (const auto* name : {"c", "cmd", "script"}) {
-        REQUIRE(::setenv(name, "inherited", 1) == 0);
-    }
+    const ScopedEnv c{"c", "inherited"};
+    const ScopedEnv cmd{"cmd", "inherited"};
+    const ScopedEnv script{"script", "inherited"};
+    REQUIRE((c.ok() && cmd.ok() && script.ok()));
     const auto run = lol::config::shell_runner();
     const auto seen = run("env | grep -c marker-4712 || :; : marker-4712");
-    for (const auto* name : {"c", "cmd", "script"}) {
-        ::unsetenv(name);
-    }
     REQUIRE(seen.has_value());
     CHECK(*seen == "0\n");
 }

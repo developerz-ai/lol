@@ -1,16 +1,18 @@
 #pragma once
 
-// Test doubles for src/lol/config: an in-memory environment and a scripted `!command` runner.
-// A temp HOME is tests/support/temp_dir.hpp.
+// Test doubles for src/lol/config: an in-memory environment, a scripted `!command` runner, and a
+// scoped change to the real process environment. A temp HOME is tests/support/temp_dir.hpp.
 
 #include "lol/config/env.hpp"
 #include "lol/config/error.hpp"
 #include "lol/config/keys.hpp"
 
 #include <atomic>
+#include <cstdlib>
 #include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace lol::config::test {
@@ -68,6 +70,40 @@ private:
     };
 
     std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+// Sets a variable in the real process environment, for code that hands `environ` to a child
+// (the shell runner); restores the previous value, or unsets it, on scope exit. Only for a test
+// that has started no thread: setenv/getenv race otherwise, which is what clang-tidy's
+// concurrency-mt-unsafe warns about, and why the calls are confined here.
+class ScopedEnv {
+public:
+    ScopedEnv(std::string name, const std::string& value) : name_{std::move(name)} {
+        if (const char* old = std::getenv(name_.c_str())) { // NOLINT(concurrency-mt-unsafe)
+            old_ = old;
+        }
+        ok_ = ::setenv(name_.c_str(), value.c_str(), 1) == 0; // NOLINT(concurrency-mt-unsafe)
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ScopedEnv(ScopedEnv&&) = delete;
+    ScopedEnv& operator=(ScopedEnv&&) = delete;
+
+    ~ScopedEnv() {
+        if (old_) {
+            ::setenv(name_.c_str(), old_->c_str(), 1); // NOLINT(concurrency-mt-unsafe)
+        } else {
+            ::unsetenv(name_.c_str()); // NOLINT(concurrency-mt-unsafe)
+        }
+    }
+
+    [[nodiscard]] bool ok() const { return ok_; }
+
+private:
+    std::string name_;
+    std::optional<std::string> old_;
+    bool ok_ = false;
 };
 
 } // namespace lol::config::test

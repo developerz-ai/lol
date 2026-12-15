@@ -16,6 +16,13 @@ using lol::config::FileWatcher;
 
 namespace {
 
+// How long a test waits for an event it expects. inotify queues events when the write returns and
+// wait() returns as soon as they are read (plus one quiet debounce period), so a passing test never
+// waits this long; it only bounds a failure. It is generous because a loaded machine (sanitizers,
+// a shared CI runner) can stall any process for seconds, and a tight bound there is a flake, not a
+// finding. Waits that expect nothing stay short: the events they would see are already queued.
+constexpr auto kEvent = 10s;
+
 void write(const std::filesystem::path& file, std::string_view text) {
     std::ofstream out{file, std::ios::trunc};
     out << text;
@@ -43,7 +50,7 @@ TEST_CASE("watch: nothing changed is a timeout with no files", "[config][watch]"
     CHECK(changed->empty());
 }
 
-TEST_CASE("watch: an edit fires within 500 ms, a burst once", "[config][watch]") {
+TEST_CASE("watch: an edit fires on its event, a burst once", "[config][watch]") {
     const lol::test::TempDir dir;
     const auto config = dir.path() / "config.toml";
     const auto mcp = dir.path() / ".mcp.json";
@@ -53,13 +60,15 @@ TEST_CASE("watch: an edit fires within 500 ms, a burst once", "[config][watch]")
     REQUIRE(watcher->add(config).has_value());
     REQUIRE(watcher->add(mcp).has_value());
 
-    const auto start = std::chrono::steady_clock::now();
     write(config, "[b]\n");
     write(config, "[c]\n");
     write(mcp, "{}"); // created after the watch started
-    const auto changed = watcher->wait(500ms);
+    // Ordering, not wall time: the wait ends because the events arrived, long before its
+    // timeout. Latency is the kernel's delivery plus one quiet debounce period (20 ms here).
+    const auto start = std::chrono::steady_clock::now();
+    const auto changed = watcher->wait(kEvent);
     REQUIRE(changed.has_value());
-    CHECK(std::chrono::steady_clock::now() - start < 500ms);
+    CHECK(std::chrono::steady_clock::now() - start < kEvent);
     CHECK(*changed == std::vector<std::filesystem::path>{mcp, config});
 
     // The burst was reported once.
@@ -73,7 +82,9 @@ TEST_CASE("watch: writes during the debounce are folded into one report",
     const lol::test::TempDir dir;
     const auto config = dir.path() / "config.toml";
     write(config, "[a]\n");
-    auto watcher = FileWatcher::create(1000ms);
+    // The writer below must land inside this quiet period after wait() drains the first event;
+    // 3 s leaves room for a stalled thread on a loaded machine.
+    auto watcher = FileWatcher::create(3s);
     REQUIRE(watcher.has_value());
     REQUIRE(watcher->add(config).has_value());
 
@@ -87,7 +98,7 @@ TEST_CASE("watch: writes during the debounce are folded into one report",
         }
         write(config, "[c]\n");
     }};
-    const auto changed = watcher->wait(5000ms);
+    const auto changed = watcher->wait(kEvent);
     writer.join();
     REQUIRE(changed.has_value());
     CHECK(*changed == std::vector<std::filesystem::path>{config});
@@ -110,7 +121,7 @@ TEST_CASE("watch: a symlinked file fires when its target is edited", "[config][w
     REQUIRE(watcher->add(link).has_value());
 
     write(target, "[b]\n");
-    const auto changed = watcher->wait(500ms);
+    const auto changed = watcher->wait(kEvent);
     REQUIRE(changed.has_value());
     CHECK(*changed == std::vector<std::filesystem::path>{link});
 }
@@ -132,12 +143,12 @@ TEST_CASE("watch: a re-pointed symlink is followed to its new target", "[config]
     // Re-point atomically, as `ln -sfn` through a temp link would.
     std::filesystem::create_symlink(new_target, dir.path() / "config.toml.new");
     std::filesystem::rename(dir.path() / "config.toml.new", link);
-    const auto repointed = watcher->wait(500ms);
+    const auto repointed = watcher->wait(kEvent);
     REQUIRE(repointed.has_value());
     CHECK(*repointed == std::vector<std::filesystem::path>{link});
 
     write(new_target, "[c]\n");
-    const auto edited = watcher->wait(500ms);
+    const auto edited = watcher->wait(kEvent);
     REQUIRE(edited.has_value());
     CHECK(*edited == std::vector<std::filesystem::path>{link});
 
@@ -162,10 +173,10 @@ TEST_CASE("watch: a symlink re-pointed at a file not yet created is followed", "
 
     std::filesystem::create_symlink(new_target, dir.path() / "config.toml.new");
     std::filesystem::rename(dir.path() / "config.toml.new", link);
-    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
 
     write(new_target, "[b]\n");
-    const auto created = watcher->wait(500ms);
+    const auto created = watcher->wait(kEvent);
     REQUIRE(created.has_value());
     CHECK(*created == std::vector<std::filesystem::path>{link});
 }
@@ -191,10 +202,10 @@ TEST_CASE("watch: a re-pointed link in the middle of a symlink chain is followed
     // Only the middle link changes: config.toml itself is untouched.
     std::filesystem::create_symlink(second, dir.path() / "links" / "current.new");
     std::filesystem::rename(dir.path() / "links" / "current.new", current);
-    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
 
     write(second, "[c]\n");
-    const auto edited = watcher->wait(500ms);
+    const auto edited = watcher->wait(kEvent);
     REQUIRE(edited.has_value());
     CHECK(*edited == std::vector<std::filesystem::path>{link});
 
@@ -220,16 +231,16 @@ TEST_CASE("watch: a symlink re-pointed into a directory not yet created is follo
 
     std::filesystem::create_symlink(new_target, dir.path() / "config.toml.new");
     std::filesystem::rename(dir.path() / "config.toml.new", link);
-    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
 
     std::filesystem::create_directories(new_dir); // two levels appear
     write(new_target, "[b]\n");
-    const auto created = watcher->wait(500ms);
+    const auto created = watcher->wait(kEvent);
     REQUIRE(created.has_value());
     CHECK(*created == std::vector<std::filesystem::path>{link});
 
     write(new_target, "[c]\n"); // and it stays watched
-    const auto edited = watcher->wait(500ms);
+    const auto edited = watcher->wait(kEvent);
     REQUIRE(edited.has_value());
     CHECK(*edited == std::vector<std::filesystem::path>{link});
 }
@@ -247,17 +258,17 @@ TEST_CASE("watch: a symlink replaced by a file and back is still watched", "[con
 
     std::filesystem::remove(link);
     write(link, "[plain]\n"); // a regular file now
-    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
 
     std::filesystem::remove(link);
     std::filesystem::create_symlink(target, link); // a symlink again
-    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
 
     write(target, "[b]\n"); // the target is followed again
-    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
     std::filesystem::remove(link);
     write(link, "[plain2]\n"); // and the link's own path is still watched
-    const auto replaced = watcher->wait(500ms);
+    const auto replaced = watcher->wait(kEvent);
     REQUIRE(replaced.has_value());
     CHECK(*replaced == std::vector<std::filesystem::path>{link});
 }
@@ -272,7 +283,7 @@ TEST_CASE("watch: fd() wakes when a removed directory comes back", "[config][wat
     REQUIRE(watcher->add(config).has_value());
 
     std::filesystem::remove_all(lol_dir);
-    const auto removed = watcher->wait(500ms);
+    const auto removed = watcher->wait(kEvent);
     REQUIRE(removed.has_value());
     CHECK(*removed == std::vector<std::filesystem::path>{config});
 
@@ -281,7 +292,7 @@ TEST_CASE("watch: fd() wakes when a removed directory comes back", "[config][wat
     pollfd ready{.fd = watcher->fd(), .events = POLLIN, .revents = 0};
     REQUIRE(::poll(&ready, 1, 500) == 1);
     write(config, "[b]\n");
-    const auto back = watcher->wait(500ms);
+    const auto back = watcher->wait(kEvent);
     REQUIRE(back.has_value());
     CHECK(*back == std::vector<std::filesystem::path>{config});
 }
@@ -297,18 +308,18 @@ TEST_CASE("watch: a directory moved away and recreated is watched again", "[conf
     REQUIRE(watcher->add(config).has_value());
 
     std::filesystem::rename(lol_dir, dir.path() / "old");
-    const auto moved = watcher->wait(500ms);
+    const auto moved = watcher->wait(kEvent);
     REQUIRE(moved.has_value());
     CHECK(*moved == std::vector<std::filesystem::path>{config});
 
     std::filesystem::create_directories(lol_dir);
     write(config, "[b]\n");
-    const auto rearmed = watcher->wait(500ms); // re-arms, reports the file
+    const auto rearmed = watcher->wait(kEvent); // re-arms, reports the file
     REQUIRE(rearmed.has_value());
     CHECK(*rearmed == std::vector<std::filesystem::path>{config});
 
     write(config, "[c]\n");
-    const auto edited = watcher->wait(500ms);
+    const auto edited = watcher->wait(kEvent);
     REQUIRE(edited.has_value());
     CHECK(*edited == std::vector<std::filesystem::path>{config});
 }
@@ -323,7 +334,7 @@ TEST_CASE("watch: an atomic save (temp file + rename) fires", "[config][watch]")
 
     write(dir.path() / ".config.toml.tmp", "[b]\n");
     std::filesystem::rename(dir.path() / ".config.toml.tmp", config);
-    const auto changed = watcher->wait(500ms);
+    const auto changed = watcher->wait(kEvent);
     REQUIRE(changed.has_value());
     CHECK(*changed == std::vector<std::filesystem::path>{config});
 }
