@@ -15,6 +15,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <thread>
 
 #ifndef LOL_E2E_FAKE_MCP
@@ -134,7 +135,14 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(lol->write("\x1b"));
     std::this_thread::sleep_for(300ms);
     REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    // This test is the subreaper: orphaned grandchildren come here, and until they are reaped
+    // their zombies still count as group members, so reap while lol shuts down (as init would).
+    std::optional<Exit> exit;
+    for (auto end = std::chrono::steady_clock::now() + 10s;
+         !exit && std::chrono::steady_clock::now() < end;) {
+        exit = lol->wait(100ms);
+        reaper.reap_orphans(lol->pid());
+    }
     INFO("lol.log:\n" << read_log(world));
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
