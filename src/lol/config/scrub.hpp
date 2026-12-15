@@ -11,10 +11,15 @@ namespace lol::config {
 
 inline constexpr std::string_view kRedacted = "«redacted»";
 
-// Replaces secrets with «redacted»: every configured key value (exact, anywhere) and common key
-// shapes (`sk-…`, `sk-ant-…`, `mar_live_…`, `ghp_…`/`gho_…`/`ghu_…`/`ghs_…`/`ghr_…`,
-// `github_pat_…`, PEM private key blocks). One Aho–Corasick pass over the text for all of them:
-// O(text) whatever the number of keys (16 § Key scrubber). Logs, lol.db writes, display and
+// Configured values shorter than this are not treated as secrets: no real API key is that short,
+// and a short value ("x", a placeholder) would redact every occurrence of it in all output.
+inline constexpr std::size_t kMinSecretLength = 8;
+
+// Replaces secrets with «redacted»: every configured key value of kMinSecretLength or more
+// (exact, anywhere) and common key shapes (`sk-…`, `sk-ant-…`, `mar_live_…`,
+// `ghp_…`/`gho_…`/`ghu_…`/`ghs_…`/`ghr_…`, `github_pat_…`, PEM private key blocks). One
+// Aho–Corasick pass over the text for all of them: O(text) whatever the number of keys (16 § Key
+// scrubber). Logs, lol.db writes, display and
 // `--json` all pass through it. Immutable after construction, so one instance is shared by threads.
 class Scrubber {
 public:

@@ -46,7 +46,8 @@ private:
     using Changed = std::set<std::filesystem::path>;
 
     struct Dir {
-        std::filesystem::path path;
+        std::filesystem::path path;              // the first path watched; re-armed by it
+        std::set<std::filesystem::path> aliases; // every path it was watched under
         std::map<std::string, std::set<std::filesystem::path>> names; // name → paths to report
     };
 

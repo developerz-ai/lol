@@ -243,7 +243,7 @@ TEST_CASE("watch: a symlink re-pointed into a directory not yet created is follo
     // only if the watcher moved its ancestor watch down to the first.
     std::filesystem::create_directory(new_dir.parent_path());
     REQUIRE(wakes(*watcher));
-    REQUIRE(watcher->wait(0ms).value().empty()); // still pending, nothing to report
+    REQUIRE(watcher->wait(0ms).has_value()); // drains it; the target is still unreachable
     std::filesystem::create_directory(new_dir);
     REQUIRE(wakes(*watcher));
     write(new_target, "[b]\n");
@@ -285,6 +285,59 @@ TEST_CASE("watch: a re-pointed directory link on the way to the target is follow
     CHECK(*edited == std::vector<std::filesystem::path>{link});
 
     write(releases / "a" / "config.toml", "[d]\n"); // no longer the config
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+}
+
+TEST_CASE("watch: a missing directory before .. in a link target is watched", "[config][watch]") {
+    // The kernel cannot pass a missing directory, even to leave it with `..`: the config becomes
+    // readable only when that directory is created, so its creation alone must be reported.
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir.path() / "staging");
+    std::filesystem::create_directories(dir.path() / "live");
+    write(dir.path() / "real.toml", "[a]\n");
+    write(dir.path() / "live" / "config.toml", "[b]\n");
+    const auto shallow = dir.path() / "config.toml";
+    const auto deep = dir.path() / "deep.toml";
+    std::filesystem::create_symlink("missing/../real.toml", shallow);
+    std::filesystem::create_symlink("staging/missing/../../live/config.toml", deep);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(shallow).has_value());
+    REQUIRE(watcher->add(deep).has_value());
+
+    std::filesystem::create_directory(dir.path() / "missing");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{shallow});
+    std::filesystem::create_directory(dir.path() / "staging" / "missing");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{deep});
+
+    write(dir.path() / "live" / "config.toml", "[c]\n"); // reachable now, so watched
+    const auto edited = watcher->wait(kEvent);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{deep});
+}
+
+TEST_CASE("watch: a directory link in the watched path replaced by a real directory",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir.path() / "a");
+    write(dir.path() / "a" / "config.toml", "[a]\n");
+    const auto current = dir.path() / "current";
+    std::filesystem::create_directory_symlink(dir.path() / "a", current);
+    const auto config = current / "config.toml"; // the path given goes through the link
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::remove(current);
+    std::filesystem::create_directory(current);
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    write(config, "[b]\n"); // the file in the real directory is watched now
+    const auto created = watcher->wait(kEvent);
+    REQUIRE(created.has_value());
+    CHECK(*created == std::vector<std::filesystem::path>{config});
+    write(dir.path() / "a" / "config.toml", "[c]\n"); // the old target is not
     const auto unrelated = watcher->wait(100ms);
     REQUIRE(unrelated.has_value());
     CHECK(unrelated->empty());

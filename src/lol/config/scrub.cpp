@@ -64,7 +64,7 @@ using Edge = std::pair<unsigned char, std::uint32_t>;
 Scrubber::Scrubber(std::span<const std::string> secrets) {
     nodes_.emplace_back();
     for (const auto& secret : secrets) {
-        if (!secret.empty()) {
+        if (secret.size() >= kMinSecretLength) {
             add(secret,
                 Pattern{
                     .length = secret.size(), .kind = Kind::literal, .min_tail = 0, .mixed = false});

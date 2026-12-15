@@ -79,7 +79,10 @@ FileWatcher::watch(const fs::path& dir, const std::string& name, const fs::path&
         return std::unexpected(io_error(std::format("cannot watch {}", dir.string()), errno));
     }
     auto& entry = dirs_[wd]; // the kernel returns the same wd for the same directory
-    entry.path = dir;
+    if (entry.path.empty()) {
+        entry.path = dir; // re-armed by this path if it goes away
+    }
+    entry.aliases.insert(dir); // one directory can be reached by a link and by its real path
     entry.names[name].insert(report_as);
     return {};
 }
@@ -91,7 +94,9 @@ constexpr int kMaxLinkDepth = 40;
 
 // Follows a path the way the kernel does, one component at a time, and records every symlink it
 // crosses, in a directory component (`current/config.toml` with `current` a link) or as the final
-// entry, as a real directory plus a name, so each one can be watched. Gives up after
+// entry, as a real directory plus a name, so each one can be watched. A directory component that
+// does not exist blocks the walk as it blocks the kernel (`missing/../config.toml` cannot be
+// opened): the walk ends there, at the name whose creation changes the answer. Gives up after
 // kMaxLinkDepth links: a loop.
 class Resolver {
 public:
@@ -103,7 +108,7 @@ public:
     std::optional<fs::path> full(const fs::path& path) {
         auto at = entry(path);
         std::error_code ec;
-        while (at && fs::is_symlink(*at, ec)) {
+        while (at && !blocked_ && fs::is_symlink(*at, ec)) {
             at = follow(*at);
         }
         return at;
@@ -129,10 +134,13 @@ private:
             auto next = real / parts[i];
             if (i + 1 < parts.size() && fs::is_symlink(next, ec)) {
                 auto followed = follow(next);
-                if (!followed) {
-                    return std::nullopt;
+                if (!followed || blocked_) {
+                    return followed;
                 }
                 next = std::move(*followed);
+            } else if (i + 1 < parts.size() && !fs::is_directory(next, ec)) {
+                blocked_ = true; // the walk cannot pass a missing directory
+                return next;
             }
             real = std::move(next);
         }
@@ -155,11 +163,13 @@ private:
 
     std::vector<fs::path> crossed_;
     int budget_ = kMaxLinkDepth;
+    bool blocked_ = false;
 };
 
 // The entries `file` resolves through, not counting itself: each symlink crossed on the way (in
-// any component) and the final path, which may not exist yet. Each hop is a name in a real
-// directory that can be watched. Empty when nothing on the way is a symlink.
+// any component) and the final path, which may not exist yet, or the first missing directory that
+// blocks the walk. Each hop is a name in a real directory that can be watched. Empty when nothing
+// on the way is a symlink.
 std::vector<fs::path> link_chain(const fs::path& file) {
     Resolver resolver;
     const auto end = resolver.full(file);
@@ -208,6 +218,12 @@ void FileWatcher::refresh_link(const fs::path& file, Link& link, Changed& change
             unwatch(old, file);
         }
     }
+    // Re-bind the file's own watch by path: a directory link in its path may have been
+    // re-pointed or replaced, and an old hop that was the same directory shared its subscription.
+    if (!watch(file.parent_path(), file.filename().string(), file)) {
+        pending = true;
+        watch_ancestor(file);
+    }
     if (link.pending && !pending) {
         changed.insert(file); // the target's directory appeared; it may be written already
     }
@@ -222,7 +238,7 @@ void FileWatcher::unwatch(const fs::path& hop, const fs::path& report_as) {
     for (auto it = dirs_.begin(); it != dirs_.end(); ++it) {
         auto& [wd, dir] = *it;
         const auto name = dir.names.find(hop.filename().string());
-        if (dir.path != hop.parent_path() || name == dir.names.end()) {
+        if (!dir.aliases.contains(hop.parent_path()) || name == dir.names.end()) {
             continue;
         }
         name->second.erase(report_as);
@@ -278,7 +294,10 @@ void FileWatcher::rearm(Changed& changed) {
         report_all(dir, changed); // its files may have changed while it was away
         ancestors_.erase(wd);
         auto& entry = dirs_[wd];
-        entry.path = dir.path;
+        if (entry.path.empty()) {
+            entry.path = dir.path;
+        }
+        entry.aliases.insert(dir.aliases.begin(), dir.aliases.end());
         for (auto& [name, paths] : dir.names) {
             entry.names[name].insert(paths.begin(), paths.end());
         }

@@ -37,8 +37,24 @@ TEST_CASE("scrub: configured key values go wherever they appear", "[config][scru
     CHECK(redact("auth: hunter2hunter2.", {"hunter2hunter2"}) == "auth: " + r() + ".");
     CHECK(redact("xhunter2hunter2y hunter2hunter2", {"hunter2hunter2"}) == "x" + r() + "y " + r());
     // Overlapping secrets merge into one redaction.
-    CHECK(redact("abcdef", {"abcd", "cdef"}) == r());
-    CHECK(redact("abc", {"abc", "b"}) == r());
+    CHECK(redact("abcdefghijkl", {"abcdefgh", "efghijkl"}) == r());
+    CHECK(redact("abcdefghij", {"abcdefghij", "bcdefghi"}) == r());
+}
+
+TEST_CASE("scrub: a configured value shorter than 8 characters is not a secret",
+          "[config][scrub]") {
+    // A value like "x" (a placeholder key) would otherwise redact every "x" in all output.
+    const std::vector<std::string> secrets{"x", "abc", "1234567", "k8-value"};
+    const Scrubber scrubber{secrets};
+    CHECK(scrubber.scrub("extra 1234567 abc text") == "extra 1234567 abc text");
+    // Exactly 8 characters is still a secret, whole or split across stream chunks.
+    CHECK(scrubber.scrub("key=k8-value.") == "key=" + r() + ".");
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("x key=k8-");
+    out += stream.push("va");
+    out += stream.push("lue x");
+    out += stream.finish();
+    CHECK(out == "x key=" + r() + " x");
 }
 
 TEST_CASE("scrub: common key shapes are redacted", "[config][scrub]") {
