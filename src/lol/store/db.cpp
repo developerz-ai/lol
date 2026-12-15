@@ -7,9 +7,12 @@
 
 #include <SQLiteCpp/Transaction.h>
 
+#include <algorithm>
+#include <chrono>
 #include <format>
 #include <functional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -132,14 +135,30 @@ Result<Db> Db::open(const fs::path& path) {
     if (auto dir = detail::create_private_dir(path.parent_path()); !dir) {
         return std::unexpected(dir.error());
     }
-    return detail::guard([&]() -> Result<Db> {
-        auto impl = std::make_unique<Impl>(path);
-        impl->db.exec(std::string(kPragmas));
-        if (auto migrated = migrate(impl->db, path); !migrated) {
-            return std::unexpected(migrated.error());
+    auto attempt = [&] {
+        return detail::guard([&]() -> Result<Db> {
+            auto impl = std::make_unique<Impl>(path);
+            impl->db.exec(std::string(kPragmas));
+            if (auto migrated = migrate(impl->db, path); !migrated) {
+                return std::unexpected(migrated.error());
+            }
+            return Db(std::move(impl));
+        });
+    };
+    // Two connections switching a fresh file to WAL both hold SHARED and want EXCLUSIVE: SQLite
+    // breaks that deadlock with an immediate SQLITE_BUSY that skips the busy handler. Retrying
+    // the whole open, for as long as busy_timeout would have waited, settles it.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kBusyTimeoutMs);
+    auto pause = std::chrono::milliseconds(1);
+    for (;;) {
+        auto db = attempt();
+        if (db || db.error().code != Code::busy || std::chrono::steady_clock::now() >= deadline) {
+            return db;
         }
-        return Db(std::move(impl));
-    });
+        std::this_thread::sleep_for(pause);
+        pause = std::min(pause * 2, std::chrono::milliseconds(50));
+    }
 }
 
 Result<void> Db::exec(std::string_view sql) {
