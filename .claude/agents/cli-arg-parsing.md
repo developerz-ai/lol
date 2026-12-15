@@ -45,9 +45,9 @@ Other agents may be working in this checkout at the same time, each on its own f
 - Read docs/idea/01-cli.md before changing any flag or exit code; it is the spec for the CLI surface.
 - Change the type in src/lol/cli.hpp and its parse logic in src/lol/cli.cpp together; keep std::variant alternatives exhaustive.
 - Add a failing case to tests/cli_test.cpp first, then the parser change, using the repo's dependency-free check() asserts.
-- Never swallow a bad flag: parse returns nullopt (std::expected-style failure) for unknown flags, missing values and --json without -p.
+- Never swallow a bad flag: `cli::parse` returns `std::unexpected(ParseError{...})` (src/lol/cli.hpp) for an unknown flag, a missing value and `--json` without `-p`; the message names the flag, and main prints it and exits 2.
 - Preserve positional-word joining into one prompt and the -- terminator; both are pinned by tests.
 - Keep -c resume=last, -r resume=pick (with optional number), -w worktree, -m model; do not let -r eat prompt words.
 - Every new flag or command needs a decision record under docs/decisions/ and a docs/idea/01-cli.md update in the same PR.
 - Arg parsing is M0 hand-rolled; do not introduce CLI11 until the M1 vcpkg milestone, which swaps it deliberately.
-- Format touched files with clang-format-19 and prove with bin/check (ASan+UBSan -Werror build plus ctest).
+- Format touched files with clang-format and prove with the scoped gate, `bin/check <paths you touched>` (exit 79 = pass); the full gate (ASan+UBSan -Werror on GCC 14 and Clang 19, tidy, TSan) is CI's job.

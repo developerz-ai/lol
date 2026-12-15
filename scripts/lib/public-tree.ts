@@ -1,0 +1,143 @@
+// The public-tree rules: given files and their bytes, which rule each one breaks. Pure: the CLI
+// (scripts/check-public-tree.ts) lists and reads the files, this module only judges them.
+//
+// A finding names the file and the rule, never the matched text: CI logs are public. The patterns
+// are assembled from fragments, so neither this file nor its tests match themselves.
+
+export interface TreeEntry {
+  readonly path: string;
+  readonly content: Uint8Array | string;
+  /** The content is the link's target string (scanned as text), not the file it points at. */
+  readonly isSymlink?: boolean;
+}
+
+export const RULES = {
+  home: "someone's home directory",
+  scratch: 'agent scratch path',
+  host: 'internal host on our own domain',
+  repo: 'private repository',
+  email: 'email address',
+  key: 'private key',
+  token: 'secret token',
+  vendored: 'third-party source dir (use a vcpkg port)',
+  binary: 'archive or binary library (vcpkg downloads deps)',
+  word: 'private word',
+} as const;
+
+const domain = 'developerz';
+const owner = 'sebyx07';
+const org = `${domain}-ai`;
+const domainRe = `${domain}\\.ai`;
+const orgsRe = `(${org}|${owner})`;
+
+/** Public repositories the tree may name, as org/name (lowercase). */
+export const PUBLIC_REPOS: ReadonlySet<string> = new Set([
+  `${org}/lol`,
+  `${org}/gold-standards-in-ai`,
+  `${org}/mcp-ssh`,
+  `${org}/mini`,
+  `${org}/open-remote-ssh-tmux`,
+  `${org}/claude-task-master`,
+  `${org}/ai-task-master`,
+  `${org}/ultimate`,
+  `${owner}/codegraph`,
+]);
+
+// Every text pattern runs over the whole file with the m flag: none of them can cross a newline
+// except a negated class standing for "the line starts here", so this is grep's per-line match.
+const homeRe = /(?:^|[^A-Za-z0-9_.-])(\/(?:home|Users)\/[A-Za-z0-9_.-]+)/gm;
+const homeOkRe = /^\/(home|Users)\/(runner|user|app|you|me)$/;
+const scratchRe = /\/tmp\/claude-[0-9]+\//;
+const hostRe = new RegExp(`([a-z0-9-]+\\.)+${domainRe}`, 'gim');
+const hostOkRe = new RegExp(`^www\\.${domainRe}$`, 'i');
+const repoRe = new RegExp(`(github\\.com/|^|[^A-Za-z0-9_./-])${orgsRe}/[A-Za-z0-9_.-]+`, 'gim');
+const repoTailRe = new RegExp(`${orgsRe}/[a-z0-9_.-]+$`);
+const emailRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const emailOkRe =
+  /(@(example\.(com|org|net)|users\.noreply\.github\.com)|^no-?reply@[a-z0-9.-]+|^git@github\.com)$/;
+const b = 'BEGIN';
+const keyRe = new RegExp(`-----${b} ([A-Z]+ )?PRIVATE KEY-----`);
+const tokenRe =
+  /(sk-ant-[A-Za-z0-9_-]{20,}|sk-(proj-)?[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})/;
+const vendoredPathRe = /(^|\/)(third_party|third-party|vendor|vendored)\//;
+const binaryPathRe =
+  /\.(tar|tgz|tar\.gz|tar\.xz|tar\.bz2|zip|7z|a|so|so\.[0-9.]+|o|dylib|dll|lib|jar)$/;
+
+/** PUBLIC_TREE_PRIVATE_WORDS: comma- or newline-separated, trimmed, blanks dropped. */
+export function parseWords(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(/[,\n]/)
+    .map((word) => word.trim())
+    .filter((word) => word !== '');
+}
+
+const latin1 = new TextDecoder('latin1');
+const utf8 = new TextDecoder('utf-8');
+
+function* matches(re: RegExp, text: string): Generator<RegExpExecArray> {
+  re.lastIndex = 0;
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) yield m;
+}
+
+function privateRepo(match: string): boolean {
+  const tail = repoTailRe.exec(match.toLowerCase());
+  if (tail === null) return false;
+  const repo = tail[0].replace(/\.git$/, '').replace(/\.$/, '');
+  return !PUBLIC_REPOS.has(repo);
+}
+
+/** The text rules, the ones grep -I runs: they skip a binary file. */
+function textRules(text: string, words: readonly string[]): string[] {
+  const found: string[] = [];
+  for (const m of matches(homeRe, text)) {
+    if (!homeOkRe.test(m[1] ?? '')) {
+      found.push(RULES.home);
+      break;
+    }
+  }
+  if (scratchRe.test(text)) found.push(RULES.scratch);
+  for (const m of matches(hostRe, text)) {
+    if (!hostOkRe.test(m[0])) {
+      found.push(RULES.host);
+      break;
+    }
+  }
+  for (const m of matches(repoRe, text)) {
+    if (privateRepo(m[0])) {
+      found.push(RULES.repo);
+      break;
+    }
+  }
+  for (const m of matches(emailRe, text)) {
+    if (!emailOkRe.test(m[0])) {
+      found.push(RULES.email);
+      break;
+    }
+  }
+  if (words.length > 0) {
+    const lower = text.toLowerCase();
+    if (words.some((word) => lower.includes(word.toLowerCase()))) found.push(RULES.word);
+  }
+  return found;
+}
+
+/** Every finding as `path: rule`, sorted and unique. */
+export function scanTree(entries: readonly TreeEntry[], words: readonly string[]): string[] {
+  const findings = new Set<string>();
+  for (const entry of entries) {
+    const rules: string[] = [];
+    if (vendoredPathRe.test(entry.path)) rules.push(RULES.vendored);
+    if (binaryPathRe.test(entry.path)) rules.push(RULES.binary);
+    const bytes =
+      typeof entry.content === 'string' ? new TextEncoder().encode(entry.content) : entry.content;
+    // grep -I: a NUL byte makes a file binary. A link target is a string, never binary.
+    const binary = entry.isSymlink !== true && bytes.includes(0);
+    if (!binary) rules.push(...textRules(utf8.decode(bytes), words));
+    // grep -a: a binary fixture can carry a credential too. latin1 keeps every byte as one char.
+    const raw = latin1.decode(bytes);
+    if (keyRe.test(raw)) rules.push(RULES.key);
+    if (tokenRe.test(raw)) rules.push(RULES.token);
+    for (const rule of rules) findings.add(`${entry.path}: ${rule}`);
+  }
+  return [...findings].sort();
+}

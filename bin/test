@@ -1,59 +1,10 @@
 #!/usr/bin/env bash
-# The inner loop: debug build (PCH, ccache shared across worktrees, mold), then the fast tests.
-#
-# Usage: bin/test [-h] [--changed] [ctest args]
-#   (none)       every test but the slow and e2e ones: -LE "slow|e2e"
-#   --changed    only the modules changed against origin/main (committed or not), plus every module
-#                whose sources include a changed header; every fast test when a changed file
-#                belongs to no module (src/main.cpp, CMake, prompts/, ...); slow and e2e skipped
-#   ctest args   passed through, e.g. bin/test -R embed · bin/test -L concurrency
-#
-# Output: one summary line with each step's time and the ccache hit rate; on failure, the error
-# lines. Full logs in tmp/lol/test/ (LOL_VERBOSE=1 streams them).
-#
-# Exit codes: 0 pass · 75 a tool or vcpkg is missing · other: build or test failure
+# The inner loop: debug build, then the fast tests (bin/test --changed: the touched modules only).
+# The logic is scripts/test.ts; `bin/test -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
 set -euo pipefail
-
-usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
-changed=0
-case ${1:-} in
-    -h | --help) usage; exit 0 ;;
-    --changed) changed=1; shift ;;
-esac
-
-cd "$(dirname "$0")/.."
-source bin/lib.sh
-
-need cmake ninja git
-need_vcpkg
-need_cxx
-ccache_mark
-configure debug
-step build build debug
-
-if [[ $changed -eq 1 ]]; then
-    base=$(change_base)
-    if [[ -z $base ]]; then
-        echo "bin/test: no merge base with origin/main (git fetch origin), so every module is tested" >&2
-    else
-        mapfile -t files < <(changed_files "$base")
-        mapfile -t users < <(includers "${files[@]}")
-        mapfile -t modules < <(for f in "${files[@]}" "${users[@]}"; do module_of "$f"; done | sort -u)
-        # A change no module owns (src/main.cpp, CMake, prompts/, skills/, fixtures) can break any
-        # test: run them all. Prose and repo tooling outside bin/ cannot.
-        unowned=$(for f in "${files[@]}"; do
-            [[ -z $(module_of "$f") ]] && ! [[ $f =~ ^(docs/|\.claude/|\.dz/|\.github/)|^[^/]*\.md$ ]] && echo "$f"
-        done | head -n 1)
-        if [[ -n $unowned ]]; then
-            echo "bin/test: $unowned belongs to no module, so every fast test runs" >&2
-        elif [[ ${#modules[@]} -eq 0 ]]; then
-            finish green "no module changed, no tests run"
-            exit 0
-        else
-            set -- -L "^($(IFS='|'; echo "${modules[*]}"))\$" "$@"
-        fi
-    fi
+if ! command -v bun > /dev/null; then
+    echo 'bin/test: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
 fi
-if [[ $# -eq 0 || $changed -eq 1 ]]; then set -- -LE 'slow|e2e' "$@"; fi
-step tests ctest --preset debug --no-tests=ignore "$@"
-finish green "$(grep -oE '[0-9]+% tests passed.*' "$(step_log tests)" | tail -n 1)"
+exec bun "$(dirname "$0")/../scripts/test.ts" "$@"

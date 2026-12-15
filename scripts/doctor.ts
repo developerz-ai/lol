@@ -1,0 +1,330 @@
+// bin/doctor [--prune]: is this checkout and box fit to build lol? Run it after a reboot, a
+// toolchain upgrade, or when a build fails for no reason in the diff. Read-only unless --prune.
+
+import { existsSync, readdirSync, readFileSync, statfsSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { flagBool, onlyFlags, parseArgs } from './lib/args';
+import { type Runner, run } from './lib/exec';
+import { EXIT, main } from './lib/exit';
+import { Git } from './lib/git';
+import { pickCxx, vcpkgRoot } from './lib/toolchain';
+
+export const HELP = `Usage: bin/doctor [--prune]
+
+Checks: the toolchain (a C++23 compiler, cmake, ninja, clang-format, clang-tidy, bun; optional
+ccache, mold, gh, heavy); vcpkg (its root, the manifest's baseline, the binary cache, the shared
+vcpkg_installed trees); ccache; build dirs whose toolchain file or compiler is gone (a cleared
+/tmp, an upgrade); build dirs no preset makes; git locks left by a killed git; .claude/worktrees
+whose PR merged or closed, whose pushed branch is gone from origin, or that landed on origin/main;
+disk use under tmp/ and free space.
+  --prune   remove the stale worktrees it lists: a clean one only (a dirty one is named and
+            kept), and its branch only when the tip is kept elsewhere (origin/main, a remote
+            branch, or the exact head GitHub merged); otherwise the branch stays
+
+Exit codes: 0 healthy · 1 something to fix (each FIX line names it) · 75 git is missing`;
+
+export interface Report {
+  readonly lines: string[];
+  fixes: number;
+}
+
+const ok = (r: Report, text: string): void => void r.lines.push(`  ok    ${text}`);
+const note = (r: Report, text: string): void => void r.lines.push(`  note  ${text}`);
+const fix = (r: Report, text: string): void => {
+  r.lines.push(`  FIX   ${text}`);
+  r.fixes += 1;
+};
+
+async function du(run: Runner, path: string): Promise<string> {
+  const result = await run(['du', '-sh', path]);
+  return result.stdout.split('\t')[0] ?? '?';
+}
+
+async function toolchain(r: Report, run: Runner): Promise<void> {
+  r.lines.push('toolchain');
+  const cxx = await pickCxx(run);
+  if (cxx === undefined)
+    fix(r, 'no GCC 14+ or Clang 19+: sudo apt-get install -y g++-14, or set CXX');
+  else ok(r, `C++23 compiler: ${cxx.cxx}`);
+  for (const tool of ['cmake', 'ninja', 'clang-format', 'clang-tidy', 'bun']) {
+    if (Bun.which(tool) === null) fix(r, `missing ${tool}: run bin/setup`);
+    else ok(r, tool);
+  }
+  for (const tool of ['ccache', 'mold', 'gh', 'heavy']) {
+    if (Bun.which(tool) === null) note(r, `optional ${tool} not found`);
+    else ok(r, tool);
+  }
+}
+
+async function vcpkg(r: Report, run: Runner, root: string): Promise<void> {
+  r.lines.push('vcpkg');
+  const vroot = vcpkgRoot();
+  const baseline =
+    /"builtin-baseline":\s*"([0-9a-f]+)"/.exec(
+      readFileSync(join(root, 'vcpkg.json'), 'utf8'),
+    )?.[1] ?? '';
+  if (!existsSync(join(vroot, 'vcpkg'))) fix(r, `no vcpkg at ${vroot}: run bin/setup`);
+  else if ((await run(['git', '-C', vroot, 'cat-file', '-e', `${baseline}^{commit}`])).code !== 0) {
+    fix(r, `vcpkg at ${vroot} lacks the baseline ${baseline.slice(0, 9)}: run bin/setup`);
+  } else ok(r, `vcpkg at ${vroot} has the baseline ${baseline.slice(0, 9)}`);
+  const cache = process.env['XDG_CACHE_HOME'] ?? join(process.env['HOME'] ?? '', '.cache');
+  const archives = process.env['VCPKG_DEFAULT_BINARY_CACHE'] ?? join(cache, 'vcpkg', 'archives');
+  if (existsSync(archives)) ok(r, `binary cache ${archives}: ${await du(run, archives)}`);
+  else
+    note(r, `no vcpkg binary cache yet (${archives}): the first configure builds every dependency`);
+  const shared = join(cache, 'lol-vcpkg-installed');
+  if (existsSync(shared)) {
+    ok(
+      r,
+      `shared vcpkg_installed trees: ${readdirSync(shared).length}, ${await du(run, shared)} (one per dependency set; delete an old one freely)`,
+    );
+  }
+}
+
+async function ccache(r: Report, run: Runner): Promise<void> {
+  r.lines.push('ccache');
+  if (Bun.which('ccache') === null) {
+    note(r, 'ccache not installed: every build compiles from scratch');
+    return;
+  }
+  const stats = await run(['ccache', '--print-stats']);
+  const get = (key: string): number =>
+    Number(new RegExp(`^${key}\\t(\\d+)`, 'm').exec(stats.stdout)?.[1] ?? 0);
+  const hits = get('direct_cache_hit') + get('preprocessed_cache_hit');
+  const misses = get('cache_miss');
+  const rate =
+    hits + misses > 0
+      ? ` (${Math.round((100 * hits) / (hits + misses))}% hit since the last --zero-stats)`
+      : '';
+  ok(
+    r,
+    `${Math.round(get('cache_size_kibibyte') / 1024)} MiB, ${hits} hits / ${misses} misses${rate}`,
+  );
+}
+
+async function builds(r: Report, run: Runner, root: string): Promise<void> {
+  r.lines.push('builds');
+  const presets = new Set(
+    [
+      ...readFileSync(join(root, 'CMakePresets.json'), 'utf8').matchAll(
+        /"name":\s*"([a-z0-9-]+)"/g,
+      ),
+    ].map((m) => m[1]),
+  );
+  const buildDir = join(root, 'build');
+  if (!existsSync(buildDir)) return;
+  for (const name of readdirSync(buildDir)) {
+    if (name === 'vcpkg_installed') continue;
+    const dir = join(buildDir, name);
+    const size = await du(run, dir);
+    if (!presets.has(name)) {
+      fix(r, `build/${name} (${size}) is not a preset's build dir: rm -rf build/${name}`);
+      continue;
+    }
+    const cachePath = join(dir, 'CMakeCache.txt');
+    if (!existsSync(cachePath)) {
+      note(r, `build/${name} (${size}) was never configured: cmake --preset ${name}`);
+      continue;
+    }
+    const cache = readFileSync(cachePath, 'utf8');
+    const gone = ['CMAKE_TOOLCHAIN_FILE', 'CMAKE_CXX_COMPILER'].flatMap((key) => {
+      const value = new RegExp(`^${key}:[A-Z]*=(.*)$`, 'm').exec(cache)?.[1];
+      return value !== undefined && value !== '' && !existsSync(value)
+        ? [`${key} (${value}) is gone`]
+        : [];
+    });
+    if (gone.length > 0)
+      fix(r, `build/${name}: ${gone.join('; ')}: rm -rf build/${name} && cmake --preset ${name}`);
+    else ok(r, `build/${name} (${size})`);
+  }
+}
+
+async function locks(r: Report, run: Runner, git: Git): Promise<void> {
+  r.lines.push('git');
+  const common = (
+    await git.out(['rev-parse', '--path-format=absolute', '--git-common-dir'])
+  ).trim();
+  const found = await run([
+    'find',
+    common,
+    '-maxdepth',
+    '3',
+    '-name',
+    '*.lock',
+    '-not',
+    '-path',
+    '*/objects/*',
+  ]);
+  const lockFiles = found.stdout.split('\n').filter((l) => l !== '');
+  const gitRunning = (await run(['pgrep', '-x', 'git'])).code === 0;
+  if (lockFiles.length > 0 && !gitRunning)
+    for (const l of lockFiles) fix(r, `stale git lock (no git running): rm ${l}`);
+  else ok(r, 'no stale git locks');
+}
+
+interface PrHead {
+  readonly state: string;
+  readonly head: string;
+}
+
+async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Promise<void> {
+  r.lines.push('worktrees');
+  if (!(await git.ok(['fetch', '--quiet', 'origin'])))
+    note(r, 'git fetch origin failed: merged/gone checks use the last fetch');
+  const main = await git.commonRoot();
+  const missing = (
+    await run(['git', 'worktree', 'prune', '--dry-run'], { cwd: git.cwd })
+  ).stdout.trim();
+  if (missing !== '') {
+    fix(r, `worktrees whose directory is missing: git worktree prune\n${missing}`);
+    if (prune) await git.out(['worktree', 'prune']);
+  }
+  // One query each: every PR's state and head by branch, and origin's branches.
+  const prs = new Map<string, PrHead>();
+  if (Bun.which('gh') !== null && (await run(['gh', 'auth', 'status'])).code === 0) {
+    const list = await run(
+      [
+        'gh',
+        'pr',
+        'list',
+        '--state',
+        'all',
+        '--limit',
+        '300',
+        '--json',
+        'headRefName,state,headRefOid',
+      ],
+      { cwd: git.cwd },
+    );
+    if (list.code === 0) {
+      for (const p of JSON.parse(list.stdout) as {
+        headRefName: string;
+        state: string;
+        headRefOid: string;
+      }[]) {
+        if (!prs.has(p.headRefName)) prs.set(p.headRefName, { state: p.state, head: p.headRefOid });
+      }
+    }
+  }
+  // A failed listing (offline) proves nothing: "gone" is inferred only from a good one.
+  const listing = await run(['git', 'ls-remote', '--heads', 'origin'], { cwd: git.cwd });
+  const remote =
+    listing.code === 0
+      ? new Set(listing.stdout.split('\n').map((l) => l.split('refs/heads/')[1] ?? ''))
+      : undefined;
+  if (remote === undefined) note(r, 'git ls-remote origin failed: no branch is judged gone');
+
+  let stale = 0;
+  for (const tree of await git.worktrees()) {
+    if (tree.path === main) continue;
+    const rel = relative(main, tree.path);
+    if (!rel.startsWith('.claude/worktrees/')) {
+      fix(
+        r,
+        `worktree ${tree.path} is outside .claude/worktrees (CLAUDE.md: one checkout): move or remove it`,
+      );
+      continue;
+    }
+    if (!existsSync(tree.path)) continue;
+    const size = await du(run, tree.path);
+    const branch = tree.branch;
+    let why: string | undefined;
+    // Pushed: it tracks its own name on origin (a branch made from origin/main tracks main).
+    const merge =
+      branch === undefined
+        ? ''
+        : (await run(['git', 'config', `branch.${branch}.merge`], { cwd: git.cwd })).stdout.trim();
+    const pushed = branch !== undefined && merge === `refs/heads/${branch}`;
+    const pr = branch === undefined ? undefined : prs.get(branch);
+    if (branch === undefined) why = 'detached HEAD';
+    else if (pr !== undefined && (pr.state === 'MERGED' || pr.state === 'CLOSED'))
+      why = `${branch}'s PR is ${pr.state.toLowerCase()}`;
+    else if (pushed && remote !== undefined && !remote.has(branch))
+      why = `${branch} was pushed and is gone from origin`;
+    else if (
+      pushed &&
+      (await git.ok(['merge-base', '--is-ancestor', `refs/heads/${branch}`, 'origin/main']))
+    ) {
+      why = `${branch} is merged into origin/main`;
+    }
+    if (why === undefined) {
+      ok(r, `${rel} (${size}) on ${branch}: in flight`);
+      continue;
+    }
+    stale += 1;
+    if (!prune) {
+      fix(r, `${rel} (${size}): ${why}: bin/doctor --prune`);
+      continue;
+    }
+    if ((await run(['git', 'status', '--porcelain'], { cwd: tree.path })).stdout.trim() !== '') {
+      fix(
+        r,
+        `${rel} (${size}): ${why}, but it has uncommitted changes: kept; commit or discard them first`,
+      );
+      continue;
+    }
+    await git.out(['worktree', 'remove', tree.path]);
+    if (branch === undefined) {
+      note(r, `removed ${rel} (${why})`);
+      continue;
+    }
+    const tip = (await git.out(['rev-parse', `refs/heads/${branch}`])).trim();
+    const keptElsewhere =
+      tip === pr?.head ||
+      (await git.ok(['merge-base', '--is-ancestor', tip, 'origin/main'])) ||
+      (await git.out(['branch', '-r', '--contains', tip])).trim() !== '';
+    if (keptElsewhere) {
+      await git.out(['branch', '-D', branch]);
+      note(r, `removed ${rel} and its branch (${why})`);
+    } else {
+      note(
+        r,
+        `removed ${rel} (${why}); kept branch ${branch}: its tip is on no remote (git branch -D ${branch} when sure)`,
+      );
+    }
+  }
+  if (stale === 0) ok(r, 'no stale worktrees under .claude/worktrees');
+}
+
+async function disk(r: Report, run: Runner, root: string): Promise<void> {
+  r.lines.push('disk');
+  const tmp = join(root, 'tmp');
+  if (existsSync(tmp)) ok(r, `tmp/: ${await du(run, tmp)}`);
+  else ok(r, 'tmp/: empty');
+  const fs = statfsSync(root);
+  const freeGiB = Math.floor((fs.bavail * fs.bsize) / 2 ** 30);
+  if (freeGiB < 10) fix(r, `only ${freeGiB} GiB free on this disk: a cold build needs about 10`);
+  else ok(r, `${freeGiB} GiB free`);
+}
+
+export async function doctor(run: Runner, root: string, prune: boolean): Promise<Report> {
+  const r: Report = { lines: [], fixes: 0 };
+  const git = new Git(run, root);
+  await toolchain(r, run);
+  await vcpkg(r, run, root);
+  await ccache(r, run);
+  await builds(r, run, root);
+  await locks(r, run, git);
+  await worktrees(r, run, git, prune);
+  await disk(r, run, root);
+  return r;
+}
+
+if (import.meta.main) {
+  await main(async () => {
+    const args = parseArgs(process.argv.slice(2), ['prune']);
+    onlyFlags(args, ['prune']);
+    if (args.flags.has('help')) {
+      process.stdout.write(`${HELP}\n`);
+      return EXIT.ok;
+    }
+    const report = await doctor(run, join(import.meta.dir, '..'), flagBool(args, 'prune'));
+    process.stdout.write(`${report.lines.join('\n')}\n`);
+    if (report.fixes > 0) {
+      process.stderr.write(`bin/doctor: ${report.fixes} thing(s) to fix (FIX lines)\n`);
+      return EXIT.red;
+    }
+    process.stdout.write('bin/doctor: healthy\n');
+    return EXIT.ok;
+  });
+}

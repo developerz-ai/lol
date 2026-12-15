@@ -1,0 +1,75 @@
+import { describe, expect, test } from 'bun:test';
+import { parseShard, shardOf, testScope, tidyScope } from './scope';
+
+const sources = new Map([
+  ['src/lol/a/a.hpp', '#pragma once\n'],
+  ['src/lol/a/a.cpp', '#include "lol/a/a.hpp"\n'],
+  ['src/lol/b/b.cpp', '#include "lol/a/a.hpp"\n'],
+  ['src/lol/c/c.cpp', '\n'],
+  ['tests/c_test.cpp', '\n'],
+]);
+const all = ['src/lol/a/a.cpp', 'src/lol/b/b.cpp', 'src/lol/c/c.cpp', 'tests/c_test.cpp'];
+
+describe('tidyScope', () => {
+  test('a deleted .clang-tidy or a vcpkg-configuration change reaches every file', () => {
+    expect(tidyScope({ scope: 'changed', changed: [], deleted: ['.clang-tidy'], sources })).toEqual(
+      all,
+    );
+    expect(
+      tidyScope({ scope: 'changed', changed: ['vcpkg-configuration.json'], deleted: [], sources }),
+    ).toEqual(all);
+    expect(
+      tidyScope({ scope: 'changed', changed: ['cmake/pch.cmake'], deleted: [], sources }),
+    ).toEqual(all);
+  });
+
+  test('no base, or main: every file', () => {
+    expect(tidyScope({ scope: 'changed', changed: undefined, deleted: [], sources })).toEqual(all);
+    expect(tidyScope({ scope: 'all', changed: [], deleted: [], sources })).toEqual(all);
+  });
+
+  test('a changed header reaches its includers only; docs reach nothing', () => {
+    expect(
+      tidyScope({ scope: 'changed', changed: ['src/lol/a/a.hpp'], deleted: [], sources }),
+    ).toEqual(['src/lol/a/a.cpp', 'src/lol/b/b.cpp']);
+    expect(tidyScope({ scope: 'changed', changed: ['docs/x.md'], deleted: [], sources })).toEqual(
+      [],
+    );
+  });
+});
+
+describe('shards', () => {
+  test('bad shards are refused', () => {
+    expect(parseShard('0/4')).toBeUndefined();
+    expect(parseShard('5/4')).toBeUndefined();
+    expect(parseShard('x')).toBeUndefined();
+  });
+
+  test('every file in exactly one shard', () => {
+    const files = Array.from({ length: 10 }, (_, i) => `f${i}`);
+    const shards = [1, 2, 3, 4].map((k) => shardOf(files, k, 4));
+    expect(shards.flat().sort()).toEqual([...files].sort());
+    expect(parseShard('2/4')).toEqual([2, 4]);
+  });
+});
+
+describe('testScope', () => {
+  test('src/main.cpp or CMake belongs to no module: every fast test', () => {
+    expect(testScope(['src/main.cpp'], sources)).toEqual({
+      kind: 'all',
+      because: 'src/main.cpp belongs to no module',
+    });
+    expect(testScope(['CMakeLists.txt'], sources).kind).toBe('all');
+    expect(testScope(['prompts/system.md'], sources).kind).toBe('all');
+  });
+
+  test('prose and tooling only: no ctest at all', () => {
+    expect(
+      testScope(['docs/idea/a.md', 'README.md', 'bin/check', 'scripts/x.ts'], sources),
+    ).toEqual({ kind: 'none' });
+  });
+
+  test("a header's includers bring their modules", () => {
+    expect(testScope(['src/lol/a/a.hpp'], sources)).toEqual({ kind: 'labels', labels: ['a', 'b'] });
+  });
+});

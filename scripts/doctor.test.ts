@@ -1,0 +1,127 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { doctor } from './doctor';
+import { type Runner, run } from './lib/exec';
+
+// A throwaway repo with an origin: every worktree state doctor tells apart. gh is absent (its
+// auth check fails), so only git decides; HOME and vcpkg point into the temp dir.
+const scratch = mkdtempSync(join(tmpdir(), 'lol-doctor-'));
+const repo = join(scratch, 'repo');
+const origin = join(scratch, 'origin.git');
+const env = {
+  HOME: scratch,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_AUTHOR_NAME: 't',
+  GIT_AUTHOR_EMAIL: 't@example.com',
+  GIT_COMMITTER_NAME: 't',
+  GIT_COMMITTER_EMAIL: 't@example.com',
+};
+const withEnv: Runner = (argv, options = {}) =>
+  argv[0] === 'gh'
+    ? Promise.resolve({ code: 1, stdout: '', stderr: 'not logged in', timedOut: false, ms: 0 })
+    : run(argv, { ...options, env: { ...env, ...options.env } });
+const git = async (cwd: string, ...args: string[]): Promise<void> => {
+  const r = await run(['git', ...args], { cwd, env });
+  if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+};
+const tree = async (name: string, push: boolean): Promise<void> => {
+  const dir = join(repo, '.claude/worktrees', name);
+  await git(repo, 'worktree', 'add', '-q', '-b', name, dir, 'origin/main');
+  writeFileSync(join(dir, `${name}.txt`), name);
+  await git(dir, 'add', '-A');
+  await git(dir, 'commit', '-qm', name);
+  if (push) await git(dir, 'push', '-q', '-u', 'origin', name);
+};
+
+let first = '';
+let pruned = '';
+let offline = '';
+const saved = { ...process.env };
+
+beforeAll(async () => {
+  process.env['HOME'] = scratch;
+  process.env['VCPKG_ROOT'] = join(scratch, 'no-vcpkg');
+  delete process.env['XDG_CACHE_HOME'];
+  await git(scratch, 'init', '-q', '--bare', origin);
+  await git(scratch, 'init', '-q', '-b', 'main', repo);
+  for (const f of ['vcpkg.json', 'CMakePresets.json'])
+    copyFileSync(join(import.meta.dir, '..', f), join(repo, f));
+  writeFileSync(join(repo, '.gitignore'), '/.claude/worktrees/\n/build/\n/tmp/\n');
+  await git(repo, 'add', '-A');
+  await git(repo, 'commit', '-qm', 'base');
+  await git(repo, 'remote', 'add', 'origin', origin);
+  await git(repo, 'push', '-q', '-u', 'origin', 'main');
+  await tree('fresh', false); // never pushed: in flight
+  await tree('pushed', true); // pushed, still on origin: in flight
+  await tree('gone', true); // pushed, then deleted on origin, its commit nowhere else
+  await git(repo, 'push', '-q', 'origin', '--delete', 'gone');
+  await tree('landed', true); // pushed and merged into main
+  await git(repo, 'merge', '-q', '--no-edit', 'landed');
+  await git(repo, 'push', '-q', 'origin', 'main');
+  await tree('dirty', true); // gone from origin, with uncommitted work
+  await git(repo, 'push', '-q', 'origin', '--delete', 'dirty');
+  writeFileSync(join(repo, '.claude/worktrees/dirty/wip.txt'), 'wip');
+  mkdirSync(join(repo, 'build/oops'), { recursive: true });
+
+  const report1 = await doctor(withEnv, repo, false);
+  first = report1.lines.join('\n');
+  expect(report1.fixes).toBeGreaterThan(0);
+  pruned = (await doctor(withEnv, repo, true)).lines.join('\n');
+  await git(repo, 'remote', 'set-url', 'origin', join(scratch, 'nowhere.git'));
+  offline = (await doctor(withEnv, repo, false)).lines.join('\n');
+}, 120_000);
+
+afterAll(() => {
+  process.env = saved;
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+const fixes = (text: string): string =>
+  text
+    .split('\n')
+    .filter((l) => l.includes('FIX'))
+    .join('\n');
+const oks = (text: string): string =>
+  text
+    .split('\n')
+    .filter((l) => l.includes('  ok '))
+    .join('\n');
+
+describe('doctor: findings', () => {
+  test('stale worktrees, a stray build dir and a missing vcpkg are FIX lines', () => {
+    expect(fixes(first)).toContain('.claude/worktrees/gone');
+    expect(first).toContain('landed is merged into origin/main');
+    expect(fixes(first)).toContain('.claude/worktrees/dirty');
+    expect(first).toContain('build/oops');
+    expect(first).toContain('no vcpkg at');
+  });
+
+  test('a fresh or a pushed-and-live worktree is in flight', () => {
+    expect(oks(first)).toContain('.claude/worktrees/fresh (');
+    expect(oks(first)).toContain('.claude/worktrees/pushed (');
+  });
+
+  test('offline, a failed remote listing never makes a live branch look gone', () => {
+    expect(offline).toContain('ls-remote origin failed');
+    expect(oks(offline)).toContain('.claude/worktrees/pushed (');
+  });
+});
+
+describe('doctor --prune', () => {
+  test('keeps a dirty worktree, and a branch whose commits are nowhere else', async () => {
+    expect(pruned).toContain('has uncommitted changes: kept');
+    expect(existsSync(join(repo, '.claude/worktrees/dirty'))).toBe(true);
+    expect(pruned).toContain('kept branch gone');
+    const branches = await run(['git', 'branch', '--list', 'gone', 'landed'], { cwd: repo });
+    expect(branches.stdout.trim()).toBe('gone');
+  });
+
+  test('removes the clean stale worktrees, never a live one', () => {
+    expect(existsSync(join(repo, '.claude/worktrees/gone'))).toBe(false);
+    expect(existsSync(join(repo, '.claude/worktrees/landed'))).toBe(false);
+    expect(existsSync(join(repo, '.claude/worktrees/fresh'))).toBe(true);
+    expect(existsSync(join(repo, '.claude/worktrees/pushed'))).toBe(true);
+  });
+});

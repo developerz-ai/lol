@@ -1,0 +1,69 @@
+// CI and the local gate cannot drift: every CI job is either a leg bin/ci reproduces exactly, or a
+// named job that grades nothing; each leg runs bin/check and nothing else builds; together the
+// legs run every bin/check stage once per compiler and every tidy shard once.
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { STAGES } from './check';
+import { planFor, WORKFLOW } from './ci';
+import { jobIds, parseLegs } from './lib/workflow';
+
+const root = join(import.meta.dir, '..');
+const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
+const legs = parseLegs(workflow);
+
+/** Jobs that grade nothing, and why each may exist without a bin/ci leg. */
+const NOT_LEGS: Record<string, string> = {
+  changes: 'path filter: decides whether the legs run',
+  check: 'the one required check: aggregates the legs',
+  'ccache-prune': 'cache housekeeping, never a verdict',
+};
+
+/** Pure, so the failing path is testable: the jobs that are neither a leg's job nor allowed. */
+export const unmappedJobs = (ids: readonly string[], legJob: string): string[] =>
+  ids.filter((id) => id !== legJob && !(id in NOT_LEGS));
+
+describe('every CI job maps to bin/ci or is a named non-grading job', () => {
+  test('an unknown job is reported', () => {
+    expect(unmappedJobs(['changes', 'build', 'lint'], 'build')).toEqual(['lint']);
+  });
+
+  test('the workflow has no unmapped job', () => {
+    expect(unmappedJobs(jobIds(workflow), 'build')).toEqual([]);
+    expect(legs.length).toBeGreaterThan(0);
+  });
+});
+
+describe('the legs', () => {
+  test('the build job runs bin/check with the leg args and shard, and nothing else builds', () => {
+    expect(workflow).toContain('run: bin/check ${{ matrix.args }}');
+    expect(workflow).toContain("LOL_TIDY_SHARD: ${{ matrix.shard || '1/1' }}");
+    expect(workflow).not.toMatch(/run: .*\b(cmake|ctest|bin\/tidy|bun test)\b/);
+  });
+
+  test('bin/ci hands bin/check exactly the leg', () => {
+    const tidy4 = legs.find((l) => l.name === 'tidy-4');
+    expect(tidy4 && planFor(tidy4)).toEqual({
+      argv: ['bin/check', '--only', 'tidy'],
+      env: { CC: 'clang-19', CXX: 'clang++-19', LOL_TIDY_SHARD: '4/4' },
+    });
+  });
+
+  test('together: every stage once per compiler leg, every tidy shard once', () => {
+    const compilerLegs = legs.filter((l) => l.args[0] === '--skip');
+    expect(compilerLegs.map((l) => l.cxx)).toEqual(['g++-14', 'clang++-19']);
+    for (const leg of compilerLegs) {
+      const skipped = (leg.args[1] ?? '').split(',');
+      const others = legs
+        .filter((l) => l.args[0] === '--only')
+        .flatMap((l) => (l.args[1] ?? '').split(','));
+      for (const stage of STAGES)
+        expect(skipped.includes(stage) ? others : [stage]).toContain(stage);
+    }
+    const tidy = legs.filter((l) => l.args.join(' ') === '--only tidy');
+    const n = Number(tidy[0]?.shard.split('/')[1]);
+    expect(tidy.map((l) => Number(l.shard.split('/')[0])).sort()).toEqual(
+      Array.from({ length: n }, (_, i) => i + 1),
+    );
+  });
+});

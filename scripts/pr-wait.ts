@@ -1,0 +1,237 @@
+// bin/pr-wait <pr> [--timeout 30m]: wait for a PR's verdict without polling, then print one
+// summary. A small bootstrap helper for the agents building lol: once v0.1.0 ships, lol's own
+// pr_status / pr_wait tools (docs/idea/15-contracts.md § 3b) replace it, verdicts included.
+//
+// It sleeps on GitHub's event stream (`gh event listen`: check suites, reviews, pushes, state)
+// and re-reads the PR after each event, so many waiting agents cost nothing between events.
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
+import { isDzReview, parseDzReview } from './lib/dz';
+import { run } from './lib/exec';
+import { EXIT, main, usage } from './lib/exit';
+import { actionsJob, type FailedJob, Gh } from './lib/gh';
+import { Digest } from './lib/log';
+import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
+
+export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>]     dur: 90s, 30m, 1h or seconds (default 30m)
+
+Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
+  green        every check passed (the required ones registered on this head), developerz.ai
+               reviewed this head with no critical or major finding, no unresolved thread
+  pending      still running (exit 2 at the timeout: call it again)
+  failing      a check failed: the summary has each failed job's error lines
+  infra        every failed job never ran: re-run it, there is nothing to fix
+  threads      findings or unresolved review threads: fix, reply, bin/pr-resolve, push
+  unmergeable  conflicts, or the PR is closed
+  stalled      no check registered for 15 minutes, or pending for 2 hours
+A failed check ends the wait at once: the fix is a push.
+
+Exit codes: 0 green (it prints the merge command pinned to the verified head) · 1 any other
+verdict · 2 timed out while pending · 64 bad usage · 75 gh or bun is missing`;
+
+const DZ_LOGIN = 'developerz-ai';
+const LISTEN_CAP_S = 300;
+
+/** pr.required_checks from .dz/maintainer/maintainer.yml (a YAML list of strings). */
+export function requiredChecks(yaml: string): string[] {
+  const block = /^\s*required_checks:\s*\n((?:\s+-\s.*\n?)+)/m.exec(yaml)?.[1] ?? '';
+  return [...block.matchAll(/^\s+-\s+"?([^"\n]+?)"?\s*$/gm)].map((m) => m[1] ?? '');
+}
+
+export interface Listening {
+  /** Resolves once the stream is attached (events after it are delivered) or listen gave up. */
+  readonly attached: Promise<void>;
+  /** gh's exit: 0 an event, 8 its timeout, anything else: no event stream here. */
+  readonly done: Promise<number>;
+  stop(): void;
+}
+
+export type Listen = (url: string, seconds: number) => Listening;
+
+const EVENTS = [
+  'com.github.pull_request.check_suite.status.changed.v1',
+  'com.github.pull_request.review.submitted.v1',
+  'com.github.pull_request.head.changed.v1',
+  'com.github.pull_request.state.changed.v1',
+].join(',');
+
+const ghListen: Listen = (url, seconds) => {
+  const proc = Bun.spawn(
+    ['gh', 'event', 'listen', '--resource', url, '--timeout', `${seconds}s`, '--event', EVENTS],
+    {
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'pipe',
+    },
+  );
+  // gh prints a status line on stderr once the stream is attached.
+  const attached = (async (): Promise<void> => {
+    const reader = proc.stderr.getReader();
+    await reader.read();
+    reader.releaseLock();
+  })();
+  return { attached, done: proc.exited, stop: () => proc.kill() };
+};
+
+export interface Deps {
+  readonly gh: Gh;
+  readonly listen: Listen;
+  readonly now: () => number;
+  readonly sleep: (ms: number) => Promise<void>;
+  readonly write: (text: string) => void;
+  readonly required: readonly string[];
+}
+
+async function facts(deps: Deps, pr: number, waitedMs: number): Promise<PrFacts> {
+  const view = await deps.gh.prView(pr);
+  const checks = await deps.gh.checks(pr);
+  const runs = new Set(
+    checks.filter((c) => c.bucket === 'fail').flatMap((c) => actionsJob(c.link)?.run ?? []),
+  );
+  const failedJobs: FailedJob[] = [];
+  for (const id of runs) failedJobs.push(...(await deps.gh.failedJobs(id)));
+  const dzBody = await deps.gh.latestReviewBody(pr, DZ_LOGIN, isDzReview);
+  const threads = await deps.gh.threads(pr);
+  return {
+    pr: view,
+    checks,
+    failedJobs,
+    required: deps.required,
+    dzBody,
+    dz: dzBody === undefined ? undefined : parseDzReview(dzBody),
+    unresolvedThreads: threads.filter((t) => !t.resolved).length,
+    waitedMs,
+  };
+}
+
+async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): Promise<void> {
+  const w = deps.write;
+  w(
+    `bin/pr-wait: #${f.pr.number} ${f.pr.headRef} at ${f.pr.head.slice(0, 9)}: ${status.verdict}${note === undefined ? '' : ` (${note})`}\n`,
+  );
+  w(`  why: ${status.why}\n`);
+  for (const c of f.checks) w(`  ${c.bucket.padEnd(8)} ${c.name}\n`);
+  for (const name of f.required) {
+    if (!f.checks.some((c) => c.name === name))
+      w(`  missing  ${name} (required, not registered on this head)\n`);
+  }
+  if (f.dzBody === undefined) w('  developerz.ai: no review\n');
+  else if (f.dz === undefined)
+    w('  developerz.ai: a review it cannot read (no verdict or counts line)\n');
+  else {
+    const which = f.dz.head === f.pr.head ? 'this head' : `an older head ${f.dz.head.slice(0, 9)}`;
+    w(
+      `  developerz.ai: ${f.dz.verdict} on ${which}; Critical ${f.dz.critical} · Major ${f.dz.major} · Minor ${f.dz.minor} · Nit ${f.dz.nit}\n`,
+    );
+  }
+  w(
+    `  unresolved threads: ${f.unresolvedThreads}${f.unresolvedThreads > 0 ? ' (bin/pr-resolve --list)' : ''}\n`,
+  );
+  if (status.verdict === 'failing') {
+    for (const job of f.failedJobs.filter((j) => j.steps > 0)) {
+      const digest = new Digest();
+      for (const l of (await deps.gh.failedLog(job.run, job.job)).split('\n')) {
+        // gh prefixes "job<TAB>step<TAB>timestamp ": the message is what follows.
+        digest.push(l.replace(/^[^\t]*\t[^\t]*\t/, '').replace(/^\d{4}-[\d-]+T[\d:.]+Z ?/, ''));
+      }
+      const lines = digest.lines().filter((l) => !l.includes('Process completed with exit code'));
+      if (lines.length === 0) continue;
+      w(`  failed: ${job.name} (gh run view ${job.run} --job ${job.job} --log-failed):\n`);
+      for (const l of lines) w(`    ${l}\n`);
+    }
+  }
+  if (status.verdict === 'green' && f.pr.state !== 'MERGED') {
+    // Merge exactly the head that was verified: a later push makes this merge fail, not land.
+    w(
+      `  merge: gh pr merge ${f.pr.number} --squash --delete-branch --match-head-commit ${f.pr.head}\n`,
+    );
+  }
+}
+
+/** Waits up to budgetMs; returns the exit code. */
+export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<number> {
+  const start = deps.now();
+  let eventsWork = true;
+  for (;;) {
+    const waited = deps.now() - start;
+    let f = await facts(deps, pr, waited);
+    let status = prStatus(f);
+    if (status.verdict !== 'pending') {
+      await summary(deps, f, status);
+      return exitFor(status.verdict);
+    }
+    const left = budgetMs - waited;
+    if (left <= 0) {
+      await summary(deps, f, status, 'timed out, still pending');
+      return EXIT.timeout;
+    }
+    if (!eventsWork) {
+      // No event stream: one read per 30-45 s, jittered so many waiters do not move together.
+      await deps.sleep(Math.min(left, 30_000 + Math.floor(Math.random() * 15_000)));
+      continue;
+    }
+    const listening = deps.listen(
+      f.pr.url,
+      Math.max(1, Math.ceil(Math.min(left, LISTEN_CAP_S * 1000) / 1000)),
+    );
+    await listening.attached;
+    // Read again now that the stream is attached: an event between the read and the attach is
+    // not replayed.
+    f = await facts(deps, pr, deps.now() - start);
+    status = prStatus(f);
+    if (status.verdict !== 'pending') {
+      listening.stop();
+      await listening.done;
+      continue;
+    }
+    const code = await listening.done;
+    if (code !== 0 && code !== 8) {
+      eventsWork = false;
+      deps.write('bin/pr-wait: gh event listen is unavailable here; reading every 30-45 s\n');
+    }
+  }
+}
+
+if (import.meta.main) {
+  await main(async () => {
+    const args = parseArgs(process.argv.slice(2));
+    onlyFlags(args, ['timeout']);
+    if (args.flags.has('help')) {
+      process.stdout.write(`${HELP}\n`);
+      return EXIT.ok;
+    }
+    const pr = Number((args.positional[0] ?? '').replace(/^#/, ''));
+    if (args.positional.length !== 1 || !Number.isInteger(pr) || pr <= 0) throw usage(HELP);
+    const timeout = flagString(args, 'timeout') ?? '30m';
+    const budget = parseDuration(timeout);
+    if (budget === undefined)
+      throw usage(`bin/pr-wait: bad --timeout ${timeout} (e.g. 90s, 30m, 1h)`);
+    const root = join(import.meta.dir, '..');
+    const env = process.env['LOL_REQUIRED_CHECKS'];
+    let required: string[];
+    if (env !== undefined) required = env.split(',').filter((s) => s !== '');
+    else {
+      try {
+        required = requiredChecks(
+          readFileSync(join(root, '.dz/maintainer/maintainer.yml'), 'utf8'),
+        );
+      } catch {
+        required = [];
+      }
+    }
+    return waitPr(
+      {
+        gh: new Gh(run, root),
+        listen: ghListen,
+        now: () => Date.now(),
+        sleep: (ms) => Bun.sleep(ms),
+        write: (t) => process.stdout.write(t),
+        required,
+      },
+      pr,
+      budget,
+    );
+  });
+}

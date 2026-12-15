@@ -9,6 +9,7 @@
 #
 # Exit codes: 0 clean · 75 the tool or vcpkg is missing · other: errors found or the build failed
 set -euo pipefail
+case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
 source bin/lib.sh
 

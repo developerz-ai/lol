@@ -22,3 +22,6 @@ compile_commands.json
 .vscode/
 *.swp
 .DS_Store
+
+# dev scripts (bun install)
+/node_modules/

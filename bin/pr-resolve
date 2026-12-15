@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Resolve the review threads of a PR that already have a reply; --list shows the open ones.
+# The logic is scripts/pr-resolve.ts; `bin/pr-resolve -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/pr-resolve: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/pr-resolve.ts" "$@"

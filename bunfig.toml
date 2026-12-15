@@ -1,0 +1,9 @@
+# Bun config for the dev scripts (scripts/). https://bun.sh/docs/runtime/bunfig
+
+[install]
+exact = true
+
+[test]
+root = "scripts"
+# Sealed network: a script test talks to fakes (gh, git repos in a temp dir), never the internet.
+preload = ["./scripts/test-setup.ts"]

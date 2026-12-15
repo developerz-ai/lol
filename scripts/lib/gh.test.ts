@@ -1,0 +1,97 @@
+import { describe, expect, test } from 'bun:test';
+import { ScriptExit } from './exit';
+import { fakeRunner, line } from './fake-runner';
+import { actionsJob, Gh } from './gh';
+
+describe('Gh', () => {
+  test('a failed call ends the script naming the command, never reads as empty', async () => {
+    const gh = new Gh(
+      fakeRunner(() => ({ code: 1, stderr: 'hint: x\nHTTP 502: bad gateway\n' })).run,
+    );
+    const error = (await gh.prView(7).catch((e: unknown) => e)) as ScriptExit;
+    expect(error).toBeInstanceOf(ScriptExit);
+    expect(error.message).toContain('gh pr view 7 failed (1): HTTP 502: bad gateway');
+    expect(await gh.latestReviewBody(7, 'x', () => true).catch((e: unknown) => e)).toBeInstanceOf(
+      ScriptExit,
+    );
+  });
+
+  test('checks: pending (exit 8) parses; none registered is []; other failures throw', async () => {
+    const pending = new Gh(
+      fakeRunner(() => ({ code: 8, stdout: '[{"name":"ci","bucket":"pending","link":""}]' })).run,
+    );
+    expect(await pending.checks(7)).toEqual([{ name: 'ci', bucket: 'pending', link: '' }]);
+    const none = new Gh(
+      fakeRunner(() => ({ code: 1, stderr: 'no checks reported on the x branch' })).run,
+    );
+    expect(await none.checks(7)).toEqual([]);
+    const broken = new Gh(fakeRunner(() => ({ code: 4, stderr: 'auth' })).run);
+    expect(await broken.checks(7).catch((e: unknown) => e)).toBeInstanceOf(ScriptExit);
+  });
+
+  test('the latest review of a login that passes the filter', async () => {
+    const reviews = [
+      { user: { login: 'developerz-ai[bot]' }, body: 'old <!-- dz-reviewed-head: a -->' },
+      { user: { login: 'someone' }, body: 'lgtm' },
+      { user: { login: 'developerz-ai[bot]' }, body: 'new <!-- dz-reviewed-head: b -->' },
+      { user: null, body: 'ghost' },
+    ];
+    const gh = new Gh(fakeRunner(() => ({ stdout: JSON.stringify(reviews) })).run);
+    expect(
+      await gh.latestReviewBody(7, 'developerz-ai', (b) => b.includes('dz-reviewed-head')),
+    ).toContain('new');
+    expect(await gh.latestReviewBody(7, 'nobody', () => true)).toBeUndefined();
+  });
+
+  test('threads: every page, deduped by id', async () => {
+    const node = (id: string, resolved: boolean, comments: number) =>
+      JSON.stringify({ id, isResolved: resolved, path: 'a.ts', line: 3, comments });
+    const fake = fakeRunner((argv) => {
+      if (line(argv).startsWith('gh repo view')) return { stdout: 'o/r\n' };
+      if (line(argv).startsWith('gh api graphql --paginate')) {
+        return {
+          stdout: [node('T1', false, 1), node('T2', true, 2), node('T1', false, 1), ''].join('\n'),
+        };
+      }
+      return undefined;
+    });
+    const threads = await new Gh(fake.run).threads(7);
+    expect(threads.map((t) => [t.id, t.resolved, t.comments])).toEqual([
+      ['T1', false, 1],
+      ['T2', true, 2],
+    ]);
+    expect(fake.calls[1]).toContain('owner=o');
+  });
+
+  test('failed jobs carry their step count; resolve posts the mutation', async () => {
+    const fake = fakeRunner((argv) => {
+      if (argv[1] === 'run') {
+        return {
+          stdout: JSON.stringify({
+            jobs: [
+              { databaseId: 1, name: 'a', conclusion: 'failure', steps: [] },
+              { databaseId: 2, name: 'b', conclusion: 'success', steps: [{}] },
+              { databaseId: 3, name: 'c', conclusion: 'failure', steps: [{}, {}] },
+            ],
+          }),
+        };
+      }
+      return {};
+    });
+    const gh = new Gh(fake.run);
+    expect(await gh.failedJobs('9')).toEqual([
+      { run: '9', job: '1', name: 'a', steps: 0 },
+      { run: '9', job: '3', name: 'c', steps: 2 },
+    ]);
+    await gh.resolveThread('T1');
+    expect(line(fake.calls.at(-1) ?? [])).toContain('id=T1');
+  });
+
+  test('actionsJob reads run and job ids from a job URL', () => {
+    expect(actionsJob('https://github.com/o/r/actions/runs/5/job/6')).toEqual({
+      run: '5',
+      job: '6',
+    });
+    expect(actionsJob('https://www.example.com')).toBeUndefined();
+  });
+});

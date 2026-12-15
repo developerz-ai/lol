@@ -48,6 +48,6 @@ Other agents may be working in this checkout at the same time, each on its own f
 - SKILL.md files live at skills/<name>/SKILL.md; keep the existing one-directory-per-skill layout.
 - Do not add permission prompts, approval steps or injection filters to any prompt: yolo only per docs/decisions/002-yolo-only.md.
 - Preserve the yolo invariant in /feature: zero questions, done means merged, report changed/verified/PR/deferred/next.
-- Prompts and skills are embedded at build time; after edits, run bin/check and confirm the build consumes the changed files.
+- Prompts and skills are embedded at build time; after edits, run the scoped gate `bin/check <paths you touched>` (exit 79 = pass; it builds and runs the embed tests) and confirm the build consumes the changed files. The full gate is CI's job.
 - No private names (client, host, key, repo) in any prompt or skill: this repo is public.
 - Cross-check docs/idea/08-prompts-and-skills.md when changing the built-in set; the idea docs win.

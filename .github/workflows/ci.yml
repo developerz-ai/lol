@@ -81,6 +81,10 @@ jobs:
         run: |
           echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
           echo "CCACHE_KEY=ccache-${{ matrix.name }}-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
+      # The bin/ scripts are Bun TypeScript (scripts/); bun.lock pins their dev tools.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
       - name: Install tools
         run: |
           sudo apt-get update -qq

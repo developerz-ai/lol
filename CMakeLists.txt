@@ -185,8 +185,5 @@ if(LOL_BUILD_TESTS)
   set_tests_properties(unknown_flag_fails PROPERTIES WILL_FAIL TRUE)
 endif()
 
-# ---- build speed and script tests (cmake/) --------------------------------------------
+# ---- precompiled headers (cmake/pch.cmake) -----------------------------------------------
 include(cmake/pch.cmake)
-if(LOL_BUILD_TESTS)
-  include(cmake/script_tests.cmake)
-endif()

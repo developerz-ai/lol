@@ -1,0 +1,7 @@
+// Preloaded by `bun test` (bunfig.toml): the scripts' tests talk to fakes, never the network. A
+// test that reaches the internet is a flake with an outage attached.
+export const SEALED = 'X_NETWORK_SEALED: a scripts test tried to reach the network. Use a fake.';
+
+globalThis.fetch = Object.assign((): Promise<Response> => Promise.reject(new Error(SEALED)), {
+  preconnect: () => undefined,
+}) as typeof fetch;

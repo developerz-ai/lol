@@ -1,0 +1,76 @@
+// The CMake and ninja plumbing every build script shares: configure (from scratch when the
+// compiler changed), build that keeps going past a failing file, and which files a preset builds.
+
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Steps } from './log';
+
+/** The compiler a build dir was configured with, or undefined. */
+export function cachedCompiler(root: string, preset: string): string | undefined {
+  const cache = join(root, 'build', preset, 'CMakeCache.txt');
+  if (!existsSync(cache)) return undefined;
+  return /^CMAKE_CXX_COMPILER:[A-Z]*=(.+)$/m.exec(readFileSync(cache, 'utf8'))?.[1];
+}
+
+const real = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/**
+ * Configure build/<preset> when it has no build files (or always), and from scratch (--fresh)
+ * when it was configured with another compiler than `cxx`: CMake would otherwise keep the old one
+ * silently, and bin/ci gcc-14 would grade with whatever came first.
+ */
+export async function configure(
+  steps: Steps,
+  root: string,
+  preset: string,
+  cxx: string,
+  always = false,
+): Promise<void> {
+  const have = cachedCompiler(root, preset);
+  const want = Bun.which(cxx) ?? cxx;
+  const fresh = have !== undefined && real(have) !== real(want);
+  if (!always && !fresh && existsSync(join(root, 'build', preset, 'build.ninja'))) return;
+  await steps.step(
+    `${preset} configure`,
+    ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
+    {
+      cwd: root,
+      heavy: true,
+    },
+  );
+}
+
+/** Build, past a failing translation unit (ninja -k 0): one round reports every broken file. */
+export async function build(
+  steps: Steps,
+  root: string,
+  preset: string,
+  targets: readonly string[] = [],
+  name = `${preset} build`,
+): Promise<void> {
+  const target = targets.length === 0 ? [] : ['--target', ...targets];
+  await steps.step(name, ['cmake', '--build', '--preset', preset, ...target, '--', '-k', '0'], {
+    cwd: root,
+    heavy: true,
+  });
+}
+
+/** The repo-relative files a preset's compile database builds. */
+export function compiledFiles(root: string, preset: string): Set<string> {
+  const db = join(root, 'build', preset, 'compile_commands.json');
+  if (!existsSync(db)) return new Set();
+  const entries = JSON.parse(readFileSync(db, 'utf8')) as { file: string }[];
+  const prefix = `${real(root)}/`;
+  return new Set(
+    entries
+      .map((e) => real(e.file))
+      .filter((f) => f.startsWith(prefix))
+      .map((f) => f.slice(prefix.length)),
+  );
+}
