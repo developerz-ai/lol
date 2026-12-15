@@ -3,7 +3,6 @@
 #include <cctype>
 #include <charconv>
 #include <format>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,7 +15,10 @@ struct Frame {
     bool unbounded = false; // an unbounded quantifier somewhere inside
 };
 
+// The atom a quantifier would apply to. A plain struct with `present` rather than an optional:
+// GCC's -Wmaybe-uninitialized misreads std::optional<Atom> here under -O2 -fsanitize=thread.
 struct Atom {
+    bool present = false; // false: nothing a quantifier could repeat
     bool group = false;
     bool inner_unbounded = false;
     std::size_t start = 0;
@@ -104,15 +106,15 @@ std::size_t group_body(std::string_view p, std::size_t i) {
 
 std::expected<void, std::string> check_regex(std::string_view p) {
     std::vector<Frame> frames{Frame{}};
-    std::optional<Atom> last;
+    Atom last;
     std::size_t i = 0;
     while (i < p.size()) {
         const char c = p[i];
         bool repeats = false;
         bool unbounded = false;
-        if (const auto qlen = quantifier(p, i, repeats, unbounded); qlen > 0 && last) {
-            if (last->group && last->inner_unbounded && repeats) {
-                const auto shown = p.substr(last->start, i + qlen - last->start);
+        if (const auto qlen = quantifier(p, i, repeats, unbounded); qlen > 0 && last.present) {
+            if (last.group && last.inner_unbounded && repeats) {
+                const auto shown = p.substr(last.start, i + qlen - last.start);
                 return std::unexpected(std::format(
                     "pattern part `{}` repeats a group that already repeats (a nested quantifier): "
                     "the regex fallback can backtrack forever on it. Drop the outer repeat "
@@ -127,12 +129,12 @@ std::expected<void, std::string> check_regex(std::string_view p) {
             if (i < p.size() && (p[i] == '?' || p[i] == '+')) {
                 ++i; // lazy / possessive modifier
             }
-            last.reset();
+            last = Atom{};
             continue;
         }
         switch (c) {
         case '\\':
-            last = Atom{.group = false, .inner_unbounded = false, .start = i};
+            last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = i};
             i += 2;
             continue;
         case '[': {
@@ -148,31 +150,34 @@ std::expected<void, std::string> check_regex(std::string_view p) {
                 i += p[i] == '\\' ? 2U : 1U;
             }
             ++i;
-            last = Atom{.group = false, .inner_unbounded = false, .start = start};
+            last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = start};
             continue;
         }
         case '(':
             frames.push_back(Frame{.open = i, .unbounded = false});
             i = group_body(p, i);
-            last.reset();
+            last = Atom{};
             continue;
         case ')':
             if (frames.size() > 1) {
                 const auto f = frames.back();
                 frames.pop_back();
                 frames.back().unbounded = frames.back().unbounded || f.unbounded;
-                last = Atom{.group = true, .inner_unbounded = f.unbounded, .start = f.open};
+                last = Atom{.present = true,
+                            .group = true,
+                            .inner_unbounded = f.unbounded,
+                            .start = f.open};
             } else {
-                last.reset();
+                last = Atom{};
             }
             ++i;
             continue;
         case '|':
-            last.reset();
+            last = Atom{};
             ++i;
             continue;
         default:
-            last = Atom{.group = false, .inner_unbounded = false, .start = i};
+            last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = i};
             ++i;
         }
     }
