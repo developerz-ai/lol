@@ -408,3 +408,34 @@ TEST_CASE("catalog: endpoints that differ by tenant keep separate lists", "[prov
     REQUIRE(home->models.size() == 1);
     CHECK(home->models[0].id == "home-model");
 }
+
+TEST_CASE("priced_id drops a dialect prefix in front of vendor/model", "[provider][catalog]") {
+    CHECK(priced_id("anthropic/openai/gpt-5") == "openai/gpt-5");
+    CHECK(priced_id("anthropic/anthropic/claude-sonnet-4.5") == "anthropic/claude-sonnet-4.5");
+    CHECK(priced_id("anthropic/claude-sonnet-4.5") == "anthropic/claude-sonnet-4.5");
+    CHECK(priced_id("claude-sonnet-4-5") == "claude-sonnet-4-5");
+}
+
+TEST_CASE("OpenRouter's Anthropic-view ids find their price", "[provider][catalog]") {
+    // The ids as OpenRouter's Anthropic-compatible view returns them, no price in the list.
+    constexpr std::string_view kAnthropicView = R"json({"data":[
+      {"type":"model","id":"anthropic/openai/gpt-test","display_name":"GPT Test"}],
+      "has_more":false})json";
+    constexpr std::string_view kDev = R"json({"openrouter":{"id":"openrouter","models":{
+      "openai/gpt-test":{"id":"openai/gpt-test","name":"GPT Test",
+                         "cost":{"input":1.25,"output":10}}}}})json";
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kAnthropicView));
+    t.push(ok(kDev));
+    const auto r =
+        run(catalog.models(ep("openrouter", "https://openrouter.ai/api", Dialect::anthropic)));
+    REQUIRE(r.has_value());
+    REQUIRE(r->models.size() == 1);
+    CHECK(r->models[0].pricing == Pricing{.in = 1.25, .out = 10});
+    // A lookup by either spelling finds it.
+    CHECK(catalog.find("openrouter", "openai/gpt-test").has_value());
+    CHECK(catalog.find("openrouter", "anthropic/openai/gpt-test").has_value());
+}

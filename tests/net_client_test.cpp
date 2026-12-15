@@ -472,6 +472,45 @@ TEST_CASE("client: a POST the pooled connection drops is never sent twice", "[ne
     CHECK(server.requests().size() == 2);
 }
 
+TEST_CASE("client: a POST that opts in is replayed once when a pooled connection drops it",
+          "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    // A server that resets connections it considers idle: the POST on the pooled one dies.
+    const FakeServer server(
+        [&](const Received&) { return ++seen == 2 ? Script{Close{}} : ok("fresh"); });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto post = run(
+        ioc,
+        client.request(
+            {.method = Method::post, .url = server.url(), .body = "$", .replay_unanswered = true}));
+    REQUIRE(post.has_value());
+    CHECK(post->body == "fresh");
+    CHECK(server.requests().size() == 3);
+    CHECK(client.stats().reused == 1);
+    CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: a replayed POST is sent at most twice", "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    const FakeServer server(
+        [&](const Received&) { return ++seen == 1 ? ok("first") : Script{Close{}}; });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto post = run(
+        ioc,
+        client.request(
+            {.method = Method::post, .url = server.url(), .body = "$", .replay_unanswered = true}));
+    REQUIRE_FALSE(post.has_value()); // the fresh connection drops it too: no third send
+    CHECK(server.requests().size() == 3);
+}
+
+TEST_CASE("client: the pool keeps idle sockets 20 s by default", "[net][client][pool]") {
+    CHECK(ClientOptions{}.pool_idle_timeout == std::chrono::seconds{20});
+}
+
 TEST_CASE("client: a PUT answered only by a 1xx before the close is not replayed",
           "[net][client][pool]") {
     std::atomic<int> seen{0};

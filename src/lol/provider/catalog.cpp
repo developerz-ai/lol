@@ -142,6 +142,15 @@ std::string normalize_id(std::string_view id) {
     return out;
 }
 
+std::string_view priced_id(std::string_view id) {
+    for (const std::string_view dialect : {"anthropic/", "openai/"}) {
+        if (id.starts_with(dialect) && id.substr(dialect.size()).contains('/')) {
+            return id.substr(dialect.size());
+        }
+    }
+    return id;
+}
+
 std::expected<std::vector<ModelInfo>, std::string> parse_model_list(std::string_view body) {
     boost::system::error_code ec{};
     const auto v = boost::json::parse(body, ec);
@@ -266,7 +275,8 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
     for (auto& m : models) {
         const ModelInfo* own = nullptr;
         if (!seller.empty()) {
-            if (const auto it = dev.find(std::string{seller} + "/" + m.id); it != dev.end()) {
+            if (const auto it = dev.find(std::string{seller} + "/" + std::string{priced_id(m.id)});
+                it != dev.end()) {
                 own = &it->second;
             }
         }
@@ -601,7 +611,12 @@ std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_vi
     if (it == known_.end()) {
         return std::nullopt;
     }
-    const auto m = std::ranges::find(it->second, model, &ModelInfo::id);
+    auto m = std::ranges::find(it->second, model, &ModelInfo::id);
+    if (m == it->second.end()) {
+        m = std::ranges::find_if(it->second, [&](const ModelInfo& info) {
+            return priced_id(info.id) == priced_id(model);
+        });
+    }
     return m != it->second.end() ? std::optional{*m} : std::nullopt;
 }
 

@@ -369,3 +369,22 @@ TEST_CASE("router: a target that hit its quota this turn is tried again once it 
     CHECK(r->provider == "zai");
     CHECK(w.listener.parks.empty());
 }
+
+TEST_CASE("router: a dialect-prefixed model id is priced from the plain listing",
+          "[provider][router]") {
+    World w;
+    MemoryKv kv;
+    Catalog catalog(w.transport, kv, w.clock);
+    // OpenRouter's own /models pricing, authoritative for OpenRouter.
+    w.transport.push(response(
+        200,
+        R"({"data":[{"id":"openai/gpt-test","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})"));
+    w.transport.push(response(200, "{}")); // models.dev
+    REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "anthropic/openai/gpt-test"}}, &catalog);
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    REQUIRE(w.listener.usage.size() == 1);
+    CHECK(w.listener.usage[0].cost_usd.has_value());
+}

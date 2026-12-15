@@ -1042,9 +1042,10 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
     const std::string key = pool_key(url, via, owner);
     // A pooled connection the server closed meanwhile fails before any response byte. An
     // idempotent request is retried once on a fresh connection; a POST may have been
-    // processed, so it is never sent twice.
+    // processed, so it is sent twice only when the caller opts in (Request::replay_unanswered).
     const bool replayable = request.method == Method::get || request.method == Method::head ||
-                            request.method == Method::put || request.method == Method::delete_;
+                            request.method == Method::put || request.method == Method::delete_ ||
+                            request.replay_unanswered;
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto conn = attempt == 0 ? take_idle(key) : nullptr;
         const bool was_reused = conn != nullptr;

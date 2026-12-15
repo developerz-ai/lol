@@ -80,10 +80,13 @@ inline void malformed(std::string_view data, EventSink& out) {
 json_post(std::string url, const boost::json::value& body, std::vector<net::Header> headers) {
     headers.push_back({"content-type", "application/json"});
     headers.push_back({"accept", "text/event-stream"});
+    // replay_unanswered: a stale pooled connection that drops the call before any byte is
+    // retried once on a fresh one (the server never answered; a long tool phase idles the pool).
     return net::Request{.method = net::Method::post,
                         .url = std::move(url),
                         .headers = std::move(headers),
-                        .body = boost::json::serialize(body)};
+                        .body = boost::json::serialize(body),
+                        .replay_unanswered = true};
 }
 
 [[nodiscard]] inline bool has_tool_history(const Request& request) {

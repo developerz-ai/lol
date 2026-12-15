@@ -44,6 +44,10 @@ struct Request {
     // generation is fine and a silently dead stream is not.
     std::chrono::milliseconds idle_timeout{std::chrono::seconds{120}};
     bool follow_redirects = true;
+    // A POST/PATCH that a reused pooled connection drops before any response byte is sent once
+    // more on a fresh connection. Off by default: the server may have acted on it. A model call
+    // turns it on: the server never answered, and a stale keep-alive is the usual cause.
+    bool replay_unanswered = false;
 };
 
 // Case-insensitive header lookup; the first match.
@@ -67,7 +71,9 @@ struct ClientOptions {
     std::string user_agent{}; // empty = "lol/<version>"
     HostResolver resolver{};  // empty = the system's getaddrinfo; tests pass a fake
     std::size_t max_idle_per_host = 8;
-    std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{90}};
+    // Below the keep-alive timeout of common servers and proxies (often 30-60 s): a socket idle
+    // longer is likely closed on the far side, so it is dropped rather than reused.
+    std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{20}};
     std::chrono::milliseconds dns_ttl{std::chrono::seconds{60}};
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{30}};
     std::chrono::milliseconds happy_eyeballs_delay{250};
