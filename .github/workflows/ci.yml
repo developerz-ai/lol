@@ -119,15 +119,19 @@ jobs:
       - name: Job summary header
         run: printf '### bin/check (%s) %s\n\n| stage | result | time |\n| --- | --- | --- |\n' "${{ matrix.name }}" "${{ matrix.args }}" >> "$GITHUB_STEP_SUMMARY"
       - run: bin/check ${{ matrix.args }}
-      # The SIMD kernel budgets (docs/idea/16-systems-tricks.md § SIMD): every kernel beats its
-      # scalar reference by the ratio bench/kernels.json asks, on this runner's CPU. A release build
-      # (sanitizers would distort the ratio), on one compiler (the kernels are the same code).
+      # The SIMD kernel budgets (docs/idea/16-systems-tricks.md § SIMD) on a shared runner: red
+      # only for a clear regression (a kernel under 1.2x its scalar reference, or the scalar path
+      # dispatched); under a bench/kernels.json budget but over the floor is a warning in the job
+      # summary. The strict budgets are bench/run.sh's, on a quiet box. A release build (sanitizers
+      # would distort the ratio), on one compiler (the kernels are the same code).
       - name: Kernel bench
         if: matrix.name == 'gcc-14'
         run: |
           source bench/lib.sh
           kernels=$(build_release_target lol_bench_kernels)
-          "$kernels" --check bench/kernels.json
+          for run in 1 2 3 4 5; do # TEMPORARY: five runs to show the gate is steady
+            "$kernels" --check bench/kernels.json --floor 1.2 --summary "$GITHUB_STEP_SUMMARY"
+          done
       - name: Job summary
         if: always()
         env:

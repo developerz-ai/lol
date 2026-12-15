@@ -37,7 +37,7 @@ Every byte a provider streams, a tool prints or the UI draws is scanned at least
 | `find_literal(h, n)` | grep fallback literal prefilter, guards' diff scans (wired when tools lands) | Muła's generic SIMD search: compare the needle's first and last byte at every window, `memcmp` only where both match. Needles over 64 bytes go to libc's two-way `memmem`, so the worst case stays linear |
 | `MultiLiteral` | key scrubber prefilter (`config/scrub`): from its root the automaton jumps to the next candidate | Teddy-style: the first two bytes of every pattern in 8 buckets, matched with four nibble table lookups (`pshufb`/`tbl`) per vector; a candidate is verified by the Aho–Corasick automaton, so the automaton only runs near a possible key. A start in the last byte of a chunk is a candidate, so a stream that holds back its tail never misses a split key. SSE2 has no byte shuffle (Highway emulates it at a quarter of scalar speed), so that target runs the scalar pair scan and the `multi_literal` budget does not apply to it (`except` in `bench/kernels.json`) |
 
-Budgets (`bench/kernels.json`, checked in CI and by `bench/run.sh` through `lol_bench_kernels --check`): the default implementation must beat the scalar reference by a minimum ratio per case, set at about half the smallest speedup measured on two CI CPUs. A ratio, not GB/s: it holds on any CPU and under load, where an absolute number would be noise.
+Budgets (`bench/kernels.json`): the default implementation must beat the scalar reference by a minimum ratio per case. A ratio, not GB/s: it holds on any CPU. Each case runs 9 rounds that time every implementation, scalar first and last in turn so drift on a shared box hits both ends; the speedup is the median of the per-round ratios. Each budget is at most 0.75× the smallest speedup over 12 CI runs on two runner CPUs (Xeon with AVX-512, Zen 4). `bench/run.sh` grades them strictly, on a quiet box. CI's shared runners fail only on a clear regression: a case under 1.2× (a kernel gone scalar) or the scalar path dispatched while SIMD targets exist. A case between that floor and its budget is a warning in the job summary.
 
 | Case (4 MiB input) | Budget | Measured (Xeon AVX-512 / Zen 4) |
 |---|---|---|
@@ -46,9 +46,11 @@ Budgets (`bench/kernels.json`, checked in CI and by `bench/run.sh` through `lol_
 | `multi_literal` (11 patterns) | ≥ 8× (not on SSE2) | 19–32×, 26–34 GB/s |
 | `scrub` (2 configured keys + the shapes, prose) | ≥ 4× (not on SSE2) | 8–32×; 0.11 GB/s before (one automaton step a byte) → 9.4 GB/s (Xeon) / 33 GB/s (Zen 4) |
 | `sse_parse` (OpenAI-style deltas) | ≥ 2× | 3.7–4.0×, ~2 → 6.6–8.1 GB/s |
-| `ui_sanitize` (prose) | ≥ 1.8× | 2.8×, 6 GB/s (was 0.5 GB/s decoding every byte) |
+| `ui_sanitize` (prose) | ≥ 1.3× | 1.7–3.5×, 5–9 GB/s (was 0.5 GB/s decoding every byte) |
 | `ui_width` (one line) | ≥ 4× | 7–16×, 0.17 → 28–80 GB/s |
-| `ui_sanitize_cjk`, `ui_strip_ansi` | none | ~1×: per-code-point and per-escape work dominates (0.6–2.7 GB/s). The kernels check the first 16 bytes one by one before they dispatch, so a hit that close never pays for the dispatch | Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md)): all kernels on all targets plus Highway's dispatch are ~30 KB of code, and dispatch is resolved on a kernel's first call, never at startup.
+| `ui_sanitize_cjk`, `ui_strip_ansi` | none | ~1×: per-code-point and per-escape work dominates (0.6–2.7 GB/s). The kernels check the first 16 bytes one by one before they dispatch, so a hit that close never pays for the dispatch |
+
+Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md)): all kernels on all targets plus Highway's dispatch are ~30 KB of code, and dispatch is resolved on a kernel's first call, never at startup.
 
 ## Sockets and HTTP
 | Trick | Why |

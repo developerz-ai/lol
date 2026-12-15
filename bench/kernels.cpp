@@ -1,12 +1,22 @@
 // lol-bench-kernels: throughput of the byte-crunching hot paths (16 § SIMD), on every kernel
 // implementation this CPU runs (the scalar reference and each SIMD target), in GB/s.
 //
-//   lol_bench_kernels [--check <kernels.json>] [--mib N]
+//   lol_bench_kernels [--check <kernels.json>] [--floor X] [--rounds N] [--summary <file>] [--mib
+//   N]
 //
-// --check fails (exit 1) when the default implementation is not at least `min_speedup` times the
-// scalar reference on a case, or when a case listed there is not measured. A ratio, not an
-// absolute number: it holds on any CPU and any load, so it is a budget CI and a busy box can grade.
-// Built by CMake from lol_core (release preset); bench/run.sh runs it.
+// Each case is timed in --rounds rounds (default 9). A round times every implementation once,
+// scalar first on even rounds and last on odd ones, so drift on a shared box hits both ends of the
+// ratio alike. Reported: the median GB/s per implementation, and the speedup = the median over
+// rounds of (default implementation / scalar reference) in the same round.
+//
+// --check grades the speedups against `min_speedup` per case in kernels.json, and fails when the
+// default implementation is the scalar one although SIMD targets exist (a lost dispatch).
+//   without --floor  strict: any case under its budget fails (bench/run.sh, a quiet box);
+//   with --floor X   only a case under X fails (dispatch lost or a kernel gone scalar); a case
+//                    between X and its budget is a warning (CI on shared runners).
+// --summary appends the verdicts as a Markdown table (CI passes $GITHUB_STEP_SUMMARY).
+// A ratio, not an absolute number: it holds on any CPU. Built by CMake from lol_core (release
+// preset); bench/run.sh and CI run it.
 
 #include "lol/config/scrub.hpp"
 #include "lol/net/sse.hpp"
@@ -55,23 +65,51 @@ struct Case {
     std::optional<std::size_t> expect = std::nullopt;
 };
 
-// Best of `rounds` timed runs, each repeated until it takes at least 20 ms: the minimum is the
-// least disturbed by other load on the box.
-double gbps(const Case& c, int rounds) {
-    double best = 0;
+// One timed sample: `c` repeated until it has run for at least 20 ms, in GB/s.
+double gbps(const Case& c) {
+    std::size_t reps = 0;
+    const auto start = Clock::now();
+    auto now = start;
+    do {
+        g_sink += c.run();
+        ++reps;
+        now = Clock::now();
+    } while (now - start < std::chrono::milliseconds(20));
+    const double secs = std::chrono::duration<double>(now - start).count();
+    return static_cast<double>(c.bytes * reps) / secs / 1e9;
+}
+
+double median(std::vector<double> v) {
+    std::ranges::sort(v);
+    const auto n = v.size();
+    return n % 2 == 1 ? v[n / 2] : (v[(n / 2) - 1] + v[n / 2]) / 2;
+}
+
+struct Measured {
+    std::vector<double> gbps; // median per implementation, in implementations() order
+    double speedup;           // median over rounds of default / scalar
+};
+
+// Times `c` on every implementation in `rounds` alternating rounds (see the file comment).
+Measured measure(const Case& c, const std::vector<std::string>& impls, int rounds) {
+    std::vector<std::vector<double>> samples(impls.size());
+    std::vector<double> ratios;
     for (int r = 0; r < rounds; ++r) {
-        std::size_t reps = 0;
-        const auto start = Clock::now();
-        auto now = start;
-        do {
-            g_sink += c.run();
-            ++reps;
-            now = Clock::now();
-        } while (now - start < std::chrono::milliseconds(20));
-        const double secs = std::chrono::duration<double>(now - start).count();
-        best = std::max(best, static_cast<double>(c.bytes * reps) / secs / 1e9);
+        std::vector<double> round(impls.size());
+        for (std::size_t k = 0; k < impls.size(); ++k) {
+            const auto i = r % 2 == 0 ? k : impls.size() - 1 - k;
+            simd::use_implementation(impls[i]);
+            round[i] = gbps(c);
+            samples[i].push_back(round[i]);
+        }
+        ratios.push_back(round.back() / round.front()); // default (widest) over scalar
     }
-    return best;
+    simd::use_implementation({});
+    Measured m{.gbps = {}, .speedup = median(ratios)};
+    for (auto& s : samples) {
+        m.gbps.push_back(median(std::move(s)));
+    }
+    return m;
 }
 
 std::string prose(std::size_t n, std::mt19937& rng) {
@@ -276,30 +314,47 @@ std::expected<std::map<std::string, Budget>, std::string> read_budgets(const std
 
 int main(int argc, char** argv) {
     std::string check;
+    std::string summary;
+    std::optional<double> floor;
     std::size_t mib = 4;
+    int rounds = 9;
     const std::vector<std::string_view> args(argv + 1, argv + argc);
+    const auto number = [](std::string_view v) {
+        return std::strtod(std::string(v).c_str(), nullptr);
+    };
     for (std::size_t i = 0; i < args.size(); ++i) {
-        if (args[i] == "--check" && i + 1 < args.size()) {
+        const bool value = i + 1 < args.size();
+        if (args[i] == "--check" && value) {
             check = args[++i];
-        } else if (args[i] == "--mib" && i + 1 < args.size()) {
-            mib = std::strtoul(std::string(args[++i]).c_str(), nullptr, 10);
+        } else if (args[i] == "--summary" && value) {
+            summary = args[++i];
+        } else if (args[i] == "--floor" && value) {
+            floor = number(args[++i]);
+        } else if (args[i] == "--rounds" && value) {
+            rounds = static_cast<int>(number(args[++i]));
+        } else if (args[i] == "--mib" && value) {
+            mib = static_cast<std::size_t>(number(args[++i]));
         } else {
-            std::println(stderr, "usage: lol_bench_kernels [--check <kernels.json>] [--mib N]");
+            std::println(stderr,
+                         "usage: lol_bench_kernels [--check <kernels.json>] [--floor X] "
+                         "[--rounds N] [--summary <file>] [--mib N]");
             return 2;
         }
     }
+    if (rounds < 1 || mib < 1 || (floor && !(*floor > 0))) {
+        std::println(stderr, "lol_bench_kernels: --rounds, --mib and --floor must be positive");
+        return 2;
+    }
     const auto impls = simd::implementations();
     const auto all = cases(mib);
-    std::print("{:<18}", "GB/s");
+    std::print("{:<18}", "GB/s (median)");
     for (const auto& name : impls) {
         std::print(" {:>9}", name);
     }
     std::println(" {:>8}", "speedup");
     std::map<std::string, double> speedup;
     for (const auto& c : all) {
-        std::print("{:<18}", c.name);
-        double scalar = 0;
-        double best = 0;
+        // Correctness first, on every implementation: a kernel that does less work fails here.
         auto expect = c.expect;
         for (const auto& name : impls) {
             simd::use_implementation(name);
@@ -308,23 +363,22 @@ int main(int argc, char** argv) {
                 expect = got; // the scalar reference comes first
             } else if (got != *expect) {
                 std::println(stderr,
-                             "\nlol_bench_kernels: {} on {}: returned {}, expected {}",
+                             "lol_bench_kernels: {} on {}: returned {}, expected {}",
                              c.name,
                              name,
                              got,
                              *expect);
                 return 1;
             }
-            const double v = gbps(c, 5);
-            if (name == "scalar") {
-                scalar = v;
-            }
-            best = v; // the default implementation is the last
-            std::print(" {:>9.2f}", v);
         }
         simd::use_implementation({});
-        speedup[c.name] = scalar > 0 ? best / scalar : 0;
-        std::println(" {:>7.1f}x", speedup[c.name]);
+        const auto m = measure(c, impls, rounds);
+        std::print("{:<18}", c.name);
+        for (const auto v : m.gbps) {
+            std::print(" {:>9.2f}", v);
+        }
+        speedup[c.name] = m.speedup;
+        std::println(" {:>7.1f}x", m.speedup);
     }
     std::println(stderr, "(sink {})", g_sink % 2);
     if (check.empty()) {
@@ -337,22 +391,59 @@ int main(int argc, char** argv) {
     }
     const auto chosen = simd::implementation();
     int failures = 0;
+    int warnings = 0;
+    std::string table = std::format(
+        "\n#### SIMD kernels on {} ({} rounds{})\n\n| case | speedup | budget | verdict |\n"
+        "| --- | --- | --- | --- |\n",
+        chosen,
+        rounds,
+        floor ? std::format(", fails below {:.2f}x", *floor) : std::string{", strict"});
+    if (impls.size() > 1 && chosen == "scalar") {
+        std::println(stderr, "lol_bench_kernels: dispatch lost: the default is the scalar path");
+        table += "| dispatch | - | a SIMD target | **FAIL**: the default is the scalar path |\n";
+        ++failures;
+    }
     for (const auto& [name, budget] : *budgets) {
         const auto it = speedup.find(name);
         const auto min = budget.min_speedup;
+        std::string verdict = "ok";
         if (it == speedup.end()) {
-            std::println(stderr, "lol_bench_kernels: {}: not measured", name);
+            verdict = "**FAIL**: not measured";
             ++failures;
         } else if (std::ranges::contains(budget.except, chosen)) {
-            std::println(stderr, "lol_bench_kernels: {}: no budget on {}", name, chosen);
-        } else if (it->second < min) {
-            std::println(stderr,
-                         "lol_bench_kernels: {}: {:.2f}x the scalar reference, budget {:.2f}x",
-                         name,
-                         it->second,
-                         min);
+            verdict = std::format("no budget on {}", chosen);
+        } else if (floor && it->second < *floor) {
+            verdict = std::format("**FAIL**: under the {:.2f}x floor", *floor);
             ++failures;
+        } else if (it->second < min) {
+            if (floor) {
+                verdict = "warning: under budget, over the floor";
+                ++warnings;
+            } else {
+                verdict = "**FAIL**: under budget";
+                ++failures;
+            }
+        }
+        const double got = it == speedup.end() ? 0.0 : it->second;
+        if (verdict != "ok" && !verdict.starts_with("no budget")) {
+            std::println(stderr,
+                         "lol_bench_kernels: {}: {:.2f}x the scalar reference, budget {:.2f}x: {}",
+                         name,
+                         got,
+                         min,
+                         verdict);
+        }
+        table += std::format("| {} | {:.2f}x | {:.2f}x | {} |\n", name, got, min, verdict);
+    }
+    if (!summary.empty()) {
+        if (std::FILE* out = std::fopen(summary.c_str(), "ae"); out != nullptr) {
+            std::fputs(table.c_str(), out);
+            std::fclose(out);
+        } else {
+            std::println(stderr, "lol_bench_kernels: cannot append to {}", summary);
+            return 1;
         }
     }
+    std::println(stderr, "lol_bench_kernels: {} failure(s), {} warning(s)", failures, warnings);
     return failures == 0 ? 0 : 1;
 }
