@@ -17,11 +17,6 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/process/v2/default_launcher.hpp>
-#include <boost/process/v2/environment.hpp>
-#include <boost/process/v2/process.hpp>
-#include <boost/process/v2/start_dir.hpp>
-#include <boost/process/v2/stdio.hpp>
 
 #include <algorithm>
 #include <array>
@@ -42,7 +37,6 @@ extern char**
 
 namespace lol::tools {
 
-namespace bp = boost::process::v2;
 namespace asio = boost::asio;
 
 namespace {
@@ -50,65 +44,100 @@ namespace {
 constexpr auto kPoll = std::chrono::milliseconds(50);
 constexpr auto kAfterKill = std::chrono::milliseconds(2000);
 
-// Runs in the forked child before exec: only async-signal-safe calls.
-struct ChildSetup {
+// Everything the child needs, built before fork. lol is multithreaded: after fork the child may
+// run only async-signal-safe calls, since another thread may have held the allocator's (or
+// ASan's, or a logger's) lock at the moment of fork and nobody will ever release it in the
+// child. So no allocation, no std::string, no library hook: plain syscalls, then execve.
+struct ChildPlan {
+    const char* exe = nullptr;
+    char* const* argv = nullptr;
+    char* const* envp = nullptr;
+    const char* cwd = nullptr; // nullptr: inherit
     pid_t parent = 0;
     int nice = 0;
     int stdin_fd = -1; // -1: /dev/null
     int stdout_fd = -1;
     int stderr_fd = -1;
-    int cwd_fd = -1; // becomes fd 3
-
-    template <typename Launcher>
-    boost::system::error_code on_setup(Launcher& launcher,
-                                       const bp::filesystem::path& /*exe*/,
-                                       const char* const*& /*argv*/) {
-        if (cwd_fd >= 0) {
-            launcher.fd_whitelist.push_back(3);
-        }
-        return {};
-    }
-
-    template <typename Launcher>
-    boost::system::error_code on_exec_setup(Launcher& /*launcher*/,
-                                            const bp::filesystem::path& /*exe*/,
-                                            const char* const*& /*argv*/) {
-        // Own process group: a tree kill is kill(-pgid). Also leaves the parent's job control.
-        if (::setpgid(0, 0) != 0) {
-            return {errno, boost::system::system_category()};
-        }
-        // lol dying (even kill -9) takes the child with it. Re-check the parent after prctl: it
-        // may have died between fork and here.
-        if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
-            return {errno, boost::system::system_category()};
-        }
-        if (::getppid() != parent) {
-            ::_exit(127);
-        }
-        if (nice != 0) {
-            (void)::setpriority(PRIO_PROCESS, 0, nice); // best effort: a capped nice still runs
-        }
-        int devnull = -1;
-        if (stdin_fd < 0) {
-            devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-            if (devnull < 0) {
-                return {errno, boost::system::system_category()};
-            }
-        }
-        const std::array<std::pair<int, int>, 4> moves{{
-            {stdin_fd >= 0 ? stdin_fd : devnull, 0},
-            {stdout_fd, 1},
-            {stderr_fd, 2},
-            {cwd_fd, 3},
-        }};
-        for (const auto& [from, to] : moves) {
-            if (from >= 0 && ::dup2(from, to) < 0) {
-                return {errno, boost::system::system_category()};
-            }
-        }
-        return {};
-    }
+    int cwd_fd = -1;    // becomes fd 3
+    int report_fd = -1; // CLOEXEC: the child writes errno here when it fails before exec
 };
+
+// Child side of fork. Never returns.
+[[noreturn]] void run_child(const ChildPlan& plan) noexcept {
+    // The report pipe moves above the stdio targets first: its number may be one of 0-3.
+    const int report = ::fcntl(plan.report_fd, F_DUPFD_CLOEXEC, 10);
+    const auto fail = [report]() noexcept {
+        const int e = errno;
+        if (report >= 0) {
+            (void)!::write(report, &e, sizeof e);
+        }
+        ::_exit(127);
+    };
+    if (report < 0) {
+        fail();
+    }
+    // Own process group: a tree kill is kill(-pgid). Also leaves the parent's job control.
+    if (::setpgid(0, 0) != 0) {
+        fail();
+    }
+    // lol dying (even kill -9) takes the child with it. Re-check the parent after prctl: it may
+    // have died between fork and here.
+    if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+        fail();
+    }
+    if (::getppid() != plan.parent) {
+        ::_exit(127);
+    }
+    // Signals: exec keeps ignored dispositions (lol ignores SIGPIPE) and the blocked mask.
+    for (int sig = 1; sig < NSIG; ++sig) {
+        if (sig != SIGKILL && sig != SIGSTOP) {
+            (void)::signal(sig, SIG_DFL);
+        }
+    }
+    sigset_t none;
+    ::sigemptyset(&none);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): the forked child has one thread
+    (void)::sigprocmask(SIG_SETMASK, &none, nullptr);
+    if (plan.nice != 0) {
+        (void)::setpriority(PRIO_PROCESS, 0, plan.nice); // best effort: a capped nice still runs
+    }
+    if (plan.cwd != nullptr && ::chdir(plan.cwd) != 0) {
+        fail();
+    }
+    int in = plan.stdin_fd;
+    if (in < 0) {
+        in = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (in < 0) {
+            fail();
+        }
+    }
+    // Copy every source above the targets first: a source may sit on a target number (a pipe
+    // end that got fd 3), and the copies are CLOEXEC so the originals never leak.
+    const std::array<int, 4> from{in, plan.stdout_fd, plan.stderr_fd, plan.cwd_fd};
+    std::array<int, 4> high{-1, -1, -1, -1};
+    for (std::size_t k = 0; k < from.size(); ++k) {
+        if (from[k] >= 0) {
+            high[k] = ::fcntl(from[k], F_DUPFD_CLOEXEC, 10);
+            if (high[k] < 0) {
+                fail();
+            }
+        }
+    }
+    for (std::size_t k = 0; k < high.size(); ++k) {
+        if (high[k] >= 0 && ::dup2(high[k], static_cast<int>(k)) < 0) { // dup2 clears CLOEXEC
+            fail();
+        }
+    }
+    // Nothing else crosses exec: a descriptor some library opened without CLOEXEC included.
+    const unsigned first = plan.cwd_fd >= 0 ? 4U : 3U;
+    // The report pipe (CLOEXEC, >= 10 > first) stays open until exec closes it.
+    const auto keep = static_cast<unsigned>(report);
+    (void)::syscall(SYS_close_range, first, keep - 1U, 0U);
+    (void)::syscall(SYS_close_range, keep + 1U, ~0U, 0U);
+    ::execve(plan.exe, plan.argv, plan.envp);
+    fail();
+    ::_exit(127); // not reached: fail() exits, but the compiler cannot see through the lambda
+}
 
 struct Pipe {
     UniqueFd read;
@@ -198,29 +227,62 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         }
         cwd = std::move(*p);
     }
-    ChildSetup setup{
+    // Every byte the child touches is laid out here, before fork (see ChildPlan).
+    const std::string exe_path = exe.string();
+    const std::string cwd_path = spec.cwd.string();
+    std::vector<char*> argv;
+    argv.reserve(spec.argv.size() + 1);
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-const-cast): execve's historical char* const*
+    for (const auto& a : spec.argv) {
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+    std::vector<char*> envp;
+    envp.reserve(spec.env.size() + 1);
+    for (const auto& e : spec.env) {
+        envp.push_back(const_cast<char*>(e.c_str()));
+    }
+    // NOLINTEND(cppcoreguidelines-pro-type-const-cast)
+    envp.push_back(nullptr);
+    auto report = make_pipe();
+    if (!report) {
+        return std::unexpected(report.error());
+    }
+    const ChildPlan plan{
+        .exe = exe_path.c_str(),
+        .argv = argv.data(),
+        .envp = envp.data(),
+        .cwd = cwd_path.empty() ? nullptr : cwd_path.c_str(),
         .parent = ::getpid(),
         .nice = spec.nice,
         .stdin_fd = in ? in->read.get() : -1,
         .stdout_fd = out->write.get(),
         .stderr_fd = err ? err->write.get() : out->write.get(),
         .cwd_fd = cwd ? cwd->write.get() : -1,
+        .report_fd = report->write.get(),
     };
-    std::vector<std::string> args(spec.argv.begin() + 1, spec.argv.end());
-    boost::system::error_code ec;
-    auto proc = bp::default_process_launcher()(
-        executor,
-        ec,
-        bp::filesystem::path(exe.string()),
-        args,
-        bp::process_start_dir{bp::filesystem::path(spec.cwd.string())},
-        bp::process_environment{spec.env},
-        setup);
-    if (ec) {
-        return std::unexpected(std::format("{}: {}", spec.argv.front(), ec.message()));
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        return std::unexpected(
+            std::format("{}: fork: {}", spec.argv.front(), std::generic_category().message(errno)));
     }
-    const pid_t pid = proc.id();
-    proc.detach(); // Child owns the pid from here: reaping and killing are ours
+    if (pid == 0) {
+        run_child(plan);
+    }
+    // The report pipe closes on exec (CLOEXEC); an errno arrives only when the child failed first.
+    report->write = UniqueFd();
+    int child_errno = 0;
+    ssize_t got = 0;
+    do {
+        got = ::read(report->read.get(), &child_errno, sizeof child_errno);
+    } while (got < 0 && errno == EINTR);
+    if (got == static_cast<ssize_t>(sizeof child_errno)) {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return std::unexpected(
+            std::format("{}: {}", spec.argv.front(), std::generic_category().message(child_errno)));
+    }
     std::unique_ptr<Child> child(new Child(executor, pid));
     child->out_.assign(out->read.release());
     if (err) {
