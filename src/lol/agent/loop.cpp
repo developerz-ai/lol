@@ -146,7 +146,8 @@ std::string_view Agent::model() const {
 
 void Agent::cancel() {
     cancelled_ = true;
-    asio::post(strand_, [this] { cancel_signal_.emit(asio::cancellation_type::terminal); });
+    asio::post(strand_,
+               [signal = cancel_signal_] { signal->emit(asio::cancellation_type::terminal); });
     for (const auto& listener : cancel_listeners_) {
         listener();
     }
@@ -226,6 +227,13 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
     } else {
         outcome = co_await services_.tools.call(call, CallContext{spec_.name, services_.cwd});
         outcome.result.call_id = call.id;
+        // A successful state-changing call starts a new situation at once: identical reads or
+        // test runs after it, even later in the same reply, are not a loop.
+        if (!outcome.result.is_error && !services_.tools.parallel_safe(call.name)) {
+            std::pmr::monotonic_buffer_resource arena(&pool_);
+            const auto fp = call_fingerprint(call, arena);
+            std::erase_if(repeats_, [fp](const auto& kv) { return kv.first != fp; });
+        }
     }
     services_.observer.on_tool_result(spec_.name, outcome.result);
     co_return outcome;
@@ -264,7 +272,7 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
                 outcomes[i] = co_await asio::co_spawn(
                     strand_,
                     run_one(*calls[i]),
-                    asio::bind_cancellation_slot(cancel_signal_.slot(), asio::use_awaitable));
+                    asio::bind_cancellation_slot(cancel_signal_->slot(), asio::use_awaitable));
             } catch (const std::exception& e) {
                 outcomes[i] = aborted_result(*calls[i], e);
             }
@@ -277,7 +285,7 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
             }
             auto group = co_await asio::experimental::make_parallel_group(std::move(ops))
                              .async_wait(asio::experimental::wait_for_all(),
-                                         asio::bind_cancellation_slot(cancel_signal_.slot(),
+                                         asio::bind_cancellation_slot(cancel_signal_->slot(),
                                                                       asio::use_awaitable));
             auto& errors = std::get<1>(group);
             auto& results = std::get<2>(group);
@@ -327,16 +335,22 @@ void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes) {
     std::size_t shown = 0;
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
         auto& r = outcomes[i].result;
-        if (i == 0 || shown + r.content.size() <= kStepOutputBudget) {
+        if (shown + r.content.size() <= kStepOutputBudget) {
             shown += r.content.size();
             continue;
         }
         auto path = services_.scratch_dir / "out" /
                     std::format("{}-{}.txt", safe_name(spec_.name), safe_name(r.call_id));
         if (auto saved = write_text(path, r.content); saved) {
-            r.content = std::format("output saved: {} ({} lines) — page it with read/grep",
+            // The head stays inline (bounded), so a single oversized result still says something.
+            const auto head = std::string_view(r.content).substr(0, kSpillPreview);
+            r.content = std::format("{}\n[… output saved: {} ({} lines, {} bytes) — page it with "
+                                    "read/grep]",
+                                    head,
                                     path.string(),
-                                    line_count(r.content));
+                                    line_count(r.content),
+                                    r.content.size());
+            shown += r.content.size();
         } else {
             r.content = std::format(
                 "output dropped: this step passed the 60 KB output budget and saving it failed "
@@ -366,7 +380,6 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
 #endif
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     started_ = true;
-    cancelled_ = false;
     if (!user_text.empty()) {
         // After an Esc mid-stream the last message is the unanswered user turn: extend it.
         if (!history_.empty() && history_.back().role == provider::Role::user) {
@@ -375,12 +388,11 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
             history_.push_back(user_message(std::move(user_text)));
         }
     }
-    int turns = 0;
     for (;;) {
         if (cancelled_) {
             co_return TurnEnd{TurnEnd::Status::cancelled, {}};
         }
-        if (spec_.max_turns > 0 && ++turns > spec_.max_turns) {
+        if (spec_.max_turns > 0 && ++turns_ > spec_.max_turns) {
             co_return TurnEnd{TurnEnd::Status::failed,
                               std::format("stopped: --max-turns {} reached", spec_.max_turns)};
         }
@@ -403,7 +415,7 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
             streamed = co_await asio::co_spawn(
                 strand_,
                 services_.model.stream(req, sink),
-                asio::bind_cancellation_slot(cancel_signal_.slot(), asio::use_awaitable));
+                asio::bind_cancellation_slot(cancel_signal_->slot(), asio::use_awaitable));
         } catch (const std::exception& e) {
             internal_error = e.what(); // Esc aborts the stream by throwing operation_aborted
         }
@@ -433,6 +445,21 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         for (const auto* c : tool_calls_of(history_.back())) {
             calls.push_back(*c);
         }
+        if (calls.empty() && history_.back().stop == provider::StopReason::max_tokens) {
+            // Cut at the output limit: never a finished turn. Ask for the rest, a few times.
+            if (++truncated_streak_ > kTruncatedRetries) {
+                co_return TurnEnd{TurnEnd::Status::failed,
+                                  std::format("the model's reply was cut at max_tokens ({}) {} "
+                                              "times in a row",
+                                              spec_.max_tokens,
+                                              kTruncatedRetries + 1)};
+            }
+            history_.push_back(user_message(
+                "Your reply was cut off at the output limit. Continue exactly where it stopped; "
+                "if it was long, be more concise."));
+            continue;
+        }
+        truncated_streak_ = 0;
         if (calls.empty()) {
             auto mail = collect_mail();
             if (mail.empty()) {
@@ -463,11 +490,6 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
                         "\n<lol-reminder>this exact call has run {} times; if it is not getting "
                         "anywhere, change approach</lol-reminder>",
                         count);
-                }
-                // A successful state-changing call starts a new situation: identical reads or
-                // test runs after it are not a loop.
-                if (!outcomes[i].result.is_error && !services_.tools.parallel_safe(calls[i].name)) {
-                    std::erase_if(repeats_, [fp](const auto& kv) { return kv.first != fp; });
                 }
                 after_call(calls[i], outcomes[i], reminders);
             }

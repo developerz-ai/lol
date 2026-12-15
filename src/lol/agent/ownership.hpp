@@ -25,7 +25,8 @@ public:
     // The agent holding `path` (absolute or relative to the root); nullopt = unclaimed.
     [[nodiscard]] std::optional<std::string> owner_of(const std::filesystem::path& path) const;
 
-    // May `agent` write `path`? An agent with no claim (main) may write anything unclaimed.
+    // May `agent` write `path`? main may write anything unclaimed; a subagent only inside its
+    // own claim (none = nowhere). Claims match anchored at the root, as they overlap-check.
     // The error is the tool result: `<path> is owned by <agent>, report the collision instead`.
     [[nodiscard]] std::expected<void, std::string>
     check_write(std::string_view agent, const std::filesystem::path& path) const;

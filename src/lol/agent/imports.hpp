@@ -70,10 +70,13 @@ public:
 private:
     struct Loaded;
     void load_dir(const std::filesystem::path& dir, std::vector<Loaded>& out);
+    // `root`: the tree `file` was found for (the repo, or home for user files); a file that
+    // resolves outside it is listed, never read.
     void load_file(const std::filesystem::path& file,
                    std::string_view ecosystem,
+                   const std::filesystem::path& root,
                    std::vector<Loaded>& out);
-    std::string dedup_paragraphs(std::string_view body);
+    static std::string dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen);
 
     Roots roots_;
     std::vector<Instruction> always_;

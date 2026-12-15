@@ -56,9 +56,11 @@ struct Services {
 };
 
 inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
-inline constexpr int kLoopNote = 3;   // the 3rd identical call gets a reminder
-inline constexpr int kLoopRefuse = 8; // the 8th is refused
+inline constexpr std::size_t kSpillPreview = 2048; // inline head of a spilled result
+inline constexpr int kLoopNote = 3;                // the 3rd identical call gets a reminder
+inline constexpr int kLoopRefuse = 8;              // the 8th is refused
 inline constexpr int kMalformedSwitch = 3;
+inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut at max_tokens
 
 struct TurnEnd {
     enum class Status { end_turn, cancelled, failed };
@@ -84,11 +86,18 @@ public:
     [[nodiscard]] std::expected<void, std::string> restore(std::vector<provider::Message> history);
 
     // Appends `user_text` and loops model ↔ tools until end_turn, Esc, or a hard error.
-    // Mail that arrives while the model is ending its turn keeps the loop going.
+    // Mail that arrives while the model is ending its turn keeps the loop going. A cancelled
+    // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
+    // and an agent cancelled while it waited for a slot never starts.
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
 
     // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
     void cancel();
+
+    // A new user turn after Esc (the REPL's next line, a follow-up task): runs may start again.
+    void clear_cancel() { cancelled_ = false; }
+
+    [[nodiscard]] bool cancelled() const { return cancelled_; }
 
     // Also called on `cancel` (the hive stops the agents this one is waiting on). Register
     // before the agent runs.
@@ -134,7 +143,11 @@ private:
     std::size_t model_index_ = 0;
     int malformed_streak_ = 0;
     std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
-    boost::asio::cancellation_signal cancel_signal_;
+    // Shared with the handler cancel() posts, which may run after this agent is gone.
+    std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
+        std::make_shared<boost::asio::cancellation_signal>();
+    int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive
+    int truncated_streak_ = 0; // text replies cut at max_tokens in a row
     std::atomic<bool> cancelled_{false};
     std::vector<std::function<void()>> cancel_listeners_;
     // Long-lived per-agent pool; each model turn bump-allocates from a monotonic arena over it.

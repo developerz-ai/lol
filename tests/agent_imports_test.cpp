@@ -87,6 +87,29 @@ TEST_CASE("imports: AGENTS.md -> CLAUDE.md symlink loads once", "[agent][imports
     CHECK(set.always()[0].path.ends_with("AGENTS.md")); // table order: the AGENTS family first
 }
 
+TEST_CASE("imports: instruction files resolving outside the repo are listed, never read",
+          "[agent][imports]") {
+    Repo r;
+    TempDir outside;
+    outside.write("private.md", "PRIVATE KEY MATERIAL");
+    fs::create_symlink(outside.path() / "private.md", r.dir.path() / "AGENTS.md");
+    r.dir.write(".aider.conf.yml",
+                "read:\n  - ../" + outside.path().filename().string() + "/private.md\n");
+    r.dir.write("opencode.json",
+                "{\"instructions\": [\"" + (outside.path() / "private.md").string() + "\"]}");
+    fs::create_directories(r.dir.path() / ".cursor/rules");
+    outside.write("rule.mdc", "---\nalwaysApply: true\n---\nPRIVATE RULE");
+    fs::create_symlink(outside.path() / "rule.mdc", r.dir.path() / ".cursor/rules/rule.mdc");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.always().empty());
+    CHECK(set.render().find("PRIVATE") == std::string::npos);
+    REQUIRE(listed(set, "AGENTS.md"));
+    CHECK(listed(set, "rule.mdc"));
+    CHECK(std::ranges::all_of(set.listed(), [](const imports::Listed& l) {
+        return l.why.find("resolves outside") != std::string::npos;
+    }));
+}
+
 TEST_CASE("imports: two copies of one file load once", "[agent][imports]") {
     Repo r;
     r.dir.write("CLAUDE.md", "Same text.");
@@ -195,6 +218,42 @@ TEST_CASE("imports: copilot instructions and applyTo", "[agent][imports]") {
     CHECK(hit[0].find("Python.") != std::string::npos);
 }
 
+TEST_CASE("imports: copilot applyTo keeps brace globs whole", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".github/instructions/ts.instructions.md",
+                "---\napplyTo: \"**/*.{ts,tsx}\"\n---\nTypeScript.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    REQUIRE(set.scoped().size() == 1);
+    CHECK(set.scoped()[0].globs == std::vector<std::string>{"**/*.{ts,tsx}"});
+    auto hit = set.on_touch("src/main.ts");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0].find("TypeScript.") != std::string::npos);
+}
+
+TEST_CASE("imports: always-on cursor and copilot rules over 512 KB are listed, not read",
+          "[agent][imports]") {
+    Repo r;
+    const std::string big(imports::kMaxInlineFile + 1, 'x');
+    r.dir.write(".cursor/rules/huge.mdc", "---\nalwaysApply: true\n---\n" + big);
+    r.dir.write(".github/instructions/huge.instructions.md", "---\napplyTo: \"**\"\n---\n" + big);
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.always().empty());
+    CHECK(listed(set, "huge.mdc"));
+    CHECK(listed(set, "huge.instructions.md"));
+}
+
+TEST_CASE("imports: a scoped rule applies only below the dir it was found in", "[agent][imports]") {
+    Repo r;
+    r.dir.write("pkg/a/.cursor/rules/py.mdc", "---\nglobs: \"**/*.py\"\n---\nA python.");
+    r.dir.write("pkg/b/main.py", "");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.on_touch("pkg/a/notes.txt").empty()); // discovers pkg/a's rule, no match
+    CHECK(set.on_touch("pkg/b/main.py").empty());
+    auto hit = set.on_touch("pkg/a/x/tool.py");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0].find("A python.") != std::string::npos);
+}
+
 TEST_CASE("imports: git root down to cwd, deepest last", "[agent][imports]") {
     Repo r;
     r.dir.write("AGENTS.md", "root");
@@ -266,6 +325,18 @@ TEST_CASE("imports: over the 32 KB budget, root and nearest stay whole, others l
     CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"AGENTS.md", "a/b/AGENTS.md"});
     CHECK(listed(set, "a/AGENTS.md"));
     CHECK(listed(set, ".lol/AGENTS.md"));
+}
+
+TEST_CASE("imports: a file listed over budget never strips a paragraph from an inlined one",
+          "[agent][imports]") {
+    Repo r;
+    r.home.write(".lol/AGENTS.md", "Shared paragraph.\n\nuser " + std::string(2048, 'u'));
+    r.dir.write("AGENTS.md",
+                "Shared paragraph.\n\nroot " + std::string(std::size_t{31} * 1024, 'r'));
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(listed(set, ".lol/AGENTS.md"));
+    REQUIRE(set.always().size() == 1);
+    CHECK(set.always()[0].body.starts_with("Shared paragraph."));
 }
 
 TEST_CASE("imports: a file over 512 KB is listed, never inlined", "[agent][imports]") {

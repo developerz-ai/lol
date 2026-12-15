@@ -248,6 +248,7 @@ TEST_CASE("loop: Esc cancels a hanging stream, the next run continues", "[agent]
             t.expires_after(std::chrono::milliseconds(20));
             t.async_wait([&agent](auto) { agent.cancel(); });
             out.push_back(co_await agent.run("long task"));
+            agent.clear_cancel(); // the user's next line
             out.push_back(co_await agent.run("try again"));
             for (const auto& m : agent.history()) {
                 users += m.role == lol::provider::Role::user ? 1 : 0;
@@ -365,8 +366,57 @@ TEST_CASE("loop: past 60 KB in one step, later results spill to a file", "[agent
     auto res = results_of(history[2]);
     REQUIRE(res.size() == 2);
     CHECK(res[0]->content == big);
-    CHECK(res[1]->content.starts_with("output saved: "));
+    CHECK(res[1]->content.starts_with(big.substr(0, kSpillPreview) + "\n[… output saved: "));
+    CHECK(res[1]->content.size() < 4096);
     CHECK(rig.dir.read("tmp/lol/out/main-r2.txt") == big);
+}
+
+TEST_CASE("loop: one result over 60 KB is spilled too, with a bounded head", "[agent][loop]") {
+    Rig rig;
+    const std::string huge(std::size_t{100} * 1024, 'y');
+    rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, huge); }, true);
+    rig.provider.push(calls({call("r1", "read", {{"path", "a"}})}));
+    rig.provider.push(say("ok"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("read it");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    auto res = results_of(history[2]);
+    REQUIRE(res.size() == 1);
+    CHECK(res[0]->content.size() < 4096);
+    CHECK(res[0]->content.find("output saved: ") != std::string::npos);
+    CHECK(rig.dir.read("tmp/lol/out/main-r1.txt") == huge);
+}
+
+TEST_CASE("loop: a successful edit resets repeats within the same reply", "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    for (int i = 0; i < 7; ++i) {
+        rig.provider.push(calls({call(std::format("r{}", i), "read", {{"path", "a.cpp"}})}));
+    }
+    rig.provider.push(
+        calls({call("e", "edit", {{"path", "a.cpp"}}), call("r7", "read", {{"path", "a.cpp"}})}));
+    rig.provider.push(say("done"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("fix a.cpp");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    REQUIRE(history.size() >= 2);
+    auto res = results_of(history[history.size() - 2]);
+    REQUIRE(res.size() == 2);
+    CHECK_FALSE(res[1]->is_error);
+    CHECK(res[1]->content.starts_with("1: code"));
 }
 
 TEST_CASE("loop: three malformed calls in a row move to the next model", "[agent][loop]") {
@@ -422,6 +472,27 @@ TEST_CASE("loop: edits into another agent's files are refused before the tool ru
     CHECK(edits == 1);
 }
 
+TEST_CASE("ownership: claims match anchored at the root, for overlap and for writes",
+          "[agent][loop]") {
+    TempDir dir;
+    Ownership own(dir.path());
+    REQUIRE(own.claim("worker:readme", {"README.md"}));
+    REQUIRE(own.claim("worker:docs", {"docs/**"})); // docs/README.md is not README.md
+    CHECK(own.check_write("worker:docs", dir.path() / "docs/README.md"));
+    CHECK_FALSE(own.check_write("worker:readme", dir.path() / "docs/README.md"));
+    CHECK(own.check_write("worker:readme", dir.path() / "README.md"));
+}
+
+TEST_CASE("ownership: only main writes unclaimed paths; a subagent with no claim nowhere",
+          "[agent][loop]") {
+    TempDir dir;
+    Ownership own(dir.path());
+    CHECK(own.check_write("main", dir.path() / "README.md"));
+    auto refused = own.check_write("worker", dir.path() / "README.md");
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() == "README.md is owned by main, report the collision instead");
+}
+
 TEST_CASE("loop: touching a subdir injects its instructions once", "[agent][loop]") {
     Rig rig;
     fs::create_directories(rig.dir.path() / ".git");
@@ -443,6 +514,81 @@ TEST_CASE("loop: touching a subdir injects its instructions once", "[agent][loop
     REQUIRE(reqs.size() == 3);
     CHECK(last_text(reqs[1]).find("Use the pool, not a new client.") != std::string::npos);
     CHECK(last_text(reqs[2]).find("Use the pool") == std::string::npos);
+}
+
+TEST_CASE("loop: a text reply cut at max_tokens is never a finished turn", "[agent][loop]") {
+    Rig rig;
+    auto cut = say("half an ans");
+    cut.stop = lol::provider::StopReason::max_tokens;
+    rig.provider.push(cut);
+    rig.provider.push(say("the whole answer"));
+    for (int i = 0; i < 3; ++i) {
+        rig.provider.push(cut);
+    }
+    auto [first, second] = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<std::pair<TurnEnd, TurnEnd>> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto a = co_await agent.run("explain");
+            auto b = co_await agent.run("again");
+            co_return std::pair{a, b};
+        }(ex, rig);
+    });
+    CHECK(first.status == TurnEnd::Status::end_turn);
+    CHECK(first.text == "the whole answer");
+    auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() >= 2);
+    CHECK(last_text(reqs[1]).starts_with("Your reply was cut off at the output limit"));
+    CHECK(second.status == TurnEnd::Status::failed);
+    CHECK(second.text.find("cut at max_tokens") != std::string::npos);
+}
+
+TEST_CASE("loop: Esc before a run starts holds until clear_cancel", "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(say("hello"));
+    auto ends = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<std::pair<TurnEnd, TurnEnd>> {
+            Agent agent(ex2, r.spec(), r.services());
+            agent.cancel(); // e.g. a worker cancelled while it waited for a slot
+            auto a = co_await agent.run("go");
+            agent.clear_cancel();
+            auto b = co_await agent.run("go");
+            co_return std::pair{a, b};
+        }(ex, rig);
+    });
+    CHECK(ends.first.status == TurnEnd::Status::cancelled);
+    CHECK(ends.second.status == TurnEnd::Status::end_turn);
+    CHECK(rig.provider.requests().size() == 1);
+}
+
+TEST_CASE("loop: cancel on an idle agent that is then destroyed is safe", "[agent][loop]") {
+    Rig rig;
+    asio::io_context io;
+    {
+        Agent agent(io.get_executor(), rig.spec(), rig.services());
+        agent.cancel(); // posts to the strand; the agent is gone before it runs
+    }
+    io.run(); // ASan: the posted handler must not touch the destroyed agent
+    SUCCEED();
+}
+
+TEST_CASE("loop: --max-turns spans every run of one agent", "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(say("one"));
+    rig.provider.push(say("two"));
+    auto ends = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<std::pair<TurnEnd, TurnEnd>> {
+            auto spec = r.spec();
+            spec.max_turns = 1;
+            Agent agent(ex2, std::move(spec), r.services());
+            auto a = co_await agent.run("first");
+            auto b = co_await agent.run("nudge");
+            co_return std::pair{a, b};
+        }(ex, rig);
+    });
+    CHECK(ends.first.status == TurnEnd::Status::end_turn);
+    CHECK(ends.second.status == TurnEnd::Status::failed);
+    CHECK(ends.second.text == "stopped: --max-turns 1 reached");
+    CHECK(rig.provider.requests().size() == 1);
 }
 
 TEST_CASE("loop: --max-turns stops a script-capped run", "[agent][loop]") {

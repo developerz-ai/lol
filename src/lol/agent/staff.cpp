@@ -146,7 +146,13 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
         return id;
     };
 
-    auto staff = current();
+    // A command-scoped change edits what is in force now; a session or persisted one edits the
+    // base, so a temporary command override never leaks into it (or into the saved config).
+    Staff staff;
+    {
+        std::scoped_lock lock(mu_);
+        staff = scope == "command" && command_ ? *command_ : base_;
+    }
     if (const auto* only = args.if_contains("only"); only != nullptr && !only->is_null()) {
         auto id = resolve(*only);
         if (!id) {

@@ -8,6 +8,7 @@
 #endif
 #include "lol/agent/subagents.hpp"
 
+#include "lol/agent/files.hpp"
 #include "lol/agent/glob.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/prompt/render.hpp"
@@ -131,7 +132,7 @@ std::size_t Hive::running() const {
 void Hive::cancel_all() {
     std::scoped_lock lock(mu_);
     for (const auto& [name, m] : members_) {
-        if (m->busy) {
+        if (m->busy && m->agent) { // busy includes queued for a slot and mid-spawn
             m->agent->cancel();
         }
     }
@@ -225,7 +226,7 @@ asio::awaitable<void> Hive::run_background(std::shared_ptr<Hive> self,
                                     asio::as_tuple(asio::use_awaitable));
 }
 
-std::string Hive::unique_name(std::string_view role, const std::vector<std::string>& files) {
+std::string Hive::unique_name_locked(std::string_view role, const std::vector<std::string>& files) {
     std::string label;
     if (!files.empty()) {
         std::string_view f = files.front();
@@ -237,7 +238,6 @@ std::string Hive::unique_name(std::string_view role, const std::vector<std::stri
         label = f;
     }
     auto base = label.empty() ? std::string(role) : std::format("{}:{}", role, label);
-    std::scoped_lock lock(mu_);
     if (!members_.contains(base) && !label.empty()) {
         return base;
     }
@@ -249,8 +249,8 @@ std::string Hive::unique_name(std::string_view role, const std::vector<std::stri
     }
 }
 
-asio::awaitable<std::vector<std::string>> Hive::changed_paths() {
-    std::vector<std::string> out;
+asio::awaitable<std::map<std::string, std::uint64_t, std::less<>>> Hive::tree_state() {
+    std::map<std::string, std::uint64_t, std::less<>> out;
     auto r = co_await deps_.shell.run("git status --porcelain --untracked-files=all", deps_.cwd);
     if (!r || r->exit_code != 0) {
         co_return out;
@@ -266,7 +266,8 @@ asio::awaitable<std::vector<std::string>> Hive::changed_paths() {
         if (auto arrow = path.find(" -> "); arrow != std::string_view::npos) {
             path = path.substr(arrow + 4);
         }
-        out.emplace_back(path);
+        auto text = read_text(deps_.cwd / path);
+        out.emplace(path, text ? fnv1a(*text) : 0);
     }
     co_return out;
 }
@@ -314,7 +315,6 @@ Hive::spawn(const boost::json::object& args) {
     auto member = std::make_shared<Member>();
     member->role = role;
     member->files = files;
-    member->name = unique_name(role, files);
 
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     member->models = deps_.staff.models_for(read_only ? std::string_view(role) : "worker");
@@ -333,6 +333,14 @@ Hive::spawn(const boost::json::object& args) {
         // An unknown vendor id in a repo role file falls back to the staff (docs/idea/08).
     }
 
+    // Name and entry in one step, so two concurrent spawns never pick the same name; busy until
+    // its first run ends, so no follow-up slips in meanwhile.
+    {
+        std::scoped_lock lock(mu_);
+        member->name = unique_name_locked(role, files);
+        member->busy = true;
+        members_[member->name] = member;
+    }
     std::vector<LocalTool> local{send_tool(member->name)};
     member->tools = std::make_unique<ToolSet>(deps_.tools, std::move(local));
     member->tools->deny({"task", "set_models", "done_when"});
@@ -347,6 +355,8 @@ Hive::spawn(const boost::json::object& args) {
 
     if (!files.empty()) {
         if (auto claimed = deps_.ownership.claim(member->name, files); !claimed) {
+            std::scoped_lock lock(mu_);
+            members_.erase(member->name);
             co_return std::unexpected(claimed.error());
         }
     }
@@ -370,10 +380,10 @@ Hive::spawn(const boost::json::object& args) {
                       deps_.compactor,
                       &deps_.ownership,
                       nullptr};
-    member->agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
+    auto agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
     {
         std::scoped_lock lock(mu_);
-        members_[member->name] = member;
+        member->agent = std::move(agent);
     }
     co_return member;
 }
@@ -416,8 +426,8 @@ asio::awaitable<std::string> Hive::run_member(std::shared_ptr<Member> member, st
     deps_.post.attach(member->name, member->inbox);
     deps_.observer.on_agent(
         member->name, member->role, AgentPhase::start, member->agent->model(), member->files);
-    const auto before =
-        member->files.empty() ? std::vector<std::string>{} : co_await changed_paths();
+    // `bash` can write anywhere (read-only roles too): snapshot the tree to audit after.
+    const auto before = co_await tree_state();
     const auto t0 = std::chrono::steady_clock::now();
     const auto usage_before = member->agent->usage();
 
@@ -440,22 +450,32 @@ asio::awaitable<std::string> Hive::run_member(std::shared_ptr<Member> member, st
         body = finished->text.empty() ? "(the agent ended without a report)" : finished->text;
     }
 
-    // `bash` can write anywhere: diff the tree against the set and report, not block (05 § Limits).
+    // Diff the tree against the set and report, not block (05 § Limits). A path dirty before
+    // counts when its content changed; one that became clean counts too.
+    const auto after = co_await tree_state();
+    auto owned = [&](std::string_view p) {
+        return std::ranges::any_of(member->files,
+                                   [&](const std::string& g) { return glob_match_anchored(g, p); });
+    };
+    std::set<std::string, std::less<>> outside;
+    for (const auto& [p, hash] : after) {
+        auto was = before.find(p);
+        if (!owned(p) && (was == before.end() || was->second != hash)) {
+            outside.insert(p);
+        }
+    }
+    for (const auto& [p, hash] : before) {
+        if (!owned(p) && !after.contains(p)) {
+            outside.insert(p);
+        }
+    }
+    if (!outside.empty()) {
+        body += std::format("\n\nlol: files changed outside {}'s set while it ran (by a command, "
+                            "or by another agent): {}",
+                            member->name,
+                            join(std::vector<std::string>(outside.begin(), outside.end()), ", "));
+    }
     if (!member->files.empty()) {
-        std::vector<std::string> outside;
-        for (const auto& p : co_await changed_paths()) {
-            const bool owned = std::ranges::any_of(
-                member->files, [&](const std::string& g) { return glob_match(g, p); });
-            if (!owned && std::ranges::find(before, p) == before.end()) {
-                outside.push_back(p);
-            }
-        }
-        if (!outside.empty()) {
-            body += std::format("\n\nlol: files changed outside {}'s set while it ran (by a "
-                                "command, or by another agent): {}",
-                                member->name,
-                                join(outside, ", "));
-        }
         deps_.ownership.release(member->name);
     }
     deps_.post.leave(member->name);
@@ -506,6 +526,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                                         id));
         }
         member = it->second;
+        member->busy = true;           // taken under the lookup lock: a second follow-up is refused
+        member->agent->clear_cancel(); // a new turn for an agent Esc stopped earlier
         brief = prompt; // it keeps its context; the follow-up is just the next user turn
     } else {
         auto spawned = co_await spawn(call.args);
@@ -534,6 +556,12 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                         prompt::Var{"roster", roster}};
         auto rendered = prompt::render(setup_.brief_template, vars);
         if (!rendered) {
+            {
+                std::scoped_lock lock(mu_);
+                members_.erase(member->name);
+            }
+            deps_.ownership.release(member->name);
+            deps_.post.leave(member->name);
             co_return error(call, "subagent brief: " + rendered.error().message);
         }
         brief = std::move(*rendered);

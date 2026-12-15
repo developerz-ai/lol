@@ -39,7 +39,8 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
 [[nodiscard]] std::int64_t estimate_tokens(std::span<const provider::Message> history);
 
 // Step 1, no model call: tool results older than the last `keep_turns` assistant turns become
-// `[elided: <tool> <first line>]`. Returns how many were elided.
+// `[elided: <tool> <first line>]`. Returns how many were elided. When any were, every usage
+// reading is dropped: those counted the old text, so estimate_tokens falls back to bytes.
 std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
                                   std::size_t keep_turns = kElideAfterTurns);
 
@@ -57,12 +58,17 @@ struct Pins {
 
 class Compactor {
 public:
-    // `prompt` = prompts/compact.md; `model` = the compact role's model.
-    Compactor(Model& provider, std::string model, std::string prompt)
-        : provider_(provider), model_(std::move(model)), prompt_(std::move(prompt)) {}
+    // `prompt` = prompts/compact.md; `model` = the compact role's model; `input_budget` = the
+    // tokens that model takes in (its window minus its output), 0 = no limit.
+    Compactor(Model& provider, std::string model, std::string prompt, std::int64_t input_budget)
+        : provider_(provider)
+        , model_(std::move(model))
+        , prompt_(std::move(prompt))
+        , input_budget_(input_budget) {}
 
-    // Step 2: the summary call, sent as the last message of the full history (a cache hit),
-    // then history = summary + pins + the last ~20k tokens verbatim.
+    // Step 2: the summary call, sent as the last message of the full history (a cache hit) or,
+    // past the compact model's input budget, of the newest part that fits; then history =
+    // summary + pins + the last ~20k tokens verbatim, with their stale usage readings dropped.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, std::string>>
     summarise(std::vector<provider::Message>& history, std::string_view system, const Pins& pins);
 
@@ -70,10 +76,12 @@ private:
     Model& provider_;
     std::string model_;
     std::string prompt_;
+    std::int64_t input_budget_;
 };
 
 // Index of the first message kept verbatim: the tail worth at most `budget` tokens, starting at
-// a user message that is not a bare tool result, so no tool call loses its result.
+// a user message that is not a bare tool result or at an assistant message, so no tool call is
+// split from its result. history.size() = nothing fits.
 [[nodiscard]] std::size_t verbatim_tail_start(std::span<const provider::Message> history,
                                               std::int64_t budget = kKeepVerbatimTokens);
 

@@ -84,8 +84,8 @@ TEST_CASE("e2e: /feature fixes a failing test and the judge says met", "[agent][
     model.push(calls({call("b2", "bash", {{"command", "sh test.sh"}})}));
     model.push(say(std::string(kReport)));
     judge_model.respond([](const auto& req) -> FakeProvider::Reply {
-        auto ev = last_text(req);
-        const bool proven = ev.find("sh test.sh → exit 0") != std::string::npos;
+        // Only the ledger proves it: kReport claims the same text in its Verified line.
+        const bool proven = ledger_has(last_text(req), "[main] sh test.sh → exit 0");
         return say(
             proven
                 ? R"({"verdict": "met", "gaps": [], "progress": true})"

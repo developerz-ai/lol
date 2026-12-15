@@ -61,6 +61,19 @@ inline Message say(std::string text) {
     return m;
 }
 
+// For a strict fake judge: does the evidence's command ledger (not the final message, which may
+// claim anything) hold exactly this entry, e.g. "[main] sh test.sh → exit 0"?
+inline bool ledger_has(std::string_view prompt, std::string_view entry) {
+    constexpr std::string_view kHead = "Commands run this session";
+    auto from = prompt.find(kHead);
+    if (from == std::string_view::npos) {
+        return false;
+    }
+    auto section = prompt.substr(from);
+    section = section.substr(0, section.find("\n\nDiff vs"));
+    return section.find(std::format("\n- {}\n", entry)) != std::string_view::npos;
+}
+
 inline Message calls(std::vector<provider::ToolCall> cs, std::string text = {}) {
     Message m;
     m.role = provider::Role::assistant;
@@ -70,6 +83,7 @@ inline Message calls(std::vector<provider::ToolCall> cs, std::string text = {}) 
     for (auto& c : cs) {
         m.parts.emplace_back(std::move(c));
     }
+    m.stop = provider::StopReason::tool_use; // as providers report a reply that calls tools
     return m;
 }
 

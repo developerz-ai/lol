@@ -43,24 +43,47 @@ constexpr std::array<std::string_view, Ladder::kRungs> kRungText = {
 
 // ---- verdict ---------------------------------------------------------------------------------
 
+namespace {
+
+bool is_verdict_object(const boost::json::value& v) {
+    if (!v.is_object()) {
+        return false;
+    }
+    const auto* verdict = v.get_object().if_contains("verdict");
+    return verdict != nullptr && verdict->is_string() &&
+           (verdict->get_string() == "met" || verdict->get_string() == "not_met");
+}
+
+} // namespace
+
 std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
-    auto open = text.find('{');
-    auto close = text.rfind('}');
-    if (open == std::string_view::npos || close == std::string_view::npos || close < open) {
-        return std::unexpected(
-            std::format("no JSON object in the judge's answer: \"{}\"", first_line(trim(text))));
+    // Prose around the JSON may hold braces of its own: try each `{` as the start of one complete
+    // JSON value and take the first that is a verdict object.
+    std::optional<boost::json::value> found;
+    bool any_json = false;
+    for (auto open = text.find('{'); open != std::string_view::npos && !found;
+         open = text.find('{', open + 1)) {
+        boost::json::stream_parser p;
+        boost::system::error_code ec;
+        p.write_some(text.data() + open, text.size() - open, ec);
+        if (ec || !p.done()) {
+            continue;
+        }
+        auto value = p.release();
+        any_json = any_json || value.is_object();
+        if (is_verdict_object(value)) {
+            found = std::move(value);
+        }
     }
-    boost::system::error_code ec;
-    auto json = boost::json::parse(text.substr(open, close - open + 1), ec);
-    if (ec || !json.is_object()) {
-        return std::unexpected(std::format("judge answer is not valid JSON: {}", ec.message()));
-    }
-    const auto& obj = json.get_object();
-    const auto* verdict = obj.if_contains("verdict");
-    if (verdict == nullptr || !verdict->is_string() ||
-        (verdict->get_string() != "met" && verdict->get_string() != "not_met")) {
+    if (!found) {
+        if (!any_json) {
+            return std::unexpected(std::format("no JSON object in the judge's answer: \"{}\"",
+                                               first_line(trim(text))));
+        }
         return std::unexpected("judge answer has no \"verdict\": \"met\" | \"not_met\"");
     }
+    const auto& obj = found->get_object();
+    const auto* verdict = obj.if_contains("verdict");
     Verdict v;
     v.met = verdict->get_string() == "met";
     if (const auto* gaps = obj.if_contains("gaps"); gaps != nullptr && gaps->is_array()) {
@@ -147,7 +170,8 @@ std::optional<fs::path> plan_status_in(std::string_view goal, const fs::path& cw
     if (at == std::string_view::npos) {
         return std::nullopt;
     }
-    auto begin = goal.rfind(' ', at);
+    // The path token is delimited by whitespace, quotes, backticks or parentheses.
+    auto begin = at == 0 ? std::string_view::npos : goal.find_last_of(" \t\n`\"'(", at - 1);
     begin = begin == std::string_view::npos ? 0 : begin + 1;
     auto end = goal.find_first_of(" \t\n`\"')", at);
     auto token = goal.substr(begin, end == std::string_view::npos ? end : end - begin);
@@ -211,17 +235,18 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         while (!rest.empty()) {
             auto line = rest.substr(0, rest.find('\n'));
             rest.remove_prefix(std::min(rest.size(), line.size() + 1));
-            if (line.starts_with("?? ")) {
+            // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
+            if (line.starts_with("?? ") || (start_commit_.empty() && line.starts_with("A"))) {
                 ev.diff_stat += std::format("\nnew file {}", line.substr(3));
             }
         }
         ev.diff_stat = std::string(trim(ev.diff_stat));
     }
 
-    auto prs = co_await shell_.run(
-        "command -v gh >/dev/null 2>&1 || exit 127; "
-        "gh pr list --author @me --json number,state,mergedAt,statusCheckRollup",
-        cwd_);
+    auto prs = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
+                                   "gh pr list --author @me --state all --limit 10 "
+                                   "--json number,state,mergedAt,statusCheckRollup",
+                                   cwd_);
     if (prs && prs->exit_code == 127) {
         ev.pr_states = "unavailable: gh is not installed";
     } else if (prs && prs->exit_code == 0) {

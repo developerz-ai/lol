@@ -49,7 +49,9 @@ prepare(const Invocation& inv,
 
 // A command file's body with `$ARGUMENTS`/`$1…$9` (markdown) or `{{args}}` (Gemini toml)
 // filled, `` !`cmd` `` / `!{cmd}` replaced by the command's output, and `@path` / `@{path}`
-// replaced by the file.
+// replaced by the file (capped per file and per command). Spans, placeholders and references
+// come from the template only: the arguments are data (shell-quoted inside a command) and a
+// command's output is never scanned again.
 [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
 expand_command(const imports::CommandDef& def,
                std::string_view args,

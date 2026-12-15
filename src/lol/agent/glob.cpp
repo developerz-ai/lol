@@ -7,41 +7,28 @@ namespace lol::agent {
 
 namespace {
 
-// `{a,b}` → every alternative, recursively; unbalanced braces stay literal.
-void expand_braces(std::string_view pattern, std::vector<std::string>& out) {
-    auto open = pattern.find('{');
-    if (open == std::string_view::npos) {
-        out.emplace_back(pattern);
-        return;
-    }
-    int depth = 0;
+// The `{…}` group opening at `open`: its closing index and the top-level `,` positions; npos
+// for the close when unbalanced (the brace is then a literal character).
+struct BraceGroup {
     std::size_t close = std::string_view::npos;
     std::vector<std::size_t> commas;
+};
+
+BraceGroup brace_group(std::string_view pattern, std::size_t open) {
+    BraceGroup g;
+    int depth = 0;
     for (auto i = open; i < pattern.size(); ++i) {
         if (pattern[i] == '{') {
             ++depth;
         } else if (pattern[i] == '}' && --depth == 0) {
-            close = i;
-            break;
+            g.close = i;
+            return g;
         } else if (pattern[i] == ',' && depth == 1) {
-            commas.push_back(i);
+            g.commas.push_back(i);
         }
     }
-    if (close == std::string_view::npos) {
-        out.emplace_back(pattern);
-        return;
-    }
-    auto head = pattern.substr(0, open);
-    auto tail = pattern.substr(close + 1);
-    auto begin = open + 1;
-    commas.push_back(close);
-    for (auto end : commas) {
-        std::string alt(head);
-        alt += pattern.substr(begin, end - begin);
-        alt += tail;
-        expand_braces(alt, out);
-        begin = end + 1;
-    }
+    g.commas.clear();
+    return g;
 }
 
 bool class_match(std::string_view pattern, std::size_t& p, char c) {
@@ -67,9 +54,30 @@ bool class_match(std::string_view pattern, std::size_t& p, char c) {
 }
 
 // Recursive matcher: patterns are short, so backtracking per `*` is cheap and stays correct
-// across nested stars (`**/x/*.ts`).
-bool match_from(std::string_view pat, std::size_t p, std::string_view str, std::size_t s) {
+// across nested stars (`**/x/*.ts`). A `{a,b}` group is tried one alternative at a time, joined
+// to the rest of the pattern only when reached, so independent groups never multiply up front.
+// `literal`: no wildcard so far; such a pattern also owns everything below the dir it names
+// (`src/net` and `src/net/` match `src/net/a.cpp`, like `src/net/**`).
+bool match_from(
+    std::string_view pat, std::size_t p, std::string_view str, std::size_t s, bool literal) {
     while (p < pat.size()) {
+        if (pat[p] == '{') {
+            auto g = brace_group(pat, p);
+            if (g.close != std::string_view::npos) {
+                auto rest = pat.substr(g.close + 1);
+                auto begin = p + 1;
+                g.commas.push_back(g.close);
+                for (auto end : g.commas) {
+                    std::string next(pat.substr(begin, end - begin));
+                    next += rest;
+                    if (match_from(next, 0, str, s, literal)) {
+                        return true;
+                    }
+                    begin = end + 1;
+                }
+                return false;
+            }
+        }
         if (pat.substr(p, 2) == "**") {
             auto q = p + 2;
             const bool dir_form = q < pat.size() && pat[q] == '/';
@@ -78,7 +86,7 @@ bool match_from(std::string_view pat, std::size_t p, std::string_view str, std::
             }
             for (auto k = s; k <= str.size(); ++k) {
                 const bool boundary = !dir_form || k == s || str[k - 1] == '/';
-                if (boundary && match_from(pat, q, str, k)) {
+                if (boundary && match_from(pat, q, str, k, false)) {
                     return true;
                 }
             }
@@ -86,7 +94,7 @@ bool match_from(std::string_view pat, std::size_t p, std::string_view str, std::
         }
         if (pat[p] == '*') {
             for (auto k = s; k <= str.size(); ++k) {
-                if (match_from(pat, p + 1, str, k)) {
+                if (match_from(pat, p + 1, str, k, false)) {
                     return true;
                 }
                 if (k < str.size() && str[k] == '/') {
@@ -103,52 +111,50 @@ bool match_from(std::string_view pat, std::size_t p, std::string_view str, std::
                 return false;
             }
             ++s;
+            literal = false;
             continue;
         }
-        if (pat[p] == '?' ? str[s] == '/' : pat[p] != str[s]) {
+        if (pat[p] == '?') {
+            if (str[s] == '/') {
+                return false;
+            }
+            literal = false;
+        } else if (pat[p] != str[s]) {
             return false;
         }
         ++p;
         ++s;
     }
-    return s == str.size();
+    if (s == str.size()) {
+        return true;
+    }
+    return literal && s > 0 && (str[s] == '/' || (pat.ends_with('/') && str[s - 1] == '/'));
 }
 
-bool match_one(std::string_view pat, std::string_view str) {
-    return match_from(pat, 0, str, 0);
+std::string_view strip_dot_slash(std::string_view s) {
+    while (s.starts_with("./")) {
+        s.remove_prefix(2);
+    }
+    return s;
 }
 
 } // namespace
 
+bool glob_match_anchored(std::string_view pattern, std::string_view path) {
+    return match_from(strip_dot_slash(pattern), 0, strip_dot_slash(path), 0, true);
+}
+
 bool glob_match(std::string_view pattern, std::string_view path) {
-    while (path.starts_with("./")) {
-        path.remove_prefix(2);
+    pattern = strip_dot_slash(pattern);
+    path = strip_dot_slash(path);
+    if (match_from(pattern, 0, path, 0, true)) {
+        return true;
     }
-    while (pattern.starts_with("./")) {
-        pattern.remove_prefix(2);
-    }
-    std::vector<std::string> alternatives;
-    expand_braces(pattern, alternatives);
+    // A slashless pattern (`*.ts`) also matches the basename at any depth. A pattern with a
+    // literal `/` can never match a basename, so trying it is only wasted work, never wrong.
     auto slash = path.rfind('/');
-    auto basename = slash == std::string_view::npos ? path : path.substr(slash + 1);
-    for (const auto& alt : alternatives) {
-        if (match_one(alt, path)) {
-            return true;
-        }
-        // `src/net/` and `src/net` own everything below them, like `src/net/**`.
-        std::string_view a = alt;
-        if (a.ends_with('/')) {
-            a.remove_suffix(1);
-        }
-        if (a.find_first_of("*?[") == std::string_view::npos && path.starts_with(a) &&
-            path.size() > a.size() && path[a.size()] == '/') {
-            return true;
-        }
-        if (alt.find('/') == std::string::npos && match_one(alt, basename)) {
-            return true;
-        }
-    }
-    return false;
+    return slash != std::string_view::npos &&
+           match_from(pattern, 0, path.substr(slash + 1), 0, false);
 }
 
 } // namespace lol::agent

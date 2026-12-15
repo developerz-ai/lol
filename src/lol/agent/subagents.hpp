@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -95,8 +96,10 @@ private:
     spawn(const boost::json::object& args);
     boost::asio::awaitable<std::string> run_member(std::shared_ptr<Member> member,
                                                    std::string brief);
-    boost::asio::awaitable<std::vector<std::string>> changed_paths();
-    std::string unique_name(std::string_view role, const std::vector<std::string>& files);
+    // Dirty or untracked paths (git status) → content hash (0 = gone or unreadable).
+    boost::asio::awaitable<std::map<std::string, std::uint64_t, std::less<>>> tree_state();
+    // A name no member holds; the caller holds mu_ and inserts the member under the same lock.
+    std::string unique_name_locked(std::string_view role, const std::vector<std::string>& files);
 
     boost::asio::any_io_executor executor_;
     HiveDeps deps_;

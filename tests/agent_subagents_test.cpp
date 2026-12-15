@@ -156,6 +156,25 @@ TEST_CASE("task: bad arguments are tool errors", "[agent][subagents]") {
 TEST_CASE("task: two workers with disjoint sets edit in parallel; a collision is refused",
           "[agent][subagents][concurrency]") {
     Hive_ h;
+    // The first edit of each worker waits (bounded) until the other's has started too, so the
+    // overlap is of the two edits themselves, not of any two tools.
+    std::atomic<int> first_edits{0};
+    std::atomic<bool> overlapped{false};
+    h.tools.add(
+        "edit",
+        [&](const auto& c, const auto&) {
+            if (c.id == "n1" || c.id == "u1") {
+                ++first_edits;
+                for (int i = 0; i < 1000 && first_edits.load() < 2; ++i) {
+                    std::this_thread::sleep_for(2ms);
+                }
+                if (first_edits.load() == 2) {
+                    overlapped = true;
+                }
+            }
+            return ok(c, "ok: 1 edits");
+        },
+        false);
     // ui keeps its claim (a `hold` step) until net has seen the refusal: no timing assumption.
     std::atomic<bool> net_refused{false};
     h.tools.add("hold", [&](const auto& c, const auto&) {
@@ -219,7 +238,7 @@ TEST_CASE("task: two workers with disjoint sets edit in parallel; a collision is
           std::string::npos);
     CHECK(reports[1].starts_with("agent worker:src/ui · "));
     CHECK(reports[1].ends_with("\nui done"));
-    CHECK(h.tools.max_in_flight() == 2); // the two edits overlapped in time
+    CHECK(overlapped.load()); // the two workers' edits ran at the same time
     auto reqs = h.provider.requests();
     std::set<std::string> models;
     for (const auto& r : reqs) {
@@ -477,4 +496,175 @@ TEST_CASE("ownership: main writes anything unclaimed, never into a claim", "[age
     CHECK(own.claim("worker:e", {"tests/**"}));
     own.release("worker:a");
     CHECK(own.check_write("main", "src/a/x.cpp"));
+}
+
+TEST_CASE("task: two spawns for the same set race to one name; the second is refused",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("done")); });
+    auto outs =
+        with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<CallOutcome>> {
+            auto tool = hive->task_tool();
+            auto ex = co_await asio::this_coro::executor;
+            using Op = decltype(asio::co_spawn(
+                ex, tool.run(call("", "task", {}), CallContext{}), asio::deferred));
+            std::vector<lol::provider::ToolCall> cs{
+                call("a",
+                     "task",
+                     {{"prompt", "x"}, {"files_owned", boost::json::array{"src/net/**"}}}),
+                call("b",
+                     "task",
+                     {{"prompt", "y"}, {"files_owned", boost::json::array{"src/net/**"}}})};
+            const CallContext ctx{"main", {}};
+            std::vector<Op> ops;
+            for (const auto& c : cs) {
+                ops.push_back(asio::co_spawn(ex, tool.run(c, ctx), asio::deferred));
+            }
+            auto group = co_await asio::experimental::make_parallel_group(std::move(ops))
+                             .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+            co_return std::get<2>(group);
+        });
+    REQUIRE(outs.size() == 2);
+    const auto errors =
+        std::ranges::count_if(outs, [](const auto& o) { return o.result.is_error; });
+    CHECK(errors == 1);
+    for (const auto& o : outs) {
+        if (o.result.is_error) {
+            CHECK(o.result.content.find("overlaps src/net/** held by worker:src/net") !=
+                  std::string::npos);
+        }
+    }
+}
+
+namespace {
+
+// Runs a held first task and, while it is held, a follow-up to it; then releases the hold.
+asio::awaitable<std::pair<CallOutcome, CallOutcome>> follow_up_while_busy(
+    std::shared_ptr<Hive> hive, std::atomic<bool>& held, std::atomic<bool>& release) {
+    auto tool = hive->task_tool();
+    auto ex = co_await asio::this_coro::executor;
+    const auto first_call =
+        call("a", "task", {{"prompt", "work"}, {"files_owned", boost::json::array{"lib/**"}}});
+    const CallContext ctx{"main", {}};
+    auto first = asio::co_spawn(ex, tool.run(first_call, ctx), asio::use_future);
+    asio::steady_timer timer(ex);
+    for (int i = 0; i < 1000 && !held.load(); ++i) {
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    auto second = co_await task(hive, {{"prompt", "more"}, {"id", "worker:lib"}}, "b");
+    release = true;
+    while (first.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return std::pair{first.get(), second};
+}
+
+} // namespace
+
+TEST_CASE("task: a follow-up to a running agent is refused without a model call",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    std::atomic<bool> held{false};
+    std::atomic<bool> release{false};
+    h.tools.add("hold", [&](const auto& c, const auto&) {
+        held = true;
+        for (int i = 0; i < 2000 && !release.load(); ++i) {
+            std::this_thread::sleep_for(2ms);
+        }
+        return ok(c, "released");
+    });
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("h", "hold", {})});
+        }
+        return say("worked");
+    });
+    auto [first, second] = with_hive(h, [&held, &release](std::shared_ptr<Hive> hive) {
+        return follow_up_while_busy(std::move(hive), held, release);
+    });
+    CHECK(second.result.is_error);
+    CHECK(second.result.content.starts_with("agent worker:lib is still running"));
+    CHECK(first.result.content.ends_with("worked"));
+    CHECK(h.provider.requests().size() == 2); // the refused follow-up made no request
+}
+
+TEST_CASE("task: a read-only agent whose command rewrites a dirty file is reported",
+          "[agent][subagents]") {
+    Hive_ h;
+    h.dir.write("a.txt", "before\n");
+    h.shell.on("git status --porcelain", 0, " M a.txt\n"); // dirty before and after
+    h.tools.add("bash", [&](const auto& c, const auto&) {
+        h.dir.write("a.txt", "rewritten\n");
+        return ok(c, "exit=0 (1 ms)");
+    });
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("b", "bash", {{"command", "sed -i s/before/rewritten/ a.txt"}})});
+        }
+        return say("explored");
+    });
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive, {{"role", "explore"}, {"prompt", "look around"}});
+    });
+    CHECK(out.result.content.find("files changed outside explore's set while it ran") !=
+          std::string::npos);
+    CHECK(out.result.content.find("a.txt") != std::string::npos);
+}
+
+namespace {
+
+// Two background agents on a width of 1: the second waits for the slot; Esc then cancels both.
+asio::awaitable<int>
+cancel_queued(std::shared_ptr<Hive> hive, std::atomic<bool>& held, std::atomic<bool>& release) {
+    co_await task(hive, {{"prompt", "first"}, {"background", true}}, "a");
+    co_await task(hive, {{"prompt", "second"}, {"background", true}}, "b");
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 1000 && !held.load(); ++i) {
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    hive->cancel_all();
+    release = true;
+    co_await hive->shutdown(); // waits for both reports
+    co_return 0;
+}
+
+} // namespace
+
+TEST_CASE("task: an agent cancelled while it waits for a slot never starts",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.width = 1;
+    std::atomic<bool> held{false};
+    std::atomic<bool> release{false};
+    h.tools.add("hold", [&](const auto& c, const auto&) {
+        held = true;
+        for (int i = 0; i < 2000 && !release.load(); ++i) {
+            std::this_thread::sleep_for(2ms);
+        }
+        return ok(c, "released");
+    });
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (task_of(req) == "first" && req.messages.size() == 1) {
+            return calls({call("h", "hold", {})});
+        }
+        return say("ran");
+    });
+    auto main_box = h.post.join("main");
+    with_hive(h, [&held, &release](std::shared_ptr<Hive> hive) {
+        return cancel_queued(std::move(hive), held, release);
+    });
+    std::vector<std::string> mail;
+    for (auto& m : main_box->drain()) {
+        mail.push_back(m.text);
+    }
+    REQUIRE(mail.size() == 2);
+    CHECK(std::ranges::count_if(mail, [](const std::string& t) {
+              return t.ends_with("cancelled before it finished");
+          }) >= 1);
+    for (const auto& r : h.provider.requests()) {
+        CHECK(task_of(r) != "second"); // the queued agent made no model request
+    }
 }

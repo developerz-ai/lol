@@ -138,3 +138,18 @@ TEST_CASE("staff: the set_models tool answers errors as tool errors", "[agent][s
     CHECK(out.result.is_error);
     CHECK(b.resolver.mentions_model("using glm for workers"));
 }
+
+TEST_CASE("staff: a persisted change never carries a command-scoped override with it",
+          "[agent][staff]") {
+    Board b;
+    REQUIRE(
+        b.board.apply(boost::json::object{{"roles", {{"worker", boost::json::array{"glm 5.4"}}}}}));
+    REQUIRE(
+        b.board.apply(boost::json::object{{"roles", {{"judge", "kimi"}}}, {"scope", "persist"}}));
+    REQUIRE(b.persisted.size() == 1);
+    CHECK(b.persisted[0].worker == std::vector<std::string>{"opus"});
+    CHECK(b.persisted[0].judge == "z-ai/kimi");
+    b.board.end_command();
+    CHECK(b.board.current().worker == std::vector<std::string>{"opus"});
+    CHECK(b.board.current().judge == "z-ai/kimi");
+}

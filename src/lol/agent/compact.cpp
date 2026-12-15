@@ -14,6 +14,62 @@ std::int64_t bytes_to_tokens(std::size_t bytes) {
     return static_cast<std::int64_t>(bytes / 4);
 }
 
+// A usage reading counts the whole request it answered; after a history rewrite it overstates.
+void forget_usage(std::span<provider::Message> messages) {
+    for (auto& m : messages) {
+        m.usage = {};
+    }
+}
+
+// A message a request or a kept tail may start at without splitting a call from its result.
+bool tail_boundary(const provider::Message& m) {
+    return m.role == provider::Role::assistant ||
+           (m.role == provider::Role::user && !is_tool_result_turn(m));
+}
+
+std::int64_t bytes_tokens(std::span<const provider::Message> messages) {
+    std::size_t bytes = 0;
+    for (const auto& m : messages) {
+        bytes += wire_bytes(m);
+    }
+    return bytes_to_tokens(bytes);
+}
+
+// The newest part of `msgs` that fits `budget` tokens, starting at a boundary, with a note in
+// front saying what was left out. `msgs` already ends with the compact prompt.
+std::vector<provider::Message> fit_input(std::vector<provider::Message> msgs, std::int64_t budget) {
+    if (budget <= 0 || bytes_tokens(msgs) <= budget) {
+        return msgs;
+    }
+    std::size_t start = msgs.size() - 1; // the compact prompt alone, at worst
+    std::int64_t used = 0;
+    for (std::size_t i = msgs.size(); i-- > 0;) {
+        used += bytes_to_tokens(wire_bytes(msgs[i]));
+        if (used > budget) {
+            break;
+        }
+        if (tail_boundary(msgs[i])) {
+            start = i;
+        }
+    }
+    std::vector<provider::Message> out;
+    out.push_back(user_message(std::format(
+        "[{} earlier messages are left out: they do not fit the compact model's input. Summarise "
+        "what follows; the goal and done-when are pinned separately.]",
+        start)));
+    if (msgs[start].role == provider::Role::user) {
+        // Two user turns in a row are not allowed everywhere: fold the note into the first.
+        out.back().parts.insert(out.back().parts.end(),
+                                std::make_move_iterator(msgs[start].parts.begin()),
+                                std::make_move_iterator(msgs[start].parts.end()));
+        ++start;
+    }
+    out.insert(out.end(),
+               std::make_move_iterator(msgs.begin() + static_cast<std::ptrdiff_t>(start)),
+               std::make_move_iterator(msgs.end()));
+    return out;
+}
+
 } // namespace
 
 std::expected<CompactPolicy, std::string> CompactPolicy::parse(std::string_view arg) {
@@ -113,6 +169,9 @@ std::size_t elide_old_tool_output(std::vector<provider::Message>& history, std::
             }
         }
     }
+    if (elided > 0) {
+        forget_usage(history);
+    }
     return elided;
 }
 
@@ -141,7 +200,7 @@ std::size_t verbatim_tail_start(std::span<const provider::Message> history, std:
         if (used > budget) {
             break;
         }
-        if (history[i].role == provider::Role::user && !is_tool_result_turn(history[i])) {
+        if (tail_boundary(history[i])) {
             start = i;
         }
     }
@@ -161,7 +220,7 @@ boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
     provider::Request req;
     req.model = model_;
     req.system = std::string(system);
-    req.messages = request_msgs;
+    req.messages = fit_input(std::move(request_msgs), input_budget_);
     provider::NullSink sink; // the summary goes into the history: nobody watches it type
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
@@ -177,13 +236,17 @@ boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
         head += "\n\n" + pins.render();
     }
     next.push_back(user_message(std::move(head)));
-    provider::Message ack;
-    ack.role = provider::Role::assistant;
-    ack.parts.emplace_back(provider::Text{"Understood; continuing from the summary."});
-    next.push_back(std::move(ack));
+    if (tail == history.size() || history[tail].role != provider::Role::assistant) {
+        provider::Message ack;
+        ack.role = provider::Role::assistant;
+        ack.parts.emplace_back(provider::Text{"Understood; continuing from the summary."});
+        next.push_back(std::move(ack));
+    }
+    const auto kept = next.size();
     for (auto i = tail; i < history.size(); ++i) {
         next.push_back(std::move(history[i]));
     }
+    forget_usage(std::span(next).subspan(kept));
     if (next.back().role == provider::Role::assistant) {
         next.push_back(user_message("Continue from the summary."));
     }

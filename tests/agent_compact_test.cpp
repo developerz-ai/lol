@@ -85,14 +85,39 @@ TEST_CASE("elision: only tool output older than the last 10 turns, once", "[agen
     CHECK(elide_old_tool_output(short_h) == 0);
 }
 
-TEST_CASE("tail: starts at a real user turn and fits the budget", "[agent][compact]") {
+TEST_CASE("tail: starts at a boundary (never a bare tool result) and fits the budget",
+          "[agent][compact]") {
     std::vector<Message> h{
         user_message(std::string(400, 'o')), say("a"), user_message("recent"), say("b")};
     auto t = rounds(2, "y");
     h.insert(h.end(), t.begin() + 1, t.end());
     CHECK(verbatim_tail_start(h, 1'000'000) == 0);
-    CHECK(verbatim_tail_start(h, 30) == 2);
+    const auto s = verbatim_tail_start(h, 30);
+    REQUIRE(s < h.size());
+    CHECK(s > 0);
+    CHECK(h[s].role != Role::tool);
     CHECK(verbatim_tail_start(h, 1) == h.size()); // nothing fits
+}
+
+TEST_CASE("tail: one long goal still keeps its latest tool exchanges", "[agent][compact]") {
+    auto h = rounds(30, std::string(2000, 'z')); // one user turn, then ~15k tokens of tools
+    const auto s = verbatim_tail_start(h, 1500);
+    REQUIRE(s < h.size());
+    CHECK(s > 0);
+    CHECK(h[s].role == Role::assistant); // the call, with its result after it
+}
+
+TEST_CASE("elision: usage readings that counted the old text are dropped", "[agent][compact]") {
+    auto h = rounds(12, std::string(4000, 'q'));
+    h.back().usage = {}; // the tool turn; give the last assistant a stale big reading
+    h[h.size() - 2].usage = {90'000, 100, 0, 0};
+    const auto before = estimate_tokens(h);
+    REQUIRE(elide_old_tool_output(h) == 2);
+    for (const auto& m : h) {
+        CHECK(m.usage == lol::provider::Usage{});
+    }
+    CHECK(estimate_tokens(h) < before);
+    CHECK(estimate_tokens(h) < 20'000);
 }
 
 TEST_CASE("summary: a failing compact call is an error, history untouched", "[agent][compact]") {
@@ -103,7 +128,7 @@ TEST_CASE("summary: a failing compact call is an error, history untouched", "[ag
     auto r = run_co(
         [](FakeProvider& model,
            std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
-            Compactor c(model, "cheap", "SUMMARISE");
+            Compactor c(model, "cheap", "SUMMARISE", 0);
             co_return co_await c.summarise(history, "sys", Pins{});
         },
         p,
@@ -124,7 +149,7 @@ TEST_CASE("summary: compact prompt last, summary + pins + verbatim tail", "[agen
         [](FakeProvider& model,
            std::vector<Message>& history,
            const Pins& pn) -> asio::awaitable<std::expected<void, std::string>> {
-            Compactor c(model, "cheap", "SUMMARISE");
+            Compactor c(model, "cheap", "SUMMARISE", 0);
             co_return co_await c.summarise(history, "sys", pn);
         },
         p,
@@ -143,9 +168,39 @@ TEST_CASE("summary: compact prompt last, summary + pins + verbatim tail", "[agen
           std::string::npos);
     CHECK(head.find("- ctest passes") != std::string::npos);
     CHECK(head.find("The judge's last gaps:\n- fix the overflow") != std::string::npos);
+    CHECK(text_of(h[1]) == "long ago"); // the tail may start at an assistant turn: no ack
     CHECK(text_of(h[2]) == "the latest instruction");
     CHECK(text_of(h[3]) == "on it");
     CHECK(text_of(h[4]) == "Continue from the summary."); // a request never ends on the assistant
+}
+
+TEST_CASE("summary: input past the compact model's budget sends the newest part that fits",
+          "[agent][compact]") {
+    FakeProvider p;
+    p.push(say("summary"));
+    auto h = rounds(40, std::string(4000, 'w')); // ~40k tokens
+    h.back().usage = {};
+    h[h.size() - 2].usage = {40'000, 10, 0, 0};
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+            Compactor c(model, "cheap", "SUMMARISE", 8'000);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    auto req = p.requests().at(0);
+    std::size_t bytes = 0;
+    for (const auto& m : req.messages) {
+        bytes += wire_bytes(m);
+    }
+    CHECK(bytes / 4 <= 8'000 + 100);
+    CHECK(text_of(req.messages.front()).find("earlier messages are left out") != std::string::npos);
+    CHECK(text_of(req.messages.back()).find("SUMMARISE") != std::string::npos);
+    for (const auto& m : h) {
+        CHECK(m.usage == lol::provider::Usage{}); // kept tail: stale readings dropped
+    }
 }
 
 TEST_CASE("agent: compacts before the request that would not fit, and /compact now",
@@ -172,7 +227,7 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
                   RecordingObserver& o,
                   TempDir& d,
                   Pins& pn) -> asio::awaitable<void> {
-            Compactor compactor(c, "cheap", "SUMMARISE");
+            Compactor compactor(c, "cheap", "SUMMARISE", 0);
             AgentSpec spec;
             spec.models = {"main"};
             spec.window = 20'000;

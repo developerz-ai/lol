@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -12,7 +13,18 @@ namespace lol::agent {
 // skills, status.yml). Errors carry the path and the OS reason.
 [[nodiscard]] std::expected<std::string, std::string> read_text(const std::filesystem::path& path);
 
-// Creates parent dirs, writes to a temp file beside `path`, renames over it.
+// At most `limit` bytes from the start of a file, and the file's full size: a bounded read for
+// content that goes into a prompt.
+struct FileHead {
+    std::string text;
+    std::uintmax_t size = 0;
+};
+
+[[nodiscard]] std::expected<FileHead, std::string> read_head(const std::filesystem::path& path,
+                                                             std::size_t limit);
+
+// Creates parent dirs, writes to a fresh temp file beside `path` (created exclusively, so a
+// planted name or symlink is never followed), renames over it. A replaced file keeps its mode.
 [[nodiscard]] std::expected<void, std::string> write_text(const std::filesystem::path& path,
                                                           std::string_view content);
 

@@ -137,11 +137,20 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
 
         auto pins = goal.pins();
+        // Esc during evidence or judging ends the drive: a verdict that lands after it is dropped.
         auto evidence = co_await judging->evidence.collect(end.text, judging->commands, pins.goal);
+        if (agent.cancelled()) {
+            result.status = RunResult::Status::cancelled;
+            co_return result;
+        }
         auto verdict = co_await judging->judge.judge(pins.goal, pins.done_when, evidence);
-        if (!verdict) {
+        if (!verdict && !agent.cancelled()) {
             // One retry: a judge that answered prose instead of JSON usually complies next time.
             verdict = co_await judging->judge.judge(pins.goal, pins.done_when, evidence);
+        }
+        if (agent.cancelled()) {
+            result.status = RunResult::Status::cancelled;
+            co_return result;
         }
         if (!verdict) {
             result.status = RunResult::Status::failed;

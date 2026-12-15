@@ -35,7 +35,8 @@ bool overlaps(std::string_view a, std::string_view b) {
     if (pa == a && pb == b) {
         return under(pa, pb) || under(pb, pa); // two literal paths or dirs
     }
-    return under(pa, pb) || under(pb, pa) || glob_match(a, pb) || glob_match(b, pa);
+    return under(pa, pb) || under(pb, pa) || glob_match_anchored(a, pb) ||
+           glob_match_anchored(b, pa);
 }
 
 } // namespace
@@ -80,7 +81,7 @@ std::optional<std::string> Ownership::owner_of(const std::filesystem::path& path
     std::scoped_lock lock(mu_);
     for (const auto& [holder, held] : claims_) {
         for (const auto& g : held) {
-            if (glob_match(g, rel)) {
+            if (glob_match_anchored(g, rel)) {
                 return holder;
             }
         }
@@ -97,16 +98,17 @@ std::expected<void, std::string> Ownership::check_write(std::string_view agent,
         if (auto it = claims_.find(agent); it != claims_.end()) {
             has_claim = true;
             for (const auto& g : it->second) {
-                if (glob_match(g, rel)) {
+                if (glob_match_anchored(g, rel)) {
                     return {};
                 }
             }
         }
     }
     auto owner = owner_of(path);
-    if (!has_claim && !owner) {
+    if (agent == "main" && !has_claim && !owner) {
         return {}; // main, writing a path nobody claimed
     }
+    // A subagent writes only inside its own files_owned (docs/idea/05): with none, nowhere.
     return std::unexpected(std::format(
         "{} is owned by {}, report the collision instead", rel, owner.value_or("main")));
 }

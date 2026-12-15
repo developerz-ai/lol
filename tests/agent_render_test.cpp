@@ -6,7 +6,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <string>
 #include <string_view>
+#include <vector>
 
 using lol::prompt::Var;
 
@@ -71,6 +73,20 @@ TEST_CASE("frontmatter: scalars, quoted, inline and block lists", "[agent][front
     CHECK(fm.body == "Body here.\n");
 }
 
+TEST_CASE("frontmatter: lists keep brace groups and quoted commas whole", "[agent][frontmatter]") {
+    auto fm = lol::agent::parse_frontmatter("---\n"
+                                            "applyTo: \"**/*.{ts,tsx}\"\n"
+                                            "two: \"*.ts,*.py\"\n"
+                                            "globs: [\"a,b.md\", '{x,y}/*', c]\n"
+                                            "block:\n"
+                                            "  - \"one, still one\"\n"
+                                            "---\n");
+    CHECK(fm.list("applyTo") == std::vector<std::string>{"**/*.{ts,tsx}"});
+    CHECK(fm.list("two") == std::vector<std::string>{"*.ts", "*.py"});
+    CHECK(fm.list("globs") == std::vector<std::string>{"a,b.md", "{x,y}/*", "c"});
+    CHECK(fm.list("block") == std::vector<std::string>{"one, still one"});
+}
+
 TEST_CASE("glob: segments, double star, classes, braces, basenames", "[agent][glob]") {
     using lol::agent::glob_match;
     CHECK_FALSE(glob_match("src/*.cpp", "src/net/a.cpp"));
@@ -89,4 +105,33 @@ TEST_CASE("glob: segments, double star, classes, braces, basenames", "[agent][gl
     CHECK(glob_match("src/net/", "src/net/a.cpp"));
     CHECK(glob_match("./src/a.cpp", "src/a.cpp"));
     CHECK_FALSE(glob_match("src/ne?/a", "src/n/x/a"));
+}
+
+TEST_CASE("glob: brace groups match lazily, never multiplied out up front", "[agent][glob]") {
+    using lol::agent::glob_match;
+    // 4^12 = 16.7M alternatives if expanded first; lazily it is a few dozen steps.
+    std::string pattern;
+    std::string path;
+    for (int i = 0; i < 12; ++i) {
+        pattern += "{a,b,c,d}";
+        path += "d";
+    }
+    CHECK(glob_match(pattern, path));
+    CHECK_FALSE(glob_match(pattern, path + "x"));
+    CHECK(glob_match("src/{net,{store,ui}}/*.cpp", "src/ui/a.cpp"));
+    CHECK(glob_match("*.{ts,tsx}", "deep/main.tsx"));
+    CHECK(glob_match("{src/net,src/ui}", "src/ui/a.cpp")); // literal alternatives own their dirs
+    CHECK(glob_match("{unbalanced", "{unbalanced"));
+}
+
+TEST_CASE("glob: anchored matching has no basename rule", "[agent][glob]") {
+    using lol::agent::glob_match_anchored;
+    CHECK(glob_match_anchored("README.md", "README.md"));
+    CHECK_FALSE(glob_match_anchored("README.md", "docs/README.md"));
+    CHECK_FALSE(glob_match_anchored("*.ts", "src/a.ts"));
+    CHECK(glob_match_anchored("*.ts", "a.ts"));
+    CHECK(glob_match_anchored("src/net", "src/net/a.cpp"));
+    CHECK(glob_match_anchored("src/net/", "src/net/a.cpp"));
+    CHECK_FALSE(glob_match_anchored("src/net", "src/network/a.cpp"));
+    CHECK(glob_match_anchored("./src/**", "src/a/b.cpp"));
 }

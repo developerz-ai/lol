@@ -11,6 +11,7 @@
 #include <array>
 #include <expected>
 #include <format>
+#include <optional>
 #include <system_error>
 
 namespace lol::agent::imports {
@@ -206,6 +207,17 @@ fs::path canonical_or_self(const fs::path& p) {
     return ec ? p.lexically_normal() : c;
 }
 
+// Why `file` must not be read, or nothing: it resolves (through a symlink or `..`) outside
+// `root`, the tree it was found for. Checked before any read, so a link to a private file never
+// reaches the model's context.
+std::optional<std::string> unloadable(const fs::path& file, const fs::path& root) {
+    auto rel = canonical_or_self(file).lexically_relative(canonical_or_self(root));
+    if (rel.empty() || *rel.begin() == "..") {
+        return std::format("resolves outside {}; not loaded", root.string());
+    }
+    return std::nullopt;
+}
+
 // Sorted so discovery order never depends on the filesystem's.
 std::vector<fs::path> files_in(const fs::path& dir, std::string_view suffix, bool recursive) {
     std::vector<fs::path> out;
@@ -358,7 +370,7 @@ struct InstructionSet::Loaded {
     bool too_large = false;
 };
 
-std::string InstructionSet::dedup_paragraphs(std::string_view body) {
+std::string InstructionSet::dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen) {
     std::string out;
     std::size_t pos = 0;
     while (pos < body.size()) {
@@ -370,7 +382,7 @@ std::string InstructionSet::dedup_paragraphs(std::string_view body) {
         if (norm.empty()) {
             continue;
         }
-        if (!seen_paragraphs_.insert(fnv1a(norm)).second) {
+        if (!seen.insert(fnv1a(norm)).second) {
             continue;
         }
         if (!out.empty()) {
@@ -383,9 +395,14 @@ std::string InstructionSet::dedup_paragraphs(std::string_view body) {
 
 void InstructionSet::load_file(const fs::path& file,
                                std::string_view ecosystem,
+                               const fs::path& root,
                                std::vector<Loaded>& out) {
     auto canon = canonical_or_self(file);
     if (!seen_paths_.insert(canon).second) {
+        return;
+    }
+    if (auto why = unloadable(file, root)) {
+        listed_.push_back(Listed{file.string(), std::move(*why)});
         return;
     }
     if (size_of(file) > kMaxInlineFile) {
@@ -413,22 +430,34 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
         switch (src.shape) {
         case Shape::file:
             if (is_file(p)) {
-                load_file(p, src.ecosystem, out);
+                load_file(p, src.ecosystem, roots_.git_root, out);
             }
             break;
         case Shape::file_or_dir:
             if (is_file(p)) {
-                load_file(p, src.ecosystem, out);
+                load_file(p, src.ecosystem, roots_.git_root, out);
             } else {
                 for (const auto& f : files_in(p, src.suffix, false)) {
-                    load_file(f, src.ecosystem, out);
+                    load_file(f, src.ecosystem, roots_.git_root, out);
                 }
             }
             break;
         case Shape::dir_files:
             for (const auto& f : files_in(p, src.suffix, false)) {
                 if (src.rules == Rules::plain) {
-                    load_file(f, src.ecosystem, out);
+                    load_file(f, src.ecosystem, roots_.git_root, out);
+                    continue;
+                }
+                if (!seen_paths_.insert(canonical_or_self(f)).second) {
+                    continue;
+                }
+                if (auto why = unloadable(f, roots_.git_root)) {
+                    listed_.push_back(Listed{f.string(), std::move(*why)});
+                    continue;
+                }
+                if (auto n = size_of(f); n > kMaxInlineFile) {
+                    listed_.push_back(
+                        Listed{f.string(), std::format("{} KB, too large to inline", n / 1024)});
                     continue;
                 }
                 auto text = read_text(f);
@@ -441,9 +470,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 if (src.rules == Rules::cursor_mdc) {
                     // alwaysApply → always; globs → lazy; description only (or nothing) → listed.
                     if (fm.get("alwaysApply") == "true") {
-                        if (seen_paths_.insert(canonical_or_self(f)).second) {
-                            out.push_back(Loaded{f.string(), "cursor", body, dir});
-                        }
+                        out.push_back(Loaded{f.string(), "cursor", body, dir});
                     } else if (auto globs = fm.list("globs"); !globs.empty()) {
                         scoped_.push_back(ScopedRule{f.string(), "cursor", dir, globs, body});
                         scoped_shown_.push_back(false);
@@ -457,9 +484,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                                             std::ranges::find(globs, "**") != globs.end() ||
                                             std::ranges::find(globs, "**/*") != globs.end();
                     if (everywhere) {
-                        if (seen_paths_.insert(canonical_or_self(f)).second) {
-                            out.push_back(Loaded{f.string(), "copilot", body, dir});
-                        }
+                        out.push_back(Loaded{f.string(), "copilot", body, dir});
                     } else {
                         scoped_.push_back(ScopedRule{f.string(), "copilot", dir, globs, body});
                         scoped_shown_.push_back(false);
@@ -476,7 +501,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 for (const auto& rel : aider_read_list(*text)) {
                     if (is_file(dir / rel)) {
-                        load_file(dir / rel, src.ecosystem, out);
+                        load_file(dir / rel, src.ecosystem, roots_.git_root, out);
                     }
                 }
             }
@@ -501,7 +526,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                         continue;
                     }
                     for (const auto& f : expand_glob(dir, std::string_view(item.get_string()))) {
-                        load_file(f, src.ecosystem, out);
+                        load_file(f, src.ecosystem, roots_.git_root, out);
                     }
                 }
             }
@@ -518,7 +543,7 @@ InstructionSet InstructionSet::discover(const Roots& roots) {
         for (const auto& src : kUserInstructions) {
             auto p = roots.home / src.path;
             if (is_file(p)) {
-                set.load_file(p, src.ecosystem, loaded);
+                set.load_file(p, src.ecosystem, roots.home, loaded);
             }
         }
     }
@@ -527,14 +552,17 @@ InstructionSet InstructionSet::discover(const Roots& roots) {
         set.load_dir(dir, loaded);
     }
 
-    for (auto& l : loaded) {
-        if (!l.too_large) {
-            l.body = set.dedup_paragraphs(l.body);
-        }
-    }
+    // The budget is measured on a trial dedup (a scratch copy of the seen set), and which files
+    // are inlined is decided before the real dedup: a file that ends up only listed never
+    // strips a paragraph from one that is inlined.
     std::size_t total = 0;
-    for (const auto& l : loaded) {
-        total += l.body.size();
+    {
+        auto trial = set.seen_paragraphs_;
+        for (const auto& l : loaded) {
+            if (!l.too_large) {
+                total += dedup_paragraphs(l.body, trial).size();
+            }
+        }
     }
     // Over budget: the root and the nearest dir's files stay whole, the rest are listed by path.
     const bool over = total > kInstructionBudget;
@@ -545,15 +573,15 @@ InstructionSet InstructionSet::discover(const Roots& roots) {
                 Listed{l.path, std::format("{} KB, too large to inline", size_of(l.path) / 1024)});
             continue;
         }
-        if (l.body.empty()) {
-            continue; // every paragraph already shown by an earlier file
-        }
         const bool keep =
             !over || (i >= user_count && (l.dir == roots.git_root || l.dir == roots.cwd));
-        if (keep) {
-            set.always_.push_back(Instruction{l.path, l.ecosystem, std::move(l.body)});
-        } else {
+        if (!keep) {
             set.listed_.push_back(Listed{l.path, "over the 32 KB instruction budget; read it"});
+            continue;
+        }
+        auto body = dedup_paragraphs(l.body, set.seen_paragraphs_);
+        if (!body.empty()) { // empty: every paragraph already shown by an earlier file
+            set.always_.push_back(Instruction{l.path, l.ecosystem, std::move(body)});
         }
     }
     return set;
@@ -592,7 +620,7 @@ std::vector<std::string> InstructionSet::on_touch(const fs::path& path) {
                 "{} applies here but is {} KB; read it if needed", l.path, size_of(l.path) / 1024));
             continue;
         }
-        auto body = dedup_paragraphs(l.body);
+        auto body = dedup_paragraphs(l.body, seen_paragraphs_);
         if (!body.empty()) {
             blocks.push_back(
                 std::format("<instructions path=\"{}\">\n{}\n</instructions>", l.path, body));
@@ -603,7 +631,11 @@ std::vector<std::string> InstructionSet::on_touch(const fs::path& path) {
             continue;
         }
         const auto& rule = scoped_[i];
-        auto rel_to_base = abs.lexically_relative(rule.base).generic_string();
+        auto under_base = abs.lexically_relative(rule.base);
+        if (under_base.empty() || *under_base.begin() == "..") {
+            continue; // a rule found in pkg/a governs pkg/a only
+        }
+        auto rel_to_base = under_base.generic_string();
         const bool hit = std::ranges::any_of(
             rule.globs, [&](const std::string& g) { return glob_match(g, rel_to_base); });
         if (hit) {

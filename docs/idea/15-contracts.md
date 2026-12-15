@@ -89,7 +89,7 @@ Rules: every call is one `gh api` (REST or GraphQL) batch, never one call per ch
 
 **File-state contract** (per agent run, `tools/file_state`): a map `abs path → (content hash, last op)`. `write` over an existing file the agent never read → error "read it first". `edit` when the on-disk hash differs from the last read/write → error "changed on disk since you read it (by: user / another agent / a command); re-read". Paths changed on disk are reported to the model through a reminder (below), not discovered by surprise.
 
-**Per-step output budget**: one model step may fire many tool calls in parallel; their model-visible output together is capped at 60 KB. Past the cap, each further result in that step is spilled whole to `tmp/lol/out/<id>.txt` and replaced by `output saved: <path> (<lines> lines) — page it with read/grep`. The first results are always shown verbatim.
+**Per-step output budget**: one model step may fire many tool calls in parallel; their model-visible output together is capped at 60 KB. Results are shown verbatim while they fit; any result that would pass the cap (a single oversized one included) is spilled whole to `tmp/lol/out/<id>.txt` and replaced by its first 2 KB plus `[… output saved: <path> (<lines> lines, <bytes> bytes) — page it with read/grep]`.
 
 **Reminders channel**: things lol learns between steps (a file changed on disk, a background task finished, a queued user message arrived, an MCP server came online, context is at 75 %) are appended as `<lol-reminder>…</lol-reminder>` to the **next tool result's text** (or to the next user turn when no tool result is pending). Never a new system message, never a rewrite of earlier history: the cached prefix stays byte-stable.
 

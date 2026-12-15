@@ -1,24 +1,84 @@
 #include "lol/agent/files.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
-#include <cstdio>
+#include <cstdlib>
 #include <format>
 #include <fstream>
-#include <memory>
 #include <sstream>
 #include <system_error>
+#include <utility>
 
 namespace lol::agent {
 
 namespace {
 
-struct FileCloser {
-    void operator()(std::FILE* f) const noexcept { static_cast<void>(std::fclose(f)); }
+// An open descriptor, closed on scope exit unless `close()` already reported the result.
+class Fd {
+public:
+    explicit Fd(int fd) noexcept : fd_(fd) {}
+
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&&) = delete;
+    Fd& operator=(Fd&&) = delete;
+
+    ~Fd() {
+        if (fd_ >= 0) {
+            static_cast<void>(::close(fd_)); // error path only: the caller already failed
+        }
+    }
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+
+    [[nodiscard]] bool close() noexcept { return ::close(std::exchange(fd_, -1)) == 0; }
+
+private:
+    int fd_;
 };
 
-using File = std::unique_ptr<std::FILE, FileCloser>;
+// The temp file of one write: removed on scope exit unless the rename consumed it.
+class TempPath {
+public:
+    explicit TempPath(std::filesystem::path path) : path_(std::move(path)) {}
+
+    TempPath(const TempPath&) = delete;
+    TempPath& operator=(const TempPath&) = delete;
+    TempPath(TempPath&&) = delete;
+    TempPath& operator=(TempPath&&) = delete;
+
+    ~TempPath() {
+        if (!path_.empty()) {
+            std::error_code ignored; // best effort: the write already reported its own error
+            std::filesystem::remove(path_, ignored);
+        }
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+    void release() noexcept { path_.clear(); }
+
+private:
+    std::filesystem::path path_;
+};
+
+bool write_all(int fd, std::string_view data) {
+    while (!data.empty()) {
+        auto n = ::write(fd, data.data(), data.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        data.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return true;
+}
 
 std::string os_error(std::string_view what, const std::filesystem::path& path) {
     return std::format("{} {}: {}",
@@ -42,6 +102,27 @@ std::expected<std::string, std::string> read_text(const std::filesystem::path& p
     return std::move(out).str();
 }
 
+std::expected<FileHead, std::string> read_head(const std::filesystem::path& path,
+                                               std::size_t limit) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return std::unexpected(os_error("cannot open", path));
+    }
+    std::error_code ec;
+    FileHead head;
+    head.size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return std::unexpected(std::format("cannot stat {}: {}", path.string(), ec.message()));
+    }
+    head.text.resize(static_cast<std::size_t>(std::min<std::uintmax_t>(head.size, limit)));
+    in.read(head.text.data(), static_cast<std::streamsize>(head.text.size()));
+    if (in.bad()) {
+        return std::unexpected(os_error("cannot read", path));
+    }
+    head.text.resize(static_cast<std::size_t>(in.gcount()));
+    return head;
+}
+
 std::expected<void, std::string> write_text(const std::filesystem::path& path,
                                             std::string_view content) {
     std::error_code ec;
@@ -50,27 +131,30 @@ std::expected<void, std::string> write_text(const std::filesystem::path& path,
         return std::unexpected(
             std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
     }
-    auto tmp = path;
-    tmp += std::format(".tmp{}", ::getpid());
-    {
-        File f{std::fopen(tmp.c_str(), "wb")};
-        if (!f) {
-            return std::unexpected(os_error("cannot create", tmp));
-        }
-        if (std::fwrite(content.data(), 1, content.size(), f.get()) != content.size() ||
-            std::fflush(f.get()) != 0) {
-            auto err = os_error("cannot write", tmp);
-            std::filesystem::remove(tmp, ec);
-            return std::unexpected(err);
-        }
+    // mkostemp creates the name with O_CREAT|O_EXCL (mode 0600): nothing planted at it is reused.
+    std::string pattern = path.string() + ".tmp.XXXXXX";
+    Fd fd{::mkostemp(pattern.data(), O_CLOEXEC)};
+    if (fd.get() < 0) {
+        return std::unexpected(os_error("cannot create a temp file for", path));
     }
-    std::filesystem::rename(tmp, path, ec);
+    TempPath tmp{pattern};
+    struct stat old{};
+    const mode_t mode = ::stat(path.c_str(), &old) == 0 ? (old.st_mode & 07777) : 0644;
+    if (::fchmod(fd.get(), mode) != 0) {
+        return std::unexpected(os_error("cannot set the mode of", tmp.path()));
+    }
+    if (!write_all(fd.get(), content)) {
+        return std::unexpected(os_error("cannot write", tmp.path()));
+    }
+    if (!fd.close()) {
+        return std::unexpected(os_error("cannot write", tmp.path()));
+    }
+    std::filesystem::rename(tmp.path(), path, ec);
     if (ec) {
-        std::error_code ignored;
-        std::filesystem::remove(tmp, ignored);
         return std::unexpected(
             std::format("cannot rename onto {}: {}", path.string(), ec.message()));
     }
+    tmp.release();
     return {};
 }
 

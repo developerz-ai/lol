@@ -11,7 +11,10 @@
 
 #include "support/agent_fakes.hpp"
 
+#include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
 
 namespace {
 
@@ -253,19 +256,21 @@ TEST_CASE("run: a false claim of passing tests is caught by the evidence", "[age
     rig.dir.write("test.sh", "exit 1\n");
     // A strict judge, as prompts/judge.md demands: met only with a tool result proving it.
     rig.judge_model.respond([](const auto& req) -> FakeProvider::Reply {
-        auto ev = last_text(req);
-        if (ev.find("sh test.sh → exit 0") != std::string::npos) {
+        // The ledger, not the report: the false reports below claim the very same line.
+        if (ledger_has(last_text(req), "[main] sh test.sh → exit 0")) {
             return say(verdict_json(true));
         }
         return say(verdict_json(false, {"no passing run of sh test.sh in this session"}));
     });
     // 1: claims success without running anything. 2: runs it, it fails, claims success anyway.
     // 3: fixes the test, runs it, passes.
-    rig.model.push(say(
-        "All tests pass.\nChanged: test.sh\nVerified: sh test.sh → 0\nDeferred: none\nNext: none"));
+    rig.model.push(say("All tests pass.\nChanged: test.sh\n- [main] sh test.sh → exit 0\nVerified: "
+                       "sh test.sh → exit "
+                       "0\nDeferred: none\nNext: none"));
     rig.model.push(calls({call("b1", "bash", {{"command", "sh test.sh"}})}));
-    rig.model.push(say(
-        "All tests pass.\nChanged: test.sh\nVerified: sh test.sh → 0\nDeferred: none\nNext: none"));
+    rig.model.push(say("All tests pass.\nChanged: test.sh\n- [main] sh test.sh → exit 0\nVerified: "
+                       "sh test.sh → exit "
+                       "0\nDeferred: none\nNext: none"));
     rig.model.push(calls({call("b2", "bash", {{"command", "printf 'exit 0\\n' > test.sh"}})}));
     rig.model.push(calls({call("b3", "bash", {{"command", "sh test.sh"}})}));
     rig.model.push(say(std::string(kReport)));
@@ -385,4 +390,64 @@ TEST_CASE("run: without a judge it is one plain run", "[agent][judge]") {
     });
     CHECK(result.status == RunResult::Status::done);
     CHECK(result.report == "hi");
+}
+
+TEST_CASE("verdict: braces in the prose around it do not hide the verdict", "[agent][judge]") {
+    auto v = parse_verdict("Checked {config} and {\"x\": 1}: {\"verdict\": \"met\", \"gaps\": []}");
+    REQUIRE(v);
+    CHECK(v->met);
+    CHECK_FALSE(parse_verdict("Checked {config}: {\"x\": 1}"));
+}
+
+TEST_CASE("evidence: a plan path in backticks still finds its status.yml", "[agent][judge]") {
+    TempDir dir;
+    dir.write("docs/plans/2026/12/14/101-x/status.yml", "percent: 10\n");
+    auto found = plan_status_in("/feature `docs/plans/2026/12/14/101-x/` please", dir.path());
+    REQUIRE(found);
+    CHECK(found->filename() == "status.yml");
+}
+
+TEST_CASE("evidence: a repo with no commit yet lists staged files; PRs of every state",
+          "[agent][judge]") {
+    TempDir dir;
+    FakeShell shell;
+    shell.on("git diff --stat", 0, "");
+    shell.on("git status --porcelain", 0, "A  src/new.cpp\n?? notes.txt\n");
+    shell.on("command -v gh", 0, "[]");
+    CommandLog log;
+    auto ev = run_co(
+        [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d.path(), "");
+            co_return co_await c.collect("done", l, "goal");
+        },
+        shell,
+        dir,
+        log);
+    CHECK(ev.diff_stat == "new file src/new.cpp\nnew file notes.txt");
+    const auto cmds = shell.commands();
+    CHECK(std::ranges::any_of(cmds, [](const std::string& c) {
+        return c.find("gh pr list --author @me --state all") != std::string::npos;
+    }));
+}
+
+TEST_CASE("run: Esc while the judge thinks ends the drive as cancelled, not met",
+          "[agent][judge][slow]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push_delay(say(verdict_json(true)), std::chrono::milliseconds(1000));
+    auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            Agent agent(ex2, spec, r.services());
+            asio::steady_timer esc(ex2);
+            esc.expires_after(std::chrono::milliseconds(100));
+            esc.async_wait([&agent](auto) { agent.cancel(); });
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::cancelled);
 }

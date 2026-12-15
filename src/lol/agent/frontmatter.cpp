@@ -23,33 +23,49 @@ std::string unquote(std::string_view s) {
     return std::string(s);
 }
 
+// Splits at commas outside quotes and `{…}` groups: `"a,b", c` → {a,b ; c} and
+// `**/*.{ts,tsx}` stays one glob.
 std::vector<std::string> split_commas(std::string_view raw) {
     std::vector<std::string> out;
-    std::size_t pos = 0;
-    while (pos <= raw.size()) {
-        auto comma = raw.find(',', pos);
-        auto item = unquote(raw.substr(pos, comma - pos));
+    auto flush = [&](std::size_t from, std::size_t to) {
+        auto item = unquote(raw.substr(from, to - from));
         if (!item.empty()) {
             out.push_back(std::move(item));
         }
-        if (comma == std::string_view::npos) {
-            break;
+    };
+    std::size_t start = 0;
+    int depth = 0;
+    char quote = 0;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (quote != 0) {
+            quote = c == quote ? 0 : quote;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}' && depth > 0) {
+            --depth;
+        } else if (c == ',' && depth == 0) {
+            flush(start, i);
+            start = i + 1;
         }
-        pos = comma + 1;
     }
+    flush(start, raw.size());
     return out;
 }
 
-// `[a, "b", c]` → {a, b, c}; anything else is one scalar (descriptions keep their commas).
-std::vector<std::string> values_of(std::string_view raw) {
+// `[a, "b", c]` → {a, b, c}, listed; anything else is one scalar (descriptions keep their
+// commas).
+Frontmatter::Field field_of(std::string key, std::string_view raw) {
     raw = trim(raw);
     if (raw.empty()) {
-        return {};
+        return {std::move(key), {}, false};
     }
     if (raw.front() == '[' && raw.back() == ']') {
-        return split_commas(raw.substr(1, raw.size() - 2));
+        return {std::move(key), split_commas(raw.substr(1, raw.size() - 2)), true};
     }
-    return {unquote(raw)};
+    return {std::move(key), {unquote(raw)}, false};
 }
 
 // One line of `text` starting at `pos`; advances `pos` past its newline.
@@ -66,13 +82,12 @@ std::string_view take_line(std::string_view text, std::size_t& pos) {
 } // namespace
 
 std::optional<std::string> Frontmatter::get(std::string_view key) const {
-    auto it =
-        std::ranges::find(fields, key, [](const auto& f) -> std::string_view { return f.first; });
-    if (it == fields.end() || it->second.empty()) {
+    auto it = std::ranges::find(fields, key, &Field::key);
+    if (it == fields.end() || it->values.empty()) {
         return std::nullopt;
     }
     std::string joined;
-    for (const auto& v : it->second) {
+    for (const auto& v : it->values) {
         if (!joined.empty()) {
             joined += ", ";
         }
@@ -82,16 +97,16 @@ std::optional<std::string> Frontmatter::get(std::string_view key) const {
 }
 
 std::vector<std::string> Frontmatter::list(std::string_view key) const {
-    auto it =
-        std::ranges::find(fields, key, [](const auto& f) -> std::string_view { return f.first; });
+    auto it = std::ranges::find(fields, key, &Field::key);
     if (it == fields.end()) {
         return {};
     }
-    // A scalar list (`tools: read, grep`) is written comma-separated by hand.
-    if (it->second.size() == 1) {
-        return split_commas(it->second.front());
+    // A scalar list (`tools: read, grep`, Copilot's `applyTo: "*.ts,*.tsx"`) is written
+    // comma-separated by hand; a YAML list's entries are already split and stay whole.
+    if (!it->listed && it->values.size() == 1) {
+        return split_commas(it->values.front());
     }
-    return it->second;
+    return it->values;
 }
 
 Frontmatter parse_frontmatter(std::string_view text) {
@@ -117,14 +132,15 @@ Frontmatter parse_frontmatter(std::string_view text) {
             continue;
         }
         if (t.starts_with("- ") && !fields.empty()) {
-            fields.back().second.push_back(unquote(t.substr(2)));
+            fields.back().values.push_back(unquote(t.substr(2)));
+            fields.back().listed = true;
             continue;
         }
         auto colon = t.find(':');
         if (colon == std::string_view::npos) {
             continue;
         }
-        fields.emplace_back(std::string(trim(t.substr(0, colon))), values_of(t.substr(colon + 1)));
+        fields.push_back(field_of(std::string(trim(t.substr(0, colon))), t.substr(colon + 1)));
     }
     return fm; // no closing fence: not frontmatter, the whole text is body
 }

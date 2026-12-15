@@ -3,9 +3,12 @@
 #include "lol/agent/files.hpp"
 #include "lol/prompt/render.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <format>
 #include <system_error>
+#include <vector>
 
 namespace lol::agent {
 
@@ -29,57 +32,52 @@ std::string_view trim(std::string_view s) {
     return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
 }
 
-void replace_all(std::string& text, std::string_view from, std::string_view to) {
-    for (auto pos = text.find(from); pos != std::string::npos;
-         pos = text.find(from, pos + to.size())) {
-        text.replace(pos, from.size(), to);
-    }
-}
-
 bool path_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
            c == '-' || c == '.' || c == '/' || c == '~';
 }
 
-std::expected<std::string, std::string> file_block(const fs::path& root, std::string_view rel) {
+// What `@path` may pull into one prompt: whole small files, a bounded head of a big one.
+constexpr std::size_t kIncludeCap = std::size_t{256} * 1024;
+constexpr std::size_t kIncludeTotalCap = std::size_t{1024} * 1024;
+
+// `@path` as a <file> block, read no further than the per-file cap and what is left of the
+// command's total (`budget`, decremented). A cut file says so, with its size.
+std::expected<std::string, std::string>
+file_block(const fs::path& root, std::string_view rel, std::size_t& budget) {
     auto p = root / rel;
     std::error_code ec;
     if (!fs::is_regular_file(p, ec)) {
         return std::unexpected(std::format("@{}: no such file", rel));
     }
-    auto text = read_text(p);
-    if (!text) {
-        return std::unexpected(text.error());
+    auto head = read_head(p, std::min(kIncludeCap, budget));
+    if (!head) {
+        return std::unexpected(head.error());
     }
-    return std::format("<file path=\"{}\">\n{}\n</file>", rel, *text);
+    budget -= head->text.size();
+    std::string note;
+    if (head->text.size() < head->size) {
+        note = std::format("\n[truncated: {} is {} bytes; only the first {} are included, read the "
+                           "file for the rest]",
+                           rel,
+                           head->size,
+                           head->text.size());
+    }
+    return std::format("<file path=\"{}\">\n{}{}\n</file>", rel, head->text, note);
 }
 
-// Replaces each `open … close` span (e.g. "!`" … "`") using `fn` on the inner text.
-template <typename Fn>
-boost::asio::awaitable<std::expected<std::string, std::string>>
-replace_spans(std::string text, std::string_view open, char close, Fn fn) {
-    std::string out;
-    std::size_t pos = 0;
-    for (;;) {
-        auto at = text.find(open, pos);
-        if (at == std::string::npos) {
-            break;
+// An argument inside a shell span: one single-quoted word, so it is data, never shell source.
+std::string shell_quote(std::string_view arg) {
+    std::string out = "'";
+    for (char c : arg) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out += c;
         }
-        auto end = text.find(close, at + open.size());
-        if (end == std::string::npos) {
-            break;
-        }
-        out.append(text, pos, at - pos);
-        auto inner = std::string_view(text).substr(at + open.size(), end - at - open.size());
-        auto value = co_await fn(inner);
-        if (!value) {
-            co_return std::unexpected(value.error());
-        }
-        out += *value;
-        pos = end + 1;
     }
-    out.append(text, pos);
-    co_return out;
+    out += '\'';
+    return out;
 }
 
 } // namespace
@@ -172,88 +170,173 @@ shell_span(std::string command_name, Shell& shell, fs::path root, std::string cm
     co_return out;
 }
 
+// One piece of a command template, found in the template text alone: argument text and
+// command output are never scanned for spans, placeholders or file references.
+struct Segment {
+    enum class Kind : std::uint8_t { text, shell, file };
+    Kind kind = Kind::text;
+    std::string value; // text: placeholders filled · shell: the command · file: the path
+};
+
+// The arguments a template refers to, and whether it referred to any.
+class Args {
+public:
+    explicit Args(std::string_view all) : all_(all), parts_(split_args(all)) {}
+
+    // `$ARGUMENTS` / `{{args}}` (index 0 = all) or `$1`..`$9`; `quoted` inside a shell span.
+    std::string get(std::size_t index, bool quoted) {
+        used_ = true;
+        std::string v = index == 0                  ? std::string(all_)
+                        : index - 1 < parts_.size() ? parts_[index - 1]
+                                                    : std::string{};
+        return quoted ? shell_quote(v) : v;
+    }
+
+    [[nodiscard]] bool used() const { return used_; }
+
+private:
+    std::string_view all_;
+    std::vector<std::string> parts_;
+    bool used_ = false;
+};
+
+// Fills placeholders in one left-to-right pass over template text (never over a substitution).
+std::string fill(std::string_view text, Args& args, bool gemini, bool quoted) {
+    std::string out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        if (gemini && text.substr(i).starts_with("{{args}}")) {
+            out += args.get(0, quoted);
+            i += 8;
+        } else if (!gemini && text.substr(i).starts_with("$ARGUMENTS")) {
+            out += args.get(0, quoted);
+            i += 10;
+        } else if (!gemini && text[i] == '$' && i + 1 < text.size() && text[i + 1] >= '1' &&
+                   text[i + 1] <= '9') {
+            out += args.get(static_cast<std::size_t>(text[i + 1] - '0'), quoted);
+            i += 2;
+        } else {
+            out += text[i];
+            ++i;
+        }
+    }
+    return out;
+}
+
+// The `}` closing a `{` opened just before `from`, skipping balanced inner braces (`{{args}}`).
+std::size_t closing_brace(std::string_view text, std::size_t from) {
+    int depth = 0;
+    for (auto i = from; i < text.size(); ++i) {
+        if (text[i] == '{') {
+            ++depth;
+        } else if (text[i] == '}') {
+            if (depth == 0) {
+                return i;
+            }
+            --depth;
+        }
+    }
+    return std::string_view::npos;
+}
+
+// Markdown: `` !`cmd` `` and `@path` (at a word start, file must exist). Gemini: `!{cmd}` and
+// `@{path}` (must exist).
+std::vector<Segment>
+parse_template(std::string_view tmpl, Args& args, bool gemini, const fs::path& root) {
+    std::vector<Segment> out;
+    std::string literal;
+    auto flush = [&] {
+        if (!literal.empty()) {
+            out.push_back({Segment::Kind::text, fill(literal, args, gemini, false)});
+            literal.clear();
+        }
+    };
+    const std::string_view shell_open = gemini ? "!{" : "!`";
+    const char shell_close = gemini ? '}' : '`';
+    std::size_t i = 0;
+    while (i < tmpl.size()) {
+        if (tmpl.substr(i).starts_with(shell_open)) {
+            auto end = gemini ? closing_brace(tmpl, i + 2) : tmpl.find(shell_close, i + 2);
+            if (end != std::string_view::npos) {
+                flush();
+                out.push_back({Segment::Kind::shell,
+                               fill(tmpl.substr(i + 2, end - i - 2), args, gemini, true)});
+                i = end + 1;
+                continue;
+            }
+        }
+        if (gemini && tmpl.substr(i).starts_with("@{")) {
+            auto end = tmpl.find('}', i + 2);
+            if (end != std::string_view::npos) {
+                flush();
+                out.push_back(
+                    {Segment::Kind::file, std::string(trim(tmpl.substr(i + 2, end - i - 2)))});
+                i = end + 1;
+                continue;
+            }
+        }
+        if (!gemini && tmpl[i] == '@') {
+            const bool word_start =
+                i == 0 || tmpl[i - 1] == ' ' || tmpl[i - 1] == '\n' || tmpl[i - 1] == '\t';
+            auto end = i + 1;
+            while (end < tmpl.size() && path_char(tmpl[end])) {
+                ++end;
+            }
+            auto rel = tmpl.substr(i + 1, end - i - 1);
+            while (rel.ends_with('.')) {
+                rel.remove_suffix(1);
+                --end;
+            }
+            std::error_code ec;
+            if (word_start && !rel.empty() && fs::is_regular_file(root / rel, ec)) {
+                flush();
+                out.push_back({Segment::Kind::file, std::string(rel)});
+                i = end;
+                continue;
+            }
+        }
+        literal += tmpl[i];
+        ++i;
+    }
+    flush();
+    return out;
+}
+
 } // namespace
 
 boost::asio::awaitable<std::expected<std::string, std::string>>
 expand_command(const imports::CommandDef& def, std::string_view args, Shell& shell, fs::path root) {
-    std::string text = def.body;
-    auto run = [&](std::string_view cmd) {
-        return shell_span(def.name, shell, root, std::string(cmd));
-    };
-
-    if (def.syntax == imports::CommandDef::Syntax::gemini_toml) {
-        if (text.find("{{args}}") != std::string::npos) {
-            replace_all(text, "{{args}}", args);
-        } else if (!args.empty()) {
-            text += std::format("\n\n{}", args);
-        }
-        auto shelled = co_await replace_spans(std::move(text), "!{", '}', run);
-        if (!shelled) {
-            co_return shelled;
-        }
-        co_return co_await replace_spans(std::move(*shelled), "@{", '}', [&](std::string_view rel) {
-            return ready(file_block(root, trim(rel)));
-        });
-    }
-
-    // Markdown (Claude Code, opencode, Codex, Cursor, lol).
-    const bool positional = [&] {
-        for (char d = '1'; d <= '9'; ++d) {
-            if (text.find(std::string{'$', d}) != std::string::npos) {
-                return true;
-            }
-        }
-        return false;
-    }();
-    const bool whole = text.find("$ARGUMENTS") != std::string::npos;
-    replace_all(text, "$ARGUMENTS", args);
-    if (positional) {
-        auto parts = split_args(args);
-        for (char d = '9'; d >= '1'; --d) {
-            auto idx = static_cast<std::size_t>(d - '1');
-            replace_all(text, std::string{'$', d}, idx < parts.size() ? parts[idx] : std::string{});
-        }
-    }
-    if (!whole && !positional && !args.empty()) {
-        text += std::format("\n\nARGUMENTS: {}", args);
-    }
-    auto shelled = co_await replace_spans(std::move(text), "!`", '`', run);
-    if (!shelled) {
-        co_return shelled;
-    }
-    // `@path`: at a word start, and only when the file exists (emails and handles stay text).
+    const bool gemini = def.syntax == imports::CommandDef::Syntax::gemini_toml;
+    Args bound(args);
+    const auto segments = parse_template(def.body, bound, gemini, root);
     std::string out;
-    std::string_view src = *shelled;
-    std::size_t pos = 0;
-    while (pos < src.size()) {
-        auto at = src.find('@', pos);
-        if (at == std::string_view::npos) {
+    std::size_t include_budget = kIncludeTotalCap;
+    for (const auto& seg : segments) {
+        switch (seg.kind) {
+        case Segment::Kind::text:
+            out += seg.value;
+            break;
+        case Segment::Kind::shell: {
+            auto ran = co_await shell_span(def.name, shell, root, seg.value);
+            if (!ran) {
+                co_return std::unexpected(ran.error());
+            }
+            out += *ran;
             break;
         }
-        auto end = at + 1;
-        while (end < src.size() && path_char(src[end])) {
-            ++end;
-        }
-        auto rel = src.substr(at + 1, end - at - 1);
-        while (rel.ends_with('.')) {
-            rel.remove_suffix(1);
-            --end;
-        }
-        const bool word_start =
-            at == 0 || src[at - 1] == ' ' || src[at - 1] == '\n' || src[at - 1] == '\t';
-        auto block = word_start && !rel.empty()
-                         ? file_block(root, rel)
-                         : std::expected<std::string, std::string>(std::unexpected(""));
-        out.append(src.substr(pos, at - pos));
-        if (block) {
+        case Segment::Kind::file: {
+            auto block = file_block(root, seg.value, include_budget);
+            if (!block) {
+                co_return std::unexpected(block.error());
+            }
             out += *block;
-            pos = end;
-        } else {
-            out += '@';
-            pos = at + 1;
+            break;
+        }
         }
     }
-    out.append(src.substr(pos));
+    if (!bound.used() && !args.empty()) {
+        out += gemini ? std::format("\n\n{}", args) : std::format("\n\nARGUMENTS: {}", args);
+    }
     co_return out;
 }
 

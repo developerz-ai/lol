@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <format>
 
 namespace {
 
@@ -139,6 +140,58 @@ TEST_CASE("expand: a command that cannot run fails the command", "[agent][comman
     auto r = expand(md("ship", "Status: !`git status`"), "", sh, d.path());
     REQUIRE_FALSE(r);
     CHECK(r.error() == "ship: `git status` could not run: spawn failed");
+}
+
+TEST_CASE("expand: argument text is data, never a command, an include or a placeholder",
+          "[agent][commands]") {
+    FakeShell sh;
+    sh.on("cat log", 0, "see @notes/todo.md and !`rm -rf x`");
+    TempDir d;
+    d.write("notes/todo.md", "- item");
+    auto plain = expand(md("a", "Fix: $ARGUMENTS"), "!`rm -rf x` @notes/todo.md $1", sh, d.path());
+    CHECK(plain == "Fix: !`rm -rf x` @notes/todo.md $1");
+    CHECK(sh.commands().empty());
+    auto once = expand(md("b", "$1 $2"), "one '$1'", sh, d.path());
+    CHECK(once == "one $1");
+    auto quoted = expand(md("c", "Log: !`git log $1`"), "\"it's; rm -rf x\"", sh, d.path());
+    CHECK(quoted);
+    REQUIRE(sh.commands().size() == 1);
+    CHECK(sh.commands()[0] == "git log 'it'\\''s; rm -rf x'");
+    auto output = expand(md("d", "Out: !`cat log`"), "", sh, d.path());
+    CHECK(output == "Out: see @notes/todo.md and !`rm -rf x`");
+    CHECK(sh.commands().size() == 2);
+    auto gem = md("e", "Grep: !{grep {{args}} src}");
+    gem.syntax = imports::CommandDef::Syntax::gemini_toml;
+    CHECK(expand(gem, "a; rm x !{id}", sh, d.path()));
+    REQUIRE(sh.commands().size() == 3);
+    CHECK(sh.commands()[2] == "grep 'a; rm x !{id}' src");
+    auto gem_text = md("f", "Topic: {{args}}");
+    gem_text.syntax = imports::CommandDef::Syntax::gemini_toml;
+    CHECK(expand(gem_text, "@{notes/todo.md} !{id}", sh, d.path()) ==
+          "Topic: @{notes/todo.md} !{id}");
+    CHECK(sh.commands().size() == 3);
+}
+
+TEST_CASE("expand: an @ include is capped per file and per command", "[agent][commands]") {
+    FakeShell sh;
+    TempDir d;
+    constexpr std::size_t kKib = 1024;
+    d.write("big.txt", std::string(300 * kKib, 'b'));
+    auto big = expand(md("a", "@big.txt"), "", sh, d.path());
+    REQUIRE(big);
+    CHECK(big->size() < 260 * kKib);
+    CHECK(big->find("[truncated: big.txt is 307200 bytes; only the first 262144 are included") !=
+          std::string::npos);
+    std::string tmpl;
+    for (int i = 0; i < 5; ++i) {
+        d.write(std::format("f{}.txt", i), std::string(256 * kKib, 'x'));
+        tmpl += std::format("@f{}.txt\n", i);
+    }
+    auto many = expand(md("b", tmpl), "", sh, d.path());
+    REQUIRE(many);
+    CHECK(many->size() < 1040 * kKib);
+    CHECK(many->find("[truncated: f4.txt is 262144 bytes; only the first 0 are included") !=
+          std::string::npos);
 }
 
 TEST_CASE("expand: markdown $ARGUMENTS, $1..$9, !`cmd`, @path", "[agent][commands]") {
