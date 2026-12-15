@@ -68,6 +68,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 ## Never flag
 
 - The absence of a permission, confirmation or sandbox layer: by design (decision 002).
+- A hygiene-guard bypass that needs a deliberately crafted command (shell tricks around `git commit`, rewritten git diff config, a secret split on purpose): the guards catch an honest model's accidents, not an adversary (`docs/idea/09-hygiene.md` § What the guards are for). Do flag a guard that misses a mistake a careful model plausibly makes, such as a path with a space or a common git invocation.
 - Linux-only APIs (`inotify`, `PR_SET_PDEATHSIG`, `close_range`, `/proc`, `malloc_trim`) used behind a small wrapper: Linux first by decision.
 - Exceptions thrown and caught at a boundary (config parse, startup, `main`).
 - `-static-libstdc++`, static linking, mimalloc, LTO in release: measured choices.
