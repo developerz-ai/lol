@@ -294,6 +294,27 @@ TEST_CASE("mcp stdio: a configured credential printed on stderr is redacted in d
     run(io, s.transport->close());
 }
 
+TEST_CASE("mcp stdio: a multi-line credential across the stderr cut is redacted whole",
+          "[tools][mcp]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    const std::string token = "k1-part\nk2-part\nk3-part\nk4-part\nk5-part\nk6-s3cr3t-tail";
+    auto s = start(
+        io,
+        fake_stdio("fake", {{"SERVICE_TOKEN", token}, {"FAKE_MCP_STDERR_ENV", "SERVICE_TOKEN"}}));
+    const auto hs = run(io, s.client->handshake(Clock::now() + 10s));
+    REQUIRE_FALSE(hs);
+    REQUIRE(lol::test::run_until(
+        io, [&s] { return s.transport->diagnostics().find("bad key") != std::string::npos; }));
+    const auto said = s.transport->diagnostics();
+    CHECK(said.find("s3cr3t") == std::string::npos);
+    CHECK(said.find("k5-part") == std::string::npos);
+    CHECK(said.find("[redacted]") != std::string::npos);
+    run(io, s.transport->close());
+}
+
 TEST_CASE("mcp stdio: cancelling a call whose write is blocked still kills the server",
           "[tools][mcp][concurrency][slow]") {
     if (lol::test::python3().empty()) {

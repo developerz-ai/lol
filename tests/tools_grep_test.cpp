@@ -160,6 +160,30 @@ TEST_CASE("grep: rg and the fallback give the same result", "[tools][grep]") {
     }
 }
 
+TEST_CASE("grep: past max, a hit inside the kept context stays, as context", "[tools][grep]") {
+    const TempDir t;
+    (void)put(t, "f.txt", "hit\nhit\nafter\nx\n");
+    auto q = query(t, "hit");
+    q.context = 2;
+    q.max = 1;
+    const auto found = search::grep_fallback(q);
+    REQUIRE(found.has_value());
+    const std::string want =
+        "f.txt:1:hit\nf.txt-2-hit\nf.txt-3-after\n1 more matches; narrow the pattern or raise max";
+    CHECK(search::render_grep(*found, 1) == want);
+    if (!find_program("rg").empty()) { // the rg engine renders the same
+        ToolHarness h;
+        h.cwd = t.path();
+        auto c = h.ctx();
+        c.scratch_dir = t / "tmp/lol";
+        const auto via_tool = lol::test::run(
+            h.io,
+            grep_tool().run(boost::json::object{{"pattern", "hit"}, {"context", 2}, {"max", 1}},
+                            c));
+        CHECK(via_tool.content == want);
+    }
+}
+
 TEST_CASE("grep fallback keeps at most max matches and counts the rest", "[tools][grep]") {
     const TempDir t;
     std::string many;

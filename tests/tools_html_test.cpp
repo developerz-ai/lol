@@ -125,6 +125,17 @@ TEST_CASE("markdown covers headings, lists, code, quotes, tables and links", "[t
              "<td>9</td></tr></table>") == "| A | B | C |\n| --- | --- | --- |\n| Group |  | 9 |");
 }
 
+TEST_CASE("a row of wide colspans stops at the column budget", "[tools][web][html]") {
+    std::string row;
+    for (int i = 0; i < 20'000; ++i) {
+        row += "<td colspan=64>c</td>";
+    }
+    const auto out =
+        extract("<table><tr>" + row + "</tr></table>", "https://a.example/", false).markdown;
+    CHECK(out.find("[table cut at") != std::string::npos);
+    CHECK(out.size() < 4096); // one row of the budget, not 20,000 cells of 64 columns
+}
+
 TEST_CASE("an article's own header is content; the site header is chrome", "[tools][web][html]") {
     const auto page = extract("<body><header><p>Site banner menu</p></header><article><header>"
                               "<h1>The headline</h1><p>The opening paragraph of the story.</p>"

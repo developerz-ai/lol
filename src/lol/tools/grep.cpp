@@ -296,23 +296,25 @@ std::string render_grep(GrepFindings findings, std::size_t max) {
         std::uint64_t prev = 0;
         std::uint64_t last_kept = 0;
         for (const auto& line : f.lines) {
-            // Past the cap: no more matches, but the context after the last kept one stays.
-            if (shown >= max &&
-                (line.match || last_kept == 0 ||
-                 line.number > last_kept + static_cast<std::uint64_t>(findings.context_lines))) {
+            // Past the cap: no more matches, but the context after the last kept one stays, a hit
+            // inside that window included (shown as context, not counted).
+            const bool past = shown >= max;
+            if (past && (last_kept == 0 || line.number > last_kept + static_cast<std::uint64_t>(
+                                                                         findings.context_lines))) {
                 break;
             }
+            const bool as_match = line.match && !past;
             if (findings.context && prev != 0 && line.number > prev + 1) {
                 out += "--\n";
             }
             out += std::format("{}{}{}{}{}\n",
                                f.path,
-                               line.match ? ':' : '-',
+                               as_match ? ':' : '-',
                                line.number,
-                               line.match ? ':' : '-',
+                               as_match ? ':' : '-',
                                line.text);
             prev = line.number;
-            if (line.match) {
+            if (as_match) {
                 ++shown;
                 last_kept = line.number;
             }

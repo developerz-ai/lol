@@ -172,6 +172,11 @@ std::expected<std::filesystem::path, std::string> resolve_dirs(const std::filesy
                 return std::unexpected(std::format(
                     "cannot resolve {}: {} does not exist", p.string(), missing.string()));
             }
+            if (!std::filesystem::is_directory(at, ec)) {
+                // ENOTDIR, as the kernel says: `file/..` is not the file's directory.
+                return std::unexpected(std::format(
+                    "cannot resolve {}: {} is not a directory", p.string(), at.string()));
+            }
             at = at.parent_path(); // `at` is canonical: its parent is the real one
             continue;
         }
@@ -235,15 +240,11 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
         return std::unexpected(std::format(
             "{} has {} hard links; lol does not rewrite a shared inode (renaming would split it "
             "from the other links, and a write cut short would damage all of them). To change only "
-            "this name, give it its own copy first: `cp -p {} {}.lol-own && mv {}.lol-own {}`, "
-            "then "
-            "write again; the file is unchanged",
+            "this name, give it its own copy first: copy it with `cp -p` to a name in the same "
+            "directory that does not exist yet (`mktemp` makes one), `mv` that copy over this "
+            "name, then write again; the file is unchanged",
             target.string(),
-            st.st_nlink,
-            target.string(),
-            target.string(),
-            target.string(),
-            target.string()));
+            st.st_nlink));
     }
     const auto tmp = target.parent_path() / temp_name(target);
     const mode_t mode = exists ? (st.st_mode & 07777) : 0666;

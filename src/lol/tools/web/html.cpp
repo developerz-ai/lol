@@ -767,6 +767,10 @@ private:
                 if (td->tag != "td" && td->tag != "th") {
                     continue;
                 }
+                if (cells.size() >= kMaxTableColumns) {
+                    cut = true; // the row is full: the rest is never rendered
+                    break;
+                }
                 std::string cell;
                 for (const auto& k : td->children) {
                     cell += inline_text(*k);
@@ -784,7 +788,9 @@ private:
                 std::size_t span = 1;
                 const auto cs = td->attr("colspan");
                 (void)std::from_chars(cs.data(), cs.data() + cs.size(), span);
-                for (std::size_t k = 1; k < std::clamp(span, 1UZ, kMaxTableColumns); ++k) {
+                for (std::size_t k = 1;
+                     k < std::clamp(span, 1UZ, kMaxTableColumns) && cells.size() < kMaxTableColumns;
+                     ++k) {
                     cells.emplace_back();
                 }
             }

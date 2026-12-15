@@ -92,6 +92,17 @@ TEST_CASE("write_atomic refuses a hard-linked file and writes through a symlink"
     CHECK(slurp(dir, "real.txt") == "via link");
 }
 
+TEST_CASE("resolve_dirs refuses `..` after a file, as the kernel does (ENOTDIR)", "[tools][fs]") {
+    lol::test::TempDir dir;
+    (void)put(dir, "file", "x");
+    (void)put(dir, "victim", "keep");
+    const auto refused = resolve_dirs(dir / "file" / ".." / "victim");
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().find("is not a directory") != std::string::npos);
+    REQUIRE_FALSE(write_atomic(dir / "file" / ".." / "victim", "new"));
+    CHECK(slurp(dir, "victim") == "keep");
+}
+
 TEST_CASE("resolve_dirs refuses `..` after a missing component and follows symlinks first",
           "[tools][fs]") {
     lol::test::TempDir dir;

@@ -196,7 +196,8 @@ public:
 
     std::string diagnostics() const override {
         std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
-        if (const auto tail = last_lines(stderr_tail_, 5); !tail.empty()) {
+        // Redacted before it is cut: a credential spanning the cut would leave a part behind.
+        if (const auto tail = last_lines(redact(stderr_tail_), 5); !tail.empty()) {
             out += "; stderr: " + tail;
         }
         return redact(std::move(out)); // a server may print its configured credential
