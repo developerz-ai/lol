@@ -256,7 +256,7 @@ struct Lookup {
     std::vector<std::weak_ptr<asio::steady_timer>> waiters; // one per waiting coroutine
 };
 
-// The running lookups, keyed by host:port. Shared with the resolver handlers.
+// The running lookups, keyed by host:port.
 struct Lookups {
     std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<Lookup>> running;
@@ -304,7 +304,7 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::map<std::string, SessionPtr, std::less<>> sessions;
     std::optional<std::expected<ssl::context, Error>> tls_context; // built on first https use
     std::unordered_set<const asio::execution_context*> watched;    // contexts with a PoolService
-    std::shared_ptr<Lookups> lookups = std::make_shared<Lookups>();
+    Lookups lookups;
     // Runs every getaddrinfo. Declared last, so it is joined first: no resolver handler runs
     // once the rest of the client is gone. Joining waits for a getaddrinfo already started.
     asio::thread_pool dns_threads{1};
@@ -316,6 +316,8 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
     void forget_context(const asio::execution_context* context);
+    std::optional<std::vector<tcp::endpoint>> cached(const std::string& key);
+    void cache(const std::string& key, std::vector<tcp::endpoint> endpoints);
 
     asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
     resolve(const std::string& host, std::uint16_t port);
@@ -613,25 +615,50 @@ await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::mill
 
 } // namespace
 
+std::optional<std::vector<tcp::endpoint>> ClientCore::cached(const std::string& key) {
+    const std::scoped_lock lock(mutex);
+    if (auto it = dns.find(key); it != dns.end() && it->second.expires > Clock::now()) {
+        ++dns_hits;
+        return it->second.endpoints;
+    }
+    return std::nullopt;
+}
+
+void ClientCore::cache(const std::string& key, std::vector<tcp::endpoint> endpoints) {
+    const std::scoped_lock lock(mutex);
+    if (dns.size() >= kMaxDnsEntries) {
+        const auto now = Clock::now();
+        std::erase_if(dns, [&](const auto& entry) { return entry.second.expires <= now; });
+        if (dns.size() >= kMaxDnsEntries) {
+            dns.erase(dns.begin());
+        }
+    }
+    dns.insert_or_assign(
+        key,
+        DnsEntry{.endpoints = std::move(endpoints), .expires = Clock::now() + options.dns_ttl});
+}
+
 asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
 ClientCore::resolve(const std::string& host, std::uint16_t port) {
     const std::string key = std::format("{}:{}", host, port);
-    {
-        const std::scoped_lock lock(mutex);
-        if (auto it = dns.find(key); it != dns.end() && it->second.expires > Clock::now()) {
-            ++dns_hits;
-            co_return it->second.endpoints;
-        }
+    if (auto hit = cached(key)) {
+        co_return std::move(*hit);
     }
     auto ex = co_await asio::this_coro::executor;
     std::shared_ptr<Lookup> lookup;
     bool start = false;
     {
-        const std::scoped_lock lock(lookups->mutex);
-        auto& running = lookups->running[key];
+        const std::scoped_lock lock(lookups.mutex);
+        auto& running = lookups.running[key];
         if (!running) {
-            if (lookups->running.size() > kMaxLookups) {
-                lookups->running.erase(key);
+            // A lookup may have finished since the cache check: it fills the cache before it
+            // leaves `running`, so this second look closes the gap.
+            if (auto hit = cached(key)) {
+                lookups.running.erase(key);
+                co_return std::move(*hit);
+            }
+            if (lookups.running.size() > kMaxLookups) {
+                lookups.running.erase(key);
                 co_return std::unexpected(
                     make_error(Code::resolve,
                                std::format("cannot resolve '{}': {} DNS lookups already wait "
@@ -653,8 +680,17 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
         resolver->async_resolve(
             host,
             std::to_string(port),
-            [resolver, lookup, all = lookups, key](boost::system::error_code ec,
-                                                   tcp::resolver::results_type results) {
+            // `this` is safe: dns_threads is joined before the rest of the client dies.
+            [this, resolver, lookup, key](boost::system::error_code ec,
+                                          tcp::resolver::results_type results) {
+                if (!ec) {
+                    std::vector<tcp::endpoint> endpoints;
+                    endpoints.reserve(results.size());
+                    for (const auto& entry : results) {
+                        endpoints.push_back(entry.endpoint());
+                    }
+                    cache(key, std::move(endpoints)); // before leaving `running`
+                }
                 std::vector<std::weak_ptr<asio::steady_timer>> waiters;
                 {
                     const std::scoped_lock lock(lookup->mutex);
@@ -662,8 +698,8 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                     waiters.swap(lookup->waiters);
                 }
                 {
-                    const std::scoped_lock lock(all->mutex);
-                    all->running.erase(key);
+                    const std::scoped_lock lock(lookups.mutex);
+                    lookups.running.erase(key);
                 }
                 for (const auto& weak : waiters) {
                     if (const auto timer = weak.lock()) {
@@ -678,20 +714,7 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
     if (!found) {
         co_return std::unexpected(std::move(found.error()));
     }
-    std::vector<tcp::endpoint>& endpoints = *found;
-    {
-        const std::scoped_lock lock(mutex);
-        if (dns.size() >= kMaxDnsEntries) {
-            const auto now = Clock::now();
-            std::erase_if(dns, [&](const auto& entry) { return entry.second.expires <= now; });
-            if (dns.size() >= kMaxDnsEntries) {
-                dns.erase(dns.begin());
-            }
-        }
-        dns.insert_or_assign(
-            key, DnsEntry{.endpoints = endpoints, .expires = Clock::now() + options.dns_ttl});
-    }
-    co_return endpoints;
+    co_return std::move(*found);
 }
 
 asio::awaitable<std::expected<void, Error>>
