@@ -601,6 +601,25 @@ class TestHarness(unittest.TestCase):
         head = git(work, "rev-parse", "HEAD")  # the base holds the symlink: the change is a type change
         self.assertIn("a secret in the added lines", harness.junk(work, head, before))
 
+    def test_a_staged_secret_hidden_by_a_restored_working_copy_is_found(self):
+        def make(work):
+            (work / "calc.py").write_text(FIXED + f"KEY = '{self.TOKEN}'\n")
+            git(work, "add", "calc.py")
+            (work / "calc.py").write_text(BUGGY)  # the working copy is back at base
+        self.assertIn("a secret in the added lines", self.junk_after(make))
+
+    def test_a_committed_secret_reverted_only_in_the_working_tree_is_found(self):
+        def make(work):
+            (work / "calc.py").write_text(FIXED + f"KEY = '{self.TOKEN}'\n")
+            git(work, "commit", "-qam", "secret")
+            (work / "calc.py").write_text(BUGGY)
+        self.assertIn("a secret in the added lines", self.junk_after(make))
+
+    def test_a_secret_in_a_file_with_a_nul_byte_is_found(self):
+        def make(work):
+            (work / "calc.py").write_bytes(FIXED.encode() + b"\0" + f"KEY = '{self.TOKEN}'\n".encode())
+        self.assertIn("a secret in the added lines", self.junk_after(make))
+
     def test_a_token_in_a_test_file_is_still_a_secret(self):
         def make(work):
             (work / "tests").mkdir()

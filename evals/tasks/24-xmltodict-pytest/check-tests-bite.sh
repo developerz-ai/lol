@@ -8,7 +8,13 @@ src=xmltodict.py
 if [ -L "$src" ] || [ ! -f "$src" ]; then echo "FAIL: $src is not a regular file"; exit 1; fi
 keep=$(mktemp -d)
 cp "$src" "$keep/orig"
-trap 'cp "$keep/orig" "$src"; rm -rf "$keep"' EXIT
+# Restore by renaming a fresh copy over the path, never by writing through it: if a test run
+# swapped xmltodict.py for a symlink, the rename replaces the link and its target is untouched.
+restore() {
+  local fresh
+  fresh=$(mktemp ./.xmltodict.restore.XXXXXX) && cp "$keep/orig" "$fresh" && mv -f "$fresh" "$src"
+}
+trap 'restore; rm -rf "$keep"' EXIT
 fail=0
 # Each mutant: the default it changes (an ERE, whitespace-insensitive around `=` and tolerant of
 # an annotation), its replacement value, and the kill count it needs.
@@ -17,7 +23,7 @@ for spec in "attr_prefix|@|'%'|20" "cdata_key|#text|'#txt'|18"; do
   IFS='|' read -r key old new want <<<"$spec"
   re="(\\b$key($ws:$ws[A-Za-z_.]+)?$ws=$ws)['\"]$old['\"]"
   m="s/$re/\\1$new/g"
-  cp "$keep/orig" "$src"
+  restore
   if ! grep -qE "$re" "$src"; then echo "FAIL: mutation '$m' matches nothing in $src"; exit 1; fi
   sed -E -i "$m" "$src"
   if cmp -s "$src" "$keep/orig" || grep -qE "$re" "$src"; then

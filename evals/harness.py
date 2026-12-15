@@ -511,9 +511,29 @@ def ignored_but_tracked(work: Path) -> set[str]:
     return paths(tree_git(work, "ls-files", "-ci", "--exclude-standard", "-z"))
 
 
+# The three places a change can sit: committed (base..HEAD), staged (the index), and the working
+# tree. Each is read on its own: one can hide another (a staged secret with the working copy
+# restored, a committed one reverted only in the working tree).
+CHANGE_VIEWS = (("HEAD",), ("--cached",), ())
+
+
 def changed_since(work: Path, base: str) -> set[str]:
-    return paths(tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--name-only",
-                          "--diff-filter=ACMRT", "-z", base))
+    found: set[str] = set()
+    for view in CHANGE_VIEWS:
+        found |= paths(tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--name-only",
+                                "--diff-filter=ACMRT", "-z", base, *view))
+    return found
+
+
+def added_lines(work: Path, base: str, path: str) -> str:
+    """Every line added to `path` in any of the three views. --text: a NUL byte must not turn
+    the diff into "Binary files differ" and hide what was added."""
+    out = []
+    for view in CHANGE_VIEWS:
+        diff = tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
+                        "-U0", base, *view, "--", path)
+        out += [line for line in diff.splitlines() if line.startswith("+")]
+    return "\n".join(out)
 
 
 def stamp(path: Path) -> tuple | None:
@@ -563,9 +583,7 @@ def junk(work: Path, base: str, before: Baseline) -> list[str]:
     scanned = sorted(new)
     secret = False
     for path in (p for p in scanned if p not in new_files):
-        added = tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", base,
-                         "--", path)
-        secret = secret or leaks(path, "\n".join(l for l in added.splitlines() if l.startswith("+")))
+        secret = secret or leaks(path, added_lines(work, base, path))
     for path in (p for p in scanned if p in new_files):
         full = work / path
         try:

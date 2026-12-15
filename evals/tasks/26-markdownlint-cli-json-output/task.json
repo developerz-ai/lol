@@ -9,7 +9,7 @@
   "checks": [
     {
       "name": "suite",
-      "run": "npx ava"
+      "run": "npx ava --timeout=5m"
     },
     {
       "name": "json-issues",
@@ -36,5 +36,5 @@
       "run": "grep -q -- --json README.md"
     }
   ],
-  "notes": "Gold is upstream #195 (-j/--json: issues as a JSON array, also through --output). No hidden tests: upstream's test pins gold's exact issue shape (fileName plus markdownlint's resultVersion 3 fields). probe.js runs the package bin on fixtures in a temp dir and accepts any JSON shape on stdout or stderr, as long as each issue object carries the rule id and line and the file is named. xo (the repo's lint) crashes on current Node, so it is not a check."
+  "notes": "Gold is upstream #195 (-j/--json: issues as a JSON array, also through --output). No hidden tests: upstream's test pins gold's exact issue shape (fileName plus markdownlint's resultVersion 3 fields). probe.js runs the package bin on fixtures in a temp dir and accepts any JSON shape on stdout or stderr, as long as each issue object carries the rule id and line and the file is named. xo (the repo's lint) crashes on current Node, so it is not a check. ava runs with a 5 min inactivity timeout: every test spawns the CLI, and on a loaded machine the default 10 s trips with all tests pending."
 }

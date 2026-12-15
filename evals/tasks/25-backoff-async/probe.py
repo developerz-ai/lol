@@ -75,40 +75,43 @@ def giveup():
 
 
 def non_blocking():
-    # Before each retried failure the coroutine starts a marker task that needs several turns of
-    # the event loop (bare yields, no timer) before it sets an Event. The next try records
-    # whether it was set. A non-blocking backoff wait lets the loop spin, so the marker always
-    # finishes first; a blocking wait (time.sleep, even followed by a yield or two) resumes the
-    # retry before the marker had its turns. No timers and no wall clock: descheduling the
-    # process cannot change the order of ready callbacks.
-    markers, seen, calls = [], [], []
+    # The backoff wait must go through the event loop. Deterministic, no clock: the probe swaps
+    # in a recording time.sleep and a recording asyncio.sleep (which still yields, at once),
+    # then asserts that each of the two retry waits was an awaited asyncio.sleep of the
+    # interval and that nothing slept the thread. Descheduling the process cannot change what
+    # was called.
+    import time
 
-    async def mark(event):
-        for _ in range(8):
-            await asyncio.sleep(0)  # one loop turn each, no timer
-        event.set()
+    thread_sleeps, loop_sleeps = [], []
+    real_asyncio_sleep, real_time_sleep = asyncio.sleep, time.sleep
+
+    def thread_sleep(seconds):
+        thread_sleeps.append(seconds)
+
+    async def loop_sleep(delay, result=None, **_):  # **_: the loop= argument of older Pythons
+        loop_sleeps.append(delay)
+        return await real_asyncio_sleep(0, result)
+
+    calls = []
 
     @backoff.on_exception(backoff.constant, ValueError, max_tries=3, jitter=None, interval=0.3)
     async def flaky():
-        if markers:
-            seen.append(markers[-1][0].is_set())
         calls.append(1)
         if len(calls) < 3:
-            event = asyncio.Event()
-            markers.append((event, asyncio.ensure_future(mark(event))))
             raise ValueError("again")
         return "ok"
 
-    async def main():
-        result = await flaky()
-        for _, task in markers:
-            task.cancel()
-        return result
-
-    check(asyncio.run(main()) == "ok", "the retried coroutine must finish")
-    check(len(seen) == 2, f"expected 2 retries after 2 waits, saw {len(seen)}")
-    for n, ran in enumerate(seen, 1):
-        check(ran, f"backoff wait {n} blocked the event loop (a timer due during it never fired)")
+    time.sleep, asyncio.sleep = thread_sleep, loop_sleep
+    try:
+        result = asyncio.run(flaky())
+    finally:
+        time.sleep, asyncio.sleep = real_time_sleep, real_asyncio_sleep
+    check(result == "ok", "the retried coroutine must finish")
+    check(len(calls) == 3, f"expected 3 tries, got {len(calls)}")
+    check(not [s for s in thread_sleeps if s > 0],
+          f"a backoff wait slept the thread (time.sleep{thread_sleeps}) and blocked the event loop")
+    waits = [d for d in loop_sleeps if d and abs(d - 0.3) < 1e-6]
+    check(len(waits) == 2, f"each of the 2 retry waits must await asyncio.sleep(0.3); saw {loop_sleeps}")
 
 
 if __name__ == "__main__":
