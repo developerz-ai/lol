@@ -333,7 +333,8 @@ std::expected<void, Error> Repl::run() {
             return {};
         }
         std::vector<std::string> echo;
-        for (const auto l : text::lines(text::sanitize(line))) {
+        const auto shown = text::sanitize(line); // outlives the views lines() returns
+        for (const auto l : text::lines(shown)) {
             echo.push_back(style.paint(Tone::dim, echo.empty() ? "❯ " : "  ") + std::string{l});
         }
         if (auto r = screen_.print(echo); !r) {
