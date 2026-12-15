@@ -12,14 +12,26 @@
 
 #include <cerrno>
 #include <format>
-#include <regex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 using namespace lol::update;
 using test::TempDir;
 
 namespace {
+
+constexpr std::string_view kPemBegin = "-----BEGIN PUBLIC KEY-----";
+constexpr std::string_view kPemEnd = "-----END PUBLIC KEY-----";
+
+// The [begin, end) span of the PEM public key block in install.sh's text.
+std::pair<std::size_t, std::size_t> pem_span(std::string_view script) {
+    const auto begin = script.find(kPemBegin);
+    const auto end = script.find(kPemEnd, begin);
+    REQUIRE(begin != std::string_view::npos);
+    REQUIRE(end != std::string_view::npos);
+    return {begin, end + kPemEnd.size()};
+}
 
 std::filesystem::path install_sh() {
     return std::filesystem::path{LOL_SOURCE_DIR} / "install.sh";
@@ -95,12 +107,14 @@ struct Fixture {
     std::filesystem::path log = tmp.path() / "install.log";
 
     Fixture() {
-        const std::regex pem{"-----BEGIN PUBLIC KEY-----[^']*-----END PUBLIC KEY-----\n?"};
         auto key = signer.public_pem();
         while (key.ends_with('\n')) {
             key.pop_back();
         }
-        test::write_file(script, std::regex_replace(test::read_file(install_sh()), pem, key), 0644);
+        auto text = test::read_file(install_sh());
+        const auto [begin, end] = pem_span(text);
+        text.replace(begin, end - begin, key);
+        test::write_file(script, text, 0644);
         std::filesystem::create_directories(assets);
         std::filesystem::create_directories(home);
         publish(test::fake_binary("0.2.0"));
@@ -189,11 +203,9 @@ TEST_CASE("install.sh installs a signed release and puts it on PATH once", "[upd
 }
 
 TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
-    const std::regex pem_re{"-----BEGIN PUBLIC KEY-----[^']*-----END PUBLIC KEY-----"};
     const auto script = test::read_file(install_sh());
-    std::smatch m;
-    REQUIRE(std::regex_search(script, m, pem_re));
-    const auto pem = m.str() + "\n";
+    const auto [begin, end] = pem_span(script);
+    const auto pem = script.substr(begin, end - begin) + "\n";
     const std::unique_ptr<BIO, decltype(&BIO_free)> bio{
         BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free};
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{
