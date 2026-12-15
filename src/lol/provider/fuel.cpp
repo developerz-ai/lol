@@ -474,6 +474,14 @@ read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_vie
     co_return reading_from_pool_status(r->body);
 }
 
+// GCC (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in
+// this coroutine's ramp under -O2 and then reports the frame's own operator delete as
+// a mismatch. It is the pair Asio declares; the false positive is scoped to this one
+// function so the warning still guards every other allocation.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& transport,
                                                                      const Endpoint& endpoint,
                                                                      std::string_view pool,
@@ -521,5 +529,8 @@ boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& 
     }
     co_return std::expected<void, Error>{};
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 } // namespace lol::provider
