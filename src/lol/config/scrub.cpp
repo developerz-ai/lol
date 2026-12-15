@@ -339,7 +339,7 @@ std::string ScrubStream::drain(bool final) {
             // A private key header: show the redaction now, drop the body as it streams in.
             emit(found.pem_from, out);
             out.append(kRedacted);
-            pending_.clear();
+            pending_.erase(0, kPemBegin.size()); // the body loop finds its END, even half of one
             mode_ = Mode::pem_body;
             continue;
         }
