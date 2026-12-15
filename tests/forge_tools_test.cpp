@@ -8,8 +8,10 @@
 #include "support/tools_forge_fakes.hpp"
 
 #include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <string>
 
 using lol::test::FakeGhRunner;
@@ -21,6 +23,37 @@ namespace {
 
 bool has(const std::string& text, std::string_view needle) {
     return text.find(needle) != std::string::npos;
+}
+
+// One reviewThreads page as pr_threads' query returns it: threads PRRT_<first>…, the last
+// `unresolved` of them unresolved, and a next page when `next_cursor` is non-empty.
+std::string thread_page(int first, int n, int unresolved, const std::string& next_cursor) {
+    boost::json::array nodes;
+    for (int i = 0; i < n; ++i) {
+        nodes.push_back(boost::json::object{{"id", std::format("PRRT_{}", first + i)},
+                                            {"isResolved", i < n - unresolved},
+                                            {"isOutdated", false},
+                                            {"path", "src/a.cpp"},
+                                            {"line", 1},
+                                            {"comments", {{"nodes", boost::json::array{}}}}});
+    }
+    boost::json::object rt{
+        {"pageInfo", {{"hasNextPage", !next_cursor.empty()}, {"endCursor", next_cursor}}},
+        {"nodes", std::move(nodes)}};
+    return boost::json::serialize(boost::json::object{
+        {"data", {{"repository", {{"pullRequest", {{"reviewThreads", std::move(rt)}}}}}}}});
+}
+
+// status_green.json with its first 100 threads all resolved and more pages behind them.
+std::string green_with_more_threads() {
+    auto v = boost::json::parse(gh_fixture("status_green.json"));
+    boost::json::array nodes;
+    for (int i = 0; i < 100; ++i) {
+        nodes.push_back(boost::json::object{{"isResolved", true}});
+    }
+    v.at("data").at("repository").at("pullRequest").as_object()["reviewThreads"] =
+        boost::json::object{{"pageInfo", {{"hasNextPage", true}}}, {"nodes", std::move(nodes)}};
+    return boost::json::serialize(v);
 }
 
 struct ForgeHarness {
@@ -109,8 +142,48 @@ TEST_CASE("pr_merge refuses a head that is not green", "[tools][forge]") {
     CHECK(f.gh.count("pr merge") == 0);
 }
 
+TEST_CASE("pr_status counts unresolved threads past the first 100", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"isOutdated", "cursor=c1"}, thread_page(101, 30, 2, ""));
+    f.gh.on_json({"isOutdated"}, thread_page(1, 100, 0, "c1"));
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with_more_threads());
+    const auto r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "verdict: threads"));
+    CHECK(has(r.content, "unresolved threads: 2"));
+    CHECK(f.gh.count("isOutdated") == 2);
+    CHECK_FALSE(f.gh.state().green(12));
+}
+
+TEST_CASE("pr_merge refuses when thread 101+ is unresolved", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"isOutdated", "cursor=c1"}, thread_page(101, 1, 1, ""));
+    f.gh.on_json({"isOutdated"}, thread_page(1, 100, 0, "c1"));
+    f.gh.on_json({"api", "graphql", "number=12"}, green_with_more_threads());
+    const auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "verdict: threads"));
+    CHECK(f.gh.count("pr merge") == 0);
+}
+
+TEST_CASE("pr_merge refuses a recorded green head once a review thread is unresolved",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"isOutdated"}, thread_page(1, 3, 1, ""));
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    REQUIRE_FALSE(f.h.call(forge::pr_status_tool(), {{"pr", 12}}).is_error);
+    REQUIRE(f.gh.state().green(12));
+    const auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "1 unresolved review thread(s)"));
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK_FALSE(f.gh.state().green(12));
+}
+
 TEST_CASE("pr_merge merges exactly the green head sha", "[tools][forge]") {
     ForgeHarness f;
+    f.gh.on_json({"isOutdated"}, thread_page(1, 2, 0, ""));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
     f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
     f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
@@ -121,11 +194,14 @@ TEST_CASE("pr_merge merges exactly the green head sha", "[tools][forge]") {
                      "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") == 1);
     CHECK(f.gh.count("--admin") == 0);
     CHECK(has(r.content, "merge sha 0123456789abcdef0123456789abcdef01234567"));
-    CHECK(f.gh.count("api graphql") == 1); // the recorded green sha, no second status call
+    // the recorded green sha: no second status call, one re-read of the review threads
+    CHECK(f.gh.count("api graphql") == 2);
+    CHECK(f.gh.count("isOutdated") == 1);
 }
 
 TEST_CASE("pr_merge reports the forge's refusal with the current verdict", "[tools][forge]") {
     ForgeHarness f;
+    f.gh.on_json({"isOutdated"}, thread_page(1, 1, 0, ""));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));
     f.gh.on({"pr merge"},

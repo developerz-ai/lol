@@ -3,6 +3,7 @@
 // Helpers the forge tools share: the one-call PR status fetch and argument access.
 
 #include "lol/tools/forge/gh.hpp"
+#include "lol/tools/forge/threads.hpp"
 #include "lol/tools/forge/verdict.hpp"
 #include "lol/tools/result.hpp"
 #include "lol/tools/tool.hpp"
@@ -15,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lol::tools::forge {
 
@@ -27,6 +29,13 @@ struct Status {
 // check rollup with step counts and annotations, mergeability, review decision, thread states.
 [[nodiscard]] boost::asio::awaitable<std::expected<Status, std::string>>
 fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem::path& cwd);
+
+// Every review thread of the PR: 100 per page, following cursors to the end (a repeated cursor or
+// more than 50 pages is an error, never a short list), deduped by id.
+[[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>>
+fetch_threads(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd);
+
+[[nodiscard]] int unresolved_count(const std::vector<ReviewThread>& threads);
 
 // The status GraphQL document (exposed for the fixture test).
 [[nodiscard]] std::string status_query(bool by_branch);

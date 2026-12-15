@@ -52,15 +52,25 @@ asio::awaitable<ToolResult> run_pr_threads(const Args& args, Ctx& ctx) {
     if (!pr) {
         co_return fail(pr.error());
     }
-    const bool all = opt_bool(args, "all");
+    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd);
+    if (!threads) {
+        co_return fail(threads.error());
+    }
+    co_return ok(std::format("PR #{}\n{}", *pr, render_threads(*threads, opt_bool(args, "all"))));
+}
+
+} // namespace
+
+asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>>
+fetch_threads(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
     std::vector<ReviewThread> threads;
     std::set<std::string> ids;
     std::set<std::string> cursors;
     std::string cursor;
     for (int page = 0;; ++page) {
         if (page == kMaxPages) {
-            co_return fail(std::format(
-                "PR #{}: more than {} pages of review threads; stopped", *pr, kMaxPages));
+            co_return std::unexpected(std::format(
+                "PR #{}: more than {} pages of review threads; stopped", pr, kMaxPages));
         }
         std::vector<std::string> argv{"api",
                                       "graphql",
@@ -69,19 +79,19 @@ asio::awaitable<ToolResult> run_pr_threads(const Args& args, Ctx& ctx) {
                                       "-F",
                                       "name={repo}",
                                       "-F",
-                                      std::format("number={}", *pr),
+                                      std::format("number={}", pr),
                                       "-f",
                                       "query=" + std::string(kQuery)};
         if (!cursor.empty()) {
             argv.insert(argv.end(), {"-f", "cursor=" + cursor});
         }
-        auto v = co_await run_json(*gh, std::move(argv), ctx.cwd);
+        auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
-            co_return fail(v.error());
+            co_return std::unexpected(v.error());
         }
         auto parsed = parse_thread_page(*v);
         if (!parsed) {
-            co_return fail(std::format("PR #{}: {}", *pr, parsed.error()));
+            co_return std::unexpected(std::format("PR #{}: {}", pr, parsed.error()));
         }
         for (auto& t : parsed->threads) {
             if (ids.insert(t.id).second) {
@@ -92,16 +102,20 @@ asio::awaitable<ToolResult> run_pr_threads(const Args& args, Ctx& ctx) {
             break;
         }
         if (parsed->end_cursor.empty() || !cursors.insert(parsed->end_cursor).second) {
-            co_return fail(std::format("PR #{}: review thread pagination did not advance (cursor "
-                                       "repeated); stopped instead of looping",
-                                       *pr));
+            co_return std::unexpected(
+                std::format("PR #{}: review thread pagination did not advance (cursor "
+                            "repeated); stopped instead of looping",
+                            pr));
         }
         cursor = parsed->end_cursor;
     }
-    co_return ok(std::format("PR #{}\n{}", *pr, render_threads(threads, all)));
+    co_return threads;
 }
 
-} // namespace
+int unresolved_count(const std::vector<ReviewThread>& threads) {
+    return static_cast<int>(
+        std::ranges::count_if(threads, [](const ReviewThread& t) { return !t.resolved; }));
+}
 
 std::expected<ThreadPage, std::string> parse_thread_page(const json::value& response) {
     const auto* rt = at(response, {"data", "repository", "pullRequest", "reviewThreads"});

@@ -36,6 +36,20 @@ asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
             co_return fail(std::format("not merged: PR #{} is not green\n{}", *pr, block));
         }
         sha = s->facts.head_sha;
+    } else {
+        // Green was seen earlier; a review thread opened since then must still stop the merge.
+        auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd);
+        if (!threads) {
+            co_return fail(std::format("not merged: listing review threads: {}", threads.error()));
+        }
+        if (const int open = unresolved_count(*threads); open > 0) {
+            gh->state().clear_green(*pr);
+            co_return fail(std::format(
+                "not merged: PR #{} has {} unresolved review thread(s): answer each with pr_reply "
+                "(it resolves the thread), then pr_status again",
+                *pr,
+                open));
+        }
     }
     std::string method = opt_str(args, "method");
     if (method.empty()) {

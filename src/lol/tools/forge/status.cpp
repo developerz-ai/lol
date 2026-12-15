@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kFragment = R"(
 fragment pr on PullRequest {
   number url state headRefOid mergeable mergeStateStatus reviewDecision isDraft
-  reviewThreads(first: 100) { nodes { isResolved } }
+  reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
   commits(last: 1) { nodes { commit {
     committedDate
     statusCheckRollup { contexts(first: 100) { nodes {
@@ -77,6 +77,15 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     auto facts = facts_from_json(*node);
     if (!facts) {
         co_return std::unexpected(facts.error());
+    }
+    // Over 100 threads: the first page alone would undercount and could read as merge-ready.
+    if (const auto* more = at(*node, {"reviewThreads", "pageInfo", "hasNextPage"});
+        more != nullptr && more->is_bool() && more->as_bool()) {
+        auto threads = co_await fetch_threads(gh, facts->number, cwd);
+        if (!threads) {
+            co_return std::unexpected(threads.error());
+        }
+        facts->unresolved_threads = unresolved_count(*threads);
     }
     Status s{.facts = std::move(*facts), .decision = {}};
     s.decision = decide(s.facts, gh.state().now());
