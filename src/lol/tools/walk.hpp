@@ -107,14 +107,15 @@ struct FileHits {
 struct GrepFindings {
     std::vector<FileHits> files;
     std::vector<std::string> notes; // partial results, unreadable paths: said, never dropped
+    bool context = false; // context lines were asked for: gaps get a `--` line, as rg prints them
 };
 
 // The Boost.Regex engine over walk(); used when rg is not on PATH (and by tests directly).
 [[nodiscard]] std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& query);
 // `rg --json` output → findings (exposed for tests over recorded output).
 [[nodiscard]] GrepFindings parse_rg_json(std::string_view json_lines);
-// `path:line:text` for matches, `path-line-text` for context, `--` between gaps; at most `max`
-// match lines, then "N more matches; …".
+// `path:line:text` for matches, `path-line-text` for context, `--` between context groups; at most
+// `max` match lines, then "N more matches; …".
 [[nodiscard]] std::string render_grep(GrepFindings findings, std::size_t max);
 
 } // namespace lol::tools::search

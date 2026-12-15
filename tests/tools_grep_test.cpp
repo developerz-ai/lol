@@ -183,3 +183,18 @@ TEST_CASE("parse_rg_json reads matches, context and non-UTF-8 lines", "[tools][g
         R"({"type":"match","data":{"path":{"text":"cut")");
     CHECK(search::render_grep(f, 10) == "a.txt-1-before\na.txt:2:hit\nb.bin:7:hi");
 }
+
+TEST_CASE("grep: `--` separates context groups only when context was asked for", "[tools][grep]") {
+    const TempDir t;
+    (void)put(t, "f.txt", "x\nhit\nx\nx\nx\nx\nx\nhit\nx\n");
+    auto q = query(t, "hit");
+    auto found = search::grep_fallback(q);
+    REQUIRE(found.has_value());
+    CHECK(search::render_grep(*found, 200) == "f.txt:2:hit\nf.txt:8:hit");
+
+    q.context = 1;
+    found = search::grep_fallback(q);
+    REQUIRE(found.has_value());
+    CHECK(search::render_grep(*found, 200) ==
+          "f.txt-1-x\nf.txt:2:hit\nf.txt-3-x\n--\nf.txt-7-x\nf.txt:8:hit\nf.txt-9-x");
+}

@@ -143,6 +143,7 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
         return std::unexpected(std::format("invalid regex `{}`", q.pattern));
     }
     GrepFindings out;
+    out.context = q.context > 0;
     std::size_t unreadable = 0;
     std::size_t skipped_big = 0;
     bool too_complex = false;
@@ -268,7 +269,7 @@ std::string render_grep(GrepFindings findings, std::size_t max) {
             if (shown >= max) {
                 break;
             }
-            if (prev != 0 && l.number > prev + 1) {
+            if (findings.context && prev != 0 && l.number > prev + 1) {
                 out += "--\n";
             }
             out += std::format(
@@ -359,6 +360,7 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
             std::format("grep: {}; narrow the path or the pattern", run.error()));
     }
     auto findings = search::parse_rg_json(run->out);
+    findings.context = q.context > 0;
     if (run->exit_code >= 2) {
         auto err = run->err;
         while (!err.empty() && (err.back() == '\n' || err.back() == ' ')) {
