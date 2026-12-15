@@ -63,9 +63,8 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     // The second main request carries both the bash result (not cut short) and the note.
     bool delivered = false;
     for (const auto& r : (*provider)->requests()) {
-        delivered =
-            delivered || (r.body.find("QUEUED-NOTE also check the readme") != std::string::npos &&
-                          r.body.find("slept") != std::string::npos);
+        delivered = delivered || (r.body.contains("QUEUED-NOTE also check the readme") &&
+                                  r.body.contains("slept"));
     }
     CHECK(delivered);
     REQUIRE(lol->write("/exit\r"));

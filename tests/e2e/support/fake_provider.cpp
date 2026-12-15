@@ -171,7 +171,7 @@ FakeProvider::~FakeProvider() {
     }
     acceptor_.join();
     {
-        const std::lock_guard lock(mutex_);
+        const std::scoped_lock lock(mutex_);
         for (const int fd : conns_) {
             ::shutdown(fd, SHUT_RDWR);
         }
@@ -191,7 +191,7 @@ std::string FakeProvider::base_url() const {
 }
 
 std::vector<HttpRequest> FakeProvider::requests() const {
-    const std::lock_guard lock(mutex_);
+    const std::scoped_lock lock(mutex_);
     return requests_;
 }
 
@@ -201,7 +201,7 @@ void FakeProvider::accept_loop() {
         if (fd < 0) {
             continue;
         }
-        const std::lock_guard lock(mutex_);
+        const std::scoped_lock lock(mutex_);
         conns_.push_back(fd);
         threads_.emplace_back([this, fd] { serve(fd); });
     }
@@ -255,7 +255,7 @@ void FakeProvider::serve(int fd) {
 
         HttpResponse res;
         {
-            const std::lock_guard lock(mutex_);
+            const std::scoped_lock lock(mutex_);
             requests_.push_back(req);
             res = responder_(req);
         }

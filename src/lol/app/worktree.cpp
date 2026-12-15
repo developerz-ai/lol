@@ -176,8 +176,7 @@ bool is_setup_line(std::string_view command, std::string_view comment) {
         }
     }
     const auto note = lower(comment);
-    return note.find("setup") != std::string::npos || note.find("bootstrap") != std::string::npos ||
-           note.find("install deps") != std::string::npos;
+    return note.contains("setup") || note.contains("bootstrap") || note.contains("install deps");
 }
 
 } // namespace
@@ -190,7 +189,7 @@ std::expected<void, Error> check_worktree_name(std::string_view name) {
                                 return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
                                        c == '.' || c == '_' || c == '-';
                             }) &&
-        name.find("..") == std::string_view::npos && !name.ends_with(".lock");
+        !name.contains("..") && !name.ends_with(".lock");
     if (!ok) {
         return std::unexpected(Error{
             .exit = Exit::config,
@@ -212,7 +211,7 @@ std::optional<std::string> setup_command(std::string_view claude_md) {
             continue;
         }
         if (!in_fence && line.starts_with('#')) {
-            in_commands = lower(line).find("command") != std::string::npos;
+            in_commands = lower(line).contains("command");
             continue;
         }
         if (!in_commands || !in_fence || line.empty() || line.starts_with('#')) {

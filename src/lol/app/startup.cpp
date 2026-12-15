@@ -21,7 +21,7 @@ BackgroundTasks::BackgroundTasks(Report report) : report_(std::move(report)) {
 }
 
 BackgroundTasks::~BackgroundTasks() {
-    const std::lock_guard lock(mutex_);
+    const std::scoped_lock lock(mutex_);
     for (auto& t : threads_) {
         t.request_stop();
     }
@@ -29,7 +29,7 @@ BackgroundTasks::~BackgroundTasks() {
 }
 
 void BackgroundTasks::start(std::string name, Task task) {
-    const std::lock_guard lock(mutex_);
+    const std::scoped_lock lock(mutex_);
     threads_.emplace_back(
         [this, name = std::move(name), task = std::move(task)](const std::stop_token& stop) {
             const auto error = task(stop);
@@ -42,7 +42,7 @@ void BackgroundTasks::start(std::string name, Task task) {
 void BackgroundTasks::join() {
     std::vector<std::jthread> done;
     {
-        const std::lock_guard lock(mutex_);
+        const std::scoped_lock lock(mutex_);
         done.swap(threads_);
     }
     done.clear();

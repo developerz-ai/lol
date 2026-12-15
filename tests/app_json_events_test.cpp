@@ -38,12 +38,12 @@ TEST_CASE("app: --json events never carry a key, even inside tool args", "[app]"
                   "t1",
                   "bash",
                   boost::json::parse(R"({"command":"curl -H sk-secret x","n":[1,"sk-secret"]})"));
-    CHECK(s.lines.back().find("sk-secret") == std::string::npos);
+    CHECK_FALSE(s.lines.back().contains("sk-secret"));
     const auto e = s.last();
     CHECK(e.at("args").at("command").as_string() == "curl -H «redacted» x");
     CHECK(e.at("args").at("n").as_array()[0].as_int64() == 1);
     s.events.text("main", "key sk-secret");
-    CHECK(s.lines.back().find("sk-secret") == std::string::npos);
+    CHECK_FALSE(s.lines.back().contains("sk-secret"));
 }
 
 TEST_CASE("app: --json events have the contract shapes", "[app]") {

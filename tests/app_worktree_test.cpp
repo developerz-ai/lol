@@ -65,7 +65,7 @@ TEST_CASE("app: ensure_worktree outside a git repo fails with git's reason", "[a
     GitRunner git{dir.path()};
     const auto r = ensure_worktree(dir.path(), "wt", git.runner());
     REQUIRE(!r.has_value());
-    CHECK(r.error().message.find("git") != std::string::npos);
+    CHECK(r.error().message.contains("git"));
 }
 
 TEST_CASE("app: ensure_worktree creates, hides, copies .env, runs setup, then reuses", "[app]") {
@@ -117,8 +117,8 @@ TEST_CASE("app: a failing setup command is an error with the fix", "[app]") {
     git.git(root, {"commit", "-q", "-m", "c"});
     const auto r = ensure_worktree(root, "wt", git.runner());
     REQUIRE(!r.has_value());
-    CHECK(r.error().message.find("bin/setup") != std::string::npos);
-    CHECK(r.error().fix.find("bin/setup") != std::string::npos);
+    CHECK(r.error().message.contains("bin/setup"));
+    CHECK(r.error().fix.contains("bin/setup"));
 }
 
 TEST_CASE("app: a dir in the worktree slot that is not a worktree is refused", "[app]") {
@@ -167,7 +167,7 @@ TEST_CASE("app: prune keeps fresh and dirty worktrees, removes merged and gone o
     CHECK_FALSE(std::filesystem::exists(merged));
     CHECK_FALSE(std::filesystem::exists(gone));
     const auto branches = git.git(root, {"branch", "--list", "lol/*"});
-    CHECK(branches.find("lol/merged") == std::string::npos);
-    CHECK(branches.find("lol/gone") == std::string::npos);
-    CHECK(branches.find("lol/fresh") != std::string::npos);
+    CHECK_FALSE(branches.contains("lol/merged"));
+    CHECK_FALSE(branches.contains("lol/gone"));
+    CHECK(branches.contains("lol/fresh"));
 }

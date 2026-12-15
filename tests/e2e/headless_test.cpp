@@ -83,7 +83,7 @@ TEST_CASE("e2e: lol -p with no provider says how to set one up and exits 2", "[e
     REQUIRE(exit.has_value());
     INFO(child->err());
     CHECK(exit.value().code == 2);
-    CHECK(child->err().find("lol init") != std::string::npos);
+    CHECK(child->err().contains("lol init"));
 }
 
 TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]") {
@@ -101,7 +101,7 @@ TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]"
     // The model saw its gate pass: the tool result went back in the next request.
     CHECK(any_request_contains(*r.provider, "exit=0"));
     CHECK(r.model.judge_calls() >= 1);
-    CHECK(result->out.find("Verified: ./test.sh exit 0.") != std::string::npos);
+    CHECK(result->out.contains("Verified: ./test.sh exit 0."));
 }
 
 TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {

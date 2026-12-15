@@ -17,7 +17,7 @@ TEST_CASE("app: a failing background task is reported once, with its name", "[ap
     std::vector<std::string> reports;
     {
         BackgroundTasks tasks{[&](std::string_view name, std::string_view error) {
-            const std::lock_guard lock(m);
+            const std::scoped_lock lock(m);
             reports.push_back(std::string{name} + ": " + std::string{error});
         }};
         tasks.start("catalog", [](std::stop_token) { return std::string{"503 from provider"}; });

@@ -41,9 +41,8 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
     // The judge's gap came back to the model as the next user turn (contracts § 4).
     bool gap_injected = false;
     for (const auto& r : (*provider)->requests()) {
-        gap_injected =
-            gap_injected || (r.body.find("Not done yet") != std::string::npos &&
-                             r.body.find("./test.sh was never run") != std::string::npos);
+        gap_injected = gap_injected || (r.body.contains("Not done yet") &&
+                                        r.body.contains("./test.sh was never run"));
     }
     CHECK(gap_injected);
     const auto gate = repo->run({"./test.sh"});

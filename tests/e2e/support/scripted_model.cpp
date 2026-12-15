@@ -68,12 +68,12 @@ Responder ScriptedModel::responder() const {
 }
 
 std::vector<std::string> ScriptedModel::misses() const {
-    const std::lock_guard lock(state_->mutex);
+    const std::scoped_lock lock(state_->mutex);
     return state_->misses;
 }
 
 int ScriptedModel::judge_calls() const {
-    const std::lock_guard lock(state_->mutex);
+    const std::scoped_lock lock(state_->mutex);
     return state_->judge_calls;
 }
 
@@ -86,15 +86,15 @@ std::string ScriptedModel::not_met(std::string_view gap) {
 }
 
 HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
-    const std::lock_guard lock(state.mutex);
+    const std::scoped_lock lock(state.mutex);
     const std::string_view body = request.body;
-    if (request.method == "GET" && request.target.find("/models") != std::string::npos) {
+    if (request.method == "GET" && request.target.contains("/models")) {
         return HttpResponse{.status = 200,
                             .content_type = "application/json",
                             .body = models_json(std::vector<std::string>{state.model_id}),
                             .event_gap = {}};
     }
-    if (request.method != "POST" || request.target.find("/messages") == std::string::npos) {
+    if (request.method != "POST" || !request.target.contains("/messages")) {
         return miss(state.misses, std::format("unscripted {} {}", request.method, request.target));
     }
     if (body.find(kJudgeMarker) != std::string_view::npos) {
