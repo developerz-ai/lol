@@ -104,7 +104,8 @@ bool secret_name(std::string_view name) {
 // Query parameters that scope an endpoint without being secret: their values may enter the
 // cache identity's digest.
 bool scoping_name(std::string_view name) {
-    static constexpr std::array<std::string_view, 12> kScoping{"tenant",
+    static constexpr std::array<std::string_view, 13> kScoping{"namespace",
+                                                               "tenant",
                                                                "tenant_id",
                                                                "api-version",
                                                                "api_version",

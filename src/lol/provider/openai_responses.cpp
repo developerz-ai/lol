@@ -177,7 +177,7 @@ public:
                     const auto arguments = json::string_at(*item, "arguments");
                     if (!call->closed) {
                         close_with(*call, arguments, out);
-                    } else if (!arguments.empty() && arguments != call->streamed) {
+                    } else if (!arguments.empty() && !same_json(arguments, call->streamed)) {
                         // Closed already with other arguments: those may not run.
                         detail::malformed("tool call arguments contradict the finished item", out);
                     }
@@ -214,17 +214,30 @@ private:
         bool closed = false;
     };
 
+    // Equal text, or the same JSON value written differently ({"a":1} and { "a": 1 }).
+    static bool same_json(std::string_view a, std::string_view b) {
+        if (a == b) {
+            return true;
+        }
+        boost::system::error_code ea{};
+        boost::system::error_code eb{};
+        const auto va = boost::json::parse(a, ea);
+        const auto vb = boost::json::parse(b, eb);
+        return !ea && !eb && va == vb;
+    }
+
     // Ends a call. `arguments`, the final JSON, is authoritative: what the deltas have not sent
     // yet is sent now. A final value that contradicts the deltas cannot be taken back, so the
     // turn fails as malformed rather than run the tool with the wrong arguments.
     static void close_with(Call& call, std::string_view arguments, EventSink& out) {
-        if (arguments.empty()) {
-            // no final value: the deltas are the arguments
-        } else if (!arguments.starts_with(call.streamed)) {
+        if (arguments.starts_with(call.streamed)) {
+            if (arguments.size() > call.streamed.size()) {
+                out.on_event(
+                    ToolCallArgsDelta{call.call_id, arguments.substr(call.streamed.size())});
+            }
+        } else if (!arguments.empty() && !same_json(arguments, call.streamed)) {
             detail::malformed("tool call arguments contradict their deltas", out);
-        } else if (arguments.size() > call.streamed.size()) {
-            out.on_event(ToolCallArgsDelta{call.call_id, arguments.substr(call.streamed.size())});
-        }
+        } // empty, or the streamed JSON written differently: the deltas stand
         if (!arguments.empty()) {
             call.streamed = arguments; // the accepted arguments, checked against later events
         }

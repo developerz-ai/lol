@@ -186,6 +186,8 @@ TEST_CASE("endpoint: API paths keep the base query; cache identities drop creden
     // Long non-secret values still separate tenants.
     CHECK(endpoint_identity("https://x.example.test/v1?tenant=workspace-a") !=
           endpoint_identity("https://x.example.test/v1?tenant=workspace-b"));
+    CHECK(endpoint_identity("https://x.example.test/v1?namespace=team-a") !=
+          endpoint_identity("https://x.example.test/v1?namespace=team-b"));
     // An unknown parameter (a login code) adds its name only: its value is not even hashed.
     CHECK(endpoint_identity("https://x.example.test/v1?code=12345678") ==
           endpoint_identity("https://x.example.test/v1?code=87654321"));

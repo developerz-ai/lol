@@ -258,3 +258,23 @@ TEST_CASE("responses decoder: a finished item contradicting closed arguments fai
         sink);
     CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
 }
+
+TEST_CASE("responses decoder: the same arguments written differently are no contradiction",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"read"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"path\":\"a\"}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"read","arguments":"{ \"path\": \"a\" }"}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:read", R"(tool_args:c:{"path":"a"})", "tool_end:c"});
+}
