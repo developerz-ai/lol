@@ -274,14 +274,20 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
     }
     for (auto& m : models) {
         const ModelInfo* own = nullptr;
+        std::optional<Pricing> own_price{};
         if (!seller.empty()) {
-            // The exact id first, then its dialect alias.
-            auto it = dev.find(std::string{seller} + "/" + m.id);
-            if (it == dev.end()) {
-                it = dev.find(std::string{seller} + "/" + std::string{priced_id(m.id)});
+            // The exact id first, then its dialect alias; a price may come from the alias when
+            // the exact entry has none.
+            const auto exact = dev.find(std::string{seller} + "/" + m.id);
+            const auto alias = dev.find(std::string{seller} + "/" + std::string{priced_id(m.id)});
+            if (exact != dev.end()) {
+                own = &exact->second;
+            } else if (alias != dev.end()) {
+                own = &alias->second;
             }
-            if (it != dev.end()) {
-                own = &it->second;
+            if (alias != dev.end() && own != nullptr && own != &alias->second && !own->pricing &&
+                alias->second.pricing) {
+                own_price = alias->second.pricing;
             }
         }
         const ModelInfo* any = own;
@@ -303,7 +309,7 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
             m.max_output = d.max_output;
         }
         if (!m.pricing && own != nullptr) {
-            m.pricing = own->pricing;
+            m.pricing = own->pricing ? own->pricing : own_price;
         }
         if (!m.tools) {
             m.tools = d.tools;

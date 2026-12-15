@@ -460,3 +460,16 @@ TEST_CASE("alias lookups: exact seller key first, ambiguity is no match", "[prov
     CHECK_FALSE(catalog.find("p", "anthropic/openai/gpt-test").has_value());
     CHECK(catalog.find("p", "openai/gpt-test").has_value()); // the exact id still wins
 }
+
+TEST_CASE("alias lookups: an unpriced exact entry takes the alias price", "[provider][catalog]") {
+    constexpr std::string_view kDev = R"json({"openrouter":{"id":"openrouter","models":{
+      "anthropic/openai/gpt-test":{"id":"anthropic/openai/gpt-test","name":"Exact","limit":{"context":7}},
+      "openai/gpt-test":{"id":"openai/gpt-test","cost":{"input":2,"output":3}}}}})json";
+    const auto parsed = parse_models_dev(kDev);
+    REQUIRE(parsed.has_value());
+    std::vector<ModelInfo> models{ModelInfo{.id = "anthropic/openai/gpt-test"}};
+    enrich(models, *parsed, "openrouter");
+    CHECK(models[0].name == "Exact"); // exact metadata kept
+    CHECK(models[0].context == 7);
+    CHECK(models[0].pricing == Pricing{.in = 2, .out = 3});
+}
