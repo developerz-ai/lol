@@ -332,9 +332,15 @@ void ClientCore::remember_session(Connection& conn) {
     if (!conn.tls) {
         return;
     }
-    SessionPtr session(SSL_get1_session(conn.tls->native_handle()));
-    if (!session || SSL_SESSION_is_resumable(session.get()) == 0) {
+    // A copy, not SSL_get1_session's shared reference: freeing an SSL without SSL_shutdown
+    // (every close here) marks its own session not resumable, which would kill the cached one.
+    SSL_SESSION* live = SSL_get0_session(conn.tls->native_handle());
+    if (live == nullptr || SSL_SESSION_is_resumable(live) == 0) {
         return;
+    }
+    SessionPtr session(SSL_SESSION_dup(live));
+    if (!session) {
+        return; // out of memory: the next connect does a full handshake
     }
     const std::scoped_lock lock(mutex);
     sessions.insert_or_assign(conn.host, std::move(session));

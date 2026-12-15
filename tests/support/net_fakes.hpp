@@ -341,8 +341,6 @@ private:
                                                     asio::as_tuple(asio::use_awaitable));
         if (!ec) {
             co_await serve(stream);
-            // A clean close_notify, as real servers send: OpenSSL drops sessions on unclean ends.
-            (void)co_await stream.async_shutdown(asio::as_tuple(asio::use_awaitable));
         }
     }
 
