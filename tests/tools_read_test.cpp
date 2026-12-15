@@ -5,11 +5,23 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 using lol::test::ToolHarness;
 
 namespace {
+
+// Unwraps an optional the test expects to hold a value; a nullopt fails the test case.
+template <class T>
+T must(std::optional<T> value) {
+    if (!value) {
+        throw std::runtime_error("expected a value, got nullopt");
+    }
+    return std::move(*value);
+}
 
 bool has(const std::string& s, std::string_view part) {
     return s.find(part) != std::string::npos;
@@ -124,9 +136,9 @@ TEST_CASE("read: an image comes back as an image part", "[tools][read]") {
     put(h.dir, "x.png", png);
     const auto r = read(h, "x.png");
     CHECK_FALSE(r.is_error);
-    REQUIRE(r.image.has_value());
-    CHECK(r.image.value().media_type == "image/png");
-    CHECK(r.image.value().base64 == "iVBORw0KGgoAAAANSUhEUg==");
+    const auto image = must(r.image);
+    CHECK(image.media_type == "image/png");
+    CHECK(image.base64 == "iVBORw0KGgoAAAANSUhEUg==");
 }
 
 TEST_CASE("read: records the file for the stale-read guard, even a partial read", "[tools][read]") {

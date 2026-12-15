@@ -2,11 +2,23 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 using namespace lol::tools::edit;
 
 namespace {
+
+// Unwraps an optional the test expects to hold a value; a nullopt fails the test case.
+template <class T>
+T must(std::optional<T> value) {
+    if (!value) {
+        throw std::runtime_error("expected a value, got nullopt");
+    }
+    return std::move(*value);
+}
 
 std::string slice(std::string_view text, Span s) {
     return std::string(text.substr(s.begin, s.end - s.begin));
@@ -25,44 +37,40 @@ TEST_CASE("find: a blank-only old never matches loosely", "[tools][edit_match]")
 
 TEST_CASE("find: exact, every non-overlapping occurrence", "[tools][edit_match]") {
     const std::string text = "x = 1\ny = 1\nx = 1\n";
-    const auto m = find(text, "x = 1");
-    REQUIRE(m);
-    CHECK(m.value().rung == Rung::exact);
-    REQUIRE(m.value().spans.size() == 2);
-    CHECK(m.value().spans[0].begin == 0);
-    CHECK(slice(text, m.value().spans[1]) == "x = 1");
-    CHECK(find("aaaa", "aa").value().spans.size() == 2);
+    const auto m = must(find(text, "x = 1"));
+    CHECK(m.rung == Rung::exact);
+    REQUIRE(m.spans.size() == 2);
+    CHECK(m.spans[0].begin == 0);
+    CHECK(slice(text, m.spans[1]) == "x = 1");
+    CHECK(must(find("aaaa", "aa")).spans.size() == 2);
 }
 
 TEST_CASE("find: typographic fold maps back to the literal bytes", "[tools][edit_match]") {
     const std::string text = "say(\xE2\x80\x9Chi\xE2\x80\x9D) \xE2\x80\x94 ok\n";
-    const auto m = find(text, "say(\"hi\") - ok");
-    REQUIRE(m);
-    CHECK(m.value().rung == Rung::typographic);
-    REQUIRE(m.value().spans.size() == 1);
-    CHECK(slice(text, m.value().spans[0]) == "say(\xE2\x80\x9Chi\xE2\x80\x9D) \xE2\x80\x94 ok");
+    const auto m = must(find(text, "say(\"hi\") - ok"));
+    CHECK(m.rung == Rung::typographic);
+    REQUIRE(m.spans.size() == 1);
+    CHECK(slice(text, m.spans[0]) == "say(\xE2\x80\x9Chi\xE2\x80\x9D) \xE2\x80\x94 ok");
     // and the other direction: the model sent curly quotes, the file has straight ones
-    CHECK(find("it's\n", "it\xE2\x80\x99s").value().rung == Rung::typographic);
+    CHECK(must(find("it's\n", "it\xE2\x80\x99s")).rung == Rung::typographic);
 }
 
 TEST_CASE("find: trailing whitespace ignored on whole lines", "[tools][edit_match]") {
     const std::string text = "int a = 1;   \nint b = 2;\t\nend\n";
-    const auto m = find(text, "int a = 1;\nint b = 2;\n");
-    REQUIRE(m);
-    CHECK(m.value().rung == Rung::trailing_ws);
-    CHECK(slice(text, m.value().spans[0]) == "int a = 1;   \nint b = 2;\t\n");
+    const auto m = must(find(text, "int a = 1;\nint b = 2;\n"));
+    CHECK(m.rung == Rung::trailing_ws);
+    CHECK(slice(text, m.spans[0]) == "int a = 1;   \nint b = 2;\t\n");
 }
 
 TEST_CASE("find: indentation and inner whitespace ignored", "[tools][edit_match]") {
     const std::string text = "if (x) {\n        return   y;\n}\n";
-    const auto m = find(text, "if (x) {\n  return y;\n}");
-    REQUIRE(m);
-    CHECK(m.value().rung == Rung::whitespace);
-    CHECK(slice(text, m.value().spans[0]) == "if (x) {\n        return   y;\n}");
+    const auto m = must(find(text, "if (x) {\n  return y;\n}"));
+    CHECK(m.rung == Rung::whitespace);
+    CHECK(slice(text, m.spans[0]) == "if (x) {\n        return   y;\n}");
 }
 
 TEST_CASE("find: exact wins over looser rungs", "[tools][edit_match]") {
-    CHECK(find("a  b\na b\n", "a b").value().rung == Rung::exact);
+    CHECK(must(find("a  b\na b\n", "a b")).rung == Rung::exact);
 }
 
 TEST_CASE("xml_unescape", "[tools][edit_match]") {
@@ -124,8 +132,8 @@ TEST_CASE("count_lines and line_of", "[tools][edit_match]") {
 
 TEST_CASE("refuse_path: .git and lockfiles", "[tools][edit_match]") {
     CHECK(refuse_path("/r/.git/hooks/pre-commit").has_value());
-    CHECK(refuse_path("/r/package-lock.json").value().find("npm install") != std::string::npos);
-    CHECK(refuse_path("/r/go.sum").value().find("go mod tidy") != std::string::npos);
+    CHECK(must(refuse_path("/r/package-lock.json")).find("npm install") != std::string::npos);
+    CHECK(must(refuse_path("/r/go.sum")).find("go mod tidy") != std::string::npos);
     CHECK_FALSE(refuse_path("/r/src/git.cpp").has_value());
     CHECK_FALSE(refuse_path("/r/.gitignore").has_value());
 }

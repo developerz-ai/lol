@@ -79,7 +79,7 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     }
     if (exists) {
         const edit::Normalized before(old);
-        if (before.conventions().crlf && content.find('\r') == std::string::npos) {
+        if (before.conventions().crlf && !content.contains('\r')) {
             content = edit::with_endings(content, true);
         }
         if (before.conventions().bom && !content.starts_with("\xEF\xBB\xBF")) {

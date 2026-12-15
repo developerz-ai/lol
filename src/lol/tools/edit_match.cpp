@@ -26,10 +26,10 @@ std::vector<Line> split_lines(std::string_view text) {
     while (pos < text.size()) {
         const auto nl = text.find('\n', pos);
         if (nl == std::string_view::npos) {
-            lines.push_back({pos, text.size(), text.size()});
+            lines.push_back({.begin = pos, .end = text.size(), .next = text.size()});
             break;
         }
-        lines.push_back({pos, nl, nl + 1});
+        lines.push_back({.begin = pos, .end = nl, .next = nl + 1});
         pos = nl + 1;
     }
     return lines;
@@ -166,7 +166,7 @@ std::vector<Span> find_all(std::string_view text, std::string_view needle) {
     }
     std::size_t pos = 0;
     while ((pos = text.find(needle, pos)) != std::string_view::npos) {
-        out.push_back({pos, pos + needle.size()});
+        out.push_back({.begin = pos, .end = pos + needle.size()});
         pos += needle.size();
     }
     return out;
@@ -198,7 +198,7 @@ std::vector<Span> find_lines(std::string_view text, std::string_view old, Norm n
     for (std::size_t i = 0; i + n <= lines.size();) {
         if (std::equal(want.begin(), want.end(), have.begin() + static_cast<std::ptrdiff_t>(i))) {
             const auto& last = lines[i + n - 1];
-            out.push_back({lines[i].begin, old_nl ? last.next : last.end});
+            out.push_back({.begin = lines[i].begin, .end = old_nl ? last.next : last.end});
             i += n;
         } else {
             ++i;
@@ -266,7 +266,7 @@ std::optional<Match> find(std::string_view text, std::string_view old) {
         if (ft.changed || fo.changed) {
             std::vector<Span> spans;
             for (const auto s : find_all(ft.text, fo.text)) {
-                spans.push_back({ft.origin[s.begin], ft.origin[s.end]});
+                spans.push_back({.begin = ft.origin[s.begin], .end = ft.origin[s.end]});
             }
             if (auto k = keep(std::move(spans)); !k.empty()) {
                 return Match{.rung = Rung::typographic, .spans = std::move(k)};
@@ -508,10 +508,9 @@ std::size_t omission_placeholder(std::string_view content) {
             }
         }
         const auto body = lower(trim(line));
-        const bool ellipsis =
-            body.find("...") != std::string::npos || body.find("\xE2\x80\xA6") != std::string::npos;
-        const bool phrase = std::ranges::any_of(
-            kPhrases, [&](std::string_view p) { return body.find(p) != std::string::npos; });
+        const bool ellipsis = body.contains("...") || body.contains("\xE2\x80\xA6");
+        const bool phrase =
+            std::ranges::any_of(kPhrases, [&](std::string_view p) { return body.contains(p); });
         const bool bare = body == "unchanged" || body == "(unchanged)" || body == "omitted";
         if ((ellipsis && phrase) || bare) {
             return n;
