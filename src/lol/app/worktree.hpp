@@ -3,6 +3,7 @@
 #include "lol/app/command.hpp"
 #include "lol/app/error.hpp"
 
+#include <array>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -23,6 +24,15 @@ struct Worktree {
 
 // A name is a single path segment of [A-Za-z0-9._-], not starting with '.' or '-', ≤ 64 chars.
 [[nodiscard]] std::expected<void, Error> check_worktree_name(std::string_view name);
+
+// What lol keeps in a repo and git must never see (09-hygiene.md § Invisible to git).
+inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/worktrees/"};
+
+// First use in a repo: adds each kLolState entry that no line already covers to
+// .git/info/exclude (repo-local, never committed), keeping the lines there. True when it wrote;
+// false when everything was covered or `root` is not in a git repository (nothing is written).
+[[nodiscard]] std::expected<bool, Error> exclude_lol_state(const std::filesystem::path& root,
+                                                           const RunCommand& run);
 
 // The setup command named in a CLAUDE.md "Commands" block: the first command line whose
 // command is a setup script (`bin/setup`, `./setup`, `script/setup`, `make setup`, …) or whose

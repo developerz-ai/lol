@@ -1,0 +1,893 @@
+#include "lol/app/session.hpp"
+
+#include "lol/app/init.hpp"
+#include "lol/app/log.hpp"
+#include "lol/app/reaper.hpp"
+#include "lol/app/worktree.hpp"
+#include "lol/config/env.hpp"
+#include "lol/config/env_profile.hpp"
+#include "lol/config/project.hpp"
+#include "lol/net/proxy.hpp"
+#include "lol/store/kv.hpp"
+#include "lol/store/maintenance.hpp"
+#include "lol/store/process.hpp"
+#include "lol/store/procs.hpp"
+#include "lol/store/runner.hpp"
+#include "lol/store/sessions.hpp"
+#include "lol/store/usage.hpp"
+#include "lol/tools/builtin.hpp"
+#include "lol/tools/forge/gh.hpp"
+#include "lol/tools/mcp/config.hpp"
+#include "lol/tools/services.hpp"
+
+#include <signal.h>
+
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <format>
+#include <utility>
+
+namespace lol::app {
+
+namespace fs = std::filesystem;
+namespace asio = boost::asio;
+
+namespace {
+
+constexpr std::string_view kDefaultModelKey = "default_model";
+constexpr auto kMcpSettle = std::chrono::seconds{5};
+constexpr std::size_t kMinSecret = 8;
+
+Error setup_error(std::string message, std::string fix = {}) {
+    return Error{.exit = Exit::config, .message = std::move(message), .fix = std::move(fix)};
+}
+
+std::string home_dir() {
+    const char* home = std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe): read before threads
+    return home == nullptr ? std::string{} : std::string{home};
+}
+
+// Env var names that hold provider keys: never passed to a tool's child.
+std::vector<std::string> secret_env_names(const std::vector<config::Provider>& providers) {
+    std::vector<std::string> names;
+    for (const auto& p : providers) {
+        if (p.key.starts_with('$') && p.key.size() > 1) {
+            names.emplace_back(p.key.substr(1));
+        }
+    }
+    std::ranges::sort(names);
+    const auto dup = std::ranges::unique(names);
+    names.erase(dup.begin(), dup.end());
+    return names;
+}
+
+// run_command with its default timeout, as the worktree helpers take it.
+std::expected<CommandResult, std::string> run_git(std::span<const std::string> argv,
+                                                  const fs::path& cwd) {
+    return run_command(argv, cwd);
+}
+
+store::Tokens tokens_of(const provider::Usage& u) {
+    return store::Tokens{.in = u.in, .out = u.out, .cached = u.cache_read};
+}
+
+// A kill -9 cannot unlink its session lock file; the flock went with the process. Files no
+// live lol holds are removed so ~/.lol/locks only lists live sessions.
+void sweep_stale_locks(const fs::path& dir) {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const auto& path = entry.path();
+        if (path.extension() != ".lock") {
+            continue;
+        }
+        std::int64_t id = 0;
+        const auto stem = path.stem().string();
+        const auto [end, err] = std::from_chars(stem.data(), stem.data() + stem.size(), id);
+        if (err != std::errc{} || end != stem.data() + stem.size()) {
+            continue; // not a session lock
+        }
+        if (!store::SessionLock::held(dir, id)) {
+            std::error_code rm;
+            fs::remove(path, rm);
+            if (rm) {
+                log::warn("stale lock {}: {}", path.string(), rm.message());
+            }
+        }
+    }
+}
+
+} // namespace
+
+// agent::ModelResolver over the configured providers: a ref is `provider/model` with a known
+// provider; anything else is refused with the providers that exist.
+class Session::Resolver final : public agent::ModelResolver {
+public:
+    explicit Resolver(const std::vector<config::Provider>& providers) : providers_(providers) {}
+
+    [[nodiscard]] std::expected<std::string, std::string>
+    resolve(std::string_view ref) const override {
+        const auto split = split_ref(ref);
+        if (split && known(split->provider)) {
+            return std::string{ref};
+        }
+        std::string names;
+        for (const auto& p : providers_) {
+            names += names.empty() ? p.name : ", " + p.name;
+        }
+        return std::unexpected(
+            std::format("{} is not provider/model with a configured provider ({})", ref, names));
+    }
+
+    [[nodiscard]] bool mentions_model(std::string_view text) const override {
+        return std::ranges::any_of(providers_,
+                                   [&](const auto& p) { return text.contains(p.name); }) ||
+               text.contains("model");
+    }
+
+private:
+    [[nodiscard]] bool known(std::string_view name) const {
+        return std::ranges::any_of(providers_, [&](const auto& p) { return p.name == name; });
+    }
+
+    const std::vector<config::Provider>& providers_;
+};
+
+Session::Session(Launch launch)
+    : launch_(std::move(launch))
+    , cwd_(launch_.cwd)
+    , work_(asio::make_work_guard(io_))
+    , library_(prompt::Library::builtin()) {
+    // Before any thread exists: the guard is a fork.
+    if (auto guard = ProcessGuard::start(); guard) {
+        guard_.emplace(std::move(*guard));
+    } else {
+        guard_error_ = guard.error();
+    }
+    const auto n = std::clamp(std::thread::hardware_concurrency(), 2U, 4U);
+    for (unsigned i = 0; i < n; ++i) {
+        threads_.emplace_back([this] { io_.run(); });
+    }
+}
+
+Session::~Session() {
+    // Order: kill what runs (fastest first), stop starting work, then the threads, then members.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ms = [&t0] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+    tasks_.kill_all();
+    if (hive_) {
+        hive_->cancel_all();
+        try {
+            block_on(hive_->shutdown());
+        } catch (const std::exception& e) {
+            log::warn("hive shutdown: {}", e.what());
+        }
+    }
+    log::info("exit: tasks and agents stopped after {} ms", ms());
+    if (mcp_) {
+        try {
+            block_on(mcp_->shutdown());
+        } catch (const std::exception& e) {
+            log::warn("mcp shutdown: {}", e.what());
+        }
+    }
+    log::info("exit: mcp stopped after {} ms", ms());
+    if (background_) {
+        background_->join();
+    }
+    work_.reset();
+    io_.stop();
+    threads_.clear(); // joins
+    blocking_.join();
+    if (session_id_ != 0) {
+        const std::scoped_lock lock(db_mutex_);
+        if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
+            log::warn("session status: {}", ok.error().message);
+        }
+    }
+    log::info("exit: done after {} ms", ms());
+}
+
+std::expected<std::unique_ptr<Session>, Error> Session::open(Launch launch, agent::Observer* ui) {
+    std::unique_ptr<Session> s(new Session(std::move(launch)));
+    for (auto step : {&Session::open_store,
+                      &Session::open_config,
+                      &Session::open_net,
+                      &Session::choose_models,
+                      &Session::open_tools,
+                      &Session::open_record}) {
+        if (auto ok = ((*s).*step)(); !ok) {
+            return std::unexpected(std::move(ok.error()));
+        }
+    }
+    if (auto ok = s->open_agent(ui); !ok) {
+        return std::unexpected(std::move(ok.error()));
+    }
+    s->start_background();
+    return s;
+}
+
+std::expected<void, Error> Session::open_store() {
+    auto paths = store::Paths::from_env();
+    if (!paths) {
+        return std::unexpected(setup_error(paths.error().message, paths.error().fix));
+    }
+    paths_ = std::move(*paths);
+    std::error_code ec;
+    fs::create_directories(paths_.lol_dir(), ec);
+    if (ec) {
+        return std::unexpected(setup_error(
+            std::format("cannot create {}: {}", paths_.lol_dir().string(), ec.message())));
+    }
+    auto db = store::Db::open(paths_.db());
+    if (!db) {
+        return std::unexpected(setup_error(db.error().message, db.error().fix));
+    }
+    db_.emplace(std::move(*db));
+    sweep_stale_locks(paths_.locks());
+    // A crashed lol's leftovers go before this run starts anything (16 § FS and process).
+    if (auto reaped = reap_orphans(*db_); !reaped) {
+        log::warn("reaping leftovers: {}", reaped.error());
+    }
+    return {};
+}
+
+std::expected<void, Error> Session::open_config() {
+    const auto env = config::process_env();
+    auto path = config::default_path(env);
+    if (!path) {
+        return std::unexpected(setup_error(path.error().message, path.error().fix));
+    }
+    if (fs::exists(*path)) {
+        auto loaded = config::load(*path);
+        if (!loaded) {
+            return std::unexpected(setup_error(loaded.error().message, loaded.error().fix));
+        }
+        config_ = std::move(*loaded);
+    }
+    providers_ = config::all_providers(config_, env);
+    if (providers_.empty()) {
+        return std::unexpected(setup_error("no provider configured", "run: lol init"));
+    }
+    keys_ = std::make_unique<config::KeyResolver>(env, config::shell_runner());
+    // Every key up front, so the scrubber knows them all before a byte reaches a log.
+    for (const auto& p : providers_) {
+        if (auto key = keys_->resolve(p.key); !key) {
+            log::warn("provider {}: {}", p.name, key.error().message);
+        }
+    }
+    // A value this short is not a real key, and scrubbing it would mangle ordinary text
+    // (a test key "x" turned every x into «redacted»).
+    auto secrets = keys_->resolved_values();
+    std::erase_if(secrets, [](const std::string& s) { return s.size() < kMinSecret; });
+    scrubber_ = std::make_unique<config::Scrubber>(secrets);
+    if (!guard_error_.empty()) {
+        log::warn("no process guard ({}): a kill -9 leaves groups for the next start",
+                  guard_error_);
+    }
+    if (auto opened = log::open(paths_.logs(), *scrubber_); !opened) {
+        // The log is best effort by design: lol runs without one, and says so once.
+        std::fprintf(stderr, "lol: log disabled: %s\n", opened.error().c_str()); // NOLINT
+    }
+
+    if (auto root = config::repo_root(cwd_); root) {
+        repo_root_ = *root;
+        // First use in a repo: lol's scratch and worktrees stay invisible to git (09-hygiene).
+        if (auto hidden = exclude_lol_state(repo_root_, run_git); !hidden) {
+            log::warn("info/exclude: {}", hidden.error().message);
+        }
+    }
+    if (!launch_.run.worktree.empty()) {
+        if (repo_root_.empty()) {
+            return std::unexpected(setup_error("-w needs a git repository", "cd into the repo"));
+        }
+        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, run_git);
+        if (!wt) {
+            return std::unexpected(std::move(wt.error()));
+        }
+        cwd_ = wt->path;
+        repo_root_ = wt->path;
+    }
+    auto scratch = config::scratch_dir(repo_root_.empty() ? cwd_ : repo_root_, env);
+    if (!scratch) {
+        return std::unexpected(setup_error(scratch.error().message, scratch.error().fix));
+    }
+    scratch_dir_ = std::move(*scratch);
+    return {};
+}
+
+std::expected<void, Error> Session::open_net() {
+    net::ClientOptions options{};
+    options.proxy = net::ProxyConfig::from_env(std::getenv); // NOLINT(concurrency-mt-unsafe)
+    http_client_ = std::make_unique<net::HttpsClient>(std::move(options));
+    transport_ = std::make_unique<provider::NetTransport>(*http_client_);
+    auto cache_db = store::Db::open(paths_.db());
+    if (!cache_db) {
+        return std::unexpected(setup_error(cache_db.error().message, cache_db.error().fix));
+    }
+    kv_cache_ = std::make_unique<DbKvCache>(std::move(*cache_db));
+    catalog_ = std::make_unique<provider::Catalog>(*transport_, *kv_cache_, clock_);
+    ledger_ = std::make_unique<Ledger>(
+        launch_.run.max_cost_usd,
+        [this](double spent) {
+            over_budget_ = true;
+            log::warn("--max-cost reached: ${:.2f}", spent);
+            cancel();
+        },
+        [this](const provider::UsageRecord& r) {
+            const std::scoped_lock lock(db_mutex_);
+            if (session_id_ == 0) {
+                return;
+            }
+            auto ok = store::usage::record(*db_,
+                                           store::UsageRow{.session_id = session_id_,
+                                                           .profile = r.profile,
+                                                           .provider = r.provider,
+                                                           .model = r.model,
+                                                           .tokens = tokens_of(r.usage),
+                                                           .cost_usd = r.cost_usd},
+                                           std::chrono::system_clock::now());
+            if (!ok) {
+                log::warn("usage record: {}", ok.error().message);
+            }
+        });
+    hub_ = std::make_unique<ModelHub>(providers_,
+                                      *keys_,
+                                      HubDeps{.transport = *transport_,
+                                              .cache = *kv_cache_,
+                                              .clock = clock_,
+                                              .gauge = gauge_,
+                                              .catalog = *catalog_,
+                                              .listener = ledger_.get()});
+    return {};
+}
+
+std::expected<void, Error> Session::choose_models() {
+    std::string wanted = launch_.run.model;
+    if (wanted.empty()) {
+        if (auto stored = store::kv::get(*db_, kDefaultModelKey); stored && *stored) {
+            wanted = **stored;
+        }
+    }
+    if (const auto ref = split_ref(wanted);
+        ref &&
+        std::ranges::any_of(providers_, [&](const auto& p) { return p.name == ref->provider; })) {
+        main_model_ = wanted;
+    } else {
+        // Fuzzy `-m opus`, or no default yet: match against what the providers list.
+        std::vector<config::CatalogProvider> listed;
+        std::string last_error;
+        for (const auto& p : providers_) {
+            auto models = block_on(hub_->models(p.name));
+            if (!models) {
+                last_error = provider::describe(models.error());
+                log::warn("listing {}: {}", p.name, last_error);
+                continue;
+            }
+            config::CatalogProvider cp{
+                .name = p.name, .profile = p.profile, .url = p.url, .models = {}};
+            for (const auto& m : *models) {
+                cp.models.push_back(config::CatalogModel{.id = m.id, .created = m.created});
+            }
+            listed.push_back(std::move(cp));
+        }
+        if (listed.empty()) {
+            return std::unexpected(setup_error(std::format("no provider answered: {}", last_error),
+                                               "check the key, or run: lol init"));
+        }
+        if (!wanted.empty()) {
+            auto found = config::resolve(wanted, listed, "");
+            if (!found) {
+                return std::unexpected(setup_error(found.error().message, found.error().fix));
+            }
+            main_model_ = found->ref();
+        } else {
+            std::vector<std::string> ids;
+            for (const auto& m : listed.front().models) {
+                ids.push_back(m.id);
+            }
+            if (ids.empty()) {
+                return std::unexpected(setup_error(
+                    std::format("{} lists no models", listed.front().name), "run: lol init"));
+            }
+            main_model_ = listed.front().name + "/" + suggest_default(ids);
+        }
+    }
+    staff_ = agent::Staff{.main = main_model_,
+                          .worker = {main_model_},
+                          .explore = main_model_,
+                          .judge = main_model_,
+                          .compact = main_model_};
+    return {};
+}
+
+std::expected<void, Error> Session::open_tools() {
+    web_http_ = std::make_unique<NetWebHttp>(*http_client_);
+    tools::web::SearchConfig search{};
+    if (config_.search) {
+        if (!config_.search->url.empty()) {
+            search.backend = "searxng";
+            search.url = config_.search->url;
+        } else if (!config_.search->brave.empty()) {
+            auto key = keys_->resolve(config_.search->brave);
+            if (!key) {
+                return std::unexpected(setup_error(
+                    std::format("[search] brave key: {}", key.error().message), key.error().fix));
+            }
+            search.backend = "brave";
+            search.key = std::move(*key);
+        }
+    }
+    auto backend = tools::web::make_search_backend(search, *web_http_);
+    if (!backend) {
+        return std::unexpected(setup_error(std::format("[search]: {}", backend.error())));
+    }
+    search_ = std::move(*backend);
+    gh_ = std::make_unique<tools::forge::ProcessGhRunner>(scratch_dir_);
+
+    tool_services_ = std::make_unique<tools::Services>(tools::Services{
+        .executor = io_.get_executor(),
+        .tasks = tasks_,
+        .locks = locks_,
+        .bash = {},
+        .secret_env = secret_env_names(providers_),
+        .heavy = nullptr,
+        .skills = nullptr,
+        .snapshots = nullptr,
+        .summarizer = nullptr,
+        .http = web_http_.get(),
+        .search = search_.get(),
+        .gh = gh_.get(),
+        .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
+        .on_exit = [this](std::uint64_t token) { on_exit(token); }});
+
+    const std::vector<std::string> gh_auth{"gh", "auth", "status"};
+    const auto authed = run_command(gh_auth, cwd_, std::chrono::seconds{10});
+    const bool forge = !repo_root_.empty() && authed && authed->exit == 0;
+    if (auto ok = tools::register_builtins(registry_, {.done_when = false, .forge = forge}); !ok) {
+        return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
+    }
+    executor_ = std::make_unique<tools::LocalExecutor>(registry_);
+
+    const auto mcp_files =
+        tools::mcp::default_files(repo_root_.empty() ? cwd_ : repo_root_, home_dir());
+    auto mcp_config = tools::mcp::load(mcp_files, tools::mcp::process_env());
+    for (const auto& problem : mcp_config.errors) {
+        log::warn("mcp: {}", problem);
+    }
+    mcp_ = std::make_unique<tools::mcp::Manager>(
+        io_.get_executor(), tools::mcp::ManagerOptions{.cwd = cwd_}, nullptr, web_http_.get());
+    if (!mcp_config.servers.empty()) {
+        mcp_->start(std::move(mcp_config.servers));
+        // The first turn sees the servers that came up in time; later ones join next turn.
+        const auto deadline = std::chrono::steady_clock::now() + kMcpSettle;
+        while (!mcp_->settled() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        mcp_->sync(registry_);
+    }
+    toolbox_ = std::make_unique<RegistryToolbox>(registry_,
+                                                 *executor_,
+                                                 *tool_services_,
+                                                 RegistryToolbox::Where{.repo_root = repo_root_,
+                                                                        .scratch_dir = scratch_dir_,
+                                                                        .session_id = {}});
+    shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
+    return {};
+}
+
+std::expected<void, Error> Session::open_record() {
+    const std::scoped_lock lock(db_mutex_);
+    const auto locks_dir = paths_.locks();
+    std::vector<provider::Message> resumed;
+    if (!launch_.run.resume.empty()) {
+        const auto scope = store::scope_of(cwd_.string(), repo_root_.string());
+        auto recent = store::sessions::latest(*db_, scope);
+        if (!recent) {
+            return std::unexpected(setup_error(recent.error().message, recent.error().fix));
+        }
+        std::size_t index = 0;
+        if (launch_.run.resume != "last" && launch_.run.resume != "pick") {
+            index = static_cast<std::size_t>(std::stoi(launch_.run.resume)) - 1;
+        }
+        if (index >= recent->size()) {
+            return std::unexpected(setup_error("no session to resume here", "start one: lol"));
+        }
+        session_id_ = (*recent)[index].id;
+        auto stored = store::messages::list(*db_, session_id_);
+        if (!stored) {
+            return std::unexpected(setup_error(stored.error().message, stored.error().fix));
+        }
+        for (const auto& m : *stored) {
+            boost::system::error_code ec;
+            const auto json = boost::json::parse(m.content_json, ec);
+            if (ec) {
+                return std::unexpected(setup_error(
+                    std::format("session {} message {}: {}", session_id_, m.seq, ec.message())));
+            }
+            auto msg = provider::message_from_json(json);
+            if (!msg) {
+                return std::unexpected(setup_error(msg.error().message));
+            }
+            resumed.push_back(std::move(*msg));
+        }
+    } else {
+        const store::sessions::IsLive live = [locks_dir](std::int64_t id) {
+            return store::SessionLock::held(locks_dir, id);
+        };
+        auto created = store::sessions::create(*db_,
+                                               store::NewSession{.parent_id = std::nullopt,
+                                                                 .cwd = cwd_.string(),
+                                                                 .repo_root = repo_root_.string(),
+                                                                 .branch = {},
+                                                                 .title = {},
+                                                                 .model = main_model_,
+                                                                 .models_json = "[]"},
+                                               std::chrono::system_clock::now(),
+                                               live);
+        if (!created) {
+            return std::unexpected(setup_error(created.error().message, created.error().fix));
+        }
+        session_id_ = created->id;
+    }
+    auto held = store::SessionLock::acquire(locks_dir, session_id_);
+    if (!held) {
+        return std::unexpected(setup_error(held.error().message, held.error().fix));
+    }
+    lock_.emplace(std::move(*held));
+    history_ = std::move(resumed);
+    saved_messages_ = history_.size();
+    return {};
+}
+
+std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
+    if (ui != nullptr) {
+        fanout_.add(*ui);
+    }
+    const auto roots = agent::imports::find_roots(cwd_, home_dir());
+    project_.emplace(agent::ProjectContext::discover(roots, library_));
+    auto env = block_on(agent::probe_environment(*shell_, cwd_, main_model_, staff_.line()));
+    const auto scratch_rel =
+        scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
+    auto system = agent::system_prompt(library_, env, *project_, scratch_rel.string());
+    if (!system) {
+        return std::unexpected(
+            setup_error(std::format("system prompt: {}", system.error().message)));
+    }
+    system_ = std::move(*system);
+
+    auto prompt_of = [&](std::string_view path) -> std::expected<std::string, Error> {
+        auto text = library_.get(path);
+        if (!text) {
+            return std::unexpected(setup_error(std::format("{} is not embedded", path)));
+        }
+        return std::string{*text};
+    };
+    auto judge_md = prompt_of("prompts/judge.md");
+    auto compact_md = prompt_of("prompts/compact.md");
+    auto subagent_md = prompt_of("prompts/subagent.md");
+    for (const auto* p : {&judge_md, &compact_md, &subagent_md}) {
+        if (!*p) {
+            return std::unexpected(p->error());
+        }
+    }
+    judge_ = std::make_unique<agent::Judge>(*hub_, staff_.judge, std::move(*judge_md));
+    compactor_ = std::make_unique<agent::Compactor>(*hub_, staff_.compact, std::move(*compact_md));
+    resolver_ = std::make_unique<Resolver>(providers_);
+    staff_board_ = std::make_unique<agent::StaffBoard>(
+        staff_, *resolver_, [this](const agent::Staff& s) -> std::expected<void, std::string> {
+            const std::scoped_lock lock(db_mutex_);
+            if (auto ok = store::kv::set(*db_, kDefaultModelKey, s.main); !ok) {
+                return std::unexpected(ok.error().message);
+            }
+            return {};
+        });
+    post_ = std::make_unique<agent::PostOffice>(fanout_);
+    inbox_ = post_->join("main");
+    ownership_ = std::make_unique<agent::Ownership>(repo_root_.empty() ? cwd_ : repo_root_);
+    hive_ = agent::Hive::create(
+        io_.get_executor(),
+        agent::HiveDeps{.model = *hub_,
+                        .tools = *toolbox_,
+                        .observer = fanout_,
+                        .shell = *shell_,
+                        .post = *post_,
+                        .ownership = *ownership_,
+                        .staff = *staff_board_,
+                        .resolver = *resolver_,
+                        .roles = project_->roles,
+                        .cwd = cwd_,
+                        .scratch_dir = scratch_dir_,
+                        .commands = &commands_,
+                        .compactor = compactor_.get()},
+        agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
+                                                    : agent::kDefaultWidth,
+                         .system = system_,
+                         .brief_template = std::move(*subagent_md),
+                         .max_tokens = 32000,
+                         .window = 128'000,
+                         .compact = {},
+                         .instructions = project_->instructions});
+    return {};
+}
+
+void Session::start_background() {
+    background_ = std::make_unique<BackgroundTasks>(
+        [](std::string_view task, std::string_view err) { log::warn("{}: {}", task, err); });
+    const auto paths = paths_;
+    background_->start("maintenance", [paths](const std::stop_token&) -> std::string {
+        auto db = store::Db::open(paths.db());
+        if (!db) {
+            return db.error().message;
+        }
+        store::SystemRunner runner;
+        store::Maintenance maintenance(*db, runner, paths, store::system_now());
+        auto claimed = maintenance.claim();
+        if (!claimed) {
+            return claimed.error().message;
+        }
+        if (!*claimed) {
+            return {}; // another start ran it in the last 24 h
+        }
+        std::string errors;
+        for (const auto& job : maintenance.run()) {
+            if (job.error) {
+                errors += std::format("{}: {}; ", job.job, job.error->message);
+            }
+        }
+        return errors;
+    });
+    if (!repo_root_.empty() && launch_.run.worktree.empty()) {
+        const auto root = repo_root_;
+        background_->start("worktrees", [root](const std::stop_token&) -> std::string {
+            auto pruned = prune_merged_worktrees(root, run_git);
+            if (!pruned) {
+                return pruned.error().message;
+            }
+            for (const auto& w : pruned->warnings) {
+                log::warn("worktrees: {}", w);
+            }
+            for (const auto& p : pruned->removed) {
+                log::info("worktrees: removed merged {}", p.string());
+            }
+            return {};
+        });
+    }
+}
+
+void Session::finish_background() {
+    if (background_) {
+        background_->join();
+    }
+}
+
+void Session::cancel() {
+    const std::scoped_lock lock(agent_mutex_);
+    if (agent_ != nullptr) {
+        agent_->cancel();
+    }
+}
+
+void Session::queue(std::string text) {
+    inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
+}
+
+void Session::stop_all(std::chrono::milliseconds grace) {
+    cancel();
+    tasks_.kill_all();
+    if (hive_) {
+        hive_->cancel_all();
+    }
+    std::vector<pid_t> groups;
+    {
+        const std::scoped_lock lock(db_mutex_);
+        for (const auto& [token, pgid] : spawned_) {
+            groups.push_back(pgid);
+        }
+    }
+    for (const auto pgid : groups) {
+        (void)::kill(-pgid, SIGTERM); // ESRCH: already gone, which is the goal
+    }
+    const auto deadline = std::chrono::steady_clock::now() + grace;
+    for (const auto pgid : groups) {
+        while (::kill(-pgid, 0) == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        (void)::kill(-pgid, SIGKILL);
+    }
+    log::info("exit: {} process groups stopped", groups.size());
+}
+
+std::optional<std::string> Session::recall() {
+    auto mails = inbox_->drain();
+    std::optional<std::string> taken;
+    for (auto it = mails.rbegin(); it != mails.rend(); ++it) {
+        if (it->from == "user") {
+            taken = std::move(it->text);
+            mails.erase(std::next(it).base());
+            break;
+        }
+    }
+    for (auto& m : mails) {
+        inbox_->post(std::move(m)); // the rest stays queued, in order
+    }
+    return taken;
+}
+
+std::expected<void, std::string> Session::compact_now() {
+    return block_on([](Session& s) -> asio::awaitable<std::expected<void, std::string>> {
+        co_return co_await s.compactor_->summarise(s.history_, s.system_, agent::Pins{});
+    }(*this));
+}
+
+Outcome Session::run_line(const std::string& line) {
+    auto invocation = agent::parse_input(line, project_->commands);
+    const auto scratch_rel =
+        scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_).string();
+    auto prepared = block_on(agent::prepare(invocation,
+                                            library_,
+                                            project_->commands,
+                                            *shell_,
+                                            repo_root_.empty() ? cwd_ : repo_root_,
+                                            scratch_rel));
+    if (!prepared) {
+        return Outcome{.exit = Exit::stopped, .report = prepared.error()};
+    }
+
+    agent::Goal goal(prepared->goal);
+    std::vector<agent::LocalTool> local{hive_->task_tool(), hive_->send_tool("main")};
+    if (prepared->judged) {
+        local.push_back(agent::done_when_tool(goal));
+    }
+    local.push_back(staff_board_->tool());
+    agent::ToolSet tools(*toolbox_, std::move(local));
+    agent::AgentSpec spec;
+    spec.models = {prepared->model.empty() ? main_model_ : prepared->model};
+    spec.system = system_;
+    spec.instructions = project_->instructions;
+    spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
+    agent::Agent agent(io_.get_executor(),
+                       std::move(spec),
+                       agent::Services{.model = *hub_,
+                                       .tools = tools,
+                                       .observer = fanout_,
+                                       .cwd = cwd_,
+                                       .scratch_dir = scratch_dir_,
+                                       .inbox = inbox_,
+                                       .commands = &commands_,
+                                       .compactor = compactor_.get(),
+                                       .ownership = ownership_.get(),
+                                       .pins = &goal.live_pins()});
+    if (auto ok = agent.restore(history_); !ok) {
+        return Outcome{.exit = Exit::stopped, .report = ok.error()};
+    }
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        agent_ = &agent;
+    }
+
+    auto result = block_on([](Session& s,
+                              agent::Agent& a,
+                              agent::Goal& g,
+                              std::string prompt,
+                              bool judged) -> asio::awaitable<agent::RunResult> {
+        if (!judged) {
+            co_return co_await agent::drive(a, g, std::move(prompt), nullptr, s.fanout_);
+        }
+        agent::EvidenceCollector evidence(
+            *s.shell_, s.cwd_, co_await agent::EvidenceCollector::start_commit(*s.shell_, s.cwd_));
+        agent::Judging judging{*s.judge_, evidence, s.commands_};
+        co_return co_await agent::drive(a, g, std::move(prompt), &judging, s.fanout_);
+    }(*this, agent, goal, prepared->prompt, prepared->judged));
+
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        agent_ = nullptr;
+    }
+    history_ = agent.history();
+    staff_board_->end_command();
+    save_history();
+
+    using S = agent::RunResult::Status;
+    Outcome out{.exit = Exit::done, .report = std::move(result.report)};
+    if (over_budget_) {
+        out.exit = Exit::budget;
+    } else if (result.status == S::failed && out.report.starts_with("stopped: --max-turns")) {
+        out.exit = Exit::budget;
+    } else if (result.status == S::done || result.status == S::met) {
+        out.exit = Exit::done;
+    } else {
+        out.exit = Exit::stopped;
+    }
+    return out;
+}
+
+std::optional<double> Session::price(std::string_view model_ref,
+                                     const provider::Usage& usage) const {
+    const auto ref = split_ref(model_ref);
+    if (!ref) {
+        return std::nullopt;
+    }
+    const auto info = catalog_->find(ref->provider, ref->model);
+    if (!info || !info->pricing) {
+        return std::nullopt;
+    }
+    return provider::cost_of(usage, *info->pricing);
+}
+
+std::uint64_t Session::on_spawn(pid_t pgid, std::string_view cmd) noexcept {
+    try {
+        if (guard_) {
+            if (auto ok = guard_->watch(pgid); !ok) {
+                log::warn("guard: {}", ok.error());
+            }
+        }
+        const auto child =
+            store::ProcessId{.pid = pgid, .start = store::start_time(pgid).value_or(0)};
+        const std::scoped_lock lock(db_mutex_);
+        auto id = store::procs::record(
+            *db_, store::self(), pgid, child, cmd, std::chrono::system_clock::now());
+        if (!id) {
+            log::warn("recording process group {}: {}", pgid, id.error().message);
+            return 0;
+        }
+        spawned_.emplace(static_cast<std::uint64_t>(*id), pgid);
+        return static_cast<std::uint64_t>(*id);
+    } catch (const std::exception& e) {
+        log::warn("recording process group {}: {}", pgid, e.what());
+        return 0;
+    }
+}
+
+void Session::on_exit(std::uint64_t token) noexcept {
+    try {
+        const std::scoped_lock lock(db_mutex_);
+        const auto it = spawned_.find(token);
+        if (it == spawned_.end()) {
+            return; // recording failed at spawn: nothing to forget
+        }
+        if (guard_) {
+            if (auto ok = guard_->unwatch(it->second); !ok) {
+                log::warn("guard: {}", ok.error());
+            }
+        }
+        spawned_.erase(it);
+        if (auto ok = store::procs::forget(*db_, static_cast<std::int64_t>(token)); !ok) {
+            log::warn("forgetting process group: {}", ok.error().message);
+        }
+    } catch (const std::exception& e) {
+        log::warn("forgetting process group: {}", e.what());
+    }
+}
+
+void Session::save_history() {
+    const std::scoped_lock lock(db_mutex_);
+    const auto now = std::chrono::system_clock::now();
+    for (; saved_messages_ < history_.size(); ++saved_messages_) {
+        const auto& m = history_[saved_messages_];
+        auto ok = store::messages::append(
+            *db_,
+            session_id_,
+            store::NewMessage{.role = std::string{provider::to_string(m.role)},
+                              .content_json = boost::json::serialize(provider::to_json(m)),
+                              .model = m.model,
+                              .tokens = tokens_of(m.usage),
+                              .snapshot_tree = std::nullopt,
+                              .complete = true},
+            now);
+        if (!ok) {
+            log::warn("saving message: {}", ok.error().message);
+            return; // the next save retries from here
+        }
+    }
+}
+
+} // namespace lol::app

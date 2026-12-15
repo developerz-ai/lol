@@ -34,6 +34,8 @@ public:
     [[nodiscard]] Responder responder() const;
 
     [[nodiscard]] std::vector<std::string> misses() const;
+    // The misses, one per line, for a failing test's INFO.
+    [[nodiscard]] std::string misses_text() const;
     [[nodiscard]] int judge_calls() const;
 
     [[nodiscard]] static std::string met();

@@ -14,14 +14,16 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
     model.main({
         {Call{"t0", "done_when", R"({"items":["./test.sh exits 0"]})"}},
         // A false claim: nothing changed, nothing ran.
-        {Say{"Done: the adder works."}},
+        {Say{"Done: the adder works.\nChanged: calc.sh.\nVerified: it works.\nDeferred: "
+             "nothing.\nNext: nothing."}},
         {Call{"t1", "read", R"({"path":"calc.sh"})"}},
         {Call{
             "t2",
             "edit",
             R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
         {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
-        {Say{"Changed: calc.sh adds.\nVerified: ./test.sh exit 0.\nDeferred: nothing."}},
+        {Say{"Changed: calc.sh adds.\nVerified: ./test.sh exit 0.\nDeferred: nothing.\nNext: "
+             "nothing."}},
     });
     model.judge({ScriptedModel::not_met("./test.sh was never run and calc.sh is unchanged"),
                  ScriptedModel::met()});
@@ -34,6 +36,7 @@ TEST_CASE("e2e: /feature on a failing test loops until the judge says met", "[e2
     const auto result = world.run(repo->root(), {"-p", "/feature make ./test.sh pass"});
     REQUIRE(result.has_value());
     INFO(show(*result));
+    INFO(model.misses_text());
     CHECK(model.misses().empty());
     CHECK(result->exit.code == 0);
     CHECK(model.judge_calls() == 2);

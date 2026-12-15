@@ -67,6 +67,14 @@ Responder ScriptedModel::responder() const {
     return [state = state_](const HttpRequest& request) { return answer(*state, request); };
 }
 
+std::string ScriptedModel::misses_text() const {
+    std::string out;
+    for (const auto& m : misses()) {
+        out += m + "\n";
+    }
+    return out;
+}
+
 std::vector<std::string> ScriptedModel::misses() const {
     const std::scoped_lock lock(state_->mutex);
     return state_->misses;
@@ -125,7 +133,10 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
         return miss(state.misses, "subagent with no scripted marker");
     }
     if (turn >= state.main.size()) {
-        return miss(state.misses, std::format("main turn {} unscripted", turn));
+        // The tail of the request says which turn lol sent that the script did not expect.
+        const auto tail = body.substr(body.size() > 700 ? body.size() - 700 : 0);
+        return miss(state.misses,
+                    std::format("main turn {} unscripted; request ends: {}", turn, tail));
     }
     return sse(state.main[turn], state.model_id);
 }

@@ -1,0 +1,89 @@
+#include "lol/app/input.hpp"
+#include "lol/app/json_events.hpp"
+#include "lol/app/log.hpp"
+#include "lol/app/observers.hpp"
+#include "lol/app/run.hpp"
+#include "lol/app/session.hpp"
+#include "lol/provider/router.hpp"
+
+#include <unistd.h>
+
+#include <print>
+
+namespace lol::app {
+
+namespace {
+
+constexpr std::size_t kMaxStdin = 8UZ * 1024 * 1024;
+
+void print_error(const Error& e) {
+    std::println(stderr, "lol: {}", e.message);
+    if (!e.fix.empty()) {
+        std::println(stderr, "fix: {}", e.fix);
+    }
+}
+
+} // namespace
+
+int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
+    std::string prompt = run.prompt;
+    if (::isatty(STDIN_FILENO) == 0) {
+        auto piped = read_piped_stdin(kMaxStdin);
+        if (!piped) {
+            print_error({.exit = Exit::config, .message = piped.error(), .fix = {}});
+            return code(Exit::config);
+        }
+        prompt = with_stdin(prompt, *piped);
+    }
+
+    // The scrubber exists only once the session has resolved the keys; until then nothing
+    // secret can reach an event.
+    const config::Scrubber* scrubber = nullptr;
+    JsonEvents events(JsonEvents::to(stdout), [&scrubber](std::string_view s) {
+        return scrubber == nullptr ? std::string{s} : scrubber->scrub(s);
+    });
+    Session* session_ptr = nullptr;
+    JsonObserver json(events,
+                      [&session_ptr](std::string_view model_ref,
+                                     const provider::Usage& usage) -> std::optional<double> {
+                          if (session_ptr == nullptr) {
+                              return std::nullopt;
+                          }
+                          return session_ptr->price(model_ref, usage);
+                      });
+
+    auto session = Session::open(Launch{.run = run, .cwd = cwd}, run.json ? &json : nullptr);
+    if (!session) {
+        if (run.json) {
+            events.done(code(session.error().exit), session.error().message);
+        }
+        print_error(session.error());
+        return code(session.error().exit);
+    }
+    session_ptr = session->get();
+    scrubber = &(*session)->scrubber();
+    if (run.json) {
+        const auto& staff = (*session)->staff();
+        events.session(std::to_string((*session)->id()),
+                       JsonEvents::Staff{.main = staff.main,
+                                         .worker = staff.worker,
+                                         .explore = staff.explore,
+                                         .judge = staff.judge});
+    }
+
+    const auto outcome = (*session)->run_line(prompt);
+    (*session)->finish_background();
+    if (run.json) {
+        events.done(code(outcome.exit), outcome.report);
+    } else {
+        std::println("{}", (*session)->scrubber().scrub(outcome.report));
+    }
+    if (outcome.exit == Exit::budget) {
+        std::println(stderr, "lol: stopped at a budget cap (--max-turns / --max-cost)");
+    }
+    session->reset();
+    log::close();
+    return code(outcome.exit);
+}
+
+} // namespace lol::app

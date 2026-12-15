@@ -83,14 +83,17 @@ std::expected<std::string, Error> read_file(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
-// Adds `.claude/worktrees/` to the repo's .git/info/exclude (repo-local, never committed:
-// 09-hygiene.md § Invisible to git) unless a line already covers it.
-std::expected<void, Error> exclude_worktrees(const fs::path& root, const RunCommand& run) {
-    auto common = git_ok(run, root, {"rev-parse", "--path-format=absolute", "--git-common-dir"});
+} // namespace
+
+std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunCommand& run) {
+    auto common = git(run, root, {"rev-parse", "--path-format=absolute", "--git-common-dir"});
     if (!common) {
         return std::unexpected(common.error());
     }
-    const fs::path exclude = fs::path{std::string{trim(*common)}} / "info" / "exclude";
+    if (common->exit != 0) {
+        return false; // not a git repository: nothing to hide, nothing written
+    }
+    const fs::path exclude = fs::path{std::string{trim(common->out)}} / "info" / "exclude";
     std::string existing;
     if (fs::exists(exclude)) {
         auto text = read_file(exclude);
@@ -99,12 +102,24 @@ std::expected<void, Error> exclude_worktrees(const fs::path& root, const RunComm
         }
         existing = std::move(*text);
     }
-    std::istringstream lines(existing);
-    for (std::string line; std::getline(lines, line);) {
-        const auto t = trim(line);
-        if (t == ".claude/worktrees/" || t == "/.claude/worktrees/" || t == ".claude/worktrees") {
-            return {};
+    std::vector<std::string_view> missing;
+    for (const std::string_view entry : kLolState) {
+        const auto bare = entry.substr(0, entry.size() - 1); // without the trailing slash
+        bool covered = false;
+        std::istringstream lines(existing);
+        for (std::string line; std::getline(lines, line);) {
+            auto t = trim(line);
+            if (t.starts_with('/')) {
+                t.remove_prefix(1);
+            }
+            covered = covered || t == entry || t == bare;
         }
+        if (!covered) {
+            missing.push_back(entry);
+        }
+    }
+    if (missing.empty()) {
+        return false;
     }
     std::error_code ec;
     fs::create_directories(exclude.parent_path(), ec);
@@ -112,14 +127,18 @@ std::expected<void, Error> exclude_worktrees(const fs::path& root, const RunComm
     if (!ec && !existing.empty() && existing.back() != '\n') {
         out << '\n';
     }
-    out << ".claude/worktrees/\n";
+    for (const auto entry : missing) {
+        out << entry << '\n';
+    }
     if (ec || !out) {
         return std::unexpected(Error{.exit = Exit::stopped,
                                      .message = std::format("cannot write {}", exclude.string()),
                                      .fix = {}});
     }
-    return {};
+    return true;
 }
+
+namespace {
 
 // Copies the main checkout's gitignored top-level `.env*` files the worktree lacks.
 std::expected<std::vector<fs::path>, Error>
@@ -238,7 +257,7 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
                 .created = false,
                 .copied_env = {},
                 .setup = std::nullopt};
-    if (auto ok = exclude_worktrees(repo_root, run); !ok) {
+    if (auto ok = exclude_lol_state(repo_root, run); !ok) {
         return std::unexpected(ok.error());
     }
     if (fs::exists(wt.path)) {

@@ -29,7 +29,7 @@ ScriptedModel fix_calc_script() {
             R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
         {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
         {Say{"Changed: calc.sh adds instead of subtracting.\n"
-             "Verified: ./test.sh exit 0.\nDeferred: nothing."}},
+             "Verified: ./test.sh exit 0.\nDeferred: nothing.\nNext: nothing."}},
     });
     model.judge({ScriptedModel::met()});
     return model;
@@ -91,6 +91,7 @@ TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]"
     const auto result = r.world.run(r.repo.root(), {"-p", "make ./test.sh pass"});
     REQUIRE(result.has_value());
     INFO(show(*result));
+    INFO(r.model.misses_text());
     INFO("script misses: " << r.model.misses().size());
     CHECK(r.model.misses().empty());
     CHECK(result->exit.code == 0);
@@ -109,6 +110,7 @@ TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {
     const auto result = r.world.run(r.repo.root(), {"-p", "--json", "make ./test.sh pass"});
     REQUIRE(result.has_value());
     INFO(show(*result));
+    INFO(r.model.misses_text());
     CHECK(result->exit.code == 0);
 
     const std::set<std::string> known{"session",
@@ -157,13 +159,15 @@ TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {
 
 TEST_CASE("e2e: piped stdin reaches the model as a <stdin> block", "[e2e]") {
     ScriptedModel model{kModel};
-    model.main({{Say{"Read it. Verified: nothing to run. Deferred: nothing."}}});
+    model.main({{Say{"Read it.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
     const auto result =
         r.world.run(r.repo.root(), {"-p", "summarise this"}, "diff --git a/x b/x\n+hello-stdin\n");
     REQUIRE(result.has_value());
     INFO(show(*result));
+    INFO(r.model.misses_text());
     CHECK(result->exit.code == 0);
     CHECK(any_request_contains(
         *r.provider, R"(summarise this\n\n<stdin>\ndiff --git a/x b/x\n+hello-stdin\n</stdin>)"));
@@ -181,5 +185,27 @@ TEST_CASE("e2e: --max-turns stops a run that is not done with exit 3", "[e2e]") 
     const auto result = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "loop"});
     REQUIRE(result.has_value());
     INFO(show(*result));
+    INFO(r.model.misses_text());
     CHECK(result->exit.code == 3);
+}
+
+TEST_CASE("e2e: scratch under tmp/lol/ leaves git status empty", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{
+            "s1", "bash", R"({"command":"mkdir -p tmp/lol && echo note > tmp/lol/scratch.txt"})"}},
+        {Say{"Wrote a scratch note.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "keep a scratch note"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    CHECK(result->exit.code == 0);
+    CHECK(std::filesystem::exists(r.repo.root() / "tmp" / "lol" / "scratch.txt"));
+    const auto status = r.repo.git({"status", "--porcelain"});
+    REQUIRE(status.has_value());
+    CHECK(status->empty());
 }

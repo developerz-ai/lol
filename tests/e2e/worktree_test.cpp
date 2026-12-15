@@ -17,7 +17,8 @@ ScriptedModel pwd_script() {
     ScriptedModel model{"claude-e2e-1"};
     model.main({
         {Call{"t0", "bash", R"({"command":"pwd; git branch --show-current"})"}},
-        {Say{"Verified: pwd. Deferred: nothing."}},
+        {Say{"Ran pwd.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: "
+             "nothing."}},
     });
     model.judge({ScriptedModel::met()});
     return model;
@@ -41,6 +42,7 @@ TEST_CASE("e2e: lol -w creates a worktree on lol/<name>, runs in it, and reuses 
     const auto first = world.run(repo->root(), {"-w", "wt1", "-p", "where am I"});
     REQUIRE(first.has_value());
     INFO(show(*first));
+    INFO(model.misses_text());
     CHECK(first->exit.code == 0);
     const auto wt = repo->root() / ".claude" / "worktrees" / "wt1";
     CHECK(std::filesystem::is_directory(wt));
@@ -62,6 +64,7 @@ TEST_CASE("e2e: lol -w creates a worktree on lol/<name>, runs in it, and reuses 
     const auto second = world.run(repo->root(), {"-w", "wt1", "-p", "where am I"});
     REQUIRE(second.has_value());
     INFO(show(*second));
+    INFO(model.misses_text());
     CHECK(second->exit.code == 0);
 }
 
@@ -94,6 +97,7 @@ TEST_CASE("e2e: a merged worktree is removed on the next start", "[e2e]") {
     const auto next = world.run(repo->root(), {"-p", "where am I"});
     REQUIRE(next.has_value());
     INFO(show(*next));
+    INFO(model.misses_text());
     CHECK(next->exit.code == 0);
     CHECK_FALSE(std::filesystem::exists(wt));
     const auto branches = repo->git({"branch", "--list", "lol/done1"});

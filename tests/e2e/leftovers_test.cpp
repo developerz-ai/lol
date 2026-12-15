@@ -14,6 +14,7 @@
 #include <csignal>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <thread>
 
 #ifndef LOL_E2E_FAKE_MCP
@@ -62,7 +63,8 @@ bool wait_until_busy(pid_t sid, pid_t lol, std::chrono::seconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
         const auto procs = alive_in(sid, lol);
-        if (count_comm(procs, "sleep") >= 4 && count_comm(procs, "fake_mcp") >= 1) {
+        // The kernel cuts comm to 15 chars: lol_e2e_fake_mcp shows as lol_e2e_fake_mc.
+        if (count_comm(procs, "sleep") >= 4 && count_comm(procs, "lol_e2e_fake_mc") >= 1) {
             return true;
         }
         std::this_thread::sleep_for(100ms);
@@ -82,6 +84,11 @@ std::vector<std::filesystem::path> lock_files(const std::filesystem::path& dir) 
         }
     }
     return out;
+}
+
+std::string read_log(const LolWorld& world) {
+    std::ifstream in(world.home() / ".lol" / "logs" / "lol.log");
+    return {std::istreambuf_iterator<char>(in), {}};
 }
 
 void write_mcp_json(const FixtureRepo& repo) {
@@ -115,16 +122,20 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
 
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s));
     REQUIRE(lol->write("start everything\r"));
     const bool busy = wait_until_busy(lol->pid(), lol->pid(), 60s);
     INFO("output so far:\n" << lol->out());
-    INFO("script misses: " << model.misses().size());
+    INFO(model.misses_text());
+    INFO("requests: " << (*provider)->requests().size());
+    INFO("session:\n" << describe(session_members(lol->pid(), lol->pid())));
     REQUIRE(busy);
 
     REQUIRE(lol->write("\x1b"));
     std::this_thread::sleep_for(300ms);
     REQUIRE(lol->write("/exit\r"));
     const auto exit = lol->wait(10s);
+    INFO("lol.log:\n" << read_log(world));
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 
@@ -148,6 +159,9 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     REQUIRE(lol.has_value());
     const bool busy = wait_until_busy(lol->pid(), lol->pid(), 60s);
     INFO("stderr so far:\n" << lol->err());
+    INFO(model.misses_text());
+    INFO("requests: " << (*provider)->requests().size());
+    INFO("session:\n" << describe(session_members(lol->pid(), lol->pid())));
     REQUIRE(busy);
 
     lol->signal(SIGKILL);
@@ -163,7 +177,8 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
 
     // The next start sweeps what the crash recorded (pgids, session lock, heavy slots).
     ScriptedModel quick{"claude-e2e-1"};
-    quick.main({{Say{"Nothing to do. Verified: nothing. Deferred: nothing."}}});
+    quick.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
     quick.judge({ScriptedModel::met()});
     auto provider2 = FakeProvider::start(quick.responder());
     REQUIRE(provider2.has_value());
@@ -174,6 +189,7 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     const auto next = again.run(repo->root(), {"-p", "status"});
     REQUIRE(next.has_value());
     INFO(show(*next));
+    INFO(quick.misses_text());
     CHECK(next->exit.code == 0);
     check_nothing_left(*lol, again, *repo);
 }

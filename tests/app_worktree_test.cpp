@@ -171,3 +171,42 @@ TEST_CASE("app: prune keeps fresh and dirty worktrees, removes merged and gone o
     CHECK_FALSE(branches.contains("lol/gone"));
     CHECK(branches.contains("lol/fresh"));
 }
+
+TEST_CASE("app: lol state is excluded from git only inside a repo", "[app]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto plain = dir.path() / "plain";
+    std::filesystem::create_directories(plain);
+    const auto outside = exclude_lol_state(plain, git.runner());
+    REQUIRE(outside.has_value());
+    CHECK_FALSE(*outside);
+    CHECK_FALSE(std::filesystem::exists(plain / ".git"));
+}
+
+TEST_CASE("app: first use adds tmp/lol/ and .claude/worktrees/ to info/exclude, once", "[app]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto exclude = root / ".git" / "info" / "exclude";
+    write_file(exclude, "# mine\n*.log"); // no trailing newline: kept, then extended
+    const auto first = exclude_lol_state(root, git.runner());
+    REQUIRE(first.has_value());
+    CHECK(*first);
+    CHECK(slurp(exclude) == "# mine\n*.log\ntmp/lol/\n.claude/worktrees/\n");
+
+    const auto second = exclude_lol_state(root, git.runner());
+    REQUIRE(second.has_value());
+    CHECK_FALSE(*second);
+    CHECK(slurp(exclude) == "# mine\n*.log\ntmp/lol/\n.claude/worktrees/\n");
+
+    // A line that already covers one entry (leading slash, no trailing slash) counts.
+    write_file(exclude, "/tmp/lol\n");
+    REQUIRE(exclude_lol_state(root, git.runner()).value());
+    CHECK(slurp(exclude) == "/tmp/lol\n.claude/worktrees/\n");
+
+    std::filesystem::create_directories(root / "tmp" / "lol");
+    write_file(root / "tmp" / "lol" / "spill.txt", "x");
+    std::filesystem::create_directories(root / ".claude" / "worktrees" / "w");
+    write_file(root / ".claude" / "worktrees" / "w" / "f", "x");
+    CHECK(git.git(root, {"status", "--porcelain"}).empty());
+}

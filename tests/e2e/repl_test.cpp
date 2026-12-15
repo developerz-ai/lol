@@ -13,7 +13,8 @@ using namespace std::chrono_literals;
 
 TEST_CASE("e2e: the REPL answers a prompt and /exit quits with 0", "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
-    model.main({{Say{"hello from the fake model"}}});
+    model.main({{Say{"hello from the fake model\nChanged: nothing.\nVerified: nothing to "
+                     "run.\nDeferred: nothing.\nNext: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
@@ -23,6 +24,7 @@ TEST_CASE("e2e: the REPL answers a prompt and /exit quits with 0", "[e2e]") {
 
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s)); // type once the prompt is up, like a person
     REQUIRE(lol->write("say hello\r"));
     const bool answered = lol->wait_for_output("hello from the fake model", 30s);
     INFO(lol->out());
@@ -38,7 +40,8 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     ScriptedModel model{"claude-e2e-1"};
     model.main({
         {Call{"t0", "bash", R"({"command":"echo working; sleep 3; echo slept"})"}},
-        {Say{"saw the queued note"}},
+        {Say{"saw the queued note\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
     });
     model.judge({ScriptedModel::met()});
     auto provider = FakeProvider::start(model.responder());
@@ -49,6 +52,7 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
 
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s)); // type once the prompt is up, like a person
     REQUIRE(lol->write("run the slow thing\r"));
     // Wait until the slow bash is running, then type: the agent must not be interrupted.
     for (int i = 0; i < 100 && (*provider)->requests().empty(); ++i) {
