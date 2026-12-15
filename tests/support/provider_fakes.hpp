@@ -33,6 +33,17 @@
 
 namespace lol::provider::testing {
 
+// The value of an optional the test expects to be set. Throws (Catch reports a failed
+// test) instead of dereferencing an empty one; a plain throw is also what lets
+// clang-tidy's unchecked-optional-access see the check.
+template <typename T>
+const T& must(const std::optional<T>& value) {
+    if (!value) {
+        throw std::logic_error("expected a value, got nullopt");
+    }
+    return *value;
+}
+
 inline std::filesystem::path fixture_dir() {
     return std::filesystem::path(LOL_SOURCE_DIR) / "tests" / "fixtures" / "sse";
 }
@@ -273,7 +284,10 @@ T run(boost::asio::awaitable<T> task) {
     if (failure) {
         std::rethrow_exception(failure);
     }
-    return std::move(out).value();
+    if (!out) {
+        throw std::logic_error("the coroutine finished without a value");
+    }
+    return std::move(*out);
 }
 
 } // namespace lol::provider::testing

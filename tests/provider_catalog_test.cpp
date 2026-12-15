@@ -76,9 +76,9 @@ TEST_CASE("parse_model_list reads every source's shape", "[provider][catalog]") 
     CHECK(claude.tools == true);
     CHECK(claude.reasoning == true);
     REQUIRE(claude.pricing.has_value());
-    CHECK_THAT(claude.pricing.value().in, Catch::Matchers::WithinAbs(3.0, 1e-9));
-    CHECK_THAT(claude.pricing.value().out, Catch::Matchers::WithinAbs(15.0, 1e-9));
-    CHECK_THAT(claude.pricing.value().cache_write, Catch::Matchers::WithinAbs(3.75, 1e-9));
+    CHECK_THAT(must(claude.pricing).in, Catch::Matchers::WithinAbs(3.0, 1e-9));
+    CHECK_THAT(must(claude.pricing).out, Catch::Matchers::WithinAbs(15.0, 1e-9));
+    CHECK_THAT(must(claude.pricing).cache_write, Catch::Matchers::WithinAbs(3.75, 1e-9));
     CHECK((*openrouter)[1].tools == false);
     CHECK((*openrouter)[1].pricing == Pricing{}); // free is a price: $0, not unknown
 
@@ -137,7 +137,7 @@ TEST_CASE("catalog: a failed list is an error; models.dev failure is reported, n
     REQUIRE(partial.has_value());
     CHECK(partial->models.size() == 1);
     REQUIRE(partial->metadata_error.has_value());
-    CHECK(partial->metadata_error.value().provider == "models.dev");
+    CHECK(must(partial->metadata_error).provider == "models.dev");
 }
 
 TEST_CASE("catalog: fetch, enrich, cache 24 h, learn limits", "[provider][catalog]") {
@@ -163,7 +163,7 @@ TEST_CASE("catalog: fetch, enrich, cache 24 h, learn limits", "[provider][catalo
     CHECK(t.requests.size() == 2); // no network
 
     catalog.learn_context("openai", "gpt-test", 272000);
-    CHECK(catalog.find("openai", "gpt-test").value().context == 272000);
+    CHECK(must(catalog.find("openai", "gpt-test")).context == 272000);
     CHECK_FALSE(catalog.find("openai", "nope").has_value());
     CHECK_FALSE(catalog.find("other", "gpt-test").has_value());
 

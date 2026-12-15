@@ -16,7 +16,7 @@ using std::chrono::milliseconds;
 namespace {
 
 SystemTime at(std::string_view rfc3339) {
-    return parse_rfc3339(rfc3339).value();
+    return must(parse_rfc3339(rfc3339));
 }
 
 } // namespace
@@ -88,16 +88,16 @@ TEST_CASE("rate-limit headers: the scarcest window wins", "[provider][fuel]") {
         {"anthropic-ratelimit-tokens-reset", "2026-12-14T12:00:30Z"}};
     const auto a = reading_from_rate_limit_headers(anthropic, now);
     REQUIRE(a.has_value());
-    CHECK(a.value().label == "82% left");
-    CHECK(a.value().reset_at == at("2026-12-14T12:00:30Z"));
-    CHECK_FALSE(a.value().exhausted);
+    CHECK(must(a).label == "82% left");
+    CHECK(must(a).reset_at == at("2026-12-14T12:00:30Z"));
+    CHECK_FALSE(must(a).exhausted);
 
     const auto openai = fixture("openai/429.http");
     const auto o = reading_from_rate_limit_headers(openai.headers, now);
     REQUIRE(o.has_value());
-    CHECK(o.value().exhausted);
-    CHECK(o.value().label == "0% left");
-    CHECK(o.value().reset_at == now + milliseconds{1000}); // the first exhausted window
+    CHECK(must(o).exhausted);
+    CHECK(must(o).label == "0% left");
+    CHECK(must(o).reset_at == now + milliseconds{1000}); // the first exhausted window
 }
 
 TEST_CASE("OpenRouter key readings", "[provider][fuel]") {
@@ -110,20 +110,20 @@ TEST_CASE("OpenRouter key readings", "[provider][fuel]") {
         R"({"data":{"label":"k","limit":100,"limit_remaining":41.7,"limit_reset":"monthly","usage":58.3}})",
         now);
     REQUIRE(r.has_value());
-    CHECK(r.value().label == "OR $41 left");
-    CHECK_THAT(r.value().left_fraction.value(), Catch::Matchers::WithinAbs(0.417, 1e-9));
-    CHECK(r.value().reset_at == at("2027-01-01T00:00:00Z"));
-    CHECK_FALSE(r.value().exhausted);
+    CHECK(must(r).label == "OR $41 left");
+    CHECK_THAT(must(must(r).left_fraction), Catch::Matchers::WithinAbs(0.417, 1e-9));
+    CHECK(must(r).reset_at == at("2027-01-01T00:00:00Z"));
+    CHECK_FALSE(must(r).exhausted);
 
     const auto daily = reading_from_openrouter_key(
         R"({"data":{"limit":5,"limit_remaining":0,"limit_reset":"daily"}})", now);
     REQUIRE(daily.has_value());
-    CHECK(daily.value().exhausted);
-    CHECK(daily.value().reset_at == at("2026-12-15T00:00:00Z"));
+    CHECK(must(daily).exhausted);
+    CHECK(must(daily).reset_at == at("2026-12-15T00:00:00Z"));
 
     const auto weekly = reading_from_openrouter_key(
         R"({"data":{"limit":5,"limit_remaining":1,"limit_reset":"weekly"}})", now);
-    CHECK(weekly.value().reset_at == at("2026-12-21T00:00:00Z"));
+    CHECK(must(weekly).reset_at == at("2026-12-21T00:00:00Z"));
 }
 
 TEST_CASE("router pool status", "[provider][fuel]") {
@@ -134,15 +134,15 @@ TEST_CASE("router pool status", "[provider][fuel]") {
         {"id":"d","state":"ready"},
         {"id":"e","state":"cooling_down","resetAt":"2026-12-14T14:05:00Z"}]})");
     REQUIRE(r.has_value());
-    CHECK(r.value().label == "pool 4/5 ready");
-    CHECK(r.value().reset_at == at("2026-12-14T14:05:00Z"));
-    CHECK_FALSE(r.value().exhausted);
+    CHECK(must(r).label == "pool 4/5 ready");
+    CHECK(must(r).reset_at == at("2026-12-14T14:05:00Z"));
+    CHECK_FALSE(must(r).exhausted);
 
     const auto empty = reading_from_pool_status(R"({"accounts":[
         {"state":"exhausted","resetAt":"2026-12-14T16:00:00Z"},
         {"state":"cooling_down","resetAt":"2026-12-14T14:05:00Z"}]})");
-    CHECK(empty.value().exhausted);
-    CHECK(empty.value().reset_at == at("2026-12-14T14:05:00Z"));
+    CHECK(must(empty).exhausted);
+    CHECK(must(empty).reset_at == at("2026-12-14T14:05:00Z"));
 }
 
 TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
@@ -184,7 +184,7 @@ TEST_CASE("fuel gauge", "[provider][fuel]") {
     CHECK(g.exhausted_until("x", now) == now + std::chrono::hours{1});
     CHECK_FALSE(g.exhausted_until("x", now + std::chrono::hours{2}).has_value()); // reset passed
     g.mark_exhausted("y", now + std::chrono::minutes{5});
-    CHECK(g.reading("y").value().label == "out of fuel");
+    CHECK(must(g.reading("y")).label == "out of fuel");
     CHECK(g.exhausted_until("y", now) == now + std::chrono::minutes{5});
 }
 
@@ -203,13 +203,13 @@ TEST_CASE("fuel fetches", "[provider][fuel]") {
     t.push(response(200, R"({"data":{"limit":10,"limit_remaining":5}})"));
     const auto key = run(read_openrouter_key(t, openrouter, now));
     REQUIRE(key.has_value());
-    CHECK(key->value().label == "OR $5 left");
+    CHECK(must(*key).label == "OR $5 left");
     CHECK(t.requests.back().url == "https://openrouter.ai/api/v1/key");
 
     t.push(response(200, R"({"accounts":[{"state":"ready"}]})"));
     const auto pool = run(read_pool_status(t, router, "main"));
     REQUIRE(pool.has_value());
-    CHECK(pool->value().label == "pool 1/1 ready");
+    CHECK(must(*pool).label == "pool 1/1 ready");
     CHECK(t.requests.back().url == "https://router.example.test/v1/pools/main/status");
 }
 
@@ -228,7 +228,7 @@ TEST_CASE("pool events update the gauge as they arrive", "[provider][fuel]") {
         ": heartbeat\n\n"
         "event: pool\ndata: {\"accounts\":[{\"state\":\"ready\"},{\"state\":\"ready\"}]}"));
     REQUIRE(run(watch_pool_events(t, router, "main", gauge)).has_value());
-    CHECK(gauge.reading("mar").value().label ==
+    CHECK(must(gauge.reading("mar")).label ==
           "pool 2/2 ready"); // the unterminated last event counts too
     CHECK(t.requests.back().url == "https://router.example.test/v1/pools/main/events");
 }
