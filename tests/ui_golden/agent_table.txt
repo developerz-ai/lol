@@ -11,7 +11,7 @@ width 60
 width 30
    agent            time
  ● an-agent-name!    27m
-   model provider/a-long-mode…
+model provider/a-long-model-id
    in 200k  out 39k
    cached 150k  cost $1.20
  ✓ ci                 3m

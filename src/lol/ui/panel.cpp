@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <format>
+#include <iterator>
 #include <utility>
 
 namespace lol::ui {
@@ -60,6 +61,13 @@ std::string row_line(const AgentRow& row, std::size_t name_w, std::size_t width,
     return text::width(line) > width ? text::truncate(text::strip_ansi(line), width) : line;
 }
 
+// A name or model made safe and kept on one row.
+std::string one_line(std::string_view s) {
+    auto out = text::sanitize(s);
+    std::ranges::replace(out, '\n', ' ');
+    return out;
+}
+
 std::string table_cell(std::optional<double> usd) {
     return usd ? show::money(*usd) : "";
 }
@@ -88,7 +96,8 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
         out.push_back(row_line(*live[i], name_w, width, style));
     }
     if (live.size() > shown) {
-        out.push_back(style.paint(Tone::dim, std::format("   +{} more", live.size() - shown)));
+        out.push_back(style.paint(
+            Tone::dim, text::truncate(std::format("   +{} more", live.size() - shown), width)));
     }
     return out;
 }
@@ -100,8 +109,8 @@ agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& styl
     std::size_t name_w = 5;
     std::size_t model_w = 5;
     for (const auto& r : rows) {
-        name_w = std::min(std::max(name_w, text::width(text::sanitize(r.name))), kNameMax);
-        model_w = std::min(std::max(model_w, text::width(text::sanitize(r.model))), kModelMax);
+        name_w = std::min(std::max(name_w, text::width(one_line(r.name))), kNameMax);
+        model_w = std::min(std::max(model_w, text::width(one_line(r.model))), kModelMax);
     }
     // A row wider than the terminal is cut plain: no escape is split, no glyph spills over.
     const auto clip = [&](std::string l) {
@@ -116,8 +125,8 @@ agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& styl
     cells.reserve(rows.size());
     for (const auto& r : rows) {
         cells.push_back({.mark = glyph(r.state, style),
-                         .name = text::sanitize(r.name),
-                         .model = text::sanitize(r.model),
+                         .name = one_line(r.name),
+                         .model = one_line(r.model),
                          .in = show::tokens(r.tokens_in),
                          .out = show::tokens(r.tokens_out),
                          .cached = show::tokens(r.tokens_cached),
@@ -157,8 +166,9 @@ agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& styl
     // Narrow: the agent row keeps its name, then the model and the time while they fit; every
     // column that does not fit moves, labelled, onto continuation rows under the name.
     const std::size_t lead = 3; // ` ● `
-    const bool time_inline = lead + name_w + 1 + kTimeCols <= width;
-    const bool model_inline = time_inline && lead + name_w + 2 + model_w + 1 + kTimeCols <= width;
+    const bool model_inline = lead + name_w + 2 + model_w <= width;
+    const bool time_inline =
+        lead + name_w + (model_inline ? 2 + model_w : 0) + 1 + kTimeCols <= width;
     const auto agent_row = [&](const Cells& c) {
         auto l = std::format(" {} {}", c.mark, text::fit(c.name, name_w));
         if (model_inline) {
@@ -186,15 +196,36 @@ agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& styl
         if (!time_inline) {
             more.emplace_back("time", c.elapsed);
         }
-        std::string row = indent;
+        if (width == 0) {
+            continue; // nothing is visible; the agent row above is already empty
+        }
+        std::string row; // the continuation row being filled; empty: none yet
         for (const auto& [label, value] : more) {
             const auto cell = style.paint(Tone::dim, label) + " " + std::string{value};
-            if (row.size() > indent.size() && text::width(row) + 2 + text::width(cell) > width) {
-                out.push_back(clip(std::exchange(row, indent)));
+            const auto cols = text::width(cell);
+            if (!row.empty() && text::width(row) + 2 + cols <= width) {
+                row += "  " + cell;
+                continue;
             }
-            row += (row.size() > indent.size() ? "  " : "") + cell;
+            if (!row.empty()) {
+                out.push_back(std::exchange(row, {}));
+            }
+            if (lead + cols <= width) {
+                row = indent + cell;
+            } else if (cols <= width) {
+                row = cell; // the indent gives way before the value does
+            } else {
+                // Wrapped plain (no style split across rows); a wide glyph wider than a 1-column
+                // row is the only thing cut.
+                auto parts = text::split_cols(std::string{label} + " " + std::string{value}, width);
+                row = clip(std::move(parts.back()));
+                parts.pop_back();
+                std::ranges::transform(parts, std::back_inserter(out), clip);
+            }
         }
-        out.push_back(clip(row));
+        if (!row.empty()) {
+            out.push_back(std::move(row));
+        }
     }
     return out;
 }

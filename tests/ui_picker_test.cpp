@@ -248,7 +248,9 @@ TEST_CASE("ui picks: a key that does nothing does not stop the default timer", "
                     Error{.code = Code::io, .message = "still waiting", .fix = ""});
             }
             if (reads == 1) {
-                return std::vector<Key>{key(KeyKind::other), key(KeyKind::backspace)};
+                // Backspace, an unknown key, and a digit past the last row: none of them act.
+                return std::vector<Key>{
+                    key(KeyKind::other), key(KeyKind::backspace), text_key('9')};
             }
             return std::vector<Key>{};
         }

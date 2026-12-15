@@ -251,9 +251,12 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
 PicksForm::PicksForm(std::vector<Pick> picks) : picks_(std::move(picks)) {
 }
 
-bool PicksForm::acts(const Key& key) noexcept {
-    return key.kind != KeyKind::backspace && key.kind != KeyKind::other &&
-           (key.kind != KeyKind::text || digit(key).has_value());
+bool PicksForm::acts(const Key& key) const noexcept {
+    if (key.kind == KeyKind::text) {
+        const auto d = digit(key);
+        return d && *d < picks_.size();
+    }
+    return key.kind != KeyKind::backspace && key.kind != KeyKind::other;
 }
 
 FormState PicksForm::key(const Key& key) {
@@ -519,7 +522,7 @@ std::expected<std::vector<std::size_t>, Error> run_picks(Screen& screen,
             return chosen(); // keys that arrive after the deadline do not reopen it
         }
         for (const auto& k : *got) {
-            if (PicksForm::acts(k)) {
+            if (form.acts(k)) {
                 deadline = now() + timeout;
             }
             switch (form.key(k)) {

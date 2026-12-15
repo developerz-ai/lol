@@ -44,10 +44,6 @@ public:
 
     FormState key(const Key& key);
 
-    // True for a key that does something (an arrow, a row digit, Enter, Esc, Ctrl-C/D): only
-    // those mark the form touched and restart the idle deadline of `run_picks`.
-    [[nodiscard]] static bool acts(const Key& key) noexcept;
-
     [[nodiscard]] std::optional<std::size_t> picked() const noexcept { return picked_; }
 
     [[nodiscard]] const std::string& query() const noexcept { return query_; }
@@ -89,9 +85,9 @@ public:
     // everything as shown, Ctrl-C cancels.
     FormState key(const Key& key);
 
-    // True for a key that does something (an arrow, a row digit, Enter, Esc, Ctrl-C/D): only
-    // those mark the form touched and restart the idle deadline of `run_picks`.
-    [[nodiscard]] static bool acts(const Key& key) noexcept;
+    // True for a key that does something (an arrow, a digit naming a row, Enter, Esc, Ctrl-C/D):
+    // only those mark the form touched and restart the idle deadline of `run_picks`.
+    [[nodiscard]] bool acts(const Key& key) const noexcept;
 
     [[nodiscard]] const std::vector<Pick>& picks() const noexcept { return picks_; }
 

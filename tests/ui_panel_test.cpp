@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <format>
 #include <random>
@@ -181,6 +182,31 @@ TEST_CASE("ui panel: the agent table never throws and never overflows, at any wi
     }
 }
 
+TEST_CASE("ui panel: a newline in a name or model never starts a new row", "[ui]") {
+    std::vector<AgentRow> rows(1);
+    rows[0] = {.name = "a\nb", .model = "foo\nbar", .cost_usd = 1.0};
+    for (const std::size_t w : {120UZ, 30UZ, 12UZ}) {
+        for (const auto& l : agent_table(rows, w, Style{})) {
+            CHECK(l.find('\n') == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("ui panel: the +N more row fits a tiny panel", "[ui]") {
+    std::vector<AgentRow> rows(11);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        rows[i].name = std::format("worker{}", i);
+    }
+    for (std::size_t w = 0; w <= 12; ++w) {
+        INFO("width " << w);
+        const auto lines = panel(rows, kNow, w, Style{.color = true});
+        REQUIRE(lines.size() == 9);
+        for (const auto& l : lines) {
+            CHECK(text::width(l) <= w);
+        }
+    }
+}
+
 TEST_CASE("ui panel: columns that do not fit move to labelled continuation rows", "[ui]") {
     std::vector<AgentRow> rows(2);
     rows[0] = {.name = "an-agent-name!",
@@ -203,6 +229,19 @@ TEST_CASE("ui panel: columns that do not fit move to labelled continuation rows"
     for (const auto& l : agent_table(rows, 1, Style{.color = true})) {
         CHECK(text::width(l) <= 1);
     }
+    // At 12 the indent gives way before a value that fits on its own is cut.
+    const auto at12 = agent_table(rows, 12, Style{.color = true});
+    CHECK(std::ranges::find_if(at12, [](const std::string& l) {
+              return text::strip_ansi(l) == "cached 150k";
+          }) != at12.end());
+    // The model is placed before the time: a short one stays on the agent row at 30.
+    rows[0].model = "opus";
+    rows[1].model = "glm";
+    const auto at30 = agent_table(rows, 30, Style{});
+    CHECK(at30[1].starts_with(" ● an-agent-name!  opus"));
+    CHECK(test::joined(at30).rfind("model") == at30[0].find("model")); // only in the header
+    rows[0].model = "provider/a-long-model-id";
+    rows[1].model = "glm";
     std::string golden;
     for (const std::size_t w : {120UZ, 60UZ, 30UZ}) {
         golden += std::format("width {}\n{}", w, test::joined(agent_table(rows, w, Style{})));
