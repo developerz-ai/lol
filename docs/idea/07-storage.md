@@ -49,7 +49,7 @@ Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is >
 | logs | rotate `~/.lol/logs/` (5 × 5 MB) |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/` |
 | snapshots | delete snapshot stores of pruned sessions; `git gc --prune=now --quiet` on the rest |
-| worktrees | for repos seen: remove `.claude/worktrees/*` whose branch is merged (or whose PR is merged/closed) and that has no unpushed commits or dirty files; `git worktree prune`; delete lol-made local branches that are merged |
+| worktrees | for repos seen: remove `.claude/worktrees/*` whose branch's work is in the base branch (as commits or as a squash; a closed PR or a deleted upstream is no proof) and that has nothing changed, untracked or ignored that exists nowhere else (an edited `.env` keeps it; `tmp/lol/`, `node_modules/`, `__pycache__/` do not); `git worktree prune`; delete the merged lol-made local branches, each only if it still is at the commit that was checked. When in doubt, keep |
 | heavy | delete `heavy_slots` rows whose pid is dead |
 | catalog | refetch model lists older than 24 h, lazily on next `/model` |
 | update | passive version check ([11](11-release-and-site.md)) |

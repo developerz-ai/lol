@@ -170,3 +170,47 @@ TEST_CASE("e2e: what follows a /compact is there after a resume", "[e2e]") {
     }
     CHECK(whole);
 }
+
+TEST_CASE("e2e: a line that joined an unanswered one is there after a resume", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    const ScriptedModel::Turn turn{Say{"an answer\nChanged: nothing.\nVerified: nothing to "
+                                       "run.\nDeferred: nothing.\nNext: nothing."}};
+    model.main({turn, turn});
+    model.judge({ScriptedModel::met()});
+    // The first line gets no answer (a 400 is not retried), as after an Esc mid-stream.
+    auto provider = FakeProvider::start([answer = model.responder()](const HttpRequest& request) {
+        if (request.body.contains("UNANSWERED-LINE") && !request.body.contains("JOINED-LINE")) {
+            return HttpResponse{
+                .status = 400,
+                .content_type = "application/json",
+                .body =
+                    R"({"type":"error","error":{"type":"invalid_request_error","message":"no"}})",
+                .event_gap = {}};
+        }
+        return answer(request);
+    });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    const auto failed = world.run(repo->root(), {"-p", "UNANSWERED-LINE go"});
+    REQUIRE(failed.has_value());
+    INFO(show(*failed));
+    CHECK(failed->exit.code == 1);
+    const auto joined = world.run(repo->root(), {"-c", "-p", "JOINED-LINE go"});
+    REQUIRE(joined.has_value());
+    INFO(show(*joined));
+    CHECK(joined->exit.code == 0);
+
+    const auto before = (*provider)->requests().size();
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
+    REQUIRE(resumed.has_value());
+    bool whole = false;
+    const auto requests = (*provider)->requests();
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& body = requests[i].body;
+        whole = whole || (body.contains("RESUMED go") && body.contains("JOINED-LINE go"));
+    }
+    CHECK(whole);
+}

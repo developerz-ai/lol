@@ -642,8 +642,12 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
                                 deleted ? trim(tail(deleted->err)) : deleted.error().message));
                 continue;
             }
-            // Its upstream setting goes too (`git branch -D` would); most branches have none.
-            (void)git(run, repo_root, {"config", "--remove-section", "branch." + e.branch});
+            // Its upstream setting goes too, as with `git branch -D`. Non-zero: it had none.
+            if (auto section =
+                    git(run, repo_root, {"config", "--remove-section", "branch." + e.branch});
+                !section) {
+                out.warnings.push_back(section.error().message);
+            }
         }
     }
     if (auto pruned = git(run, repo_root, {"worktree", "prune"}); !pruned || pruned->exit != 0) {
