@@ -167,7 +167,7 @@ TEST_CASE("router: a usage limit parks until the reset, then resumes", "[provide
     RecordingSink sink;
     const auto r = run(router.stream(hello(), sink));
     REQUIRE(r.has_value());
-    const auto reset = *parse_rfc3339("2026-12-14T13:00:00Z");
+    const auto reset = parse_rfc3339("2026-12-14T13:00:00Z").value();
     CHECK(w.listener.parks == std::vector<SystemTime>{reset});
     CHECK(w.clock.sleeps == std::vector<milliseconds>{std::chrono::hours{1}});
     CHECK(w.transport.requests.size() == 2); // no retries burned on the limit
@@ -231,6 +231,6 @@ TEST_CASE("router: cost from catalog prices", "[provider][router]") {
     REQUIRE(run(router.stream(hello(), sink)).has_value());
     REQUIRE(w.listener.usage.size() == 1);
     REQUIRE(w.listener.usage[0].cost_usd.has_value());
-    CHECK_THAT(*w.listener.usage[0].cost_usd,
+    CHECK_THAT(w.listener.usage[0].cost_usd.value(),
                Catch::Matchers::WithinAbs((12 * 1.0 + 5 * 2.0) / 1e6, 1e-12));
 }

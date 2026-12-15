@@ -78,10 +78,8 @@ Quirks quirks_for_host(std::string_view host) {
         q.thinking = ThinkingFormat::openrouter;
         q.claude_cache_control = true;
         q.require_parameters = true;
-    } else if (host_is(host, "z.ai") || host_is(host, "bigmodel.cn")) {
-        q.thinking = ThinkingFormat::thinking_object;
-        q.replay_reasoning = true;
-    } else if (host_is(host, "deepseek.com")) {
+    } else if (host_is(host, "z.ai") || host_is(host, "bigmodel.cn") ||
+               host_is(host, "deepseek.com")) {
         q.thinking = ThinkingFormat::thinking_object;
         q.replay_reasoning = true;
     } else if (host_is(host, "moonshot.ai") || host_is(host, "moonshot.cn")) {

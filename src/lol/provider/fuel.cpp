@@ -326,7 +326,7 @@ std::optional<FuelReading> reading_from_rate_limit_headers(std::span<const net::
             continue;
         }
         const double fraction = std::clamp(*remaining / *limit, 0.0, 1.0);
-        if (scarcest && *scarcest->left_fraction <= fraction) {
+        if (scarcest && scarcest->left_fraction.value_or(1.0) <= fraction) {
             continue;
         }
         std::optional<SystemTime> reset{};
@@ -438,11 +438,14 @@ std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
                                                      SystemTime now) const {
     const std::scoped_lock lock(mutex_);
     const auto it = readings_.find(provider);
-    if (it == readings_.end() || !it->second.exhausted || !it->second.reset_at ||
-        *it->second.reset_at <= now) {
+    if (it == readings_.end() || !it->second.exhausted) {
         return std::nullopt;
     }
-    return it->second.reset_at;
+    const auto& reset = it->second.reset_at;
+    if (!reset || *reset <= now) {
+        return std::nullopt;
+    }
+    return reset;
 }
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
@@ -511,8 +514,10 @@ boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& 
     if (broken) {
         co_return std::unexpected(std::move(*broken));
     }
-    if (auto last = parser.finish(); last && *last) {
-        apply(**last);
+    if (auto last = parser.finish(); last) {
+        if (const auto& event = *last) {
+            apply(*event);
+        }
     }
     co_return std::expected<void, Error>{};
 }
