@@ -39,16 +39,18 @@ TEST_CASE("process: a zombie counts as dead", "[store]") {
 
 TEST_CASE("procs: orphans are records whose owner died while the child lives",
           "[store][concurrency]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
-    Child live_child([] {
+    const Child live_child([] {
         for (;;) {
             ::pause();
         }
         return 0;
     });
-    const ProcessId child{.pid = live_child.pid(), .start = start_time(live_child.pid()).value()};
+    const ProcessId child{.pid = live_child.pid(),
+                          .start = start_time(live_child.pid()).value_or(0)};
+    REQUIRE(child.start != 0);
     const ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1}; // above pid_max: never alive
 
     const auto mine = procs::record(db, self(), child.pid, child, "dev server", clock.at()).value();

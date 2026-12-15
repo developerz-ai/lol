@@ -35,8 +35,8 @@ TEST_CASE("heavy: slots = max(1, min(cores / 4, (RAM_GB - 4) / 8))", "[store]") 
 }
 
 TEST_CASE("heavy: a used ticket refuses a second take", "[store]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     auto ticket = heavy::Ticket::enqueue(db, req("bin/check"), 1, clock.at()).value();
     auto slot = ticket.try_take(clock.at()).value();
@@ -46,8 +46,8 @@ TEST_CASE("heavy: a used ticket refuses a second take", "[store]") {
 }
 
 TEST_CASE("heavy: FIFO, slot count respected, release on scope exit", "[store]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     auto first = heavy::Ticket::enqueue(db, req("a"), 1, clock.at()).value();
     auto second = heavy::Ticket::enqueue(db, req("b"), 1, clock.at()).value();
@@ -67,8 +67,8 @@ TEST_CASE("heavy: FIFO, slot count respected, release on scope exit", "[store]")
 }
 
 TEST_CASE("heavy: an abandoned ticket leaves the queue", "[store]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     {
         auto gone = heavy::Ticket::enqueue(db, req("a"), 1, clock.at()).value();
@@ -79,7 +79,7 @@ TEST_CASE("heavy: an abandoned ticket leaves the queue", "[store]") {
 }
 
 TEST_CASE("heavy: a killed holder's slot is freed by the next acquire", "[store][concurrency]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     std::array<int, 2> ready{};
     REQUIRE(::pipe(ready.data()) == 0);
@@ -110,7 +110,7 @@ TEST_CASE("heavy: a killed holder's slot is freed by the next acquire", "[store]
     ::close(ready[1]);
 
     auto db = Db::open(path).value();
-    FakeClock clock;
+    const FakeClock clock;
     auto ticket = heavy::Ticket::enqueue(db, req("mine"), 1, clock.at()).value();
     CHECK_FALSE(ticket.try_take(clock.at()).value()); // the live child holds the only slot
 
@@ -125,7 +125,7 @@ TEST_CASE("heavy: a killed holder's slot is freed by the next acquire", "[store]
 
 TEST_CASE("heavy: processes contending for 2 slots never run more than 2 at once",
           "[store][concurrency][slow]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     REQUIRE(Db::open(path));
     constexpr int kSlots = 2;
@@ -166,6 +166,7 @@ TEST_CASE("heavy: processes contending for 2 slots never run more than 2 at once
         return 0;
     };
     std::vector<std::unique_ptr<Child>> workers;
+    workers.reserve(kWorkers);
     for (int i = 0; i < kWorkers; ++i) {
         workers.push_back(std::make_unique<Child>(worker));
     }

@@ -90,7 +90,8 @@ Result<bool> stale(Db& db, std::string_view profile, TimePoint now) {
     if (!at) {
         return std::unexpected(at.error());
     }
-    return !*at || now - **at > std::chrono::hours(24);
+    const std::optional<TimePoint> when = *at;
+    return !when.has_value() || now - *when > std::chrono::hours(24);
 }
 
 } // namespace lol::store::catalog

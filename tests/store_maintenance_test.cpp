@@ -231,11 +231,11 @@ TEST_CASE("maintenance: worktrees removes merged or PR-closed clean ones, keeps 
         return "gh pr list --head " + branch +
                R"( --state all --json state,headRefOid --jq .[] | select(.state != "OPEN") | .headRefOid)";
     };
-    f.runner.gh[gh_query("lol/squashed")] =
-        Output{.exit_code = 0, .out = squashed_head + "\n", .err = ""};
-    f.runner.gh[gh_query("lol/unpushed")] =
-        Output{.exit_code = 0, .out = pushed_head + "\n", .err = ""};
-    f.runner.gh[gh_query("lol/open")] = Output{.exit_code = 0, .out = "", .err = ""};
+    f.runner.script(gh_query("lol/squashed"),
+                    Output{.exit_code = 0, .out = squashed_head + "\n", .err = ""});
+    f.runner.script(gh_query("lol/unpushed"),
+                    Output{.exit_code = 0, .out = pushed_head + "\n", .err = ""});
+    f.runner.script(gh_query("lol/open"), Output{.exit_code = 0, .out = "", .err = ""});
 
     const auto repo_files_before = tree_of(repo);
     auto done = f.maintenance.worktrees();

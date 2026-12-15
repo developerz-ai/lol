@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <utility>
@@ -7,7 +8,7 @@
 namespace lol::store {
 
 // Contracts § 13: every failure carries what happened and, when known, the command that fixes it.
-enum class Code {
+enum class Code : std::uint8_t {
     io,           // a file, dir or process outside SQLite failed
     sqlite,       // SQLite reported an error (message has its text)
     busy,         // another process held the write lock past busy_timeout
@@ -30,7 +31,8 @@ using Result = std::expected<T, Error>;
 
 [[nodiscard]] inline std::unexpected<Error>
 fail(Code code, std::string message, std::string fix = {}) {
-    return std::unexpected(Error{code, std::move(message), std::move(fix)});
+    return std::unexpected(
+        Error{.code = code, .message = std::move(message), .fix = std::move(fix)});
 }
 
 } // namespace lol::store

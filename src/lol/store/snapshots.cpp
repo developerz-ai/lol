@@ -89,7 +89,7 @@ Result<std::string> Snapshots::take(std::int64_t session_id) {
     if (!tree) {
         return std::unexpected(tree.error());
     }
-    const std::string tree_id = trimmed(tree->out);
+    std::string tree_id = trimmed(tree->out);
     const std::string ref = std::format("{}{}", kRefPrefix, session_id);
 
     std::vector<std::string> commit_args{"commit-tree", tree_id, "-m", "lol snapshot"};

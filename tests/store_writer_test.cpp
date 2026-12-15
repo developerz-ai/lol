@@ -15,7 +15,7 @@ using lol::store::test::Child;
 using lol::store::test::TempDir;
 
 TEST_CASE("writer: a failing job rolls back alone and its error reaches flush", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto writer = Writer::open(dir.path() / "lol.db").value();
     writer->post([](Db& db) { return kv::set(db, "before", "1"); });
     writer->post([](Db& db) -> Result<void> {
@@ -37,13 +37,13 @@ TEST_CASE("writer: a failing job rolls back alone and its error reaches flush", 
 }
 
 TEST_CASE("writer: an unopenable path is an error, not a thread", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     lol::store::test::write_file(dir.path() / "f", "x");
     CHECK_FALSE(Writer::open(dir.path() / "f" / "lol.db"));
 }
 
 TEST_CASE("writer: jobs posted together commit in one transaction", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     // A window long enough that all 100 posts land in the first batch; flush ends it early.
     auto writer = Writer::open(dir.path() / "lol.db", std::chrono::seconds(10)).value();
     for (int i = 0; i < 100; ++i) {
@@ -54,7 +54,7 @@ TEST_CASE("writer: jobs posted together commit in one transaction", "[store]") {
 }
 
 TEST_CASE("writer: the destructor commits what was posted", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     {
         auto writer = Writer::open(dir.path() / "lol.db", std::chrono::seconds(10)).value();
         writer->post([](Db& db) { return kv::set(db, "last", "words"); });
@@ -64,7 +64,7 @@ TEST_CASE("writer: the destructor commits what was posted", "[store]") {
 }
 
 TEST_CASE("writer: many threads posting at once lose nothing", "[store][concurrency]") {
-    TempDir dir;
+    const TempDir dir;
     auto writer = Writer::open(dir.path() / "lol.db", std::chrono::milliseconds(5)).value();
     const auto session =
         std::make_shared<std::int64_t>(0); // created through the writer like everything else
@@ -81,6 +81,7 @@ TEST_CASE("writer: many threads posting at once lose nothing", "[store][concurre
     constexpr int kEach = 200;
     {
         std::vector<std::jthread> threads;
+        threads.reserve(kThreads);
         for (int t = 0; t < kThreads; ++t) {
             threads.emplace_back([&writer, session, t] {
                 for (int i = 0; i < kEach; ++i) {
@@ -109,7 +110,7 @@ TEST_CASE("writer: many threads posting at once lose nothing", "[store][concurre
 
 TEST_CASE("two processes writing the same DB at once: no lost rows, no busy errors",
           "[store][concurrency][slow]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     std::int64_t session = 0;
     {

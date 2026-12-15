@@ -15,7 +15,7 @@ using lol::store::test::TempDir;
 
 namespace {
 
-NewSession in_repo(std::string repo, std::optional<std::int64_t> parent = std::nullopt) {
+NewSession in_repo(const std::string& repo, std::optional<std::int64_t> parent = std::nullopt) {
     return NewSession{.parent_id = parent,
                       .cwd = repo + "/src",
                       .repo_root = repo,
@@ -122,8 +122,7 @@ TEST_CASE("retention: 6 sessions in one repo leave the latest 4, usage totals un
     CHECK(totals[0].tokens.in == 6 * 110);
     CHECK(totals[0].tokens.out == 6 * 55);
     CHECK(totals[0].tokens.cached == 6 * 27);
-    REQUIRE(totals[0].cost_usd);
-    CHECK(*totals[0].cost_usd == 3.0);
+    CHECK(totals[0].cost_usd == 3.0);
 
     // Children, messages and usage of pruned sessions are gone with them (cascade).
     SQLite::Statement orphans(f.db.raw(),

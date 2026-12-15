@@ -60,8 +60,8 @@ private:
 // maintenance tests never reach the network. Unscripted gh calls fail like a missing binary.
 class FakeGhRunner final : public Runner {
 public:
-    std::map<std::string, Output> gh;
-    std::vector<std::string> calls;
+    // Scripts the answer to one gh invocation, keyed by its argv joined with spaces.
+    void script(const std::string& command, Output output) { gh_[command] = std::move(output); }
 
     [[nodiscard]] Result<Output> run(const std::vector<std::string>& argv,
                                      const std::filesystem::path& cwd) override {
@@ -69,9 +69,8 @@ public:
         for (const std::string& a : argv) {
             joined += joined.empty() ? a : " " + a;
         }
-        calls.push_back(joined);
         if (!argv.empty() && argv.front() == "gh") {
-            if (const auto it = gh.find(joined); it != gh.end()) {
+            if (const auto it = gh_.find(joined); it != gh_.end()) {
                 return it->second;
             }
             return fail(Code::io, "cannot run gh: No such file or directory");
@@ -80,6 +79,7 @@ public:
     }
 
 private:
+    std::map<std::string, Output> gh_;
     SystemRunner real_;
 };
 
@@ -87,43 +87,48 @@ private:
 // test already waited for it. The child never returns into Catch2: it _exits with body's code.
 class Child {
 public:
-    explicit Child(const std::function<int()>& body) {
-        pid_ = ::fork();
+    explicit Child(const std::function<int()>& body) : pid_(::fork()) {
         if (pid_ == 0) {
             ::_exit(body());
         }
     }
+}
 
-    Child(const Child&) = delete;
-    Child& operator=(const Child&) = delete;
-    Child(Child&&) = delete;
-    Child& operator=(Child&&) = delete;
+Child(const Child&) = delete;
 
-    ~Child() {
-        if (pid_ > 0) {
-            ::kill(pid_, SIGKILL);
-            wait();
+Child& operator=(const Child&) = delete;
+Child(Child&&) = delete;
+Child& operator=(Child&&) = delete;
+
+~Child() {
+    if (pid_ > 0) {
+        ::kill(pid_, SIGKILL);
+        wait();
+    }
+}
+
+[[nodiscard]] pid_t pid() const {
+    return pid_;
+}
+
+// Waits for exit; returns the exit code, or 128 + signal.
+int wait() {
+    int status = 0;
+    while (::waitpid(pid_, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
         }
     }
+    pid_ = -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
 
-    [[nodiscard]] pid_t pid() const { return pid_; }
-
-    // Waits for exit; returns the exit code, or 128 + signal.
-    int wait() {
-        int status = 0;
-        while (::waitpid(pid_, &status, 0) < 0) {
-            if (errno != EINTR) {
-                return -1;
-            }
-        }
-        pid_ = -1;
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    }
-
-    void kill(int sig) const { ::kill(pid_, sig); }
+void kill(int sig) const {
+    ::kill(pid_, sig);
+}
 
 private:
-    pid_t pid_ = -1;
+pid_t pid_;
 };
 
 // Sets a file's mtime (lstat-visible) without following symlinks.

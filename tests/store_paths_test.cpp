@@ -10,7 +10,7 @@ using namespace lol::store;
 using lol::store::test::TempDir;
 
 TEST_CASE("runner: a missing binary is an error, a non-zero exit is an output", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     SystemRunner runner;
     auto missing = runner.run({"lol-no-such-binary-x"}, dir.path());
     REQUIRE_FALSE(missing);
@@ -29,7 +29,7 @@ TEST_CASE("runner: a missing binary is an error, a non-zero exit is an output", 
 }
 
 TEST_CASE("runner: runs in cwd, stdin is /dev/null, git never prompts", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     SystemRunner runner;
     CHECK(runner.run({"pwd"}, dir.path()).value().out == dir.path().string() + "\n");
     CHECK(runner.run({"cat"}, dir.path()).value().out.empty());
@@ -44,7 +44,7 @@ TEST_CASE("runner: runs in cwd, stdin is /dev/null, git never prompts", "[store]
 }
 
 TEST_CASE("paths: layout under home, scratch in tmp/lol only when the repo has tmp/", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     const Paths paths = Paths::under("/h");
     CHECK(paths.db() == "/h/.lol/lol.db");
     CHECK(paths.locks() == "/h/.lol/locks");

@@ -7,7 +7,7 @@
 #include <string_view>
 #include <utility>
 
-namespace SQLite {
+namespace SQLite { // NOLINT(readability-identifier-naming): SQLiteCpp's namespace
 class Database;
 class Statement;
 } // namespace SQLite

@@ -25,8 +25,8 @@ std::int64_t new_session(Db& db, TimePoint now) {
 } // namespace
 
 TEST_CASE("stream: a finished message refuses more writes", "[store]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     auto msg =
         StreamingMessage::begin(db, new_session(db, clock.at()), "assistant", "m", clock.now())
@@ -37,15 +37,15 @@ TEST_CASE("stream: a finished message refuses more writes", "[store]") {
 }
 
 TEST_CASE("stream: begin on a missing session fails", "[store]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     CHECK(StreamingMessage::begin(db, 7, "assistant", "m", clock.now()).error().code ==
           Code::not_found);
 }
 
 TEST_CASE("stream: the row is checkpointed every 2 s and rendered only then", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     const auto session = new_session(db, clock.at());
@@ -60,7 +60,7 @@ TEST_CASE("stream: the row is checkpointed every 2 s and rendered only then", "[
     for (int i = 0; i < 39; ++i) { // 39 deltas, 50 ms apart: 1.95 s, no checkpoint yet
         text += 'x';
         clock.advance(std::chrono::milliseconds(50));
-        CHECK_FALSE(msg.tick(render).value());
+        CHECK(msg.tick(render) == Result<bool>(false));
     }
     CHECK(renders == 0);
     CHECK(messages::list(db, session).value().at(0).content_json == "null");
@@ -83,7 +83,7 @@ TEST_CASE("stream: the row is checkpointed every 2 s and rendered only then", "[
 // the session from the DB and has lost at most 2 s of the partial message.
 TEST_CASE("crash: kill -9 mid-stream loses at most 2 s, the session resumes",
           "[store][concurrency][slow]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     std::int64_t session = 0;
     {

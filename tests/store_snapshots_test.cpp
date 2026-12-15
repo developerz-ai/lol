@@ -13,7 +13,7 @@ using lol::store::test::TempDir;
 using lol::store::test::write_file;
 
 TEST_CASE("snapshots: a work tree that does not exist is an error", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     SystemRunner runner;
     auto snaps =
         Snapshots::for_repo(runner, lol::store::test::paths_of(dir), dir.path() / "missing");
@@ -24,7 +24,7 @@ TEST_CASE("snapshots: a work tree that does not exist is an error", "[store]") {
 TEST_CASE("snapshots: undo restores edits and deletions, removes created files, never touches "
           "the repo's .git",
           "[store]") {
-    TempDir dir;
+    const TempDir dir;
     SystemRunner runner;
     const auto repo = make_repo(dir.path() / "repo");
     write_file(repo / ".gitignore", "ignored.log\n");
@@ -59,7 +59,7 @@ TEST_CASE("snapshots: undo restores edits and deletions, removes created files, 
 
 TEST_CASE("snapshots: trees survive gc while their session lives, go when it is dropped",
           "[store]") {
-    TempDir dir;
+    const TempDir dir;
     SystemRunner runner;
     const auto repo = make_repo(dir.path() / "repo");
     auto snaps = Snapshots::for_repo(runner, lol::store::test::paths_of(dir), repo);

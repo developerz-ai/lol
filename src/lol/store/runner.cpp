@@ -13,7 +13,9 @@
 #include <string_view>
 #include <utility>
 
-extern char** environ; // NOLINT(readability-redundant-declaration): POSIX, not in a header
+// POSIX declares it in no header; the process environment is global by definition.
+extern char**
+    environ; // NOLINT(readability-redundant-declaration,cppcoreguidelines-avoid-non-const-global-variables)
 
 namespace lol::store {
 

@@ -11,7 +11,7 @@ using lol::store::test::Child;
 using lol::store::test::TempDir;
 
 TEST_CASE("a DB from a newer lol is refused, not migrated down", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     {
         SQLite::Database raw(path.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
@@ -24,7 +24,7 @@ TEST_CASE("a DB from a newer lol is refused, not migrated down", "[store]") {
 }
 
 TEST_CASE("a file that is not a database is reported as damaged with a fix", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     lol::store::test::write_file(path, std::string(4096, 'x'));
     auto db = Db::open(path);
@@ -34,7 +34,7 @@ TEST_CASE("a file that is not a database is reported as damaged with a fix", "[s
 }
 
 TEST_CASE("open creates the dir, enables WAL and migrates to the latest version", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "nested" / ".lol" / "lol.db";
     auto db = Db::open(path);
     REQUIRE(db);
@@ -46,7 +46,7 @@ TEST_CASE("open creates the dir, enables WAL and migrates to the latest version"
 }
 
 TEST_CASE("reopening an up-to-date DB keeps its data", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     {
         auto db = Db::open(path);
@@ -59,7 +59,7 @@ TEST_CASE("reopening an up-to-date DB keeps its data", "[store]") {
 }
 
 TEST_CASE("a transaction rolls back unless committed", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     {
@@ -79,7 +79,7 @@ TEST_CASE("a transaction rolls back unless committed", "[store]") {
 }
 
 TEST_CASE("a nested transaction is a savepoint: its rollback keeps the outer work", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     auto outer = Txn::begin(*db);
@@ -96,7 +96,7 @@ TEST_CASE("a nested transaction is a savepoint: its rollback keeps the outer wor
 }
 
 TEST_CASE("a SQL error comes back as an Error, never an exception", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     auto bad = db->exec("SELECT * FROM no_such_table");
@@ -106,7 +106,7 @@ TEST_CASE("a SQL error comes back as an Error, never an exception", "[store]") {
 
 TEST_CASE("two processes opening a fresh DB at once both migrate it safely",
           "[store][concurrency]") {
-    TempDir dir;
+    const TempDir dir;
     const auto path = dir.path() / "lol.db";
     auto opener = [&] {
         for (int i = 0; i < 20; ++i) {

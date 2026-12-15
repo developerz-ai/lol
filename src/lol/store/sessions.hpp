@@ -17,8 +17,12 @@ namespace lol::store {
 // repo). Subagent sessions hang off their parent and go with it.
 inline constexpr int kSessionsKept = 4;
 
+// Defaults are spelled out so designated initializers may omit fields under GCC's
+// -Wmissing-field-initializers.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct NewSession {
-    std::optional<std::int64_t> parent_id = {}; // set for a subagent's session
+    std::optional<std::int64_t> parent_id = {};
+    // NOLINTEND(readability-redundant-member-init) // set for a subagent's session
     std::string cwd = {};
     std::string repo_root = {}; // empty outside a repo
     std::string branch = {};
@@ -51,8 +55,10 @@ struct Created {
     std::vector<std::int64_t> pruned; // sessions deleted by retention (their snapshots go too)
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct NewMessage {
-    std::string role = {};         // system | user | assistant | tool
+    std::string role = {};
+    // NOLINTEND(readability-redundant-member-init)         // system | user | assistant | tool
     std::string content_json = {}; // the contracts § 1 Message as JSON; opaque to the store
     std::string model = {};
     Tokens tokens = {};

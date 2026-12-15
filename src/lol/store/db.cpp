@@ -23,14 +23,15 @@ Error from_sqlite(const SQLite::Exception& e) {
     switch (e.getErrorCode()) {
     case SQLITE_BUSY:
     case SQLITE_LOCKED:
-        return Error{Code::busy, std::format("lol.db is busy: {}", e.what()), {}};
+        return Error{
+            .code = Code::busy, .message = std::format("lol.db is busy: {}", e.what()), .fix = {}};
     case SQLITE_CORRUPT:
     case SQLITE_NOTADB:
-        return Error{Code::corrupt,
-                     std::format("lol.db is damaged: {}", e.what()),
-                     "mv ~/.lol/lol.db ~/.lol/lol.db.broken (lol starts a fresh one)"};
+        return Error{.code = Code::corrupt,
+                     .message = std::format("lol.db is damaged: {}", e.what()),
+                     .fix = "mv ~/.lol/lol.db ~/.lol/lol.db.broken (lol starts a fresh one)"};
     default:
-        return Error{Code::sqlite, e.what(), {}};
+        return Error{.code = Code::sqlite, .message = e.what(), .fix = {}};
     }
 }
 
@@ -179,11 +180,11 @@ Result<Txn> Txn::begin(Db& db) {
         SQLite::Database& raw = db.raw();
         if (sqlite3_get_autocommit(raw.getHandle()) != 0) {
             raw.exec("BEGIN IMMEDIATE");
-            return Txn(db, {});
+            return {db, {}};
         }
         std::string name = std::format("lol_sp{}", ++db.impl_->savepoints);
         raw.exec(std::format("SAVEPOINT {}", name));
-        return Txn(db, std::move(name));
+        return {db, std::move(name)};
     });
 }
 

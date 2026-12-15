@@ -12,7 +12,7 @@ using lol::store::test::Child;
 using lol::store::test::TempDir;
 
 TEST_CASE("session lock: a second taker is refused with the holder's pid", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto first = SessionLock::acquire(dir.path() / "locks", 1);
     REQUIRE(first);
     auto second = SessionLock::acquire(dir.path() / "locks", 1);
@@ -23,7 +23,7 @@ TEST_CASE("session lock: a second taker is refused with the holder's pid", "[sto
 }
 
 TEST_CASE("session lock: an unwritable locks dir is an io error", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     lol::store::test::write_file(dir.path() / "locks", "a file, not a dir");
     auto lock = SessionLock::acquire(dir.path() / "locks", 1);
     REQUIRE_FALSE(lock);
@@ -31,7 +31,7 @@ TEST_CASE("session lock: an unwritable locks dir is an io error", "[store]") {
 }
 
 TEST_CASE("session lock: release removes the file and frees the session", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     std::filesystem::path file;
     {
         auto lock = SessionLock::acquire(dir.path() / "locks", 3).value();

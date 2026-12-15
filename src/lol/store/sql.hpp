@@ -38,7 +38,7 @@ template <typename F>
     } catch (const SQLite::Exception& e) {
         return Out{std::unexpected(from_sqlite(e))};
     } catch (const std::exception& e) {
-        return Out{std::unexpected(Error{Code::io, e.what(), {}})};
+        return Out{std::unexpected(Error{.code = Code::io, .message = e.what(), .fix = {}})};
     }
 }
 

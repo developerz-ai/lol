@@ -110,15 +110,16 @@ Result<bool> Maintenance::claim() {
         return std::unexpected(stamp.error());
     }
     const TimePoint now = now_();
-    if (*stamp) {
+    const std::optional<std::string>& previous = *stamp;
+    if (previous.has_value()) {
         std::int64_t at = 0;
-        const std::string& text = **stamp;
+        const std::string& text = *previous;
         const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), at);
         if (ec == std::errc{} && now - from_ms(at) < kEvery) {
             return false;
         }
     }
-    return kv::replace_if(*db_, kStampKey, *stamp, std::to_string(to_ms(now)));
+    return kv::replace_if(*db_, kStampKey, previous, std::to_string(to_ms(now)));
 }
 
 std::vector<JobResult> Maintenance::run() {

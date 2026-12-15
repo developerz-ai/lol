@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <format>
+#include <tuple>
 #include <utility>
 
 namespace lol::store::heavy {
@@ -77,11 +78,11 @@ Slot::~Slot() {
     }
     // If this delete fails (the DB is locked past busy_timeout), the row names this pid and the
     // next sweep after exit frees it: the ledger stays correct, only later.
-    static_cast<void>(guard([&] {
+    std::ignore = guard([&] {
         auto q = db_->stmt("DELETE FROM heavy_slots WHERE id = ?");
         q->bind(1, id_);
         q->exec();
-    }));
+    });
 }
 
 Ticket::Ticket(Db& db, std::int64_t id, int slots, Request request)
@@ -100,11 +101,11 @@ Ticket::~Ticket() {
         return;
     }
     // Same backstop as Slot: a row left behind names a dead pid once this process exits.
-    static_cast<void>(guard([&] {
+    std::ignore = guard([&] {
         auto q = db_->stmt("DELETE FROM heavy_queue WHERE id = ?");
         q->bind(1, id_);
         q->exec();
-    }));
+    });
 }
 
 Result<Ticket> Ticket::enqueue(Db& db, const Request& request, int slots, TimePoint now) {
@@ -173,11 +174,12 @@ Result<std::optional<Slot>> Ticket::try_take(TimePoint now) {
     if (auto committed = txn->commit(); !committed) {
         return std::unexpected(committed.error());
     }
-    if (!*taken) {
+    const std::optional<std::int64_t> slot_id = *taken;
+    if (!slot_id.has_value()) {
         return std::nullopt;
     }
     id_ = 0;
-    return Slot(*db_, **taken);
+    return Slot(*db_, *slot_id);
 }
 
 Result<int> Ticket::ahead() {

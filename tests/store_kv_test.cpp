@@ -10,7 +10,7 @@ using lol::store::test::FakeClock;
 using lol::store::test::TempDir;
 
 TEST_CASE("kv: a missing key is nullopt, not an error", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     auto missing = kv::get(*db, "default_model");
@@ -19,7 +19,7 @@ TEST_CASE("kv: a missing key is nullopt, not an error", "[store]") {
 }
 
 TEST_CASE("kv: set overwrites, erase removes", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     REQUIRE(kv::set(*db, "default_model", "a"));
@@ -30,7 +30,7 @@ TEST_CASE("kv: set overwrites, erase removes", "[store]") {
 }
 
 TEST_CASE("kv: replace_if swaps only when the value is still the expected one", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     CHECK(kv::replace_if(*db, "stamp", std::nullopt, "1").value());
@@ -41,8 +41,8 @@ TEST_CASE("kv: replace_if swaps only when the value is still the expected one", 
 }
 
 TEST_CASE("catalog: an unknown profile is stale and empty", "[store]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     CHECK(catalog::stale(*db, "work", clock.at()).value());
@@ -51,8 +51,8 @@ TEST_CASE("catalog: an unknown profile is stale and empty", "[store]") {
 }
 
 TEST_CASE("catalog: put replaces the profile's list and keeps unknown prices unknown", "[store]") {
-    TempDir dir;
-    FakeClock clock;
+    const TempDir dir;
+    const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
     REQUIRE(catalog::put(
@@ -81,7 +81,7 @@ TEST_CASE("catalog: put replaces the profile's list and keeps unknown prices unk
 }
 
 TEST_CASE("catalog: a list goes stale after 24 h", "[store]") {
-    TempDir dir;
+    const TempDir dir;
     FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db");
     REQUIRE(db);
