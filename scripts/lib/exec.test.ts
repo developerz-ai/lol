@@ -51,6 +51,20 @@ describe('run', () => {
     expect(result.ms).toBeLessThan(3000);
   });
 
+  test('an already-cancelled run starts nothing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lol-exec-'));
+    try {
+      const marker = join(dir, 'ran');
+      const controller = new AbortController();
+      controller.abort();
+      const result = await run(['sh', '-c', `touch ${marker}`], { signal: controller.signal });
+      expect(result.code).toBe(130);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('a log that cannot be opened fails before anything is started', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lol-exec-'));
     try {

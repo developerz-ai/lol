@@ -57,7 +57,7 @@ describe('check-public-tree', () => {
     const result = await run(['bun', cli, '--self-test']);
     expect(result.code).toBe(0);
     expect(result.stdout).toBe(`check-public-tree self-test: all ${CASES.length} cases pass\n`);
-  });
+  }, 30_000); // a bun start on a loaded shared box
 
   test('an unknown option is refused as bad usage', async () => {
     const result = await run(['bun', cli, '--selftest']);

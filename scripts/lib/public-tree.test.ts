@@ -46,6 +46,11 @@ describe('scanTree findings', () => {
     expect(rules(`see api.${domain}.ai.attacker`)).toEqual([RULES.host]);
   });
 
+  test('a project key with - or _ in its body is a token', () => {
+    const body = `${'A'.repeat(10)}-${'b'.repeat(10)}_${'C'.repeat(12)}`;
+    expect(rules(`key = sk-${'proj'}-${body}`)).toEqual([RULES.token]);
+  });
+
   test('an agent scratch path is flagged; a plain tmp path is not', () => {
     expect(rules('in /tmp/claude-' + '1001/s/x')).toEqual([RULES.scratch]);
     expect(rules('in /tmp/claude-x/s and /tmp/lol/')).toEqual([]);

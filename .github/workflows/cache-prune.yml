@@ -1,0 +1,38 @@
+name: cache-prune
+
+# Each CI run saves a ccache entry per leg; only the newest of a lineage (leg, deps, PR or branch)
+# is ever restored, so the older ones are deleted before they evict main's under the 10 GB quota.
+# Its own workflow on workflow_run: GitHub runs it from the default branch's definition, so a PR
+# cannot change what runs with the cache-write token. It never checks out or runs any code.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true # housekeeping, never a verdict
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT == pull_request ]]; then
+            [[ -n $PR ]] || exit 0 # a fork's PR: GitHub lists none, nothing of ours to prune
+            ref="refs/pull/$PR/merge"
+          else
+            ref="refs/heads/$BRANCH"
+          fi
+          gh cache list -R "$REPO" --ref "$ref" --key ccache- --limit 100 --json key,createdAt --jq '
+              map(. + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))}) | group_by(.lineage)[]
+              | sort_by(.createdAt) | reverse | .[1:][] | .key' |
+            while read -r key; do gh cache delete -R "$REPO" "$key"; done

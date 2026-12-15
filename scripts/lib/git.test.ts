@@ -10,17 +10,28 @@ describe('parseWorktrees', () => {
   test('branches and detached heads', () => {
     const porcelain = [
       'worktree /r',
-      'HEAD abc',
+      'HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       'branch refs/heads/main',
       '',
       'worktree /r/.claude/worktrees/x',
-      'HEAD def',
+      'HEAD dddddddddddddddddddddddddddddddddddddddd',
       'detached',
+      'prunable gitdir file points to non-existent location',
       '',
     ].join('\n');
     expect(parseWorktrees(porcelain)).toEqual([
-      { path: '/r', branch: 'main' },
-      { path: '/r/.claude/worktrees/x', branch: undefined },
+      {
+        path: '/r',
+        branch: 'main',
+        head: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        prunable: false,
+      },
+      {
+        path: '/r/.claude/worktrees/x',
+        branch: undefined,
+        head: 'dddddddddddddddddddddddddddddddddddddddd',
+        prunable: true,
+      },
     ]);
   });
 });

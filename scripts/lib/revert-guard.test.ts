@@ -3,30 +3,40 @@ import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from './exec';
-import { guard, parseBlame, parseRemovals, revertOk } from './revert-guard';
+import { guard, parseBlame, parseNumstat, parseRemovals, revertOk } from './revert-guard';
 
 describe('parsers', () => {
-  test('parseRemovals: the old-side ranges per file; pure additions and new files lose nothing', () => {
+  test('parseRemovals: old-side ranges from hunk headers only; a removed "-- " line is content', () => {
     const diff = [
-      'diff --git a/a.txt b/a.txt',
-      '--- a/a.txt',
-      '+++ b/a.txt',
+      'diff --git a/q.sql b/q.sql',
+      '--- a/q.sql',
+      '+++ b/q.sql',
       '@@ -3 +2,0 @@',
+      '--- a comment',
       '@@ -7,2 +6,3 @@',
+      '-x',
       '@@ -9,0 +11,2 @@',
-      'diff --git a/n.txt b/n.txt',
-      '--- /dev/null',
-      '+++ b/n.txt',
-      '@@ -0,0 +1 @@',
     ].join('\n');
-    expect([...parseRemovals(diff)]).toEqual([
-      [
-        'a.txt',
-        [
-          [3, 1],
-          [7, 2],
-        ],
-      ],
+    expect(parseRemovals(diff)).toEqual([
+      [3, 1],
+      [7, 2],
+    ]);
+  });
+
+  test('parseNumstat: exact paths (tabs included), renames as old and new, additions skipped', () => {
+    const z = [
+      '1\t2\ta\tb.txt',
+      '3\t0\tnew.txt',
+      '0\t1\t',
+      'old.md',
+      'new.md',
+      '-\t-\tlogo.png',
+      '',
+    ].join('\0');
+    expect(parseNumstat(z)).toEqual([
+      ['a\tb.txt', 'a\tb.txt'],
+      ['old.md', 'new.md'],
+      ['logo.png', 'logo.png'],
     ]);
   });
 
@@ -46,6 +56,8 @@ describe('parsers', () => {
       'drops the old banner on purpose',
     );
     expect(revertOk('revert-ok:\n')).toBeUndefined();
+    // A blank marker never takes the next line as its reason.
+    expect(revertOk('revert-ok:\nordinary prose\n')).toBeUndefined();
     expect(revertOk('no override here')).toBeUndefined();
   });
 });
@@ -90,6 +102,15 @@ beforeAll(async () => {
   write('a.txt', 'one\ntwo\nthree\n');
   unlinkSync(join(scratch, 'b.txt'));
   await commit('feat: files from my old checkout');
+  // moved: forked before the bump, renames a.txt after merging main: main's lines move intact.
+  await git('switch', '-q', '-c', 'moved', 'fork-point');
+  await git('merge', '-q', '--no-edit', 'main');
+  await git('mv', 'a.txt', 'renamed.txt');
+  await commit('refactor: rename a');
+  // conflict: deletes b.txt's line differently from main: merge-tree conflicts.
+  await git('switch', '-q', '-c', 'conflict', 'fork-point');
+  write('a.txt', 'one\ntwo\nmy own third line\nthree\n');
+  await commit('feat: clash');
   // own: a branch from main's tip that deletes a line it saw: an ordinary change.
   await git('switch', '-q', '-c', 'own', 'main');
   write('a.txt', 'one\nthree\n');
@@ -110,6 +131,17 @@ describe('guard', () => {
   test("a stale branch that leaves main's lines alone, or one deleting what it saw, passes", async () => {
     expect(await guard(run, scratch, { main: 'main', head: 'clean' })).toEqual([]);
     expect(await guard(run, scratch, { main: 'main', head: 'own' })).toEqual([]);
+  }, 30_000);
+
+  test("a rename carrying main's lines loses nothing", async () => {
+    expect(await guard(run, scratch, { main: 'main', head: 'moved' })).toEqual([]);
+  }, 30_000);
+
+  test('a conflicted merge is never graded from its provisional tree', async () => {
+    const error = await guard(run, scratch, { main: 'main', head: 'conflict' }).catch(
+      (e: unknown) => e,
+    );
+    expect((error as Error).message).toContain('conflicts with main');
   }, 30_000);
 
   test('CI form: an explicit merged commit is compared with main', async () => {

@@ -6,24 +6,45 @@
 import type { Runner } from './exec';
 import { ScriptExit } from './exit';
 
-/** The old-side line ranges each file loses, from `git diff -U0`: [first line, count]. */
-export function parseRemovals(diff: string): Map<string, [number, number][]> {
-  const removals = new Map<string, [number, number][]>();
-  let file: string | undefined;
+/**
+ * The old-side line ranges one file's `git diff -U0` loses: [first line, count]. Only hunk headers
+ * count, and only after the first one: a removed line starting `-- ` is content, not a header.
+ */
+export function parseRemovals(diff: string): [number, number][] {
+  const ranges: [number, number][] = [];
   for (const line of diff.split('\n')) {
-    if (line.startsWith('--- ')) {
-      file = line === '--- /dev/null' ? undefined : line.slice(4).replace(/^a\//, '');
-      continue;
-    }
-    const hunk = /^@@ -(\d+)(?:,(\d+))? \+/.exec(line);
-    if (hunk === null || file === undefined) continue;
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/.exec(line);
+    if (hunk === null) continue;
     const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
-    if (count === 0) continue;
-    const ranges = removals.get(file) ?? [];
-    ranges.push([Number(hunk[1]), count]);
-    removals.set(file, ranges);
+    if (count > 0) ranges.push([Number(hunk[1]), count]);
   }
-  return removals;
+  return ranges;
+}
+
+/**
+ * The changed files of `git diff --numstat -z -M`: [old path, new path] (equal unless renamed),
+ * exact bytes, for the ones that lose lines.
+ */
+export function parseNumstat(z: string): [string, string][] {
+  const out: [string, string][] = [];
+  const parts = z.split('\0');
+  for (let i = 0; i < parts.length; i += 1) {
+    const head = parts[i] ?? '';
+    if (head === '') continue;
+    // Only the first two tabs separate fields: a path may hold tabs of its own.
+    const m = /^([^\t]*)\t([^\t]*)\t([\s\S]*)$/.exec(head);
+    const deleted = m?.[2];
+    let from = m?.[3] ?? '';
+    let to = from;
+    if (from === '') {
+      // A rename: "added<TAB>deleted<TAB>" then the old and the new path as their own fields.
+      from = parts[i + 1] ?? '';
+      to = parts[i + 2] ?? '';
+      i += 2;
+    }
+    if (deleted !== '0') out.push([from, to]); // "-" (binary) counts as losing lines
+  }
+  return out;
 }
 
 /** The commit of each line in `git blame --porcelain` output, by final line number. */
@@ -38,7 +59,8 @@ export function parseBlame(porcelain: string): Map<number, string> {
 
 /** The reason in a `revert-ok: <reason>` line of the PR body, or undefined. */
 export function revertOk(body: string): string | undefined {
-  return /^\s*revert-ok:\s*(\S.*?)\s*$/im.exec(body)?.[1];
+  // The reason on the marker's own line: a blank marker never borrows the next line's prose.
+  return /^[ \t]*revert-ok:[ \t]*(\S[^\n]*?)[ \t]*$/im.exec(body)?.[1];
 }
 
 export interface Finding {
@@ -79,36 +101,39 @@ export async function guard(run: Runner, cwd: string, refs: GuardRefs): Promise<
     first === ''
       ? (await git(['merge-base', refs.main, refs.head])).trim()
       : (await git(['rev-parse', `${first}^1`])).trim();
-  // merge-tree prints the tree first, conflicts or not (exit 1 on a conflict: GitHub says that).
-  const merged =
-    refs.merged ??
-    (await git(['merge-tree', '--write-tree', refs.main, refs.head], [0, 1])).split('\n')[0] ??
-    '';
-  const diff = await git([
-    '-c',
-    'core.quotePath=false',
-    'diff',
-    '-U0',
-    '--no-renames',
-    '--no-color',
-    refs.main,
-    merged,
-  ]);
+  let merged = refs.merged;
+  if (merged === undefined) {
+    // A conflicted merge-tree result is provisional (it may keep main's side of a file the branch
+    // deleted): never graded. GitHub cannot merge it either.
+    const r = await run(['git', 'merge-tree', '--write-tree', refs.main, refs.head], { cwd });
+    if (r.code === 1)
+      throw new ScriptExit(
+        1,
+        `bin/revert-guard: ${refs.head} conflicts with ${refs.main}: rebase first`,
+      );
+    if (r.code !== 0)
+      throw new ScriptExit(1, `git merge-tree failed (${r.code}): ${r.stderr.trim()}`);
+    merged = r.stdout.split('\n')[0] ?? '';
+  }
+  // Renames detected (-M): a file moved with main's lines intact loses nothing.
+  const files = parseNumstat(await git(['diff', '--numstat', '-z', '-M', refs.main, merged]));
   const findings: Finding[] = [];
   const afterBase = new Map<string, boolean>();
   const subjects = new Map<string, string>();
-  for (const [file, ranges] of parseRemovals(diff)) {
-    for (const [first, count] of ranges) {
+  for (const [from, to] of files) {
+    const paths = from === to ? [from] : [from, to];
+    const diff = await git(['diff', '-U0', '-M', '--no-color', refs.main, merged, '--', ...paths]);
+    for (const [first, count] of parseRemovals(diff)) {
       const blame = parseBlame(
-        await git(['blame', '--porcelain', '-L', `${first},+${count}`, refs.main, '--', file]),
+        await git(['blame', '--porcelain', '-L', `${first},+${count}`, refs.main, '--', from]),
       );
       for (const [line, commit] of [...blame].sort((a, b) => a[0] - b[0])) {
         let after = afterBase.get(commit);
         if (after === undefined) {
           const r = await run(['git', 'merge-base', '--is-ancestor', commit, base], { cwd });
-          after = r.code === 1;
           if (r.code > 1)
             throw new ScriptExit(1, `git merge-base --is-ancestor failed: ${r.stderr.trim()}`);
+          after = r.code === 1;
           afterBase.set(commit, after);
         }
         if (!after) continue;
@@ -117,7 +142,7 @@ export async function guard(run: Runner, cwd: string, refs: GuardRefs): Promise<
           subject = (await git(['log', '-1', '--format=%s', commit])).trim();
           subjects.set(commit, subject);
         }
-        findings.push({ file, line, commit, subject });
+        findings.push({ file: from, line, commit, subject });
       }
     }
   }

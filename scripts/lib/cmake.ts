@@ -43,7 +43,9 @@ export async function configure(
   // Either half of the pair differing means another toolchain: CMake would keep the cached one.
   const differs = (lang: 'CXX' | 'C', want: string): boolean => {
     const have = cachedCompiler(root, preset, lang);
-    return have !== undefined && real(have) !== real(Bun.which(want) ?? want);
+    // Invocation paths, not their targets: ccache symlinks g++-14 and clang++-19 to one binary
+    // and picks the compiler by the name it was called with.
+    return have !== undefined && have !== (Bun.which(want) ?? want);
   };
   const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc));
   if (!always && !fresh && existsSync(join(root, 'build', preset, 'build.ninja'))) return;

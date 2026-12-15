@@ -17,7 +17,6 @@ const legs = parseLegs(workflow);
 const NOT_LEGS: Record<string, string> = {
   changes: 'path filter: decides whether the legs run',
   check: 'the one required check: aggregates the legs',
-  'ccache-prune': 'cache housekeeping, never a verdict',
 };
 
 /** Jobs that grade by running one bin/ script, exactly as `bin/ci <job>` runs it locally. */

@@ -204,12 +204,25 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
   if (!fresh)
     note(r, 'git fetch origin failed: nothing is judged merged or deleted on its evidence');
   const main = await git.commonRoot();
-  const missing = (
-    await run(['git', 'worktree', 'prune', '--dry-run'], { cwd: git.cwd })
-  ).stdout.trim();
-  if (missing !== '') {
-    fix(r, `worktrees whose directory is missing: git worktree prune\n${missing}`);
-    if (prune) await git.out(['worktree', 'prune']);
+  // Registrations whose directory is gone (git's own `prunable` mark in the listing).
+  const missing = (await git.worktrees()).filter((w) => w.prunable === true);
+  if (missing.length > 0) {
+    fix(
+      r,
+      `worktrees whose directory is missing: git worktree prune\n${missing.map((w) => `      ${w.path}`).join('\n')}`,
+    );
+    if (prune) {
+      // A registration may hold the only ref to a detached HEAD's commits: keep each such HEAD
+      // under refs/doctor/ before git forgets it.
+      for (const t of missing) {
+        if (t.head === undefined) continue;
+        if ((await git.out(['branch', '--all', '--contains', t.head])).trim() !== '') continue;
+        const ref = `refs/doctor/${t.path.split('/').at(-1) ?? 'worktree'}-${t.head.slice(0, 9)}`;
+        await git.out(['update-ref', ref, t.head]);
+        note(r, `kept ${t.head.slice(0, 9)} of missing ${t.path} as ${ref}`);
+      }
+      await git.out(['worktree', 'prune']);
+    }
   }
   // One query each: every PR's state and head by branch, and origin's branches.
   const prs = new Map<string, PrHead>();
@@ -277,8 +290,16 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
         : (await git.out(['rev-parse', `refs/heads/${branch}`])).trim();
     const onMain = fresh && (await git.ok(['merge-base', '--is-ancestor', tip, 'origin/main']));
     if (branch === undefined) {
-      // A detached HEAD with commits of its own is work in progress; one on origin/main is spent.
-      if (onMain) why = 'a detached HEAD already on origin/main';
+      // A detached worktree is never removed here: a commit made between this check and the
+      // removal would lose its only ref. Reported, for a human to remove.
+      if (onMain) {
+        stale += 1;
+        fix(
+          r,
+          `${rel} (${size}): a detached HEAD already on origin/main: git worktree remove ${rel}`,
+        );
+      } else ok(r, `${rel} (${size}) on a detached HEAD with its own commits: in flight`);
+      continue;
     } else if (
       pr !== undefined &&
       (pr.state === 'MERGED' || pr.state === 'CLOSED') &&
@@ -290,7 +311,7 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       why = `${branch} was pushed and is gone from origin`;
     else if (pushed && onMain) why = `${branch} is merged into origin/main`;
     if (why === undefined) {
-      ok(r, `${rel} (${size}) on ${branch ?? 'a detached HEAD with its own commits'}: in flight`);
+      ok(r, `${rel} (${size}) on ${branch}: in flight`);
       continue;
     }
     stale += 1;
@@ -307,10 +328,6 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       continue;
     }
     await git.out(['worktree', 'remove', tree.path]);
-    if (branch === undefined) {
-      note(r, `removed ${rel} (${why})`);
-      continue;
-    }
     // Only what is live decides: the exact head GitHub merged, or freshly fetched origin/main.
     const keptElsewhere = (pr?.state === 'MERGED' && tip === pr.head) || onMain;
     // Checked out in another worktree (at the same tip, even): that worktree owns it, keep it.

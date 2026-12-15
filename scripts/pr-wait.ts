@@ -38,10 +38,30 @@ verdict · 2 timed out while pending · 64 bad usage · 75 gh or bun is missing`
 const DZ_LOGIN = 'developerz-ai[bot]';
 const LISTEN_CAP_S = 300;
 
-/** pr.required_checks from .dz/maintainer/maintainer.yml (a YAML list of strings). */
+/**
+ * pr.required_checks from .dz/maintainer/maintainer.yml, parsed as YAML (block or flow list). A
+ * policy that does not parse, or whose list is not strings, is an error: never "nothing required".
+ */
 export function requiredChecks(yaml: string): string[] {
-  const block = /^\s*required_checks:\s*\n((?:\s+-\s.*\n?)+)/m.exec(yaml)?.[1] ?? '';
-  return [...block.matchAll(/^\s+-\s+"?([^"\n]+?)"?\s*$/gm)].map((m) => m[1] ?? '');
+  if (yaml.trim() === '') return [];
+  let doc: unknown;
+  try {
+    doc = Bun.YAML.parse(yaml);
+  } catch (error) {
+    throw new ScriptExit(
+      EXIT.red,
+      `bin/pr-wait: the review policy is not valid YAML: ${String(error)}`,
+    );
+  }
+  const pr = (doc as { pr?: { required_checks?: unknown } } | null)?.pr;
+  const list = pr?.required_checks;
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list) || !list.every((x) => typeof x === 'string'))
+    throw new ScriptExit(
+      EXIT.red,
+      'bin/pr-wait: pr.required_checks in the review policy is not a list of names',
+    );
+  return list as string[];
 }
 
 /**
@@ -61,6 +81,8 @@ export async function basePolicy(runner: Runner, root: string): Promise<string |
     { cwd: root },
   );
   if (r.code === 0) return r.stdout;
+  if (r.timedOut)
+    throw new ScriptExit(EXIT.timeout, 'bin/pr-wait: timed out reading the review policy');
   if (/HTTP 404/.test(r.stderr)) return undefined;
   throw new ScriptExit(EXIT.red, `bin/pr-wait: cannot read the review policy: ${r.stderr.trim()}`);
 }
@@ -206,7 +228,8 @@ async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): P
   if (status.verdict === 'green' && f.pr.state !== 'MERGED') {
     // Merge exactly the head that was verified: a later push makes this merge fail, not land.
     w(
-      `  merge: gh pr merge ${f.pr.number} --squash --delete-branch --match-head-commit ${f.pr.head}\n`,
+      // The URL, not the number: run from another checkout, a number could name another repo's PR.
+      `  merge: gh pr merge ${f.pr.url} --squash --delete-branch --match-head-commit ${f.pr.head}\n`,
     );
   }
 }
@@ -274,14 +297,19 @@ if (import.meta.main) {
       throw usage(`bin/pr-wait: bad --timeout ${timeout} (e.g. 90s, 30m, 1h)`);
     const root = join(import.meta.dir, '..');
     // The review policy comes from the trusted base branch, never from the checkout under review.
-    const policy = await basePolicy(run, root);
+    // The deadline starts now, and the policy read is bounded by it like every verdict read.
+    const started = Date.now();
+    const left = (): number => remaining(budget, started, Date.now());
+    const policy = await basePolicy(
+      (argv, o = {}) => run(argv, { ...o, timeoutMs: Math.max(1, left()) }),
+      root,
+    );
     const env = process.env['LOL_REQUIRED_CHECKS'];
     const required =
       env === undefined ? requiredChecks(policy ?? '') : env.split(',').filter((x) => x !== '');
-    const started = Date.now();
     return waitPr(
       {
-        gh: new Gh(run, root, () => remaining(budget, started, Date.now())),
+        gh: new Gh(run, root, left),
         logs: new Gh(run, root, () => 60_000),
         listen: ghListen,
         now: () => Date.now(),

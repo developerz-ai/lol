@@ -10,6 +10,10 @@ export interface Worktree {
   readonly path: string;
   /** undefined for a detached HEAD. */
   readonly branch: string | undefined;
+  /** The commit checked out (undefined for an unborn branch). */
+  readonly head?: string | undefined;
+  /** Its directory is gone: `git worktree prune` would drop the registration. */
+  readonly prunable?: boolean;
 }
 
 /** `git worktree list --porcelain`, parsed. */
@@ -19,7 +23,9 @@ export function parseWorktrees(porcelain: string): Worktree[] {
     const path = /^worktree (.+)$/m.exec(block)?.[1];
     if (path === undefined) continue;
     const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
-    trees.push({ path, branch });
+    const head = /^HEAD ([0-9a-f]{40})$/m.exec(block)?.[1];
+    const prunable = /^prunable\b/m.test(block);
+    trees.push({ path, branch, head, prunable });
   }
   return trees;
 }

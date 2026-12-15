@@ -30,8 +30,9 @@ Env:  LOL_INTEGRATE_BUILD  build command, run with bash in the worktree after ea
 Exit codes: 0 every target merged, built and passed · 1 a conflict, compile error or test
             failure · 75 git, gh (for the default list) or bun is missing`;
 
+// Configured on every build: a merged PR may change a preset's cache variables or CMake itself.
 const DEFAULT_BUILD =
-  '{ [[ -f build/debug/build.ninja ]] || cmake --preset debug --log-level=WARNING; } && cmake --build --preset debug -- -k 0';
+  'cmake --preset debug --log-level=WARNING && cmake --build --preset debug -- -k 0';
 
 const IDENTITY = {
   GIT_AUTHOR_NAME: 'bin-integrate',
@@ -163,6 +164,9 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
         report.push(`${label}: COMPILE ERROR once merged (backed out; log ${rel}/${slug}.log)`);
         for (const l of await digestFile(join(logs, `${slug}.log`))) report.push(`    ${l}`);
         await git.out(['reset', '--quiet', '--hard', before]);
+        // Anything the rejected merge generated outside the build dir goes too (ninja tracks the
+        // build dir's own outputs against the restored sources).
+        await git.out(['clean', '-ffdxq', '-e', '/build/']);
         failed = true;
         continue;
       }
@@ -192,15 +196,18 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
     o.write(failed ? 'bin/integrate: red\n' : 'bin/integrate: green\n');
     return failed ? EXIT.red : EXIT.ok;
   } finally {
-    // The worktree, its branch and its build go on every exit, red or green.
-    if (
-      (await o.run(['git', 'worktree', 'remove', '--force', tree], { cwd: o.root })).code !== 0 &&
-      existsSync(tree)
-    ) {
+    // The worktree, its branch and its build go on every exit, red or green, Ctrl-C included:
+    // these commands outlive the shutdown signal, each bounded, and a failure is reported.
+    const tidy = (argv: string[]) =>
+      o.run(argv, { cwd: o.root, survivesShutdown: true, timeoutMs: 120_000 });
+    const failed: string[] = [];
+    if ((await tidy(['git', 'worktree', 'remove', '--force', tree])).code !== 0 && existsSync(tree))
       rmSync(tree, { recursive: true, force: true });
-    }
-    await o.run(['git', 'worktree', 'prune'], { cwd: o.root });
-    await o.run(['git', 'branch', '-D', branch], { cwd: o.root });
+    if ((await tidy(['git', 'worktree', 'prune'])).code !== 0) failed.push('git worktree prune');
+    if ((await tidy(['git', 'branch', '-D', branch])).code !== 0)
+      failed.push(`git branch -D ${branch}`);
+    if (failed.length > 0)
+      o.write(`bin/integrate: cleanup incomplete, run: ${failed.join('; ')}\n`);
   }
 }
 

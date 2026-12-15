@@ -86,6 +86,14 @@ beforeAll(async () => {
   await git(detached, 'add', '-A');
   await git(detached, 'commit', '-qm', 'detached work');
 
+  // A detached worktree with its own commit whose directory vanished (an unmounted disk).
+  const vanished = join(repo, '.claude/worktrees/vanished');
+  await git(repo, 'worktree', 'add', '-q', '--detach', vanished, 'origin/main');
+  writeFileSync(join(vanished, 'v.txt'), 'v');
+  await git(vanished, 'add', '-A');
+  await git(vanished, 'commit', '-qm', 'vanished work');
+  rmSync(vanished, { recursive: true, force: true });
+
   const report1 = await doctor(withEnv, repo, false);
   first = report1.lines.join('\n');
   expect(report1.fixes).toBeGreaterThan(0);
@@ -150,6 +158,15 @@ describe('doctor --prune', () => {
       cwd: repo,
     });
     expect(refs.stdout).toContain('refs/remotes/origin/gone');
+  });
+
+  test("a missing worktree's unreferenced detached HEAD is kept under refs/doctor/ before the prune", async () => {
+    const refs = await run(['git', 'for-each-ref', '--format=%(refname)', 'refs/doctor/'], {
+      cwd: repo,
+    });
+    expect(refs.stdout).toContain('refs/doctor/vanished-');
+    expect(pruned).toContain('as refs/doctor/vanished-');
+    expect(fixes(first)).toContain('directory is missing');
   });
 
   test('a detached worktree with its own commit is kept', () => {

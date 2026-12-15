@@ -18,6 +18,8 @@ export interface RunOptions {
   /** Aborting kills the process group the same way; the result has code 130. A SIGINT or
    * SIGTERM to the script (exit.ts shutdown) does the same for every running command. */
   readonly signal?: AbortSignal;
+  /** Not stopped by the script's Ctrl-C/SIGTERM (exit.ts shutdown): for the cleanup that must run then. */
+  readonly survivesShutdown?: boolean;
   /** stdout and stderr, interleaved as they arrive, are written here instead of kept in memory. */
   readonly logFile?: string;
   /** With logFile: also stream the output to this process's stderr (CI, LOL_VERBOSE). */
@@ -85,6 +87,13 @@ export const run: Runner = async (argv, options = {}) => {
   if (Bun.which(command, { PATH: env['PATH'] ?? '' }) === null && !command.includes('/')) {
     return { code: 127, stdout: '', stderr: `${command}: not found\n`, timedOut: false, ms: 0 };
   }
+  const signals = [
+    ...(options.survivesShutdown === true ? [] : [shutdown.signal]),
+    ...(options.signal === undefined ? [] : [options.signal]),
+  ];
+  // Cancelled already: nothing is started, so nothing can touch a file.
+  if (signals.some((sig) => sig.aborted))
+    return { code: 130, stdout: '', stderr: 'cancelled before start\n', timedOut: false, ms: 0 };
   // The log opens before the spawn: a log that cannot be written never leaves a command running.
   let fd: number | undefined;
   if (options.logFile !== undefined) {
@@ -132,7 +141,6 @@ export const run: Runner = async (argv, options = {}) => {
     aborted = true;
     kill();
   };
-  const signals = [shutdown.signal, ...(options.signal === undefined ? [] : [options.signal])];
   for (const signal of signals) {
     if (signal.aborted) onAbort();
     signal.addEventListener('abort', onAbort);

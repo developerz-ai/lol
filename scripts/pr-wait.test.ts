@@ -163,7 +163,9 @@ describe('waitPr: green', () => {
   test('green prints the merge pinned to the verified head', async () => {
     const d = deps(world());
     expect(await waitPr(d.deps, 7, 60_000)).toBe(0);
-    expect(d.out.join('')).toContain(`--match-head-commit ${head}`);
+    expect(d.out.join('')).toContain(
+      `gh pr merge https://github.com/o/r/pull/7 --squash --delete-branch --match-head-commit ${head}`,
+    );
   });
 
   test('pending, then an event lands the green state: one listen, no poll', async () => {
@@ -255,4 +257,7 @@ test('requiredChecks reads the maintainer config list', () => {
     requiredChecks('pr:\n  required_checks:\n    - "check"\n    - lint\n  auto_merge: true\n'),
   ).toEqual(['check', 'lint']);
   expect(requiredChecks('pr:\n  auto_merge: true\n')).toEqual([]);
+  expect(requiredChecks('pr:\n  required_checks: [check, "lint"]\n')).toEqual(['check', 'lint']);
+  expect(() => requiredChecks('pr: [unclosed\n')).toThrow('not valid YAML');
+  expect(() => requiredChecks('pr:\n  required_checks: check\n')).toThrow('not a list');
 });

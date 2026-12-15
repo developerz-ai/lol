@@ -65,7 +65,7 @@ export const reservedHost = (host: string): boolean => reservedHostRe.test(host.
 const b = 'BEGIN';
 const keyRe = new RegExp(`-----${b} ([A-Z]+ )?PRIVATE KEY-----`);
 const tokenRe =
-  /(sk-ant-[A-Za-z0-9_-]{20,}|sk-(proj-)?[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})/;
+  /(sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{32,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})/;
 const vendoredPathRe = /(^|\/)(third_party|third-party|vendor|vendored)\//;
 const binaryPathRe =
   /\.(tar|tgz|tar\.gz|tar\.xz|tar\.bz2|zip|7z|a|so|so\.[0-9.]+|o|dylib|dll|lib|jar)$/;
