@@ -321,3 +321,9 @@ TEST_CASE("decision headers: short query credentials are dropped, header names i
     CHECK(kept[0].value == "3600");
     CHECK(kept[1].name == "Anthropic-RateLimit-Tokens-Reset");
 }
+
+TEST_CASE("decision headers: a credential inside a value drops the header",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://example.com/v1", .key = "1234567"};
+    CHECK(decision_headers({{"retry-after-ms", "1234567.0"}}, e).empty());
+}

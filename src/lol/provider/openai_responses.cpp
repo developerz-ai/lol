@@ -245,10 +245,17 @@ private:
 
     Call& start_call(const boost::json::object& item, EventSink& out) {
         std::string item_id{json::string_at(item, "id")};
-        by_item_.insert_or_assign(item_id, calls_.size());
+        if (!item_id.empty()) {
+            by_item_.insert_or_assign(item_id, calls_.size());
+        }
         calls_.push_back({std::move(item_id), std::string{json::string_at(item, "call_id")}});
         out.on_event(ToolCallStart{calls_.back().call_id, json::string_at(item, "name")});
         return calls_.back();
+    }
+
+    Call* find_by_call_id(std::string_view call_id) {
+        const auto it = std::ranges::find(calls_, call_id, &Call::call_id);
+        return it != calls_.end() ? &*it : nullptr;
     }
 
     Call* find(std::string_view item_id) {
@@ -278,7 +285,13 @@ private:
                 if (item == nullptr || json::string_at(*item, "type") != "function_call") {
                     continue;
                 }
-                auto* call = find(json::string_at(*item, "id"));
+                const auto id = json::string_at(*item, "id");
+                const auto call_id = json::string_at(*item, "call_id");
+                if (id.empty() && call_id.empty()) {
+                    detail::malformed("function call without an id", out);
+                    continue;
+                }
+                auto* call = !id.empty() ? find(id) : find_by_call_id(call_id);
                 const auto arguments = json::string_at(*item, "arguments");
                 if (call == nullptr) { // never announced: rebuilt from the terminal item
                     call = &start_call(*item, out);

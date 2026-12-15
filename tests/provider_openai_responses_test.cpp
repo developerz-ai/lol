@@ -372,3 +372,23 @@ TEST_CASE("responses decoder: a call only in the terminal output is rebuilt",
                                                  "tool_end:c",
                                                  "stop:tool_use"});
 }
+
+TEST_CASE("responses decoder: terminal calls without an item id match by call_id",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event("",
+                      R"({"type":"response.completed","response":{"output":[)"
+                      R"({"type":"function_call","call_id":"a","name":"glob","arguments":"{}"},)"
+                      R"({"type":"function_call","call_id":"b","name":"glob","arguments":"{}"},)"
+                      R"({"type":"function_call","name":"glob","arguments":"{}"}]}})",
+                      sink);
+    CHECK(sink.lines == std::vector<std::string>{"tool_start:a:glob",
+                                                 "tool_args:a:{}",
+                                                 "tool_end:a",
+                                                 "tool_start:b:glob",
+                                                 "tool_args:b:{}",
+                                                 "tool_end:b",
+                                                 "error:0",
+                                                 "stop:tool_use"});
+}

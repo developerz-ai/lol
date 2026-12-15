@@ -360,9 +360,11 @@ std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
         const bool leaks = std::ranges::any_of(secrets, [&](const std::string& s) {
             return s.size() >= kTokenLike && h.value.find(s) != std::string::npos;
         });
-        // A credential (the key, userinfo, a credential-named query value) at any length; a
-        // short value under another name ("tenant=3600") may equal a real delay.
-        const bool echoes_key = std::ranges::contains(credentials, h.value);
+        // A credential (the key, userinfo, a credential-named query value) anywhere in the value,
+        // at any length; a short value under another name ("tenant=3600") may be a real delay.
+        const bool echoes_key = std::ranges::any_of(credentials, [&](const std::string& c) {
+            return h.value.find(c) != std::string::npos;
+        });
         return !is_decision_header(h.name) || !well_formed_decision_value(h.name, h.value) ||
                leaks || echoes_key;
     });
