@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -95,7 +96,8 @@ public:
     void cancel();
 
     // A new user turn after Esc (the REPL's next line, a follow-up task): runs may start again.
-    void clear_cancel() { cancelled_ = false; }
+    // Call between runs, never during one.
+    void clear_cancel();
 
     [[nodiscard]] bool cancelled() const { return cancelled_; }
 
@@ -143,7 +145,10 @@ private:
     std::size_t model_index_ = 0;
     int malformed_streak_ = 0;
     std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
-    // Shared with the handler cancel() posts, which may run after this agent is gone.
+    // The current run's signal (cancel_mu_). Shared with the handler cancel() posts, which may run
+    // after this agent is gone; clear_cancel swaps in a fresh one so a late emit hits nothing.
+    [[nodiscard]] std::shared_ptr<boost::asio::cancellation_signal> signal() const;
+    mutable std::mutex cancel_mu_;
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
     int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive

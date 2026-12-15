@@ -144,10 +144,20 @@ std::string_view Agent::model() const {
     return spec_.models[std::min(model_index_, spec_.models.size() - 1)];
 }
 
+std::shared_ptr<asio::cancellation_signal> Agent::signal() const {
+    std::scoped_lock lock(cancel_mu_);
+    return cancel_signal_;
+}
+
+void Agent::clear_cancel() {
+    std::scoped_lock lock(cancel_mu_);
+    cancel_signal_ = std::make_shared<asio::cancellation_signal>();
+    cancelled_ = false;
+}
+
 void Agent::cancel() {
     cancelled_ = true;
-    asio::post(strand_,
-               [signal = cancel_signal_] { signal->emit(asio::cancellation_type::terminal); });
+    asio::post(strand_, [sig = signal()] { sig->emit(asio::cancellation_type::terminal); });
     for (const auto& listener : cancel_listeners_) {
         listener();
     }
@@ -253,6 +263,7 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
         }
         return CallOutcome{error_result(c.id, "tool failed inside lol: " + describe(error)), false};
     };
+    const auto sig = signal();
     std::size_t i = 0;
     while (i < calls.size()) {
         if (cancelled_) {
@@ -272,7 +283,7 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
                 outcomes[i] = co_await asio::co_spawn(
                     strand_,
                     run_one(*calls[i]),
-                    asio::bind_cancellation_slot(cancel_signal_->slot(), asio::use_awaitable));
+                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
             } catch (const std::exception& e) {
                 outcomes[i] = aborted_result(*calls[i], e);
             }
@@ -283,10 +294,10 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
             for (auto k = i; k < j; ++k) {
                 ops.push_back(asio::co_spawn(strand_, run_one(*calls[k]), asio::deferred));
             }
-            auto group = co_await asio::experimental::make_parallel_group(std::move(ops))
-                             .async_wait(asio::experimental::wait_for_all(),
-                                         asio::bind_cancellation_slot(cancel_signal_->slot(),
-                                                                      asio::use_awaitable));
+            auto group =
+                co_await asio::experimental::make_parallel_group(std::move(ops))
+                    .async_wait(asio::experimental::wait_for_all(),
+                                asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
             auto& errors = std::get<1>(group);
             auto& results = std::get<2>(group);
             for (auto k = i; k < j; ++k) {
@@ -411,11 +422,12 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         ForwardSink sink(services_.observer, spec_.name);
         std::optional<std::expected<provider::Message, provider::Error>> streamed;
         std::string internal_error;
+        const auto sig = signal();
         try {
             streamed = co_await asio::co_spawn(
                 strand_,
                 services_.model.stream(req, sink),
-                asio::bind_cancellation_slot(cancel_signal_->slot(), asio::use_awaitable));
+                asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
         } catch (const std::exception& e) {
             internal_error = e.what(); // Esc aborts the stream by throwing operation_aborted
         }

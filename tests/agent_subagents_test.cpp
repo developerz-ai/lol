@@ -608,7 +608,7 @@ TEST_CASE("task: a read-only agent whose command rewrites a dirty file is report
     auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
         co_return co_await task(hive, {{"role", "explore"}, {"prompt", "look around"}});
     });
-    CHECK(out.result.content.find("files changed outside explore's set while it ran") !=
+    CHECK(out.result.content.find("files changed outside explore:1's set while it ran") !=
           std::string::npos);
     CHECK(out.result.content.find("a.txt") != std::string::npos);
 }

@@ -70,7 +70,7 @@ inline bool ledger_has(std::string_view prompt, std::string_view entry) {
         return false;
     }
     auto section = prompt.substr(from);
-    section = section.substr(0, section.find("\n\nDiff vs"));
+    section = section.substr(0, section.find("\nDiff vs")); // keeps the last entry's newline
     return section.find(std::format("\n- {}\n", entry)) != std::string_view::npos;
 }
 

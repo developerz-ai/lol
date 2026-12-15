@@ -50,10 +50,11 @@ TEST_CASE("write_text: a planted temp name or symlink is never written through",
     CHECK(d.read("victim.txt") == "secret");
     CHECK(d.read("out.txt") == "fresh");
     CHECK_FALSE(fs::is_symlink(d.path() / "out.txt"));
+    // Sorted: '.' sorts before any digit, so the pid name comes after ".XXXXXX".
     CHECK(names_in(d.path()) == std::vector<std::string>{"out.txt",
                                                          "out.txt.tmp",
-                                                         std::format("out.txt.tmp{}", ::getpid()),
                                                          "out.txt.tmp.XXXXXX",
+                                                         std::format("out.txt.tmp{}", ::getpid()),
                                                          "victim.txt"});
 }
 
