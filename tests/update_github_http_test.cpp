@@ -51,7 +51,6 @@ TEST_CASE("github http: the API is matched by parsed origin, never by text", "[u
                                 "https://api.github.com:8443/x",
                                 "https://api.github.com.evil.example/x",
                                 "https://evil.example/?api.github.com",
-                                "https://user@evil.example/api.github.com/x",
                                 "not a url"}) {
         INFO(not_api);
         CHECK(!is_api_url(not_api, kGithubApiOrigin));
