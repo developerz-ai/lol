@@ -92,43 +92,38 @@ public:
             ::_exit(body());
         }
     }
-}
 
-Child(const Child&) = delete;
+    Child(const Child&) = delete;
 
-Child& operator=(const Child&) = delete;
-Child(Child&&) = delete;
-Child& operator=(Child&&) = delete;
+    Child& operator=(const Child&) = delete;
+    Child(Child&&) = delete;
+    Child& operator=(Child&&) = delete;
 
-~Child() {
-    if (pid_ > 0) {
-        ::kill(pid_, SIGKILL);
-        wait();
-    }
-}
-
-[[nodiscard]] pid_t pid() const {
-    return pid_;
-}
-
-// Waits for exit; returns the exit code, or 128 + signal.
-int wait() {
-    int status = 0;
-    while (::waitpid(pid_, &status, 0) < 0) {
-        if (errno != EINTR) {
-            return -1;
+    ~Child() {
+        if (pid_ > 0) {
+            ::kill(pid_, SIGKILL);
+            wait();
         }
     }
-    pid_ = -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-}
 
-void kill(int sig) const {
-    ::kill(pid_, sig);
-}
+    [[nodiscard]] pid_t pid() const { return pid_; }
+
+    // Waits for exit; returns the exit code, or 128 + signal.
+    int wait() {
+        int status = 0;
+        while (::waitpid(pid_, &status, 0) < 0) {
+            if (errno != EINTR) {
+                return -1;
+            }
+        }
+        pid_ = -1;
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+
+    void kill(int sig) const { ::kill(pid_, sig); }
 
 private:
-pid_t pid_;
+    pid_t pid_;
 };
 
 // Sets a file's mtime (lstat-visible) without following symlinks.

@@ -60,7 +60,7 @@ TEST_CASE("stream: the row is checkpointed every 2 s and rendered only then", "[
     for (int i = 0; i < 39; ++i) { // 39 deltas, 50 ms apart: 1.95 s, no checkpoint yet
         text += 'x';
         clock.advance(std::chrono::milliseconds(50));
-        CHECK(msg.tick(render) == Result<bool>(false));
+        CHECK(!msg.tick(render).value_or(true)); // no write, and no error
     }
     CHECK(renders == 0);
     CHECK(messages::list(db, session).value().at(0).content_json == "null");
