@@ -62,6 +62,8 @@ beforeAll(async () => {
   await tree('pushed', true); // pushed, still on origin: in flight
   await tree('gone', true); // pushed, then deleted on origin, its commit nowhere else
   await git(repo, 'push', '-q', 'origin', '--delete', 'gone');
+  // As if fetched before another checkout deleted it on origin: the tracking ref is still here.
+  await git(repo, 'update-ref', 'refs/remotes/origin/gone', 'refs/heads/gone');
   await tree('landed', true); // pushed and merged into main
   await git(repo, 'merge', '-q', '--no-edit', 'landed');
   await git(repo, 'push', '-q', 'origin', 'main');
@@ -72,6 +74,10 @@ beforeAll(async () => {
   await git(repo, 'push', '-q', 'origin', '--delete', 'secrets');
   writeFileSync(join(repo, '.claude/worktrees/secrets/.env'), 'KEY=local');
   mkdirSync(join(repo, '.claude/worktrees/secrets/build/x'), { recursive: true });
+  await tree('notes', true); // gone from origin, clean, but holds ignored notes under tmp/
+  await git(repo, 'push', '-q', 'origin', '--delete', 'notes');
+  mkdirSync(join(repo, '.claude/worktrees/notes/tmp'), { recursive: true });
+  writeFileSync(join(repo, '.claude/worktrees/notes/tmp/notes.txt'), 'mine');
   mkdirSync(join(repo, 'build/oops'), { recursive: true });
   // A detached worktree with a commit only its HEAD holds: work in progress, never stale.
   const detached = join(repo, '.claude/worktrees/detached');
@@ -136,6 +142,14 @@ describe('doctor --prune', () => {
   test('an ignored local file (a .env) keeps the worktree; build output does not', () => {
     expect(pruned).toContain('(.env): kept');
     expect(existsSync(join(repo, '.claude/worktrees/secrets/.env'))).toBe(true);
+    expect(pruned).toContain('(tmp/notes.txt): kept');
+  });
+
+  test('remote-tracking refs are never pruned: they may be the last ref to commits', async () => {
+    const refs = await run(['git', 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin/'], {
+      cwd: repo,
+    });
+    expect(refs.stdout).toContain('refs/remotes/origin/gone');
   });
 
   test('a detached worktree with its own commit is kept', () => {

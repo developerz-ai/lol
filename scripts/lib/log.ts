@@ -5,6 +5,7 @@
 
 import {
   appendFileSync,
+  type Dirent,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -115,6 +116,29 @@ export async function ctestResult(path: string): Promise<{ passed: string; faile
 /** Run logs older than this are pruned when a new run of the same script starts. */
 const KEEP_RUNS_MS = 24 * 3600 * 1000;
 
+/**
+ * Deletes the run dirs under `base` untouched for a day (a live run writes its logs, so its dir is
+ * fresh). Another run pruning the same dir at once is fine: a vanished entry is skipped.
+ */
+export function pruneRuns(base: string, now = Date.now()): void {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(base, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const path = join(base, entry.name);
+    try {
+      if (entry.isDirectory() && now - statSync(path).mtimeMs > KEEP_RUNS_MS)
+        rmSync(path, { recursive: true, force: true });
+      else if (entry.isFile() && entry.name.endsWith('.log')) rmSync(path, { force: true }); // pre-run-dir layout
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+}
+
 /** ccache's counters, from `ccache --print-stats`. */
 export function parseCcacheStats(text: string): { hits: number; misses: number } {
   let hits = 0;
@@ -170,12 +194,7 @@ export class Steps {
     const base = join(options.root, 'tmp', 'lol', this.name);
     mkdirSync(base, { recursive: true });
     const now = Date.now();
-    for (const entry of readdirSync(base, { withFileTypes: true })) {
-      const path = join(base, entry.name);
-      if (entry.isDirectory() && now - statSync(path).mtimeMs > KEEP_RUNS_MS)
-        rmSync(path, { recursive: true, force: true });
-      else if (entry.isFile() && entry.name.endsWith('.log')) rmSync(path, { force: true }); // pre-run-dir layout
-    }
+    pruneRuns(base, now);
     const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
     this.logs = join(base, `${stamp}-${process.pid}-${crypto.randomUUID().slice(0, 4)}`);
     mkdirSync(this.logs, { recursive: true });

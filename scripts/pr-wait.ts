@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
 import { isDzReview, parseDzReview } from './lib/dz';
 import { type Runner, run } from './lib/exec';
-import { EXIT, main, usage } from './lib/exit';
+import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
 import { actionsJob, type FailedJob, Gh } from './lib/gh';
 import { Digest, eachLine } from './lib/log';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
@@ -45,18 +45,29 @@ export function requiredChecks(yaml: string): string[] {
 }
 
 /**
- * .dz/maintainer/maintainer.yml as on origin's default branch, or undefined when it has none. A
- * PR branch that deletes the file must not switch its own review requirement off.
+ * .dz/maintainer/maintainer.yml on the repo's default branch, read from GitHub: undefined when the
+ * branch has none (404). Never from the checkout under review, and a failed read is an error,
+ * never "no policy".
  */
 export async function basePolicy(runner: Runner, root: string): Promise<string | undefined> {
-  for (const ref of ['origin/HEAD', 'origin/main']) {
-    const shown = await runner(['git', 'show', `${ref}:.dz/maintainer/maintainer.yml`], {
-      cwd: root,
-    });
-    if (shown.code === 0) return shown.stdout;
-  }
-  return undefined;
+  const r = await runner(
+    [
+      'gh',
+      'api',
+      '-H',
+      'Accept: application/vnd.github.raw',
+      'repos/{owner}/{repo}/contents/.dz/maintainer/maintainer.yml',
+    ],
+    { cwd: root },
+  );
+  if (r.code === 0) return r.stdout;
+  if (/HTTP 404/.test(r.stderr)) return undefined;
+  throw new ScriptExit(EXIT.red, `bin/pr-wait: cannot read the review policy: ${r.stderr.trim()}`);
 }
+
+/** What every verdict read may still take: the rest of the budget, never more. */
+export const remaining = (budgetMs: number, started: number, now: number): number =>
+  budgetMs - (now - started);
 
 export interface Listening {
   /** Resolves once the stream is attached (events after it are delivered) or listen gave up. */
@@ -90,11 +101,17 @@ const ghListen: Listen = (url, seconds) => {
     await reader.read();
     reader.releaseLock();
   })();
-  return { attached, done: proc.exited, stop: () => proc.kill() };
+  // Ctrl-C ends the listen too: the wait never outlives its script.
+  const stop = (): void => proc.kill();
+  shutdown.signal.addEventListener('abort', stop);
+  const done = proc.exited.finally(() => shutdown.signal.removeEventListener('abort', stop));
+  return { attached, done, stop };
 };
 
 export interface Deps {
   readonly gh: Gh;
+  /** Reads the failed jobs' logs after the verdict: its own bound, not the wait's budget. */
+  readonly logs?: Gh;
   readonly listen: Listen;
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
@@ -172,7 +189,7 @@ async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): P
       const dir = mkdtempSync(join(tmpdir(), 'lol-pr-wait-'));
       try {
         const file = join(dir, 'job.log');
-        await deps.gh.failedLog(job.run, job.job, file);
+        await (deps.logs ?? deps.gh).failedLog(job.run, job.job, file);
         await eachLine(file, (l) =>
           // gh prefixes "job<TAB>step<TAB>timestamp ": the message is what follows.
           digest.push(l.replace(/^[^\t]*\t[^\t]*\t/, '').replace(/^\d{4}-[\d-]+T[\d:.]+Z ?/, '')),
@@ -220,17 +237,20 @@ export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<
       f.pr.url,
       Math.max(1, Math.ceil(Math.min(left, LISTEN_CAP_S * 1000) / 1000)),
     );
-    await listening.attached;
-    // Read again now that the stream is attached: an event between the read and the attach is
-    // not replayed.
-    f = await facts(deps, pr, deps.now() - start);
-    status = prStatus(f);
-    if (status.verdict !== 'pending') {
+    let code: number;
+    try {
+      await listening.attached;
+      // Read again now that the stream is attached: an event between the read and the attach is
+      // not replayed.
+      f = await facts(deps, pr, deps.now() - start);
+      status = prStatus(f);
+      if (status.verdict !== 'pending') continue;
+      code = await listening.done;
+    } finally {
+      // Leaving the wait any way (a verdict, an error, Ctrl-C) stops and reaps the listener.
       listening.stop();
       await listening.done;
-      continue;
     }
-    const code = await listening.done;
     if (code !== 0 && code !== 8) {
       eventsWork = false;
       deps.write('bin/pr-wait: gh event listen is unavailable here; reading every 30-45 s\n');
@@ -261,7 +281,8 @@ if (import.meta.main) {
     const started = Date.now();
     return waitPr(
       {
-        gh: new Gh(run, root, () => budget + 60_000 - (Date.now() - started)),
+        gh: new Gh(run, root, () => remaining(budget, started, Date.now())),
+        logs: new Gh(run, root, () => 60_000),
         listen: ghListen,
         now: () => Date.now(),
         sleep: (ms) => Bun.sleep(ms),

@@ -167,8 +167,11 @@ interface PrHead {
   readonly head: string;
 }
 
-/** Regenerable output a worktree may hold; anything else untracked or ignored is someone's work. */
-const REGENERABLE = /^(build|tmp|node_modules|\.cache)\//;
+/**
+ * Output the tooling regenerates (cmake builds, bun install, the scripts' own logs). Anything else
+ * untracked or ignored, tmp/notes.txt or a .env, is someone's work.
+ */
+const REGENERABLE = /^(build\/|node_modules\/|tmp\/lol\/)/;
 
 /** Untracked, ignored or modified files outside build output: removing the worktree loses them. */
 async function localFiles(run: Runner, tree: string): Promise<string[]> {
@@ -190,7 +193,14 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
   r.lines.push('worktrees');
   // origin/main is evidence only when this run fetched it: a stale one (offline, or main since
   // force-pushed) never authorizes deleting anything.
-  const fresh = await git.ok(['fetch', '--quiet', '--prune', 'origin']);
+  // Only main is fetched, never pruned: a remote-tracking ref may be the last one to commits; a
+  // deleted branch is told by the live listing below.
+  const fresh = await git.ok([
+    'fetch',
+    '--quiet',
+    'origin',
+    '+refs/heads/main:refs/remotes/origin/main',
+  ]);
   if (!fresh)
     note(r, 'git fetch origin failed: nothing is judged merged or deleted on its evidence');
   const main = await git.commonRoot();
@@ -303,13 +313,19 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
     }
     // Only what is live decides: the exact head GitHub merged, or freshly fetched origin/main.
     const keptElsewhere = (pr?.state === 'MERGED' && tip === pr.head) || onMain;
+    // Checked out in another worktree (at the same tip, even): that worktree owns it, keep it.
+    const elsewhere = (await git.worktrees()).some((w) => w.branch === branch);
     // update-ref with the old value: deleted only if nobody moved the branch since it was checked.
-    if (keptElsewhere && (await git.ok(['update-ref', '-d', `refs/heads/${branch}`, tip]))) {
+    if (
+      keptElsewhere &&
+      !elsewhere &&
+      (await git.ok(['update-ref', '-d', `refs/heads/${branch}`, tip]))
+    ) {
       note(r, `removed ${rel} and its branch (${why})`);
     } else {
       note(
         r,
-        `removed ${rel} (${why}); kept branch ${branch}: its tip is on no remote (git branch -D ${branch} when sure)`,
+        `removed ${rel} (${why}); kept branch ${branch}: ${elsewhere ? 'another worktree has it checked out' : 'its tip is on no remote'} (git branch -D ${branch} when sure)`,
       );
     }
   }

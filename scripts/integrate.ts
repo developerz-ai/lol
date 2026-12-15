@@ -8,7 +8,7 @@ import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, shutdown } from './lib/exit';
 import { Git } from './lib/git';
 import { heavyWrap } from './lib/heavy';
-import { ctestResult, digestFile } from './lib/log';
+import { ctestResult, digestFile, pruneRuns } from './lib/log';
 
 export const HELP = `Usage: bin/integrate [<branch>|<PR number>...]
   (none)      every open PR from this repository's own branches, oldest first; a fork's PR runs
@@ -88,6 +88,7 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
   // Per run: a second integration from this checkout never touches this run's logs.
   const rel = join('tmp', 'lol', 'integrate', o.id);
   const logs = join(o.root, rel);
+  pruneRuns(join(o.root, 'tmp', 'lol', 'integrate')); // runs older than a day
   mkdirSync(logs, { recursive: true });
   const tree = join(o.root, '.claude', 'worktrees', `integrate-${o.id}`);
   const branch = `integrate-${o.id}`;

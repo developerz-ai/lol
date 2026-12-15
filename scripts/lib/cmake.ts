@@ -5,11 +5,17 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Steps } from './log';
 
-/** The compiler a build dir was configured with, or undefined. */
-export function cachedCompiler(root: string, preset: string): string | undefined {
+/** The C++ (or C) compiler a build dir was configured with, or undefined. */
+export function cachedCompiler(
+  root: string,
+  preset: string,
+  lang: 'CXX' | 'C' = 'CXX',
+): string | undefined {
   const cache = join(root, 'build', preset, 'CMakeCache.txt');
   if (!existsSync(cache)) return undefined;
-  return /^CMAKE_CXX_COMPILER:[A-Z]*=(.+)$/m.exec(readFileSync(cache, 'utf8'))?.[1];
+  return new RegExp(`^CMAKE_${lang}_COMPILER:[A-Z]*=(.+)$`, 'm').exec(
+    readFileSync(cache, 'utf8'),
+  )?.[1];
 }
 
 const real = (path: string): string => {
@@ -34,9 +40,12 @@ export async function configure(
   always = false,
 ): Promise<void> {
   const { cxx, cc } = compiler;
-  const have = cachedCompiler(root, preset);
-  const want = Bun.which(cxx) ?? cxx;
-  const fresh = have !== undefined && real(have) !== real(want);
+  // Either half of the pair differing means another toolchain: CMake would keep the cached one.
+  const differs = (lang: 'CXX' | 'C', want: string): boolean => {
+    const have = cachedCompiler(root, preset, lang);
+    return have !== undefined && real(have) !== real(Bun.which(want) ?? want);
+  };
+  const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc));
   if (!always && !fresh && existsSync(join(root, 'build', preset, 'build.ninja'))) return;
   await steps.step(
     `${preset} configure`,

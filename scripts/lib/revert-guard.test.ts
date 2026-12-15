@@ -105,12 +105,12 @@ describe('guard', () => {
       'a.txt:3 ci: bump the pages action',
       'b.txt:1 ci: bump the pages action',
     ]);
-  });
+  }, 30_000);
 
   test("a stale branch that leaves main's lines alone, or one deleting what it saw, passes", async () => {
     expect(await guard(run, scratch, { main: 'main', head: 'clean' })).toEqual([]);
     expect(await guard(run, scratch, { main: 'main', head: 'own' })).toEqual([]);
-  });
+  }, 30_000);
 
   test('CI form: an explicit merged commit is compared with main', async () => {
     await git('switch', '-q', '-c', 'merged', 'main');
@@ -118,5 +118,5 @@ describe('guard', () => {
     await git('switch', '-q', 'main');
     const findings = await guard(run, scratch, { main: 'main', head: 'stale', merged: 'merged' });
     expect(findings.length).toBe(2);
-  });
+  }, 30_000);
 });

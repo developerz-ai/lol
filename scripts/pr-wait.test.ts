@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import type { ScriptExit } from './lib/exit';
+import { ScriptExit } from './lib/exit';
 import { fakeRunner, line, reviewLines } from './lib/fake-runner';
 import { Gh } from './lib/gh';
-import { type Deps, type Listen, requiredChecks, waitPr } from './pr-wait';
+import { basePolicy, type Deps, type Listen, remaining, requiredChecks, waitPr } from './pr-wait';
 
 const head = 'd'.repeat(40);
 const review = (h: string, major = 0): string =>
@@ -195,15 +195,30 @@ describe('waitPr: green', () => {
 });
 
 describe('waitPr: bounded and consistent', () => {
-  test('a gh call that hangs past the budget ends with 2, not a hang', async () => {
-    const hung = fakeRunner((_argv, o) =>
-      o.timeoutMs !== undefined ? { timedOut: true, code: 124 } : {},
-    );
+  test('a gh call that hangs past the budget ends with 2, given only the remaining budget', async () => {
+    const limits: number[] = [];
+    const hung = fakeRunner((_argv, o) => {
+      limits.push(o.timeoutMs ?? Number.POSITIVE_INFINITY);
+      return { timedOut: true, code: 124 };
+    });
     const d = deps(world());
-    const gh = new Gh(hung.run, process.cwd(), () => 1000);
+    // As the CLI wires it: a 1 s budget, 400 ms of it already spent.
+    const gh = new Gh(hung.run, process.cwd(), () => remaining(1000, 1000, 1400));
     const error = (await waitPr({ ...d.deps, gh }, 7, 1000).catch((e: unknown) => e)) as ScriptExit;
     expect(error.code).toBe(2);
     expect(error.message).toContain('timed out');
+    expect(limits).toEqual([600]);
+  });
+
+  test('the review policy comes from the default branch on GitHub; a failed read is an error', async () => {
+    const answer = (code: number, stdout: string, stderr = '') =>
+      fakeRunner(() => ({ code, stdout, stderr })).run;
+    expect(await basePolicy(answer(0, 'pr:\n'), '.')).toBe('pr:\n');
+    expect(await basePolicy(answer(1, '', 'gh: Not Found (HTTP 404)'), '.')).toBeUndefined();
+    const error = (await basePolicy(answer(1, '', 'HTTP 502'), '.').catch(
+      (e: unknown) => e,
+    )) as ScriptExit;
+    expect(error).toBeInstanceOf(ScriptExit);
   });
 
   test("a push between the reads never pairs one head with another head's review", async () => {

@@ -18,6 +18,31 @@ describe('run', () => {
     expect(result.ms).toBeLessThan(3000);
   });
 
+  test('a descendant that ignores SIGTERM and closed its pipes is killed too', async () => {
+    // The subshell ignores TERM (exec keeps an ignored signal ignored) and drops the pipes; the
+    // leader prints its pid and dies on TERM.
+    const result = await run(
+      ['sh', '-c', '(trap "" TERM; exec sleep 30 >/dev/null 2>&1 </dev/null) & echo $!; sleep 30'],
+      { timeoutMs: 200 },
+    );
+    expect(result.code).toBe(124);
+    const pid = Number(result.stdout.trim());
+    expect(pid).toBeGreaterThan(0);
+    // Killed; init reaps the orphan a moment later (until then it is a zombie, still signalable).
+    const gone = async (): Promise<boolean> => {
+      for (let i = 0; i < 40; i += 1) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          return true;
+        }
+        await Bun.sleep(50);
+      }
+      return false;
+    };
+    expect(await gone()).toBe(true);
+  }, 15_000); // the 5 s TERM grace, then KILL
+
   test('an abort kills the command and is 130', async () => {
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 100);

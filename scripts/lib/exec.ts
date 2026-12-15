@@ -54,17 +54,28 @@ async function pump(
   stop: Promise<void>,
 ): Promise<void> {
   const reader = stream.getReader();
-  const stopped = stop.then(() => 'stop' as const);
+  // One listener per stream: cancelling the reader ends a pending read with done.
+  void stop.then(() => reader.cancel().catch(() => undefined));
   try {
     for (;;) {
-      const next = await Promise.race([reader.read(), stopped]);
-      if (next === 'stop' || next.done) return;
+      const next = await reader.read();
+      if (next.done) return;
       sink(next.value);
     }
   } finally {
-    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
 }
+
+/** True while any process of the group is alive. */
+const groupAlive = (pid: number): boolean => {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 export const run: Runner = async (argv, options = {}) => {
   const started = performance.now();
@@ -169,7 +180,14 @@ export const run: Runner = async (argv, options = {}) => {
   } finally {
     for (const signal of signals) signal.removeEventListener('abort', onAbort);
     if (timer !== undefined) clearTimeout(timer);
-    if (killer !== undefined) clearTimeout(killer);
+    if (killer !== undefined) {
+      // The leader is gone, but a descendant that ignores SIGTERM (and closed its pipes) may not
+      // be: finish the teardown, the grace period and then SIGKILL, before letting go.
+      const deadline = Date.now() + 5000;
+      while (groupAlive(proc.pid) && Date.now() < deadline) await Bun.sleep(50);
+      if (groupAlive(proc.pid)) group('SIGKILL');
+      clearTimeout(killer);
+    }
     if (drain !== undefined) clearTimeout(drain);
     if (fd !== undefined) closeSync(fd);
   }
