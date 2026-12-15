@@ -130,19 +130,19 @@ bool exits_soon(pid_t pid) {
 TEST_CASE("keys: a command that hangs times out and its whole group is killed", "[config][keys]") {
     const lol::test::TempDir dir;
     const auto pid_file = (dir.path() / "helper.pid").string();
-    // No wall-clock assertion: a timeout that never fires shows as the wrong result (the command
-    // finishes with no output after 60 s), not as a slow test. The deadline is generous so even
-    // a stalled shell has written the helper's pid before it.
+    // No wall-clock assertion: each command succeeds after 8 s, so a deadline that never fires,
+    // or a longer one than asked for (the 30 s default), gives the wrong result, not a slow
+    // test. The 3 s deadline is generous so even a stalled shell has written the helper's pid.
     const auto run = lol::config::shell_runner(std::chrono::seconds{3});
-    // Keeps stdout open and never writes; a helper in the background keeps it open too.
-    const auto hung = run(std::format("sleep 60 & echo $! > '{}'; sleep 60", pid_file));
+    // Keeps stdout open and writes nothing in time; a helper in the background keeps it open.
+    const auto hung = run(std::format("sleep 60 & echo $! > '{}'; sleep 8; echo late", pid_file));
     REQUIRE_FALSE(hung.has_value());
     CHECK_THAT(hung.error().message, ContainsSubstring("did not finish"));
     const auto helper = read_pid(pid_file);
     REQUIRE(helper > 0);
     CHECK(exits_soon(helper));
-    // Closes stdout, then hangs.
-    const auto silent = run("exec >/dev/null; sleep 60");
+    // Closes stdout, then outlives the deadline.
+    const auto silent = run("exec >/dev/null; sleep 8");
     REQUIRE_FALSE(silent.has_value());
     CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
 }

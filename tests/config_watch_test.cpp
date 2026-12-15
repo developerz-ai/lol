@@ -23,6 +23,12 @@ namespace {
 // finding. Waits that expect nothing stay short: the events they would see are already queued.
 constexpr auto kEvent = 10s;
 
+// True when the watcher's fd becomes readable within kEvent: an event loop would wake.
+bool wakes(const FileWatcher& watcher) {
+    pollfd ready{.fd = watcher.fd(), .events = POLLIN, .revents = 0};
+    return ::poll(&ready, 1, static_cast<int>(std::chrono::milliseconds{kEvent}.count())) == 1;
+}
+
 void write(const std::filesystem::path& file, std::string_view text) {
     std::ofstream out{file, std::ios::trunc};
     out << text;
@@ -233,7 +239,13 @@ TEST_CASE("watch: a symlink re-pointed into a directory not yet created is follo
     std::filesystem::rename(dir.path() / "config.toml.new", link);
     REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
 
-    std::filesystem::create_directories(new_dir); // two levels appear
+    // One level at a time: each must wake the watcher on its own, so the second level is seen
+    // only if the watcher moved its ancestor watch down to the first.
+    std::filesystem::create_directory(new_dir.parent_path());
+    REQUIRE(wakes(*watcher));
+    REQUIRE(watcher->wait(0ms).value().empty()); // still pending, nothing to report
+    std::filesystem::create_directory(new_dir);
+    REQUIRE(wakes(*watcher));
     write(new_target, "[b]\n");
     const auto created = watcher->wait(kEvent);
     REQUIRE(created.has_value());
@@ -243,6 +255,54 @@ TEST_CASE("watch: a symlink re-pointed into a directory not yet created is follo
     const auto edited = watcher->wait(kEvent);
     REQUIRE(edited.has_value());
     CHECK(*edited == std::vector<std::filesystem::path>{link});
+}
+
+TEST_CASE("watch: a re-pointed directory link on the way to the target is followed",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    const auto releases = dir.path() / "data" / "releases";
+    for (const auto* release : {"a", "b"}) {
+        std::filesystem::create_directories(releases / release);
+        write(releases / release / "config.toml", std::format("[{}]\n", release));
+    }
+    const auto current = dir.path() / "data" / "current";
+    const auto link = dir.path() / "config.toml";
+    std::filesystem::create_directory_symlink(releases / "a", current);
+    // config.toml → data/current/config.toml, and data/current → releases/a.
+    std::filesystem::create_symlink(current / "config.toml", link);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(link).has_value());
+
+    // Only the directory link changes: neither config.toml nor its own target path does.
+    std::filesystem::create_directory_symlink(releases / "b", dir.path() / "data" / "current.new");
+    std::filesystem::rename(dir.path() / "data" / "current.new", current);
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{link});
+
+    write(releases / "b" / "config.toml", "[c]\n");
+    const auto edited = watcher->wait(kEvent);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{link});
+
+    write(releases / "a" / "config.toml", "[d]\n"); // no longer the config
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+}
+
+TEST_CASE("watch: queued edits are reported without waiting on the timeout", "[config][watch]") {
+    // The report needs no wall time beyond one quiet debounce period: with the events already
+    // queued, a zero timeout reports them. A watcher that held reports until a deadline, or
+    // polled on a timer, returns nothing here.
+    const lol::test::TempDir dir;
+    const auto config = dir.path() / "config.toml";
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+    write(config, "[a]\n");
+    const auto changed = watcher->wait(0ms);
+    REQUIRE(changed.has_value());
+    CHECK(*changed == std::vector<std::filesystem::path>{config});
 }
 
 TEST_CASE("watch: a symlink replaced by a file and back is still watched", "[config][watch]") {

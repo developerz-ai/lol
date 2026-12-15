@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <system_error>
 #include <utility>
 
@@ -88,31 +89,89 @@ namespace {
 // Symlinks followed before giving up, as the kernel does (SYMLOOP_MAX).
 constexpr int kMaxLinkDepth = 40;
 
-// The entries `file` resolves through, not counting itself: each symlink on the way, then the
-// final path, which may not exist yet. Directory components are resolved but the entry is not, so
-// every hop is a name in a directory that can be watched. Empty when `file` is not a symlink.
-std::vector<fs::path> link_chain(const fs::path& file) {
-    std::vector<fs::path> hops;
-    std::error_code ec;
-    auto at = file;
-    for (int depth = 0; depth < kMaxLinkDepth && fs::is_symlink(at, ec); ++depth) {
-        auto target = fs::read_symlink(at, ec);
+// Follows a path the way the kernel does, one component at a time, and records every symlink it
+// crosses, in a directory component (`current/config.toml` with `current` a link) or as the final
+// entry, as a real directory plus a name, so each one can be watched. Gives up after
+// kMaxLinkDepth links: a loop.
+class Resolver {
+public:
+    // Every symlink crossed so far, in order.
+    [[nodiscard]] const std::vector<fs::path>& crossed() const { return crossed_; }
+
+    // The real path of `path`, following the final entry too; nullopt on a loop or unreadable
+    // link. Components that do not exist yet are kept as they are.
+    std::optional<fs::path> full(const fs::path& path) {
+        auto at = entry(path);
+        std::error_code ec;
+        while (at && fs::is_symlink(*at, ec)) {
+            at = follow(*at);
+        }
+        return at;
+    }
+
+private:
+    // The real directory of `path` plus its last name: links are followed in directory
+    // components only.
+    std::optional<fs::path> entry(const fs::path& path) {
+        auto real = path.root_path();
+        std::vector<fs::path> parts;
+        for (const auto& part : path.relative_path()) {
+            if (!part.empty() && part != ".") {
+                parts.push_back(part);
+            }
+        }
+        std::error_code ec;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (parts[i] == "..") {
+                real = real.parent_path();
+                continue;
+            }
+            auto next = real / parts[i];
+            if (i + 1 < parts.size() && fs::is_symlink(next, ec)) {
+                auto followed = follow(next);
+                if (!followed) {
+                    return std::nullopt;
+                }
+                next = std::move(*followed);
+            }
+            real = std::move(next);
+        }
+        return real;
+    }
+
+    // Records the symlink `link` (a real directory plus a name) and resolves its target.
+    std::optional<fs::path> follow(const fs::path& link) {
+        if (--budget_ < 0) {
+            return std::nullopt;
+        }
+        crossed_.push_back(link);
+        std::error_code ec;
+        auto target = fs::read_symlink(link, ec);
         if (ec) {
-            break;
+            return std::nullopt;
         }
-        if (target.is_relative()) {
-            target = at.parent_path() / target;
+        return full(target.is_relative() ? link.parent_path() / target : target);
+    }
+
+    std::vector<fs::path> crossed_;
+    int budget_ = kMaxLinkDepth;
+};
+
+// The entries `file` resolves through, not counting itself: each symlink crossed on the way (in
+// any component) and the final path, which may not exist yet. Each hop is a name in a real
+// directory that can be watched. Empty when nothing on the way is a symlink.
+std::vector<fs::path> link_chain(const fs::path& file) {
+    Resolver resolver;
+    const auto end = resolver.full(file);
+    std::vector<fs::path> hops;
+    const auto add = [&](const fs::path& hop) {
+        if (hop != file && std::ranges::find(hops, hop) == hops.end()) {
+            hops.push_back(hop);
         }
-        const auto name = target.filename();
-        if (name.empty() || name == "." || name == "..") {
-            break; // a directory, never a config file
-        }
-        target = fs::weakly_canonical(target.parent_path(), ec) / name;
-        if (ec || target == file || std::ranges::find(hops, target) != hops.end()) {
-            break; // a loop
-        }
-        hops.push_back(target);
-        at = target;
+    };
+    std::ranges::for_each(resolver.crossed(), add);
+    if (end) {
+        add(*end);
     }
     return hops;
 }
