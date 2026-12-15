@@ -200,7 +200,7 @@ TEST_CASE("run: the judge says not_met, its gaps become the next turn, then met"
             std::vector<LocalTool> local{done_when_tool(r.goal)};
             ToolSet tools(r.tools, std::move(local));
             Services s = r.services();
-            Services with_tools{s.provider,
+            Services with_tools{s.model,
                                 tools,
                                 s.observer,
                                 s.cwd,
@@ -300,7 +300,7 @@ TEST_CASE("run: same evidence counts as no progress even when the judge says pro
         rig.model.push(say("talk\nChanged: x\nVerified: y\nDeferred: none\nNext: z"));
     }
     rig.model.push(
-        FakeProvider::Reply(std::unexpected(lol::provider::ProviderError{500, "stop here"})));
+        FakeProvider::Reply(std::unexpected(fake_error(500, "stop here")));
     auto result = drive_with_judge(rig, "goal");
     CHECK(result.status == RunResult::Status::failed);
     auto reqs = rig.model.requests();

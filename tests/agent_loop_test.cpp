@@ -60,7 +60,7 @@ std::vector<const lol::provider::ToolResult*> results_of(const Message& m) {
 TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]") {
     Rig rig;
     rig.provider.push(
-        FakeProvider::Reply(std::unexpected(lol::provider::ProviderError{503, "upstream down"})));
+        FakeProvider::Reply(std::unexpected(fake_error(503, "upstream down")));
     auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
@@ -68,7 +68,7 @@ TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]"
         }(ex, rig);
     });
     CHECK(end.status == TurnEnd::Status::failed);
-    CHECK(end.text == "provider error 503: upstream down");
+    CHECK(end.text == "provider error: 503 http — upstream down");
 }
 
 TEST_CASE("loop: tool round trip, then end_turn", "[agent][loop]") {

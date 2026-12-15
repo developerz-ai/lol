@@ -1,7 +1,6 @@
 #pragma once
 
 #include "lol/agent/ports.hpp"
-#include "lol/provider/provider.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -90,14 +89,14 @@ private:
 class Judge {
 public:
     // `prompt` = prompts/judge.md; `model` = the judge role's model.
-    Judge(provider::Provider& provider, std::string model, std::string prompt)
+    Judge(Model& provider, std::string model, std::string prompt)
         : provider_(provider), model_(std::move(model)), prompt_(std::move(prompt)) {}
 
     [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, std::string>> judge(
         std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence);
 
 private:
-    provider::Provider& provider_;
+    Model& provider_;
     std::string model_;
     std::string prompt_;
 };

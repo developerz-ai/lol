@@ -10,12 +10,6 @@ namespace lol::agent {
 
 namespace {
 
-// The summary streams into the history, not the scrollback: nobody watches it type.
-class QuietSink final : public provider::EventSink {
-public:
-    void on_event(const provider::StreamEvent& /*event*/) override {}
-};
-
 std::int64_t bytes_to_tokens(std::size_t bytes) {
     return static_cast<std::int64_t>(bytes / 4);
 }
@@ -168,13 +162,12 @@ boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
     req.model = model_;
     req.system = std::string(system);
     req.messages = request_msgs;
-    QuietSink sink;
+    provider::NullSink sink; // the summary goes into the history: nobody watches it type
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
-        co_return std::unexpected(
-            std::format("compaction failed ({}): {}", reply.error().status, reply.error().body));
+        co_return std::unexpected("compaction failed: " + provider::describe(reply.error()));
     }
-    auto summary = text_of(*reply);
+    auto summary = provider::text_of(*reply);
     if (summary.empty()) {
         co_return std::unexpected("compaction failed: the compact model returned no text");
     }

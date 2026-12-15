@@ -18,11 +18,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-class QuietSink final : public provider::EventSink {
-public:
-    void on_event(const provider::StreamEvent& /*event*/) override {}
-};
-
 std::string_view trim(std::string_view s) {
     auto b = s.find_first_not_of(" \t\r\n");
     if (b == std::string_view::npos) {
@@ -260,13 +255,12 @@ boost::asio::awaitable<std::expected<Verdict, std::string>> Judge::judge(
     req.model = model_;
     req.messages = messages;
     req.max_tokens = 4096;
-    QuietSink sink;
+    provider::NullSink sink;
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
-        co_return std::unexpected(
-            std::format("judge call failed ({}): {}", reply.error().status, reply.error().body));
+        co_return std::unexpected("judge call failed: " + provider::describe(reply.error()));
     }
-    co_return parse_verdict(text_of(*reply));
+    co_return parse_verdict(provider::text_of(*reply));
 }
 
 std::string gaps_turn(const std::vector<std::string>& gaps) {

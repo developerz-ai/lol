@@ -1,7 +1,7 @@
 #pragma once
 
+#include "lol/agent/ports.hpp"
 #include "lol/provider/message.hpp"
-#include "lol/provider/provider.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -58,7 +58,7 @@ struct Pins {
 class Compactor {
 public:
     // `prompt` = prompts/compact.md; `model` = the compact role's model.
-    Compactor(provider::Provider& provider, std::string model, std::string prompt)
+    Compactor(Model& provider, std::string model, std::string prompt)
         : provider_(provider), model_(std::move(model)), prompt_(std::move(prompt)) {}
 
     // Step 2: the summary call, sent as the last message of the full history (a cache hit),
@@ -67,7 +67,7 @@ public:
     summarise(std::vector<provider::Message>& history, std::string_view system, const Pins& pins);
 
 private:
-    provider::Provider& provider_;
+    Model& provider_;
     std::string model_;
     std::string prompt_;
 };

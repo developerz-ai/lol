@@ -4,7 +4,9 @@
 
 #include "lol/agent/judge.hpp"
 #include "lol/agent/ports.hpp"
-#include "lol/provider/provider.hpp"
+#include "lol/provider/error.hpp"
+#include "lol/provider/events.hpp"
+#include "lol/provider/request.hpp"
 
 #include "support/temp_dir.hpp"
 #include <sys/wait.h>
@@ -69,6 +71,15 @@ inline Message calls(std::vector<provider::ToolCall> cs, std::string text = {}) 
     return m;
 }
 
+// A provider failure as slice 05 reports it: a non-2xx (status != 0) or a transport error.
+inline provider::Error fake_error(int status, std::string body) {
+    provider::Error e;
+    e.kind = status == 0 ? provider::ErrorKind::transport : provider::ErrorKind::http;
+    e.status = status;
+    e.body = std::move(body);
+    return e;
+}
+
 // ---- scripted model --------------------------------------------------------------------------
 
 struct Recorded {
@@ -121,9 +132,9 @@ inline std::string all_text(std::span<const Message> messages) {
 
 // Answers each request from a responder (chosen by request content) or the next queued step.
 // A step may hang until cancelled, to test Esc.
-class FakeProvider final : public provider::Provider {
+class FakeProvider final : public Model {
 public:
-    using Reply = std::expected<Message, provider::ProviderError>;
+    using Reply = std::expected<Message, provider::Error>;
     using Responder = std::function<Reply(const provider::Request&)>;
 
     void push(Message m) { push(Reply(std::move(m))); }
@@ -175,8 +186,7 @@ public:
             } else if (responder_) {
                 step.reply = responder_(req);
             } else {
-                step.reply =
-                    std::unexpected(provider::ProviderError{0, "fake provider: script ran out"});
+                step.reply = std::unexpected(fake_error(0, "fake provider: script ran out"));
             }
         }
         if (step.hang || step.delay.count() > 0) {

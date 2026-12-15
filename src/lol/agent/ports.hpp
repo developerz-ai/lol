@@ -1,7 +1,9 @@
 #pragma once
 
+#include "lol/provider/error.hpp"
+#include "lol/provider/events.hpp"
 #include "lol/provider/message.hpp"
-#include "lol/provider/provider.hpp"
+#include "lol/provider/request.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -14,6 +16,15 @@
 // The seams the agent layer talks through. Production adapts slice 06's tool registry and
 // executor to them; tests pass in-process fakes (tests/support/agent_fakes.hpp).
 namespace lol::agent {
+
+// One role's model (main, judge, compact, subagent). The app adapts slice 05's provider::Router
+// (retry and failover inside) to it; tests script it. An error here is final for the turn.
+class Model {
+public:
+    virtual ~Model() = default;
+    virtual boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
+    stream(const provider::Request& request, provider::EventSink& sink) = 0;
+};
 
 struct CallContext {
     std::string_view agent; // the calling agent's name: "main", "worker:src/net"

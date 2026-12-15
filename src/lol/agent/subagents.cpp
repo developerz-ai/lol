@@ -325,7 +325,7 @@ Hive::spawn(const boost::json::object& args) {
     spec.window = setup_.window;
     spec.compact = setup_.compact;
     spec.instructions = setup_.instructions;
-    Services services{deps_.provider,
+    Services services{deps_.model,
                       *member->tools,
                       deps_.observer,
                       deps_.cwd,

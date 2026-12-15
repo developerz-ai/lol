@@ -370,12 +370,12 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         req.max_tokens = spec_.max_tokens;
         req.cache_key = spec_.name;
         ForwardSink sink(services_.observer, spec_.name);
-        std::optional<std::expected<provider::Message, provider::ProviderError>> streamed;
+        std::optional<std::expected<provider::Message, provider::Error>> streamed;
         std::string internal_error;
         try {
             streamed = co_await asio::co_spawn(
                 strand_,
-                services_.provider.stream(req, sink),
+                services_.model.stream(req, sink),
                 asio::bind_cancellation_slot(cancel_signal_.slot(), asio::use_awaitable));
         } catch (const std::exception& e) {
             internal_error = e.what(); // Esc aborts the stream by throwing operation_aborted
@@ -388,9 +388,8 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         }
         auto& reply = *streamed;
         if (!reply) {
-            co_return TurnEnd{
-                TurnEnd::Status::failed,
-                std::format("provider error {}: {}", reply.error().status, reply.error().body)};
+            co_return TurnEnd{TurnEnd::Status::failed,
+                              "provider error: " + provider::describe(reply.error())};
         }
         reply->role = provider::Role::assistant;
         if (reply->model.empty()) {
@@ -410,7 +409,7 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         if (calls.empty()) {
             auto mail = collect_mail();
             if (mail.empty()) {
-                co_return TurnEnd{TurnEnd::Status::end_turn, text_of(history_.back())};
+                co_return TurnEnd{TurnEnd::Status::end_turn, provider::text_of(history_.back())};
             }
             std::string text;
             for (const auto& m : mail) {

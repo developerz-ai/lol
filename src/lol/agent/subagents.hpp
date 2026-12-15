@@ -36,7 +36,7 @@ struct HiveSetup {
 
 // Everything a hive borrows; owned by the app (or a test) and outliving the hive.
 struct HiveDeps {
-    provider::Provider& provider;
+    Model& model;
     Toolbox& tools; // the base tools (slice 06), shared by every member
     Observer& observer;
     Shell& shell;

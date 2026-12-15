@@ -42,7 +42,7 @@ struct AgentSpec {
 
 // What the agent borrows; the app (or a test) owns all of it and outlives the agent.
 struct Services {
-    provider::Provider& provider;
+    Model& model;
     Toolbox& tools;
     Observer& observer;
     std::filesystem::path cwd;

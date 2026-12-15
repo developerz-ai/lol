@@ -12,9 +12,6 @@ namespace lol::agent {
 
 [[nodiscard]] provider::Message user_message(std::string text);
 
-// The concatenated Text parts of a message.
-[[nodiscard]] std::string text_of(const provider::Message& message);
-
 [[nodiscard]] std::vector<const provider::ToolCall*>
 tool_calls_of(const provider::Message& message);
 

@@ -13,16 +13,6 @@ provider::Message user_message(std::string text) {
     return m;
 }
 
-std::string text_of(const provider::Message& message) {
-    std::string out;
-    for (const auto& part : message.parts) {
-        if (const auto* t = std::get_if<provider::Text>(&part)) {
-            out += t->text;
-        }
-    }
-    return out;
-}
-
 std::vector<const provider::ToolCall*> tool_calls_of(const provider::Message& message) {
     std::vector<const provider::ToolCall*> out;
     for (const auto& part : message.parts) {
