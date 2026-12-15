@@ -102,6 +102,18 @@ async function ccache(r: Report, run: Runner): Promise<void> {
   );
 }
 
+/** Build artefacts that belong under build/<preset>/, never at the repo root. */
+export const ROOT_ARTEFACTS = [
+  'Testing',
+  'CMakeFiles',
+  'CMakeCache.txt',
+  'cmake_install.cmake',
+  'CTestTestfile.cmake',
+  'build.ninja',
+  '.ninja_log',
+  '.ninja_deps',
+];
+
 async function builds(r: Report, run: Runner, root: string): Promise<void> {
   r.lines.push('builds');
   const presets = new Set(
@@ -111,6 +123,11 @@ async function builds(r: Report, run: Runner, root: string): Promise<void> {
       ),
     ].map((m) => m[1]),
   );
+  // What ctest or cmake leave at the root when run there instead of through a preset.
+  for (const stray of ROOT_ARTEFACTS) {
+    if (existsSync(join(root, stray)))
+      fix(r, `${stray} at the repo root (ctest/cmake run outside a preset): rm -rf ${stray}`);
+  }
   const buildDir = join(root, 'build');
   if (!existsSync(buildDir)) return;
   for (const name of readdirSync(buildDir)) {

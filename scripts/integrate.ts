@@ -95,7 +95,7 @@ export function clearCaches(tree: string): void {
   for (const entry of readdirSync(build, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue; // a symlink's Dirent is not a directory
     const cache = join(build, entry.name, 'CMakeCache.txt');
-    if (existsSync(cache) && !lstatSync(cache).isSymbolicLink()) rmSync(cache, { force: true });
+    if (existsSync(cache) && lstatSync(cache).isFile()) rmSync(cache, { force: true });
   }
 }
 
@@ -124,11 +124,12 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
   };
 
   await main.out(['fetch', '--quiet', 'origin', 'main']);
-  await main.out(['worktree', 'add', '--quiet', '-b', branch, tree, 'origin/main']);
   // Its registration (.git/worktrees/<name>): removed by hand only if `worktree remove` fails.
-  // Learned inside the cleanup scope: an interrupt here still removes the worktree.
   let admin = '';
+  // Created inside the cleanup scope: a failing hook after a partial `worktree add`, or an
+  // interrupt, still removes what exists (the name is this run's own, never someone else's).
   try {
+    await main.out(['worktree', 'add', '--quiet', '-b', branch, tree, 'origin/main']);
     admin = (await new Git(o.run, tree).out(['rev-parse', '--absolute-git-dir'])).trim();
     const git = new Git(
       (argv, opts = {}) => o.run(argv, { ...opts, env: { ...env, ...opts.env } }),

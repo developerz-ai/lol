@@ -79,6 +79,7 @@ beforeAll(async () => {
   mkdirSync(join(repo, '.claude/worktrees/notes/tmp'), { recursive: true });
   writeFileSync(join(repo, '.claude/worktrees/notes/tmp/notes.txt'), 'mine');
   mkdirSync(join(repo, 'build/oops'), { recursive: true });
+  mkdirSync(join(repo, 'Testing/Temporary'), { recursive: true }); // ctest run from the root
   // A detached worktree with a commit only its HEAD holds: work in progress, never stale.
   const detached = join(repo, '.claude/worktrees/detached');
   await git(repo, 'worktree', 'add', '-q', '--detach', detached, 'origin/main');
@@ -124,6 +125,7 @@ describe('doctor: findings', () => {
     expect(first).toContain('landed is merged into origin/main');
     expect(fixes(first)).toContain('.claude/worktrees/dirty');
     expect(first).toContain('build/oops');
+    expect(fixes(first)).toContain('Testing at the repo root');
     expect(first).toContain('no vcpkg at');
   });
 
