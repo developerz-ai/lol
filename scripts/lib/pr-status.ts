@@ -22,6 +22,8 @@ export interface PrFacts {
   readonly failedJobs: readonly FailedJob[];
   /** Check names branch protection requires (.dz/maintainer/maintainer.yml pr.required_checks). */
   readonly required: readonly string[];
+  /** The repo is reviewed by developerz.ai: green needs its review of the current head. */
+  readonly requireDz: boolean;
   /** The newest developerz.ai review body, undefined when it never reviewed this PR. */
   readonly dzBody: string | undefined;
   /** Parsed from dzBody; undefined when the body cannot be read. */
@@ -74,8 +76,10 @@ export function prStatus(f: PrFacts): Status {
       why: `required, not passed on this head yet: ${missing.join(', ')}`,
     };
   }
-  // developerz.ai takes part when it has a check here or has reviewed this PR before.
-  const dzActive = f.dzBody !== undefined || f.checks.some((c) => c.name.includes('developerz.ai'));
+  // developerz.ai takes part when the repo is configured for it, it has a check here, or it has
+  // reviewed this PR before: then no review of this head yet means wait, never "not required".
+  const dzActive =
+    f.requireDz || f.dzBody !== undefined || f.checks.some((c) => c.name.includes('developerz.ai'));
   if (dzActive) {
     if (f.dzBody === undefined)
       return { verdict: 'pending', why: 'developerz.ai has not reviewed yet' };

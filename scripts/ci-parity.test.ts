@@ -36,8 +36,10 @@ describe('every CI job maps to bin/ci or is a named non-grading job', () => {
 
 describe('the legs', () => {
   test('the build job runs bin/check with the leg args and shard, and nothing else builds', () => {
-    expect(workflow).toContain('run: bin/check ${{ matrix.args }}');
-    expect(workflow).toContain("LOL_TIDY_SHARD: ${{ matrix.shard || '1/1' }}");
+    // GitHub expressions, matched as text.
+    const expr = (inner: string): string => ['${{ ', inner, ' }}'].join('');
+    expect(workflow).toContain(`run: bin/check ${expr('matrix.args')}`);
+    expect(workflow).toContain(`LOL_TIDY_SHARD: ${expr("matrix.shard || '1/1'")}`);
     expect(workflow).not.toMatch(/run: .*\b(cmake|ctest|bin\/tidy|bun test)\b/);
   });
 

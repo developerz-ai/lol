@@ -38,8 +38,10 @@ describe('Gh', () => {
     ];
     const gh = new Gh(fakeRunner(() => ({ stdout: JSON.stringify(reviews) })).run);
     expect(
-      await gh.latestReviewBody(7, 'developerz-ai', (b) => b.includes('dz-reviewed-head')),
+      await gh.latestReviewBody(7, 'developerz-ai[bot]', (b) => b.includes('dz-reviewed-head')),
     ).toContain('new');
+    // A prefix is not the account.
+    expect(await gh.latestReviewBody(7, 'developerz-ai', () => true)).toBeUndefined();
     expect(await gh.latestReviewBody(7, 'nobody', () => true)).toBeUndefined();
   });
 

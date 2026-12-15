@@ -126,8 +126,9 @@ export class Steps {
 
   constructor(private readonly options: StepsOptions) {
     this.name = options.script.replace(/^bin\//, '');
-    this.logs = join(options.root, 'tmp', 'lol', this.name);
     this.env = options.env ?? process.env;
+    // LOL_LOGS: a caller that deletes this checkout afterwards (bin/integrate) keeps the logs.
+    this.logs = this.env['LOL_LOGS'] ?? join(options.root, 'tmp', 'lol', this.name);
     this.write = options.write ?? ((text) => process.stderr.write(text));
     mkdirSync(this.logs, { recursive: true });
     for (const file of readdirSync(this.logs)) {

@@ -59,10 +59,13 @@ export type TestScope =
 export function testScope(
   changed: readonly string[],
   sources: ReadonlyMap<string, string>,
+  deleted: readonly string[] = [],
 ): TestScope {
-  const unowned = changed.find((f) => moduleOf(f) === undefined && !INERT.test(f) && !isTooling(f));
+  // A deleted file still names its module (its tests must still pass); it includes nothing.
+  const touched = [...changed, ...deleted];
+  const unowned = touched.find((f) => moduleOf(f) === undefined && !INERT.test(f) && !isTooling(f));
   if (unowned !== undefined) return { kind: 'all', because: `${unowned} belongs to no module` };
-  const reached = [...changed, ...includers(changed, sources)];
+  const reached = [...touched, ...includers(changed, sources)];
   const labels = [...new Set(reached.flatMap((f) => moduleOf(f) ?? []))].sort();
   return labels.length === 0 ? { kind: 'none' } : { kind: 'labels', labels };
 }

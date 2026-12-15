@@ -16,7 +16,7 @@ export const HELP = `Usage: bin/integrate [<branch>|<PR number>...]
   <branch>    a branch on origin, e.g. feat/net
   <N>         PR #N's head (refs/pull/N/head)
 
-In a throwaway worktree (.claude/worktrees/integrate-<pid>, on a throwaway branch from
+In a throwaway worktree (.claude/worktrees/integrate-<pid>-<random>, on a throwaway branch from
 origin/main) it builds main, then merges each target in order and rebuilds after each merge:
   conflict       the merge is aborted; the conflicting files are listed
   compile error  the merge that broke the build is named with every failing file and diagnostic,
@@ -56,7 +56,18 @@ export interface IntegrateOptions {
 /** Same-repository open PRs, oldest first. A failed query is an error, never "none open". */
 export async function openPrs(runner: Runner, root: string): Promise<string[]> {
   const result = await runner(
-    ['gh', 'pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,isCrossRepository'],
+    // gh pages internally; the limit is far above any open PR count, so the fork filter sees all.
+    [
+      'gh',
+      'pr',
+      'list',
+      '--state',
+      'open',
+      '--limit',
+      '1000',
+      '--json',
+      'number,isCrossRepository',
+    ],
     {
       cwd: root,
     },
@@ -87,8 +98,13 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
   const branch = `integrate-${o.id}`;
   const main = new Git(o.run, o.root);
   const env = { ...IDENTITY };
+  // bin/test inside the worktree writes its own logs under LOL_LOGS: here, so they outlive it.
   const sh = (command: string, log: string) =>
-    o.run(heavyWrap(['bash', '-c', command], o.env), { cwd: tree, env, logFile: join(logs, log) });
+    o.run(heavyWrap(['bash', '-c', command], o.env), {
+      cwd: tree,
+      env: { ...env, LOL_LOGS: join(logs, 'test-run') },
+      logFile: join(logs, log),
+    });
 
   await main.out(['fetch', '--quiet', 'origin', 'main']);
   await main.out(['worktree', 'add', '--quiet', '-b', branch, tree, 'origin/main']);
@@ -120,6 +136,9 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
         continue;
       }
       const sha = (await git.out(['rev-parse', 'FETCH_HEAD'])).trim();
+      // Back out to exactly here on a red build: a target already merged makes no merge commit,
+      // so HEAD^ would drop the previous good one.
+      const before = (await git.out(['rev-parse', 'HEAD'])).trim();
       if (
         !(await git.ok([
           'merge',
@@ -142,7 +161,7 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
           `${label}: COMPILE ERROR once merged (backed out; log tmp/lol/integrate/${slug}.log)`,
         );
         for (const l of await digest(join(logs, `${slug}.log`))) report.push(`    ${l}`);
-        await git.out(['reset', '--quiet', '--hard', 'HEAD^']);
+        await git.out(['reset', '--quiet', '--hard', before]);
         failed = true;
         continue;
       }
@@ -166,7 +185,7 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
         const why =
           list.length > 0 ? list.map((l) => l.trim()) : await digest(join(logs, 'test.log'));
         tests = [
-          `TESTS FAIL on the ${merged} merged target(s) (log tmp/lol/integrate/test.log):`,
+          `TESTS FAIL on the ${merged} merged target(s) (logs tmp/lol/integrate/test.log and test-run/):`,
           ...why.map((l) => `    ${l}`),
         ].join('\n');
       }
@@ -215,7 +234,8 @@ if (import.meta.main) {
       test: process.env['LOL_INTEGRATE_TEST'] ?? 'bin/test',
       env: process.env,
       write: (t) => process.stdout.write(t),
-      id: String(process.pid),
+      // Unique per run: a reused pid never names a worktree a killed run left behind.
+      id: `${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
       signal: abort.signal,
     });
     return code;

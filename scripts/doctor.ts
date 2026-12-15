@@ -236,8 +236,12 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
         : (await run(['git', 'config', `branch.${branch}.merge`], { cwd: git.cwd })).stdout.trim();
     const pushed = branch !== undefined && merge === `refs/heads/${branch}`;
     const pr = branch === undefined ? undefined : prs.get(branch);
-    if (branch === undefined) why = 'detached HEAD';
-    else if (pr !== undefined && (pr.state === 'MERGED' || pr.state === 'CLOSED'))
+    if (branch === undefined) {
+      // A detached HEAD with commits of its own is work in progress; one on origin/main is spent.
+      const head = (await run(['git', 'rev-parse', 'HEAD'], { cwd: tree.path })).stdout.trim();
+      if (await git.ok(['merge-base', '--is-ancestor', head, 'origin/main']))
+        why = 'a detached HEAD already on origin/main';
+    } else if (pr !== undefined && (pr.state === 'MERGED' || pr.state === 'CLOSED'))
       why = `${branch}'s PR is ${pr.state.toLowerCase()}`;
     else if (pushed && remote !== undefined && !remote.has(branch))
       why = `${branch} was pushed and is gone from origin`;
@@ -248,7 +252,7 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       why = `${branch} is merged into origin/main`;
     }
     if (why === undefined) {
-      ok(r, `${rel} (${size}) on ${branch}: in flight`);
+      ok(r, `${rel} (${size}) on ${branch ?? 'a detached HEAD with its own commits'}: in flight`);
       continue;
     }
     stale += 1;
@@ -269,10 +273,11 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       continue;
     }
     const tip = (await git.out(['rev-parse', `refs/heads/${branch}`])).trim();
+    // Only what is live decides: the exact head GitHub merged, or freshly fetched origin/main. A
+    // stale origin/<branch> ref is not evidence: the next prune removes it.
     const keptElsewhere =
-      tip === pr?.head ||
-      (await git.ok(['merge-base', '--is-ancestor', tip, 'origin/main'])) ||
-      (await git.out(['branch', '-r', '--contains', tip])).trim() !== '';
+      (pr?.state === 'MERGED' && tip === pr.head) ||
+      (await git.ok(['merge-base', '--is-ancestor', tip, 'origin/main']));
     if (keptElsewhere) {
       await git.out(['branch', '-D', branch]);
       note(r, `removed ${rel} and its branch (${why})`);

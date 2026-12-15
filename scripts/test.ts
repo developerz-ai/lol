@@ -49,7 +49,11 @@ if (import.meta.main) {
       if (base === undefined) {
         steps.note('no merge base with origin/main: every module');
       } else {
-        const scope = testScope(await git.changedFiles(base), await git.sources());
+        const scope = testScope(
+          await git.changedFiles(base),
+          await git.sources(),
+          await git.deletedFiles(base),
+        );
         if (scope.kind === 'none') {
           await steps.summary('green', 'no module changed, no tests run');
           return EXIT.ok;

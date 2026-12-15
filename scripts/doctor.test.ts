@@ -64,6 +64,12 @@ beforeAll(async () => {
   await git(repo, 'push', '-q', 'origin', '--delete', 'dirty');
   writeFileSync(join(repo, '.claude/worktrees/dirty/wip.txt'), 'wip');
   mkdirSync(join(repo, 'build/oops'), { recursive: true });
+  // A detached worktree with a commit only its HEAD holds: work in progress, never stale.
+  const detached = join(repo, '.claude/worktrees/detached');
+  await git(repo, 'worktree', 'add', '-q', '--detach', detached, 'origin/main');
+  writeFileSync(join(detached, 'd.txt'), 'd');
+  await git(detached, 'add', '-A');
+  await git(detached, 'commit', '-qm', 'detached work');
 
   const report1 = await doctor(withEnv, repo, false);
   first = report1.lines.join('\n');
@@ -116,6 +122,11 @@ describe('doctor --prune', () => {
     expect(pruned).toContain('kept branch gone');
     const branches = await run(['git', 'branch', '--list', 'gone', 'landed'], { cwd: repo });
     expect(branches.stdout.trim()).toBe('gone');
+  });
+
+  test('a detached worktree with its own commit is kept', () => {
+    expect(oks(first)).toContain('.claude/worktrees/detached (');
+    expect(existsSync(join(repo, '.claude/worktrees/detached'))).toBe(true);
   });
 
   test('removes the clean stale worktrees, never a live one', () => {

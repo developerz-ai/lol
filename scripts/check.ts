@@ -86,7 +86,9 @@ async function scriptsStage(c: Ctx): Promise<void> {
   await c.steps.step('typecheck', ['bun', 'x', 'tsc', '--noEmit', '-p', 'tsconfig.json'], {
     cwd: c.root,
   });
-  await c.steps.step('lint', ['bun', 'x', 'biome', 'ci', 'scripts'], { cwd: c.root });
+  await c.steps.step('lint', ['bun', 'x', 'biome', 'ci', '--error-on-warnings', 'scripts'], {
+    cwd: c.root,
+  });
   await c.steps.step('scripts tests', ['bun', 'test', 'scripts'], { cwd: c.root });
   if (Bun.which('shellcheck') === null) {
     if (c.env['GITHUB_ACTIONS'] !== undefined) throw refuse(`${SCRIPT}: shellcheck missing in CI`);

@@ -70,13 +70,20 @@ export class Git {
 
   /** Changed against base, committed or not, plus untracked; deletions left out. */
   async changedFiles(base: string): Promise<string[]> {
-    const changed = await this.lines(['diff', '--name-only', '--diff-filter=d', base]);
+    // --no-renames: a move is a deletion plus an addition, so the old path is never lost.
+    const changed = await this.lines([
+      'diff',
+      '--no-renames',
+      '--name-only',
+      '--diff-filter=d',
+      base,
+    ]);
     const untracked = await this.lines(['ls-files', '--others', '--exclude-standard']);
     return [...new Set([...changed, ...untracked])].sort();
   }
 
   async deletedFiles(base: string): Promise<string[]> {
-    return this.lines(['diff', '--name-only', '--diff-filter=D', base]);
+    return this.lines(['diff', '--no-renames', '--name-only', '--diff-filter=D', base]);
   }
 
   async worktrees(): Promise<Worktree[]> {

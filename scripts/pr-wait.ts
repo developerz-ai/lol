@@ -5,7 +5,7 @@
 // It sleeps on GitHub's event stream (`gh event listen`: check suites, reviews, pushes, state)
 // and re-reads the PR after each event, so many waiting agents cost nothing between events.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
 import { isDzReview, parseDzReview } from './lib/dz';
@@ -31,7 +31,8 @@ A failed check ends the wait at once: the fix is a push.
 Exit codes: 0 green (it prints the merge command pinned to the verified head) · 1 any other
 verdict · 2 timed out while pending · 64 bad usage · 75 gh or bun is missing`;
 
-const DZ_LOGIN = 'developerz-ai';
+/** The developerz.ai reviewer's GitHub App account, exactly. */
+const DZ_LOGIN = 'developerz-ai[bot]';
 const LISTEN_CAP_S = 300;
 
 /** pr.required_checks from .dz/maintainer/maintainer.yml (a YAML list of strings). */
@@ -82,6 +83,8 @@ export interface Deps {
   readonly sleep: (ms: number) => Promise<void>;
   readonly write: (text: string) => void;
   readonly required: readonly string[];
+  /** developerz.ai reviews this repo (.dz/maintainer/ exists): a green needs its review of the head. */
+  readonly requireDz: boolean;
 }
 
 async function facts(deps: Deps, pr: number, waitedMs: number): Promise<PrFacts> {
@@ -99,6 +102,7 @@ async function facts(deps: Deps, pr: number, waitedMs: number): Promise<PrFacts>
     checks,
     failedJobs,
     required: deps.required,
+    requireDz: deps.requireDz,
     dzBody,
     dz: dzBody === undefined ? undefined : parseDzReview(dzBody),
     unresolvedThreads: threads.filter((t) => !t.resolved).length,
@@ -229,6 +233,7 @@ if (import.meta.main) {
         sleep: (ms) => Bun.sleep(ms),
         write: (t) => process.stdout.write(t),
         required,
+        requireDz: existsSync(join(root, '.dz/maintainer')),
       },
       pr,
       budget,

@@ -73,6 +73,7 @@ function deps(w: World, listen?: Listen): { deps: Deps; out: string[]; listens: 
       },
       write: (t) => out.push(t),
       required: ['check'],
+      requireDz: false,
     },
     out,
     listens,
@@ -146,6 +147,15 @@ describe('waitPr: failures first', () => {
     expect(await waitPr(d.deps, 7, 120_000)).toBe(2);
     expect(d.out.join('')).toContain('gh event listen is unavailable');
   });
+});
+
+test('a look-alike reviewer login is not developerz.ai', async () => {
+  const d = deps(
+    world({ reviews: [{ user: { login: 'developerz-ai-fake' }, body: review(head) }] }),
+  );
+  // Its check still marks developerz.ai as taking part, so without its own review this waits.
+  expect(await waitPr(d.deps, 7, 1000)).toBe(2);
+  expect(d.out.join('')).toContain('developerz.ai: no review');
 });
 
 describe('waitPr: green', () => {

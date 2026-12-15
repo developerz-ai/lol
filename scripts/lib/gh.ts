@@ -112,7 +112,7 @@ export class Gh {
     throw new ScriptExit(1, `gh pr checks ${pr} failed (${result.code}): ${result.stderr.trim()}`);
   }
 
-  /** The body of the newest review by `login` whose body passes `keep`, or undefined. */
+  /** The body of the newest review by exactly `login` whose body passes `keep`, or undefined. */
   async latestReviewBody(
     pr: number,
     login: string,
@@ -122,7 +122,8 @@ export class Gh {
       'api',
       `repos/{owner}/{repo}/pulls/${pr}/reviews?per_page=100`,
     ]);
-    const mine = reviews.filter((r) => (r.user?.login ?? '').startsWith(login) && keep(r.body));
+    // The exact account: a look-alike login must never pass for the reviewer.
+    const mine = reviews.filter((r) => r.user?.login === login && keep(r.body));
     return mine.at(-1)?.body;
   }
 

@@ -69,6 +69,13 @@ describe('testScope', () => {
     ).toEqual({ kind: 'none' });
   });
 
+  test('deleting only a module source still tests that module', () => {
+    expect(testScope([], sources, ['src/lol/store/db.cpp'])).toEqual({
+      kind: 'labels',
+      labels: ['store'],
+    });
+  });
+
   test("a header's includers bring their modules", () => {
     expect(testScope(['src/lol/a/a.hpp'], sources)).toEqual({ kind: 'labels', labels: ['a', 'b'] });
   });

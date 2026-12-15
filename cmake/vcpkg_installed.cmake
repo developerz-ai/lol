@@ -3,7 +3,7 @@
 #
 # A new worktree would otherwise unpack every package from the binary cache into its own
 # build/vcpkg_installed (about 40 s and 1 GB each). The tree is keyed by everything that decides
-# its contents: vcpkg.json (dependencies and baseline), the overlay ports, the manifest features and
+# its contents: vcpkg.json (dependencies and baseline), vcpkg-configuration.json, the overlay ports, the manifest features and
 # the compiler (vcpkg's package ABI includes it) and the triplets. Two checkouts with the same key get byte-identical
 # trees, so sharing one is safe; a branch that changes vcpkg.json gets a tree of its own instead of
 # rewriting the one its neighbours compile against. vcpkg's own lock serialises concurrent installs.
@@ -39,6 +39,11 @@ set(lol_vcpkg_key_inputs
   "${VCPKG_MANIFEST_FEATURES}|${lol_cxx}|${VCPKG_TARGET_TRIPLET}|${VCPKG_HOST_TRIPLET}|$ENV{VCPKG_DEFAULT_TRIPLET}|$ENV{VCPKG_DEFAULT_HOST_TRIPLET}|${lol_host_arch}|")
 file(READ ${CMAKE_CURRENT_LIST_DIR}/../vcpkg.json lol_manifest)
 string(APPEND lol_vcpkg_key_inputs "${lol_manifest}")
+# Registries and their baselines, when the repo has a vcpkg-configuration.json.
+if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/../vcpkg-configuration.json)
+  file(READ ${CMAKE_CURRENT_LIST_DIR}/../vcpkg-configuration.json lol_vcpkg_config)
+  string(APPEND lol_vcpkg_key_inputs "|${lol_vcpkg_config}")
+endif()
 file(GLOB_RECURSE lol_ports RELATIVE ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_CURRENT_LIST_DIR}/../vcpkg-ports/*)
 list(SORT lol_ports)
 foreach(port IN LISTS lol_ports)

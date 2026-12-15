@@ -16,6 +16,7 @@ const facts = (over: Partial<PrFacts> = {}): PrFacts => {
     ],
     failedJobs: [],
     required: ['check'],
+    requireDz: false,
     unresolvedThreads: 0,
     waitedMs: 0,
     ...over,
@@ -61,6 +62,16 @@ describe('prStatus: everything that is not green', () => {
     expect(
       verdict({ dzBody: `<!-- dz-reviewed-head: ${head} -->\n**Verdict: Changes requested.**` }),
     ).toBe('threads');
+  });
+
+  test('a repo reviewed by developerz.ai: green checks without its review are pending', () => {
+    expect(
+      verdict({
+        requireDz: true,
+        dzBody: undefined,
+        checks: [{ name: 'check', bucket: 'pass', link: '' }],
+      }),
+    ).toBe('pending');
   });
 
   test('an unresolved thread holds the merge', () => {
