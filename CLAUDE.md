@@ -49,7 +49,7 @@ heavy bin/check                            # THE gate: public-tree scan, clang-f
 heavy bin/ci <leg>                         # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard
 heavy bin/integrate [branches|PRs]         # do the open PRs build and pass together? conflicts and breaking merges, per branch
 bin/pr-wait <pr> [--timeout 30m]           # wait for CI + the developerz.ai review without polling; 0 merge-ready, 1 red, 2 timeout
-bin/tidy <files>                           # clang-tidy with the matching LLVM runner
+bin/tidy [--preset p] <files>              # clang-tidy, one process per file in parallel, over a preset's compile database
 bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
 ```
 Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.
