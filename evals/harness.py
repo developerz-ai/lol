@@ -901,12 +901,15 @@ class Spend:
         req = urllib.request.Request(
             "https://openrouter.ai/api/v1/key", headers={"Authorization": f"Bearer {key}"}
         )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return float(json.load(resp)["data"]["usage"])
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            print(f"evals: could not read OpenRouter key usage ({e})", file=sys.stderr)
-            return None
+        for attempt in range(3):  # a reset connection is common and transient
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return float(json.load(resp)["data"]["usage"])
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                error = e
+                time.sleep(2 * (attempt + 1))
+        print(f"evals: could not read OpenRouter key usage ({error})", file=sys.stderr)
+        return None
 
     def record(self, usage: Usage) -> None:
         if usage.cost_usd is None:

@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Tool selection: given a goal in a dev's own words, does the model reach for the right tool,
+with plausible arguments, on its FIRST call?
+
+It gates tool renames and consolidations (forge -> pr/pr_write, fetch + web_search -> web, the
+MCP lazy gateway): a rename that leaves models reaching for the old verb, or a merged tool whose
+description no longer wins its goals, shows here before it ships.
+
+Usage (through evals/run.sh):
+  evals/run.sh tools --dry-run
+  evals/run.sh tools --model REF [--k 3] [--max-cost USD] [--billing openrouter] [--out FILE]
+
+The surface is evals/tool-selection/surface.json: the system prompt and tool definitions the
+main agent of a judged run is really given, generated from lol's own code and checked against
+it by tests/evals_surface_test.cpp (a stale snapshot fails the gate). Never a hand-written copy:
+a smaller stub would measure selection over a surface no run has.
+
+A case (evals/tool-selection/cases.jsonl): {id, prompt, expect: [target, ...], args?: {key:
+regex}, must_not?: [target, ...]}. A target is a tool, or "tool:action" for a tool that takes an
+`action` argument (e.g. "pr_write:merge"): the suite gates tool AND action, so consolidating
+verbs into one tool keeps every goal scored. Passing = the first tool call hits one of `expect`
+(expect [] = no tool call at all), every `args` regex matches the JSON of that argument (a key
+"a|b" accepts either argument), and the call hits nothing in `must_not`. Hard negatives live in `must_not`: a read goal
+must never pick a write verb (pr_merge, pr_reply, write). Only the first call is scored: a model
+that looks around first and then picks right still pays the turn, and that is the judgement.
+
+--dry-run calls no model. It validates every case against the surface (each named tool exists,
+each args key is in that tool's schema) and scores two scripted models: an oracle answering each
+case as specified must score 100%, and a contrarian picking a forbidden or wrong tool must fail
+every case, which proves the scorer discriminates.
+
+Paid runs go through OpenRouter's OpenAI-compatible endpoint (OPENROUTER_API_KEY) with the
+existing spend cap (--max-cost, --billing openrouter), k samples per case; the report gives
+pass^k per case and the overall first-call accuracy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib.util
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SURFACE = HERE / "tool-selection" / "surface.json"
+CASES = HERE / "tool-selection" / "cases.jsonl"
+ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+MAX_TOKENS = 512  # a first call needs no more; it also bounds the cost of a case
+
+_spec = importlib.util.spec_from_file_location("harness", HERE / "harness.py")
+harness = importlib.util.module_from_spec(_spec)
+sys.modules.setdefault("harness", harness)
+_spec.loader.exec_module(harness)
+EvalError = harness.EvalError
+
+
+@dataclasses.dataclass(frozen=True)
+class Case:
+    id: str
+    prompt: str
+    expect: tuple[str, ...]
+    args: dict[str, str]
+    must_not: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Call:
+    """The model's first tool call; name None = it answered without calling a tool."""
+
+    name: str | None
+    args: dict
+
+
+def load_surface(path: Path = SURFACE) -> dict:
+    try:
+        surface = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise EvalError(f"{path}: {e}") from e
+    if not surface.get("tools") or not surface.get("system"):
+        raise EvalError(f"{path}: no tools or no system prompt: an empty surface is never green")
+    return surface
+
+
+def load_cases(path: Path = CASES) -> list[Case]:
+    cases = []
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise EvalError(f"{path}:{n}: {e}") from e
+        unknown = set(raw) - {"id", "prompt", "expect", "args", "must_not"}
+        if unknown or not isinstance(raw.get("id"), str) or not isinstance(raw.get("prompt"), str) \
+                or not isinstance(raw.get("expect"), list):
+            raise EvalError(f"{path}:{n}: a case is {{id, prompt, expect: [], args?, must_not?}}")
+        for pattern in raw.get("args", {}).values():
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise EvalError(f"{path}:{n}: bad regex {pattern!r}: {e}") from e
+        cases.append(Case(raw["id"], raw["prompt"], tuple(raw["expect"]), dict(raw.get("args", {})),
+                          tuple(raw.get("must_not", []))))
+    if not cases:
+        raise EvalError(f"{path}: no cases: an empty suite is never green")
+    if len({c.id for c in cases}) != len(cases):
+        raise EvalError(f"{path}: case ids must be unique")
+    return cases
+
+
+def split_target(target: str) -> tuple[str, str | None]:
+    name, _, action = target.partition(":")
+    return name, action or None
+
+
+def hits(target: str, call: Call) -> bool:
+    name, action = split_target(target)
+    return call.name == name and (action is None or call.args.get("action") == action)
+
+
+def validate(cases: list[Case], surface: dict) -> list[str]:
+    """Every tool (and action) a case names exists in the surface; every args key is in the
+    schema of an expected tool."""
+    tools = {t["name"]: t for t in surface["tools"]}
+    problems = []
+    for c in cases:
+        for target in (*c.expect, *c.must_not):
+            name, action = split_target(target)
+            if name not in tools:
+                problems.append(f"{c.id}: no tool {name!r} in the surface")
+            elif action is not None:
+                prop = tools[name].get("input_schema", {}).get("properties", {}).get("action", {})
+                if action not in prop.get("enum", []):
+                    problems.append(f"{c.id}: {name} has no action {action!r}")
+        if set(c.expect) & set(c.must_not):
+            problems.append(f"{c.id}: a target is both expected and forbidden")
+        for keys in c.args:
+            if not c.expect:
+                problems.append(f"{c.id}: args given for a case that expects no call")
+            for name in (split_target(t)[0] for t in c.expect):
+                props = tools.get(name, {}).get("input_schema", {}).get("properties", {})
+                if name in tools and not any(k in props for k in keys.split("|")) \
+                        and name not in {"bash"}:
+                    problems.append(f"{c.id}: none of {keys!r} is an argument of {name}")
+    return problems
+
+
+def score(case: Case, call: Call) -> tuple[bool, str]:
+    """Pass/fail of one first call, with the reason."""
+    if not case.expect:
+        return (call.name is None, "answered without a tool" if call.name is None
+                else f"called {call.name} where no tool was needed")
+    if call.name is None:
+        return False, "no tool call"
+    shown = call.name + (f":{call.args['action']}" if isinstance(call.args.get("action"), str) else "")
+    if any(hits(t, call) for t in case.must_not):
+        return False, f"called forbidden {shown}"
+    if not any(hits(t, call) for t in case.expect):
+        return False, f"called {shown}, expected {'/'.join(case.expect)}"
+    for keys, pattern in case.args.items():
+        present = [k for k in keys.split("|") if k in call.args]
+        if not present:
+            if call.name == "bash" and "command" in call.args:
+                present = ["command"]  # bash carries every intent in its command
+            else:
+                return False, f"{call.name} without {keys}"
+        if not any(re.search(pattern, json.dumps(call.args[k]), re.I) for k in present):
+            return False, f"{call.name} {keys} does not match /{pattern}/"
+    return True, shown
+
+
+# ---------- models ----------
+
+
+def openai_tools(surface: dict) -> list[dict]:
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                              "parameters": t["input_schema"]}}
+            for t in surface["tools"]]
+
+
+def first_call_from(response: dict) -> tuple[Call, float | None, int, int]:
+    """(first call, cost in USD or None, prompt tokens, completion tokens) of a chat response."""
+    choices = response.get("choices") or []
+    message = choices[0].get("message", {}) if choices else {}
+    calls = message.get("tool_calls") or []
+    usage = response.get("usage") or {}
+    cost = usage.get("cost")
+    tokens = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+    if not calls:
+        return Call(None, {}), None if cost is None else float(cost), *tokens
+    fn = calls[0].get("function", {})
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except json.JSONDecodeError:
+        args = {"_unparsed": fn.get("arguments")}
+    return Call(fn.get("name"), args if isinstance(args, dict) else {}), \
+        None if cost is None else float(cost), *tokens
+
+
+class OpenRouter:
+    """One real request per sample, on the provider path lol uses for OpenRouter."""
+
+    def __init__(self, model: str, surface: dict):
+        self.model = model
+        self.key = os.environ.get("OPENROUTER_API_KEY")
+        if not self.key:
+            raise EvalError("OPENROUTER_API_KEY is not set")
+        self.system = surface["system"]
+        self.tools = openai_tools(surface)
+
+    def first_call(self, prompt: str) -> tuple[Call, float | None, int, int]:
+        body = json.dumps({
+            "model": self.model, "max_tokens": MAX_TOKENS, "tool_choice": "auto",
+            "messages": [{"role": "system", "content": self.system},
+                         {"role": "user", "content": prompt}],
+            "tools": self.tools, "usage": {"include": True},
+        }).encode()
+        req = urllib.request.Request(ENDPOINT, data=body, headers={
+            "Authorization": f"Bearer {self.key}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return first_call_from(json.load(resp))
+        except urllib.error.HTTPError as e:
+            raise EvalError(f"provider answered {e.code}: {e.read()[:300]!r}") from e
+        except (OSError, ValueError) as e:
+            raise EvalError(f"provider request failed: {e}") from e
+
+
+class Scripted:
+    """A model that answers from a function of the case: for the dry-run."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.cases: dict[str, Case] = {}
+
+    def first_call(self, prompt: str) -> tuple[Call, float | None, int, int]:
+        return self.answer(self.cases[prompt]), 0.0, 0, 0
+
+
+def oracle(case: Case) -> Call:
+    if not case.expect:
+        return Call(None, {})
+    name, action = split_target(case.expect[0])
+    args = {} if action is None else {"action": action}
+    for keys, pattern in case.args.items():
+        sample = re.sub(r"\\(.)", r"\1", pattern.split("|")[0])
+        args[keys.split("|")[0]] = sample
+    return Call(name, args)
+
+
+def contrarian(case: Case) -> Call:
+    if case.must_not:
+        name, action = split_target(case.must_not[0])
+        return Call(name, {} if action is None else {"action": action})
+    if not case.expect:
+        return Call("bash", {"command": "true"})
+    return Call(None, {})  # a goal that needs a tool, answered without one
+
+
+# ---------- runs ----------
+
+
+def run(cases: list[Case], model, k: int, spend) -> list[dict]:
+    rows = []
+    for c in cases:
+        for sample in range(1, k + 1):
+            if spend is not None:
+                spend.remaining()
+            call, cost, tin, tout = model.first_call(c.prompt)
+            if spend is not None:
+                spend.record(harness.Usage(tin, tout, 0, cost))
+                spend.reconcile()
+            ok, why = score(c, call)
+            rows.append({"case": c.id, "sample": sample, "pass": ok, "why": why, "tool": call.name,
+                         "args": call.args, "cost_usd": cost, "tokens_in": tin, "tokens_out": tout})
+    return rows
+
+
+def report(rows: list[dict], model: str) -> str:
+    if not rows:
+        raise EvalError("no results: an empty table is never green")
+    by_case: dict[str, list[dict]] = {}
+    for r in rows:
+        by_case.setdefault(r["case"], []).append(r)
+    k = max(len(v) for v in by_case.values())
+    costs = [r["cost_usd"] for r in rows]
+    cost = "?" if None in costs else f"${sum(costs):.4f}"
+    lines = [f"# Tool selection: {model}", "",
+             f"first call only; pass^{k} = every one of {k} samples passed", "",
+             "| case | pass^k | samples | first calls |", "|---|---|---|---|"]
+    for case, rs in by_case.items():
+        tools = ", ".join(sorted({str(r["tool"]) for r in rs}))
+        lines.append(f"| {case} | {'yes' if all(r['pass'] for r in rs) else 'no'} | "
+                     f"{sum(r['pass'] for r in rs)}/{len(rs)} | {tools} |")
+    passed = sum(all(r["pass"] for r in rs) for rs in by_case.values())
+    lines += ["", f"**pass^{k}: {passed}/{len(by_case)} cases** · first-call accuracy "
+              f"{sum(r['pass'] for r in rows)}/{len(rows)} · cost {cost}"]
+    return "\n".join(lines) + "\n"
+
+
+def dry_run(cases: list[Case], surface: dict) -> int:
+    problems = validate(cases, surface)
+    for p in problems:
+        print(f"FAIL {p}")
+    verdicts = {}
+    for name, fn in (("oracle", oracle), ("contrarian", contrarian)):
+        model = Scripted(fn)
+        model.cases = {c.prompt: c for c in cases}
+        verdicts[name] = run(cases, model, 1, None)
+    oracle_misses = [r for r in verdicts["oracle"] if not r["pass"]]
+    contrarian_hits = [r for r in verdicts["contrarian"] if r["pass"]]
+    for r in oracle_misses:
+        print(f"FAIL {r['case']}: the oracle answer does not pass its own case ({r['why']})")
+    for r in contrarian_hits:
+        print(f"FAIL {r['case']}: a wrong answer passes ({r['tool']})")
+    bad = len(problems) + len(oracle_misses) + len(contrarian_hits)
+    print(f"tools dry-run: {len(cases)} cases over {len(surface['tools'])} tools; "
+          f"oracle {len(cases) - len(oracle_misses)}/{len(cases)}, "
+          f"contrarian {len(contrarian_hits)}/{len(cases)}; {'green' if not bad else f'{bad} problem(s)'}")
+    return 1 if bad else 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="evals/run.sh tools")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--model")
+    ap.add_argument("--k", type=int, default=3)
+    ap.add_argument("--max-cost", type=float)
+    ap.add_argument("--billing", choices=("openrouter",))
+    ap.add_argument("--surface", default=str(SURFACE))
+    ap.add_argument("--cases", default=str(CASES))
+    ap.add_argument("--out")
+    args = ap.parse_args(argv)
+    try:
+        surface = load_surface(Path(args.surface))
+        cases = load_cases(Path(args.cases))
+        if args.dry_run:
+            return dry_run(cases, surface)
+        if not args.model:
+            raise EvalError("a paid run needs --model (or --dry-run)")
+        if args.k < 1:
+            raise EvalError("--k must be >= 1")
+        if args.max_cost is None:
+            raise EvalError("a paid run needs --max-cost")
+        problems = validate(cases, surface)
+        if problems:
+            raise EvalError("cases do not match the surface:\n" + "\n".join(problems))
+        spend = harness.Spend(args.max_cost, args.billing)
+        rows = run(cases, OpenRouter(args.model, surface), args.k, spend)
+        text = report(rows, args.model)
+        if args.out:
+            Path(args.out).write_text(text)
+            Path(args.out).with_suffix(".jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows))
+        sys.stdout.write(text)
+        return 0
+    except EvalError as e:
+        print(f"evals tools: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
