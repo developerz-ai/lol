@@ -26,20 +26,16 @@ namespace {
 
 namespace asio = boost::asio;
 
-// The URL as errors show it: no userinfo, query or fragment, where signed download URLs keep
-// their credentials.
+// The URL as errors show it: scheme, host, port and path, rebuilt from the parsed URL, so
+// userinfo, the query and the fragment (where signed download URLs keep their credentials)
+// never reach a message. A URL that does not parse shows as a fixed placeholder.
 std::string shown(std::string_view url) {
-    url = url.substr(0, url.find_first_of("?#"));
-    const auto scheme_end = url.find("://");
-    if (scheme_end == std::string_view::npos) {
-        return std::string{url};
+    const auto parsed = net::parse_url(url);
+    if (!parsed) {
+        return "<invalid URL>";
     }
-    const auto authority = scheme_end + 3;
-    const auto at = url.find('@', authority);
-    if (at == std::string_view::npos || at > url.find('/', authority)) {
-        return std::string{url};
-    }
-    return std::format("{}{}", url.substr(0, authority), url.substr(at + 1));
+    const std::string_view target = parsed->target;
+    return std::format("{}{}", parsed->origin(), target.substr(0, target.find('?')));
 }
 
 // "https://host:port", the credential boundary; nullopt for what does not parse.
