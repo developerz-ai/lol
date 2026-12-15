@@ -71,12 +71,14 @@ settle(std::chrono::milliseconds quiet, Ready ready, Collect collect, Now now) {
 }
 
 // Watches files (config.toml, .mcp.json, ~/.lol/mcp.json) for edits, debounced: a burst of writes
-// (an editor's save, `lol init`) is reported once. Linux inotify on the parent directory, so
-// atomic saves (write temp + rename) and files created later are seen; a symlinked file is also
-// watched at every hop of its chain and its target (followed when any hop is re-pointed, also into
-// a directory created later) and reported under the path given. A watched
-// directory that is deleted or moved away is re-armed by path when it comes back, and its nearest
-// ancestor is watched meanwhile, so fd() wakes an event loop then. Owns the inotify fd.
+// (an editor's save, `lol init`) is reported once. Linux inotify on directories, so atomic saves
+// (write temp + rename) and files created later are seen. A file depends on every entry its path
+// resolves through: each directory on the way, each symlink (in any component) and the final
+// target, or the first missing directory that blocks the walk. All of them are watched and a
+// change to any is reported under the path given. Watches follow inodes, so on any change to the
+// structure the whole set is resolved again by path and reconciled with the kernel; a file whose
+// dependencies moved is reported. A directory that cannot be watched yet has its nearest existing
+// ancestor watched, so fd() wakes an event loop when it appears. Owns the inotify fd.
 class FileWatcher {
 public:
     [[nodiscard]] static std::expected<FileWatcher, Error>
@@ -101,49 +103,41 @@ public:
 
 private:
     using Changed = std::set<std::filesystem::path>;
+    // Where a file's dependency is watched: a watch descriptor (-1: not watchable yet) and a name.
+    using Binding = std::pair<int, std::string>;
 
     struct Dir {
-        std::filesystem::path path;              // the first path watched; re-armed by it
-        std::set<std::filesystem::path> aliases; // every path it was watched under
-        std::map<std::string, std::set<std::filesystem::path>> names; // name → paths to report
-    };
-
-    struct Link {
-        std::vector<std::filesystem::path> hops; // symlinks after the file, then its target
-        bool pending = false; // a hop's directory is missing; its nearest ancestor is watched
+        std::map<std::string, std::set<std::filesystem::path>> names; // name → files to report
     };
 
     FileWatcher(int fd, std::chrono::milliseconds debounce) : fd_{fd}, debounce_{debounce} {}
 
-    [[nodiscard]] std::expected<void, Error> watch(const std::filesystem::path& dir,
-                                                   const std::string& name,
-                                                   const std::filesystem::path& report_as);
+    // Resolves every file's dependencies by path and makes the kernel's watches match: watches
+    // still needed keep their descriptor (same inode), new ones are added, the rest removed. A file
+    // whose bindings changed is reported: it may read differently now.
+    void reconcile(Changed& changed);
 
-    // Reads pending events (a bounded number of reads); adds watched files that changed.
-    [[nodiscard]] std::expected<void, Error> drain(Changed& changed);
+    // Watches the nearest existing ancestor of `dir` for creations; its descriptor, or -1.
+    [[nodiscard]] int watch_ancestor(const std::filesystem::path& dir);
 
-    // Re-arms directories that went away, once they exist again; reports their files. While one
-    // is missing, its nearest existing ancestor is watched so fd() wakes when it comes back.
-    void rearm(Changed& changed);
-    void watch_ancestor(const std::filesystem::path& dir);
+    // Reads pending events (a bounded number of reads); adds watched files that changed. True
+    // when the structure may have changed (a watched directory went away, an ancestor woke, or
+    // events were lost), so reconcile() must run even with nothing reported.
+    [[nodiscard]] std::expected<bool, Error> drain(Changed& changed);
 
-    // Re-resolves a file's symlink chain when it changed or is pending, moving the hop watches;
-    // reports the file when a pending chain resolves.
-    void refresh_links(Changed& changed);
-    void refresh_link(const std::filesystem::path& file, Link& link, Changed& changed);
-    void unwatch(const std::filesystem::path& hop, const std::filesystem::path& report_as);
+    // drain(), then reconcile() when anything was reported or the structure moved.
+    [[nodiscard]] std::expected<void, Error> collect(Changed& changed);
 
     // Polls the fd; true when readable.
     [[nodiscard]] std::expected<bool, Error> readable(std::chrono::milliseconds timeout) const;
 
-    static void report_all(const Dir& dir, Changed& changed);
-
     int fd_ = -1;
     std::chrono::milliseconds debounce_;
-    std::map<int, Dir> dirs_; // watch descriptor → directory and the names watched in it
-    std::vector<Dir> lost_;   // directories deleted or moved away, waiting to come back
-    std::set<int> ancestors_; // watches that only wake fd() while a directory is lost
-    std::map<std::filesystem::path, Link> links_; // file → its watched symlink chain
+    std::set<std::filesystem::path> files_; // the files added
+    std::map<int, Dir> dirs_;               // descriptor → names watched in it
+    std::set<int> ancestors_;               // watches that only wake fd()
+    std::map<std::filesystem::path, std::vector<Binding>> bound_; // file → its dependencies
+    bool incomplete_ = false; // a dependency's directory could not be watched yet
 };
 
 } // namespace lol::config

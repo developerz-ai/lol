@@ -506,6 +506,105 @@ TEST_CASE("watch: a directory shared by a config and its target moved and recrea
     CHECK(unrelated->empty());
 }
 
+TEST_CASE("watch: a re-pointed chain that still reaches the old target keeps watching it",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    for (const auto* sub : {"a", "b"}) {
+        std::filesystem::create_directories(dir.path() / sub);
+    }
+    write(dir.path() / "a" / "config.toml", "[a]\n");
+    std::filesystem::create_symlink(dir.path() / "a" / "config.toml",
+                                    dir.path() / "b" / "config.toml"); // b's links back to a's
+    const auto current = dir.path() / "current";
+    std::filesystem::create_directory_symlink(dir.path() / "a", current);
+    const auto config = current / "config.toml";
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::create_directory_symlink(dir.path() / "b", dir.path() / "current.new");
+    std::filesystem::rename(dir.path() / "current.new", current);
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    write(dir.path() / "a" / "config.toml", "[b]\n"); // still the config, through b
+    const auto edited = watcher->wait(kEvent);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{config});
+}
+
+TEST_CASE("watch: a directory left again with .. is watched", "[config][watch]") {
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir.path() / "staging");
+    write(dir.path() / "real.toml", "[a]\n");
+    const auto config = dir.path() / "config.toml";
+    std::filesystem::create_symlink("staging/../real.toml", config);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::remove(dir.path() / "staging"); // the config is unreadable now
+    const auto removed = watcher->wait(kEvent);
+    REQUIRE(removed.has_value());
+    CHECK(*removed == std::vector<std::filesystem::path>{config});
+}
+
+TEST_CASE("watch: a target directory moved away, re-pointed, then recreated stays unwatched",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    for (const auto* sub : {"a", "b"}) {
+        std::filesystem::create_directories(dir.path() / sub);
+        write(dir.path() / sub / "config.toml", "[x]\n");
+    }
+    const auto config = dir.path() / "config.toml";
+    std::filesystem::create_symlink(dir.path() / "a" / "config.toml", config);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::rename(dir.path() / "a", dir.path() / "a.old");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    std::filesystem::create_symlink(dir.path() / "b" / "config.toml", dir.path() / "link.new");
+    std::filesystem::rename(dir.path() / "link.new", config);
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    std::filesystem::create_directories(dir.path() / "a"); // the old target's place, recreated
+    write(dir.path() / "a" / "config.toml", "[y]\n");
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+    write(dir.path() / "b" / "config.toml", "[z]\n");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+}
+
+TEST_CASE("watch: two files through a re-pointed directory link, the old target then moved",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    for (const auto* sub : {"a", "b"}) {
+        std::filesystem::create_directories(dir.path() / sub);
+        write(dir.path() / sub / "config.toml", "[x]\n");
+        write(dir.path() / sub / "other.toml", "[x]\n");
+    }
+    const auto current = dir.path() / "current";
+    std::filesystem::create_directory_symlink(dir.path() / "a", current);
+    const auto config = current / "config.toml";
+    const auto other = dir.path() / "a" / "other.toml";
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+    REQUIRE(watcher->add(other).has_value());
+
+    std::filesystem::create_directory_symlink(dir.path() / "b", dir.path() / "current.new");
+    std::filesystem::rename(dir.path() / "current.new", current);
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    std::filesystem::rename(dir.path() / "a", dir.path() / "a.old");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{other});
+
+    write(dir.path() / "b" / "other.toml", "[y]\n"); // neither file
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+    write(dir.path() / "b" / "config.toml", "[z]\n");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+}
+
 TEST_CASE("watch: queued edits are reported without waiting on the timeout", "[config][watch]") {
     // The report needs no wall time beyond one quiet debounce period: with the events already
     // queued, a zero timeout reports them. A watcher that held reports until a deadline, or

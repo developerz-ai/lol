@@ -45,10 +45,11 @@ std::expected<FileWatcher, Error> FileWatcher::create(std::chrono::milliseconds 
 FileWatcher::FileWatcher(FileWatcher&& other) noexcept
     : fd_{std::exchange(other.fd_, -1)}
     , debounce_{other.debounce_}
+    , files_{std::move(other.files_)}
     , dirs_{std::move(other.dirs_)}
-    , lost_{std::move(other.lost_)}
     , ancestors_{std::move(other.ancestors_)}
-    , links_{std::move(other.links_)} {
+    , bound_{std::move(other.bound_)}
+    , incomplete_{other.incomplete_} {
 }
 
 FileWatcher& FileWatcher::operator=(FileWatcher&& other) noexcept {
@@ -58,10 +59,11 @@ FileWatcher& FileWatcher::operator=(FileWatcher&& other) noexcept {
         }
         fd_ = std::exchange(other.fd_, -1);
         debounce_ = other.debounce_;
+        files_ = std::move(other.files_);
         dirs_ = std::move(other.dirs_);
-        lost_ = std::move(other.lost_);
         ancestors_ = std::move(other.ancestors_);
-        links_ = std::move(other.links_);
+        bound_ = std::move(other.bound_);
+        incomplete_ = other.incomplete_;
     }
     return *this;
 }
@@ -72,49 +74,15 @@ FileWatcher::~FileWatcher() {
     }
 }
 
-std::expected<void, Error>
-FileWatcher::watch(const fs::path& dir, const std::string& name, const fs::path& report_as) {
-    const int wd = ::inotify_add_watch(fd_, dir.c_str(), kDirEvents);
-    if (wd < 0) {
-        return std::unexpected(io_error(std::format("cannot watch {}", dir.string()), errno));
-    }
-    // The path may lead to a new directory now (the old one moved away or replaced): that
-    // subscription no longer belongs to the old one.
-    for (auto it = dirs_.begin(); it != dirs_.end();) {
-        auto& [other_wd, other] = *it;
-        const auto stale = other.names.find(name);
-        if (other_wd == wd || !other.aliases.contains(dir) || stale == other.names.end()) {
-            ++it;
-            continue;
-        }
-        stale->second.erase(report_as);
-        if (stale->second.empty()) {
-            other.names.erase(stale);
-        }
-        if (other.names.empty()) {
-            ::inotify_rm_watch(fd_, other_wd);
-            it = dirs_.erase(it);
-            continue;
-        }
-        ++it; // its alias stays: other files may still have to leave it the same way
-    }
-    auto& entry = dirs_[wd]; // the kernel returns the same wd for the same directory
-    if (entry.path.empty()) {
-        entry.path = dir; // re-armed by this path if it goes away
-    }
-    entry.aliases.insert(dir); // one directory can be reached by a link and by its real path
-    entry.names[name].insert(report_as);
-    return {};
-}
-
 namespace {
 
 // Symlinks followed before giving up, as the kernel does (SYMLOOP_MAX).
 constexpr int kMaxLinkDepth = 40;
 
-// Follows a path the way the kernel does, one component at a time, and records every symlink it
-// crosses, in a directory component (`current/config.toml` with `current` a link) or as the final
-// entry, as a real directory plus a name, so each one can be watched. A directory component that
+// Follows a path the way the kernel does, one component at a time, and records every directory it
+// enters and every symlink it crosses, in a directory component (`current/config.toml` with
+// `current` a link) or as the final entry, as a real directory plus a name, so each one can be
+// watched. A directory component that
 // does not exist blocks the walk as it blocks the kernel (`missing/../config.toml` cannot be
 // opened): the walk ends there, at the name whose creation changes the answer. Gives up after
 // kMaxLinkDepth links: a loop.
@@ -122,6 +90,9 @@ class Resolver {
 public:
     // Every symlink crossed so far, in order.
     [[nodiscard]] const std::vector<fs::path>& crossed() const { return crossed_; }
+
+    // Every directory entered so far, also one left again with `..`.
+    [[nodiscard]] const std::vector<fs::path>& traversed() const { return traversed_; }
 
     // The real path of `path`, following the final entry too; nullopt on a loop or unreadable
     // link. Components that do not exist yet are kept as they are.
@@ -166,6 +137,9 @@ private:
                 blocked_ = true; // the walk cannot pass a missing directory
                 return next;
             }
+            if (i + 1 < parts.size()) {
+                traversed_.push_back(next);
+            }
             real = std::move(next);
         }
         return real;
@@ -186,123 +160,51 @@ private:
     }
 
     std::vector<fs::path> crossed_;
+    std::vector<fs::path> traversed_;
     int budget_ = kMaxLinkDepth;
     bool blocked_ = false;
 };
 
-// The entries `file` depends on, not counting itself: each symlink crossed on the way (in any
-// component), the final path, which may not exist yet, or the first missing directory that blocks
-// the walk, and every directory leading to any of them. Each hop is a name in a directory that
-// can be watched.
-std::vector<fs::path> link_chain(const fs::path& file) {
+// Everything `file` depends on, itself first: the directories its path enters (also one left again
+// with `..`), each symlink crossed, and the final path, which may not exist yet, or the first
+// missing directory that blocks the walk. Each is a name in a directory that can be watched.
+std::vector<fs::path> dependencies(const fs::path& file) {
     Resolver resolver;
     const auto end = resolver.full(file);
-    std::vector<fs::path> hops;
-    const auto add = [&](const fs::path& hop) {
-        if (hop != file && std::ranges::find(hops, hop) == hops.end()) {
-            hops.push_back(hop);
+    std::vector<fs::path> deps{file};
+    const auto add = [&](const fs::path& dep) {
+        if (dep.has_relative_path() && std::ranges::find(deps, dep) == deps.end()) {
+            deps.push_back(dep);
         }
     };
+    std::ranges::for_each(resolver.traversed(), add);
     std::ranges::for_each(resolver.crossed(), add);
     if (end) {
         add(*end);
     }
-    // Every directory on the way to the file and to each hop, as an entry in its parent: a watch
-    // follows an inode, so a directory on the path moved away and recreated (shared by the file
-    // and its target or not) would leave the watches on the old tree. Its entry reports that, and
-    // the refresh re-binds every watch by path.
-    for (const auto& hop : std::vector<fs::path>{hops}) {
-        for (auto dir = hop.parent_path(); dir.has_relative_path(); dir = dir.parent_path()) {
-            add(dir);
-        }
-    }
-    for (auto dir = file.parent_path(); dir.has_relative_path(); dir = dir.parent_path()) {
-        add(dir);
-    }
-    return hops;
+    return deps;
 }
 
 } // namespace
 
 std::expected<void, Error> FileWatcher::add(const fs::path& file) {
     const auto absolute = file.is_absolute() ? file : fs::absolute(file);
-    if (auto watched = watch(absolute.parent_path(), absolute.filename().string(), absolute);
-        !watched) {
-        return watched;
+    const auto dir = absolute.parent_path();
+    // The directory must exist: probe it for the error; reconcile() adds the same watch again.
+    const int wd = ::inotify_add_watch(fd_, dir.c_str(), kDirEvents);
+    if (wd < 0) {
+        return std::unexpected(io_error(std::format("cannot watch {}", dir.string()), errno));
     }
-    // A symlinked config is edited at its target: watch every hop of the chain too. The file is
-    // tracked even when it is a regular file today, so it is followed once it becomes a symlink.
-    Changed ignored;
-    refresh_link(absolute, links_[absolute], ignored);
+    if (!dirs_.contains(wd)) {
+        dirs_[wd]; // owned from here, so reconcile() removes it if nothing needs it
+    }
+    files_.insert(absolute);
+    Changed ignored; // a new file has nothing to report yet
+    reconcile(ignored);
     return {};
 }
 
-void FileWatcher::refresh_link(const fs::path& file, Link& link, Changed& changed) {
-    auto hops = link_chain(file);
-    bool pending = false;
-    for (const auto& hop : hops) {
-        if (!watch(hop.parent_path(), hop.filename().string(), file)) {
-            // Its directory is not there (yet): this hop is the last one. Wake when it, or a
-            // parent on the way, appears; refresh_links() retries then.
-            pending = true;
-            watch_ancestor(hop);
-            break;
-        }
-    }
-    for (const auto& old : link.hops) {
-        if (std::ranges::find(hops, old) == hops.end()) {
-            unwatch(old, file);
-        }
-    }
-    // Re-bind the file's own watch by path: a directory link in its path may have been
-    // re-pointed or replaced, and an old hop that was the same directory shared its subscription.
-    if (!watch(file.parent_path(), file.filename().string(), file)) {
-        pending = true;
-        watch_ancestor(file);
-    }
-    if (link.pending && !pending) {
-        changed.insert(file); // the target's directory appeared; it may be written already
-    }
-    link.hops = std::move(hops);
-    link.pending = pending;
-}
-
-void FileWatcher::unwatch(const fs::path& hop, const fs::path& report_as) {
-    if (hop == report_as) {
-        return; // the primary subscription is never removed
-    }
-    // Every directory ever reached by that path: an old one moved away may still hold it.
-    for (auto it = dirs_.begin(); it != dirs_.end();) {
-        auto& [wd, dir] = *it;
-        const auto name = dir.names.find(hop.filename().string());
-        if (!dir.aliases.contains(hop.parent_path()) || name == dir.names.end()) {
-            ++it;
-            continue;
-        }
-        name->second.erase(report_as);
-        if (name->second.empty()) {
-            dir.names.erase(name);
-        }
-        if (dir.names.empty()) {
-            ::inotify_rm_watch(fd_, wd);
-            it = dirs_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-void FileWatcher::refresh_links(Changed& changed) {
-    // A change to any hop is reported under the file: the chain may be re-pointed, replaced, or
-    // no longer a symlink. A pending chain is retried on every event.
-    for (auto& [file, link] : links_) {
-        if (link.pending || changed.contains(file)) {
-            refresh_link(file, link, changed);
-        }
-    }
-}
-
-void FileWatcher::watch_ancestor(const fs::path& dir) {
+int FileWatcher::watch_ancestor(const fs::path& dir) {
     std::error_code ec;
     auto at = dir.parent_path();
     while (!at.empty() && !fs::is_directory(at, ec) && at.has_parent_path() &&
@@ -310,49 +212,52 @@ void FileWatcher::watch_ancestor(const fs::path& dir) {
         at = at.parent_path();
     }
     // IN_MASK_ADD: the ancestor may be a watched directory too; keep its events.
-    const int wd =
-        ::inotify_add_watch(fd_, at.c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR | IN_MASK_ADD);
-    if (wd >= 0 && !dirs_.contains(wd)) {
-        ancestors_.insert(wd);
-    }
+    return ::inotify_add_watch(fd_, at.c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR | IN_MASK_ADD);
 }
 
-void FileWatcher::report_all(const Dir& dir, Changed& changed) {
-    for (const auto& [name, paths] : dir.names) {
-        changed.insert(paths.begin(), paths.end());
-    }
-}
-
-void FileWatcher::rearm(Changed& changed) {
-    std::erase_if(lost_, [&](Dir& dir) {
-        const int wd = ::inotify_add_watch(fd_, dir.path.c_str(), kDirEvents);
-        if (wd < 0) {
-            watch_ancestor(dir.path); // wake fd() when it, or a parent on the way, comes back
-            return false;
-        }
-        report_all(dir, changed); // its files may have changed while it was away
-        ancestors_.erase(wd);
-        auto& entry = dirs_[wd];
-        if (entry.path.empty()) {
-            entry.path = dir.path;
-        }
-        entry.aliases.insert(dir.aliases.begin(), dir.aliases.end());
-        for (auto& [name, paths] : dir.names) {
-            entry.names[name].insert(paths.begin(), paths.end());
-        }
-        return true;
-    });
-    const bool waiting = !lost_.empty() || std::ranges::any_of(links_, [](const auto& l) {
-        return l.second.pending;
-    });
-    if (!waiting) {
-        for (const int wd : ancestors_) {
-            if (!dirs_.contains(wd)) {
-                ::inotify_rm_watch(fd_, wd);
+void FileWatcher::reconcile(Changed& changed) {
+    std::map<int, Dir> next;
+    std::set<int> wake;
+    std::map<fs::path, std::vector<Binding>> bound;
+    bool incomplete = false;
+    for (const auto& file : files_) {
+        auto& bindings = bound[file];
+        for (const auto& dep : dependencies(file)) {
+            const auto dir = dep.parent_path();
+            auto name = dep.filename().string();
+            // The kernel returns the descriptor it already has for the same directory (inode).
+            const int wd = ::inotify_add_watch(fd_, dir.c_str(), kDirEvents);
+            if (wd < 0) {
+                incomplete = true; // not there yet: wake when it, or a parent on the way, appears
+                if (const int ancestor = watch_ancestor(dir); ancestor >= 0) {
+                    wake.insert(ancestor);
+                }
+                bindings.emplace_back(-1, dep.string());
+                continue;
             }
+            next[wd].names[name].insert(file);
+            bindings.emplace_back(wd, std::move(name));
         }
-        ancestors_.clear();
+        if (const auto old = bound_.find(file); old != bound_.end() && old->second != bindings) {
+            changed.insert(file); // it resolves through other directories or names now
+        }
     }
+    const auto needed = [&](int wd) { return next.contains(wd) || wake.contains(wd); };
+    for (const auto& [wd, dir] : dirs_) {
+        if (!needed(wd)) {
+            ::inotify_rm_watch(fd_, wd);
+        }
+    }
+    for (const int wd : ancestors_) {
+        if (!needed(wd) && !dirs_.contains(wd)) {
+            ::inotify_rm_watch(fd_, wd);
+        }
+    }
+    std::erase_if(wake, [&](int wd) { return next.contains(wd); });
+    dirs_ = std::move(next);
+    ancestors_ = std::move(wake);
+    bound_ = std::move(bound);
+    incomplete_ = incomplete;
 }
 
 std::expected<bool, Error> FileWatcher::readable(std::chrono::milliseconds timeout) const {
@@ -371,8 +276,14 @@ std::expected<bool, Error> FileWatcher::readable(std::chrono::milliseconds timeo
     }
 }
 
-std::expected<void, Error> FileWatcher::drain(Changed& changed) {
+std::expected<bool, Error> FileWatcher::drain(Changed& changed) {
     alignas(inotify_event) std::array<char, std::size_t{16} * 1024> buffer{};
+    bool moved = false;
+    const auto report_all = [&](const Dir& dir) {
+        for (const auto& [name, files] : dir.names) {
+            changed.insert(files.begin(), files.end());
+        }
+    };
     for (int reads = 0; reads < kMaxReadsPerDrain; ++reads) {
         const auto n = ::read(fd_, buffer.data(), buffer.size());
         if (n < 0) {
@@ -380,7 +291,7 @@ std::expected<void, Error> FileWatcher::drain(Changed& changed) {
                 continue;
             }
             if (errno == EAGAIN) { // == EWOULDBLOCK on Linux
-                return {};
+                return moved;
             }
             return std::unexpected(io_error("file watcher read", errno));
         }
@@ -392,26 +303,19 @@ std::expected<void, Error> FileWatcher::drain(Changed& changed) {
             const std::string name{name_field.substr(0, name_field.find('\0'))};
             at += sizeof(event) + event.len;
             if ((event.mask & IN_Q_OVERFLOW) != 0) {
-                // Events were lost: report every watched file, a reload is cheap.
-                for (const auto& [wd, dir] : dirs_) {
-                    report_all(dir, changed);
-                }
+                // Events were lost: report every file, a reload is cheap.
+                changed.insert(files_.begin(), files_.end());
+                moved = true;
                 continue;
             }
             const auto dir = dirs_.find(event.wd);
             if (dir == dirs_.end()) {
+                moved = moved || ancestors_.contains(event.wd); // something appeared on the way
                 continue;
             }
             if ((event.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) != 0) {
-                // The directory is gone (or moved, so the watch follows the wrong inode): report
-                // its files and re-arm by path when it is back.
-                report_all(dir->second, changed);
-                if ((event.mask & IN_IGNORED) == 0) {
-                    ::inotify_rm_watch(fd_, event.wd);
-                }
-                watch_ancestor(dir->second.path);
-                lost_.push_back(std::move(dir->second));
-                dirs_.erase(dir);
+                report_all(dir->second); // the directory went away: its files with it
+                moved = true;
                 continue;
             }
             if (const auto watched = dir->second.names.find(name);
@@ -420,12 +324,27 @@ std::expected<void, Error> FileWatcher::drain(Changed& changed) {
             }
         }
     }
+    return moved;
+}
+
+std::expected<void, Error> FileWatcher::collect(Changed& changed) {
+    const auto before = changed.size();
+    auto moved = drain(changed);
+    if (!moved) {
+        return std::unexpected(std::move(moved.error()));
+    }
+    // A reported entry may be a directory or link on some file's way: resolve them all again.
+    if (*moved || changed.size() != before || incomplete_) {
+        reconcile(changed);
+    }
     return {};
 }
 
 std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milliseconds timeout) {
     Changed changed;
-    rearm(changed);
+    if (incomplete_) {
+        reconcile(changed); // a missing directory may be back
+    }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     // Until a watched file changes (events for other files in the dir don't count) or timeout.
     while (changed.empty()) {
@@ -436,11 +355,9 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
             return std::unexpected(std::move(ready.error()));
         }
         if (*ready) {
-            if (auto read = drain(changed); !read) {
+            if (auto read = collect(changed); !read) {
                 return std::unexpected(std::move(read.error()));
             }
-            rearm(changed);
-            refresh_links(changed);
         }
         if (changed.empty() && std::chrono::steady_clock::now() >= deadline) {
             return std::vector<fs::path>{};
@@ -450,14 +367,7 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
     auto settled = settle(
         debounce_,
         [this](std::chrono::milliseconds left) { return readable(left); },
-        [&]() -> std::expected<void, Error> {
-            if (auto read = drain(changed); !read) {
-                return read;
-            }
-            rearm(changed);
-            refresh_links(changed);
-            return {};
-        },
+        [&] { return collect(changed); },
         [] { return std::chrono::steady_clock::now(); });
     if (!settled) {
         return std::unexpected(std::move(settled.error()));
