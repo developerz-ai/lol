@@ -112,7 +112,7 @@ TEST_CASE("pr_merge refuses a head that is not green", "[tools][forge]") {
 TEST_CASE("pr_merge merges exactly the green head sha", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
-    f.gh.on({"pr", "merge", "12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
     f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
     REQUIRE_FALSE(f.h.call(forge::pr_status_tool(), {{"pr", 12}}).is_error);
     const auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}, {"method", "rebase"}});
@@ -120,7 +120,6 @@ TEST_CASE("pr_merge merges exactly the green head sha", "[tools][forge]") {
     CHECK(f.gh.count("pr merge 12 --rebase --delete-branch --match-head-commit "
                      "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") == 1);
     CHECK(f.gh.count("--admin") == 0);
-    INFO(r.content);
     CHECK(has(r.content, "merge sha 0123456789abcdef0123456789abcdef01234567"));
     CHECK(f.gh.count("api graphql") == 1); // the recorded green sha, no second status call
 }
@@ -129,7 +128,7 @@ TEST_CASE("pr_merge reports the forge's refusal with the current verdict", "[too
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));
-    f.gh.on({"pr", "merge"},
+    f.gh.on({"pr merge"},
             {.exit_code = 1,
              .out = "",
              .err = "head branch was modified. Review and try the merge again."});

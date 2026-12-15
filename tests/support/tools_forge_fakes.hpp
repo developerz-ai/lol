@@ -39,8 +39,9 @@ public:
 
     ~FakeGhRunner() override { state().stop_waits(); }
 
-    // Every needle must occur in the space-joined argv. Calling `on` again with the same needles
-    // queues another output: they are served in order, the last one repeats.
+    // Every needle must occur in the space-joined argv (substrings: "merge" also matches
+    // "mergeCommit", so name a command as one phrase, e.g. "pr merge 12"). Calling `on` again with
+    // the same needles queues another output: they are served in order, the last one repeats.
     void on(std::vector<std::string> needles, Output out) {
         for (auto& r : rules_) {
             if (r.needles == needles) {
