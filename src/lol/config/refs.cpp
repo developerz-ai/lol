@@ -275,29 +275,8 @@ std::expected<Resolution, Error> resolve(std::string_view name,
         return std::unexpected(no_match(name));
     }
 
-    // 1. A full ref is exact.
-    if (const auto slash = model_part.find('/'); slash != std::string_view::npos) {
-        const auto provider_name = model_part.substr(0, slash);
-        const auto id = model_part.substr(slash + 1);
-        const auto provider = std::ranges::find_if(
-            catalog, [&](const CatalogProvider& p) { return iequals(p.name, provider_name); });
-        if (provider != catalog.end()) {
-            const auto model = std::ranges::find_if(
-                provider->models, [&](const CatalogModel& m) { return iequals(m.id, id); });
-            if (model == provider->models.end()) {
-                return std::unexpected(
-                    Error{.code = Code::no_match,
-                          .message = std::format("{} lists no model \"{}\"", provider->name, id),
-                          .fix = std::format("lol models {}", provider->profile)});
-            }
-            return Resolution{.provider = provider->name, .model = model->id};
-        }
-    }
-
-    // 2–3. Exact id, path suffix, tokens, compact run: the first level with a (narrowed) match
-    // wins, so a precise match never loses to a looser one.
     const auto words = narrowing_words(from_part);
-    for (const Match match : std::array<Match, 4>{exact_id, path_suffix, all_tokens, compact_run}) {
+    const auto candidates_for = [&](Match match) {
         std::vector<Candidate> candidates;
         std::size_t order = 0;
         for (const auto& provider : catalog) {
@@ -309,8 +288,41 @@ std::expected<Resolution, Error> resolve(std::string_view name,
                 ++order;
             }
         }
-        candidates = narrow(std::move(candidates), words);
-        if (!candidates.empty()) {
+        return narrow(std::move(candidates), words);
+    };
+
+    // 1. A full ref is exact: `<provider>/<id>`, or else an exact id that contains a slash (a
+    //    router's `openai/gpt-6`). Never fuzzy.
+    if (const auto slash = model_part.find('/'); slash != std::string_view::npos) {
+        const auto provider_name = model_part.substr(0, slash);
+        const auto id = model_part.substr(slash + 1);
+        const auto provider = std::ranges::find_if(
+            catalog, [&](const CatalogProvider& p) { return iequals(p.name, provider_name); });
+        if (provider != catalog.end()) {
+            const auto model = std::ranges::find_if(
+                provider->models, [&](const CatalogModel& m) { return iequals(m.id, id); });
+            if (model != provider->models.end()) {
+                // "from <words>" must agree with the provider the ref names.
+                if (narrow({Candidate{.provider = &*provider, .model = &*model, .order = 0}}, words)
+                        .empty()) {
+                    return std::unexpected(no_match(name));
+                }
+                return Resolution{.provider = provider->name, .model = model->id};
+            }
+            if (auto exact = candidates_for(exact_id); !exact.empty()) {
+                return pick(std::move(exact), default_profile);
+            }
+            return std::unexpected(
+                Error{.code = Code::no_match,
+                      .message = std::format("{} lists no model \"{}\"", provider->name, id),
+                      .fix = std::format("lol models {}", provider->profile)});
+        }
+    }
+
+    // 2–3. Exact id, path suffix, tokens, compact run: the first level with a (narrowed) match
+    // wins, so a precise match never loses to a looser one.
+    for (const Match match : std::array<Match, 4>{exact_id, path_suffix, all_tokens, compact_run}) {
+        if (auto candidates = candidates_for(match); !candidates.empty()) {
             return pick(std::move(candidates), default_profile);
         }
     }

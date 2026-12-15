@@ -11,24 +11,30 @@ namespace {
 
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 
-// A stream never holds back more than this, even inside an unterminated PEM block.
-constexpr std::size_t kMaxHold = std::size_t{1024} * 1024;
+// A stream holds back at most this much of an unfinished key shape before it gives up waiting.
+constexpr std::size_t kMaxHold = std::size_t{64} * 1024;
+
+// A PEM header ("-----BEGIN RSA PRIVATE KEY-----") ends within this many bytes of its BEGIN.
+constexpr std::size_t kMaxPemHeader = 128;
 
 struct Shape {
     std::string_view prefix;
     std::size_t min_tail;
+    bool mixed; // random keys of this kind always mix digits and letters
 };
 
 constexpr std::array kShapes{
-    Shape{.prefix = "sk-", .min_tail = 16},      // OpenAI, Anthropic (sk-ant-), OpenRouter (sk-or-)
-    Shape{.prefix = "mar_live_", .min_tail = 8}, // multi-ai-router
-    Shape{.prefix = "ghp_",
-          .min_tail = 20}, // GitHub tokens: personal, OAuth, user, server, refresh
-    Shape{.prefix = "gho_", .min_tail = 20},
-    Shape{.prefix = "ghu_", .min_tail = 20},
-    Shape{.prefix = "ghs_", .min_tail = 20},
-    Shape{.prefix = "ghr_", .min_tail = 20},
-    Shape{.prefix = "github_pat_", .min_tail = 20},
+    // OpenAI, Anthropic (sk-ant-), OpenRouter (sk-or-): the digit+letter rule spares prose like
+    // "sk-learn-is-a-python-library-name".
+    Shape{.prefix = "sk-", .min_tail = 16, .mixed = true},
+    Shape{.prefix = "mar_live_", .min_tail = 8, .mixed = true}, // multi-ai-router
+    // GitHub: personal, OAuth, user, server, refresh tokens are 36 random alphanumerics.
+    Shape{.prefix = "ghp_", .min_tail = 36, .mixed = false},
+    Shape{.prefix = "gho_", .min_tail = 36, .mixed = false},
+    Shape{.prefix = "ghu_", .min_tail = 36, .mixed = false},
+    Shape{.prefix = "ghs_", .min_tail = 36, .mixed = false},
+    Shape{.prefix = "ghr_", .min_tail = 36, .mixed = false},
+    Shape{.prefix = "github_pat_", .min_tail = 30, .mixed = false},
 };
 
 constexpr std::string_view kPemBegin = "-----BEGIN ";
@@ -51,21 +57,28 @@ bool is_letter(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
+using Edge = std::pair<unsigned char, std::uint32_t>;
+
 } // namespace
 
 Scrubber::Scrubber(std::span<const std::string> secrets) {
     nodes_.emplace_back();
     for (const auto& secret : secrets) {
         if (!secret.empty()) {
-            add(secret, Pattern{.length = secret.size(), .kind = Kind::literal, .min_tail = 0});
+            add(secret,
+                Pattern{
+                    .length = secret.size(), .kind = Kind::literal, .min_tail = 0, .mixed = false});
         }
     }
     for (const auto& shape : kShapes) {
         add(shape.prefix,
-            Pattern{
-                .length = shape.prefix.size(), .kind = Kind::shape, .min_tail = shape.min_tail});
+            Pattern{.length = shape.prefix.size(),
+                    .kind = Kind::shape,
+                    .min_tail = shape.min_tail,
+                    .mixed = shape.mixed});
     }
-    add(kPemBegin, Pattern{.length = kPemBegin.size(), .kind = Kind::pem, .min_tail = 0});
+    add(kPemBegin,
+        Pattern{.length = kPemBegin.size(), .kind = Kind::pem, .min_tail = 0, .mixed = false});
     link();
 }
 
@@ -77,30 +90,33 @@ void Scrubber::add(std::string_view text, Pattern pattern) {
         if (next == kNone) {
             next = static_cast<std::uint32_t>(nodes_.size());
             auto& edges = nodes_.at(node).next;
-            edges.insert(std::ranges::lower_bound(
-                             edges, byte, {}, &std::pair<unsigned char, std::uint32_t>::first),
-                         std::pair{byte, next});
+            edges.insert(std::ranges::lower_bound(edges, byte, {}, &Edge::first), Edge{byte, next});
             nodes_.emplace_back();
         }
         node = next;
     }
-    nodes_.at(node).ends.push_back(static_cast<std::uint32_t>(patterns_.size()));
+    auto& end = nodes_.at(node);
+    if (pattern.kind == Kind::literal) {
+        end.longest_literal = std::max(end.longest_literal, pattern.length);
+    } else {
+        end.specials.push_back(static_cast<std::uint32_t>(patterns_.size()));
+    }
     patterns_.push_back(pattern);
     longest_ = std::max(longest_, text.size());
 }
 
 std::uint32_t Scrubber::child(std::uint32_t node, unsigned char byte) const {
     const auto& edges = nodes_.at(node).next;
-    const auto it =
-        std::ranges::lower_bound(edges, byte, {}, &std::pair<unsigned char, std::uint32_t>::first);
+    const auto it = std::ranges::lower_bound(edges, byte, {}, &Edge::first);
     return (it != edges.end() && it->first == byte) ? it->second : kNone;
 }
 
-// Breadth-first: fail links and output links (Aho–Corasick).
+// Breadth-first: fail links, the longest literal per state, links to shape/PEM states.
 void Scrubber::link() {
     std::deque<std::uint32_t> queue;
-    nodes_.at(0).output = nodes_.at(0).ends.empty() ? kNone : 0;
-    for (const auto& [byte, next] : nodes_.at(0).next) {
+    auto& root = nodes_.at(0);
+    root.special_link = kNone;
+    for (const auto& [byte, next] : root.next) {
         nodes_.at(next).fail = 0;
         queue.push_back(next);
     }
@@ -108,7 +124,9 @@ void Scrubber::link() {
         const auto node = queue.front();
         queue.pop_front();
         const auto fail = nodes_.at(node).fail;
-        nodes_.at(node).output = !nodes_.at(node).ends.empty() ? node : nodes_.at(fail).output;
+        auto& here = nodes_.at(node);
+        here.longest_literal = std::max(here.longest_literal, nodes_.at(fail).longest_literal);
+        here.special_link = !here.specials.empty() ? node : nodes_.at(fail).special_link;
         for (const auto& [byte, next] : nodes_.at(node).next) {
             nodes_.at(next).fail = node == 0 ? 0 : step(fail, byte);
             queue.push_back(next);
@@ -128,74 +146,106 @@ std::uint32_t Scrubber::step(std::uint32_t node, unsigned char byte) const {
     }
 }
 
-Scrubber::Found Scrubber::find(std::string_view text) const {
+Scrubber::Found Scrubber::find(std::string_view text, char before) const {
     Found found;
     std::vector<Span> spans;
-    std::size_t shape_until = 0; // shape/PEM spans already cover text before this
+    std::size_t shape_until = 0; // a shape span already covers text before this
+    std::size_t pem_until = 0;   // a PEM span already covers text before this
     const auto mark_open = [&](std::size_t from) {
         found.open_from = found.open ? std::min(found.open_from, from) : from;
         found.open = true;
     };
 
+    // The current run of tail characters, scanned once however many prefixes fall inside it.
+    constexpr auto kNoPos = std::string_view::npos;
+    std::size_t run_begin = kNoPos;
+    std::size_t run_end = 0;
+    std::size_t last_digit = kNoPos;
+    std::size_t last_letter = kNoPos;
+    const auto tail_run = [&](std::size_t from) {
+        if (run_begin != kNoPos && from >= run_begin && from <= run_end) {
+            return;
+        }
+        run_begin = from;
+        run_end = from;
+        last_digit = kNoPos;
+        last_letter = kNoPos;
+        while (run_end < text.size() && is_tail(text[run_end])) {
+            if (is_digit(text[run_end])) {
+                last_digit = run_end;
+            } else if (is_letter(text[run_end])) {
+                last_letter = run_end;
+            }
+            ++run_end;
+        }
+    };
+
     std::uint32_t node = 0;
     for (std::size_t i = 0; i < text.size(); ++i) {
         node = step(node, static_cast<unsigned char>(text[i]));
-        for (auto out = nodes_.at(node).output; out != kNone;) {
-            for (const auto id : nodes_.at(out).ends) {
+        const auto& state = nodes_.at(node);
+        if (state.longest_literal > 0) {
+            // Shorter literals ending here lie inside this one.
+            spans.push_back(Span{.begin = i + 1 - state.longest_literal, .end = i + 1});
+        }
+        for (auto at = state.special_link; at != kNone;
+             at = at == 0 ? kNone : nodes_.at(nodes_.at(at).fail).special_link) {
+            for (const auto id : nodes_.at(at).specials) {
                 const auto& pattern = patterns_.at(id);
                 const std::size_t begin = i + 1 - pattern.length;
-                if (pattern.kind == Kind::literal) {
-                    spans.push_back(Span{.begin = begin, .end = i + 1});
-                    continue;
-                }
-                if (begin < shape_until) {
-                    continue;
-                }
                 if (pattern.kind == Kind::shape) {
+                    if (begin < shape_until) {
+                        continue; // inside a redacted run: its tail ends where that one ends
+                    }
                     // A shape starts a word: "task-…" holds "sk-" but is no key.
-                    if (begin > 0 && is_word(text[begin - 1])) {
+                    if (is_word(begin > 0 ? text[begin - 1] : before)) {
                         continue;
                     }
-                    std::size_t end = i + 1;
-                    bool digit = false;
-                    bool letter = false;
-                    while (end < text.size() && is_tail(text[end])) {
-                        digit = digit || is_digit(text[end]);
-                        letter = letter || is_letter(text[end]);
-                        ++end;
-                    }
-                    if (end == text.size()) {
+                    tail_run(i + 1);
+                    if (run_end == text.size()) {
                         mark_open(begin);
                     }
-                    if (end - (i + 1) >= pattern.min_tail && digit && letter) {
-                        spans.push_back(Span{.begin = begin, .end = end});
-                        shape_until = end;
+                    const bool mixed = last_digit != kNoPos && last_digit > i &&
+                                       last_letter != kNoPos && last_letter > i;
+                    if (run_end - (i + 1) >= pattern.min_tail && (!pattern.mixed || mixed)) {
+                        spans.push_back(Span{.begin = begin, .end = run_end});
+                        shape_until = run_end;
                     }
                     continue;
                 }
-                // PEM: redact "-----BEGIN … PRIVATE KEY-----" through its "-----END …-----".
-                const auto header_end = text.find(kPemDashes, i + 1);
+                // PEM: "-----BEGIN … PRIVATE KEY-----" through its "-----END …-----", even when a
+                // key shape's tail swallowed the leading dashes.
+                if (begin < pem_until) {
+                    continue;
+                }
+                const auto header = text.substr(i + 1, kMaxPemHeader);
+                const auto header_end = header.find(kPemDashes);
                 if (header_end == std::string_view::npos) {
-                    mark_open(begin);
+                    if (header.size() < kMaxPemHeader) {
+                        mark_open(begin); // the header may still arrive
+                    }
                     continue;
                 }
-                if (text.substr(i + 1, header_end - i - 1).find("PRIVATE KEY") ==
-                    std::string_view::npos) {
+                if (header.substr(0, header_end).find("PRIVATE KEY") == std::string_view::npos) {
                     continue;
                 }
-                const auto end_marker = text.find(kPemEnd, header_end + kPemDashes.size());
+                const auto body = i + 1 + header_end + kPemDashes.size();
+                const auto end_marker = text.find(kPemEnd, body);
                 const auto close = end_marker == std::string_view::npos
                                        ? std::string_view::npos
                                        : text.find(kPemDashes, end_marker + kPemEnd.size());
-                const std::size_t end =
-                    close == std::string_view::npos ? text.size() : close + kPemDashes.size();
+                std::size_t end = text.size();
                 if (close == std::string_view::npos) {
-                    mark_open(begin);
+                    if (!found.pem_open) {
+                        found.pem_open = true;
+                        found.pem_from = begin;
+                    }
+                } else {
+                    end = close + kPemDashes.size();
                 }
                 spans.push_back(Span{.begin = begin, .end = end});
-                shape_until = end;
+                pem_until = end;
             }
-            out = out == 0 ? kNone : nodes_.at(nodes_.at(out).fail).output;
         }
     }
 
@@ -210,8 +260,8 @@ Scrubber::Found Scrubber::find(std::string_view text) const {
     return found;
 }
 
-std::string Scrubber::scrub(std::string_view text) const {
-    const auto found = find(text);
+std::string Scrubber::scrub(std::string_view text, char before) const {
+    const auto found = find(text, before);
     if (found.spans.empty()) {
         return std::string{text};
     }
@@ -236,13 +286,66 @@ std::string ScrubStream::finish() {
     return drain(true);
 }
 
+void ScrubStream::emit(std::size_t n, std::string& out) {
+    if (n == 0) {
+        return;
+    }
+    out += scrubber_->scrub(std::string_view{pending_}.substr(0, n), before_);
+    before_ = pending_.at(n - 1);
+    pending_.erase(0, n);
+}
+
 std::string ScrubStream::drain(bool final) {
-    std::size_t cut = pending_.size();
-    if (!final) {
-        const auto found = scrubber_->find(pending_);
+    std::string out;
+    while (true) {
+        if (mode_ == Mode::pem_body) {
+            // Drop the key body; keep only what could be the start of its END line.
+            const auto end_marker = pending_.find(kPemEnd);
+            const auto close = end_marker == std::string::npos
+                                   ? std::string::npos
+                                   : pending_.find(kPemDashes, end_marker + kPemEnd.size());
+            if (close == std::string::npos) {
+                if (final) {
+                    pending_.clear();
+                } else if (end_marker != std::string::npos) {
+                    pending_.erase(0, end_marker);
+                } else if (pending_.size() >= kPemEnd.size()) {
+                    pending_.erase(0, pending_.size() - (kPemEnd.size() - 1));
+                }
+                return out;
+            }
+            pending_.erase(0, close + kPemDashes.size());
+            before_ = '-';
+            mode_ = Mode::text;
+            continue;
+        }
+        if (mode_ == Mode::key_tail) {
+            // The rest of a key shape that outgrew the hold: drop it, not a byte is shown.
+            const auto it = std::ranges::find_if_not(pending_, is_tail);
+            pending_.erase(pending_.begin(), it);
+            if (pending_.empty()) {
+                return out;
+            }
+            mode_ = Mode::text;
+            continue;
+        }
+        if (final) {
+            emit(pending_.size(), out);
+            return out;
+        }
+
+        const auto found = scrubber_->find(pending_, before_);
+        if (found.pem_open) {
+            // A private key header: show the redaction now, drop the body as it streams in.
+            emit(found.pem_from, out);
+            out.append(kRedacted);
+            pending_.clear();
+            mode_ = Mode::pem_body;
+            continue;
+        }
         // A literal or shape prefix may be cut in half at the end of the chunk.
         const auto hold = scrubber_->longest_pattern() - 1;
-        cut = pending_.size() > hold ? pending_.size() - hold : 0;
+        std::size_t cut = pending_.size() > hold ? pending_.size() - hold : 0;
         if (found.open) {
             cut = std::min(cut, found.open_from);
         }
@@ -253,12 +356,19 @@ std::string ScrubStream::drain(bool final) {
             }
         }
         if (pending_.size() - cut > kMaxHold) {
-            cut = pending_.size() - kMaxHold;
+            // An unfinished key shape too long to hold: redact what is here, drop its rest.
+            const bool open_tail =
+                found.open && !found.spans.empty() && found.spans.back().end == pending_.size();
+            cut = pending_.size();
+            emit(cut, out);
+            if (open_tail) {
+                mode_ = Mode::key_tail;
+            }
+            return out;
         }
+        emit(cut, out);
+        return out;
     }
-    auto out = scrubber_->scrub(std::string_view{pending_}.substr(0, cut));
-    pending_.erase(0, cut);
-    return out;
 }
 
 } // namespace lol::config

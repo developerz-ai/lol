@@ -1,5 +1,7 @@
 #include "lol/config/config.hpp"
 
+#include "lol/config/fd.hpp"
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -7,10 +9,10 @@
 #include <toml++/toml.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <format>
-#include <fstream>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -20,6 +22,8 @@ namespace lol::config {
 namespace {
 
 namespace fs = std::filesystem;
+
+constexpr std::size_t kMaxConfigBytes = std::size_t{1024} * 1024;
 
 std::string errno_text(int err) {
     return std::generic_category().message(err);
@@ -102,10 +106,10 @@ std::expected<Provider, Error> parse_provider(std::string_view source,
         return std::unexpected(std::move(url.error()));
     }
     if (!url->starts_with("https://") && !url->starts_with("http://")) {
-        return std::unexpected(
-            invalid(source,
-                    table.get("url")->source(),
-                    std::format("url \"{}\" must start with https:// or http://", *url)));
+        return std::unexpected(invalid(source,
+                                       table.get("url")->source(),
+                                       // Never echo the url: it may carry user:password.
+                                       "url must start with https:// or http://"));
     }
     auto key = string_field(source, table, table.source(), name, "key");
     if (!key) {
@@ -156,25 +160,23 @@ bool has_table_values_only(const toml::table& table) {
     return std::ranges::all_of(table, [](const auto& entry) { return entry.second.is_table(); });
 }
 
+std::string lowercase(std::string_view s) {
+    std::string out{s};
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
 // Returns the provider that duplicates `name` case-insensitively, if any: refs are matched
 // case-insensitively, so `Mar` and `mar` would be ambiguous.
 const Provider* same_name(const std::vector<Provider>& providers, std::string_view name) {
-    const auto lower = [](std::string_view s) {
-        std::string out{s};
-        for (char& c : out) {
-            if (c >= 'A' && c <= 'Z') {
-                c = static_cast<char>(c - 'A' + 'a');
-            }
-        }
-        return out;
-    };
-    const auto wanted = lower(name);
-    for (const auto& provider : providers) {
-        if (lower(provider.name) == wanted) {
-            return &provider;
-        }
-    }
-    return nullptr;
+    const auto wanted = lowercase(name);
+    const auto it = std::ranges::find_if(
+        providers, [&](const Provider& provider) { return lowercase(provider.name) == wanted; });
+    return it == providers.end() ? nullptr : &*it;
 }
 
 std::expected<void, Error> add_provider(std::string_view source,
@@ -196,19 +198,27 @@ std::expected<void, Error> add_provider(std::string_view source,
     return {};
 }
 
+// A provider table found in the file, before its fields are read.
+struct ProviderTable {
+    const toml::key* key;
+    const toml::table* table;
+    std::string name;
+    std::string profile;
+};
+
+std::pair<std::uint32_t, std::uint32_t> position(const toml::node& node) {
+    return {node.source().begin.line, node.source().begin.column};
+}
+
 std::expected<Config, Error> parse_root(std::string_view source, const toml::table& root) {
     Config config;
-    // toml::table iterates in key order; providers keep file order, which is the order lol tries
-    // them when several serve the same model.
+    std::vector<ProviderTable> tables;
+    // toml::table iterates in key order; errors are reported in file order.
     std::vector<std::pair<const toml::key*, const toml::node*>> entries;
     for (auto&& [key, node] : root) {
         entries.emplace_back(&key, &node);
     }
-    std::ranges::sort(entries, [](const auto& a, const auto& b) {
-        const auto& pa = a.first->source().begin;
-        const auto& pb = b.first->source().begin;
-        return std::pair{pa.line, pa.column} < std::pair{pb.line, pb.column};
-    });
+    std::ranges::sort(entries, {}, [](const auto& entry) { return position(*entry.second); });
 
     for (const auto& [key_ptr, node_ptr] : entries) {
         const toml::key& key = *key_ptr;
@@ -237,15 +247,12 @@ std::expected<Config, Error> parse_root(std::string_view source, const toml::tab
             continue;
         }
         if (table->empty() || !has_table_values_only(*table)) {
-            if (auto added =
-                    add_provider(source, key, config, parse_provider(source, *table, name, ""));
-                !added) {
-                return std::unexpected(std::move(added.error()));
-            }
+            tables.push_back(
+                ProviderTable{.key = &key, .table = table, .name = name, .profile = ""});
             continue;
         }
         // Only sub-tables: a profile, `[profile.provider]`.
-        if (name == kEnvProfile) {
+        if (lowercase(name) == kEnvProfile) {
             return std::unexpected(
                 invalid(source,
                         key.source(),
@@ -271,14 +278,25 @@ std::expected<Config, Error> parse_root(std::string_view source, const toml::tab
                                             deep_key.str())));
                 }
             }
-            auto full = std::format("{}.{}", name, sub_name);
-            if (auto added = add_provider(source,
-                                          sub_key,
-                                          config,
-                                          parse_provider(source, sub_table, std::move(full), name));
-                !added) {
-                return std::unexpected(std::move(added.error()));
-            }
+            tables.push_back(ProviderTable{.key = &sub_key,
+                                           .table = &sub_table,
+                                           .name = std::format("{}.{}", name, sub_name),
+                                           .profile = name});
+        }
+    }
+
+    // Providers keep file order across profiles: the order lol tries them when several serve the
+    // same model.
+    std::ranges::sort(tables, {}, [](const ProviderTable& t) { return position(*t.table); });
+    for (auto& found : tables) {
+        if (auto added = add_provider(
+                source,
+                *found.key,
+                config,
+                parse_provider(
+                    source, *found.table, std::move(found.name), std::move(found.profile)));
+            !added) {
+            return std::unexpected(std::move(added.error()));
         }
     }
     return config;
@@ -369,32 +387,33 @@ private:
     bool committed_ = false;
 };
 
+// A TOML basic string, escaped by toml++.
+std::string quoted(const std::string& value) {
+    std::ostringstream out;
+    out << toml::value<std::string>{value};
+    return std::move(out).str();
+}
+
+// Provider tables in vector order (their priority), then [search].
 std::string serialize(const Config& config) {
-    toml::table root;
+    std::string out =
+        "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\"\n";
     for (const auto& provider : config.providers) {
-        toml::table entry{{"url", provider.url}, {"key", provider.key}};
-        if (provider.profile.empty()) {
-            root.insert_or_assign(provider.name, std::move(entry));
-            continue;
-        }
-        const auto short_name = std::string_view{provider.name}.substr(provider.profile.size() + 1);
-        auto [it, inserted] = root.insert(provider.profile, toml::table{});
-        it->second.as_table()->insert_or_assign(short_name, std::move(entry));
+        out += std::format("\n[{}]\nurl = {}\nkey = {}\n",
+                           provider.name,
+                           quoted(provider.url),
+                           quoted(provider.key));
     }
     if (config.search) {
-        toml::table search;
+        out += "\n[search]\n";
         if (!config.search->url.empty()) {
-            search.insert_or_assign("url", config.search->url);
+            out += std::format("url = {}\n", quoted(config.search->url));
         }
         if (!config.search->brave.empty()) {
-            search.insert_or_assign("brave", config.search->brave);
+            out += std::format("brave = {}\n", quoted(config.search->brave));
         }
-        root.insert_or_assign("search", std::move(search));
     }
-    std::ostringstream out;
-    out << "# lol providers: url + key per [name]; key = literal, \"$ENV_VAR\" or \"!command\"\n"
-        << root << '\n';
-    return std::move(out).str();
+    return out;
 }
 
 } // namespace
@@ -428,16 +447,29 @@ std::expected<Config, Error> load(const fs::path& file) {
     if (status.type() != fs::file_type::regular) {
         return cannot_read("not a regular file");
     }
-    const std::ifstream in{file, std::ios::binary};
-    if (!in) {
+    const Fd fd{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (!fd) {
         return cannot_read(errno_text(errno));
     }
-    std::ostringstream text;
-    text << in.rdbuf();
-    if (in.bad()) {
-        return cannot_read("read failed");
+    std::string text;
+    std::array<char, 8192> buffer{};
+    while (true) {
+        const auto n = ::read(fd.get(), buffer.data(), buffer.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return cannot_read(errno_text(errno));
+        }
+        if (n == 0) {
+            break;
+        }
+        if (text.size() + static_cast<std::size_t>(n) > kMaxConfigBytes) {
+            return cannot_read("larger than 1 MiB");
+        }
+        text.append(buffer.data(), static_cast<std::size_t>(n));
     }
-    return parse(text.view(), file.string());
+    return parse(text, file.string());
 }
 
 std::expected<void, Error> save(const fs::path& file, const Config& config) {
@@ -458,11 +490,25 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
                   .message = std::format("cannot chmod {}: {}", dir.string(), errno_text(err)),
                   .fix = {}});
     }
+    // What is written must load back as exactly this config (a provider named like a profile, or
+    // a bad name, would not): check before replacing the file.
+    const auto text = serialize(config);
+    auto reloaded = parse(text, file.string());
+    if (!reloaded) {
+        return std::unexpected(Error{
+            .code = Code::invalid, .message = "not saved: " + reloaded.error().message, .fix = {}});
+    }
+    if (reloaded->providers != config.providers || reloaded->search != config.search) {
+        return std::unexpected(Error{.code = Code::invalid,
+                                     .message = "not saved: the providers would not load back as "
+                                                "written (a provider and a profile share a name?)",
+                                     .fix = {}});
+    }
     auto temp = TempFile::create(dir);
     if (!temp) {
         return std::unexpected(std::move(temp.error()));
     }
-    if (auto written = temp->write_all(serialize(config)); !written) {
+    if (auto written = temp->write_all(text); !written) {
         return written;
     }
     return temp->commit(file);

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstring>
 #include <format>
 #include <system_error>
 #include <utility>
@@ -17,8 +18,12 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::uint32_t kDirEvents =
-    IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_ATTRIB;
+constexpr std::uint32_t kDirEvents = IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM |
+                                     IN_CREATE | IN_DELETE | IN_ATTRIB | IN_DELETE_SELF |
+                                     IN_MOVE_SELF;
+
+// Reads per drain(): a directory under a write storm cannot keep wait() past its deadlines.
+constexpr int kMaxReadsPerDrain = 16;
 
 Error io_error(std::string what, int err) {
     return Error{.code = Code::io,
@@ -37,7 +42,10 @@ std::expected<FileWatcher, Error> FileWatcher::create(std::chrono::milliseconds 
 }
 
 FileWatcher::FileWatcher(FileWatcher&& other) noexcept
-    : fd_{std::exchange(other.fd_, -1)}, debounce_{other.debounce_}, dirs_{std::move(other.dirs_)} {
+    : fd_{std::exchange(other.fd_, -1)}
+    , debounce_{other.debounce_}
+    , dirs_{std::move(other.dirs_)}
+    , lost_{std::move(other.lost_)} {
 }
 
 FileWatcher& FileWatcher::operator=(FileWatcher&& other) noexcept {
@@ -48,6 +56,7 @@ FileWatcher& FileWatcher::operator=(FileWatcher&& other) noexcept {
         fd_ = std::exchange(other.fd_, -1);
         debounce_ = other.debounce_;
         dirs_ = std::move(other.dirs_);
+        lost_ = std::move(other.lost_);
     }
     return *this;
 }
@@ -58,17 +67,55 @@ FileWatcher::~FileWatcher() {
     }
 }
 
-std::expected<void, Error> FileWatcher::add(const fs::path& file) {
-    const auto absolute = file.is_absolute() ? file : fs::absolute(file);
-    const auto dir = absolute.parent_path();
+std::expected<void, Error>
+FileWatcher::watch(const fs::path& dir, const std::string& name, const fs::path& report_as) {
     const int wd = ::inotify_add_watch(fd_, dir.c_str(), kDirEvents);
     if (wd < 0) {
         return std::unexpected(io_error(std::format("cannot watch {}", dir.string()), errno));
     }
     auto& entry = dirs_[wd]; // the kernel returns the same wd for the same directory
     entry.path = dir;
-    entry.names.insert(absolute.filename().string());
+    entry.names[name].insert(report_as);
     return {};
+}
+
+std::expected<void, Error> FileWatcher::add(const fs::path& file) {
+    const auto absolute = file.is_absolute() ? file : fs::absolute(file);
+    if (auto watched = watch(absolute.parent_path(), absolute.filename().string(), absolute);
+        !watched) {
+        return watched;
+    }
+    // A symlinked config is edited at its target: watch that directory too.
+    std::error_code ec;
+    if (fs::is_symlink(absolute, ec)) {
+        const auto target = fs::canonical(absolute, ec);
+        if (!ec) {
+            return watch(target.parent_path(), target.filename().string(), absolute);
+        }
+    }
+    return {};
+}
+
+void FileWatcher::report_all(const Dir& dir, Changed& changed) {
+    for (const auto& [name, paths] : dir.names) {
+        changed.insert(paths.begin(), paths.end());
+    }
+}
+
+void FileWatcher::rearm(Changed& changed) {
+    std::erase_if(lost_, [&](Dir& dir) {
+        const int wd = ::inotify_add_watch(fd_, dir.path.c_str(), kDirEvents);
+        if (wd < 0) {
+            return false; // not back yet
+        }
+        report_all(dir, changed); // its files may have changed while it was away
+        auto& entry = dirs_[wd];
+        entry.path = dir.path;
+        for (auto& [name, paths] : dir.names) {
+            entry.names[name].insert(paths.begin(), paths.end());
+        }
+        return true;
+    });
 }
 
 std::expected<bool, Error> FileWatcher::readable(std::chrono::milliseconds timeout) const {
@@ -87,9 +134,9 @@ std::expected<bool, Error> FileWatcher::readable(std::chrono::milliseconds timeo
     }
 }
 
-std::expected<void, Error> FileWatcher::drain(std::set<fs::path>& changed) {
+std::expected<void, Error> FileWatcher::drain(Changed& changed) {
     alignas(inotify_event) std::array<char, std::size_t{16} * 1024> buffer{};
-    while (true) {
+    for (int reads = 0; reads < kMaxReadsPerDrain; ++reads) {
         const auto n = ::read(fd_, buffer.data(), buffer.size());
         if (n < 0) {
             if (errno == EINTR) {
@@ -103,29 +150,44 @@ std::expected<void, Error> FileWatcher::drain(std::set<fs::path>& changed) {
         std::size_t at = 0;
         while (at + sizeof(inotify_event) <= static_cast<std::size_t>(n)) {
             inotify_event event{};
-            std::copy_n(buffer.data() + at, sizeof(event), reinterpret_cast<char*>(&event));
+            std::memcpy(&event, buffer.data() + at, sizeof(event));
             const std::string_view name_field{buffer.data() + at + sizeof(event), event.len};
             const std::string name{name_field.substr(0, name_field.find('\0'))};
             at += sizeof(event) + event.len;
             if ((event.mask & IN_Q_OVERFLOW) != 0) {
                 // Events were lost: report every watched file, a reload is cheap.
-                for (const auto& [wd, watched] : dirs_) {
-                    for (const auto& file : watched.names) {
-                        changed.insert(watched.path / file);
-                    }
+                for (const auto& [wd, dir] : dirs_) {
+                    report_all(dir, changed);
                 }
                 continue;
             }
             const auto dir = dirs_.find(event.wd);
-            if (dir != dirs_.end() && dir->second.names.contains(name)) {
-                changed.insert(dir->second.path / name);
+            if (dir == dirs_.end()) {
+                continue;
+            }
+            if ((event.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) != 0) {
+                // The directory is gone (or moved, so the watch follows the wrong inode): report
+                // its files and re-arm by path when it is back.
+                report_all(dir->second, changed);
+                if ((event.mask & IN_IGNORED) == 0) {
+                    ::inotify_rm_watch(fd_, event.wd);
+                }
+                lost_.push_back(std::move(dir->second));
+                dirs_.erase(dir);
+                continue;
+            }
+            if (const auto watched = dir->second.names.find(name);
+                watched != dir->second.names.end()) {
+                changed.insert(watched->second.begin(), watched->second.end());
             }
         }
     }
+    return {};
 }
 
 std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milliseconds timeout) {
-    std::set<fs::path> changed;
+    Changed changed;
+    rearm(changed);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     // Until a watched file changes (events for other files in the dir don't count) or timeout.
     while (changed.empty()) {
@@ -135,11 +197,14 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
         if (!ready) {
             return std::unexpected(std::move(ready.error()));
         }
-        if (!*ready) {
-            return std::vector<fs::path>{};
+        if (*ready) {
+            if (auto read = drain(changed); !read) {
+                return std::unexpected(std::move(read.error()));
+            }
+            rearm(changed);
         }
-        if (auto read = drain(changed); !read) {
-            return std::unexpected(std::move(read.error()));
+        if (changed.empty() && std::chrono::steady_clock::now() >= deadline) {
+            return std::vector<fs::path>{};
         }
     }
     // Debounce: keep collecting until the burst is quiet, but report a file that never stops
@@ -156,6 +221,7 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
         if (auto read = drain(changed); !read) {
             return std::unexpected(std::move(read.error()));
         }
+        rearm(changed);
     }
     return std::vector<fs::path>{changed.begin(), changed.end()};
 }

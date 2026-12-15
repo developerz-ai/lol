@@ -3,10 +3,13 @@
 #include "lol/config/env.hpp"
 #include "lol/config/error.hpp"
 
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,12 +19,18 @@ namespace lol::config {
 // Runs a `!command` key and returns its stdout. Injected so tests never spawn a shell.
 using CommandRunner = std::function<std::expected<std::string, Error>(std::string_view command)>;
 
-// `/bin/sh -c <command>`: stdin and stderr are /dev/null (stderr would corrupt the REPL), stdout is
-// captured (capped at 64 KiB). Non-zero exit or a signal is an error that never shows the output.
-[[nodiscard]] CommandRunner shell_runner();
+inline constexpr std::chrono::milliseconds kKeyCommandTimeout{30'000};
+
+// `/bin/sh -c <command>` in its own process group: stdin and stderr are /dev/null (stderr would
+// corrupt the REPL), stdout is captured (capped at 64 KiB). One deadline covers reading and exit;
+// on any failure the whole group is killed, so no helper outlives it. An error names neither the
+// command (it may carry a credential) nor its output.
+[[nodiscard]] CommandRunner shell_runner(std::chrono::milliseconds timeout = kKeyCommandTimeout);
 
 // Turns key specs into key values: a literal as is, `$VAR` from the environment, `!command` by
-// running it once per process (cached in memory, never written anywhere). Thread-safe.
+// running it once (the app holds one resolver per process). A successful command output is cached
+// in memory, never written anywhere; a failed one is not cached, so the next resolve retries it.
+// Thread-safe: a slow command blocks only resolves of that same command.
 class KeyResolver {
 public:
     KeyResolver(EnvLookup env, CommandRunner run);
@@ -32,10 +41,18 @@ public:
     [[nodiscard]] std::vector<std::string> resolved_values() const;
 
 private:
+    struct Command {
+        std::mutex mutex;
+        std::optional<std::string> value;
+    };
+
+    [[nodiscard]] std::expected<std::string, Error> run_once(const std::string& command);
+    void remember(const std::string& value);
+
     EnvLookup env_;
     CommandRunner run_;
-    mutable std::mutex mutex_;
-    std::map<std::string, std::string, std::less<>> commands_; // command → output
+    mutable std::mutex mutex_; // guards commands_ and resolved_
+    std::map<std::string, std::shared_ptr<Command>, std::less<>> commands_;
     std::vector<std::string> resolved_;
 };
 

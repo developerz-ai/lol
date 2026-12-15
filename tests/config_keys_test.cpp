@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -79,6 +80,45 @@ TEST_CASE("keys: the real shell runner reports exit codes and captures stdout", 
     CHECK_THAT(noisy.error().message, ContainsSubstring("64 KiB"));
 
     CHECK(run("printf 'k-1\\n'; echo oops >&2").value() == "k-1\n");
+}
+
+TEST_CASE("keys: a failing command's error never shows the command", "[config][keys]") {
+    const auto run = lol::config::shell_runner();
+    const auto failed = run("echo fake-credential-123 >/dev/null; exit 1");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK_THAT(failed.error().message, !ContainsSubstring("fake-credential-123"));
+    CHECK_THAT(failed.error().fix, !ContainsSubstring("fake-credential-123"));
+}
+
+TEST_CASE("keys: a command that hangs times out and is killed", "[config][keys]") {
+    const auto run = lol::config::shell_runner(std::chrono::milliseconds{300});
+    const auto start = std::chrono::steady_clock::now();
+    // Keeps stdout open and never writes.
+    const auto hung = run("sleep 30");
+    REQUIRE_FALSE(hung.has_value());
+    CHECK_THAT(hung.error().message, ContainsSubstring("did not finish"));
+    // Closes stdout, then hangs.
+    const auto silent = run("exec >/dev/null; sleep 30");
+    REQUIRE_FALSE(silent.has_value());
+    CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
+}
+
+TEST_CASE("keys: a background helper holding stdout does not block the key", "[config][keys]") {
+    const auto run = lol::config::shell_runner(std::chrono::seconds{10});
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(run("sleep 30 & echo k-2").value() == "k-2\n");
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
+}
+
+TEST_CASE("keys: a failed command is retried by the next resolve", "[config][keys]") {
+    FakeRunner runner;
+    KeyResolver keys{FakeEnv{}.lookup(), runner.runner()};
+    CHECK_FALSE(keys.resolve("!pass show mar").has_value());
+    runner.on("pass show mar", "s3cret");
+    CHECK(keys.resolve("!pass show mar").value() == "s3cret");
+    CHECK(keys.resolve("!pass show mar").value() == "s3cret");
+    CHECK(runner.runs() == 2);
 }
 
 TEST_CASE("env profile: nothing set means no providers", "[config][env]") {

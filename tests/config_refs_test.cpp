@@ -136,6 +136,29 @@ TEST_CASE("refs: ties go to the default profile, then the newest, then catalog o
     CHECK(resolve("m-1", providers, "w").value().ref() == "w.c/m-1");
 }
 
+TEST_CASE("refs: a full ref that a provider lacks falls back to an exact id only",
+          "[config][refs]") {
+    const std::vector<CatalogProvider> providers{
+        {.name = "openai",
+         .profile = "",
+         .url = "https://api.openai.com/v1",
+         .models = {{.id = "gpt-5", .created = 0}}},
+        {.name = "router",
+         .profile = "",
+         .url = "https://router.example.com",
+         .models = {{.id = "openai/gpt-6", .created = 0}}},
+    };
+    CHECK(resolve("openai/gpt-6", providers, "").value().ref() == "router/openai/gpt-6");
+    CHECK_FALSE(resolve("openai/gpt", providers, "").has_value()); // never fuzzy
+}
+
+TEST_CASE("refs: a full ref must agree with its from words", "[config][refs]") {
+    const auto providers = catalog();
+    CHECK_FALSE(resolve("mar/claude-opus-5-5 from anthropic", providers, "").has_value());
+    CHECK(resolve("mar/claude-opus-5-5 from the router", providers, "").value().ref() ==
+          "mar/claude-opus-5-5");
+}
+
 TEST_CASE("refs: the resolution is one line", "[config][refs]") {
     const lol::config::Resolution resolution{.provider = "mar", .model = "claude-opus-5-5"};
     CHECK(lol::config::describe(" opus ", resolution) == "opus → mar/claude-opus-5-5");

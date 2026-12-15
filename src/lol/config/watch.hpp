@@ -14,7 +14,9 @@ namespace lol::config {
 
 // Watches files (config.toml, .mcp.json, ~/.lol/mcp.json) for edits, debounced: a burst of writes
 // (an editor's save, `lol init`) is reported once. Linux inotify on the parent directory, so
-// atomic saves (write temp + rename) and files created later are seen. Owns the inotify fd.
+// atomic saves (write temp + rename) and files created later are seen; a symlinked file is also
+// watched at its target and reported under the path given. A watched directory that is deleted
+// or moved away is re-armed by path when it comes back. Owns the inotify fd.
 class FileWatcher {
 public:
     [[nodiscard]] static std::expected<FileWatcher, Error>
@@ -39,22 +41,34 @@ public:
     wait(std::chrono::milliseconds timeout);
 
 private:
+    using Changed = std::set<std::filesystem::path>;
+
+    struct Dir {
+        std::filesystem::path path;
+        std::map<std::string, std::set<std::filesystem::path>> names; // name → paths to report
+    };
+
     FileWatcher(int fd, std::chrono::milliseconds debounce) : fd_{fd}, debounce_{debounce} {}
 
-    // Reads every pending event; adds watched files that changed to `changed`.
-    [[nodiscard]] std::expected<void, Error> drain(std::set<std::filesystem::path>& changed);
+    [[nodiscard]] std::expected<void, Error> watch(const std::filesystem::path& dir,
+                                                   const std::string& name,
+                                                   const std::filesystem::path& report_as);
+
+    // Reads pending events (a bounded number of reads); adds watched files that changed.
+    [[nodiscard]] std::expected<void, Error> drain(Changed& changed);
+
+    // Re-arms directories that went away, once they exist again; reports their files.
+    void rearm(Changed& changed);
 
     // Polls the fd; true when readable.
     [[nodiscard]] std::expected<bool, Error> readable(std::chrono::milliseconds timeout) const;
 
-    struct Dir {
-        std::filesystem::path path;
-        std::set<std::string> names;
-    };
+    static void report_all(const Dir& dir, Changed& changed);
 
     int fd_ = -1;
     std::chrono::milliseconds debounce_;
-    std::map<int, Dir> dirs_; // watch descriptor → directory and the file names watched in it
+    std::map<int, Dir> dirs_; // watch descriptor → directory and the names watched in it
+    std::vector<Dir> lost_;   // directories deleted or moved away, waiting to come back
 };
 
 } // namespace lol::config

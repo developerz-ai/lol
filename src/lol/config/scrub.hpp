@@ -20,7 +20,7 @@ class Scrubber {
 public:
     explicit Scrubber(std::span<const std::string> secrets);
 
-    [[nodiscard]] std::string scrub(std::string_view text) const;
+    [[nodiscard]] std::string scrub(std::string_view text) const { return scrub(text, '\0'); }
 
     struct Span {
         std::size_t begin;
@@ -29,14 +29,19 @@ public:
 
     struct Found {
         std::vector<Span> spans;   // sorted, merged
-        std::size_t open_from = 0; // a shape or PEM block may continue past the end from here
-        bool open = false;
+        bool open = false;         // a key shape or PEM header may continue past the end ...
+        std::size_t open_from = 0; // ... from here
+        bool pem_open = false;     // a PEM private key body runs past the end ...
+        std::size_t pem_from = 0;  // ... from its header here
     };
 
-    // The secret spans in `text`. Used by scrub() and ScrubStream.
-    [[nodiscard]] Found find(std::string_view text) const;
+    // The secret spans in `text`. `before` is the byte preceding it (a stream's last emitted
+    // byte; '\0' at the start): a key shape only starts a word.
+    [[nodiscard]] Found find(std::string_view text, char before = '\0') const;
 
-    // Bytes a stream must hold back so a secret split across chunks is still caught.
+    [[nodiscard]] std::string scrub(std::string_view text, char before) const;
+
+    // Bytes a stream must hold back so a literal or a shape prefix split across chunks is caught.
     [[nodiscard]] std::size_t longest_pattern() const { return longest_; }
 
 private:
@@ -46,13 +51,15 @@ private:
         std::size_t length;
         Kind kind;
         std::size_t min_tail; // shapes: chars of [A-Za-z0-9_-] after the prefix
+        bool mixed;           // shapes: the tail must hold a digit and a letter
     };
 
     struct Node {
         std::vector<std::pair<unsigned char, std::uint32_t>> next; // sorted by byte
         std::uint32_t fail = 0;
-        std::uint32_t output = 0;        // nearest node (self or by fail links) ending a pattern
-        std::vector<std::uint32_t> ends; // patterns ending exactly here
+        std::size_t longest_literal = 0;     // longest literal ending here (self or fail chain)
+        std::vector<std::uint32_t> specials; // shape and PEM patterns ending exactly here
+        std::uint32_t special_link = 0;      // nearest node (self or fail chain) with specials
     };
 
     void add(std::string_view text, Pattern pattern);
@@ -66,7 +73,8 @@ private:
 };
 
 // Scrubs a stream of chunks (SSE text deltas, log lines): holds back just enough tail to catch a
-// secret split across chunks. finish() flushes the rest.
+// secret split across chunks. Once a PEM private key header is seen, the body is dropped until its
+// END line, however long, so no key byte is ever held or emitted. finish() flushes the rest.
 class ScrubStream {
 public:
     explicit ScrubStream(const Scrubber& scrubber) : scrubber_{&scrubber} {}
@@ -75,10 +83,16 @@ public:
     [[nodiscard]] std::string finish();
 
 private:
+    enum class Mode : std::uint8_t { text, pem_body, key_tail };
+
     [[nodiscard]] std::string drain(bool final);
+    // Emits pending_[0, n) scrubbed and drops it.
+    void emit(std::size_t n, std::string& out);
 
     const Scrubber* scrubber_;
     std::string pending_;
+    char before_ = '\0'; // the last byte emitted
+    Mode mode_ = Mode::text;
 };
 
 } // namespace lol::config

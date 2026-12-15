@@ -117,6 +117,72 @@ TEST_CASE("scrub: a stream catches a key split across chunks", "[config][scrub]"
     CHECK(out == "hello " + r() + " and " + r() + " done");
 }
 
+TEST_CASE("scrub: shapes overlapping a PEM header still redact the key body", "[config][scrub]") {
+    const std::string text = "sk-ant-"
+                             "0123456789abcdefXYZ-----BEGIN RSA PRIVATE"
+                             " KEY-----\n"
+                             "c2VjcmV0Ym9keQ\n-----END RSA PRIVATE"
+                             " KEY-----\nafter";
+    const auto out = redact(text);
+    CHECK(out.find("c2VjcmV0Ym9keQ") == std::string::npos);
+    CHECK(out == r() + "\nafter");
+}
+
+TEST_CASE("scrub: GitHub tokens are redacted without a digit", "[config][scrub]") {
+    CHECK(redact("t=ghp_"
+                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ") == "t=" + r());
+}
+
+TEST_CASE("scrub: pathological inputs stay linear", "[config][scrub]") {
+    std::vector<std::string> nested;
+    for (std::size_t n = 1; n <= 64; ++n) {
+        nested.emplace_back(n, 'a');
+    }
+    const std::string as(std::size_t{256} * 1024, 'a');
+    CHECK(Scrubber{nested}.scrub(as) == r());
+
+    std::string prefixes;
+    for (int i = 0; i < 50'000; ++i) {
+        prefixes += "sk-";
+    }
+    CHECK(redact(prefixes) == prefixes); // no digit: not a key, and no quadratic rescan
+}
+
+TEST_CASE("scrub: a stream drops a long PEM body without holding it", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("before -----BEGIN OPENSSH PRIVATE");
+    out += stream.push(" KEY-----\n");
+    const std::string body(1024, 'Q');
+    for (int i = 0; i < 1100; ++i) { // over 1 MiB of key body
+        out += stream.push(body);
+    }
+    out += stream.finish();
+    CHECK(out == "before " + r());
+
+    ScrubStream closed{scrubber};
+    out = closed.push("a -----BEGIN EC PRIVATE"
+                      " KEY-----\nQQQQ\n-----END EC PRIV");
+    out += closed.push("ATE KEY-----\nb");
+    out += closed.finish();
+    CHECK(out == "a " + r() + "\nb");
+}
+
+TEST_CASE("scrub: a stream keeps word boundaries across chunks", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    // The hold keeps the last longest_pattern() - 1 bytes, so "ta" is emitted by the first push
+    // and "sk-" starts the next drain: the emitted 'a' must still count as the word before it.
+    const std::string head = "ta";
+    const std::string held = "sk-managem";
+    REQUIRE(held.size() == scrubber.longest_pattern() - 1);
+    std::string out = stream.push(head + held);
+    CHECK(out == head);
+    out += stream.push("ent-system-v2-overview-0123456789");
+    out += stream.finish();
+    CHECK(out == "task-management-system-v2-overview-0123456789");
+}
+
 TEST_CASE("scrub: a stream passes plain text through with a bounded delay", "[config][scrub]") {
     const Scrubber scrubber{std::vector<std::string>{}};
     ScrubStream stream{scrubber};

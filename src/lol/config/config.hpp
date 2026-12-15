@@ -18,12 +18,16 @@ struct Provider {
     std::string profile; // the part before the dot; "" = the unnamed profile
     std::string url;
     std::string key; // the key spec: a literal, "$ENV_VAR" or "!command"; resolve with KeyResolver
+
+    friend bool operator==(const Provider&, const Provider&) = default;
 };
 
 // Optional `[search]`: a SearXNG url or a Brave key spec, one of the two (15 § 3a).
 struct Search {
     std::string url;
     std::string brave;
+
+    friend bool operator==(const Search&, const Search&) = default;
 };
 
 struct Config {
@@ -42,6 +46,8 @@ inline constexpr std::string_view kEnvProfile = "env";
 [[nodiscard]] std::expected<Config, Error> load(const std::filesystem::path& file);
 
 // Writes the config atomically (temp file + rename), mode 0600, creating the parent dir 0700.
+// Providers are written in vector order. A config that would not load back as written (a provider
+// named like a profile) is refused before the file is touched.
 [[nodiscard]] std::expected<void, Error> save(const std::filesystem::path& file,
                                               const Config& config);
 

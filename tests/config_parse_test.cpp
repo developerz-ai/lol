@@ -72,9 +72,28 @@ TEST_CASE("config: every rule fails with a positioned message", "[config]") {
     CHECK_THAT(error_of("[search]\nengine = \"x\"\n"), ContainsSubstring("unknown key \"engine\""));
 }
 
-TEST_CASE("config: an error never echoes a literal key", "[config]") {
+TEST_CASE("config: an error never echoes a literal key or a url", "[config]") {
     const auto message = error_of("[mar]\nurl = \"https://x\"\nkey = \"sk-secret\"\nextra = 1\n");
     CHECK_THAT(message, !ContainsSubstring("sk-secret"));
+    const auto url = error_of("[mar]\nurl = \"user:hunter2@host\"\nkey = \"k\"\n");
+    CHECK_THAT(url, !ContainsSubstring("hunter2"));
+}
+
+TEST_CASE("config: providers keep file order across profiles", "[config]") {
+    const auto parsed = parse("[p.z]\nurl = \"https://z\"\nkey = \"k\"\n"
+                              "[a]\nurl = \"https://a\"\nkey = \"k\"\n"
+                              "[p.b]\nurl = \"https://b\"\nkey = \"k\"\n",
+                              "config.toml");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->providers.size() == 3);
+    CHECK(parsed->providers[0].name == "p.z");
+    CHECK(parsed->providers[1].name == "a");
+    CHECK(parsed->providers[2].name == "p.b");
+}
+
+TEST_CASE("config: the env profile is reserved whatever its case", "[config]") {
+    CHECK_THAT(error_of("[Env.openai]\nurl = \"https://x\"\nkey = \"k\"\n"),
+               ContainsSubstring("profile \"env\" is reserved"));
 }
 
 TEST_CASE("config: the README example loads, in file order, with profiles", "[config]") {
@@ -183,6 +202,36 @@ TEST_CASE("config: save writes 0600 in a 0700 dir and round-trips", "[config]") 
         ++entries;
     }
     CHECK(entries == 1);
+}
+
+TEST_CASE("config: save keeps provider order through a reload", "[config]") {
+    const lol::test::TempDir home;
+    const auto path = home.path() / ".lol" / "config.toml";
+    Config config;
+    config.providers = {
+        {.name = "zeta", .profile = "", .url = "https://z.example.com", .key = "$Z"},
+        {.name = "work.b", .profile = "work", .url = "https://b.example.com", .key = "!pass b"},
+        {.name = "alpha", .profile = "", .url = "https://a.example.com", .key = "a\"q\\"},
+        {.name = "work.a", .profile = "work", .url = "https://a.example.com", .key = "$A"},
+    };
+    REQUIRE(lol::config::save(path, config).has_value());
+    const auto loaded = lol::config::load(path);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->providers == config.providers);
+}
+
+TEST_CASE("config: save refuses a config that would not load back", "[config]") {
+    const lol::test::TempDir home;
+    const auto path = home.path() / "config.toml";
+    Config config;
+    config.providers = {
+        {.name = "work", .profile = "", .url = "https://w.example.com", .key = "$W"},
+        {.name = "work.api", .profile = "work", .url = "https://a.example.com", .key = "$A"},
+    };
+    const auto saved = lol::config::save(path, config);
+    REQUIRE_FALSE(saved.has_value());
+    CHECK(saved.error().code == Code::invalid);
+    CHECK_FALSE(std::filesystem::exists(path));
 }
 
 TEST_CASE("config: save into an unwritable place fails and leaves nothing", "[config]") {

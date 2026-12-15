@@ -1,7 +1,11 @@
 #include "lol/config/keys.hpp"
 
+#include "lol/config/fd.hpp"
+
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -19,44 +23,11 @@ namespace {
 
 constexpr std::size_t kMaxOutput = std::size_t{64} * 1024;
 
-// Owns a file descriptor; closes it on scope exit.
-class Fd {
-public:
-    Fd() = default;
-
-    explicit Fd(int fd) : fd_{fd} {}
-
-    Fd(Fd&& other) noexcept : fd_{std::exchange(other.fd_, -1)} {}
-
-    Fd& operator=(Fd&& other) noexcept {
-        if (this != &other) {
-            reset();
-            fd_ = std::exchange(other.fd_, -1);
-        }
-        return *this;
-    }
-
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-
-    ~Fd() { reset(); }
-
-    [[nodiscard]] int get() const { return fd_; }
-
-    void reset() {
-        if (fd_ >= 0) {
-            ::close(std::exchange(fd_, -1));
-        }
-    }
-
-private:
-    int fd_ = -1;
-};
-
-// Owns a spawned child; reaps it on scope exit so no zombie outlives a failed read.
+// Owns a spawned child and its process group: on scope exit the group is killed and the child
+// reaped, so neither a zombie nor a background helper outlives a failed or finished key command.
 class Child {
 public:
-    explicit Child(pid_t pid) : pid_{pid} {}
+    explicit Child(pid_t pid) : pid_{pid}, group_{pid} {}
 
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
@@ -64,20 +35,20 @@ public:
     Child& operator=(Child&&) = delete;
 
     ~Child() {
+        ::kill(-group_, SIGKILL); // ESRCH when the group is already gone: nothing to do
         if (pid_ > 0) {
-            ::kill(pid_, SIGKILL);
-            static_cast<void>(wait());
+            int status = 0;
+            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+            }
         }
     }
 
-    // Waits for exit; returns the raw wait status, or -1 on error.
-    int wait() {
+    // Reaps an exited child without blocking; the raw wait status, or nullopt if it still runs.
+    std::optional<int> try_reap() {
         int status = 0;
-        while (::waitpid(pid_, &status, 0) < 0) {
-            if (errno != EINTR) {
-                pid_ = -1;
-                return -1;
-            }
+        const pid_t done = ::waitpid(pid_, &status, WNOHANG);
+        if (done != pid_) {
+            return std::nullopt;
         }
         pid_ = -1;
         return status;
@@ -85,6 +56,7 @@ public:
 
 private:
     pid_t pid_;
+    pid_t group_;
 };
 
 // Owns posix_spawn file actions.
@@ -105,25 +77,59 @@ private:
     posix_spawn_file_actions_t actions_{};
 };
 
-Error command_error(std::string_view command, std::string what) {
+// Owns posix_spawn attributes.
+class SpawnAttr {
+public:
+    SpawnAttr() { ::posix_spawnattr_init(&attr_); }
+
+    SpawnAttr(const SpawnAttr&) = delete;
+    SpawnAttr& operator=(const SpawnAttr&) = delete;
+    SpawnAttr(SpawnAttr&&) = delete;
+    SpawnAttr& operator=(SpawnAttr&&) = delete;
+
+    ~SpawnAttr() { ::posix_spawnattr_destroy(&attr_); }
+
+    posix_spawnattr_t* get() { return &attr_; }
+
+private:
+    posix_spawnattr_t attr_{};
+};
+
+// Never names the command: `!curl -H "token: …"` would put a credential in the message.
+Error command_error(std::string_view what) {
     return Error{.code = Code::command_failed,
-                 .message = std::format("key command `{}` {}", command, what),
-                 .fix = std::format("run `{}` in a shell to see why", command)};
+                 .message = std::format("a `!command` key {}", what),
+                 .fix = "run that key's command from ~/.lol/config.toml in a shell to see why"};
 }
 
-std::expected<std::string, Error> run_shell(std::string_view command) {
+std::string errno_text(int err) {
+    return std::generic_category().message(err);
+}
+
+int millis_left(std::chrono::steady_clock::time_point deadline) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    return static_cast<int>(std::clamp<std::int64_t>(left.count(), 0, 1'000'000));
+}
+
+std::expected<std::string, Error> run_shell(std::string_view command,
+                                            std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::array<int, 2> pipe_fds{-1, -1};
     if (::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
-        return std::unexpected(command_error(
-            command, std::format("could not start: {}", std::generic_category().message(errno))));
+        return std::unexpected(
+            command_error(std::format("could not start: {}", errno_text(errno))));
     }
-    const Fd read_end{pipe_fds.at(0)};
+    Fd read_end{pipe_fds.at(0)};
     Fd write_end{pipe_fds.at(1)};
 
     FileActions actions;
     ::posix_spawn_file_actions_addopen(actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     ::posix_spawn_file_actions_adddup2(actions.get(), write_end.get(), STDOUT_FILENO);
     ::posix_spawn_file_actions_addopen(actions.get(), STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    SpawnAttr attr;
+    ::posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
+    ::posix_spawnattr_setpgroup(attr.get(), 0); // its own group, killed as one
 
     std::string script{command};
     std::array<char*, 4> argv{
@@ -133,46 +139,80 @@ std::expected<std::string, Error> run_shell(std::string_view command) {
         nullptr};
     pid_t pid = 0;
     if (const int err =
-            ::posix_spawn(&pid, "/bin/sh", actions.get(), nullptr, argv.data(), environ);
+            ::posix_spawn(&pid, "/bin/sh", actions.get(), attr.get(), argv.data(), environ);
         err != 0) {
-        return std::unexpected(command_error(
-            command, std::format("could not start: {}", std::generic_category().message(err))));
+        return std::unexpected(command_error(std::format("could not start: {}", errno_text(err))));
     }
     Child child{pid};
-    write_end.reset(); // the child holds its copy; EOF arrives when it exits
+    write_end.reset(); // the child holds its copy; EOF arrives when every writer is gone
+
+    // Exit is observed through a pidfd, so one poll covers output, exit and the deadline.
+    const Fd exited{static_cast<int>(::syscall(SYS_pidfd_open, pid, 0))};
+    if (!exited) {
+        return std::unexpected(
+            command_error(std::format("could not be watched: {}", errno_text(errno))));
+    }
 
     std::string output;
     std::array<char, 4096> buffer{};
-    while (true) {
-        const auto n = ::read(read_end.get(), buffer.data(), buffer.size());
-        if (n < 0) {
+    std::optional<int> status;
+    while (!status) {
+        std::array<pollfd, 2> fds{pollfd{.fd = read_end.get(), .events = POLLIN, .revents = 0},
+                                  pollfd{.fd = exited.get(), .events = POLLIN, .revents = 0}};
+        const int ready = ::poll(fds.data(), fds.size(), millis_left(deadline));
+        if (ready < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            return std::unexpected(command_error(
-                command,
-                std::format("could not be read: {}", std::generic_category().message(errno))));
+            return std::unexpected(
+                command_error(std::format("could not be watched: {}", errno_text(errno))));
         }
-        if (n == 0) {
+        if (ready == 0) {
+            return std::unexpected(command_error(
+                std::format("did not finish within {} s",
+                            std::chrono::duration_cast<std::chrono::seconds>(timeout).count())));
+        }
+        if (read_end && fds.at(0).revents != 0) {
+            const auto n = ::read(read_end.get(), buffer.data(), buffer.size());
+            if (n < 0 && errno != EINTR) {
+                return std::unexpected(
+                    command_error(std::format("could not be read: {}", errno_text(errno))));
+            }
+            if (n == 0) {
+                read_end.reset(); // poll ignores a negative fd from here on
+            } else if (n > 0) {
+                if (output.size() + static_cast<std::size_t>(n) > kMaxOutput) {
+                    return std::unexpected(command_error("printed more than 64 KiB"));
+                }
+                output.append(buffer.data(), static_cast<std::size_t>(n));
+            }
+        }
+        if (fds.at(1).revents != 0) {
+            status = child.try_reap();
+        }
+    }
+    // The shell exited; output a helper still writes is not part of the key.
+    if (WIFSIGNALED(*status)) {
+        return std::unexpected(
+            command_error(std::format("was killed by signal {}", WTERMSIG(*status))));
+    }
+    if (WEXITSTATUS(*status) != 0) {
+        return std::unexpected(command_error(std::format("exited {}", WEXITSTATUS(*status))));
+    }
+    // Drain what the shell wrote before exiting, without waiting on a helper that keeps the pipe.
+    while (read_end) {
+        pollfd more{.fd = read_end.get(), .events = POLLIN, .revents = 0};
+        if (::poll(&more, 1, 0) <= 0) {
+            break;
+        }
+        const auto n = ::read(read_end.get(), buffer.data(), buffer.size());
+        if (n <= 0) {
             break;
         }
         if (output.size() + static_cast<std::size_t>(n) > kMaxOutput) {
-            return std::unexpected(command_error(command, "printed more than 64 KiB"));
+            return std::unexpected(command_error("printed more than 64 KiB"));
         }
         output.append(buffer.data(), static_cast<std::size_t>(n));
-    }
-
-    const int status = child.wait();
-    if (status < 0) {
-        return std::unexpected(command_error(command, "could not be waited for"));
-    }
-    if (WIFSIGNALED(status)) {
-        return std::unexpected(
-            command_error(command, std::format("was killed by signal {}", WTERMSIG(status))));
-    }
-    if (WEXITSTATUS(status) != 0) {
-        return std::unexpected(
-            command_error(command, std::format("exited {}", WEXITSTATUS(status))));
     }
     return output;
 }
@@ -188,8 +228,8 @@ std::string trim(std::string_view text) {
 
 } // namespace
 
-CommandRunner shell_runner() {
-    return run_shell;
+CommandRunner shell_runner(std::chrono::milliseconds timeout) {
+    return [timeout](std::string_view command) { return run_shell(command, timeout); };
 }
 
 KeyResolver::KeyResolver(EnvLookup env, CommandRunner run)
@@ -197,7 +237,6 @@ KeyResolver::KeyResolver(EnvLookup env, CommandRunner run)
 }
 
 std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
-    const std::scoped_lock lock{mutex_};
     std::string value;
     if (spec.starts_with('$')) {
         const auto name = spec.substr(1);
@@ -209,26 +248,49 @@ std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
         }
         value = std::move(*found);
     } else if (spec.starts_with('!')) {
-        const auto command = trim(spec.substr(1));
-        if (const auto cached = commands_.find(command); cached != commands_.end()) {
-            return cached->second;
-        }
-        auto output = run_(command);
+        auto output = run_once(trim(spec.substr(1)));
         if (!output) {
-            return std::unexpected(std::move(output.error()));
+            return output;
         }
-        value = trim(*output);
-        if (value.empty()) {
-            return std::unexpected(command_error(command, "printed nothing"));
-        }
-        commands_.emplace(command, value);
+        value = std::move(*output);
     } else {
         value = std::string{spec};
     }
+    remember(value);
+    return value;
+}
+
+std::expected<std::string, Error> KeyResolver::run_once(const std::string& command) {
+    std::shared_ptr<Command> entry;
+    {
+        const std::scoped_lock lock{mutex_};
+        auto& slot = commands_[command];
+        if (!slot) {
+            slot = std::make_shared<Command>();
+        }
+        entry = slot;
+    }
+    const std::scoped_lock lock{entry->mutex};
+    if (entry->value) {
+        return *entry->value;
+    }
+    auto output = run_(command);
+    if (!output) {
+        return std::unexpected(std::move(output.error()));
+    }
+    auto value = trim(*output);
+    if (value.empty()) {
+        return std::unexpected(command_error("printed nothing"));
+    }
+    entry->value = value;
+    return value;
+}
+
+void KeyResolver::remember(const std::string& value) {
+    const std::scoped_lock lock{mutex_};
     if (std::ranges::find(resolved_, value) == resolved_.end()) {
         resolved_.push_back(value);
     }
-    return value;
 }
 
 std::vector<std::string> KeyResolver::resolved_values() const {
