@@ -15,7 +15,8 @@ namespace lol::config {
 // Watches files (config.toml, .mcp.json, ~/.lol/mcp.json) for edits, debounced: a burst of writes
 // (an editor's save, `lol init`) is reported once. Linux inotify on the parent directory, so
 // atomic saves (write temp + rename) and files created later are seen; a symlinked file is also
-// watched at its target (followed when re-pointed) and reported under the path given. A watched
+// watched at every hop of its chain and its target (followed when any hop is re-pointed, also into
+// a directory created later) and reported under the path given. A watched
 // directory that is deleted or moved away is re-armed by path when it comes back, and its nearest
 // ancestor is watched meanwhile, so fd() wakes an event loop then. Owns the inotify fd.
 class FileWatcher {
@@ -49,6 +50,11 @@ private:
         std::map<std::string, std::set<std::filesystem::path>> names; // name → paths to report
     };
 
+    struct Link {
+        std::vector<std::filesystem::path> hops; // symlinks after the file, then its target
+        bool pending = false; // a hop's directory is missing; its nearest ancestor is watched
+    };
+
     FileWatcher(int fd, std::chrono::milliseconds debounce) : fd_{fd}, debounce_{debounce} {}
 
     [[nodiscard]] std::expected<void, Error> watch(const std::filesystem::path& dir,
@@ -63,10 +69,11 @@ private:
     void rearm(Changed& changed);
     void watch_ancestor(const std::filesystem::path& dir);
 
-    // Moves a symlink's target watch when the link changed.
-    void refresh_links(const Changed& changed);
-    void refresh_link(const std::filesystem::path& link, std::filesystem::path& target);
-    void unwatch(const std::filesystem::path& file, const std::filesystem::path& report_as);
+    // Re-resolves a file's symlink chain when it changed or is pending, moving the hop watches;
+    // reports the file when a pending chain resolves.
+    void refresh_links(Changed& changed);
+    void refresh_link(const std::filesystem::path& file, Link& link, Changed& changed);
+    void unwatch(const std::filesystem::path& hop, const std::filesystem::path& report_as);
 
     // Polls the fd; true when readable.
     [[nodiscard]] std::expected<bool, Error> readable(std::chrono::milliseconds timeout) const;
@@ -78,7 +85,7 @@ private:
     std::map<int, Dir> dirs_; // watch descriptor → directory and the names watched in it
     std::vector<Dir> lost_;   // directories deleted or moved away, waiting to come back
     std::set<int> ancestors_; // watches that only wake fd() while a directory is lost
-    std::map<std::filesystem::path, std::filesystem::path> links_; // file → watched link target
+    std::map<std::filesystem::path, Link> links_; // file → its watched symlink chain
 };
 
 } // namespace lol::config

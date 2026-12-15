@@ -45,7 +45,9 @@ FileWatcher::FileWatcher(FileWatcher&& other) noexcept
     : fd_{std::exchange(other.fd_, -1)}
     , debounce_{other.debounce_}
     , dirs_{std::move(other.dirs_)}
-    , lost_{std::move(other.lost_)} {
+    , lost_{std::move(other.lost_)}
+    , ancestors_{std::move(other.ancestors_)}
+    , links_{std::move(other.links_)} {
 }
 
 FileWatcher& FileWatcher::operator=(FileWatcher&& other) noexcept {
@@ -83,21 +85,36 @@ FileWatcher::watch(const fs::path& dir, const std::string& name, const fs::path&
 
 namespace {
 
-// Where a symlink points, resolved against its directory, whether or not the target exists yet;
-// empty when `link` is not a symlink.
-fs::path link_target(const fs::path& link) {
+// Symlinks followed before giving up, as the kernel does (SYMLOOP_MAX).
+constexpr int kMaxLinkDepth = 40;
+
+// The entries `file` resolves through, not counting itself: each symlink on the way, then the
+// final path, which may not exist yet. Directory components are resolved but the entry is not, so
+// every hop is a name in a directory that can be watched. Empty when `file` is not a symlink.
+std::vector<fs::path> link_chain(const fs::path& file) {
+    std::vector<fs::path> hops;
     std::error_code ec;
-    if (!fs::is_symlink(link, ec)) {
-        return {};
+    auto at = file;
+    for (int depth = 0; depth < kMaxLinkDepth && fs::is_symlink(at, ec); ++depth) {
+        auto target = fs::read_symlink(at, ec);
+        if (ec) {
+            break;
+        }
+        if (target.is_relative()) {
+            target = at.parent_path() / target;
+        }
+        const auto name = target.filename();
+        if (name.empty() || name == "." || name == "..") {
+            break; // a directory, never a config file
+        }
+        target = fs::weakly_canonical(target.parent_path(), ec) / name;
+        if (ec || target == file || std::ranges::find(hops, target) != hops.end()) {
+            break; // a loop
+        }
+        hops.push_back(target);
+        at = target;
     }
-    auto target = fs::read_symlink(link, ec);
-    if (ec) {
-        return {};
-    }
-    if (target.is_relative()) {
-        target = link.parent_path() / target;
-    }
-    return fs::weakly_canonical(target, ec);
+    return hops;
 }
 
 } // namespace
@@ -108,35 +125,45 @@ std::expected<void, Error> FileWatcher::add(const fs::path& file) {
         !watched) {
         return watched;
     }
-    // A symlinked config is edited at its target: watch that directory too. The link is tracked
-    // even when it is a regular file today, so it is followed once it becomes a symlink.
-    refresh_link(absolute, links_[absolute]);
+    // A symlinked config is edited at its target: watch every hop of the chain too. The file is
+    // tracked even when it is a regular file today, so it is followed once it becomes a symlink.
+    Changed ignored;
+    refresh_link(absolute, links_[absolute], ignored);
     return {};
 }
 
-void FileWatcher::refresh_link(const fs::path& link, fs::path& target) {
-    const auto now = link_target(link);
-    if (now == target) {
-        return;
+void FileWatcher::refresh_link(const fs::path& file, Link& link, Changed& changed) {
+    auto hops = link_chain(file);
+    bool pending = false;
+    for (const auto& hop : hops) {
+        if (!watch(hop.parent_path(), hop.filename().string(), file)) {
+            // Its directory is not there (yet): this hop is the last one. Wake when it, or a
+            // parent on the way, appears; refresh_links() retries then.
+            pending = true;
+            watch_ancestor(hop);
+            break;
+        }
     }
-    if (!target.empty()) {
-        unwatch(target, link);
+    for (const auto& old : link.hops) {
+        if (std::ranges::find(hops, old) == hops.end()) {
+            unwatch(old, file);
+        }
     }
-    // A target dir that cannot be watched yet is retried at the link's next change (the link's
-    // own directory watch still reports that).
-    target = !now.empty() && now != link && watch(now.parent_path(), now.filename().string(), link)
-                 ? now
-                 : fs::path{};
+    if (link.pending && !pending) {
+        changed.insert(file); // the target's directory appeared; it may be written already
+    }
+    link.hops = std::move(hops);
+    link.pending = pending;
 }
 
-void FileWatcher::unwatch(const fs::path& file, const fs::path& report_as) {
-    if (file == report_as) {
+void FileWatcher::unwatch(const fs::path& hop, const fs::path& report_as) {
+    if (hop == report_as) {
         return; // the primary subscription is never removed
     }
     for (auto it = dirs_.begin(); it != dirs_.end(); ++it) {
         auto& [wd, dir] = *it;
-        const auto name = dir.names.find(file.filename().string());
-        if (dir.path != file.parent_path() || name == dir.names.end()) {
+        const auto name = dir.names.find(hop.filename().string());
+        if (dir.path != hop.parent_path() || name == dir.names.end()) {
             continue;
         }
         name->second.erase(report_as);
@@ -151,10 +178,12 @@ void FileWatcher::unwatch(const fs::path& file, const fs::path& report_as) {
     }
 }
 
-void FileWatcher::refresh_links(const Changed& changed) {
-    for (auto& [link, target] : links_) {
-        if (changed.contains(link)) {
-            refresh_link(link, target); // replaced, re-pointed, or no longer a symlink
+void FileWatcher::refresh_links(Changed& changed) {
+    // A change to any hop is reported under the file: the chain may be re-pointed, replaced, or
+    // no longer a symlink. A pending chain is retried on every event.
+    for (auto& [file, link] : links_) {
+        if (link.pending || changed.contains(file)) {
+            refresh_link(file, link, changed);
         }
     }
 }
@@ -196,7 +225,10 @@ void FileWatcher::rearm(Changed& changed) {
         }
         return true;
     });
-    if (lost_.empty()) {
+    const bool waiting = !lost_.empty() || std::ranges::any_of(links_, [](const auto& l) {
+        return l.second.pending;
+    });
+    if (!waiting) {
         for (const int wd : ancestors_) {
             if (!dirs_.contains(wd)) {
                 ::inotify_rm_watch(fd_, wd);

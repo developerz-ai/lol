@@ -170,6 +170,70 @@ TEST_CASE("watch: a symlink re-pointed at a file not yet created is followed", "
     CHECK(*created == std::vector<std::filesystem::path>{link});
 }
 
+TEST_CASE("watch: a re-pointed link in the middle of a symlink chain is followed",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    for (const auto* sub : {"links", "data"}) {
+        std::filesystem::create_directories(dir.path() / sub);
+    }
+    const auto first = dir.path() / "data" / "a.toml";
+    const auto second = dir.path() / "data" / "b.toml";
+    const auto current = dir.path() / "links" / "current";
+    const auto link = dir.path() / "config.toml";
+    write(first, "[a]\n");
+    write(second, "[b]\n");
+    std::filesystem::create_symlink(first, current);
+    std::filesystem::create_symlink(current, link); // config.toml → current → a.toml
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(link).has_value());
+
+    // Only the middle link changes: config.toml itself is untouched.
+    std::filesystem::create_symlink(second, dir.path() / "links" / "current.new");
+    std::filesystem::rename(dir.path() / "links" / "current.new", current);
+    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+
+    write(second, "[c]\n");
+    const auto edited = watcher->wait(500ms);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{link});
+
+    write(first, "[d]\n"); // no longer the config
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+}
+
+TEST_CASE("watch: a symlink re-pointed into a directory not yet created is followed",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir.path() / "a");
+    const auto old_target = dir.path() / "a" / "config.toml";
+    const auto new_dir = dir.path() / "new-dir" / "sub";
+    const auto new_target = new_dir / "config.toml";
+    const auto link = dir.path() / "config.toml";
+    write(old_target, "[a]\n");
+    std::filesystem::create_symlink(old_target, link);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(link).has_value());
+
+    std::filesystem::create_symlink(new_target, dir.path() / "config.toml.new");
+    std::filesystem::rename(dir.path() / "config.toml.new", link);
+    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+
+    std::filesystem::create_directories(new_dir); // two levels appear
+    write(new_target, "[b]\n");
+    const auto created = watcher->wait(500ms);
+    REQUIRE(created.has_value());
+    CHECK(*created == std::vector<std::filesystem::path>{link});
+
+    write(new_target, "[c]\n"); // and it stays watched
+    const auto edited = watcher->wait(500ms);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{link});
+}
+
 TEST_CASE("watch: a symlink replaced by a file and back is still watched", "[config][watch]") {
     const lol::test::TempDir dir;
     std::filesystem::create_directories(dir.path() / "a");

@@ -155,12 +155,14 @@ std::expected<std::string, Error> run_shell(std::string_view command,
     }
 
     // The command travels in the environment, not argv: /proc/<pid>/cmdline is world-readable,
-    // /proc/<pid>/environ only by its owner. The shell drops the variable before running it.
-    std::string script =
-        "c=$" + std::string{kCommandVar} + "; unset " + std::string{kCommandVar} + "; eval \"$c\"";
+    // /proc/<pid>/environ only by its owner. The shell moves it to $1 (positional parameters are
+    // never exported, unlike a variable lol may have inherited as exported), drops the variable
+    // and shifts $1 away inside the eval, so the command runs as under a plain `sh -c`.
+    std::string script = "set -- \"$" + std::string{kCommandVar} + "\"; unset " +
+                         std::string{kCommandVar} + "; eval \"shift; $1\"";
     std::string command_var = std::string{kCommandVar} + "=" + std::string{command};
     std::vector<char*> envp;
-    for (char** var = environ; *var != nullptr; ++var) {
+    for (char* const* var = environ; *var != nullptr; ++var) {
         if (!std::string_view{*var}.starts_with(std::string{kCommandVar} + "=")) {
             envp.push_back(*var);
         }

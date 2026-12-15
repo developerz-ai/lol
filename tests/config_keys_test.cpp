@@ -12,6 +12,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -164,6 +165,22 @@ TEST_CASE("keys: the command never appears in a process's argv", "[config][keys]
     CHECK(argv->starts_with("sh -c"));
     // Nor is it left in the environment of what the command runs.
     CHECK(run("printenv LOL_KEY_COMMAND || echo unset").value() == "unset\n");
+}
+
+TEST_CASE("keys: the command never reaches a child's environment, whatever lol inherited",
+          "[config][keys]") {
+    // A shell variable inherited as exported keeps its export flag when assigned: the command
+    // text must not ride on one.
+    for (const auto* name : {"c", "cmd", "script"}) {
+        REQUIRE(::setenv(name, "inherited", 1) == 0);
+    }
+    const auto run = lol::config::shell_runner();
+    const auto seen = run("env | grep -c marker-4712 || :; : marker-4712");
+    for (const auto* name : {"c", "cmd", "script"}) {
+        ::unsetenv(name);
+    }
+    REQUIRE(seen.has_value());
+    CHECK(*seen == "0\n");
 }
 
 TEST_CASE("keys: a failed command is retried by the next resolve", "[config][keys]") {
