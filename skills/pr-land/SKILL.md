@@ -7,6 +7,6 @@ description: Get a PR, or every PR of a big task, from open to merged. Use for "
 3. Behind base: merge the base branch in. Never force-push or rebase a shared branch: it rewrites commits others hold.
 4. `threads` → `pr_threads`; check each claim against the code; fix it or answer with evidence (file:line or commit); answer them all in one `pr_reply` batch (resolve on). Bot reviews: same, one batch.
 5. After ~3 rounds with green CI and nothing critical (correctness, security, data loss): merge, list leftovers in Next.
-6. `green` → `pr_merge` (squash, the verified head). Refused for policy only with green checks → `admin: true` when CLAUDE.md or the user allows it; otherwise report the block.
+6. `green` → `pr_merge` (squash, the verified head). A protection refusal is a signal to fix, not to bypass: fix the failing check, answer or wait for the missing review. Never `admin: true` by default, because protection is the owner's gate; only when CLAUDE.md or the user's ask explicitly allows it, and then the report says the merge bypassed protection. Otherwise report the block.
 7. `git switch <default> && git pull && git fetch --prune`; confirm the deploy if the repo deploys on merge.
 8. A big task with several PRs: land them in dependency order; after each merge, merge the new base into the next branch and re-run its gate, because the base it was tested on is gone. Update `status.yml` per merge. The task is landed when every planned PR is merged, not the first.
