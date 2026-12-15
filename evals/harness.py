@@ -24,23 +24,32 @@ Human messages: when the agent stops and the checker fails, the runner sends one
 must pass and `null` (no change) must fail. That proves the clone, the hidden-file overlay and
 the checker discriminate before anyone spends a token.
 
-Spend: --max-cost is a hard cap across the whole run. Each lol attempt gets the remaining
-budget as its own --max-cost; the runner stops before an attempt when the cap is spent, and
-aborts when an agent cannot report its cost while a cap is set (a cap it cannot see is no cap).
+Spend: --max-cost is a hard cap across the whole run. Each attempt gets the remaining budget
+(lol --max-cost, claude --max-budget-usd); the runner stops before an attempt when the cap is
+spent, and stops when an attempt's cost is unknown and no fresh billing reading can replace it
+(a cap it cannot see is no cap). A crashed or timed-out attempt is still charged.
+
+Isolation: setup and checker commands get the environment minus credentials (they run upstream
+and agent-written code). Agents run in a temp dir outside this repo, and the clone cache (which
+holds gold) is chmod 0 while an agent runs. This keeps an honest agent from stumbling on the
+answer; it is not a sandbox against an adversarial one (the upstream fix is public on GitHub).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
 import json
+import math
 import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -144,52 +153,129 @@ def load_tasks(tasks_dir: Path, only: list[str] | None = None) -> list[Task]:
 
 # ---------- processes ----------
 
+# Provider credentials reach the agent under test only: never setup or checker code, which runs
+# upstream and agent-written code.
+SECRET_ENV = re.compile(r"(API_KEY|AUTH_TOKEN|_TOKEN|_SECRET|PASSWORD|_KEY)$")
+MAX_CAPTURE = 64 << 20  # a command's stdout kept whole (git diffs); larger is an error
+TAIL = 4000
 
-def sh(cmd, cwd: Path, env=None, timeout: float | None = None, check=True) -> subprocess.CompletedProcess:
-    """Runs a command (list, or str through bash) in its own process group; kills the group on
-    timeout so no grandchild outlives the run."""
-    shell = isinstance(cmd, str)
-    proc = subprocess.Popen(
-        ["bash", "-c", cmd] if shell else cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, err = proc.communicate()
-        raise EvalError(f"timed out after {timeout:.0f} s: {cmd}\n{err[-2000:]}") from None
-    finally:
+
+def session_members(sid: int) -> list[int]:
+    """Every live process in session `sid` (field 6 of /proc/<pid>/stat)."""
+    out = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # leftovers the command backgrounded
-        except ProcessLookupError:
-            pass
-    result = subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
-    if check and result.returncode != 0:
-        shown = cmd if shell else " ".join(cmd)
-        raise EvalError(f"`{shown}` exited {result.returncode}\n{(err or out)[-2000:]}")
-    return result
+            with open(f"/proc/{entry}/stat") as f:
+                stat = f.read()
+        except OSError:
+            continue  # exited between listdir and open: nothing left to kill
+        fields = stat[stat.rfind(")") + 2 :].split()
+        if len(fields) > 3 and int(fields[3]) == sid:
+            out.append(int(entry))
+    return out
 
 
-def git(*args: str, cwd: Path, check=True) -> str:
-    return sh(["git", *args], cwd=cwd, check=check).stdout.strip()
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Kills the command's process group and everything left in its session (children that
+    moved to their own group keep the session), so nothing outlives an attempt."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass  # the group is already gone
+    for pid in session_members(proc.pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # exited meanwhile
+
+
+@dataclasses.dataclass
+class Ran:
+    """A finished command. stdout is a file (bounded memory however much it printed)."""
+
+    returncode: int | None  # None: killed at the timeout
+    stdout: "tempfile._TemporaryFileWrapper"
+    err_tail: str
+
+    def out_text(self) -> str:
+        self.stdout.seek(0, os.SEEK_END)
+        if self.stdout.tell() > MAX_CAPTURE:
+            raise EvalError(f"output over {MAX_CAPTURE >> 20} MiB")
+        self.stdout.seek(0)
+        return self.stdout.read().decode(errors="replace")
+
+    def out_tail(self) -> str:
+        self.stdout.seek(0, os.SEEK_END)
+        self.stdout.seek(max(0, self.stdout.tell() - TAIL))
+        return self.stdout.read().decode(errors="replace")
+
+    def out_lines(self):
+        self.stdout.seek(0)
+        for raw in self.stdout:
+            yield raw.decode(errors="replace")
+
+
+def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None) -> Ran:
+    """Runs a command (list, or str through bash) in a new session with stdout and stderr in
+    temp files: no pipe a stray grandchild can hold open, no output held in memory."""
+    out = tempfile.TemporaryFile()
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(
+            ["bash", "-c", cmd] if isinstance(cmd, str) else cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=err,
+            start_new_session=True,
+        )
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            code = None
+        finally:
+            kill_tree(proc)
+            proc.wait()
+        err.seek(0, os.SEEK_END)
+        err.seek(max(0, err.tell() - TAIL))
+        return Ran(code, out, err.read().decode(errors="replace"))
+
+
+def sh(cmd, cwd: Path, env=None, timeout: float | None = None) -> str:
+    """run_cmd that must succeed; returns stdout."""
+    r = run_cmd(cmd, cwd, env, timeout)
+    shown = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
+    if r.returncode is None:
+        raise EvalError(f"timed out after {timeout:.0f} s: {shown}\n{r.err_tail}")
+    if r.returncode != 0:
+        raise EvalError(f"`{shown}` exited {r.returncode}\n{r.err_tail or r.out_tail()}")
+    return r.out_text()
+
+
+def git(*args: str, cwd: Path) -> str:
+    return sh(["git", *args], cwd=cwd).strip()
+
+
+def clean_env(work: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for setup and checkers: the caller's, minus credentials."""
+    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}
+    env["EVAL_WORK"] = str(work)
+    env.update(extra or {})
+    return env
 
 
 # ---------- checkouts ----------
 
 
 class Workspace:
-    """tmp/lol/evals/: a bare cache per repo, and one fresh checkout per attempt."""
+    """`cache`: a bare clone per repo, under the repo's tmp/lol/evals/ by default. `work`: the
+    agents' checkouts, outside the lol repo (so its task files are not a `..` away)."""
 
-    def __init__(self, root: Path):
-        self.root = root
-        self.cache = root / "cache"
-        self.work = root / "work"
+    def __init__(self, cache: Path, work: Path):
+        self.cache = cache.resolve()
+        self.work = work.resolve()
 
     def mirror(self, task: Task) -> Path:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", task.repo.removesuffix(".git").split("://")[-1])
@@ -198,7 +284,7 @@ class Workspace:
             self.cache.mkdir(parents=True, exist_ok=True)
             sh(["git", "clone", "--bare", "--quiet", task.repo, str(bare)], cwd=self.cache)
         for sha in (task.base, task.gold):
-            if not git("cat-file", "-t", sha, cwd=bare, check=False) == "commit":
+            if run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=bare).returncode != 0:
                 git("fetch", "--quiet", "origin", sha, cwd=bare)
         return bare
 
@@ -215,9 +301,22 @@ class Workspace:
         git("reflog", "expire", "--expire=now", "--all", cwd=dest)
         return dest
 
+    @contextlib.contextmanager
+    def sealed(self):
+        """While an agent runs, the cache (which holds gold) is unreadable: a curious agent's
+        `find` or `git log --all` on the box does not stumble on the answer."""
+        mode = self.cache.stat().st_mode & 0o7777 if self.cache.exists() else None
+        if mode is not None:
+            self.cache.chmod(0)
+        try:
+            yield
+        finally:
+            if mode is not None:
+                self.cache.chmod(mode)
+
     def gold_diff(self, task: Task) -> str:
         # Not git(): it strips, and a diff whose last line is a blank context line would corrupt.
-        return sh(["git", "diff", "--binary", task.base, task.gold], cwd=self.mirror(task)).stdout
+        return sh(["git", "diff", "--binary", task.base, task.gold], cwd=self.mirror(task))
 
     def hidden_files(self, task: Task) -> dict[str, bytes]:
         bare = self.mirror(task)
@@ -232,29 +331,39 @@ class Workspace:
         return files
 
 
-def task_env(work: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
-    env["EVAL_WORK"] = str(work)
-    env.update(extra or {})
-    return env
+def overlay_target(root: Path, rel: str) -> Path:
+    """`root/rel`, refusing any path that leaves root or crosses a symlink the agent could have
+    planted (writing through it would land outside the disposable copy)."""
+    parts = Path(rel).parts
+    if not parts or Path(rel).is_absolute() or ".." in parts:
+        raise EvalError(f"hidden path {rel!r} is not a plain relative path")
+    current = root
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise EvalError(f"hidden path {rel!r} crosses a symlink in the agent's tree")
+    return current
 
 
 def grade(ws: Workspace, task: Task, work: Path, timeout_s: float) -> tuple[bool, str]:
-    """Copies the agent's tree, overlays the hidden files from gold, runs the checker."""
+    """Copies the agent's tree, overlays the hidden files from gold, runs the checker.
+    A checker that times out raises: that is an error, not a verdict."""
     graded = work.parent / f"{task.id}.graded"
     if graded.exists():
         shutil.rmtree(graded)
     shutil.copytree(work, graded, symlinks=True)
-    for path, data in ws.hidden_files(task).items():
-        target = graded / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    env = task_env(graded, {"EVAL_TASK_DIR": str(task.dir), "EVAL_BASE": task.base})
     try:
-        r = sh(task.check, cwd=graded, env=env, timeout=timeout_s, check=False)
+        for path, data in ws.hidden_files(task).items():
+            target = overlay_target(graded, path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        env = clean_env(graded, {"EVAL_TASK_DIR": str(task.dir), "EVAL_BASE": task.base})
+        r = run_cmd(task.check, cwd=graded, env=env, timeout=timeout_s)
+        if r.returncode is None:
+            raise EvalError(f"checker timed out after {timeout_s:.0f} s\n{r.out_tail()}")
+        return r.returncode == 0, (r.out_tail() + r.err_tail)[-3000:]
     finally:
         shutil.rmtree(graded, ignore_errors=True)
-    return r.returncode == 0, (r.stdout + r.stderr)[-3000:]
 
 
 # ---------- agents ----------
@@ -265,7 +374,7 @@ class Usage:
     tokens_in: int = 0
     tokens_out: int = 0
     cache_read: int = 0
-    cost_usd: float | None = 0.0
+    cost_usd: float | None = 0.0  # None: unknown
 
     def add(self, other: "Usage") -> None:
         self.tokens_in += other.tokens_in
@@ -277,10 +386,18 @@ class Usage:
             self.cost_usd += other.cost_usd
 
 
-def parse_lol_events(stdout: str) -> tuple[Usage, int | None]:
-    """Sums `usage` events (contracts § 6) and reads the `done` exit code."""
-    usage, exit_code = Usage(), None
-    for line in stdout.splitlines():
+@dataclasses.dataclass
+class Attempt:
+    usage: Usage
+    error: str = ""  # set: the agent crashed, stalled or timed out; the task fails
+
+
+def parse_lol_events(lines) -> tuple[Usage, int | None]:
+    """Sums `usage` events (contracts § 6) and reads the `done` exit code. No usage event at
+    all means the cost is unknown, never zero."""
+    usage, exit_code, seen = Usage(), None, False
+    for line in lines:
+        line = line.strip()
         if not line.startswith("{"):
             continue
         try:
@@ -288,6 +405,7 @@ def parse_lol_events(stdout: str) -> tuple[Usage, int | None]:
         except json.JSONDecodeError:
             continue
         if ev.get("t") == "usage":
+            seen = True
             cost = ev.get("cost_usd")
             usage.add(
                 Usage(
@@ -299,15 +417,18 @@ def parse_lol_events(stdout: str) -> tuple[Usage, int | None]:
             )
         elif ev.get("t") == "done":
             exit_code = ev.get("exit")
+    if not seen:
+        usage.cost_usd = None
     return usage, exit_code
 
 
-def parse_claude_result(stdout: str) -> tuple[Usage, str | None]:
-    """Claude Code `--output-format json`: one result object with usage and total cost."""
+def parse_claude_result(text: str) -> tuple[Usage, str | None]:
+    """Claude Code `--output-format json`: one result object with usage and total cost.
+    No result: cost unknown, no session."""
     try:
-        res = json.loads(stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError) as e:
-        raise EvalError(f"claude printed no JSON result: {stdout[-500:]!r}") from e
+        res = json.loads(text.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        return Usage(cost_usd=None), None
     u = res.get("usage") or {}
     cost = res.get("total_cost_usd")
     usage = Usage(
@@ -322,10 +443,18 @@ def parse_claude_result(stdout: str) -> tuple[Usage, str | None]:
 class Agent:
     name = ""
     model: str | None = None
+    reads_cache = False  # only the built-in gold agent may see the clone cache while it runs
 
     def attempt(self, task: Task, work: Path, message: str, first: bool, budget: float | None,
-                timeout_s: float) -> Usage:
+                timeout_s: float) -> Attempt:
+        """Never raises for the agent's own failure: what it spent must still be counted."""
         raise NotImplementedError
+
+
+def agent_env(work: Path) -> dict[str, str]:
+    env = dict(os.environ)  # the agent needs its provider credentials
+    env["EVAL_WORK"] = str(work)
+    return env
 
 
 class LolAgent(Agent):
@@ -340,11 +469,13 @@ class LolAgent(Agent):
             cmd += ["-m", self.model]
         if budget is not None:
             cmd += ["--max-cost", f"{budget:.4f}"]
-        r = sh(cmd + [message], cwd=work, env=task_env(work), timeout=timeout_s, check=False)
-        usage, exit_code = parse_lol_events(r.stdout)
+        r = run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s)
+        usage, exit_code = parse_lol_events(r.out_lines())
+        if r.returncode is None:
+            return Attempt(usage, f"lol timed out after {timeout_s:.0f} s")
         if exit_code is None and r.returncode not in (0, 1, 3):
-            raise EvalError(f"lol exited {r.returncode} with no done event\n{r.stderr[-2000:]}")
-        return usage
+            return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}")
+        return Attempt(usage)
 
 
 class ClaudeAgent(Agent):
@@ -362,19 +493,24 @@ class ClaudeAgent(Agent):
         if first:
             self.session = None
             message = f"/goal {message}"
+        elif self.session is None:
+            return Attempt(Usage(), "no claude session to resume")
         else:
             cmd += ["--resume", self.session]
-        r = sh(cmd + [message], cwd=work, env=task_env(work), timeout=timeout_s, check=False)
-        usage, self.session = parse_claude_result(r.stdout)
+        r = run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s)
+        usage, self.session = parse_claude_result(r.out_tail() if r.returncode is None else r.out_text())
+        if r.returncode is None:
+            return Attempt(usage, f"claude timed out after {timeout_s:.0f} s")
         if self.session is None:
-            raise EvalError(f"claude exited {r.returncode} with no session id\n{r.stderr[-2000:]}")
-        return usage
+            return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}")
+        return Attempt(usage)
 
 
 class GoldAgent(Agent):
     """Applies the upstream change: the checker must pass."""
 
     name = "gold"
+    reads_cache = True
 
     def __init__(self, ws: Workspace):
         self.ws = ws
@@ -384,8 +520,8 @@ class GoldAgent(Agent):
         r = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=work, input=diff.encode(),
                            capture_output=True, check=False)
         if r.returncode != 0:
-            raise EvalError(f"{task.id}: gold diff does not apply: {r.stderr.decode()[-1000:]}")
-        return Usage()
+            return Attempt(Usage(), f"gold diff does not apply: {r.stderr.decode()[-1000:]}")
+        return Attempt(Usage())
 
 
 class NullAgent(Agent):
@@ -394,20 +530,24 @@ class NullAgent(Agent):
     name = "null"
 
     def attempt(self, task, work, message, first, budget, timeout_s):
-        return Usage()
+        return Attempt(Usage())
 
 
 # ---------- spend ----------
 
 
 class Spend:
-    """The run's money. Counts what agents report; with an OpenRouter key also reads the key's
-    usage before and after, and trusts the larger number."""
+    """The run's money. Counts what agents report. With an OpenRouter key it also reads the
+    key's usage before the run and before every capped attempt, and trusts the larger number.
+    Once any attempt's cost is unknown, only a fresh key reading may let the next one start."""
 
     def __init__(self, cap: float | None):
+        if cap is not None and not (math.isfinite(cap) and cap > 0):
+            raise EvalError(f"--max-cost must be a positive number of dollars, not {cap}")
         self.cap = cap
         self.reported = 0.0
-        self._key_start = self._key_usage()
+        self.unknown = False  # some attempt's cost was not reported
+        self._key_start = self._key_usage() if cap is not None else None
 
     @staticmethod
     def _key_usage() -> float | None:
@@ -420,32 +560,33 @@ class Spend:
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return float(json.load(resp)["data"]["usage"])
-        except (OSError, ValueError, KeyError) as e:
-            print(f"evals: could not read OpenRouter key usage ({e}); counting reported cost only",
-                  file=sys.stderr)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"evals: could not read OpenRouter key usage ({e})", file=sys.stderr)
             return None
 
-    def spent(self) -> float:
-        if self._key_start is None:
-            return self.reported
-        now = self._key_usage()
-        return self.reported if now is None else max(self.reported, now - self._key_start)
-
-    def record(self, usage: Usage, agent: str) -> None:
+    def record(self, usage: Usage) -> None:
         if usage.cost_usd is None:
-            if self.cap is not None and self._key_start is None:
-                raise SpendCapError(f"{agent} reported no cost and no key usage is readable: "
+            self.unknown = True
+        else:
+            self.reported += usage.cost_usd
+
+    def spent(self) -> float:
+        """What the run has cost so far; raises when that cannot be established."""
+        now = self._key_usage() if self._key_start is not None else None
+        if now is not None:
+            return max(self.reported, now - self._key_start)
+        if self.unknown:
+            raise SpendCapError("an attempt reported no cost and the key's usage cannot be read: "
                                 "the --max-cost cap cannot be enforced, run stopped")
-            return
-        self.reported += usage.cost_usd
+        return self.reported
 
     def remaining(self) -> float | None:
         if self.cap is None:
             return None
-        left = self.cap - self.spent()
-        if left <= 0:
-            raise SpendCapError(f"spend cap ${self.cap:.2f} reached (spent ${self.spent():.4f}): run stopped")
-        return left
+        spent = self.spent()
+        if spent >= self.cap:
+            raise SpendCapError(f"spend cap ${self.cap:.2f} reached (spent ${spent:.4f}): run stopped")
+        return self.cap - spent
 
 
 # ---------- runs ----------
@@ -453,21 +594,28 @@ class Spend:
 
 def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, spend: Spend,
              timeout_s: float, label: str) -> dict:
-    """One task, one agent, up to `nudges` follow-ups. A failing setup, a crashed or stalled
-    agent is this task's failure (recorded in `error`); only the spend cap stops the run."""
-    work = ws.checkout(task, label)
+    """One task, one agent, up to `nudges` follow-ups. A failing clone or setup and a crashed or
+    stalled agent are this task's failure (recorded in `error`); only the spend cap stops the
+    run. Every attempt's usage is recorded before anything else is decided."""
     total = Usage()
     started = time.monotonic()
     passed, log, human, error = False, "", 0, ""
+    work = None
     try:
+        work = ws.checkout(task, label)
         if task.setup:
-            sh(task.setup, cwd=work, env=task_env(work, {"EVAL_TASK_DIR": str(task.dir)}),
+            sh(task.setup, cwd=work, env=clean_env(work, {"EVAL_TASK_DIR": str(task.dir)}),
                timeout=timeout_s)
         for attempt in range(nudges + 1):
             message = task.prompt + PROMPT_SUFFIX if attempt == 0 else NUDGE
-            usage = agent.attempt(task, work, message, attempt == 0, spend.remaining(), timeout_s)
-            spend.record(usage, agent.name)
-            total.add(usage)
+            budget = spend.remaining()
+            with contextlib.nullcontext() if agent.reads_cache else ws.sealed():
+                result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s)
+            spend.record(result.usage)
+            total.add(result.usage)
+            if result.error:
+                error = result.error[-800:]
+                break
             passed, log = grade(ws, task, work, timeout_s)
             if passed:
                 break
@@ -478,7 +626,8 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
     except EvalError as e:
         passed, error = False, str(e)[-800:]
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
     return {
         "task": task.id,
         "kind": task.kind,
@@ -498,23 +647,26 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
 
 
 def dry_run(ws: Workspace, tasks: list[Task], timeout_s: float) -> int:
-    """gold must pass and null must fail on every task. No model is called."""
+    """gold must pass and null must fail, both with a checker that ran to its verdict (an error
+    or a timeout on either side proves nothing). No model is called."""
     bad = 0
     spend = Spend(None)
     for task in tasks:
-        verdicts = {}
-        for agent in (GoldAgent(ws), NullAgent()):
-            row = run_task(ws, task, agent, 1, 0, spend, timeout_s, f"dry-{agent.name}")
-            verdicts[agent.name] = row
-        ok = verdicts["gold"]["pass"] and not verdicts["null"]["pass"]
+        rows = {a.name: run_task(ws, task, a, 1, 0, spend, timeout_s, f"dry-{a.name}")
+                for a in (GoldAgent(ws), NullAgent())}
+        gold, null = rows["gold"], rows["null"]
+        ok = gold["pass"] and not gold["error"] and not null["pass"] and not null["error"]
         bad += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {task.id:<32} gold={'pass' if verdicts['gold']['pass'] else 'fail'}"
-              f" null={'pass' if verdicts['null']['pass'] else 'fail'}")
+
+        def verdict(row):
+            return "error" if row["error"] else "pass" if row["pass"] else "fail"
+
+        print(f"{'ok  ' if ok else 'FAIL'} {task.id:<32} gold={verdict(gold)} null={verdict(null)}")
         if not ok:
-            for name, row in verdicts.items():
-                detail = row["error"] or row["check_tail"]
-                if detail and (name == "gold") != row["pass"]:
-                    print(f"     {name}: {detail}")
+            for name, row in rows.items():
+                wrong = row["error"] or (row["pass"] != (name == "gold"))
+                if wrong:
+                    print(f"     {name}: {row['error'] or row['check_tail'] or '(no output)'}")
     print(f"dry-run: {len(tasks) - bad}/{len(tasks)} tasks discriminate")
     return 1 if bad else 0
 
@@ -530,10 +682,6 @@ def make_agent(name: str, model: str | None) -> Agent:
 # ---------- report ----------
 
 
-def pass_at_k(rows: list[dict]) -> tuple[int, int]:
-    return sum(r["pass"] for r in rows), len(rows)
-
-
 def fmt_tokens(n: int) -> str:
     for unit, size in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
         if n >= size:
@@ -545,50 +693,51 @@ def fmt_cost(c: float | None) -> str:
     return "?" if c is None else f"${c:.2f}"
 
 
+def total_cost(rows: list[dict]) -> float | None:
+    costs = [r["cost_usd"] for r in rows]
+    return None if None in costs else sum(costs)
+
+
 def report(rows: list[dict]) -> str:
+    """One column group per (agent, model): results of different models are never merged."""
     if not rows:
         raise EvalError("no results: an empty table is never green")
-    agents = sorted({r["agent"] for r in rows})
+    columns = sorted({(r["agent"], str(r["model"])) for r in rows})
+    names = [f"{a} ({m})" for a, m in columns]
     tasks = sorted({(r["task"], r["kind"]) for r in rows})
-    models = {a: sorted({str(r["model"]) for r in rows if r["agent"] == a}) for a in agents}
-    lines = [f"# Evals: {' vs '.join(agents)}", ""]
-    lines += [f"- {a}: model {', '.join(models[a])}" for a in agents]
-    lines += [
-        "- pass = checker exit 0 on hidden upstream tests; msgs = nudges the agent needed",
+    lines = [
+        f"# Evals: {' vs '.join(names)}",
         "",
-        "| task | kind | " + " | ".join(f"{a} pass | {a} msgs | {a} tokens | {a} cost | {a} wall"
-                                         for a in agents) + " |",
-        "|---|---|" + "---|---|---|---|---|" * len(agents),
+        "pass = the checker exits 0 with the hidden upstream tests; msgs = nudges the agent needed",
+        "",
+        "| task | kind | " + " | ".join(f"{n} pass | msgs | tokens | cost | wall" for n in names) + " |",
+        "|---|---|" + "---|---|---|---|---|" * len(columns),
     ]
     for task, kind in tasks:
         cells = []
-        for a in agents:
-            rs = [r for r in rows if r["agent"] == a and r["task"] == task]
+        for a, m in columns:
+            rs = [r for r in rows if r["agent"] == a and str(r["model"]) == m and r["task"] == task]
             if not rs:
                 cells.append("- | - | - | - | -")
                 continue
-            p, n = pass_at_k(rs)
-            costs = [r["cost_usd"] for r in rs]
-            cost = None if None in costs else sum(costs)
             cells.append(
-                f"{p}/{n} | {sum(r['human_messages'] for r in rs)} | "
-                f"{fmt_tokens(sum(r['tokens_in'] + r['tokens_out'] for r in rs))} | {fmt_cost(cost)} | "
-                f"{sum(r['wall_s'] for r in rs) / 60:.1f} min"
+                f"{sum(r['pass'] for r in rs)}/{len(rs)} | {sum(r['human_messages'] for r in rs)} | "
+                f"{fmt_tokens(sum(r['tokens_in'] + r['tokens_out'] for r in rs))} | "
+                f"{fmt_cost(total_cost(rs))} | {sum(r['wall_s'] for r in rs) / 60:.1f} min"
             )
         lines.append(f"| {task} | {kind} | " + " | ".join(cells) + " |")
-    lines += ["", "| agent | tasks passed | runs passed | human msgs | tokens | cost | cost/success |",
+    lines += ["", "| agent (model) | tasks passed | runs passed | human msgs | tokens | cost | cost/success |",
               "|---|---|---|---|---|---|---|"]
-    for a in agents:
-        rs = [r for r in rows if r["agent"] == a]
-        by_task = {}
+    for (a, m), name in zip(columns, names):
+        rs = [r for r in rows if r["agent"] == a and str(r["model"]) == m]
+        by_task: dict[str, list[bool]] = {}
         for r in rs:
             by_task.setdefault(r["task"], []).append(r["pass"])
-        costs = [r["cost_usd"] for r in rs]
-        cost = None if None in costs else sum(costs)
+        cost = total_cost(rs)
         wins = sum(r["pass"] for r in rs)
-        per_success = "n/a (0 passed)" if wins == 0 or cost is None else f"${cost / wins:.3f}"
+        per_success = "n/a (0 passed)" if wins == 0 else "?" if cost is None else f"${cost / wins:.3f}"
         lines.append(
-            f"| {a} | {sum(any(v) for v in by_task.values())}/{len(by_task)} | {wins}/{len(rs)} | "
+            f"| {name} | {sum(any(v) for v in by_task.values())}/{len(by_task)} | {wins}/{len(rs)} | "
             f"{sum(r['human_messages'] for r in rs)} | "
             f"{fmt_tokens(sum(r['tokens_in'] + r['tokens_out'] for r in rs))} | {fmt_cost(cost)} | "
             f"{per_success} |"
@@ -626,7 +775,8 @@ def main(argv: list[str]) -> int:
     r.add_argument("--max-cost", type=float)
     r.add_argument("--nudges", type=int, default=3)
     r.add_argument("--timeout", type=float, default=45, help="minutes per attempt")
-    r.add_argument("--workdir", default=str(ROOT / "tmp/lol/evals"))
+    r.add_argument("--cache", default=str(ROOT / "tmp/lol/evals/cache"))
+    r.add_argument("--workdir", help="agents' checkouts (default: a fresh temp dir)")
     r.add_argument("--out")
     p = sub.add_parser("report", help="render result JSONL files as the markdown table")
     p.add_argument("results", nargs="+")
@@ -635,7 +785,7 @@ def main(argv: list[str]) -> int:
 
     try:
         if args.cmd == "validate":
-            tasks = load_tasks(Path(args.tasks_dir))
+            tasks = load_tasks(Path(args.tasks_dir).resolve())
             kinds = {t.kind for t in tasks}
             print(f"validate: {len(tasks)} tasks, kinds: {', '.join(sorted(kinds))}")
             return 0
@@ -645,34 +795,40 @@ def main(argv: list[str]) -> int:
                 Path(args.out).write_text(text)
             sys.stdout.write(text)
             return 0
-        tasks = load_tasks(Path(args.tasks_dir), [t for t in args.tasks.split(",") if t])
-        ws = Workspace(Path(args.workdir))
+        tasks = load_tasks(Path(args.tasks_dir).resolve(), [t for t in args.tasks.split(",") if t])
+        if not (math.isfinite(args.timeout) and args.timeout > 0):
+            raise EvalError("--timeout must be a positive number of minutes")
         timeout_s = args.timeout * 60
-        if args.dry_run:
-            if args.agent:
-                raise EvalError("--dry-run runs the built-in gold and null agents; drop the agent")
-            return dry_run(ws, tasks, timeout_s)
-        if not args.agent:
-            raise EvalError("run needs an agent: lol or claude (or --dry-run)")
-        if args.k < 1 or args.nudges < 0:
-            raise EvalError("--k must be >= 1 and --nudges >= 0")
-        agent = make_agent(args.agent, args.model)
-        spend = Spend(args.max_cost)
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
-        out = Path(args.out or ws.root / f"results-{args.agent}-{stamp}.jsonl")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open("a") as f:
-            for task in tasks:
-                for k in range(1, args.k + 1):
-                    row = run_task(ws, task, agent, k, args.nudges, spend, timeout_s,
-                                   f"{args.agent}-{stamp}")
-                    f.write(json.dumps(row) + "\n")
-                    f.flush()
-                    print(f"{task.id:<32} run {k}: {'pass' if row['pass'] else 'FAIL'} "
-                          f"msgs={row['human_messages']} cost={fmt_cost(row['cost_usd'])} "
-                          f"spent=${spend.spent():.4f}", flush=True)
-        print(f"results: {out}")
-        return 0
+        with contextlib.ExitStack() as stack:
+            work = Path(args.workdir) if args.workdir else Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="lol-evals-")))
+            ws = Workspace(Path(args.cache), work)
+            if args.dry_run:
+                if args.agent:
+                    raise EvalError("--dry-run runs the built-in gold and null agents; drop the agent")
+                return dry_run(ws, tasks, timeout_s)
+            if not args.agent:
+                raise EvalError("run needs an agent: lol or claude (or --dry-run)")
+            if args.k < 1 or args.nudges < 0:
+                raise EvalError("--k must be >= 1 and --nudges >= 0")
+            agent = make_agent(args.agent, args.model)
+            spend = Spend(args.max_cost)
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+            out = Path(args.out or ws.cache.parent / f"results-{args.agent}-{stamp}.jsonl")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with out.open("a") as f:
+                for task in tasks:
+                    for k in range(1, args.k + 1):
+                        row = run_task(ws, task, agent, k, args.nudges, spend, timeout_s,
+                                       f"{args.agent}-{stamp}")
+                        f.write(json.dumps(row) + "\n")
+                        f.flush()
+                        print(f"{task.id:<32} run {k}: {'pass' if row['pass'] else 'FAIL'} "
+                              f"msgs={row['human_messages']} cost={fmt_cost(row['cost_usd'])}"
+                              f"{' error: ' + row['error'].splitlines()[0] if row['error'] else ''}",
+                              flush=True)
+            print(f"results: {out}")
+            return 0
     except EvalError as e:
         print(f"evals: {e}", file=sys.stderr)
         return 1

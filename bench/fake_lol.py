@@ -5,6 +5,10 @@ It speaks to the fake provider the way lol does (OpenAI chat completions through
 OPENAI_BASE_URL, streamed), so a selftest run exercises every path of lol-bench:
 `-v`, the REPL under a pty with `/exit`, `-p --json` with text events, six `task`
 tool calls answered by six concurrent subagent streams, and the judge.
+
+Negative controls for the selftest (set by a wrapper script, since lol-bench gives lol a clean
+environment): FAKE_LOL_SERIAL=1 runs the subagents one after another, FAKE_LOL_HANG=1 makes
+`-v` hang, FAKE_LOL_SPACED=1 prints events with spaces after separators.
 """
 
 import json
@@ -15,10 +19,13 @@ import urllib.request
 
 BASE = os.environ.get("OPENAI_BASE_URL", "")
 KEY = os.environ.get("OPENAI_API_KEY", "")
+SERIAL = os.environ.get("FAKE_LOL_SERIAL") == "1"
+HANG = os.environ.get("FAKE_LOL_HANG") == "1"
+SPACED = os.environ.get("FAKE_LOL_SPACED") == "1"
 
 
 def emit(event):
-    sys.stdout.write(json.dumps(event, separators=(",", ":")) + "\n")
+    sys.stdout.write(json.dumps(event, separators=(", ", ": ") if SPACED else (",", ":")) + "\n")
     sys.stdout.flush()
 
 
@@ -67,6 +74,8 @@ def headless(prompt):
         threads = [threading.Thread(target=run, args=(i, c)) for i, c in enumerate(calls)]
         for t in threads:
             t.start()
+            if SERIAL:
+                t.join()
         for t in threads:
             t.join()
         messages.append({"role": "assistant", "tool_calls": calls})
@@ -95,6 +104,8 @@ def repl():
 
 def main(argv):
     if argv[:1] in (["-v"], ["--version"]):
+        if HANG:
+            threading.Event().wait()
         print("lol 0.0.0-fake")
         return 0
     if "-p" in argv:

@@ -3,7 +3,7 @@
 # of two mutants of it (no default URL-encoding, empty values rewritten).
 set -uo pipefail
 
-base=$(python3 -c 'import json, os; print(json.load(open(os.path.join(os.environ["EVAL_TASK_DIR"], "task.json")))["base"])')
+base=$EVAL_BASE
 src=src/index.ts
 
 # Changed spec files since base: committed, staged, unstaged and untracked.
@@ -42,11 +42,17 @@ for m in "${mutants[@]}"; do
     echo "FAIL: mutation '$m' did not apply"
     exit 1
   fi
-  if run >/dev/null 2>&1; then
+  out=$(run 2>&1)
+  rc=$?
+  # A kill is a reported test failure; a crash, a type error or a collection error is not.
+  if [ $rc -eq 0 ]; then
     echo "FAIL: tests still pass with mutation '$m'"
     survived=1
-  else
+  elif grep -Eq '^ *Tests +[0-9]+ failed' <<<"$out"; then
     echo "killed: $m"
+  else
+    echo "FAIL: vitest errored (exit $rc) under mutation '$m' without a test failure: not a kill"
+    survived=1
   fi
 done
 mv "$src.orig" "$src"

@@ -33,6 +33,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -467,6 +468,32 @@ void Child::kill_all() {
     pid_ = -1;
 }
 
+// Kills a child still running at the deadline, so a hung binary fails the metric instead of
+// hanging the bench. Unlike polling waitpid, the caller's blocking wait stays exact to the
+// microsecond. Destroy it right after the wait returns.
+class Watchdog {
+public:
+    Watchdog(pid_t pid, std::chrono::milliseconds limit)
+        : thread_([this, pid, limit](const std::stop_token& stop) {
+            std::mutex m;
+            std::unique_lock lock(m);
+            std::condition_variable_any cv;
+            if (!cv.wait_for(lock, stop, limit, [&stop] { return stop.stop_requested(); })) {
+                fired_.store(true);
+                ::kill(pid, SIGKILL);
+            }
+        }) {}
+
+    Watchdog(const Watchdog&) = delete;
+    Watchdog& operator=(const Watchdog&) = delete;
+
+    [[nodiscard]] bool fired() const { return fired_.load(); }
+
+private:
+    std::atomic<bool> fired_{false};
+    std::jthread thread_; // last: runs once fired_ exists
+};
+
 // Reads a child's output on a thread so a full pipe or pty never blocks the child. Keeps the
 // last 64 kB for error messages.
 class Drain {
@@ -724,11 +751,15 @@ public:
     ~FakeProvider() {
         acceptor_.request_stop();
         acceptor_.join();
-        const std::lock_guard lock(mu_);
-        for (auto& c : conns_) {
-            c.request_stop();
+        std::vector<Conn> conns;
+        {
+            const std::lock_guard lock(mu_);
+            conns.swap(conns_);
         }
-        conns_.clear(); // joins every connection thread
+        // Joined without mu_: a connection thread may still need it (note_error).
+        for (auto& c : conns) {
+            c.thread.request_stop();
+        }
     }
 
     [[nodiscard]] uint16_t port() const { return port_; }
@@ -736,6 +767,12 @@ public:
     [[nodiscard]] int subagents_started() const { return sub_started_.load(); }
 
     [[nodiscard]] int subagents_done() const { return sub_done_.load(); }
+
+    // Subagent replies that were SSE streams sent to the end (a JSON reply does not count).
+    [[nodiscard]] int subagents_streamed() const { return sub_streamed_.load(); }
+
+    // The most subagent streams open at the same moment.
+    [[nodiscard]] int peak_concurrent_streams() const { return peak_active_.load(); }
 
     [[nodiscard]] std::string last_error() const {
         const std::lock_guard lock(mu_);
@@ -763,10 +800,17 @@ private:
             timeval tv{.tv_sec = 10, .tv_usec = 0};
             ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
             const std::lock_guard lock(mu_);
-            conns_.emplace_back([this, c](const std::stop_token& s) {
-                const Fd conn(c);
-                serve(conn.get(), s);
-            });
+            // Reap finished connections so a long run holds threads only for live ones.
+            std::erase_if(conns_, [](const Conn& k) { return k.done->load(); });
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            conns_.push_back(
+                {.done = done, .thread = std::jthread([this, c, done](const std::stop_token& s) {
+                                   {
+                                       const Fd conn(c);
+                                       serve(conn.get(), s);
+                                   }
+                                   done->store(true);
+                               })});
         }
     }
 
@@ -884,6 +928,17 @@ private:
         if (!send_all(fd, kSseHead)) {
             return;
         }
+        const int now = active_.fetch_add(1) + 1;
+        int peak = peak_active_.load();
+        while (now > peak && !peak_active_.compare_exchange_weak(peak, now)) {
+        }
+
+        struct Leave {
+            std::atomic<int>& active;
+
+            ~Leave() { active.fetch_sub(1); }
+        } const leave{active_};
+
         for (int i = 0; i < shape_.chunks; ++i) {
             if (stop.stop_requested() ||
                 !send_all(fd, sse_chunk(std::format("{{\"content\":\"{} \"}}", piece), "null"))) {
@@ -893,8 +948,14 @@ private:
         }
         if (send_all(fd, sse_tail("stop"))) {
             sub_done_.fetch_add(1);
+            sub_streamed_.fetch_add(1);
         }
     }
+
+    struct Conn {
+        std::shared_ptr<std::atomic<bool>> done;
+        std::jthread thread;
+    };
 
     Fd sock_;
     uint16_t port_;
@@ -903,9 +964,12 @@ private:
     std::atomic<bool> spawned_{false};
     std::atomic<int> sub_started_{0};
     std::atomic<int> sub_done_{0};
+    std::atomic<int> sub_streamed_{0};
+    std::atomic<int> active_{0};
+    std::atomic<int> peak_active_{0};
     mutable std::mutex mu_;
     std::string last_error_;
-    std::vector<std::jthread> conns_;
+    std::vector<Conn> conns_;
     std::jthread acceptor_; // last: started after every member it uses exists
 };
 
@@ -1019,10 +1083,20 @@ Result<double> measure_startup(const Options& o) {
         if (!child) {
             return std::unexpected(child.error());
         }
-        auto code = child->wait();
+        Result<int> code;
+        bool hung = false;
+        {
+            const Watchdog watchdog(child->pid(), scaled(o, 5000ms));
+            code = child->wait();
+            hung = watchdog.fired();
+        }
         const auto t1 = Clock::now();
         if (!code) {
             return std::unexpected(code.error());
+        }
+        if (hung) {
+            return std::unexpected(
+                std::format("`lol -v` still running after {} ms", scaled(o, 5000ms).count()));
         }
         if (*code != 0) {
             return std::unexpected(std::format("`lol -v` exited {}", *code));
@@ -1111,12 +1185,17 @@ Result<double> measure_stream_rss(const Options& o) {
     }
     auto code = child->wait_for(0ms);
     const auto& p = **provider;
-    if (p.subagents_done() < kSubagents) {
-        return std::unexpected(std::format("{} of {} subagents streamed to the end (started {}); "
-                                           "lol {}; provider: {}; output:\n{}",
-                                           p.subagents_done(),
+    // The budget is for six subagents streaming at once: six replies one after another, or as
+    // plain JSON, are a different (lighter) load and do not count.
+    if (p.subagents_streamed() < kSubagents || p.peak_concurrent_streams() < kSubagents) {
+        return std::unexpected(std::format("{} of {} subagents streamed to the end, at most {} at "
+                                           "once (started {}, finished {}); lol {}; provider: {}; "
+                                           "output:\n{}",
+                                           p.subagents_streamed(),
                                            kSubagents,
+                                           p.peak_concurrent_streams(),
                                            p.subagents_started(),
+                                           p.subagents_done(),
                                            code ? std::format("exited {}", *code) : code.error(),
                                            p.last_error(),
                                            last_lines(drain.tail(), 20)));
@@ -1129,6 +1208,34 @@ Result<double> measure_stream_rss(const Options& o) {
             std::format("`lol -p` exited {}; output:\n{}", *code, last_lines(drain.tail(), 20)));
     }
     return static_cast<double>(peak_kb) / 1024.0;
+}
+
+// Whether a complete line of `out` is a JSON event whose "t" is "text", however it is spaced.
+bool has_text_event(std::string_view out) {
+    const auto skip_ws = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+            s.remove_prefix(1);
+        }
+        return s;
+    };
+    while (true) {
+        const auto eol = out.find('\n');
+        if (eol == std::string_view::npos) {
+            return false;
+        }
+        auto line = out.substr(0, eol);
+        out.remove_prefix(eol + 1);
+        for (auto k = line.find("\"t\""); k != std::string_view::npos;
+             k = line.find("\"t\"", k + 1)) {
+            auto rest = skip_ws(line.substr(k + 3));
+            if (rest.empty() || rest.front() != ':') {
+                continue;
+            }
+            if (skip_ws(rest.substr(1)).starts_with("\"text\"")) {
+                return true;
+            }
+        }
+    }
 }
 
 // Spawn → first text event on stdout. Reads in this thread so the timestamp is the read itself.
@@ -1156,7 +1263,7 @@ Result<double> first_token_once(const Options& o, const Sandbox& sb, uint16_t po
         }
         const auto t1 = Clock::now();
         seen.append(buf, static_cast<size_t>(n));
-        if (seen.find("\"t\":\"text\"") != std::string::npos) {
+        if (has_text_event(seen)) {
             const Drain rest(child->out_fd());
             auto code = child->wait_for(scaled(o, 10000ms));
             if (!code) {

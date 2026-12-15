@@ -3,7 +3,7 @@
 # each of three mutants of it (one search location dropped or renamed per mutant).
 set -uo pipefail
 
-base=$(python3 -c 'import json, os; print(json.load(open(os.path.join(os.environ["EVAL_TASK_DIR"], "task.json")))["base"])')
+base=$EVAL_BASE
 src=lib/optparse.rb
 
 # Changed test files since base: committed, staged, unstaged and untracked.
@@ -44,11 +44,19 @@ for m in "${mutants[@]}"; do
     echo "FAIL: mutation '$m' did not apply"
     exit 1
   fi
-  if run >/dev/null 2>&1; then
+  out=$(run 2>&1)
+  rc=$?
+  # A kill is a test-unit summary with failures or errors in tests; a load error before the
+  # runner starts prints no summary and is not a kill.
+  summary=$(grep -E '^[0-9]+ tests, [0-9]+ assertions, [0-9]+ failures, [0-9]+ errors' <<<"$out" | tail -1)
+  if [ $rc -eq 0 ]; then
     echo "FAIL: tests still pass with mutation '$m'"
     survived=1
-  else
+  elif [ -n "$summary" ] && ! grep -Eq ' 0 failures, 0 errors' <<<"$summary"; then
     echo "killed: $m"
+  else
+    echo "FAIL: ruby errored (exit $rc) under mutation '$m' without a test-unit summary: not a kill"
+    survived=1
   fi
 done
 mv "$src.orig" "$src"

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -95,8 +96,17 @@ class Fixture:
 
 class TestHarness(unittest.TestCase):
     def setUp(self):
+        # Hermetic: no billing endpoint and no ambient credentials, whatever the caller exported.
+        key_usage = mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: None))
+        key_usage.start()
+        self.addCleanup(key_usage.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for k in [k for k in os.environ if harness.SECRET_ENV.search(k)]:
+            del os.environ[k]
         self.fx = Fixture()
-        self.ws = harness.Workspace(self.fx.work)
+        self.ws = harness.Workspace(self.fx.work / "cache", self.fx.work / "agents")
         self.task = harness.load_tasks(self.fx.tasks)[0]
 
     def tearDown(self):
@@ -130,15 +140,60 @@ class TestHarness(unittest.TestCase):
 
     def test_spend_cap_stops_the_run(self):
         spend = harness.Spend(0.10)
-        spend.record(harness.Usage(cost_usd=0.10), "lol")
-        with self.assertRaisesRegex(harness.EvalError, "spend cap"):
+        spend.record(harness.Usage(cost_usd=0.10))
+        with self.assertRaisesRegex(harness.SpendCapError, "spend cap"):
             spend.remaining()
 
-    def test_unknown_cost_under_a_cap_stops_the_run(self):
-        os.environ.pop("OPENROUTER_API_KEY", None)
-        spend = harness.Spend(5.0)
-        with self.assertRaisesRegex(harness.EvalError, "cannot be enforced"):
-            spend.record(harness.Usage(cost_usd=None), "lol")
+    def test_a_cap_that_is_not_a_positive_number_is_refused(self):
+        for cap in (float("nan"), float("inf"), 0.0, -1.0):
+            with self.assertRaisesRegex(harness.EvalError, "positive"):
+                harness.Spend(cap)
+        self.assertEqual(harness.main(["run", "lol", "--max-cost", "nan",
+                                       "--tasks-dir", str(self.fx.tasks)]), 1)
+
+    def test_lol_reporting_no_usage_under_a_cap_stops_before_the_next_attempt(self):
+        calls = self.fx.tmp / "calls"
+        agent = self.fake_lol(f"""
+            open({str(calls)!r}, "a").write("call\\n")
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
+            """)
+        with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+            harness.run_task(self.ws, self.task, agent, 1, 3, harness.Spend(5.0), 60, "t")
+        self.assertEqual(calls.read_text().count("call"), 1)
+
+    def test_unknown_cost_with_a_fresh_billing_reading_continues(self):
+        readings = iter([10.0, 10.5])
+        with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: next(readings))):
+            spend = harness.Spend(5.0)
+            spend.record(harness.Usage(cost_usd=None))
+            self.assertAlmostEqual(spend.remaining(), 4.5)
+
+    def test_unknown_cost_when_billing_reads_start_failing_stops(self):
+        readings = iter([10.0, None])
+        with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: next(readings))):
+            spend = harness.Spend(5.0)
+            spend.record(harness.Usage(cost_usd=None))
+            with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+                spend.remaining()
+
+    def test_a_timed_out_attempt_is_still_charged(self):
+        agent = self.fake_lol("""
+            import time
+            print(json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0.3}), flush=True)
+            time.sleep(30)
+            """)
+        spend = harness.Spend(1.0)
+        row = harness.run_task(self.ws, self.task, agent, 1, 3, spend, 2, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("timed out", row["error"])
+        self.assertAlmostEqual(spend.reported, 0.3)
+
+    def test_a_failing_clone_is_that_tasks_failure_not_the_runs(self):
+        self.fx.add_task("02-no-repo", repo=str(self.fx.tmp / "missing"))
+        task = harness.load_tasks(self.fx.tasks, ["02-no-repo"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("git clone", row["error"])
 
     # -- checkouts and grading --
 
@@ -180,6 +235,46 @@ class TestHarness(unittest.TestCase):
         row = harness.run_task(self.ws, task, harness.GoldAgent(self.ws), 1, 0, harness.Spend(None), 60, "t")
         self.assertTrue(row["pass"], row)
 
+    def test_dry_run_counts_a_null_checker_timeout_as_not_discriminating(self):
+        self.fx.add_task("02-slow-null", check=f"grep -q 'a + b' calc.py || sleep 30")
+        tasks = harness.load_tasks(self.fx.tasks, ["02-slow-null"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(harness.dry_run(self.ws, tasks, 2), 1)
+
+    def test_checker_gets_no_credentials(self):
+        os.environ["OPENROUTER_API_KEY"] = "sk-test-not-real"
+        self.fx.add_task("02-env", check='test -z "${OPENROUTER_API_KEY:-}"')
+        task = harness.load_tasks(self.fx.tasks, ["02-env"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertTrue(row["pass"], row)
+
+    def test_overlay_refuses_a_planted_symlink(self):
+        outside = self.fx.tmp / "outside"
+        outside.mkdir()
+        agent = self.fake_lol(f"""
+            os.symlink({str(outside)!r}, "tests")
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
+            """)
+        self.fx.add_task("02-link", hidden=["tests/test_calc.py"])
+        task = harness.load_tasks(self.fx.tasks, ["02-link"])[0]
+        with mock.patch.object(harness.Workspace, "hidden_files",
+                               lambda ws, t: {"tests/test_calc.py": b"x"}):
+            row = harness.run_task(self.ws, task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertIn("symlink", row["error"])
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_the_cache_is_sealed_while_an_agent_runs(self):
+        agent = self.fake_lol(f"""
+            ok = not os.access({str(self.ws.cache)!r}, os.R_OK)
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
+            print(json.dumps({{"t": "done", "exit": 0 if ok else 1, "report": ""}}))
+            sys.exit(0 if ok else 9)
+            """)
+        row = harness.run_task(self.ws, self.task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertEqual(row["error"], "", row)
+        self.assertTrue(os.access(self.ws.cache, os.R_OK), "the seal is lifted afterwards")
+
     def test_grading_does_not_leak_hidden_files_into_the_work_tree(self):
         work = self.ws.checkout(self.task, "t")
         harness.grade(self.ws, self.task, work, 60)
@@ -208,11 +303,12 @@ class TestHarness(unittest.TestCase):
         self.assertEqual((row["tokens_in"], row["tokens_out"], row["cache_read"]), (1000, 200, 50))
         self.assertAlmostEqual(row["cost_usd"], 0.01)
 
-    def test_lol_agent_nudged_once_counts_one_message_and_gets_the_budget(self):
+    def test_lol_agent_nudged_once_counts_one_message_and_gets_the_remaining_budget(self):
+        budgets = self.fx.tmp / "budgets"
         agent = self.fake_lol(
             f"""
             args = sys.argv[1:]
-            assert "--max-cost" in args, args
+            open({str(budgets)!r}, "a").write(args[args.index("--max-cost") + 1] + " ")
             if "-c" in args:
                 open("calc.py", "w").write({FIXED!r})
             print(json.dumps({{"t": "usage", "in": 10, "out": 1, "cost_usd": 0.02}}))
@@ -223,6 +319,7 @@ class TestHarness(unittest.TestCase):
         self.assertTrue(row["pass"])
         self.assertEqual(row["human_messages"], 1)
         self.assertAlmostEqual(row["cost_usd"], 0.04)
+        self.assertEqual(budgets.read_text().split(), ["1.0000", "0.9800"])
 
     def test_lol_agent_that_never_finishes_fails_after_all_nudges(self):
         agent = self.fake_lol('print(json.dumps({"t": "done", "exit": 1, "report": ""}))\n')
@@ -253,6 +350,11 @@ class TestHarness(unittest.TestCase):
         self.assertEqual((usage.tokens_in, usage.tokens_out, usage.cache_read), (15, 7, 100))
         self.assertEqual(usage.cost_usd, 0.5)
 
+    def test_claude_without_a_result_has_unknown_cost(self):
+        usage, session = harness.parse_claude_result("crashed\n")
+        self.assertIsNone(session)
+        self.assertIsNone(usage.cost_usd)
+
     # -- report --
 
     def test_report_table(self):
@@ -266,8 +368,16 @@ class TestHarness(unittest.TestCase):
         ]
         text = harness.report(rows)
         self.assertIn("| 01-calc-add | bugfix | 0/1 | 3 | 10.0k | ? | 2.0 min | 1/1 | 0 | 2.0k | $0.02 | 1.0 min |", text)
-        self.assertIn("| lol | 1/1 | 1/1 | 0 | 2.0k | $0.02 | $0.020 |", text)
-        self.assertIn("| claude | 0/1 | 0/1 | 3 | 10.0k | ? | n/a (0 passed) |", text)
+        self.assertIn("| lol (m) | 1/1 | 1/1 | 0 | 2.0k | $0.02 | $0.020 |", text)
+        self.assertIn("| claude (m) | 0/1 | 0/1 | 3 | 10.0k | ? | n/a (0 passed) |", text)
+
+    def test_report_never_merges_two_models_of_one_agent(self):
+        row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "run": 1, "pass": True,
+               "human_messages": 0, "tokens_in": 1, "tokens_out": 1, "cache_read": 0,
+               "cost_usd": 0.01, "wall_s": 1}
+        text = harness.report([{**row, "model": "a"}, {**row, "model": "b", "pass": False}])
+        self.assertIn("| lol (a) | 1/1 |", text)
+        self.assertIn("| lol (b) | 0/1 |", text)
 
 
 class TestCommittedTasks(unittest.TestCase):

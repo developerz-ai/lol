@@ -44,6 +44,23 @@ expect 1 "nothing compared is never green" "$tmp/results.json" "$tmp/empty.json"
 echo '{"stream_rss_mb":{"budget":100000},"never_measured":{"budget":1}}' >"$tmp/extra.json"
 expect 1 "not measured" "$tmp/results.json" "$tmp/extra.json"
 
+# Negative controls through wrappers (lol-bench gives lol a clean environment).
+fake=$PWD/bench/fake_lol.py
+wrapper() { printf '#!/bin/sh\n%s exec "%s" "$@"\n' "$2" "$fake" >"$tmp/$1"; chmod +x "$tmp/$1"; }
+wrapper serial FAKE_LOL_SERIAL=1
+wrapper hang FAKE_LOL_HANG=1
+wrapper spaced FAKE_LOL_SPACED=1
+if "$bench_harness" run --lol "$tmp/serial" --only stream_rss_mb --runs 1 --out "$tmp/s.json" 2>"$tmp/serial.log"; then
+  fail "six subagents streamed one after another passed as six concurrent streams"
+fi
+grep -q "at most 1 at once" "$tmp/serial.log" || { cat "$tmp/serial.log" >&2; fail "serial run not reported as such"; }
+if "$bench_harness" run --lol "$tmp/hang" --only startup_ms --runs 1 --slow 0.2 --out "$tmp/h.json" 2>"$tmp/hang.log"; then
+  fail "a hanging lol -v was measured as a success"
+fi
+grep -q "still running" "$tmp/hang.log" || { cat "$tmp/hang.log" >&2; fail "a hang not reported as such"; }
+"$bench_harness" run --lol "$tmp/spaced" --only first_token_ms --runs 3 --out "$tmp/sp.json" 2>"$tmp/spaced.log" ||
+  { cat "$tmp/spaced.log" >&2; fail "spaced JSON events were not recognised"; }
+
 # A binary that fails `-v` must fail the run, not produce a number.
 if "$bench_harness" run --lol /bin/false --only startup_ms --runs 1 --out "$tmp/false.json" 2>/dev/null; then
   fail "a failing lol -v was measured as a success"

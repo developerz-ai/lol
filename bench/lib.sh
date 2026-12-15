@@ -11,9 +11,10 @@ build_harness() {
   fi
 }
 
-# The release binary, built when no --lol was given.
+# The release binary, built when no --lol was given. Called in $(…), where set -e does not
+# reach: every step returns its failure explicitly, so a red build never measures a stale binary.
 build_release_lol() {
-  cmake --preset release >/dev/null
-  cmake --build --preset release >&2
+  cmake --preset release >/dev/null || return 1
+  cmake --build --preset release >&2 || return 1
   echo build/release/lol
 }

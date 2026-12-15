@@ -4,7 +4,7 @@
 set -uo pipefail
 
 src=src/lib.rs
-base=$(python3 -c 'import json, os; print(json.load(open(os.path.join(os.environ["EVAL_TASK_DIR"], "task.json")))["base"])')
+base=$EVAL_BASE
 
 # The /// block (attributes allowed in between) directly above each `pub fn parse(&mut self, buf`.
 blocks=$(awk '

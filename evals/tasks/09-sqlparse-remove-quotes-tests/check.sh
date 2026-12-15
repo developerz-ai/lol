@@ -3,7 +3,7 @@
 # and fail on each of three mutants of it (None guard, backtick quote, quote stripping).
 set -uo pipefail
 
-base=$(python3 -c 'import json, os, sys; print(json.load(open(os.path.join(os.environ["EVAL_TASK_DIR"], "task.json")))["base"])')
+base=$EVAL_BASE
 src=sqlparse/utils.py
 
 # Changed test files since base: committed, staged, unstaged and untracked.
@@ -44,11 +44,18 @@ for m in "${mutants[@]}"; do
     echo "FAIL: mutation '$m' did not apply"
     exit 1
   fi
-  if run >/dev/null 2>&1; then
+  run >/dev/null 2>&1
+  rc=$?
+  # pytest exits 1 only when tests ran and failed; 2-5 are interruptions, internal or usage
+  # errors and "nothing collected", which prove nothing about the tests.
+  if [ $rc -eq 0 ]; then
     echo "FAIL: tests still pass with mutation '$m'"
     survived=1
-  else
+  elif [ $rc -eq 1 ]; then
     echo "killed: $m"
+  else
+    echo "FAIL: pytest errored (exit $rc) under mutation '$m': not a kill"
+    survived=1
   fi
 done
 mv "$src.orig" "$src"

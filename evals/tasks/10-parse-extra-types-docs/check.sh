@@ -21,7 +21,19 @@ need "findall() takes it" 'findall\(\)|``findall``'
 need "compile() takes it" 'compile\(\)|``compile``'
 need "Parser takes it" 'Parser\b'
 need "keys are the type names used in format fields" '[Kk]ey|type name'
-need "an underscore-delimited fields example" '\}_\{'
+need "what a value is: the converter callable" 'convert|callable|function'
+need "an underscore-delimited fields example, as a doctest" '^ *(>>>|\.\.\.).*\}_\{'
+need "a doctest passing extra_types" '^ *(>>>|\.\.\.).*extra_types'
+# The worked example must show a non-match too: one more `is None` doctest than base had.
+base_none=$(git show "$EVAL_BASE:README.rst" | awk '/^Custom Type Conversions/{on=1} /^Potential Gotchas/{on=0} on' |
+  grep -Ec '^ *>>>.* is None' || true)
+now_none=$(grep -Ec '^ *>>>.* is None' <<<"$section" || true)
+if [ "$now_none" -gt "$base_none" ]; then
+  echo "ok: a non-matching example"
+else
+  echo "FAIL: missing a doctest showing a non-match (>>> ... is None)"
+  fail=1
+fi
 
 if ! PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest \
     python -m pytest -q -p no:cacheprovider -o addopts='' --doctest-glob=README.rst README.rst; then
