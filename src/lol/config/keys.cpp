@@ -271,8 +271,9 @@ std::expected<std::string, Error> KeyResolver::run_once(const std::string& comma
         entry = slot;
     }
     const std::scoped_lock lock{entry->mutex};
-    if (entry->value) {
-        return *entry->value;
+    auto& cached = entry->value;
+    if (cached.has_value()) {
+        return *cached;
     }
     auto output = run_(command);
     if (!output) {
@@ -282,7 +283,7 @@ std::expected<std::string, Error> KeyResolver::run_once(const std::string& comma
     if (value.empty()) {
         return std::unexpected(command_error("printed nothing"));
     }
-    entry->value = value;
+    cached = value;
     return value;
 }
 

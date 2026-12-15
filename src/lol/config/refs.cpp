@@ -270,7 +270,10 @@ Resolution pick(std::vector<Candidate> candidates, std::string_view default_prof
 std::expected<Resolution, Error> resolve(std::string_view name,
                                          std::span<const CatalogProvider> catalog,
                                          std::string_view default_profile) {
-    const auto [model_part, from_part] = split_from(trim(name));
+    // Plain locals, not structured bindings: the lambda below captures them.
+    const auto split = split_from(trim(name));
+    const std::string_view model_part = split.first;
+    const std::string_view from_part = split.second;
     if (compact(model_part).empty()) {
         return std::unexpected(no_match(name));
     }
