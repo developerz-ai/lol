@@ -219,12 +219,16 @@ TEST_CASE("time parsers: dates SystemTime cannot hold are refused", "[provider][
     const auto now = at("2026-12-14T12:00:00Z");
     CHECK_FALSE(parse_rfc3339("2400-01-01T00:00:00Z").has_value());
     CHECK_FALSE(parse_rfc3339("1700-01-01T00:00:00Z").has_value());
-    CHECK_FALSE(retry_after({{"retry-after", "Fri, 01 Jan 1700 00:00:00 GMT"}}, now).has_value());
+    CHECK_FALSE(
+        retry_after(std::vector<lol::net::Header>{{"retry-after", "Fri, 01 Jan 1700 00:00:00 GMT"}},
+                    now)
+            .has_value());
     CHECK_FALSE(usage_limit_reset(
         Error{.status = 429, .body = R"({"resetAt":"2400-01-01T00:00:00Z"})"}, now));
     // An unusable millisecond hint falls back to Retry-After.
-    CHECK(retry_after({{"retry-after-ms", "-1"}, {"retry-after", "3600"}}, now) ==
-          std::chrono::milliseconds{3600000});
+    CHECK(retry_after(
+              std::vector<lol::net::Header>{{"retry-after-ms", "-1"}, {"retry-after", "3600"}},
+              now) == std::chrono::milliseconds{3600000});
 }
 
 TEST_CASE("fuel gauge", "[provider][fuel]") {

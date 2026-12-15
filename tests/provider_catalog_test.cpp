@@ -350,7 +350,9 @@ TEST_CASE("catalog: enrichment is retried after a models.dev outage; resellers k
 }
 
 TEST_CASE("enrich prices only from the serving seller's own entry", "[provider][catalog]") {
-    const auto dev = must(parse_models_dev(kModelsDev));
+    const auto parsed = parse_models_dev(kModelsDev);
+    REQUIRE(parsed.has_value());
+    const auto& dev = *parsed;
     // A local server listing the same id: limits help, OpenAI's price would be a made-up cost.
     std::vector<ModelInfo> local{ModelInfo{.id = "gpt-test"}};
     enrich(local, dev, models_dev_seller(ep("local", "http://localhost:8000/v1")));
