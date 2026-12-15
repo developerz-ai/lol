@@ -92,7 +92,7 @@ TEST_CASE("e2e: a merged worktree is suggested for removal on the next start, an
         const auto branch = "lol/" + name;
         REQUIRE(std::filesystem::is_directory(tree));
         std::ofstream(trees / name / "NOTES") << name << " work\n";
-        for (auto args : std::vector<std::vector<std::string>>{
+        for (const auto& args : std::vector<std::vector<std::string>>{
                  {"-C", tree, "add", "NOTES"},
                  {"-C", tree, "commit", "-q", "-m", "work"},
                  {"-C", tree, "push", "-q", "-u", "origin", branch},

@@ -34,7 +34,8 @@ struct Box {
     Box() {
         mcp.start({test::fake_stdio("fake")});
         for (auto& tool : tools::mcp::gateway_tools(mcp, tools::Tier::main)) {
-            REQUIRE(registry.add(std::move(tool)));
+            const auto added = registry.add(std::move(tool));
+            REQUIRE(added);
         }
     }
 
@@ -52,7 +53,7 @@ struct Box {
         call.name = "mcp_call";
         call.args = {{"server", "fake"}, {"tool", "echo"}, {"args", {{"text", "a"}}}};
         agent::CallContext ctx;
-        ctx.agent = std::string{agent};
+        ctx.agent = agent;
         ctx.cwd = h.cwd;
         return test::run(h.io, box.call(call, ctx)).result;
     }
@@ -94,7 +95,8 @@ TEST_CASE("toolbox: every reading tool runs in parallel, every acting one alone"
         REQUIRE(
             tools::register_builtins(registry, {.done_when = true, .forge = true, .tier = tier}));
         for (auto& tool : tools::mcp::gateway_tools(mcp, tier)) {
-            REQUIRE(registry.add(std::move(tool)));
+            const auto added = registry.add(std::move(tool));
+            REQUIRE(added);
         }
         return registry.names();
     };
