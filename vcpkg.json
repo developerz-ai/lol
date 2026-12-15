@@ -19,6 +19,7 @@
     "spdlog",
     "tomlplusplus",
     "md4c",
+    "highway",
     "isocline",
     { "name": "mimalloc", "platform": "linux" }
   ],

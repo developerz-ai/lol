@@ -38,6 +38,7 @@ find_package(fmt CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
+find_package(hwy CONFIG REQUIRED)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(mimalloc CONFIG REQUIRED)
 endif()
@@ -101,7 +102,7 @@ target_link_libraries(lol_core
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex
          Boost::container Boost::describe Boost::url
          OpenSSL::SSL OpenSSL::Crypto
-         SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c
+         SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
          CLI11::CLI11 isocline::isocline)
 
 # ---- executable ---------------------------------------------------------------------
@@ -124,6 +125,10 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_link_options(lol PRIVATE -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
 endif()
+
+# Kernel throughput bench (bench/kernels.cpp): built on demand by bench/run.sh, never by default.
+add_executable(lol_bench_kernels EXCLUDE_FROM_ALL bench/kernels.cpp)
+target_link_libraries(lol_bench_kernels PRIVATE lol_core)
 
 include(GNUInstallDirs)
 install(TARGETS lol RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

@@ -119,6 +119,15 @@ jobs:
       - name: Job summary header
         run: printf '### bin/check (%s) %s\n\n| stage | result | time |\n| --- | --- | --- |\n' "${{ matrix.name }}" "${{ matrix.args }}" >> "$GITHUB_STEP_SUMMARY"
       - run: bin/check ${{ matrix.args }}
+      # The SIMD kernel budgets (docs/idea/16-systems-tricks.md § SIMD): every kernel beats its
+      # scalar reference by the ratio bench/kernels.json asks, on this runner's CPU. A release build
+      # (sanitizers would distort the ratio), on one compiler (the kernels are the same code).
+      - name: Kernel bench
+        if: matrix.name == 'gcc-14'
+        run: |
+          source bench/lib.sh
+          kernels=$(build_release_target lol_bench_kernels)
+          "$kernels" --check bench/kernels.json
       - name: Job summary
         if: always()
         env:

@@ -1,9 +1,13 @@
 #include "lol/config/scrub.hpp"
+#include "lol/simd/simd.hpp"
+
+#include "support/simd_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using lol::config::kRedacted;
@@ -293,4 +297,66 @@ TEST_CASE("scrub: a stream passes plain text through with a bounded delay", "[co
     const auto first = stream.push(text);
     CHECK(first.size() >= text.size() - scrubber.longest_pattern());
     CHECK(first + stream.finish() == text);
+}
+
+TEST_CASE("scrub: every SIMD implementation of the start prefilter scrubs like scalar",
+          "[config][scrub]") {
+    // Text dense in near-misses ("sk", "gh", "--", key prefixes cut short), shapes, PEM headers and
+    // configured keys, scrubbed whole and streamed, must come out byte-identical on every
+    // implementation: the prefilter only skips bytes where no pattern can start.
+    std::mt19937_64 rng{20261215};
+    const std::vector<std::string> secrets{"Zq9wErTy7uIo", "mixedKey12345678"};
+    // Built by concatenation: a key-shaped literal in the tree would trip the public-tree scan.
+    const std::string token = std::string{"ghp_"} + "0123456789abcdefghijABCDEFGHIJ012345";
+    const std::string pem = std::string{"-----BEGIN RSA PRIVATE"} + " KEY-----\nAAAA\n" +
+                            "-----END RSA PRIVATE" + " KEY-----";
+    const std::vector<std::string_view> pieces{"plain words ",
+                                               "ask ",
+                                               "sk-",
+                                               "sk-proj-a1b2c3d4e5f6g7h8i9j0",
+                                               "light ",
+                                               "ghp_",
+                                               token,
+                                               "github_pat_",
+                                               "-----",
+                                               "-----BEGIN ",
+                                               pem,
+                                               "Zq9wEr",
+                                               "Zq9wErTy7uIo",
+                                               "mixedKey12345678",
+                                               "mar_live_ab12cd34",
+                                               "\n",
+                                               "日本"};
+    std::vector<std::string> inputs;
+    for (int round = 0; round < 80; ++round) {
+        std::string text;
+        for (std::size_t n = rng() % 120; n > 0; --n) {
+            text += pieces[rng() % pieces.size()];
+        }
+        inputs.push_back(std::move(text));
+    }
+    const Scrubber scrubber{secrets};
+    const auto run = [&] {
+        std::vector<std::string> out;
+        for (const auto& text : inputs) {
+            out.push_back(scrubber.scrub(text));
+            ScrubStream stream{scrubber};
+            std::string streamed;
+            for (std::size_t at = 0; at < text.size(); at += 7) {
+                streamed += stream.push(std::string_view{text}.substr(at, 7));
+            }
+            out.push_back(streamed + stream.finish());
+        }
+        return out;
+    };
+    std::vector<std::string> want;
+    {
+        const lol::test::ScopedImplementation scalar("scalar");
+        want = run();
+    }
+    for (const auto& name : lol::simd::implementations()) {
+        INFO(name);
+        const lol::test::ScopedImplementation use(name);
+        CHECK(run() == want);
+    }
 }
