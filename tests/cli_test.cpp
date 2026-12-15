@@ -90,7 +90,8 @@ TEST_CASE("cli: caps are off unless passed, and must be positive numbers", "[cli
     CHECK_FALSE(parse(Args{"--width", "0"}).has_value());
     CHECK_FALSE(parse(Args{"--width"}).has_value());
 
-    const auto capped = run_of({"-p", "--max-cost", "2.5", "--max-turns", "40", "--width", "3", "go"});
+    const auto capped =
+        run_of({"-p", "--max-cost", "2.5", "--max-turns", "40", "--width", "3", "go"});
     CHECK(capped.max_cost_usd == 2.5);
     CHECK(capped.max_turns == 40);
     CHECK(capped.width == 3);
@@ -99,8 +100,19 @@ TEST_CASE("cli: caps are off unless passed, and must be positive numbers", "[cli
 
 TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
     const auto help = lol::cli::help_text();
-    for (const auto* flag : {"-p", "-c", "-r", "-m", "-w", "--json", "--max-cost", "--max-turns",
-                             "--width", "init", "models", "update", "-v"}) {
+    for (const auto* flag : {"-p",
+                             "-c",
+                             "-r",
+                             "-m",
+                             "-w",
+                             "--json",
+                             "--max-cost",
+                             "--max-turns",
+                             "--width",
+                             "init",
+                             "models",
+                             "update",
+                             "-v"}) {
         INFO(flag);
         CHECK(help.find(flag) != std::string_view::npos);
     }

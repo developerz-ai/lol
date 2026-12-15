@@ -23,9 +23,10 @@ ScriptedModel fix_calc_script() {
     model.main({
         {Call{"t0", "done_when", R"({"items":["./test.sh exits 0"]})"}},
         {Say{"Reading the adder."}, Call{"t1", "read", R"({"path":"calc.sh"})"}},
-        {Call{"t2",
-              "edit",
-              R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
+        {Call{
+            "t2",
+            "edit",
+            R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
         {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
         {Say{"Changed: calc.sh adds instead of subtracting.\n"
              "Verified: ./test.sh exit 0.\nDeferred: nothing."}},
