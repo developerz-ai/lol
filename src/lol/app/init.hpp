@@ -40,17 +40,20 @@ struct InitIo {
 using ListModels =
     std::function<std::expected<std::vector<std::string>, std::string>(const config::Provider&)>;
 
-// Persists the default model ref (`provider/model`) where /model keeps it (lol.db).
+// Persists the default model ref (`provider/model`) where /model keeps it (lol.db); empty
+// forgets it.
 using SaveDefault = std::function<std::expected<void, std::string>(std::string_view ref)>;
 
 // The model offered as the default: the strongest coding family listed, else the first.
 [[nodiscard]] std::string suggest_default(std::span<const std::string> models);
 
 // Runs the flow against `config_file`. On success the config is saved and the default stored.
+// `current_default` is forgotten when the flow removed its provider and no new one was picked.
 [[nodiscard]] std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                                                   const InitIo& io,
                                                   const ListModels& list_models,
-                                                  const SaveDefault& save_default);
+                                                  const SaveDefault& save_default,
+                                                  std::string_view current_default = {});
 
 // The real terminal: prompts on stderr, input from stdin, echo off for secrets.
 [[nodiscard]] InitIo terminal_io();

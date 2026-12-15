@@ -8,6 +8,7 @@
 
 #include <unistd.h>
 
+#include <cstdio>
 #include <print>
 
 namespace lol::app {
@@ -86,16 +87,24 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
 
     const auto outcome = (*session)->run_line(prompt);
     (*session)->finish_background();
+    bool delivered = true;
     if (run.json) {
         events.done(code(outcome.exit), outcome.report);
     } else {
-        std::println("{}", (*session)->scrubber().scrub(outcome.report));
+        const auto report = (*session)->scrubber().scrub(outcome.report) + "\n";
+        // Flushed here: a full disk shows only at the write, and must not exit 0.
+        delivered = std::fwrite(report.data(), 1, report.size(), stdout) == report.size();
+        delivered = std::fflush(stdout) == 0 && delivered;
     }
     if (outcome.exit == Exit::budget) {
         std::println(stderr, "lol: stopped at a budget cap (--max-turns / --max-cost)");
     }
     session->reset();
     log::close();
+    if (!delivered) {
+        std::println(stderr, "lol: the report could not be written to stdout");
+        return outcome.exit == Exit::done ? code(Exit::stopped) : code(outcome.exit);
+    }
     return finish(events, run, outcome.exit);
 }
 

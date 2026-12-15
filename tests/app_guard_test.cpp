@@ -1,8 +1,11 @@
 #include "lol/app/guard.hpp"
 
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <spawn.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,6 +15,10 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
+#include <expected>
+#include <memory>
+#include <string>
 #include <thread>
 
 extern char**
@@ -165,4 +172,46 @@ TEST_CASE("guard: started with stdin, stdout and stderr closed it still kills it
         std::this_thread::sleep_for(20ms);
     }
     REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 0) == 0);
+}
+
+TEST_CASE("guard: without close_range a second guard does not keep the first one waiting",
+          "[app]") {
+    // In a child: the filter cannot be taken off again.
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        std::array<sock_filter, 4> code{{
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_close_range, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        }};
+        const sock_fprog program{.len = code.size(), .filter = code.data()};
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) {
+            ::_exit(2);
+        }
+        auto first =
+            std::make_unique<std::expected<ProcessGuard, std::string>>(ProcessGuard::start(100ms));
+        const auto second = ProcessGuard::start(100ms);
+        if (!*first || !second) {
+            ::_exit(3);
+        }
+        first.reset(); // waits for the first guard, which waits for EOF on its pipe
+        ::_exit(0);
+    }
+    int status = 0;
+    pid_t got = 0;
+    for (const auto end = std::chrono::steady_clock::now() + 10s;
+         got == 0 && std::chrono::steady_clock::now() < end;) {
+        got = ::waitpid(child, &status, WNOHANG);
+        std::this_thread::sleep_for(10ms);
+    }
+    if (got == 0) {
+        ::kill(child, SIGKILL);
+        ::waitpid(child, &status, 0);
+    }
+    REQUIRE(got == child);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
 }

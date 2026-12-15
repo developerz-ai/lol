@@ -1,6 +1,8 @@
 #include "lol/app/guard.hpp"
 
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,6 +26,16 @@ void sleep_ms(long ms) {
     }
 }
 
+// One by one up to the descriptor limit.
+void close_from(int first) {
+    rlimit lim{};
+    const bool known = ::getrlimit(RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur != RLIM_INFINITY;
+    const auto top = known ? lim.rlim_cur : rlim_t{1} << 20U;
+    for (auto fd = static_cast<rlim_t>(first); fd < top; ++fd) {
+        (void)::close(static_cast<int>(fd));
+    }
+}
+
 [[noreturn]] void guard_main(int in, std::chrono::milliseconds::rep grace_ms) {
     // Own group: a Ctrl-C at the terminal reaches lol, not the guard.
     (void)::setpgid(0, 0);
@@ -41,7 +53,11 @@ void sleep_ms(long ms) {
         (void)::dup2(null, 1);
         (void)::dup2(null, 2);
     }
-    (void)::close_range(4, ~0U, 0);
+    // The raw syscall, like tools/process.cpp: a kernel before 5.9 has none, and another guard's
+    // pipe left open here would keep that guard from ever seeing EOF.
+    if (::syscall(SYS_close_range, 4U, ~0U, 0U) != 0) {
+        close_from(4);
+    }
 
     std::array<pid_t, kMaxGroups> groups{};
     std::size_t count = 0;

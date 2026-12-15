@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <sstream>
 
@@ -226,6 +227,59 @@ TEST_CASE("e2e: scratch under tmp/lol/ leaves git status empty", "[e2e]") {
     const auto status = r.repo.git({"status", "--porcelain"});
     REQUIRE(status.has_value());
     CHECK(status->empty());
+}
+
+TEST_CASE("e2e: a report that cannot be written is not a success", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"short\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result = run_capture({"sh", "-c", R"("$0" -p hi >/dev/full)", lol_binary().string()},
+                                    r.repo.root(),
+                                    r.world.env());
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 1);
+    CHECK(result->err.contains("could not be written"));
+}
+
+TEST_CASE("e2e: lol models lists every model and shuts its connections down", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.also_lists("claude-e2e-2");
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"models"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0); // a sanitizer report would make it fail
+    CHECK(result->out.contains("env.anthropic/claude-e2e-1\n"));
+    CHECK(result->out.contains("env.anthropic/claude-e2e-2\n"));
+}
+
+TEST_CASE("e2e: the provider key never reaches lol.db, whoever wrote it", "[e2e]") {
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "bash", std::format(R"({{"command":"echo MARK-ARG {}"}})", key)}},
+        {Say{"it is " + key +
+             "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "MARK-PROMPT " + key});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK_FALSE(result->out.contains(key));
+    std::string stored;
+    for (const auto* name : {"lol.db", "lol.db-wal"}) {
+        std::ifstream in(r.world.home() / ".lol" / name, std::ios::binary);
+        stored.append(std::istreambuf_iterator<char>(in), {});
+    }
+    CHECK(stored.contains("MARK-PROMPT"));
+    CHECK(stored.contains("MARK-ARG"));
+    CHECK_FALSE(stored.contains(key));
 }
 
 TEST_CASE("e2e: --max-cost on a model with no known price refuses to start", "[e2e]") {

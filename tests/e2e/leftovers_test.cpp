@@ -158,12 +158,13 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     INFO("after Esc:\n" << describe(after_esc));
     CHECK(interrupted);
     CHECK(count_comm(after_esc, "devserver.sh") == 1);
+    // One deadline for both: lol exits and everything it started is gone within 3 s of /exit.
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
     REQUIRE(lol->write("/exit\r"));
     // This test is the subreaper: orphaned grandchildren come here, and until they are reaped
     // their zombies still count as group members, so reap while lol shuts down (as init would).
     std::optional<Exit> exit;
-    for (auto end = std::chrono::steady_clock::now() + 10s;
-         !exit && std::chrono::steady_clock::now() < end;) {
+    while (!exit && std::chrono::steady_clock::now() < deadline) {
         exit = lol->wait(100ms);
         reaper.reap_orphans(lol->pid());
     }
@@ -171,7 +172,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 
-    std::this_thread::sleep_for(3s);
+    std::this_thread::sleep_until(deadline);
     reaper.reap_orphans(lol->pid());
     check_nothing_left(*lol, world, *repo);
 }

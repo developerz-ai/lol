@@ -151,6 +151,9 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
 
 [[nodiscard]] Result<void> set_snapshot(Db& db, std::int64_t message_id, std::string_view tree);
 
+// Deletes a session's messages (a compacted history replaces them, in the caller's Txn).
+[[nodiscard]] Result<void> clear(Db& db, std::int64_t session_id);
+
 // A session's messages in seq order, partial ones included (complete == false).
 [[nodiscard]] Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id);
 

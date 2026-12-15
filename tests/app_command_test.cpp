@@ -5,9 +5,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using lol::app::run_command;
@@ -101,4 +105,29 @@ TEST_CASE("fixture git ignores an inherited GIT_DIR and GIT_WORK_TREE", "[app]")
     }
     CHECK(git.git(victim, {"rev-list", "--count", "HEAD"}) == "1\n");
     CHECK(fixture_count == "1\n");
+}
+
+TEST_CASE("run_command: a background helper left by a successful child is killed", "[app]") {
+    // Its streams are redirected, so nothing but the process group ties it to the call.
+    const std::vector<std::string> argv{"sh", "-c", "sleep 1000 >/dev/null 2>&1 & echo $!"};
+    const auto ran = run_command(argv, {}, 5s);
+    REQUIRE(ran.has_value());
+    CHECK(ran->exit == 0);
+    const auto helper = static_cast<pid_t>(std::stol(ran->out));
+    REQUIRE(helper > 1);
+    // Killed, then reaped by init or a subreaper, or a zombie until then.
+    const auto gone = [helper] {
+        std::ifstream in("/proc/" + std::to_string(helper) + "/stat");
+        const std::string stat{std::istreambuf_iterator<char>(in), {}};
+        return stat.empty() || stat.contains(") Z ");
+    };
+    const auto end = std::chrono::steady_clock::now() + 3s;
+    while (!gone() && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(10ms);
+    }
+    const bool dead = gone();
+    CHECK(dead);
+    if (!dead) {
+        ::kill(helper, SIGKILL);
+    }
 }

@@ -1,0 +1,67 @@
+#include "lol/app/redact.hpp"
+
+#include <boost/json/array.hpp>
+#include <boost/json/object.hpp>
+
+#include <format>
+#include <utility>
+#include <variant>
+
+namespace lol::app {
+
+namespace json = boost::json;
+
+json::value scrub_json(const json::value& v, const Scrub& scrub) {
+    switch (v.kind()) {
+    case json::kind::string:
+        return json::value(scrub(v.get_string()));
+    case json::kind::array: {
+        json::array out;
+        out.reserve(v.get_array().size());
+        for (const auto& item : v.get_array()) {
+            out.push_back(scrub_json(item, scrub));
+        }
+        return out;
+    }
+    case json::kind::object: {
+        json::object out;
+        for (const auto& [k, item] : v.get_object()) {
+            const std::string base = scrub(k);
+            std::string key = base;
+            for (int n = 2; out.contains(key); ++n) {
+                key = std::format("{}#{}", base, n);
+            }
+            out[key] = scrub_json(item, scrub);
+        }
+        return out;
+    }
+    case json::kind::null:
+    case json::kind::bool_:
+    case json::kind::int64:
+    case json::kind::uint64:
+    case json::kind::double_:
+        return v;
+    }
+    return v;
+}
+
+provider::Message scrub_message(provider::Message message, const config::Scrubber& scrubber) {
+    const Scrub scrub = [&scrubber](std::string_view s) { return scrubber.scrub(s); };
+    std::erase_if(message.parts, [&](const provider::Part& part) {
+        const auto* thinking = std::get_if<provider::Thinking>(&part);
+        return thinking != nullptr && scrub(thinking->text) != thinking->text;
+    });
+    for (auto& part : message.parts) {
+        if (auto* text = std::get_if<provider::Text>(&part)) {
+            text->text = scrub(text->text);
+        } else if (auto* call = std::get_if<provider::ToolCall>(&part)) {
+            call->args = scrub_json(json::value(call->args), scrub).as_object();
+            call->raw_args = scrub(call->raw_args);
+        } else if (auto* result = std::get_if<provider::ToolResult>(&part)) {
+            result->content = scrub(result->content);
+        }
+    }
+    return message;
+}
+
+} // namespace lol::app

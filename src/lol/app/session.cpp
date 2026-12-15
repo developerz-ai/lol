@@ -4,6 +4,7 @@
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/reaper.hpp"
+#include "lol/app/redact.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
@@ -118,7 +119,8 @@ class Checkpointing final : public agent::Observer {
 public:
     using Save = std::function<void(const std::vector<provider::Message>&)>;
 
-    Checkpointing(agent::Observer& inner, Save save) : inner_(inner), save_(std::move(save)) {}
+    Checkpointing(agent::Observer& inner, Save save, std::function<void()> compacted)
+        : inner_(inner), save_(std::move(save)), compacted_(std::move(compacted)) {}
 
     void on_text(std::string_view agent, std::string_view delta) override {
         inner_.on_text(agent, delta);
@@ -153,6 +155,7 @@ public:
     }
 
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override {
+        compacted_(); // the saved prefix is gone from the history
         inner_.on_compact(agent, before, after);
     }
 
@@ -165,6 +168,7 @@ public:
 private:
     agent::Observer& inner_;
     Save save_;
+    std::function<void()> compacted_;
 };
 
 } // namespace
@@ -748,10 +752,14 @@ std::expected<void, Error> Session::open_record() {
     }
     history_ = std::move(resumed);
     saved_messages_ = history_.size();
+    if (!history_.empty()) {
+        saved_last_ = history_.back();
+    }
     return {};
 }
 
 std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
+    fanout_.scrub_with(*scrubber_);
     if (ui != nullptr) {
         fanout_.add(*ui);
     }
@@ -1010,6 +1018,10 @@ void Session::stop_all(std::chrono::milliseconds grace) {
     for (const auto pgid : groups) {
         (void)::kill(-pgid, SIGTERM); // ESRCH: already gone, which is the goal
     }
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        closing_ = true; // a run that is just starting sees it instead of the cancel
+    }
     cancel();
     if (hive_) {
         hive_->cancel_all();
@@ -1050,9 +1062,14 @@ std::optional<std::string> Session::recall() {
 }
 
 std::expected<void, std::string> Session::compact_now() {
-    return block_on([](Session& s) -> asio::awaitable<std::expected<void, std::string>> {
+    auto done = block_on([](Session& s) -> asio::awaitable<std::expected<void, std::string>> {
         co_return co_await s.compactor_->summarise(s.history_, s.system_, agent::Pins{});
     }(*this));
+    if (done) {
+        compacted_ = true;
+        save_history();
+    }
+    return done;
 }
 
 Outcome Session::run_line(const std::string& line) {
@@ -1090,7 +1107,9 @@ Outcome Session::run_line(const std::string& line) {
     local.push_back(staff_board_->tool());
     agent::ToolSet tools(*toolbox_, std::move(local));
     Checkpointing observer(
-        fanout_, [this](const std::vector<provider::Message>& history) { save_messages(history); });
+        fanout_,
+        [this](const std::vector<provider::Message>& history) { save_messages(history); },
+        [this] { compacted_ = true; });
     agent::AgentSpec spec;
     spec.models = {prepared->model.empty() ? main_model_ : prepared->model};
     spec.system = system_;
@@ -1114,6 +1133,9 @@ Outcome Session::run_line(const std::string& line) {
     }
     {
         const std::scoped_lock lock(agent_mutex_);
+        if (closing_) {
+            return Outcome{.exit = Exit::stopped, .report = "stopped: lol is exiting"};
+        }
         agent_ = &agent;
     }
 
@@ -1135,6 +1157,7 @@ Outcome Session::run_line(const std::string& line) {
         const std::scoped_lock lock(agent_mutex_);
         agent_ = nullptr;
     }
+    fanout_.finish_text();
     history_ = agent.history();
     staff_board_->end_command();
     save_history();
@@ -1176,8 +1199,12 @@ std::uint64_t Session::on_spawn(pid_t pgid, std::string_view cmd) noexcept {
         const auto child =
             store::ProcessId{.pid = pgid, .start = store::start_time(pgid).value_or(0)};
         const std::scoped_lock lock(db_mutex_);
-        auto id = store::procs::record(
-            *db_, store::self(), pgid, child, cmd, std::chrono::system_clock::now());
+        auto id = store::procs::record(*db_,
+                                       store::self(),
+                                       pgid,
+                                       child,
+                                       scrubber_->scrub(cmd),
+                                       std::chrono::system_clock::now());
         if (!id) {
             log::warn("recording process group {}: {}", pgid, id.error().message);
             return 0;
@@ -1231,23 +1258,45 @@ void Session::save_history() {
 void Session::save_messages(const std::vector<provider::Message>& history) {
     const std::scoped_lock lock(db_mutex_);
     const auto now = std::chrono::system_clock::now();
-    for (; saved_messages_ < history.size(); ++saved_messages_) {
-        const auto& m = history[saved_messages_];
-        auto ok = store::messages::append(
-            *db_,
-            session_id_,
-            store::NewMessage{.role = std::string{provider::to_string(m.role)},
-                              .content_json = boost::json::serialize(provider::to_json(m)),
-                              .model = m.model,
-                              .tokens = tokens_of(m.usage),
-                              .snapshot_tree = std::nullopt,
-                              .complete = true},
-            now);
-        if (!ok) {
-            log::warn("saving message: {}", ok.error().message);
-            return; // the next save retries from here
+    const auto save = [&]() -> store::Result<void> {
+        auto txn = store::Txn::begin(*db_);
+        if (!txn) {
+            return std::unexpected(txn.error());
         }
+        // A line typed after an Esc joins the unanswered user message, which is already stored.
+        const bool extended = saved_messages_ > 0 && saved_messages_ <= history.size() &&
+                              !(history[saved_messages_ - 1] == saved_last_);
+        const bool rewrite = compacted_ || extended;
+        if (rewrite) {
+            if (auto ok = store::messages::clear(*db_, session_id_); !ok) {
+                return ok;
+            }
+        }
+        for (std::size_t i = rewrite ? 0 : saved_messages_; i < history.size(); ++i) {
+            const auto m = scrub_message(history[i], *scrubber_);
+            auto ok = store::messages::append(
+                *db_,
+                session_id_,
+                store::NewMessage{.role = std::string{provider::to_string(m.role)},
+                                  .content_json = boost::json::serialize(provider::to_json(m)),
+                                  .model = m.model,
+                                  .tokens = tokens_of(m.usage),
+                                  .snapshot_tree = std::nullopt,
+                                  .complete = true},
+                now);
+            if (!ok) {
+                return std::unexpected(ok.error());
+            }
+        }
+        return txn->commit();
+    };
+    if (auto ok = save(); !ok) {
+        log::warn("saving messages: {}", ok.error().message);
+        return; // the next save retries from the same place
     }
+    saved_messages_ = history.size();
+    saved_last_ = history.empty() ? provider::Message{} : history.back();
+    compacted_ = false;
 }
 
 } // namespace lol::app

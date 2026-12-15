@@ -126,6 +126,8 @@ private:
         return o;
     }
 
+    // Declared before the client: its pooled sockets must die before their io_context.
+    asio::io_context io_;
     net::HttpsClient client_;
     provider::NetTransport transport_;
     DbKvCache cache_;
@@ -133,7 +135,6 @@ private:
     provider::FuelGauge gauge_;
     provider::Catalog catalog_;
     store::Db kv_db_;
-    asio::io_context io_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::jthread thread_; // last: joined first
 };
@@ -207,16 +208,24 @@ int run_init_command() {
         return code(Exit::config);
     }
     auto& k = **kit;
+    auto saved = store::kv::get(k.kv(), "default_model");
+    if (!saved) {
+        print_error(saved.error().message, saved.error().fix);
+        return code(Exit::config);
+    }
     auto done = run_init(
         *path,
         terminal_io(),
         [&k](const config::Provider& p) { return k.list(p); },
         [&k](std::string_view ref) -> std::expected<void, std::string> {
-            if (auto ok = store::kv::set(k.kv(), "default_model", ref); !ok) {
+            auto ok = ref.empty() ? store::kv::erase(k.kv(), "default_model")
+                                  : store::kv::set(k.kv(), "default_model", ref);
+            if (!ok) {
                 return std::unexpected(ok.error().message);
             }
             return {};
-        });
+        },
+        saved->value_or(""));
     if (!done) {
         print_error(done.error().message, done.error().fix);
         return code(done.error().exit);

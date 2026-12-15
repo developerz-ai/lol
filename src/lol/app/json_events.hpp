@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/app/redact.hpp"
+
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -20,7 +22,7 @@ namespace lol::app {
 // key scrubber) before it is written, object keys included.
 class JsonEvents {
 public:
-    using Scrub = std::function<std::string(std::string_view)>;
+    using Scrub = app::Scrub;
     // False when the line could not be written whole (a full disk, a closed pipe).
     using Write = std::function<bool(std::string_view)>;
 

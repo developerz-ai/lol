@@ -23,7 +23,8 @@ struct CommandResult {
 };
 
 // Runs argv[0] (PATH lookup) in `cwd` with stdin from /dev/null, the child in its own process
-// group, and waits for it; stdout and stderr are captured within kOutputCap / kErrorTail. Errors
+// group, and waits for it, then kills what it left in that group (a background helper never
+// outlives the call); stdout and stderr are captured within kOutputCap / kErrorTail. Errors
 // are spawn failures and timeouts only: a non-zero exit is a result, for the caller to judge.
 // `timeout` bounds the whole run, output and exit: past it the group is killed (SIGKILL) and
 // reaped, and the run is an error.

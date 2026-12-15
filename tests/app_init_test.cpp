@@ -200,3 +200,69 @@ TEST_CASE("app: suggest_default prefers the strongest coding family, newest firs
               "llama-3", "glm-5.4", "claude-opus-5-1", "claude-opus-5-5"}) == "claude-opus-5-5");
     CHECK(suggest_default(std::vector<std::string>{"llama-3", "mistral"}) == "llama-3");
 }
+
+TEST_CASE("app: an exact provider/model default wins over a router listing that id", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    // `router` is checked first and lists "acme/model"; provider `acme` lists "model".
+    User user{.answers = {"7",
+                          "router",
+                          "https://r.example",
+                          "good-key",
+                          "y",
+                          "7",
+                          "acme",
+                          "https://a.example",
+                          "good-key",
+                          "n",
+                          "acme/model"},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    std::string saved_default;
+    const auto r = run_init(
+        file,
+        user.io(),
+        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
+            return std::vector<std::string>{p.name == "router" ? "acme/model" : "model"};
+        },
+        [&](std::string_view ref) -> std::expected<void, std::string> {
+            saved_default = ref;
+            return {};
+        });
+    INFO((r ? std::string{} : r.error().message));
+    REQUIRE(r.has_value());
+    CHECK(saved_default == "acme/model");
+}
+
+TEST_CASE("app: deleting the default's provider forgets the default, another one does not",
+          "[app]") {
+    const auto delete_a = [](std::string_view current) {
+        const TempDir dir;
+        const auto file = dir.path() / "config.toml";
+        REQUIRE(lol::config::save(
+                    file,
+                    lol::config::Config{
+                        .providers =
+                            {{.name = "a", .profile = {}, .url = "https://a.example", .key = "k1"},
+                             {.name = "b", .profile = {}, .url = "https://b.example", .key = "k2"}},
+                        .search = std::nullopt})
+                    .has_value());
+        User user{.answers = {"d a", ""}, .prompts = {}, .said = {}, .secrets = 0};
+        std::vector<std::string> stored;
+        REQUIRE(run_init(
+                    file,
+                    user.io(),
+                    fake_catalog(),
+                    [&](std::string_view ref) -> std::expected<void, std::string> {
+                        stored.emplace_back(ref);
+                        return {};
+                    },
+                    current)
+                    .has_value());
+        return stored;
+    };
+    CHECK(delete_a("a/glm-5.4") == std::vector<std::string>{""});
+    CHECK(delete_a("b/glm-5.4").empty());
+    CHECK(delete_a("env.anthropic/claude-x").empty()); // never in this file
+}

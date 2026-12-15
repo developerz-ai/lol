@@ -198,7 +198,9 @@ private:
     void title_session(std::string_view line);
     void save_history();
     [[nodiscard]] Error scrubbed(Error error) const;
-    // Appends what `history` holds past the saved prefix (any thread; under db_mutex_).
+    // Appends what `history` holds past the saved prefix, keys scrubbed; when a compaction or an
+    // extended last message changed that prefix, the stored messages are replaced (any thread;
+    // under db_mutex_).
     void save_messages(const std::vector<provider::Message>& history);
     // tools::Services hooks: every process group a tool starts, recorded in lol.db (the next
     // start reaps it after a crash) and told to the guard (kill -9 of this lol).
@@ -226,7 +228,9 @@ private:
     std::optional<store::SessionLock> lock_;
     std::int64_t session_id_ = 0;
     std::size_t saved_messages_ = 0;
+    provider::Message saved_last_{}; // the last of them, as it was then
     bool titled_ = false;
+    std::atomic<bool> compacted_{false}; // the history shrank: saved_messages_ no longer counts it
 
     config::Config config_{};
     std::vector<config::Provider> providers_;
@@ -276,7 +280,8 @@ private:
     // Guards agent_ for cancel() from the UI thread, and main_model_ once the session is open.
     mutable std::mutex agent_mutex_;
     agent::Agent* agent_ = nullptr;
-    std::mutex db_mutex_; // lol.db is one thread at a time; usage arrives from io threads
+    bool closing_ = false; // stop_all() ran: no run starts any more
+    std::mutex db_mutex_;  // lol.db is one thread at a time; usage arrives from io threads
 
     std::unique_ptr<BackgroundTasks> background_;
     std::atomic<bool> over_budget_{false};

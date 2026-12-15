@@ -51,9 +51,10 @@ TEST_CASE("app: setup_command reads the Commands block of CLAUDE.md", "[app]") {
 
     CHECK(
         setup_command("## Commands\n```bash\nbin/setup    # toolchain check\nbin/dev -v\n```\n") ==
-        "bin/setup");
+        "bin/setup    # toolchain check");
     CHECK(setup_command("## Commands\n```\nmake test\nmake setup\n```\n") == "make setup");
-    CHECK(setup_command("## Commands\n```\nbun install   # install deps\n```\n") == "bun install");
+    CHECK(setup_command("## Commands\n```\nbun install   # install deps\n```\n") ==
+          "bun install   # install deps");
     CHECK(setup_command("## Commands\n```\n./scripts/bootstrap.sh\n```\n") ==
           "./scripts/bootstrap.sh");
     // Only the Commands section counts; a later section with a setup line does not.
@@ -94,7 +95,7 @@ TEST_CASE("app: ensure_worktree creates, hides, copies .env, runs setup, then re
     CHECK(slurp(wt->path / ".env") == "TOKEN=x\n");
     CHECK(slurp(wt->path / ".env.local") == "LOCAL=y\n");
     CHECK(wt->copied_env.size() == 2); // .env.example is tracked: git already put it there
-    CHECK(wt->setup == "./setup.sh");
+    CHECK(wt->setup == "./setup.sh   # install deps");
     CHECK(std::filesystem::exists(wt->path / ".setup-ran"));
     CHECK(git.git(root, {"status", "--porcelain"}).find(".claude") == std::string::npos);
 
@@ -212,7 +213,7 @@ TEST_CASE("app: a setup that failed runs again when the worktree is reused", "[a
     INFO((retried ? std::string{} : retried.error().message));
     REQUIRE(retried.has_value());
     CHECK_FALSE(retried->created);
-    CHECK(retried->setup == "./setup.sh");
+    CHECK(retried->setup == "./setup.sh   # install deps");
     CHECK(std::filesystem::exists(retried->path / ".setup-ran"));
     // The setup marker lives in git's own dir: the status shows only what the script wrote.
     CHECK(git.git(retried->path, {"status", "--porcelain"}) == "?? .setup-ran\n");
@@ -328,4 +329,93 @@ TEST_CASE("app: first use adds tmp/lol/ and .claude/worktrees/ to info/exclude, 
     std::filesystem::create_directories(root / ".claude" / "worktrees" / "w");
     write_file(root / ".claude" / "worktrees" / "w" / "f", "x");
     CHECK(git.git(root, {"status", "--porcelain"}).empty());
+}
+
+namespace {
+
+// A repo with an origin and a worktree `name` whose one commit landed on origin/main.
+struct Landed {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    std::filesystem::path root = make_repo(git, dir.path(), true);
+
+    std::filesystem::path worktree(const std::string& name) {
+        auto wt = ensure_worktree(root, name, git.runner());
+        REQUIRE(wt.has_value());
+        write_file(wt->path / name, "x\n");
+        git.git(wt->path, {"add", name});
+        git.git(wt->path, {"commit", "-q", "-m", name});
+        git.git(wt->path, {"push", "-q", "origin", "HEAD:main"});
+        git.git(root, {"pull", "-q", "--ff-only", "origin", "main"});
+        return wt->path;
+    }
+};
+
+} // namespace
+
+TEST_CASE("app: prune is not fooled by tags named like the branch or the base", "[app]") {
+    Landed r;
+    const auto tree = r.worktree("demo");
+    write_file(tree / "UNMERGED", "work\n");
+    r.git.git(tree, {"add", "UNMERGED"});
+    r.git.git(tree, {"commit", "-q", "-m", "unmerged"});
+    r.git.git(r.root, {"tag", "lol/demo", "main"});                   // the branch, as if merged
+    r.git.git(r.root, {"tag", "origin/main", "refs/heads/lol/demo"}); // the base, as if it had it
+    const auto pruned = prune_merged_worktrees(r.root, r.git.runner());
+    REQUIRE(pruned.has_value());
+    CHECK(pruned->removed.empty());
+    CHECK(std::filesystem::exists(tree / "UNMERGED"));
+    CHECK(r.git.git(r.root, {"branch", "--list", "lol/demo"}).contains("lol/demo"));
+}
+
+TEST_CASE("app: prune keeps a merged worktree whose ignored files are nowhere else", "[app]") {
+    Landed r;
+    write_file(r.root / ".git" / "info" / "exclude", ".env\n*.sqlite\nnode_modules/\n");
+    write_file(r.root / ".env", "KEY=1\n");
+    const auto edited = r.worktree("edited");
+    const auto data = r.worktree("data");
+    const auto copied = r.worktree("copied");
+    write_file(edited / ".env", "KEY=1\nMINE=2\n"); // the only copy of MINE
+    write_file(data / "local.sqlite", "rows");
+    write_file(copied / "node_modules" / "dep" / "index.js", "x"); // reinstalled any time
+    write_file(copied / "tmp" / "lol" / "log", "x");               // lol's own scratch
+    REQUIRE(slurp(copied / ".env") == "KEY=1\n");
+
+    const auto pruned = prune_merged_worktrees(r.root, r.git.runner());
+    REQUIRE(pruned.has_value());
+    CHECK(pruned->removed == std::vector<std::filesystem::path>{copied});
+    CHECK(slurp(edited / ".env") == "KEY=1\nMINE=2\n");
+    CHECK(std::filesystem::exists(data / "local.sqlite"));
+}
+
+TEST_CASE("app: prune keeps a branch that got a commit while its checkout was removed", "[app]") {
+    Landed r;
+    const auto tree = r.worktree("late");
+    const auto real = r.git.runner();
+    // The commit lands between the last check and the removal.
+    const auto racing = [&](std::span<const std::string> argv, const std::filesystem::path& cwd) {
+        if (std::ranges::find(argv, "remove") != argv.end()) {
+            write_file(tree / "LATE", "late\n");
+            r.git.git(tree, {"add", "LATE"});
+            r.git.git(tree, {"commit", "-q", "-m", "late"});
+        }
+        return real(argv, cwd);
+    };
+    const auto pruned = prune_merged_worktrees(r.root, racing);
+    REQUIRE(pruned.has_value());
+    CHECK(pruned->warnings.size() == 1);
+    CHECK(r.git.git(r.root, {"log", "-1", "--format=%s", "refs/heads/lol/late"}) == "late\n");
+}
+
+TEST_CASE("app: a setup line keeps its quoted arguments", "[app]") {
+    const auto command =
+        setup_command("## Commands\n```bash\n./setup.sh \"build #2\"   # deps\n```\n");
+    REQUIRE(command.has_value());
+    const TempDir dir;
+    write_file(dir.path() / "setup.sh", "printf '%s|%s' \"$#\" \"$1\"\n");
+    std::filesystem::permissions(dir.path() / "setup.sh", std::filesystem::perms::owner_all);
+    const std::vector<std::string> argv{"sh", "-c", command.value_or("")};
+    const auto ran = run_command(argv, dir.path());
+    REQUIRE(ran.has_value());
+    CHECK(ran->out == "1|build #2");
 }

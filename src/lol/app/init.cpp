@@ -203,14 +203,17 @@ add_provider(const InitIo& io, const ListModels& list_models, const config::Conf
         preset->key_hint);
 }
 
-// Resolves the typed default against the checked catalogs: `provider/model` exact, or a bare
-// model id (first provider serving it).
+// Resolves the typed default against the checked catalogs: `provider/model` exact, whichever
+// provider it names, else a bare model id (first provider serving it; an id may hold a slash).
 std::optional<std::string> resolve_default(std::string_view typed,
                                            const std::vector<Checked>& checked) {
-    for (const auto& c : checked) {
-        for (const auto& m : c.models) {
-            if (typed == m || typed == std::format("{}/{}", c.provider.name, m)) {
-                return std::format("{}/{}", c.provider.name, m);
+    for (const bool qualified : {true, false}) {
+        for (const auto& c : checked) {
+            for (const auto& m : c.models) {
+                auto ref = std::format("{}/{}", c.provider.name, m);
+                if (typed == (qualified ? ref : m)) {
+                    return ref;
+                }
             }
         }
     }
@@ -249,7 +252,8 @@ std::string suggest_default(std::span<const std::string> models) {
 std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                                     const InitIo& io,
                                     const ListModels& list_models,
-                                    const SaveDefault& save_default) {
+                                    const SaveDefault& save_default,
+                                    std::string_view current_default) {
     auto loaded = config::load(config_file);
     if (!loaded) {
         return std::unexpected(
@@ -258,6 +262,11 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                   .fix = std::format("fix or move {}, then: lol init", config_file.string())});
     }
     config::Config cfg = std::move(*loaded);
+    const auto default_provider = current_default.substr(0, current_default.find('/'));
+    const auto serves_default = [&](const config::Provider& p) {
+        return p.name == default_provider;
+    };
+    const bool default_was_here = std::ranges::any_of(cfg.providers, serves_default);
     std::vector<Checked> checked;
 
     if (cfg.providers.empty()) {
@@ -347,7 +356,9 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
         return std::unexpected(
             Error{.exit = Exit::config, .message = saved.error().message, .fix = {}});
     }
-    if (!default_ref.empty()) {
+    const bool default_gone =
+        default_was_here && std::ranges::none_of(cfg.providers, serves_default);
+    if (!default_ref.empty() || default_gone) {
         if (auto stored = save_default(default_ref); !stored) {
             return std::unexpected(
                 Error{.exit = Exit::config,

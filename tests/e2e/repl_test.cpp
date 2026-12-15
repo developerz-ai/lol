@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 using namespace lol::e2e;
@@ -40,7 +42,9 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
           "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
     model.main({
-        {Call{"t0", "bash", R"({"command":"echo working; sleep 6; echo slept"})"}},
+        {Call{"t0",
+              "bash",
+              R"({"command":"mkfifo release; touch started; read -r go < release; echo slept"})"}},
         {Say{"saw the queued note\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
              "nothing.\nNext: nothing."}},
     });
@@ -55,13 +59,15 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("run the slow thing\r"));
-    // Wait until the slow bash is running, then type: the agent must not be interrupted. The
-    // bash sleeps 6 s so a loaded machine still delivers the note while it runs.
-    for (int i = 0; i < 100 && (*provider)->requests().empty(); ++i) {
+    // The bash runs until the note is in the queue: no timing decides which side of the tool
+    // boundary it lands on.
+    for (int i = 0; i < 300 && !std::filesystem::exists(repo->root() / "started"); ++i) {
         std::this_thread::sleep_for(100ms);
     }
-    std::this_thread::sleep_for(1s);
+    REQUIRE(std::filesystem::exists(repo->root() / "started"));
     REQUIRE(lol->write("QUEUED-NOTE also check the readme\r"));
+    REQUIRE(lol->wait_for_output("queued", 30s));
+    std::ofstream(repo->root() / "release") << "go\n";
     const bool answered = lol->wait_for_output("saw the queued note", 30s);
     INFO(lol->out());
     CHECK(answered);
@@ -109,4 +115,33 @@ TEST_CASE("e2e: lol \"<prompt>\" runs the prompt at once, with no keystroke", "[
     const auto exit = lol->wait(10s);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+}
+
+TEST_CASE("e2e: the REPL never shows the provider key, from argv or from a reply", "[e2e]") {
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
+    ScriptedModel model{"claude-e2e-1"};
+    // The fake streams a text in two halves: this one splits inside the key.
+    model.main({{Say{"Changed: nothing.\nVerified: nothing to run " + key +
+                     "\nDeferred: nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {"ARGV-PROMPT " + key}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const bool judged = lol->wait_for_output("judge: met", 60s);
+    INFO(lol->out());
+    REQUIRE(judged);
+    CHECK(lol->out().contains("ARGV-PROMPT «redacted»"));
+    CHECK(lol->out().contains("nothing to run «redacted»"));
+    CHECK_FALSE(lol->out().contains(key));
+    CHECK_FALSE(lol->out().contains(key.substr(0, 12)));
+    REQUIRE(lol->wait_for_output("❯", 30s, 2));
+    REQUIRE(lol->write("/exit\r"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
 }

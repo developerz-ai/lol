@@ -269,6 +269,22 @@ FROM sessions s)sql");
     CHECK(ids.size() > 50);
 }
 
+TEST_CASE("messages: clear empties one session, and seq starts over", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto other = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const NewMessage message{.role = "user", .content_json = "{}"};
+    for (const auto session : {id, id, other}) {
+        REQUIRE(messages::append(f.db, session, message, f.clock.at()));
+    }
+    REQUIRE(messages::clear(f.db, id));
+    CHECK(messages::list(f.db, id).value().empty());
+    CHECK(sessions::get(f.db, id).value().message_count == 0);
+    CHECK(messages::list(f.db, other).value().size() == 1);
+    REQUIRE(messages::append(f.db, id, message, f.clock.at()));
+    CHECK(messages::list(f.db, id).value().at(0).seq == 1);
+}
+
 TEST_CASE("messages: seq follows insertion, partial ones are listed as partial", "[store]") {
     Fixture f;
     const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;

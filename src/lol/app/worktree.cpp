@@ -326,7 +326,7 @@ std::optional<std::string> setup_command(std::string_view claude_md) {
         const auto comment =
             hash == std::string_view::npos ? std::string_view{} : line.substr(hash + 2);
         if (!command.empty() && is_setup_line(command, comment)) {
-            return std::string{command};
+            return std::string{line}; // as written: sh reads its quotes and its comment itself
         }
     }
     return std::nullopt;
@@ -471,19 +471,32 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
 
 namespace {
 
-// The work on `branch` is in `base`: the branch moved since it was created (a fresh,
-// untouched worktree is kept), and either every commit of it is an ancestor of `base`, or
-// merging it into `base` changes nothing (its changes landed as a squash or a rebase).
+// The commit a fully qualified ref names (a tag of the same short name never stands in for a
+// branch); nullopt when there is none.
+std::optional<std::string>
+commit_of(const RunCommand& run, const fs::path& repo_root, const std::string& ref) {
+    auto r = git(run, repo_root, {"rev-parse", "--verify", "--quiet", ref + "^{commit}"});
+    if (!r || r->exit != 0) {
+        return std::nullopt;
+    }
+    return std::string{trim(r->out)};
+}
+
+// The work at `tip`, the commit `branch_ref` points to, is in the commit `base`: the branch moved
+// since it was created (a fresh, untouched worktree is kept), and either every commit of it is an
+// ancestor of `base`, or merging it into `base` changes nothing (its changes landed as a squash
+// or a rebase).
 bool merged_into(const RunCommand& run,
                  const fs::path& repo_root,
                  const std::string& base,
-                 const std::string& branch) {
-    auto reflog = git(run, repo_root, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
+                 const std::string& branch_ref,
+                 const std::string& tip) {
+    auto reflog = git(run, repo_root, {"reflog", "show", "--format=%H", branch_ref});
     const auto moves = reflog && reflog->exit == 0 ? std::ranges::count(reflog->out, '\n') : 0;
     if (moves <= 1) {
         return false;
     }
-    auto ahead = git(run, repo_root, {"rev-list", "--count", base + ".." + branch});
+    auto ahead = git(run, repo_root, {"rev-list", "--count", base + ".." + tip});
     if (!ahead || ahead->exit != 0) {
         return false;
     }
@@ -491,13 +504,60 @@ bool merged_into(const RunCommand& run,
         return true;
     }
     // Exit 1 is a conflict: not merged. The first output line is the merged tree.
-    auto merged = git(run, repo_root, {"merge-tree", "--write-tree", base, branch});
+    auto merged = git(run, repo_root, {"merge-tree", "--write-tree", base, tip});
     auto base_tree = git(run, repo_root, {"rev-parse", base + "^{tree}"});
     if (!merged || merged->exit != 0 || !base_tree || base_tree->exit != 0) {
         return false;
     }
     const std::string_view out = merged->out;
     return trim(out.substr(0, out.find('\n'))) == trim(base_tree->out);
+}
+
+// Ignored files a tool makes again: lol's own scratch, installed packages, bytecode.
+bool is_disposable(const fs::path& rel) {
+    return rel.generic_string().starts_with("tmp/lol/") ||
+           std::ranges::any_of(
+               rel, [](const fs::path& p) { return p == "node_modules" || p == "__pycache__"; });
+}
+
+// `rel` in `tree` holds the bytes `rel` in `root` holds, so removing `tree` loses nothing.
+bool same_in_root(const fs::path& tree, const fs::path& root, const fs::path& rel) {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(tree / rel, ec)) ||
+        !fs::is_regular_file(root / rel, ec)) {
+        return false;
+    }
+    const auto mine = read_file(tree / rel);
+    const auto theirs = read_file(root / rel);
+    return mine && theirs && *mine == *theirs;
+}
+
+// Removing the checkout `tree` loses nothing: it is at `tip`, nothing is changed or untracked, and
+// every ignored file (git would delete those without a word: an edited .env) is disposable or is
+// also in the main checkout. Anything unclear is a no.
+bool nothing_to_lose(const RunCommand& run,
+                     const fs::path& tree,
+                     const fs::path& repo_root,
+                     const std::string& tip) {
+    if (commit_of(run, tree, "HEAD") != tip) {
+        return false;
+    }
+    auto status = git(
+        run, tree, {"status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching"});
+    if (!status || status->exit != 0 || status->truncated) {
+        return false;
+    }
+    std::istringstream entries(status->out);
+    for (std::string entry; std::getline(entries, entry, '\0');) {
+        if (!entry.starts_with("!! ")) {
+            return false;
+        }
+        const fs::path rel = entry.substr(3);
+        if (!is_disposable(rel) && !same_in_root(tree, repo_root, rel)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -519,20 +579,20 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
                             fetched ? trim(tail(fetched->err)) : fetched.error().message));
         }
     }
-    // The branch work merges into: origin's HEAD, else the first of these that exists.
-    std::string base;
-    if (auto head =
-            git(run, repo_root, {"symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"});
+    // The branch work merges into, as a commit: origin's HEAD, else the first of these that exists.
+    std::vector<std::string> candidates{"refs/remotes/origin/main",
+                                        "refs/remotes/origin/master",
+                                        "refs/heads/main",
+                                        "refs/heads/master"};
+    if (auto head = git(run, repo_root, {"symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"});
         head && head->exit == 0) {
-        base = std::string{trim(head->out)};
+        candidates.insert(candidates.begin(), std::string{trim(head->out)});
     }
-    for (const auto* candidate : {"origin/main", "origin/master", "main", "master"}) {
-        if (!base.empty()) {
+    std::optional<std::string> base;
+    for (const auto& candidate : candidates) {
+        base = commit_of(run, repo_root, candidate);
+        if (base) {
             break;
-        }
-        auto found = git(run, repo_root, {"rev-parse", "--verify", "--quiet", candidate});
-        if (found && found->exit == 0) {
-            base = candidate;
         }
     }
 
@@ -557,13 +617,13 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
         if (!e.path.string().starts_with(prefix) || e.branch.empty()) {
             continue;
         }
-        auto status = git(run, e.path, {"status", "--porcelain"});
-        if (!status || status->exit != 0 || !trim(status->out).empty()) {
-            continue; // dirty, or not inspectable: keep
-        }
+        const auto ref = "refs/heads/" + e.branch;
+        const auto tip = commit_of(run, repo_root, ref);
         // A gone upstream alone is no evidence: a branch deleted without a merge may be the only
-        // ref left holding its commits. Only the base branch containing the work counts.
-        if (base.empty() || !merged_into(run, repo_root, base, e.branch)) {
+        // ref left holding its commits. Only the base branch containing the work counts. The
+        // checkout is inspected last, right before its removal.
+        if (!base || !tip || !merged_into(run, repo_root, *base, ref, *tip) ||
+            !nothing_to_lose(run, e.path, repo_root, *tip)) {
             continue;
         }
         if (auto gone_tree = git_ok(run, repo_root, {"worktree", "remove", e.path.string()});
@@ -573,15 +633,17 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
         }
         out.removed.push_back(e.path);
         if (e.branch.starts_with("lol/")) {
-            // -D: merged was verified above against the base, which may be origin's and may hold
-            // the work as a squash; -d would only compare ancestry with the local HEAD.
-            auto deleted = git(run, repo_root, {"branch", "-D", "--", e.branch});
+            // Only the commit verified above: a commit made meanwhile keeps its branch.
+            auto deleted = git(run, repo_root, {"update-ref", "-d", ref, *tip});
             if (!deleted || deleted->exit != 0) {
                 out.warnings.push_back(
-                    std::format("git branch -D {}: {}",
-                                e.branch,
+                    std::format("git update-ref -d {}: {}",
+                                ref,
                                 deleted ? trim(tail(deleted->err)) : deleted.error().message));
+                continue;
             }
+            // Its upstream setting goes too (`git branch -D` would); most branches have none.
+            (void)git(run, repo_root, {"config", "--remove-section", "branch." + e.branch});
         }
     }
     if (auto pruned = git(run, repo_root, {"worktree", "prune"}); !pruned || pruned->exit != 0) {

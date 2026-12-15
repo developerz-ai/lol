@@ -12,7 +12,6 @@
 #include <csignal>
 #include <cstring>
 #include <format>
-#include <optional>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -159,22 +158,22 @@ std::expected<void, std::string> drain(int out_fd,
     return {};
 }
 
-// Reaps `pid` by `deadline`: its wait status, nullopt when it is still running then, or the
-// waitpid error.
-std::expected<std::optional<int>, std::string>
-wait_until(pid_t pid, std::chrono::steady_clock::time_point deadline) {
+// Waits for `pid` to exit by `deadline` without reaping it: its pid, and so its group id, stays
+// taken. False when it is still running then.
+std::expected<bool, std::string> exits_by(pid_t pid,
+                                          std::chrono::steady_clock::time_point deadline) {
     constexpr auto kPoll = std::chrono::milliseconds{10};
     for (;;) {
-        int status = 0;
-        const pid_t got = ::waitpid(pid, &status, WNOHANG);
-        if (got == pid) {
-            return status;
-        }
-        if (got < 0 && errno != EINTR) {
-            return std::unexpected(errno_text("waitpid", errno));
+        siginfo_t info{};
+        if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+            if (errno != EINTR) {
+                return std::unexpected(errno_text("waitid", errno));
+            }
+        } else if (info.si_pid == pid) {
+            return true;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
-            return std::nullopt;
+            return false;
         }
         std::this_thread::sleep_for(kPoll);
     }
@@ -238,31 +237,31 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     CommandResult result;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const auto drained = drain(out_read.get(), err_read.get(), deadline, result);
-    bool killed = false;
-    if (!drained) {
-        // The child is its own group leader (POSIX_SPAWN_SETPGROUP, pgroup 0).
-        ::kill(-pid, SIGKILL);
-        killed = true;
-    }
     // The exit is bounded by the same deadline: a child that closed its output early (a setup
     // script logging to a file) still cannot outlive it.
-    constexpr auto kForever = std::chrono::steady_clock::time_point::max();
-    auto status = wait_until(pid, killed ? kForever : deadline);
-    if (status && !status->has_value()) {
-        ::kill(-pid, SIGKILL);
-        killed = true;
-        status = wait_until(pid, kForever);
+    std::expected<bool, std::string> exited = false;
+    if (drained) {
+        exited = exits_by(pid, deadline);
     }
-    if (!status) {
-        return std::unexpected(status.error());
+    // The child is its own group leader (POSIX_SPAWN_SETPGROUP, pgroup 0) and not reaped yet, so
+    // the group is still ours: what it left running in the background ends with it, on success
+    // too.
+    ::kill(-pid, SIGKILL);
+    int raw = 0;
+    while (::waitpid(pid, &raw, 0) < 0) {
+        if (errno != EINTR) {
+            return std::unexpected(errno_text("waitpid", errno));
+        }
     }
     if (!drained && !drained.error().empty()) {
         return std::unexpected(drained.error());
     }
-    if (killed) {
+    if (!exited) {
+        return std::unexpected(exited.error());
+    }
+    if (!*exited) {
         return std::unexpected(std::format("{} timed out after {}", argv[0], timeout));
     }
-    const int raw = status->value_or(-1); // not killed: the child was reaped by the deadline
     result.exit = WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
     return result;
 }

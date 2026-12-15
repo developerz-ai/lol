@@ -9,21 +9,83 @@
 
 namespace lol::app {
 
-void Fanout::on_text(std::string_view agent, std::string_view delta) {
+std::string Fanout::clean(std::string_view text) const {
+    return scrubber_ == nullptr ? std::string{text} : scrubber_->scrub(text);
+}
+
+void Fanout::send_text(std::string_view agent, std::string_view text) {
+    if (text.empty()) {
+        return;
+    }
     for (auto* s : sinks_) {
-        s->on_text(agent, delta);
+        s->on_text(agent, text);
     }
 }
 
+void Fanout::flush_text(std::string_view agent) {
+    std::string rest;
+    {
+        const std::scoped_lock lock(mutex_);
+        const auto it = held_.find(agent);
+        if (it == held_.end()) {
+            return;
+        }
+        rest = it->second.finish();
+        held_.erase(it);
+    }
+    send_text(agent, rest);
+}
+
+void Fanout::finish_text() {
+    std::vector<std::string> open;
+    {
+        const std::scoped_lock lock(mutex_);
+        for (const auto& [agent, text] : held_) {
+            open.push_back(agent);
+        }
+    }
+    for (const auto& agent : open) {
+        flush_text(agent);
+    }
+}
+
+void Fanout::on_text(std::string_view agent, std::string_view delta) {
+    if (scrubber_ == nullptr) {
+        send_text(agent, delta);
+        return;
+    }
+    std::string ready;
+    {
+        const std::scoped_lock lock(mutex_);
+        auto it = held_.find(agent);
+        if (it == held_.end()) {
+            it = held_.emplace(std::string{agent}, config::ScrubStream{*scrubber_}).first;
+        }
+        ready = it->second.push(delta);
+    }
+    send_text(agent, ready);
+}
+
 void Fanout::on_tool(std::string_view agent, const provider::ToolCall& call) {
+    flush_text(agent);
+    auto shown = call;
+    if (scrubber_ != nullptr) {
+        shown.args = scrub_json(boost::json::value(call.args), [this](std::string_view s) {
+                         return clean(s);
+                     }).as_object();
+        shown.raw_args = clean(call.raw_args);
+    }
     for (auto* s : sinks_) {
-        s->on_tool(agent, call);
+        s->on_tool(agent, shown);
     }
 }
 
 void Fanout::on_tool_result(std::string_view agent, const provider::ToolResult& result) {
+    flush_text(agent);
+    auto shown = result;
+    shown.content = clean(result.content);
     for (auto* s : sinks_) {
-        s->on_tool_result(agent, result);
+        s->on_tool_result(agent, shown);
     }
 }
 
@@ -40,20 +102,27 @@ void Fanout::on_agent(std::string_view name,
 void Fanout::on_usage(std::string_view agent,
                       std::string_view model,
                       const provider::Usage& usage) {
+    flush_text(agent); // the reply is complete
     for (auto* s : sinks_) {
         s->on_usage(agent, model, usage);
     }
 }
 
 void Fanout::on_judge(const agent::Verdict& verdict) {
+    finish_text();
+    auto shown = verdict;
+    for (auto& gap : shown.gaps) {
+        gap = clean(gap);
+    }
     for (auto* s : sinks_) {
-        s->on_judge(verdict);
+        s->on_judge(shown);
     }
 }
 
 void Fanout::on_mail(std::string_view from, std::string_view to, std::string_view text) {
+    const auto shown = clean(text);
     for (auto* s : sinks_) {
-        s->on_mail(from, to, text);
+        s->on_mail(from, to, shown);
     }
 }
 

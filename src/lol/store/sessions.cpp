@@ -421,6 +421,26 @@ Result<void> set_snapshot(Db& db, std::int64_t message_id, std::string_view tree
     return {};
 }
 
+Result<void> clear(Db& db, std::int64_t session_id) {
+    auto txn = Txn::begin(db);
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    auto done = guard([&]() -> Result<void> {
+        auto gone = db.stmt("DELETE FROM messages WHERE session_id = ?");
+        gone->bind(1, session_id);
+        gone->exec();
+        auto count = db.stmt("UPDATE sessions SET message_count = 0 WHERE id = ?");
+        count->bind(1, session_id);
+        count->exec();
+        return {};
+    });
+    if (!done) {
+        return done;
+    }
+    return txn->commit();
+}
+
 Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
     return guard([&] {
         auto q = db.stmt("SELECT id, seq, role, content_json, model, tokens_in, tokens_out,"

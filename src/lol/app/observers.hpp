@@ -2,11 +2,13 @@
 
 #include "lol/agent/ports.hpp"
 #include "lol/app/json_events.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/provider/catalog.hpp"
 #include "lol/provider/router.hpp"
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -14,10 +16,18 @@
 
 namespace lol::app {
 
-// One observer seen by the agent, many behind it (the --json stream, the ledger, the UI).
+// One observer seen by the agent, many behind it (the --json stream, the UI). Nothing configured as
+// a key passes: every text is scrubbed here, once, for all of them; a key split across text deltas
+// is caught by holding back the few bytes that may start one until the agent's next event.
 class Fanout final : public agent::Observer {
 public:
     void add(agent::Observer& o) { sinks_.push_back(&o); }
+
+    // Before the first event.
+    void scrub_with(const config::Scrubber& scrubber) { scrubber_ = &scrubber; }
+
+    // A run ended: text still held back goes out.
+    void finish_text();
 
     void on_text(std::string_view agent, std::string_view delta) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
@@ -34,7 +44,14 @@ public:
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
 
 private:
+    [[nodiscard]] std::string clean(std::string_view text) const;
+    void send_text(std::string_view agent, std::string_view text);
+    void flush_text(std::string_view agent);
+
+    const config::Scrubber* scrubber_ = nullptr;
     std::vector<agent::Observer*> sinks_;
+    std::mutex mutex_; // guards held_: agents stream from their own strands
+    std::map<std::string, config::ScrubStream, std::less<>> held_; // agent → its open text
 };
 
 // Tokens and money of the session. Fed by the router (cost, known only there) and checked

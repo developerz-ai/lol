@@ -7,7 +7,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
+#include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -117,4 +120,53 @@ TEST_CASE("e2e: lol -r on a terminal picks a session, newest first, and resumes 
     const auto exit = lol->wait(10s);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
+}
+
+TEST_CASE("e2e: what follows a /compact is there after a resume", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    const ScriptedModel::Turn turn{Say{"an answer\nChanged: nothing.\nVerified: nothing to "
+                                       "run.\nDeferred: nothing.\nNext: nothing."}};
+    model.main(std::vector<ScriptedModel::Turn>(8, turn));
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2));
+    std::size_t runs = 0;
+    const auto say = [&](std::string_view line) {
+        REQUIRE(lol->write(std::string{line} + "\r"));
+        const bool met = lol->wait_for_output("judge: met", 30s, ++runs);
+        INFO(lol->out());
+        REQUIRE(met);
+        std::this_thread::sleep_for(500ms); // the run winds down; /compact wants it idle
+    };
+    say("FIRST-LINE go");
+    say("SECOND-LINE go");
+    say("THIRD-LINE go");
+    REQUIRE(lol->write("/compact\r"));
+    const bool compacted = lol->wait_for_output("compacted", 30s);
+    INFO(lol->out());
+    REQUIRE(compacted);
+    std::this_thread::sleep_for(500ms);
+    say("AFTER-COMPACT go");
+    REQUIRE(lol->write("/exit\r"));
+    REQUIRE(lol->wait(10s).has_value());
+
+    const auto before = (*provider)->requests().size();
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
+    REQUIRE(resumed.has_value());
+    INFO(show(*resumed));
+    bool whole = false;
+    const auto requests = (*provider)->requests();
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& body = requests[i].body;
+        whole = whole || (body.contains("RESUMED go") && body.contains("AFTER-COMPACT go") &&
+                          body.contains("Summary of the session so far"));
+    }
+    CHECK(whole);
 }

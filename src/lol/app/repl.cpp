@@ -142,8 +142,8 @@ public:
 
     ~Handler() override {
         log::info("repl: exit, stopping the run in flight");
+        worker_.request_stop(); // first: a queued line must not start a run while this one stops
         session_.stop_all();
-        worker_.request_stop();
         wake_.notify_all();
     }
 
@@ -222,11 +222,10 @@ public:
 
     // The last queued message exactly as typed, while the agent has not read it yet.
     [[nodiscard]] std::optional<std::string> recall() override {
-        if (!session_.recall()) {
-            return std::nullopt;
-        }
+        // One step under the lock finish_run() takes: the line leaves the queue and typed_
+        // together, or stays for the next run.
         const std::scoped_lock lock(mutex_);
-        if (typed_.empty()) {
+        if (!session_.recall() || typed_.empty()) {
             return std::nullopt;
         }
         auto line = std::move(typed_.back());
@@ -333,12 +332,13 @@ private:
                 std::unique_lock lock(mutex_);
                 // The stop_token overload: a stop requested between the predicate check and the
                 // sleep still wakes it (a bare notify there would be lost).
-                if (!wake_.wait(lock, stop, [&] { return !lines_.empty(); })) {
+                if (!wake_.wait(lock, stop, [&] { return !lines_.empty(); }) ||
+                    stop.stop_requested()) {
                     return;
                 }
                 line = std::move(lines_.front());
                 lines_.pop_front();
-                goal_ = std::string{agent::first_line(line, 80)};
+                goal_ = std::string{agent::first_line(session_.scrubber().scrub(line), 80)};
                 started_ = std::chrono::steady_clock::now();
             }
             show(TitleState{.repo = session_.cwd().filename().string(),
@@ -349,7 +349,8 @@ private:
                             .prs_left = 0,
                             .reason = {}});
             log::info("repl: run starts");
-            const auto outcome = session_.run_line(line);
+            auto outcome = session_.run_line(line);
+            outcome.report = session_.scrubber().scrub(outcome.report);
             log::info("repl: run ended, exit {}", code(outcome.exit));
             out_.end_run();
             const auto state = outcome.exit == Exit::done ? RunState::done : RunState::stopped;
@@ -522,7 +523,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         }
         if (!run.prompt.empty()) {
             // `lol "fix the test"`: the prompt from argv is the first line, as if typed.
-            out.say("❯ " + run.prompt);
+            out.say("❯ " + (*session)->scrubber().scrub(run.prompt));
             handler.submit(ui::classify(run.prompt, {}));
         }
         Session& live = **session;
