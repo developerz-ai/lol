@@ -66,16 +66,17 @@ struct ChildPlan {
 [[noreturn]] void run_child(const ChildPlan& plan) noexcept {
     // The report pipe moves above the stdio targets first: its number may be one of 0-3.
     const int report = ::fcntl(plan.report_fd, F_DUPFD_CLOEXEC, 10);
+    if (report < 0) {
+        // No room above 10 (a tiny RLIMIT_NOFILE): say so through the pipe as it is.
+        const int e = errno;
+        (void)!::write(plan.report_fd, &e, sizeof e);
+        ::_exit(127);
+    }
     const auto fail = [report]() noexcept {
         const int e = errno;
-        if (report >= 0) {
-            (void)!::write(report, &e, sizeof e);
-        }
+        (void)!::write(report, &e, sizeof e);
         ::_exit(127);
     };
-    if (report < 0) {
-        fail();
-    }
     // Own process group: a tree kill is kill(-pgid). Also leaves the parent's job control.
     if (::setpgid(0, 0) != 0) {
         fail();
@@ -132,8 +133,20 @@ struct ChildPlan {
     const unsigned first = plan.cwd_fd >= 0 ? 4U : 3U;
     // The report pipe (CLOEXEC, >= 10 > first) stays open until exec closes it.
     const auto keep = static_cast<unsigned>(report);
-    (void)::syscall(SYS_close_range, first, keep - 1U, 0U);
-    (void)::syscall(SYS_close_range, keep + 1U, ~0U, 0U);
+    if (::syscall(SYS_close_range, first, keep - 1U, 0U) != 0 ||
+        ::syscall(SYS_close_range, keep + 1U, ~0U, 0U) != 0) {
+        // A kernel before 5.9 has no close_range: close one by one up to the descriptor limit.
+        rlimit lim{};
+        if (::getrlimit(RLIMIT_NOFILE, &lim) != 0) {
+            fail();
+        }
+        const auto top = lim.rlim_cur == RLIM_INFINITY ? 1UL << 20U : lim.rlim_cur;
+        for (auto fd = static_cast<rlim_t>(first); fd < top; ++fd) {
+            if (fd != keep) {
+                (void)::close(static_cast<int>(fd));
+            }
+        }
+    }
     ::execve(plan.exe, plan.argv, plan.envp);
     fail();
     ::_exit(127); // not reached: fail() exits, but the compiler cannot see through the lambda

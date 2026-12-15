@@ -14,11 +14,15 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <format>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -273,12 +277,23 @@ TEST_CASE("200 spawns while other threads allocate never hang between fork and e
     // lol is multithreaded: a child that allocates after fork can deadlock on a lock another
     // thread held at that instant (malloc's, ASan's). The child must run only
     // async-signal-safe calls, so this never hangs, however busy the other threads are.
-    std::atomic<bool> stop{false};
-    std::vector<std::jthread> churn;
+    // A watchdog fails the test at the deadline even if a spawn never returns.
+    std::jthread watchdog([](const std::stop_token& done) {
+        std::mutex m;
+        std::condition_variable_any cv;
+        std::unique_lock lock(m);
+        if (!cv.wait_for(lock, done, std::chrono::seconds(90), [] { return false; }) &&
+            !done.stop_requested()) {
+            std::fputs("200 spawns did not finish in 90 s: a child hung between fork and exec\n",
+                       stderr);
+            std::abort();
+        }
+    });
+    std::vector<std::jthread> churn; // destroyed first: stop requested, then joined
     for (int t = 0; t < 4; ++t) {
-        churn.emplace_back([&stop] {
+        churn.emplace_back([](const std::stop_token& stop) {
             std::vector<std::string> keep;
-            while (!stop.load(std::memory_order_relaxed)) {
+            while (!stop.stop_requested()) {
                 keep.emplace_back(std::string(97, 'x'));
                 if (keep.size() > 512) {
                     keep.clear();
@@ -287,15 +302,11 @@ TEST_CASE("200 spawns while other threads allocate never hang between fork and e
         });
     }
     asio::io_context io;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
-    int spawned = 0;
-    for (; spawned < 200 && std::chrono::steady_clock::now() < deadline; ++spawned) {
+    for (int i = 0; i < 200; ++i) {
         auto c = Child::spawn(io.get_executor(), sh("exit 3"));
         REQUIRE(c);
         CHECK(lol::test::run(io, (*c)->wait()) == 3);
     }
-    stop = true;
-    CHECK(spawned == 200);
 }
 
 TEST_CASE("an exec failure is reported with errno, and the child is reaped", "[tools][process]") {
@@ -305,6 +316,29 @@ TEST_CASE("an exec failure is reported with errno, and the child is reaped", "[t
     auto c = Child::spawn(io.get_executor(), SpawnSpec{.argv = {script.string()}, .cwd = "/"});
     REQUIRE_FALSE(c);
     CHECK(c.error().find("Permission denied") != std::string::npos);
+    // The failed child was reaped: this test process has no child left (ctest runs each test
+    // case in its own process).
+    errno = 0;
+    CHECK(::waitpid(-1, nullptr, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+}
+
+TEST_CASE("a child starts with no signal blocked even when the spawning thread blocks one",
+          "[tools][process]") {
+    asio::io_context io;
+    sigset_t usr1;
+    sigset_t old;
+    ::sigemptyset(&usr1);
+    ::sigaddset(&usr1, SIGUSR1);
+    REQUIRE(::pthread_sigmask(SIG_BLOCK, &usr1, &old) == 0);
+    auto c = Child::spawn(
+        io.get_executor(),
+        SpawnSpec{.argv = {"grep", "-q", "^SigBlk:[[:space:]]*0*$", "/proc/self/status"},
+                  .cwd = "/",
+                  .env = child_environment({})});
+    REQUIRE(::pthread_sigmask(SIG_SETMASK, &old, nullptr) == 0);
+    REQUIRE(c);
+    CHECK(lol::test::run(io, (*c)->wait()) == 0);
 }
 
 TEST_CASE("a child inherits no descriptor lol opened without CLOEXEC", "[tools][process]") {
