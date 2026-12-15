@@ -150,11 +150,7 @@ public:
         } else if (type == "response.output_item.added") {
             if (const auto* item = json::object_at(*o, "item");
                 item != nullptr && json::string_at(*item, "type") == "function_call") {
-                std::string item_id{json::string_at(*item, "id")};
-                by_item_.insert_or_assign(item_id, calls_.size());
-                calls_.push_back(
-                    {std::move(item_id), std::string{json::string_at(*item, "call_id")}});
-                out.on_event(ToolCallStart{calls_.back().call_id, json::string_at(*item, "name")});
+                start_call(*item, out);
             }
         } else if (type == "response.function_call_arguments.delta") {
             if (auto* call = find(json::string_at(*o, "item_id"))) {
@@ -247,6 +243,14 @@ private:
         out.on_event(ToolCallEnd{call.call_id});
     }
 
+    Call& start_call(const boost::json::object& item, EventSink& out) {
+        std::string item_id{json::string_at(item, "id")};
+        by_item_.insert_or_assign(item_id, calls_.size());
+        calls_.push_back({std::move(item_id), std::string{json::string_at(item, "call_id")}});
+        out.on_event(ToolCallStart{calls_.back().call_id, json::string_at(item, "name")});
+        return calls_.back();
+    }
+
     Call* find(std::string_view item_id) {
         const auto it = by_item_.find(item_id);
         return it != by_item_.end() ? &calls_.at(it->second) : nullptr;
@@ -276,8 +280,8 @@ private:
                 }
                 auto* call = find(json::string_at(*item, "id"));
                 const auto arguments = json::string_at(*item, "arguments");
-                if (call == nullptr) {
-                    continue;
+                if (call == nullptr) { // never announced: rebuilt from the terminal item
+                    call = &start_call(*item, out);
                 }
                 if (!call->closed) {
                     close_with(*call, arguments, out);

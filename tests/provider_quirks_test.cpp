@@ -307,3 +307,17 @@ TEST_CASE("decision headers must have their own format and never echo a key",
     CHECK(kept[1].value == "6m0s");
     CHECK(kept[2].value == "Wed, 21 Oct 2015 07:28:00 GMT");
 }
+
+TEST_CASE("decision headers: short query credentials are dropped, header names in any case",
+          "[provider][endpoint]") {
+    const Endpoint e{
+        .name = "p", .base_url = "https://example.com/v1?api_key=1234567&tenant=3600", .key = "k"};
+    const auto kept =
+        decision_headers({{"Retry-After", "1234567"},
+                          {"retry-after-ms", "3600"},
+                          {"Anthropic-RateLimit-Tokens-Reset", "2026-12-14T12:30:00Z"}},
+                         e);
+    REQUIRE(kept.size() == 2);
+    CHECK(kept[0].value == "3600");
+    CHECK(kept[1].name == "Anthropic-RateLimit-Tokens-Reset");
+}

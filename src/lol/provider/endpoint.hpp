@@ -52,9 +52,11 @@ struct Endpoint {
 // strings); elsewhere '+' is literal.
 [[nodiscard]] std::string percent_decoded(std::string_view text, bool form = false);
 
-// Everything secret an endpoint carries: its key, a userinfo password, query values named as
-// credentials or 8+ characters long; each also percent-decoded and JSON-escaped.
-[[nodiscard]] std::vector<std::string> secrets_of(const Endpoint& endpoint);
+// Everything secret an endpoint carries: its key, its userinfo, query values named as
+// credentials or (unless `credentials_only`) 4+ characters long; each also percent-decoded and
+// JSON-escaped.
+[[nodiscard]] std::vector<std::string> secrets_of(const Endpoint& endpoint,
+                                                  bool credentials_only = false);
 
 // redact() for each of secrets_of(endpoint).
 [[nodiscard]] std::string redact(std::string text, const Endpoint& endpoint);

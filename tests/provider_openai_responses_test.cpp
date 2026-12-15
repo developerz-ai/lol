@@ -358,3 +358,17 @@ TEST_CASE("responses decoder: terminal output contradicting a closed call fails 
         sink);
     CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
 }
+
+TEST_CASE("responses decoder: a call only in the terminal output is rebuilt",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"tool_start:c:glob",
+                                                 R"(tool_args:c:{"pattern":"*"})",
+                                                 "tool_end:c",
+                                                 "stop:tool_use"});
+}

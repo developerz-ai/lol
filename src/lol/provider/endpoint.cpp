@@ -191,7 +191,11 @@ bool well_formed_decision_value(std::string_view name, std::string_view value) {
     if (iequals(name, "retry-after")) { // "Wed, 21 Oct 2015 07:28:00 GMT"
         return value.ends_with(" GMT") && only("0123456789 :,ADFJMNOSTWabcdeghilnoprstuvyGM");
     }
-    if (name.ends_with("-reset") || name.find("-reset-") != std::string_view::npos) {
+    std::string lowered(name);
+    std::ranges::transform(lowered, lowered.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lowered.ends_with("-reset") || lowered.find("-reset-") != std::string::npos) {
         return only("0123456789.hms") || only("0123456789-:TZ.+");
     }
     return false;
@@ -281,7 +285,7 @@ std::string endpoint_identity(std::string_view base_url) {
     return out;
 }
 
-std::vector<std::string> secrets_of(const Endpoint& endpoint) {
+std::vector<std::string> secrets_of(const Endpoint& endpoint, bool credentials_only) {
     std::vector<std::string> out{};
     const auto add = [&](std::string_view secret) {
         if (!secret.empty()) {
@@ -314,7 +318,8 @@ std::vector<std::string> secrets_of(const Endpoint& endpoint) {
     if (const auto q = url.find('?'); q != std::string_view::npos) {
         each_param(url.substr(q + 1, url.find('#', q) - q - 1),
                    [&](std::string_view name, std::string_view value) {
-                       if (secret_name(percent_decoded(name)) || value.size() >= kRedactFrom) {
+                       if (secret_name(percent_decoded(name)) ||
+                           (!credentials_only && value.size() >= kRedactFrom)) {
                            add(value);
                        }
                    });
@@ -348,14 +353,16 @@ std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
                                           const Endpoint& endpoint) {
     // Values are never rewritten (a "3600" must stay parseable even if a query value is also
     // "3600"). A header is kept only when its value has the format its name promises (a number,
-    // a duration, a date), is not the key, and holds none of the endpoint's long secrets.
+    // a duration, a date), is not a credential, and holds none of the endpoint's long secrets.
     const auto secrets = secrets_of(endpoint);
+    const auto credentials = secrets_of(endpoint, true);
     std::erase_if(headers, [&](const net::Header& h) {
         const bool leaks = std::ranges::any_of(secrets, [&](const std::string& s) {
             return s.size() >= kTokenLike && h.value.find(s) != std::string::npos;
         });
-        // The key itself at any length; a short query value ("3600") may equal a real delay.
-        const bool echoes_key = !endpoint.key.empty() && h.value == endpoint.key;
+        // A credential (the key, userinfo, a credential-named query value) at any length; a
+        // short value under another name ("tenant=3600") may equal a real delay.
+        const bool echoes_key = std::ranges::contains(credentials, h.value);
         return !is_decision_header(h.name) || !well_formed_decision_value(h.name, h.value) ||
                leaks || echoes_key;
     });
