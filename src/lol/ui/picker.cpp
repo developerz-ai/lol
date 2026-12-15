@@ -177,7 +177,7 @@ FormState Picker::key(const Key& key) {
     switch (key.kind) {
     case KeyKind::text:
         if (const auto d = digit(key); numbered_ && query_.empty() && d && *d < items_.size()) {
-            picked_ = *d;
+            picked_ = d;
             return FormState::done;
         }
         append_utf8(query_, key.ch);
@@ -232,8 +232,10 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
         const auto room = width > 4 + num.size() ? width - 4 - num.size() : 1;
         const auto body = text::truncate(items_[idx], room);
         if (i == cursor_) {
-            out.push_back(" " + style.paint(Tone::cyan, "▸") + " " + num +
-                          style.paint(Tone::bold, body));
+            std::string line = " " + style.paint(Tone::cyan, "▸");
+            line += " " + num;
+            line += style.paint(Tone::bold, body);
+            out.push_back(std::move(line));
         } else {
             out.push_back("   " + num + body);
         }
@@ -358,7 +360,8 @@ std::vector<std::string> level_options(std::span<const ModelChoice> choices,
         if (level >= 2 && c.provider != provider) {
             continue;
         }
-        const auto& v = level == 0 ? c.profile : level == 1 ? c.provider : c.model;
+        const std::array<const std::string*, 3> by_level{&c.profile, &c.provider, &c.model};
+        const auto& v = *by_level.at(level);
         if (std::ranges::find(out, v) == out.end()) {
             out.push_back(v);
         }
@@ -382,9 +385,15 @@ run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style) 
             case FormState::open:
                 break;
             case FormState::done:
-                return *picker.picked();
+                if (const auto p = picker.picked()) {
+                    return *p;
+                }
+                return std::unexpected(Error{.code = Code::invalid,
+                                             .message = "the picker finished without a pick",
+                                             .fix = ""});
             case FormState::cancelled:
-                return std::unexpected(Error{Code::cancelled, "nothing picked", ""});
+                return std::unexpected(
+                    Error{.code = Code::cancelled, .message = "nothing picked", .fix = ""});
             }
         }
     }
@@ -395,8 +404,9 @@ std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
                                                    std::span<const ModelChoice> all,
                                                    const Style& style) {
     if (all.empty()) {
-        return std::unexpected(
-            Error{Code::invalid, "no models to pick from", "lol init (add a provider)"});
+        return std::unexpected(Error{.code = Code::invalid,
+                                     .message = "no models to pick from",
+                                     .fix = "lol init (add a provider)"});
     }
     static constexpr std::array<std::string_view, 3> kLevels{"profile", "provider", "model"};
     std::array<std::string, 3> picked;
@@ -413,7 +423,7 @@ std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
         }
         picked.at(level) = options.at(*i);
     }
-    return ModelChoice{picked[0], picked[1], picked[2]};
+    return ModelChoice{.profile = picked[0], .provider = picked[1], .model = picked[2]};
 }
 
 std::expected<std::vector<std::size_t>, Error> run_picks(Screen& screen,
@@ -454,7 +464,8 @@ std::expected<std::vector<std::size_t>, Error> run_picks(Screen& screen,
             case FormState::done:
                 return chosen();
             case FormState::cancelled:
-                return std::unexpected(Error{Code::cancelled, "the picks were cancelled", ""});
+                return std::unexpected(Error{
+                    .code = Code::cancelled, .message = "the picks were cancelled", .fix = ""});
             }
         }
     }

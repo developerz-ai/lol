@@ -5,7 +5,9 @@
 #include <md4c.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <utility>
@@ -38,7 +40,7 @@ struct Cell {
     MD_ALIGN align = MD_ALIGN_DEFAULT;
 };
 
-enum class Leaf {
+enum class Leaf : std::uint8_t {
     none,
     paragraph,
     heading,
@@ -48,7 +50,7 @@ enum class Leaf {
 };
 
 std::string decode_entity(std::string_view e) {
-    static constexpr std::pair<std::string_view, std::string_view> kNamed[] = {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 10> kNamed{{
         {"&amp;", "&"},
         {"&lt;", "<"},
         {"&gt;", ">"},
@@ -59,7 +61,7 @@ std::string decode_entity(std::string_view e) {
         {"&ndash;", "–"},
         {"&hellip;", "…"},
         {"&copy;", "©"},
-    };
+    }};
     for (const auto& [name, value] : kNamed) {
         if (e == name) {
             return std::string{value};
@@ -418,7 +420,7 @@ private:
         return sgr;
     }
 
-    [[nodiscard]] std::string paint(const std::string& sgr, std::string_view s) const {
+    [[nodiscard]] static std::string paint(const std::string& sgr, std::string_view s) {
         if (sgr.empty() || s.empty()) {
             return std::string{s};
         }
@@ -594,8 +596,8 @@ private:
                 if (cell.align == MD_ALIGN_RIGHT) {
                     line += std::string(pad, ' ') + cell.rendered;
                 } else if (cell.align == MD_ALIGN_CENTER) {
-                    line +=
-                        std::string(pad / 2, ' ') + cell.rendered + std::string(pad - pad / 2, ' ');
+                    line += std::string(pad / 2, ' ') + cell.rendered +
+                            std::string(pad - (pad / 2), ' ');
                 } else {
                     line += cell.rendered + std::string(pad, ' ');
                 }

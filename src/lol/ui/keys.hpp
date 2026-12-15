@@ -3,6 +3,7 @@
 #include "lol/ui/error.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <string_view>
 #include <vector>
@@ -11,7 +12,7 @@
 // The prompt's own editing keys belong to isocline.
 namespace lol::ui {
 
-enum class KeyKind {
+enum class KeyKind : std::uint8_t {
     text, // a printable character in `ch`
     enter,
     esc,

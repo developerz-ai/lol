@@ -40,7 +40,7 @@ std::size_t joined_width(const std::vector<Field>& fields) {
     for (const auto& f : fields) {
         w += text::width(f.text);
     }
-    return fields.empty() ? 0 : w + 3 * (fields.size() - 1);
+    return fields.empty() ? 0 : w + (3 * (fields.size() - 1));
 }
 
 // Drops the least important fields until `fields` fit in `room` columns.
@@ -193,7 +193,7 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
     const auto rest = joined_width(fields);
     if (!run.goal.empty() && rest + 3 + kGoalMin <= room) {
         const auto goal = text::truncate(run.goal, room - rest - 3);
-        fields.insert(fields.begin(), Field{style.paint(Tone::bold, goal), 0});
+        fields.insert(fields.begin(), Field{.text = style.paint(Tone::bold, goal), .priority = 0});
     }
     auto line = " " + join(fields, style);
     if (text::width(line) > width) { // one field alone wider than the row: plain cut
@@ -278,7 +278,7 @@ std::string title(const RunView& run) {
 
 void PaceEta::finished(std::chrono::seconds took) {
     const auto s = static_cast<double>(std::max<std::int64_t>(took.count(), 0));
-    ewma_seconds_ = ewma_seconds_ ? kAlpha * s + (1 - kAlpha) * *ewma_seconds_ : s;
+    ewma_seconds_ = ewma_seconds_ ? (kAlpha * s) + ((1 - kAlpha) * *ewma_seconds_) : s;
 }
 
 std::optional<std::chrono::seconds> PaceEta::per_item() const {
@@ -300,7 +300,7 @@ void CostProjection::update(double usd_so_far, double progress) {
         return;
     }
     const auto raw = usd_so_far / std::min(progress, 1.0);
-    smoothed_ = smoothed_ ? kAlpha * raw + (1 - kAlpha) * *smoothed_ : raw;
+    smoothed_ = smoothed_ ? (kAlpha * raw) + ((1 - kAlpha) * *smoothed_) : raw;
 }
 
 } // namespace lol::ui

@@ -10,9 +10,9 @@
 #include <charconv>
 #include <csignal>
 #include <cstdlib>
-#include <cstring>
 #include <format>
 #include <string>
+#include <system_error>
 
 namespace lol::ui {
 
@@ -58,7 +58,9 @@ void on_fatal(int sig, siginfo_t* /*info*/, void* /*context*/) {
         }
     }
     // Blocked until this handler returns, then delivered with the previous disposition.
-    ::raise(sig);
+    if (::raise(sig) != 0) {
+        ::_exit(128 + sig); // could not re-raise: still end the way a fatal signal would
+    }
 }
 
 void on_winch(int /*sig*/) {
@@ -70,7 +72,10 @@ void restore_at_exit() {
 }
 
 Error io_error(std::string_view what) {
-    return Error{Code::io, std::format("{}: {}", what, std::strerror(errno)), ""};
+    return Error{.code = Code::io,
+                 .message = std::format(
+                     "{}: {}", what, std::error_code(errno, std::generic_category()).message()),
+                 .fix = ""};
 }
 
 } // namespace
@@ -100,7 +105,8 @@ std::optional<Size> terminal_size(int fd) noexcept {
 std::expected<RawMode, Error> RawMode::enter(int fd) {
     termios saved{};
     if (::tcgetattr(fd, &saved) != 0) {
-        return std::unexpected(Error{Code::not_tty, "raw mode needs a terminal", ""});
+        return std::unexpected(
+            Error{.code = Code::not_tty, .message = "raw mode needs a terminal", .fix = ""});
     }
     termios raw = saved;
     raw.c_iflag &= ~static_cast<tcflag_t>(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
@@ -127,10 +133,12 @@ RawMode::~RawMode() {
 
 std::expected<TerminalGuard, Error> TerminalGuard::install(int fd) {
     if (g_restore.armed.load()) {
-        return std::unexpected(Error{Code::busy, "a terminal guard is already installed", ""});
+        return std::unexpected(Error{
+            .code = Code::busy, .message = "a terminal guard is already installed", .fix = ""});
     }
     if (::isatty(fd) == 0 || ::tcgetattr(fd, &g_restore.saved) != 0) {
-        return std::unexpected(Error{Code::not_tty, "the terminal guard needs a terminal", ""});
+        return std::unexpected(Error{
+            .code = Code::not_tty, .message = "the terminal guard needs a terminal", .fix = ""});
     }
     g_restore.fd = fd;
 
@@ -191,7 +199,8 @@ std::expected<std::size_t, Error> cursor_row(int in, Sink& out, std::chrono::mil
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
         if (left.count() <= 0) {
-            return std::unexpected(Error{Code::io, "the terminal did not report the cursor", ""});
+            return std::unexpected(Error{
+                .code = Code::io, .message = "the terminal did not report the cursor", .fix = ""});
         }
         pollfd p{.fd = in, .events = POLLIN, .revents = 0};
         const auto ready = ::poll(&p, 1, static_cast<int>(left.count()));
@@ -218,7 +227,8 @@ std::expected<std::size_t, Error> cursor_row(int in, Sink& out, std::chrono::mil
             return row;
         }
     }
-    return std::unexpected(Error{Code::invalid, "unreadable cursor position report", ""});
+    return std::unexpected(
+        Error{.code = Code::invalid, .message = "unreadable cursor position report", .fix = ""});
 }
 
 std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::milliseconds timeout) {
@@ -242,7 +252,8 @@ std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::millisecon
         return std::unexpected(io_error("reading the terminal failed"));
     }
     if (n == 0) {
-        return std::unexpected(Error{Code::io, "the terminal closed its input", ""});
+        return std::unexpected(
+            Error{.code = Code::io, .message = "the terminal closed its input", .fix = ""});
     }
     return decode_keys(std::string_view{buf.data(), static_cast<std::size_t>(n)});
 }

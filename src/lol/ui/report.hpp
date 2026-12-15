@@ -13,11 +13,17 @@
 // The end of every run (10-ui § Done report) and the headless status cadence (§ Headless).
 namespace lol::ui {
 
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct PrOutcome {
     int number = 0;
     std::string state{}; // merged · open · closed
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Report {
     std::string outcome = "done"; // done · stopped: Esc · failed: <why>
     std::chrono::seconds elapsed{};
@@ -30,6 +36,8 @@ struct Report {
     std::vector<std::string> decisions{}; // up-front picks that took their default, other calls
     std::vector<std::string> deferred{};  // what was left and why
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // ```
 // done · 41 min · 1.2M tok (subs 860k) · $6.10 · 2 PRs merged

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <format>
+#include <iterator>
 
 namespace lol::ui {
 
@@ -44,11 +45,11 @@ Screen::~Screen() {
     if (open_) {
         // Best effort by design: a destructor has no caller to tell, and the terminal it would
         // report to is the one that failed. close() before destruction surfaces the error.
-        static_cast<void>(close());
+        [[maybe_unused]] const auto closed = close();
     }
 }
 
-std::expected<void, Error> Screen::emit(std::string bytes) {
+std::expected<void, Error> Screen::emit(const std::string& bytes) {
     return sink_.write(bytes);
 }
 
@@ -97,17 +98,19 @@ void Screen::clamp_rows() {
 std::vector<std::string> Screen::live_rows() const {
     const auto& st = options_.style;
     const auto rule = st.paint(Tone::dim, text::repeat("─", options_.size.cols));
+    std::vector<std::string> in;
+    if (input_active_) {
+        in = input_rows(input_);
+        in.resize(std::max(in.size(), block_rows_));
+    }
     std::vector<std::string> rows;
+    rows.reserve(preview_.size() + 1 + in.size() + 1 + frame_.size());
     for (const auto& p : preview_) {
         rows.push_back(st.paint(Tone::dim, fit_row(p)));
     }
     if (input_active_) {
         rows.push_back(rule);
-        auto in = input_rows(input_);
-        in.resize(std::max(in.size(), block_rows_));
-        for (auto& r : in) {
-            rows.push_back(std::move(r));
-        }
+        std::ranges::move(in, std::back_inserter(rows));
     }
     rows.push_back(rule);
     for (const auto& f : frame_) {

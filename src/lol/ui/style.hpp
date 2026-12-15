@@ -1,12 +1,13 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
 namespace lol::ui {
 
 // The few looks the UI uses. Each maps to one SGR attribute with its own "off" code, so they nest.
-enum class Tone {
+enum class Tone : std::uint8_t {
     dim,
     bold,
     italic,

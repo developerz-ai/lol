@@ -48,15 +48,15 @@ TEST_CASE("ui repl: completion of a missing directory offers nothing", "[ui]") {
 }
 
 TEST_CASE("ui repl: completion for /commands, @model:, @agents and @paths", "[ui]") {
-    lol::test::TempDir dir;
+    const lol::test::TempDir dir;
     test::touch(dir.path(), "src/lol/ui/repl.cpp");
     test::touch(dir.path(), "src/main.cpp");
     test::touch(dir.path(), ".hidden");
     test::touch(dir.path(), "README.md");
-    CompletionSource source{.commands = {"planx", "feature", "model", "fix-ci"},
-                            .agents = {"engine", "src-worker"},
-                            .models = {"moonshotai/kimi-k3", "z-ai/glm-5.4"},
-                            .root = dir.path()};
+    const CompletionSource source{.commands = {"planx", "feature", "model", "fix-ci"},
+                                  .agents = {"engine", "src-worker"},
+                                  .models = {"moonshotai/kimi-k3", "z-ai/glm-5.4"},
+                                  .root = dir.path()};
     using C = std::vector<Completion>;
     CHECK(complete("/f", source) == C{{"/feature ", "/feature", 2}, {"/fix-ci ", "/fix-ci", 2}});
     CHECK(complete("/feature @mo", source).empty() == true);
@@ -110,7 +110,7 @@ private:
 
 TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app; Ctrl-C ×2 quits",
           "[ui][pty][slow]") {
-    lol::test::TempDir dir;
+    const lol::test::TempDir dir;
     const auto history = dir.path() / "history";
     test::PtyChild child{
         24, 100, [&] {
@@ -195,7 +195,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     }
     CHECK(interrupts == 1);
 
-    std::ifstream in{history};
+    const std::ifstream in{history};
     std::stringstream saved;
     saved << in.rdbuf();
     CHECK(saved.str().find("hello") != std::string::npos);

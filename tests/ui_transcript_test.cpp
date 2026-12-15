@@ -21,7 +21,7 @@ namespace {
 
 struct Run {
     test::VtSink sink{30, 100};
-    Screen screen{sink, {.size = {30, 100}, .style = Style{}, .sync = true}};
+    Screen screen{sink, {.size = {.rows = 30, .cols = 100}, .style = Style{}, .sync = true}};
     test::FakeClock clock;
     RunView view;
     std::vector<AgentRow> agents;
@@ -66,15 +66,16 @@ struct Run {
 TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz", "[ui]") {
     Run run;
     REQUIRE(run.screen.open(1));
-    run.view = RunView{.project = "lol",
-                       .goal = "/goal MCP + web search",
-                       .models = {"opus", "glm"},
-                       .prs_planned = 4,
-                       .total = 5,
-                       .stages = {{"plan", StageState::done},
-                                  {"merged", StageState::done},
-                                  {"build", StageState::active, 0, 5},
-                                  {"ship", StageState::ahead}}};
+    run.view =
+        RunView{.project = "lol",
+                .goal = "/goal MCP + web search",
+                .models = {"opus", "glm"},
+                .prs_planned = 4,
+                .total = 5,
+                .stages = {{.name = "plan", .state = StageState::done},
+                           {.name = "merged", .state = StageState::done},
+                           {.name = "build", .state = StageState::active, .done = 0, .total = 5},
+                           {.name = "ship", .state = StageState::ahead}}};
     run.agents = {{.name = "graph-lite", .action = "checking huge page grants"},
                   {.name = "engine", .action = "generating goldens"},
                   {.name = "ci", .action = "sharding ASan"}};
@@ -94,7 +95,7 @@ TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz"
                    Style{})});
     run.say("Engine agent blocked on `traversal.cpp`; it resumes when that compiles");
     run.advance(500ms);
-    CHECK(run.sink.vt.transcript().back().find("sharding ASan") != std::string::npos);
+    CHECK(run.sink.vt().transcript().back().find("sharding ASan") != std::string::npos);
 
     run.agents[2].state = AgentState::done;
     run.agents[2].action = "done: ASan 6 shards, macOS nightly";
@@ -121,7 +122,7 @@ TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz"
     REQUIRE(pulse.has_value());
     PulseSnapshot snap;
     snap.elapsed = 32min;
-    snap.prs = {{12, "merged", ""}};
+    snap.prs = {{.number = 12, .state = "merged", .ci = ""}};
     snap.prs_planned = 4;
     run.print(
         render_pulse(*pulse, snap, {.tokens = 2'400'000, .cost_usd = 3.10}, "21:40", 100, Style{}));
@@ -130,16 +131,16 @@ TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz"
     report.elapsed = 41min;
     report.tokens = 2'400'000;
     report.cost.usd = 6.10;
-    report.prs = {{12, "merged"}, {13, "merged"}};
+    report.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "merged"}};
     report.verified = {"ctest (green)"};
     run.print(render_report(report, 100, Style{}));
     run.advance(200ms);
     REQUIRE(run.screen.bell());
 
-    CHECK(run.sink.vt.title() == "✓ lol · lol · done");
-    CHECK(run.sink.vt.bells() == 1);
+    CHECK(run.sink.vt().title() == "✓ lol · lol · done");
+    CHECK(run.sink.vt().bells() == 1);
     const auto seconds = std::chrono::duration<double>(run.clock.now - run.start).count();
     CHECK(run.painted <= static_cast<int>(seconds * 10) + 1);
     CHECK(run.painted > 0); // unchanged frames are not repainted, so fewer than 10 Hz is right
-    test::check_golden("transcript", test::joined(run.sink.vt.transcript()));
+    test::check_golden("transcript", test::joined(run.sink.vt().transcript()));
 }

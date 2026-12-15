@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <utmp.h>
 
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -41,11 +42,14 @@ public:
             }
             ::close(slave_);
             // Hermetic: the runner's TERM may be unset or `dumb` (line editors then stop
-            // editing), and COLUMNS/LINES would override the pty's size.
+            // editing), and COLUMNS/LINES would override the pty's size. The forked child has
+            // one thread, so the environment calls cannot race.
+            // NOLINTBEGIN(concurrency-mt-unsafe)
             ::setenv("TERM", "xterm-256color", 1);
             ::unsetenv("COLUMNS");
             ::unsetenv("LINES");
             ::unsetenv("NO_COLOR");
+            // NOLINTEND(concurrency-mt-unsafe)
             ::_exit(body()); // _exit: the parent's atexit handlers and buffers are not ours to run
         }
     }
@@ -145,12 +149,12 @@ private:
         if (::poll(&p, 1, static_cast<int>(left.count())) <= 0) {
             return std::chrono::steady_clock::now() < deadline;
         }
-        char buf[4096];
-        const auto n = ::read(master_, buf, sizeof buf);
+        std::array<char, 4096> buf{};
+        const auto n = ::read(master_, buf.data(), buf.size());
         if (n <= 0) {
             return false;
         }
-        output_.append(buf, static_cast<std::size_t>(n));
+        output_.append(buf.data(), static_cast<std::size_t>(n));
         return true;
     }
 

@@ -19,12 +19,18 @@
 // clamp, the schedule and the rendering; the app owns the model call.
 namespace lol::ui {
 
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct PrState {
     int number = 0;
     std::string state{}; // open · merged · closed
     std::string ci{};    // red · green · pending · "" (unknown)
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
+// NOLINTBEGIN(readability-redundant-member-init)
 struct PulseSnapshot {
     std::string goal{};
     std::vector<std::pair<std::string, bool>> done_when{};     // item, met
@@ -37,6 +43,8 @@ struct PulseSnapshot {
     std::vector<std::pair<std::string, std::chrono::seconds>> finished{}; // item, how long it took
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
 // The `{{placeholder}}` values for prompts/pulse.md: goal, done_when, slices, prs, agents, recent,
 // elapsed, pace. Every value is one line of plain text.
 using PromptVars = std::vector<std::pair<std::string, std::string>>;
@@ -45,6 +53,7 @@ using PromptVars = std::vector<std::pair<std::string, std::string>>;
 // What changed since the last pulse is judged on this: done-when, slices, PRs, finished items.
 [[nodiscard]] std::uint64_t fingerprint(const PulseSnapshot& snapshot) noexcept;
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Pulse {
     std::string done{};
     std::string now{};
@@ -53,6 +62,8 @@ struct Pulse {
     std::optional<std::chrono::minutes> range{}; // its ±
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
 // Parses the model's four lines (`done …`, `now …`, `next …`, `ETA ~45 min (±15) · …`). Order and
 // case are free, blank lines and code fences ignored. Missing a line → Code::invalid.
 [[nodiscard]] std::expected<Pulse, Error> parse_pulse(std::string_view reply);
@@ -60,11 +71,14 @@ struct Pulse {
 // Clamps the model's ETA to [0.5×, 2×] of the pace ETA; with no pace there is nothing to clamp to.
 [[nodiscard]] Pulse clamp_eta(Pulse pulse, std::optional<std::chrono::seconds> pace);
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct PulseTotals {
     std::uint64_t tokens = 0;
     std::uint64_t tokens_subs = 0;
     std::optional<double> cost_usd{};
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // ```
 // ── 21:40 · 32 min in ─────────────────────────────

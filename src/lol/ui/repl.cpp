@@ -76,7 +76,7 @@ void add_paths(std::vector<Completion>& out,
     const bool show_hidden = base.starts_with('.');
 
     std::error_code ec;
-    std::filesystem::directory_iterator it{root / std::filesystem::path{dir}, ec};
+    const std::filesystem::directory_iterator it{root / std::filesystem::path{dir}, ec};
     if (ec) {
         return; // nothing to offer for a directory that is not there: not an error to report
     }
@@ -106,17 +106,19 @@ Input classify(std::string_view line, std::span<const std::string> agents) {
     if (body.starts_with('/')) {
         const auto [word, rest] = split_word(body.substr(1));
         if (!word.empty() && std::ranges::all_of(word, command_char)) {
-            return {Input::Kind::command, std::string{word}, std::string{rest}};
+            return {
+                .kind = Input::Kind::command, .name = std::string{word}, .text = std::string{rest}};
         }
     } else if (body.starts_with('!') && body.size() > 1) {
-        return {Input::Kind::shell, {}, std::string{trim(body.substr(1))}};
+        return {.kind = Input::Kind::shell, .name = {}, .text = std::string{trim(body.substr(1))}};
     } else if (body.starts_with('@')) {
         const auto [word, rest] = split_word(body.substr(1));
         if (!rest.empty() && std::ranges::find(agents, word) != agents.end()) {
-            return {Input::Kind::mention, std::string{word}, std::string{rest}};
+            return {
+                .kind = Input::Kind::mention, .name = std::string{word}, .text = std::string{rest}};
         }
     }
-    return {Input::Kind::prompt, {}, std::string{body}};
+    return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{body}};
 }
 
 std::vector<Completion> complete(std::string_view before_cursor, const CompletionSource& source) {
@@ -199,7 +201,8 @@ Repl::Repl(Screen& screen, ReplHandler& handler, ReplOptions options)
 std::expected<std::unique_ptr<Repl>, Error>
 Repl::create(Screen& screen, ReplHandler& handler, ReplOptions options) {
     if (g_repl_live.exchange(true)) {
-        return std::unexpected(Error{Code::busy, "a prompt is already running", ""});
+        return std::unexpected(
+            Error{.code = Code::busy, .message = "a prompt is already running", .fix = ""});
     }
     std::unique_ptr<Repl> repl{new Repl{screen, handler, std::move(options)}};
     ic_set_prompt_marker("❯ ", "  ");

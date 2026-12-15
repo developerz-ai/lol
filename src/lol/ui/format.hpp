@@ -35,6 +35,9 @@ namespace lol::ui::show {
 
 // One log line (10-ui § Log line anatomy): `[<model> <agent> <step> <hh:mm:ss>] <text>`,
 // agent coloured, step magenta, time dim. `step` may be empty.
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct LogLine {
     std::string_view model{};
     std::string_view agent{};
@@ -42,6 +45,8 @@ struct LogLine {
     std::string_view time{};
     std::string_view text{};
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 [[nodiscard]] std::string log_line(const LogLine& line, const Style& style);
 

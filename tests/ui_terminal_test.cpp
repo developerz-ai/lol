@@ -8,6 +8,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
+#include <string_view>
+
 using namespace lol::ui;
 using namespace std::chrono_literals;
 
@@ -19,8 +22,8 @@ struct Pipe {
     int w = -1;
 
     Pipe() {
-        int fds[2];
-        REQUIRE(::pipe(fds) == 0);
+        std::array<int, 2> fds{};
+        REQUIRE(::pipe(fds.data()) == 0);
         r = fds[0];
         w = fds[1];
     }
@@ -70,7 +73,7 @@ bool echo_on(int fd) {
 } // namespace
 
 TEST_CASE("ui terminal: not a terminal is an error", "[ui]") {
-    Pipe p;
+    const Pipe p;
     const auto raw = RawMode::enter(p.r);
     REQUIRE_FALSE(raw.has_value());
     CHECK(raw.error().code == Code::not_tty);
@@ -91,16 +94,16 @@ TEST_CASE("ui terminal: a failed write is reported", "[ui]") {
 }
 
 TEST_CASE("ui terminal: FdSink writes everything", "[ui]") {
-    Pipe p;
+    const Pipe p;
     FdSink sink{p.w};
     REQUIRE(sink.write("hello"));
-    char buf[8] = {};
-    CHECK(::read(p.r, buf, sizeof buf) == 5);
-    CHECK(std::string_view{buf, 5} == "hello");
+    std::array<char, 8> buf{};
+    CHECK(::read(p.r, buf.data(), buf.size()) == 5);
+    CHECK(std::string_view{buf.data(), 5} == "hello");
 }
 
 TEST_CASE("ui terminal: raw mode is undone by its destructor, also after a move", "[ui]") {
-    Pty pty;
+    const Pty pty;
     REQUIRE(echo_on(pty.slave));
     {
         auto raw = RawMode::enter(pty.slave);
@@ -113,7 +116,7 @@ TEST_CASE("ui terminal: raw mode is undone by its destructor, also after a move"
 }
 
 TEST_CASE("ui terminal: one guard at a time, restored on destruction", "[ui]") {
-    Pty pty;
+    const Pty pty;
     {
         auto guard = TerminalGuard::install(pty.slave);
         REQUIRE(guard.has_value());
@@ -121,7 +124,7 @@ TEST_CASE("ui terminal: one guard at a time, restored on destruction", "[ui]") {
         REQUIRE_FALSE(second.has_value());
         CHECK(second.error().code == Code::busy);
         const TerminalGuard moved{std::move(*guard)};
-        ::raise(SIGWINCH);
+        REQUIRE(::raise(SIGWINCH) == 0);
         CHECK(TerminalGuard::take_resize());
         CHECK_FALSE(TerminalGuard::take_resize());
     }
@@ -140,7 +143,9 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
                              if (::write(STDOUT_FILENO, kReady.data(), kReady.size()) < 0) {
                                  return 5;
                              }
-                             ::raise(SIGTERM);
+                             if (::raise(SIGTERM) != 0) {
+                                 return 6;
+                             }
                              return 4; // not reached: SIGTERM's default action ends the process
                          }};
     REQUIRE(child.ok());
@@ -157,7 +162,9 @@ TEST_CASE("ui terminal: exit() restores the terminal too", "[ui][pty]") {
                              if (!guard || !raw) {
                                  return 3;
                              }
-                             std::exit(5); // destructors do not run; the atexit hook does
+                             // Destructors do not run; the atexit hook does. The forked child
+                             // has one thread, so exit() cannot race another.
+                             std::exit(5); // NOLINT(concurrency-mt-unsafe)
                          }};
     REQUIRE(child.ok());
     CHECK(child.wait_exit() == 5);
@@ -182,7 +189,9 @@ TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
     REQUIRE(child.wait_for("\x1b[6n"));
     child.type("x\x1b[7;12R"); // a stray key before the report is skipped
     CHECK(child.wait_exit() == 7);
-    CHECK(terminal_size(child.slave())->cols == 80);
+    const auto size = terminal_size(child.slave());
+    REQUIRE(size.has_value());
+    CHECK(size.value_or(Size{}).cols == 80);
 }
 
 TEST_CASE("ui terminal: read_keys decodes, times out, and reports a closed input", "[ui]") {

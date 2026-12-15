@@ -55,6 +55,7 @@ public:
 
     [[nodiscard]] std::vector<std::string> screen() const {
         std::vector<std::string> out;
+        out.reserve(rows_);
         for (std::size_t r = 0; r < rows_; ++r) {
             out.push_back(row(r));
         }
@@ -298,28 +299,36 @@ private:
     int sync_begins_ = 0;
 };
 
-// A Sink that keeps the bytes and plays them into a Vt; `fail` makes the next write an error.
+// A Sink that keeps the bytes and plays them into a Vt; after fail_writes() every write fails.
 class VtSink final : public Sink {
 public:
-    VtSink(std::size_t rows, std::size_t cols) : vt(rows, cols) {}
+    VtSink(std::size_t rows, std::size_t cols) : vt_(rows, cols) {}
 
     std::expected<void, Error> write(std::string_view bytes) override {
-        if (fail) {
-            return std::unexpected(Error{Code::io, "terminal write failed: gone", ""});
+        if (fail_) {
+            return std::unexpected(
+                Error{.code = Code::io, .message = "terminal write failed: gone", .fix = ""});
         }
-        ++writes;
+        ++writes_;
         bytes_ += bytes;
-        vt.feed(bytes);
+        vt_.feed(bytes);
         return {};
     }
 
     [[nodiscard]] const std::string& bytes() const { return bytes_; }
 
-    Vt vt;
-    bool fail = false;
-    int writes = 0;
+    [[nodiscard]] const Vt& vt() const { return vt_; }
+
+    [[nodiscard]] Vt& vt() { return vt_; } // to play what a shell printed before the screen
+
+    [[nodiscard]] int writes() const { return writes_; }
+
+    void fail_writes() { fail_ = true; }
 
 private:
+    Vt vt_;
+    bool fail_ = false;
+    int writes_ = 0;
     std::string bytes_;
 };
 
@@ -329,16 +338,17 @@ public:
     explicit ScriptedKeys(std::vector<std::vector<Key>> batches) : batches_(std::move(batches)) {}
 
     std::expected<std::vector<Key>, Error> read(std::chrono::milliseconds /*timeout*/) override {
-        ++reads;
+        ++reads_;
         if (next_ >= batches_.size()) {
             return std::vector<Key>{};
         }
         return batches_[next_++];
     }
 
-    int reads = 0;
+    [[nodiscard]] int reads() const { return reads_; }
 
 private:
+    int reads_ = 0;
     std::vector<std::vector<Key>> batches_;
     std::size_t next_ = 0;
 };
@@ -351,11 +361,11 @@ struct FakeClock {
 };
 
 inline Key text_key(char32_t c) {
-    return Key{KeyKind::text, c};
+    return Key{.kind = KeyKind::text, .ch = c};
 }
 
 inline Key key(KeyKind k) {
-    return Key{k, 0};
+    return Key{.kind = k, .ch = 0};
 }
 
 // ESC as `\e`, so coloured goldens stay readable in a diff.
@@ -385,7 +395,8 @@ inline std::string joined(const std::vector<std::string>& lines) {
 inline void check_golden(const std::string& name, const std::string& actual) {
     const auto path =
         std::filesystem::path{LOL_SOURCE_DIR} / "tests" / "ui_golden" / (name + ".txt");
-    const char* update = std::getenv("LOL_UPDATE_GOLDEN");
+    const char* update =
+        std::getenv("LOL_UPDATE_GOLDEN"); // NOLINT(concurrency-mt-unsafe): read-only use
     if (update != nullptr && std::string_view{update} == "1") {
         std::filesystem::create_directories(path.parent_path());
         std::ofstream out{path, std::ios::binary};
@@ -393,7 +404,7 @@ inline void check_golden(const std::string& name, const std::string& actual) {
         REQUIRE(out.good());
         return;
     }
-    std::ifstream in{path, std::ios::binary};
+    const std::ifstream in{path, std::ios::binary};
     INFO("golden " << path << " (LOL_UPDATE_GOLDEN=1 to create or refresh it)");
     REQUIRE(in.good());
     std::stringstream expected;

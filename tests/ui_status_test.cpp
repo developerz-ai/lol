@@ -28,11 +28,11 @@ RunView sample_run() {
     run.tokens_subs = 860'000;
     run.cost.usd = 3.10;
     run.cost.projected_usd = 7.2;
-    run.stages = {{"spec", StageState::done},
-                  {"plan", StageState::done},
-                  {"merged", StageState::done},
-                  {"build", StageState::active, 6, 9},
-                  {"ship", StageState::ahead}};
+    run.stages = {{.name = "spec", .state = StageState::done},
+                  {.name = "plan", .state = StageState::done},
+                  {.name = "merged", .state = StageState::done},
+                  {.name = "build", .state = StageState::active, .done = 6, .total = 9},
+                  {.name = "ship", .state = StageState::ahead}};
     return run;
 }
 
@@ -69,7 +69,7 @@ TEST_CASE("ui status: golden rows at 200/100/60/30 columns, plain and coloured",
 TEST_CASE("ui status: subscription, fuel, pause and compaction", "[ui]") {
     auto run = sample_run();
     run.cost = Cost{.subscription = true, .api_usd = 9.0};
-    run.fuel = PoolFuel{4, 5};
+    run.fuel = PoolFuel{.ready = 4, .total = 5};
     CHECK(flight_map(run, 200, Style{}).ends_with("2.4M tok · sub ≈ $9 API · pool 4/5 ready"));
     CHECK(status_line(run, 200, Style{}).ends_with("2.4M tok (subs 860k) · sub ≈ $9 API"));
 
@@ -127,8 +127,8 @@ TEST_CASE("ui status: projected cost waits for 20 % progress, then smooths", "[u
     CHECK_FALSE(p.projected().has_value());
     p.update(2.0, 0.25); // 8
     REQUIRE(p.projected().has_value());
-    CHECK(*p.projected() == 8.0);
+    CHECK(p.projected().value_or(0) == 8.0);
     p.update(3.0, 0.5); // 6 → 0.3 × 6 + 0.7 × 8 = 7.4
-    CHECK(*p.projected() > 7.39);
-    CHECK(*p.projected() < 7.41);
+    CHECK(p.projected().value_or(0) > 7.39);
+    CHECK(p.projected().value_or(0) < 7.41);
 }

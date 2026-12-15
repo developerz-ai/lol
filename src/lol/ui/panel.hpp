@@ -13,13 +13,16 @@
 // The agent rows under the status line, the full agent table, and tool lines (10-ui § Layout).
 namespace lol::ui {
 
-enum class AgentState {
+enum class AgentState : std::uint8_t {
     working, // ●
     waiting, // ◐ on another agent or a build
     done,    // ✓ stays 30 s, then folds into the status line's token total
     failed,  // ✗ stays until the run ends: a failure is worth seeing
 };
 
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct AgentRow {
     std::string name{};
     AgentState state = AgentState::working;
@@ -35,6 +38,8 @@ struct AgentRow {
     std::uint64_t tokens_cached = 0;
     std::optional<double> cost_usd{};
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 inline constexpr std::size_t kPanelMaxRows = 8;
 inline constexpr std::chrono::seconds kDoneLinger{30};
@@ -60,12 +65,15 @@ inline constexpr std::size_t kQueueMaxRows = 3;
 queued_rows(std::span<const std::string> queued, std::size_t width, const Style& style);
 
 // A tool call that reaches the scrollback: it failed or changed state.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ToolLine {
     bool ok = true;
     std::string name{};    // `edit`, `bash`, `PR`
     std::string summary{}; // `src/x.cpp +12 −3`, `make test (exit 2)`, `#12 merged`
     std::string output{};  // full output, shown only expanded (Ctrl-O)
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // `  ✓ edit src/x.cpp +12 −3` / `  ✗ bash make test (exit 2)`.
 [[nodiscard]] std::string tool_line(const ToolLine& tool, std::size_t width, const Style& style);

@@ -11,17 +11,19 @@ using test::text_key;
 
 namespace {
 
-const std::vector<std::string> kModels = {
-    "openai/gpt-5.2",
-    "moonshotai/kimi-k3",
-    "moonshotai/kimi-k2-thinking",
-    "anthropic/claude-opus-4.5",
-    "z-ai/glm-5.4",
-    "kimik3-lookalike/x",
-};
+std::vector<std::string> models() {
+    return {
+        "openai/gpt-5.2",
+        "moonshotai/kimi-k3",
+        "moonshotai/kimi-k2-thinking",
+        "anthropic/claude-opus-4.5",
+        "z-ai/glm-5.4",
+        "kimik3-lookalike/x",
+    };
+}
 
 Screen::Options opts(std::size_t rows, std::size_t cols) {
-    return {.size = {rows, cols}, .style = Style{}, .sync = false};
+    return {.size = {.rows = rows, .cols = cols}, .style = Style{}, .sync = false};
 }
 
 } // namespace
@@ -31,22 +33,26 @@ TEST_CASE("ui fuzzy: no match and empty queries", "[ui]") {
     CHECK_FALSE(fuzzy_score("kimi zz", "moonshotai/kimi-k3").has_value()); // every term must match
     CHECK_FALSE(fuzzy_score("toolongquery", "short").has_value());
     CHECK(fuzzy_score("", "anything") == 0);
-    CHECK(fuzzy_filter("", kModels, 3) == std::vector<std::size_t>{0, 1, 2});
-    CHECK(fuzzy_filter("qqq", kModels, 3).empty());
+    CHECK(fuzzy_filter("", models(), 3) == std::vector<std::size_t>{0, 1, 2});
+    CHECK(fuzzy_filter("qqq", models(), 3).empty());
 }
 
 TEST_CASE("ui fuzzy: word starts and consecutive runs win", "[ui]") {
     // "kimi k3" finds moonshotai/kimi-k3 first (16 § Fuzzy picker).
-    const auto top = fuzzy_filter("kimi k3", kModels, 3);
+    const auto top = fuzzy_filter("kimi k3", models(), 3);
     REQUIRE_FALSE(top.empty());
-    CHECK(kModels[top[0]] == "moonshotai/kimi-k3");
-    CHECK(kModels[fuzzy_filter("opus", kModels, 1).at(0)] == "anthropic/claude-opus-4.5");
-    CHECK(kModels[fuzzy_filter("GLM", kModels, 1).at(0)] == "z-ai/glm-5.4");
-    CHECK(*fuzzy_score("glm", "z-ai/glm-5.4") > *fuzzy_score("glm", "gxlxm"));
+    CHECK(models()[top[0]] == "moonshotai/kimi-k3");
+    CHECK(models()[fuzzy_filter("opus", models(), 1).at(0)] == "anthropic/claude-opus-4.5");
+    CHECK(models()[fuzzy_filter("GLM", models(), 1).at(0)] == "z-ai/glm-5.4");
+    const auto exact = fuzzy_score("glm", "z-ai/glm-5.4");
+    const auto scattered = fuzzy_score("glm", "gxlxm");
+    REQUIRE(exact.has_value());
+    REQUIRE(scattered.has_value());
+    CHECK(exact.value_or(0) > scattered.value_or(0));
 }
 
 TEST_CASE("ui picker: Esc cancels, Enter on no match does nothing", "[ui]") {
-    Picker p{"/model", kModels};
+    Picker p{"/model", models()};
     for (const char c : std::string_view{"qqq"}) {
         p.key(text_key(static_cast<char32_t>(c)));
     }
@@ -57,7 +63,7 @@ TEST_CASE("ui picker: Esc cancels, Enter on no match does nothing", "[ui]") {
 }
 
 TEST_CASE("ui picker: type to filter, arrows to move, Enter to pick", "[ui]") {
-    Picker p{"/model", kModels};
+    Picker p{"/model", models()};
     for (const char c : std::string_view{"kimi"}) {
         CHECK(p.key(text_key(static_cast<char32_t>(c))) == FormState::open);
     }
@@ -69,8 +75,9 @@ TEST_CASE("ui picker: type to filter, arrows to move, Enter to pick", "[ui]") {
     CHECK(p.query() == "kim");
     p.key(key(KeyKind::down));
     CHECK(p.key(key(KeyKind::enter)) == FormState::done);
-    REQUIRE(p.picked().has_value());
-    CHECK(kModels[*p.picked()].find("kimi") != std::string::npos);
+    const auto picked = p.picked();
+    REQUIRE(picked.has_value());
+    CHECK(models().at(picked.value_or(models().size())).find("kimi") != std::string::npos);
     test::check_golden("picker",
                        test::joined(p.render(60, 8, Style{})) +
                            test::joined(p.render(40, 2, Style{.color = true})));
@@ -86,8 +93,9 @@ TEST_CASE("ui picker: numbered rows pick with a digit", "[ui]") {
 
 TEST_CASE("ui picks: arrows change answers, digits jump rows, Enter accepts", "[ui]") {
     PicksForm form{
-        {{"Pay for a z.ai coding plan to run workers on GLM?", {"no, use the router", "yes"}},
-         {"Pricing page style", {"match the docs site", "bold landing"}}}};
+        {{.question = "Pay for a z.ai coding plan to run workers on GLM?",
+          .options = {"no, use the router", "yes"}},
+         {.question = "Pricing page style", .options = {"match the docs site", "bold landing"}}}};
     test::check_golden("picks",
                        test::joined(form.render(110, 60s, Style{})) +
                            test::joined(form.render(60, std::nullopt, Style{.color = true})));
@@ -108,9 +116,8 @@ TEST_CASE("ui picks: untouched for the timeout means the defaults", "[ui]") {
     test::VtSink sink{10, 80};
     Screen screen{sink, opts(10, 80)};
     REQUIRE(screen.open(1));
-    test::ScriptedKeys keys{{}};
     test::FakeClock clock;
-    PicksForm form{{{"q1", {"a", "b"}}}};
+    PicksForm form{{{.question = "q1", .options = {"a", "b"}}}};
 
     // Each read moves the clock 20 s: three reads and the 60 s are up.
     struct TickingKeys final : KeySource {
@@ -118,7 +125,8 @@ TEST_CASE("ui picks: untouched for the timeout means the defaults", "[ui]") {
 
         explicit TickingKeys(test::FakeClock& c) : clock(c) {}
 
-        std::expected<std::vector<Key>, Error> read(std::chrono::milliseconds) override {
+        std::expected<std::vector<Key>, Error>
+        read(std::chrono::milliseconds /*timeout*/) override {
             clock.advance(20s);
             return std::vector<Key>{};
         }
@@ -127,10 +135,10 @@ TEST_CASE("ui picks: untouched for the timeout means the defaults", "[ui]") {
     const auto chosen = run_picks(screen, ticking, form, Style{}, 60s, [&] { return clock.now; });
     REQUIRE(chosen.has_value());
     CHECK(*chosen == std::vector<std::size_t>{0});
-    CHECK(sink.vt.screen()[1] == " Before I start — 1 pick (defaults in 20 s):");
+    CHECK(sink.vt().screen()[1] == " Before I start — 1 pick (defaults in 20 s):");
 
     test::ScriptedKeys cancel{{{key(KeyKind::ctrl_c)}}};
-    PicksForm again{{{"q1", {"a", "b"}}}};
+    PicksForm again{{{.question = "q1", .options = {"a", "b"}}}};
     const auto r = run_picks(screen, cancel, again, Style{}, 60s, [&] { return clock.now; });
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().code == Code::cancelled);
@@ -140,16 +148,16 @@ TEST_CASE("ui picker: run on a screen with scripted keys", "[ui]") {
     test::VtSink sink{12, 60};
     Screen screen{sink, opts(12, 60)};
     REQUIRE(screen.open(1));
-    Picker picker{"/model", kModels};
+    Picker picker{"/model", models()};
     test::ScriptedKeys keys{
         {{text_key('g'), text_key('l')}, {}, {text_key('m'), key(KeyKind::enter)}}};
     const auto i = run_picker(screen, keys, picker, Style{});
     REQUIRE(i.has_value());
-    CHECK(kModels[*i] == "z-ai/glm-5.4");
-    CHECK(sink.vt.screen()[1] == " /model  ❯ gl"); // the last paint before Enter
+    CHECK(models()[*i] == "z-ai/glm-5.4");
+    CHECK(sink.vt().screen()[1] == " /model  ❯ gl"); // the last paint before Enter
 
-    sink.fail = true;
-    Picker broken{"/model", kModels};
+    sink.fail_writes();
+    Picker broken{"/model", models()};
     test::ScriptedKeys none{{}};
     const auto e = run_picker(screen, none, broken, Style{});
     REQUIRE_FALSE(e.has_value());
@@ -157,10 +165,11 @@ TEST_CASE("ui picker: run on a screen with scripted keys", "[ui]") {
 }
 
 TEST_CASE("ui picker: /model walks profile → provider → model, skipping single options", "[ui]") {
-    const std::vector<ModelChoice> all{{"work", "router", "opus"},
-                                       {"work", "router", "glm"},
-                                       {"home", "openrouter", "kimi"},
-                                       {"home", "zai", "glm"}};
+    const std::vector<ModelChoice> all{
+        {.profile = "work", .provider = "router", .model = "opus"},
+        {.profile = "work", .provider = "router", .model = "glm"},
+        {.profile = "home", .provider = "openrouter", .model = "kimi"},
+        {.profile = "home", .provider = "zai", .model = "glm"}};
     using V = std::vector<std::string>;
     CHECK(level_options(all, 0, "", "") == V{"work", "home"});
     CHECK(level_options(all, 1, "home", "") == V{"openrouter", "zai"});

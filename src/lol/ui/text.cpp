@@ -9,6 +9,8 @@ namespace lol::ui::text {
 namespace {
 
 struct Range {
+    constexpr Range(char32_t first, char32_t last) : lo(first), hi(last) {}
+
     char32_t lo;
     char32_t hi;
 };
@@ -73,7 +75,7 @@ struct Decoded {
 Decoded decode(std::string_view s, std::size_t i) noexcept {
     const auto b0 = static_cast<unsigned char>(s[i]);
     if (b0 < 0x80) {
-        return {b0, 1};
+        return {.cp = b0, .len = 1};
     }
     std::size_t len = 0;
     char32_t cp = 0;
@@ -87,19 +89,19 @@ Decoded decode(std::string_view s, std::size_t i) noexcept {
         len = 4;
         cp = b0 & 0x07U;
     } else {
-        return {0xFFFD, 1};
+        return {.cp = 0xFFFD, .len = 1};
     }
     if (i + len > s.size()) {
-        return {0xFFFD, 1};
+        return {.cp = 0xFFFD, .len = 1};
     }
     for (std::size_t k = 1; k < len; ++k) {
         const auto b = static_cast<unsigned char>(s[i + k]);
         if ((b & 0xC0U) != 0x80U) {
-            return {0xFFFD, 1};
+            return {.cp = 0xFFFD, .len = 1};
         }
         cp = (cp << 6U) | (b & 0x3FU);
     }
-    return {cp, len};
+    return {.cp = cp, .len = len};
 }
 
 // Length of the escape sequence starting at `s[i]` (s[i] == ESC).

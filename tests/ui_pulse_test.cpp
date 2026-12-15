@@ -14,7 +14,8 @@ PulseSnapshot sample() {
     s.goal = "lol v1";
     s.done_when = {{"net merged", true}, {"provider green", false}};
     s.slices = {{"net", "merged"}, {"provider", "in progress"}};
-    s.prs = {{12, "merged", ""}, {13, "open", "green"}};
+    s.prs = {{.number = 12, .state = "merged", .ci = ""},
+             {.number = 13, .state = "open", .ci = "green"}};
     s.prs_planned = 3;
     s.agents = {{"worker:provider", "openai-chat tool-call assembly"}};
     s.recent = {"✓ bash ctest -R provider (4.1 s)"};

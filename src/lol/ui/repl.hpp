@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <memory>
@@ -21,8 +22,11 @@
 namespace lol::ui {
 
 // One submitted line, classified.
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Input {
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         prompt,  // plain text (it may hold `@path` attachments; the agent layer expands them)
         command, // `/name args`: name without the slash
         shell,   // `!cmd`
@@ -35,10 +39,13 @@ struct Input {
     friend bool operator==(const Input&, const Input&) = default;
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
 // `agents`: the live subagents' names, so `@worker:src/net use the pool` is mail and
 // `@src/x.cpp explain` is a prompt with an attachment.
 [[nodiscard]] Input classify(std::string_view line, std::span<const std::string> agents);
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct CompletionSource {
     std::vector<std::string> commands{}; // without the slash: built-in and imported
     std::vector<std::string> agents{};   // live subagents
@@ -46,6 +53,9 @@ struct CompletionSource {
     std::filesystem::path root{};        // `@path` is relative to this
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Completion {
     std::string replacement{}; // replaces the last `delete_before` bytes before the cursor
     std::string display{};     // what the menu shows
@@ -53,6 +63,8 @@ struct Completion {
 
     friend bool operator==(const Completion&, const Completion&) = default;
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 inline constexpr std::size_t kMaxCompletions = 50;
 
@@ -62,7 +74,7 @@ inline constexpr std::size_t kMaxCompletions = 50;
                                                const CompletionSource& source);
 
 // Keys the REPL hands to the app while the user edits.
-enum class ReplKey {
+enum class ReplKey : std::uint8_t {
     expand_tool, // Ctrl-O: the last tool lines, expanded
     agent_table, // Ctrl-T: every agent with tokens in/out/cached, model, cost
     pulse,       // Ctrl-S: a progress pulse now
@@ -89,12 +101,15 @@ public:
     [[nodiscard]] virtual bool busy() const = 0;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ReplOptions {
     std::filesystem::path history{}; // ~/.lol/history; empty = no history file
     long history_max = 1000;
     bool color = true;
     std::chrono::milliseconds quit_window{2000}; // Ctrl-C twice this close quits
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // isocline keeps process-wide state, so there is one Repl at a time (Code::busy otherwise).
 class Repl {
@@ -120,7 +135,7 @@ public:
 
     // The key decision, separate from isocline so it is testable: what `key` (an ASCII code) does
     // with `input` on the prompt at `now`.
-    enum class KeyAction {
+    enum class KeyAction : std::uint8_t {
         pass,    // the editor handles it
         handled, // consumed
         quit,    // end run()

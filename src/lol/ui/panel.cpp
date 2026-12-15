@@ -178,7 +178,7 @@ tool_detail(const ToolLine& tool, std::size_t width, std::size_t max_lines, cons
     const auto half = max_lines / 2;
     std::for_each(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(half), emit);
     out.push_back(indent +
-                  style.paint(Tone::dim, std::format("… {} more lines", all.size() - 2 * half)));
+                  style.paint(Tone::dim, std::format("… {} more lines", all.size() - (2 * half))));
     std::for_each(all.end() - static_cast<std::ptrdiff_t>(half), all.end(), emit);
     return out;
 }

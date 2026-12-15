@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <mutex>
 #include <optional>
@@ -50,6 +51,9 @@ inline constexpr std::size_t kPreviewMaxRows = 6;
 
 class Screen {
 public:
+    // `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+    // leave fields out; clang-tidy calls it redundant.
+    // NOLINTBEGIN(readability-redundant-member-init)
     struct Options {
         Size size{};
         Style style{};
@@ -57,6 +61,8 @@ public:
         bool sync = true;                 // wrap updates in ESC[?2026h … ESC[?2026l
         std::chrono::milliseconds min_frame{100};
     };
+
+    // NOLINTEND(readability-redundant-member-init)
 
     Screen(Sink& sink, Options options);
     Screen(const Screen&) = delete;
@@ -111,7 +117,7 @@ private:
     [[nodiscard]] std::string fit_row(std::string_view row) const;
     void clamp_rows();
 
-    enum class Cursor {
+    enum class Cursor : std::uint8_t {
         keep,       // the editor owns it: put it back where it was, relative to the prompt
         input_home, // the start of the input row (a fresh prompt)
         end,        // after the live area (no editor running)
@@ -120,7 +126,7 @@ private:
     [[nodiscard]] std::expected<void, Error> redraw(std::span<const std::string> committed,
                                                     Cursor cursor);
     [[nodiscard]] std::expected<void, Error> paint_locked();
-    [[nodiscard]] std::expected<void, Error> emit(std::string bytes);
+    [[nodiscard]] std::expected<void, Error> emit(const std::string& bytes);
 
     mutable std::mutex mutex_;
     Sink& sink_;

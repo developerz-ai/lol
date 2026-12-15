@@ -22,7 +22,9 @@ std::string three_digits(double x) {
 std::tm local_tm(std::chrono::system_clock::time_point t) {
     const std::time_t tt = std::chrono::system_clock::to_time_t(t);
     std::tm tm{};
-    localtime_r(&tt, &tm);
+    if (localtime_r(&tt, &tm) == nullptr) {
+        return std::tm{}; // out of range for the calendar: shows as 00:00, never garbage
+    }
     return tm;
 }
 
@@ -108,7 +110,7 @@ std::string ago(std::chrono::seconds d) {
     if (s < 86400) {
         return std::format("{} h ago", s / 3600);
     }
-    if (s < 2 * 86400) {
+    if (s < 172'800) { // under two days
         return "yesterday";
     }
     return std::format("{} days ago", s / 86400);

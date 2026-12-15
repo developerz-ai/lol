@@ -28,7 +28,8 @@ std::string minutes_text(std::chrono::seconds d) {
 }
 
 template <class Range, class Fn>
-std::string joined(const Range& items, std::string_view sep, std::string_view none, Fn&& each) {
+std::string
+joined(const Range& items, std::string_view sep, std::string_view none, const Fn& each) {
     std::string out;
     for (const auto& item : items) {
         if (!out.empty()) {
@@ -209,7 +210,9 @@ std::expected<Pulse, Error> parse_pulse(std::string_view reply) {
     }
     if (!done || !now || !next || !eta) {
         return std::unexpected(
-            Error{Code::invalid, "the pulse reply is missing its done/now/next/ETA lines", ""});
+            Error{.code = Code::invalid,
+                  .message = "the pulse reply is missing its done/now/next/ETA lines",
+                  .fix = ""});
     }
     return p;
 }

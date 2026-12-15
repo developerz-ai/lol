@@ -12,7 +12,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-const auto kNow = std::chrono::steady_clock::time_point{10h};
+constexpr auto kNow = std::chrono::steady_clock::time_point{10h};
 
 std::vector<AgentRow> sample_rows() {
     std::vector<AgentRow> rows(5);

@@ -31,7 +31,7 @@ namespace lol::ui {
 [[nodiscard]] std::vector<std::size_t>
 fuzzy_filter(std::string_view query, std::span<const std::string> items, std::size_t limit);
 
-enum class FormState {
+enum class FormState : std::uint8_t {
     open,
     done,
     cancelled,
@@ -66,11 +66,16 @@ private:
 };
 
 // One question asked before a run starts; options[0] is the recommended default.
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Pick {
     std::string question{};
     std::vector<std::string> options{};
     std::size_t chosen = 0;
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 class PicksForm {
 public:
@@ -97,6 +102,7 @@ private:
 
 // A `/resume` row: `1  12 min ago  /feature backups   stopped: Esc · 2/5 done · PRs 1/3 · 1.2M
 // tok`.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct SessionSummary {
     std::chrono::seconds age{};
     std::string title{};
@@ -109,15 +115,20 @@ struct SessionSummary {
     std::string note{}; // `PR #88 merged`, `plan 2026/12/14/102-pricing-page`
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
 [[nodiscard]] std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions,
                                                    std::size_t width);
 
 // One model a profile can serve; `/model` walks profile → provider → model.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ModelChoice {
     std::string profile{};
     std::string provider{};
     std::string model{};
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // Distinct values at `level` (0 profile, 1 provider, 2 model) among choices matching the picks
 // made at the levels before it, in first-seen order.

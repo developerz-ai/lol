@@ -14,7 +14,7 @@
 // title (18-fleet). Pure: a RunView in, strings out. The app fills the RunView from the run.
 namespace lol::ui {
 
-enum class RunState {
+enum class RunState : std::uint8_t {
     running,
     done,
     blocked, // stopped on something only a human can fix (`needs payment`)
@@ -22,7 +22,7 @@ enum class RunState {
     paused, // out of fuel; resumes by itself
 };
 
-enum class StageState {
+enum class StageState : std::uint8_t {
     ahead,
     active,
     done,
@@ -30,12 +30,17 @@ enum class StageState {
 };
 
 // One flight-map stage: spec · plan · merged · build · ship (small tasks: build · ship).
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Stage {
     std::string name{};
     StageState state = StageState::ahead;
     int done = 0; // progress inside the stage (build: slices), shown as a bar when total > 0
     int total = 0;
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // Fuel left, as the source reports it (02 § Fuel).
 struct PoolFuel {
@@ -51,12 +56,16 @@ struct PercentFuel {
     int percent = 0;
 };
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct PausedFuel {
     std::string resumes_at{}; // "14:05"
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
 using Fuel = std::variant<std::monostate, PoolFuel, CreditFuel, PercentFuel, PausedFuel>;
 
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Cost {
     std::optional<double> usd{};           // so far; unset = unpriced: shown blank, never `$0`
     std::optional<double> projected_usd{}; // at landing; set once the run is ≥ 20 % done
@@ -64,6 +73,9 @@ struct Cost {
     std::optional<double> api_usd{};       // a subscription's list-price equivalent: `≈ $9 API`
 };
 
+// NOLINTEND(readability-redundant-member-init)
+
+// NOLINTBEGIN(readability-redundant-member-init)
 struct RunView {
     std::string project{}; // repo or directory name, for the terminal title
     std::string goal{};
@@ -83,6 +95,8 @@ struct RunView {
     RunState state = RunState::running;
     std::string blocked_reason{}; // RunState::blocked: `needs payment`
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // ` /goal MCP + web search · opus + glm · 28m · ETA ~40m · PRs 1/4 · 2.4M tok · $3.10`, cut to
 // `width` columns: the goal shrinks first, then the least useful fields drop.

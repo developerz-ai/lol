@@ -23,14 +23,14 @@ TEST_CASE("ui report: the done report", "[ui]") {
     r.cost.usd = 6.10;
     r.changed = {"src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)"};
     r.verified = {"cmake --build build && ctest (green)", "lol -p smoke (exit 0)"};
-    r.prs = {{12, "merged"}, {13, "merged"}};
+    r.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "merged"}};
     r.decisions = {"pricing page style: match the docs site (default)"};
     r.deferred = {"Windows console colors: no Windows CI runner yet"};
     std::string out = test::joined(render_report(r, 100, Style{}));
     out += test::joined(render_report(r, 50, Style{.color = true}));
     r.outcome = "stopped: Esc";
     r.cost = Cost{.subscription = true, .api_usd = 9.4};
-    r.prs = {{12, "open"}};
+    r.prs = {{.number = 12, .state = "open"}};
     out += test::joined(render_report(r, 100, Style{}));
     test::check_golden("report", out);
 }
