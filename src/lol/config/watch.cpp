@@ -81,25 +81,58 @@ FileWatcher::watch(const fs::path& dir, const std::string& name, const fs::path&
     return {};
 }
 
+namespace {
+
+// Where a symlink points, resolved against its directory, whether or not the target exists yet;
+// empty when `link` is not a symlink.
+fs::path link_target(const fs::path& link) {
+    std::error_code ec;
+    if (!fs::is_symlink(link, ec)) {
+        return {};
+    }
+    auto target = fs::read_symlink(link, ec);
+    if (ec) {
+        return {};
+    }
+    if (target.is_relative()) {
+        target = link.parent_path() / target;
+    }
+    return fs::weakly_canonical(target, ec);
+}
+
+} // namespace
+
 std::expected<void, Error> FileWatcher::add(const fs::path& file) {
     const auto absolute = file.is_absolute() ? file : fs::absolute(file);
     if (auto watched = watch(absolute.parent_path(), absolute.filename().string(), absolute);
         !watched) {
         return watched;
     }
-    // A symlinked config is edited at its target: watch that directory too.
-    std::error_code ec;
-    if (fs::is_symlink(absolute, ec)) {
-        const auto target = fs::canonical(absolute, ec);
-        if (!ec) {
-            links_[absolute] = target;
-            return watch(target.parent_path(), target.filename().string(), absolute);
-        }
-    }
+    // A symlinked config is edited at its target: watch that directory too. The link is tracked
+    // even when it is a regular file today, so it is followed once it becomes a symlink.
+    refresh_link(absolute, links_[absolute]);
     return {};
 }
 
+void FileWatcher::refresh_link(const fs::path& link, fs::path& target) {
+    const auto now = link_target(link);
+    if (now == target) {
+        return;
+    }
+    if (!target.empty()) {
+        unwatch(target, link);
+    }
+    // A target dir that cannot be watched yet is retried at the link's next change (the link's
+    // own directory watch still reports that).
+    target = !now.empty() && now != link && watch(now.parent_path(), now.filename().string(), link)
+                 ? now
+                 : fs::path{};
+}
+
 void FileWatcher::unwatch(const fs::path& file, const fs::path& report_as) {
+    if (file == report_as) {
+        return; // the primary subscription is never removed
+    }
     for (auto it = dirs_.begin(); it != dirs_.end(); ++it) {
         auto& [wd, dir] = *it;
         const auto name = dir.names.find(file.filename().string());
@@ -120,19 +153,9 @@ void FileWatcher::unwatch(const fs::path& file, const fs::path& report_as) {
 
 void FileWatcher::refresh_links(const Changed& changed) {
     for (auto& [link, target] : links_) {
-        if (!changed.contains(link)) {
-            continue;
+        if (changed.contains(link)) {
+            refresh_link(link, target); // replaced, re-pointed, or no longer a symlink
         }
-        // The link was replaced or re-pointed: follow it to its new target.
-        std::error_code ec;
-        const auto now = fs::canonical(link, ec);
-        if (ec || now == target) {
-            continue;
-        }
-        unwatch(target, link);
-        // A target dir that cannot be watched is retried at the link's next change (its own
-        // directory watch still reports that).
-        target = watch(now.parent_path(), now.filename().string(), link) ? now : fs::path{};
     }
 }
 

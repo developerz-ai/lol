@@ -16,12 +16,15 @@
 #include <format>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace lol::config {
 
 namespace {
 
 constexpr std::size_t kMaxOutput = std::size_t{64} * 1024;
+
+constexpr std::string_view kCommandVar = "LOL_KEY_COMMAND";
 
 // Owns a spawned child and its process group: on scope exit the group is killed and the child
 // reaped, so neither a zombie nor a background helper outlives a failed or finished key command.
@@ -151,7 +154,19 @@ std::expected<std::string, Error> run_shell(std::string_view command,
         }
     }
 
-    std::string script{command};
+    // The command travels in the environment, not argv: /proc/<pid>/cmdline is world-readable,
+    // /proc/<pid>/environ only by its owner. The shell drops the variable before running it.
+    std::string script =
+        "c=$" + std::string{kCommandVar} + "; unset " + std::string{kCommandVar} + "; eval \"$c\"";
+    std::string command_var = std::string{kCommandVar} + "=" + std::string{command};
+    std::vector<char*> envp;
+    for (char** var = environ; *var != nullptr; ++var) {
+        if (!std::string_view{*var}.starts_with(std::string{kCommandVar} + "=")) {
+            envp.push_back(*var);
+        }
+    }
+    envp.push_back(command_var.data());
+    envp.push_back(nullptr);
     std::array<char*, 4> argv{
         const_cast<char*>("sh"), // NOLINT(cppcoreguidelines-pro-type-const-cast)
         const_cast<char*>("-c"), // NOLINT(cppcoreguidelines-pro-type-const-cast)
@@ -159,7 +174,7 @@ std::expected<std::string, Error> run_shell(std::string_view command,
         nullptr};
     pid_t pid = 0;
     if (const int err =
-            ::posix_spawn(&pid, "/bin/sh", actions.get(), attr.get(), argv.data(), environ);
+            ::posix_spawn(&pid, "/bin/sh", actions.get(), attr.get(), argv.data(), envp.data());
         err != 0) {
         return std::unexpected(command_error(std::format("could not start: {}", errno_text(err))));
     }

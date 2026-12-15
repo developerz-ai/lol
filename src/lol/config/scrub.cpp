@@ -323,27 +323,27 @@ std::string ScrubStream::drain(bool final) {
             continue;
         }
         if (mode_ == Mode::key_tail) {
-            // The rest of a key shape that outgrew the hold: drop it, not a byte is shown. Stop at
-            // dashes that may open a PEM header, so that header is still recognised.
+            // The rest of a key shape that outgrew the hold: drop it, not a byte is shown. Only a
+            // real delimiter ends it, or a PEM header ("-----BEGIN "), which must still be seen.
             std::size_t at = 0;
+            bool wait_for_more = false;
             while (at < pending_.size() && is_tail(pending_[at])) {
                 if (pending_[at] == '-') {
-                    const auto dashes = std::string_view{pending_}.substr(at, kPemDashes.size());
-                    if (dashes == kPemDashes) {
+                    const auto rest = std::string_view{pending_}.substr(at, kPemBegin.size());
+                    if (rest == kPemBegin) {
                         break;
                     }
-                    if (at + dashes.size() == pending_.size() &&
-                        dashes.find_first_not_of('-') == std::string_view::npos && !final) {
-                        break; // maybe the start of "-----": wait for more
+                    if (!final && at + rest.size() == pending_.size() &&
+                        kPemBegin.starts_with(rest)) {
+                        wait_for_more = true; // maybe the start of "-----BEGIN "
+                        break;
                     }
                 }
                 ++at;
             }
             pending_.erase(0, at);
-            const bool partial_dashes = pending_.size() < kPemDashes.size() &&
-                                        pending_.find_first_not_of('-') == std::string::npos;
-            if (pending_.empty() || (partial_dashes && !final)) {
-                return out; // still in the tail, or waiting to see whether "-----" follows
+            if (pending_.empty() || wait_for_more) {
+                return out; // still in the tail
             }
             mode_ = Mode::text;
             continue;

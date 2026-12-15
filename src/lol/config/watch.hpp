@@ -65,6 +65,7 @@ private:
 
     // Moves a symlink's target watch when the link changed.
     void refresh_links(const Changed& changed);
+    void refresh_link(const std::filesystem::path& link, std::filesystem::path& target);
     void unwatch(const std::filesystem::path& file, const std::filesystem::path& report_as);
 
     // Polls the fd; true when readable.
@@ -77,7 +78,7 @@ private:
     std::map<int, Dir> dirs_; // watch descriptor → directory and the names watched in it
     std::vector<Dir> lost_;   // directories deleted or moved away, waiting to come back
     std::set<int> ancestors_; // watches that only wake fd() while a directory is lost
-    std::map<std::filesystem::path, std::filesystem::path> links_; // symlink → watched target
+    std::map<std::filesystem::path, std::filesystem::path> links_; // file → watched link target
 };
 
 } // namespace lol::config

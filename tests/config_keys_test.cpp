@@ -12,7 +12,6 @@
 
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -109,8 +108,9 @@ pid_t read_pid(const std::filesystem::path& file) {
     return pid;
 }
 
-// True once `pid` has exited, waiting at most 2 s on its pidfd; a survivor is killed so the test
-// leaves nothing behind either way.
+// True once `pid` has exited, waiting at most 2 s on its pidfd. Nothing is ever signalled: the
+// helpers are finite (`sleep 5`), so a regression leaves no process past a few seconds, and a
+// reused pid is never killed.
 bool exits_soon(pid_t pid) {
     const int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
     if (fd < 0) {
@@ -118,9 +118,6 @@ bool exits_soon(pid_t pid) {
     }
     pollfd exited{.fd = fd, .events = POLLIN, .revents = 0};
     const bool gone = ::poll(&exited, 1, 2000) == 1;
-    if (!gone) {
-        ::kill(pid, SIGKILL);
-    }
     ::close(fd);
     return gone;
 }
@@ -133,14 +130,14 @@ TEST_CASE("keys: a command that hangs times out and its whole group is killed", 
     const auto run = lol::config::shell_runner(std::chrono::milliseconds{300});
     const auto start = std::chrono::steady_clock::now();
     // Keeps stdout open and never writes; a helper in the background keeps it open too.
-    const auto hung = run(std::format("sleep 30 & echo $! > '{}'; sleep 30", pid_file));
+    const auto hung = run(std::format("sleep 5 & echo $! > '{}'; sleep 5", pid_file));
     REQUIRE_FALSE(hung.has_value());
     CHECK_THAT(hung.error().message, ContainsSubstring("did not finish"));
     const auto helper = read_pid(pid_file);
     REQUIRE(helper > 0);
     CHECK(exits_soon(helper));
     // Closes stdout, then hangs.
-    const auto silent = run("exec >/dev/null; sleep 30");
+    const auto silent = run("exec >/dev/null; sleep 5");
     REQUIRE_FALSE(silent.has_value());
     CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{8});
@@ -151,11 +148,22 @@ TEST_CASE("keys: a background helper neither blocks the key nor outlives it", "[
     const auto pid_file = (dir.path() / "helper.pid").string();
     const auto run = lol::config::shell_runner(std::chrono::seconds{10});
     const auto start = std::chrono::steady_clock::now();
-    CHECK(run(std::format("sleep 30 & echo $! > '{}'; echo k-2", pid_file)).value() == "k-2\n");
+    CHECK(run(std::format("sleep 5 & echo $! > '{}'; echo k-2", pid_file)).value() == "k-2\n");
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
     const auto helper = read_pid(pid_file);
     REQUIRE(helper > 0);
     CHECK(exits_soon(helper));
+}
+
+TEST_CASE("keys: the command never appears in a process's argv", "[config][keys]") {
+    const auto run = lol::config::shell_runner();
+    // The shell prints its own argv; the marker is only in the command text.
+    const auto argv = run("tr '\\0' ' ' < /proc/$$/cmdline; : marker-4711");
+    REQUIRE(argv.has_value());
+    CHECK(argv->find("marker-4711") == std::string::npos);
+    CHECK(argv->starts_with("sh -c"));
+    // Nor is it left in the environment of what the command runs.
+    CHECK(run("printenv LOL_KEY_COMMAND || echo unset").value() == "unset\n");
 }
 
 TEST_CASE("keys: a failed command is retried by the next resolve", "[config][keys]") {

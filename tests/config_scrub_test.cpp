@@ -195,6 +195,16 @@ TEST_CASE("scrub: a PEM header right after an overlong key tail is still caught"
     CHECK(out.ends_with("\nz"));
 }
 
+TEST_CASE("scrub: dashes inside an overlong key tail do not end it", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("sk-" + std::string(std::size_t{70} * 1024, 'a') + "1");
+    out += stream.push("-----moresecretXYZ123 end");
+    out += stream.finish();
+    CHECK(out.find("moresecretXYZ123") == std::string::npos);
+    CHECK(out.ends_with(" end"));
+}
+
 TEST_CASE("scrub: a never-closing PEM footer is not retained", "[config][scrub]") {
     const Scrubber scrubber{std::vector<std::string>{}};
     ScrubStream stream{scrubber};

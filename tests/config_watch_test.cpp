@@ -73,23 +73,25 @@ TEST_CASE("watch: writes during the debounce are folded into one report",
     const lol::test::TempDir dir;
     const auto config = dir.path() / "config.toml";
     write(config, "[a]\n");
-    // The debounce (1 s) is 100x the gap between writes, so a writer descheduled for a while
-    // still lands inside one burst.
     auto watcher = FileWatcher::create(1000ms);
     REQUIRE(watcher.has_value());
     REQUIRE(watcher->add(config).has_value());
 
-    // Keeps writing while wait() runs.
+    write(config, "[b]\n");
+    // The second write waits until wait() has drained the first event, i.e. until it is in the
+    // debounce phase: the fd stops being readable only when wait() read it.
     std::jthread writer{[&] {
-        for (int i = 0; i < 5; ++i) {
-            write(config, std::format("[w{}]\n", i));
-            std::this_thread::sleep_for(10ms);
+        pollfd pending{.fd = watcher->fd(), .events = POLLIN, .revents = 0};
+        for (int i = 0; i < 5000 && ::poll(&pending, 1, 0) == 1; ++i) {
+            std::this_thread::sleep_for(1ms);
         }
+        write(config, "[c]\n");
     }};
-    const auto changed = watcher->wait(2000ms);
+    const auto changed = watcher->wait(5000ms);
     writer.join();
     REQUIRE(changed.has_value());
     CHECK(*changed == std::vector<std::filesystem::path>{config});
+    // Without the debounce, the second write would still be waiting here.
     const auto again = watcher->wait(0ms);
     REQUIRE(again.has_value());
     CHECK(again->empty());
@@ -143,6 +145,57 @@ TEST_CASE("watch: a re-pointed symlink is followed to its new target", "[config]
     const auto unrelated = watcher->wait(100ms);
     REQUIRE(unrelated.has_value());
     CHECK(unrelated->empty());
+}
+
+TEST_CASE("watch: a symlink re-pointed at a file not yet created is followed", "[config][watch]") {
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir.path() / "a");
+    std::filesystem::create_directories(dir.path() / "b");
+    const auto old_target = dir.path() / "a" / "config.toml";
+    const auto new_target = dir.path() / "b" / "config.toml"; // does not exist yet
+    const auto link = dir.path() / "config.toml";
+    write(old_target, "[a]\n");
+    std::filesystem::create_symlink(old_target, link);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(link).has_value());
+
+    std::filesystem::create_symlink(new_target, dir.path() / "config.toml.new");
+    std::filesystem::rename(dir.path() / "config.toml.new", link);
+    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+
+    write(new_target, "[b]\n");
+    const auto created = watcher->wait(500ms);
+    REQUIRE(created.has_value());
+    CHECK(*created == std::vector<std::filesystem::path>{link});
+}
+
+TEST_CASE("watch: a symlink replaced by a file and back is still watched", "[config][watch]") {
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir.path() / "a");
+    const auto target = dir.path() / "a" / "config.toml";
+    const auto link = dir.path() / "config.toml";
+    write(target, "[a]\n");
+    std::filesystem::create_symlink(target, link);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(link).has_value());
+
+    std::filesystem::remove(link);
+    write(link, "[plain]\n"); // a regular file now
+    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+
+    std::filesystem::remove(link);
+    std::filesystem::create_symlink(target, link); // a symlink again
+    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+
+    write(target, "[b]\n"); // the target is followed again
+    REQUIRE(watcher->wait(500ms).value() == std::vector<std::filesystem::path>{link});
+    std::filesystem::remove(link);
+    write(link, "[plain2]\n"); // and the link's own path is still watched
+    const auto replaced = watcher->wait(500ms);
+    REQUIRE(replaced.has_value());
+    CHECK(*replaced == std::vector<std::filesystem::path>{link});
 }
 
 TEST_CASE("watch: fd() wakes when a removed directory comes back", "[config][watch]") {
