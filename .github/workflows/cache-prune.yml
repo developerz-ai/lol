@@ -40,7 +40,9 @@ jobs:
             ref="refs/heads/$BRANCH"
           fi
           # By cache id, never by key: a key can name a version on another ref (main's) too.
-          gh cache list -R "$REPO" --ref "$ref" --key ccache- --limit 100 --json id,key,createdAt,ref --jq '
-              map(select(.ref == "'"$ref"'") | . + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))})
+          # jq with the ref bound as data (--arg), never spliced into the program.
+          gh cache list -R "$REPO" --ref "$ref" --key ccache- --limit 100 --json id,key,createdAt,ref |
+            jq -r --arg ref "$ref" '
+              map(select(.ref == $ref) | . + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))})
               | group_by(.lineage)[] | sort_by(.createdAt) | reverse | .[1:][] | .id' |
             while read -r id; do gh cache delete -R "$REPO" "$id"; done

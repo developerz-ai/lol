@@ -1,7 +1,7 @@
 // bin/integrate [<branch>|<PR number>...]: do these branches build and pass together? Catches
 // cross-slice drift (each PR green alone, red merged) before it lands.
 
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
@@ -85,6 +85,20 @@ export async function openPrs(runner: Runner, root: string): Promise<string[]> {
     .map(String);
 }
 
+/**
+ * Deletes build/<preset>/CMakeCache.txt inside `tree` only: a build or preset dir that is a
+ * symlink (to a shared build) is never followed.
+ */
+export function clearCaches(tree: string): void {
+  const build = join(tree, 'build');
+  if (!existsSync(build) || lstatSync(build).isSymbolicLink()) return;
+  for (const entry of readdirSync(build, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue; // a symlink's Dirent is not a directory
+    const cache = join(build, entry.name, 'CMakeCache.txt');
+    if (existsSync(cache) && !lstatSync(cache).isSymbolicLink()) rmSync(cache, { force: true });
+  }
+}
+
 export async function integrate(o: IntegrateOptions): Promise<number> {
   // Per run: a second integration from this checkout never touches this run's logs.
   const rel = join('tmp', 'lol', 'integrate', o.id);
@@ -112,8 +126,10 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
   await main.out(['fetch', '--quiet', 'origin', 'main']);
   await main.out(['worktree', 'add', '--quiet', '-b', branch, tree, 'origin/main']);
   // Its registration (.git/worktrees/<name>): removed by hand only if `worktree remove` fails.
-  const admin = (await new Git(o.run, tree).out(['rev-parse', '--absolute-git-dir'])).trim();
+  // Learned inside the cleanup scope: an interrupt here still removes the worktree.
+  let admin = '';
   try {
+    admin = (await new Git(o.run, tree).out(['rev-parse', '--absolute-git-dir'])).trim();
     const git = new Git(
       (argv, opts = {}) => o.run(argv, { ...opts, env: { ...env, ...opts.env } }),
       tree,
@@ -171,10 +187,7 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
         await git.out(['clean', '-ffdxq', '-e', '/build/']);
         // Its cache variables too (a preset flag the rejected merge set): the next build
         // configures from the restored presets, and ccache keeps the objects.
-        for (const preset of existsSync(join(tree, 'build'))
-          ? readdirSync(join(tree, 'build'))
-          : [])
-          rmSync(join(tree, 'build', preset, 'CMakeCache.txt'), { force: true });
+        clearCaches(tree);
         failed = true;
         continue;
       }

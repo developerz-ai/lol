@@ -167,6 +167,9 @@ interface PrHead {
   readonly head: string;
 }
 
+/** A word for a POSIX shell: pasted, a path with metacharacters stays one argument. */
+export const shq = (word: string): string => `'${word.replaceAll("'", "'\\''")}'`;
+
 /**
  * Output the tooling regenerates (cmake builds, bun install, the scripts' own logs). Anything else
  * untracked or ignored, tmp/notes.txt or a .env, is someone's work.
@@ -303,8 +306,8 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
         fix(
           r,
           local.length > 0
-            ? `${rel} (${size}): a detached HEAD already on origin/main, but it holds files git would lose (${local.slice(0, 3).join(', ')}${local.length > 3 ? ', …' : ''}): move them, then git worktree remove ${rel}`
-            : `${rel} (${size}): a detached HEAD already on origin/main, nothing local: git worktree remove ${rel}`,
+            ? `${rel} (${size}): a detached HEAD already on origin/main, but it holds files git would lose (${local.slice(0, 3).join(', ')}${local.length > 3 ? ', …' : ''}): move them, then git worktree remove ${shq(rel)}`
+            : `${rel} (${size}): a detached HEAD already on origin/main, nothing local: git worktree remove ${shq(rel)}`,
         );
       } else ok(r, `${rel} (${size}) on a detached HEAD with its own commits: in flight`);
       continue;

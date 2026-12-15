@@ -226,6 +226,33 @@ describe('Gh', () => {
     expect(results[1]).toEqual({ thread: 'T', posted: true, resolved: true });
   });
 
+  test('a batch that fails without a response: earlier batches stay confirmed, it is unknown', async () => {
+    let replies = 0;
+    const fake = fakeRunner((_argv, o) => {
+      const doc = JSON.parse(o.input ?? '{}') as {
+        query: string;
+        variables: Record<string, string>;
+      };
+      const prefix = doc.query.includes('addPullRequestReviewThreadReply') ? 'r' : 's';
+      if (prefix === 'r' && ++replies === 2) return { code: 1, stderr: 'HTTP 502: Bad Gateway' };
+      const data = Object.fromEntries(
+        Object.keys(doc.variables)
+          .filter((k) => k.startsWith('t'))
+          .map((k) => [`${prefix}${k.slice(1)}`, {}]),
+      );
+      return { stdout: JSON.stringify({ data }) };
+    });
+    const items = Array.from({ length: 25 }, (_, i) => ({
+      thread: `T${i}`,
+      body: 'b',
+      resolve: true,
+    }));
+    const results = await new Gh(fake.run).replyAll(items, async () => undefined);
+    expect(results.slice(0, 10).every((r) => r.posted && r.resolved)).toBe(true);
+    expect(results[10]?.error).toContain('unknown, the request failed');
+    expect(results[24]?.error).toContain('not sent');
+  });
+
   test('graphql waits out the secondary rate limit, then succeeds', async () => {
     let calls = 0;
     const waits: number[] = [];

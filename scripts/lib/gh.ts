@@ -336,7 +336,19 @@ export class Gh {
     while (queue.length > 0) {
       const chunk = queue.slice(0, size);
       queue = queue.slice(size);
-      const r = await this.graphql(build(chunk), sleep);
+      let r: GraphqlResponse;
+      try {
+        r = await this.graphql(build(chunk), sleep);
+      } catch (error) {
+        // The request failed without a response: GitHub may or may not have applied it. Earlier
+        // batches stay confirmed; this one is unknown (check before a rerun); the rest unsent.
+        const why = error instanceof Error ? error.message : String(error);
+        for (const index of chunk)
+          outcome[index] =
+            `unknown, the request failed (${why}): check the thread before sending again`;
+        for (const index of queue) outcome[index] = `not sent: an earlier request failed (${why})`;
+        return outcome;
+      }
       const errors = errorsByAlias(r);
       const again: number[] = [];
       let limited = false;

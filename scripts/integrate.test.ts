@@ -1,8 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type IntegrateOptions, integrate, openPrs } from './integrate';
+import { clearCaches, type IntegrateOptions, integrate, openPrs } from './integrate';
 import { run } from './lib/exec';
 import { fakeRunner } from './lib/fake-runner';
 
@@ -129,4 +137,22 @@ describe('integrate: green', () => {
     expect(out.join('')).toContain('bin/integrate: green');
     expect(await leftovers()).toBe('1');
   }, 60_000);
+});
+
+test('clearCaches never follows a symlinked build dir out of the worktree', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lol-caches-'));
+  try {
+    const shared = join(dir, 'shared');
+    mkdirSync(shared, { recursive: true });
+    writeFileSync(join(shared, 'CMakeCache.txt'), 'x');
+    const tree = join(dir, 'tree');
+    mkdirSync(join(tree, 'build', 'own'), { recursive: true });
+    writeFileSync(join(tree, 'build', 'own', 'CMakeCache.txt'), 'x');
+    symlinkSync(shared, join(tree, 'build', 'debug'));
+    clearCaches(tree);
+    expect(existsSync(join(tree, 'build', 'own', 'CMakeCache.txt'))).toBe(false);
+    expect(existsSync(join(shared, 'CMakeCache.txt'))).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

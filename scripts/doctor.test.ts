@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { doctor } from './doctor';
+import { doctor, shq } from './doctor';
 import { type Runner, run } from './lib/exec';
 
 // A throwaway repo with an origin: every worktree state doctor tells apart. gh is absent (its
@@ -180,4 +180,8 @@ describe('doctor --prune', () => {
     expect(existsSync(join(repo, '.claude/worktrees/fresh'))).toBe(true);
     expect(existsSync(join(repo, '.claude/worktrees/pushed'))).toBe(true);
   });
+});
+
+test('shq: a pasted path stays one shell word', () => {
+  expect(shq(".claude/worktrees/a b;$(x)'q")).toBe("'.claude/worktrees/a b;$(x)'\\''q'");
 });
