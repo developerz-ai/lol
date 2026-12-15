@@ -8,7 +8,6 @@
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
-#include <iterator>
 #include <optional>
 #include <string>
 #include <thread>
@@ -118,7 +117,10 @@ TEST_CASE("run_command: a background helper left by a successful child is killed
     // Killed, then reaped by init or a subreaper, or a zombie until then.
     const auto gone = [helper] {
         std::ifstream in("/proc/" + std::to_string(helper) + "/stat");
-        const std::string stat{std::istreambuf_iterator<char>(in), {}};
+        // getline, not a stream iterator: reaped between the open and the read, the file answers
+        // ESRCH, which an iterator throws; here the line just stays empty.
+        std::string stat;
+        std::getline(in, stat);
         return stat.empty() || stat.contains(") Z ");
     };
     const auto end = std::chrono::steady_clock::now() + 3s;
