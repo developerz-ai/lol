@@ -403,8 +403,7 @@ TEST_CASE("evidence: a plan path in backticks still finds its status.yml", "[age
     TempDir dir;
     dir.write("docs/plans/2026/12/14/101-x/status.yml", "percent: 10\n");
     auto found = plan_status_in("/feature `docs/plans/2026/12/14/101-x/` please", dir.path());
-    REQUIRE(found);
-    CHECK(found->filename() == "status.yml");
+    CHECK(found.value_or(std::filesystem::path{}).filename() == "status.yml");
 }
 
 TEST_CASE("evidence: a repo with no commit yet lists staged files; PRs of every state",
