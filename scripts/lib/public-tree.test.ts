@@ -25,6 +25,27 @@ describe('scanTree findings', () => {
     expect(rules(`x/var${home}/someone`)).toEqual([]);
   });
 
+  test('reserved domains (RFC 2606/6761) are never private: hostile-looking test fixtures pass', () => {
+    // The incident: a userinfo URL in a security test read as an email, and the test was deleted.
+    expect(rules(`fetch https://user${at}evil.example/x`)).toEqual([]);
+    for (const host of [
+      'a.example',
+      'example.com',
+      'x.example.org',
+      'example.net',
+      'b.test',
+      'c.invalid',
+      'd.localhost',
+    ])
+      expect(rules(`mail ops${at}${host}`)).toEqual([]);
+    expect(rules(`see api.${domain}.ai.example and ci.${domain}.ai.test`)).toEqual([]);
+    // Not reserved: still flagged.
+    expect(rules(`mail ops${at}evil.com`)).toEqual([RULES.email]);
+    expect(rules(`mail ops${at}example.co`)).toEqual([RULES.email]);
+    expect(rules(`see api.${domain}.ai`)).toEqual([RULES.host]);
+    expect(rules(`see api.${domain}.ai.attacker`)).toEqual([RULES.host]);
+  });
+
   test('an agent scratch path is flagged; a plain tmp path is not', () => {
     expect(rules('in /tmp/claude-' + '1001/s/x')).toEqual([RULES.scratch]);
     expect(rules('in /tmp/claude-x/s and /tmp/lol/')).toEqual([]);

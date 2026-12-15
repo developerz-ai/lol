@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STAGES } from './check';
-import { planFor, WORKFLOW } from './ci';
+import { CI_SCRIPT_JOBS, planFor, WORKFLOW } from './ci';
 import { LLVM_MAJOR } from './lib/llvm';
 import { jobIds, parseLegs } from './lib/workflow';
 
@@ -20,13 +20,30 @@ const NOT_LEGS: Record<string, string> = {
   'ccache-prune': 'cache housekeeping, never a verdict',
 };
 
+/** Jobs that grade by running one bin/ script, exactly as `bin/ci <job>` runs it locally. */
+export const SCRIPT_JOBS: Record<string, string> = { 'revert-guard': 'bin/revert-guard' };
+
 /** Pure, so the failing path is testable: the jobs that are neither a leg's job nor allowed. */
 export const unmappedJobs = (ids: readonly string[], legJob: string): string[] =>
-  ids.filter((id) => id !== legJob && !(id in NOT_LEGS));
+  ids.filter((id) => id !== legJob && !(id in NOT_LEGS) && !(id in SCRIPT_JOBS));
 
 describe('every CI job maps to bin/ci or is a named non-grading job', () => {
   test('an unknown job is reported', () => {
     expect(unmappedJobs(['changes', 'build', 'lint'], 'build')).toEqual(['lint']);
+  });
+
+  test('a script job runs exactly its bin/ script, and bin/ci knows it', () => {
+    for (const [job, script] of Object.entries(SCRIPT_JOBS)) {
+      const body =
+        workflow
+          .split(new RegExp(`^ {2}${job}:\\s*$`, 'm'))[1]
+          ?.split(/^ {2}[a-z0-9_-]+:\s*$/m)[0] ?? '';
+      const runs = [...body.matchAll(/^\s+- run: (.*)$/gm)].map((m) => m[1] ?? '');
+      expect(runs.length).toBe(1);
+      expect(runs[0]?.split(' ')[0]).toBe(script);
+      expect(CI_SCRIPT_JOBS[job]).toBe(script);
+    }
+    expect(workflow).toMatch(/needs: \[changes, build, revert-guard\]/);
   });
 
   test('the workflow has no unmapped job', () => {

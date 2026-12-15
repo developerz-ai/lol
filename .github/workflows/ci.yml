@@ -182,11 +182,30 @@ jobs:
               | sort_by(.createdAt) | reverse | .[1:][] | .key' |
             while read -r key; do gh cache delete -R "$REPO" "$key"; done
 
+  # A PR must not delete lines main added after it forked (a stale-base squash once reverted two
+  # merged PRs). Docs too, so it runs whatever the path filter says. Full history for blame.
+  revert-guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # the PR body, for a revert-ok override
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bin/revert-guard ${{ github.event.pull_request.number }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   # The one required check (.dz/maintainer/maintainer.yml pr.required_checks). It always reports,
   # and grades every job in `needs`: a skipped build passes only when detection said docs only.
   check:
     if: always()
-    needs: [changes, build]
+    needs: [changes, build, revert-guard]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -194,9 +213,11 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.build.result }}
           CODE: ${{ needs.changes.outputs.code }}
+          GUARD: ${{ needs.revert-guard.result }}
         run: |
-          echo "changes=$CHANGES build=$BUILD code=$CODE"
+          echo "changes=$CHANGES build=$BUILD code=$CODE revert-guard=$GUARD"
           [[ $CHANGES == success ]] || exit 1
+          [[ $GUARD == success || ($GUARD == skipped && $GITHUB_EVENT_NAME != pull_request) ]] || exit 1
           [[ $BUILD == success ]] && exit 0
           [[ $BUILD == skipped && $CODE == false ]] && exit 0
           exit 1

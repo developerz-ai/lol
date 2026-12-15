@@ -48,13 +48,20 @@ export const PUBLIC_REPOS: ReadonlySet<string> = new Set([
 const homeRe = /(?:^|[^A-Za-z0-9_.-])(\/(?:home|Users)\/[A-Za-z0-9_.-]+)/gm;
 const homeOkRe = /^\/(home|Users)\/(runner|user|app|you|me)$/;
 const scratchRe = /\/tmp\/claude-[0-9]+\//;
-const hostRe = new RegExp(`([a-z0-9-]+\\.)+${domainRe}`, 'gim');
+const hostRe = new RegExp(`([a-z0-9-]+\\.)+${domainRe}(\\.[a-z0-9-]+)*`, 'gim');
 const hostOkRe = new RegExp(`^www\\.${domainRe}$`, 'i');
 const repoRe = new RegExp(`(github\\.com/|^|[^A-Za-z0-9_./-])${orgsRe}/[A-Za-z0-9_.-]+`, 'gim');
 const repoTailRe = new RegExp(`${orgsRe}/[a-z0-9_.-]+$`);
 const emailRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const emailOkRe =
   /(@(example\.(com|org|net)|users\.noreply\.github\.com)|^no-?reply@[a-z0-9.-]+|^git@github\.com)$/;
+/**
+ * Reserved names (RFC 2606, RFC 6761) that can never be anyone's: example, example.com/.org/.net,
+ * *.example, test, invalid, localhost and their subdomains. Security tests need hostile-looking
+ * addresses on them; the scanner must not push anyone to delete such a test.
+ */
+const reservedHostRe = /(^|\.)(example(\.(com|org|net))?|test|invalid|localhost)$/i;
+export const reservedHost = (host: string): boolean => reservedHostRe.test(host.replace(/\.$/, ''));
 const b = 'BEGIN';
 const keyRe = new RegExp(`-----${b} ([A-Z]+ )?PRIVATE KEY-----`);
 const tokenRe =
@@ -97,7 +104,7 @@ function textRules(text: string, words: readonly string[]): string[] {
   }
   if (scratchRe.test(text)) found.push(RULES.scratch);
   for (const m of matches(hostRe, text)) {
-    if (!hostOkRe.test(m[0])) {
+    if (!hostOkRe.test(m[0]) && !reservedHost(m[0])) {
       found.push(RULES.host);
       break;
     }
@@ -109,7 +116,7 @@ function textRules(text: string, words: readonly string[]): string[] {
     }
   }
   for (const m of matches(emailRe, text)) {
-    if (!emailOkRe.test(m[0])) {
+    if (!emailOkRe.test(m[0]) && !reservedHost(m[0].slice(m[0].lastIndexOf('@') + 1))) {
       found.push(RULES.email);
       break;
     }

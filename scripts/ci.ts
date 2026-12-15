@@ -11,7 +11,7 @@ import { type Leg, parseLegs } from './lib/workflow';
 
 export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
   --list           the legs, one per line
-  <leg>            e.g. gcc-14, clang-19, tidy-1
+  <leg>            e.g. gcc-14, clang-19, tidy-1, or a script job: revert-guard [<pr>]
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 
@@ -25,6 +25,11 @@ Exit codes: bin/check's (0 green · 75 refused: a tool or the leg's compiler is 
 red) · 64 no such leg or bad usage`;
 
 export const WORKFLOW = '.github/workflows/ci.yml';
+
+/** CI jobs that are one bin/ script rather than a bin/check leg (ci-parity.test.ts holds them). */
+export const CI_SCRIPT_JOBS: Readonly<Record<string, string>> = {
+  'revert-guard': 'bin/revert-guard',
+};
 
 export interface Plan {
   readonly argv: readonly string[];
@@ -48,10 +53,20 @@ if (import.meta.main) {
     const root = join(import.meta.dir, '..');
     const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8'));
     if (flagBool(args, 'list')) {
-      process.stdout.write(`${legs.map((l) => l.name).join('\n')}\n`);
+      process.stdout.write(
+        `${[...legs.map((l) => l.name), ...Object.keys(CI_SCRIPT_JOBS)].join('\n')}\n`,
+      );
       return EXIT.ok;
     }
     const name = args.positional[0];
+    const script = name === undefined ? undefined : CI_SCRIPT_JOBS[name];
+    if (script !== undefined) {
+      process.stderr.write(`bin/ci: ${name} = ${script}\n`);
+      return Bun.spawn([script, ...args.positional.slice(1)], {
+        cwd: root,
+        stdio: ['inherit', 'inherit', 'inherit'],
+      }).exited;
+    }
     const leg = legs.find((l) => l.name === name);
     if (args.positional.length !== 1 || leg === undefined) {
       throw usage(

@@ -14,6 +14,7 @@ description: "Use before every commit or PR in lol: prove the change with the re
 | gate | `bin/check` | public tree, format, scripts, ASan+UBSan+LSan `-Werror` build and every test, clang-tidy, TSan concurrency tests. CI runs exactly this, split in legs |
 | one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml` |
 | together | `bin/integrate <branches>` | when your PR depends on another open one: merges them on `origin/main` and builds after each merge |
+| before the PR | `bin/revert-guard` | your branch, merged onto origin/main, must not delete lines main added since you forked (a stale checkout copied over a rebase); CI runs it too |
 | after the push | `bin/pr-wait <pr>`, then `bin/pr-resolve <pr>` | waits on GitHub events, not a poll; see below |
 
 The build and test steps queue through `heavy` by themselves on a shared box (`heavy bin/check` is fine too: a nested call does not queue twice).

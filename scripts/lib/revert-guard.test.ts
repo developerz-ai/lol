@@ -1,0 +1,122 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { run } from './exec';
+import { guard, parseBlame, parseRemovals, revertOk } from './revert-guard';
+
+describe('parsers', () => {
+  test('parseRemovals: the old-side ranges per file; pure additions and new files lose nothing', () => {
+    const diff = [
+      'diff --git a/a.txt b/a.txt',
+      '--- a/a.txt',
+      '+++ b/a.txt',
+      '@@ -3 +2,0 @@',
+      '@@ -7,2 +6,3 @@',
+      '@@ -9,0 +11,2 @@',
+      'diff --git a/n.txt b/n.txt',
+      '--- /dev/null',
+      '+++ b/n.txt',
+      '@@ -0,0 +1 @@',
+    ].join('\n');
+    expect([...parseRemovals(diff)]).toEqual([
+      [
+        'a.txt',
+        [
+          [3, 1],
+          [7, 2],
+        ],
+      ],
+    ]);
+  });
+
+  test('parseBlame: commit per final line', () => {
+    const a = 'a'.repeat(40);
+    const b = 'b'.repeat(40);
+    const porcelain = `${a} 1 4 2\nauthor x\n\tline\n${b} 9 5 1\n\tother\n${a} 2 6\n\tthird\n`;
+    expect([...parseBlame(porcelain)]).toEqual([
+      [4, a],
+      [5, b],
+      [6, a],
+    ]);
+  });
+
+  test('revertOk: the reason of a revert-ok line, anywhere in the body', () => {
+    expect(revertOk('Summary\n\nrevert-ok: drops the old banner on purpose\n')).toBe(
+      'drops the old banner on purpose',
+    );
+    expect(revertOk('revert-ok:\n')).toBeUndefined();
+    expect(revertOk('no override here')).toBeUndefined();
+  });
+});
+
+// A repo where main moves on after a branch forks, and branches that revert it or not.
+const scratch = mkdtempSync(join(tmpdir(), 'lol-revert-'));
+const env = {
+  GIT_AUTHOR_NAME: 't',
+  GIT_AUTHOR_EMAIL: 't@example.com',
+  GIT_COMMITTER_NAME: 't',
+  GIT_COMMITTER_EMAIL: 't@example.com',
+};
+const git = async (...args: string[]): Promise<string> => {
+  const r = await run(['git', ...args], { cwd: scratch, env });
+  if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+};
+const write = (file: string, text: string): void => writeFileSync(join(scratch, file), text);
+const commit = async (message: string): Promise<void> => {
+  await git('add', '-A');
+  await git('commit', '-qm', message);
+};
+
+beforeAll(async () => {
+  await git('init', '-q', '-b', 'main');
+  write('a.txt', 'one\ntwo\nthree\n');
+  write('keep.txt', 'k\n');
+  await commit('base');
+  await git('branch', 'fork-point');
+  write('a.txt', 'one\ntwo\nbump action to v5\nthree\n');
+  write('b.txt', 'docs line\n');
+  await commit('ci: bump the pages action');
+  // clean: a branch from the fork that changes something else only.
+  await git('switch', '-q', '-c', 'clean', 'fork-point');
+  write('keep.txt', 'k\nmore\n');
+  await commit('feat: more');
+  // stale: merges main, then copies the fork-time files back over it.
+  await git('switch', '-q', '-c', 'stale', 'fork-point');
+  write('keep.txt', 'k\nmine\n');
+  await commit('feat: mine');
+  await git('merge', '-q', '--no-edit', 'main');
+  write('a.txt', 'one\ntwo\nthree\n');
+  unlinkSync(join(scratch, 'b.txt'));
+  await commit('feat: files from my old checkout');
+  // own: a branch from main's tip that deletes a line it saw: an ordinary change.
+  await git('switch', '-q', '-c', 'own', 'main');
+  write('a.txt', 'one\nthree\n');
+  await commit('refactor: drop two');
+  await git('switch', '-q', 'main');
+}, 60_000);
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+describe('guard', () => {
+  test('a branch that merged main, then restored stale files: each reverted line, with its commit', async () => {
+    const findings = await guard(run, scratch, { main: 'main', head: 'stale' });
+    expect(findings.map((f) => `${f.file}:${f.line} ${f.subject}`)).toEqual([
+      'a.txt:3 ci: bump the pages action',
+      'b.txt:1 ci: bump the pages action',
+    ]);
+  });
+
+  test("a stale branch that leaves main's lines alone, or one deleting what it saw, passes", async () => {
+    expect(await guard(run, scratch, { main: 'main', head: 'clean' })).toEqual([]);
+    expect(await guard(run, scratch, { main: 'main', head: 'own' })).toEqual([]);
+  });
+
+  test('CI form: an explicit merged commit is compared with main', async () => {
+    await git('switch', '-q', '-c', 'merged', 'main');
+    await git('merge', '-q', '--no-edit', 'stale');
+    await git('switch', '-q', 'main');
+    const findings = await guard(run, scratch, { main: 'main', head: 'stale', merged: 'merged' });
+    expect(findings.length).toBe(2);
+  });
+});
