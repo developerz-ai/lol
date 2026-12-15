@@ -570,6 +570,8 @@ TEST_CASE("client: destroying a client never waits for a stalled lookup", "[net]
     asio::io_context ioc;
     auto res = run(ioc, client->request({.url = "http://slow.test:9/"}));
     REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::timeout);
+    CHECK(dns.calls("slow.test") == 1); // the lookup is in the hold, not finished
     // Destroyed on another thread with a bounded wait: if teardown ever joined the held
     // lookup again, the test fails instead of hanging, and the release below unblocks it.
     auto destroyed = std::async(std::launch::async, [&] { client.reset(); });
@@ -589,6 +591,40 @@ TEST_CASE("client: a throwing resolver is Code::resolve, not a crash", "[net][cl
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == Code::resolve);
     CHECK(res.error().message.find("resolver bug") != std::string::npos);
+}
+
+TEST_CASE("client: a lookup that fails to start leaks no permit", "[net][client][dns]") {
+    // Copying this resolver into the lookup thread throws, before any thread starts.
+    struct ThrowOnCopy {
+        ThrowOnCopy() = default;
+
+        ThrowOnCopy(const ThrowOnCopy& /*other*/) { throw std::runtime_error("no copies"); }
+
+        ThrowOnCopy(ThrowOnCopy&&) noexcept = default;
+        ThrowOnCopy& operator=(const ThrowOnCopy&) = delete;
+        ThrowOnCopy& operator=(ThrowOnCopy&&) = delete;
+        ~ThrowOnCopy() = default;
+
+        std::expected<std::vector<std::string>, std::string> operator()(const std::string&,
+                                                                        std::uint16_t) const {
+            return std::vector<std::string>{"127.0.0.1"};
+        }
+    };
+
+    asio::io_context ioc;
+    {
+        HttpsClient broken(ClientOptions{.resolver = ThrowOnCopy{}});
+        for (int i = 0; i < 40; ++i) { // more than the 32 permits
+            auto res = run(ioc, broken.request({.url = std::format("http://h{}.test:9/", i)}));
+            REQUIRE_FALSE(res.has_value());
+            CHECK(res.error().code == Code::resolve);
+        }
+    }
+    const FakeServer server([](const Received&) { return ok(); });
+    FakeResolver dns({{"fine.test", "127.0.0.1"}});
+    HttpsClient client(ClientOptions{.resolver = dns.resolver()});
+    auto res = run(ioc, client.request({.url = server.url("/", "fine.test")}));
+    REQUIRE(res.has_value());
 }
 
 TEST_CASE("client: an io_context torn down mid-lookup doesn't strand the host",

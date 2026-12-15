@@ -51,7 +51,6 @@
 #include <map>
 #include <mutex>
 #include <ranges>
-#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -733,15 +732,14 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                 const std::scoped_lock answered(lookup->mutex);
                 lookup->result = std::move(answer);
             }).detach();
-        } catch (const std::system_error& e) {
-            lookup_threads().fetch_sub(1); // the thread that would have returned it never ran
+        } catch (...) {                    // copying the resolver or starting the thread failed
+            lookup_threads().fetch_sub(1); // no thread took the permit
             {
                 const std::scoped_lock lock(dns->mutex);
                 dns->running.erase(key);
             }
             co_return std::unexpected(
-                make_error(Code::resolve,
-                           std::format("cannot start a DNS lookup for '{}': {}", host, e.what())));
+                make_error(Code::resolve, std::format("cannot start a DNS lookup for '{}'", host)));
         }
     }
     co_return co_await await_lookup(lookup, host, options.connect_timeout);
