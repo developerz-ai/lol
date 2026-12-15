@@ -82,7 +82,7 @@ TEST_CASE("e2e: lol -p with no provider says how to set one up and exits 2", "[e
     const auto exit = child->wait(std::chrono::seconds{30});
     REQUIRE(exit.has_value());
     INFO(child->err());
-    CHECK(exit.value().code == 2);
+    CHECK(exit.value_or(Exit{}).code == 2); // Exit{} is -1: fails when missing
     CHECK(child->err().contains("lol init"));
 }
 
