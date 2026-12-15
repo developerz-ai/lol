@@ -170,3 +170,24 @@ TEST_CASE("responses decoder: an empty arguments-done waits for the finished ite
     CHECK(sink.lines == std::vector<std::string>{
                             "tool_start:c:glob", R"(tool_args:c:{"pattern":"*"})", "tool_end:c"});
 }
+
+TEST_CASE("responses decoder: the final arguments complete a partial delta",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"pattern\":\"*\"}"})",
+        sink);
+    CHECK(sink.lines ==
+          std::vector<std::string>{
+              "tool_start:c:glob", "tool_args:c:{", R"(tool_args:c:"pattern":"*"})", "tool_end:c"});
+}

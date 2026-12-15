@@ -159,7 +159,7 @@ public:
         } else if (type == "response.function_call_arguments.delta") {
             if (auto* call = find(json::string_at(*o, "item_id"))) {
                 const auto delta = json::string_at(*o, "delta");
-                call->saw_args = call->saw_args || !delta.empty();
+                call->streamed += delta;
                 out.on_event(ToolCallArgsDelta{call->call_id, delta});
             }
         } else if (type == "response.function_call_arguments.done") {
@@ -167,7 +167,7 @@ public:
             // finish() closes the call otherwise.
             if (auto* call = find(json::string_at(*o, "item_id"));
                 call != nullptr && !call->closed &&
-                (call->saw_args || !json::string_at(*o, "arguments").empty())) {
+                (!call->streamed.empty() || !json::string_at(*o, "arguments").empty())) {
                 close_with(*call, json::string_at(*o, "arguments"), out);
             }
         } else if (type == "response.output_item.done") {
@@ -206,15 +206,18 @@ private:
     struct Call {
         std::string item_id{};
         std::string call_id{};
-        bool saw_args = false;
+        std::string streamed{}; // the argument deltas so far
         bool closed = false;
     };
 
-    // Ends a call; `arguments` is the full JSON, sent only when no delta carried any.
+    // Ends a call. `arguments`, the final JSON, is authoritative: what the deltas have not
+    // sent yet is sent now. A final value that contradicts the deltas cannot be taken back;
+    // the assembler then rejects the arguments as invalid JSON.
     static void close_with(Call& call, std::string_view arguments, EventSink& out) {
-        if (!call.saw_args && !arguments.empty()) {
-            out.on_event(ToolCallArgsDelta{call.call_id, arguments});
+        if (arguments.size() > call.streamed.size() && arguments.starts_with(call.streamed)) {
+            out.on_event(ToolCallArgsDelta{call.call_id, arguments.substr(call.streamed.size())});
         }
+        call.streamed.clear();
         call.closed = true;
         out.on_event(ToolCallEnd{call.call_id});
     }

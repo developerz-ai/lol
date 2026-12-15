@@ -3,6 +3,7 @@
 #include <openssl/evp.h>
 
 #include <boost/asio/ip/address.hpp>
+#include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <boost/json/string_view.hpp>
 
@@ -130,6 +131,9 @@ bool is_decision_header(std::string_view name) {
                                [&](std::string_view known) { return iequals(name, known); });
 }
 
+// A query value this long is treated as a credential whatever its parameter is called.
+constexpr std::size_t kTokenLike = 8;
+
 // Calls `f(name, value)` for each "name=value" of a query (without the leading '?').
 template <typename F>
 void each_param(std::string_view query, F&& f) {
@@ -185,12 +189,22 @@ std::string endpoint_identity(std::string_view base_url) {
     std::string out{scheme};
     out += authority;
     out += path;
-    // The query may hold anything (a tenant or a credential under any name): only a SHA-256 of
-    // it is kept, which tells two queries apart without storing either.
-    if (!query.empty()) {
+    // Only a SHA-256 of the query's non-secret part is kept: it tells tenants apart without
+    // storing them. A credential (named as one, or 8+ characters) adds its name, never its value,
+    // so even a short token cannot be guessed back from the digest.
+    std::string hashed{};
+    each_param(query, [&](std::string_view name, std::string_view value) {
+        hashed += name;
+        if (!secret_name(percent_decoded(name)) && value.size() < kTokenLike) {
+            hashed += '=';
+            hashed += value;
+        }
+        hashed += '&';
+    });
+    if (!hashed.empty()) {
         std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
         unsigned size = 0;
-        if (EVP_Digest(query.data(), query.size(), digest.data(), &size, EVP_sha256(), nullptr) !=
+        if (EVP_Digest(hashed.data(), hashed.size(), digest.data(), &size, EVP_sha256(), nullptr) !=
             1) {
             return out + "?#unhashable"; // never the raw query
         }
@@ -227,7 +241,6 @@ std::vector<std::string> secrets_of(const Endpoint& endpoint) {
     }
     // A query value is secret when its name says so, whatever its length, or when it is long
     // enough to be a token under any other name ("client_secret", "code", …).
-    constexpr std::size_t kTokenLike = 8;
     if (const auto q = url.find('?'); q != std::string_view::npos) {
         each_param(url.substr(q + 1, url.find('#', q) - q - 1),
                    [&](std::string_view name, std::string_view value) {
@@ -249,6 +262,12 @@ std::vector<std::string> secrets_of(const Endpoint& endpoint) {
 }
 
 std::string redact(std::string text, const Endpoint& endpoint) {
+    // JSON may spell a secret with escapes ("\u0041"): a body that parses is re-serialized,
+    // which writes plain characters, before the literal match.
+    boost::system::error_code ec{};
+    if (const auto parsed = boost::json::parse(text, ec); !ec) {
+        text = boost::json::serialize(parsed);
+    }
     for (const auto& secret : secrets_of(endpoint)) {
         text = redact(std::move(text), secret);
     }

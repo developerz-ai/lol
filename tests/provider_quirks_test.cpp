@@ -179,6 +179,10 @@ TEST_CASE("endpoint: API paths keep the base query; cache identities drop creden
         CAPTURE(url);
         CHECK(endpoint_identity(url).find("abc123") == std::string::npos);
     }
+    // A credential's value is not even hashed: two tokens give the same identity, so the digest
+    // cannot be brute-forced back to a short token.
+    CHECK(endpoint_identity("https://x.example.test/v1?tenant=a&token=1234") ==
+          endpoint_identity("https://x.example.test/v1?tenant=a&token=9876"));
 }
 
 TEST_CASE("redaction: every secret an endpoint carries, short keys as whole tokens",
@@ -200,6 +204,8 @@ TEST_CASE("redaction: every secret an endpoint carries, short keys as whole toke
           "token [redacted] and [redacted], secret [redacted]");
     CHECK(redact(R"({"error":"bad key k\\ey\"0123456"})", encoded) ==
           R"({"error":"bad key [redacted]"})");
+    // Unicode escapes in a JSON body are decoded before matching.
+    CHECK(redact(R"({"error":"key short7k"})", e) == R"({"error":"key [redacted]"})");
     // Linear in the number of matches.
     std::string many{};
     for (int i = 0; i < 20000; ++i) {
