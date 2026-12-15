@@ -7,7 +7,9 @@
 #include "lol/provider/json_util.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -148,8 +150,10 @@ public:
         } else if (type == "response.output_item.added") {
             if (const auto* item = json::object_at(*o, "item");
                 item != nullptr && json::string_at(*item, "type") == "function_call") {
-                calls_.push_back({std::string{json::string_at(*item, "id")},
-                                  std::string{json::string_at(*item, "call_id")}});
+                std::string item_id{json::string_at(*item, "id")};
+                by_item_.insert_or_assign(item_id, calls_.size());
+                calls_.push_back(
+                    {std::move(item_id), std::string{json::string_at(*item, "call_id")}});
                 out.on_event(ToolCallStart{calls_.back().call_id, json::string_at(*item, "name")});
             }
         } else if (type == "response.function_call_arguments.delta") {
@@ -159,8 +163,11 @@ public:
                 out.on_event(ToolCallArgsDelta{call->call_id, delta});
             }
         } else if (type == "response.function_call_arguments.done") {
+            // With no arguments anywhere yet, wait: output_item.done may still carry them, and
+            // finish() closes the call otherwise.
             if (auto* call = find(json::string_at(*o, "item_id"));
-                call != nullptr && !call->closed) {
+                call != nullptr && !call->closed &&
+                (call->saw_args || !json::string_at(*o, "arguments").empty())) {
                 close_with(*call, json::string_at(*o, "arguments"), out);
             }
         } else if (type == "response.output_item.done") {
@@ -213,9 +220,17 @@ private:
     }
 
     Call* find(std::string_view item_id) {
-        const auto it = std::ranges::find(calls_, item_id, &Call::item_id);
-        return it != calls_.end() ? &*it : nullptr;
+        const auto it = by_item_.find(item_id);
+        return it != by_item_.end() ? &calls_.at(it->second) : nullptr;
     }
+
+    struct IdHash {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
 
     void complete(const boost::json::object& o, bool incomplete, EventSink& out) {
         finish(out);
@@ -239,7 +254,8 @@ private:
         out.on_event(Stop{stop});
     }
 
-    std::vector<Call> calls_{};
+    std::vector<Call> calls_{}; // in order, for finish()
+    std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_item_{};
     bool refused_ = false;
 };
 

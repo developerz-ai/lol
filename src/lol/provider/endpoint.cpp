@@ -1,10 +1,16 @@
 #include "lol/provider/endpoint.hpp"
 
+#include <openssl/evp.h>
+
 #include <boost/asio/ip/address.hpp>
+#include <boost/json/serialize.hpp>
+#include <boost/json/string_view.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
+#include <format>
 #include <utility>
 
 namespace lol::provider {
@@ -95,6 +101,35 @@ bool secret_name(std::string_view name) {
     return std::ranges::any_of(kSecret, [&](std::string_view s) { return iequals(name, s); });
 }
 
+// The response headers fuel.cpp reads (retry_after, rate-limit windows), by exact name.
+constexpr std::array<std::string_view, 20> kDecisionHeaders{
+    "retry-after",
+    "retry-after-ms",
+    "anthropic-ratelimit-requests-limit",
+    "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-requests-reset",
+    "anthropic-ratelimit-tokens-limit",
+    "anthropic-ratelimit-tokens-remaining",
+    "anthropic-ratelimit-tokens-reset",
+    "anthropic-ratelimit-input-tokens-limit",
+    "anthropic-ratelimit-input-tokens-remaining",
+    "anthropic-ratelimit-input-tokens-reset",
+    "anthropic-ratelimit-output-tokens-limit",
+    "anthropic-ratelimit-output-tokens-remaining",
+    "anthropic-ratelimit-output-tokens-reset",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-tokens",
+};
+
+bool is_decision_header(std::string_view name) {
+    return std::ranges::any_of(kDecisionHeaders,
+                               [&](std::string_view known) { return iequals(name, known); });
+}
+
 // Calls `f(name, value)` for each "name=value" of a query (without the leading '?').
 template <typename F>
 void each_param(std::string_view query, F&& f) {
@@ -109,6 +144,24 @@ void each_param(std::string_view query, F&& f) {
 }
 
 } // namespace
+
+// Percent-decoding ("%2B" → "+"); a malformed escape is kept as written.
+std::string percent_decoded(std::string_view s) {
+    std::string out{};
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        unsigned value = 0;
+        if (s[i] == '%' && i + 2 < s.size() &&
+            std::from_chars(s.data() + i + 1, s.data() + i + 3, value, 16).ptr ==
+                s.data() + i + 3) {
+            out += static_cast<char>(value);
+            i += 2;
+        } else {
+            out += s[i] == '+' ? ' ' : s[i];
+        }
+    }
+    return out;
+}
 
 std::string endpoint_identity(std::string_view base_url) {
     base_url = base_url.substr(0, base_url.find('#'));
@@ -132,24 +185,35 @@ std::string endpoint_identity(std::string_view base_url) {
     std::string out{scheme};
     out += authority;
     out += path;
-    // Non-secret parameters (a tenant, an API version) tell two endpoints apart; a credential's
-    // value never appears.
-    char sep = '?';
-    each_param(query, [&](std::string_view name, std::string_view value) {
-        out += sep;
-        out += name;
-        out += '=';
-        out += secret_name(name) ? std::string_view{"*"} : value;
-        sep = '&';
-    });
+    // The query may hold anything (a tenant or a credential under any name): only a SHA-256 of
+    // it is kept, which tells two queries apart without storing either.
+    if (!query.empty()) {
+        std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+        unsigned size = 0;
+        if (EVP_Digest(query.data(), query.size(), digest.data(), &size, EVP_sha256(), nullptr) !=
+            1) {
+            return out + "?#unhashable"; // never the raw query
+        }
+        constexpr std::size_t kKept = 8; // 64 bits: enough to tell one user's endpoints apart
+        out += "?#";
+        for (std::size_t i = 0; i < std::min<std::size_t>(kKept, size); ++i) {
+            out += std::format("{:02x}", digest.at(i));
+        }
+    }
     return out;
 }
 
 std::vector<std::string> secrets_of(const Endpoint& endpoint) {
     std::vector<std::string> out{};
-    if (!endpoint.key.empty()) {
-        out.push_back(endpoint.key);
-    }
+    const auto add = [&](std::string_view secret) {
+        if (!secret.empty()) {
+            out.emplace_back(secret);
+            if (auto decoded = percent_decoded(secret); decoded != secret) {
+                out.push_back(std::move(decoded));
+            }
+        }
+    };
+    add(endpoint.key);
     std::string_view url = endpoint.base_url;
     if (const auto scheme = url.find("://"); scheme != std::string_view::npos) {
         const auto authority =
@@ -157,17 +221,29 @@ std::vector<std::string> secrets_of(const Endpoint& endpoint) {
         if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
             const auto userinfo = authority.substr(0, at);
             if (const auto colon = userinfo.find(':'); colon != std::string_view::npos) {
-                out.emplace_back(userinfo.substr(colon + 1));
+                add(userinfo.substr(colon + 1));
             }
         }
     }
+    // A query value is secret when its name says so, whatever its length, or when it is long
+    // enough to be a token under any other name ("client_secret", "code", …).
+    constexpr std::size_t kTokenLike = 8;
     if (const auto q = url.find('?'); q != std::string_view::npos) {
         each_param(url.substr(q + 1, url.find('#', q) - q - 1),
                    [&](std::string_view name, std::string_view value) {
-                       if (secret_name(name) && !value.empty()) {
-                           out.emplace_back(value);
+                       if (secret_name(percent_decoded(name)) || value.size() >= kTokenLike) {
+                           add(value);
                        }
                    });
+    }
+    // The JSON-escaped spelling too: an error body may quote the secret inside a JSON string.
+    const auto plain = out.size();
+    for (std::size_t i = 0; i < plain; ++i) {
+        auto quoted = boost::json::serialize(boost::json::string_view{out[i]});
+        auto escaped = quoted.substr(1, quoted.size() - 2);
+        if (escaped != out[i]) {
+            out.push_back(std::move(escaped));
+        }
     }
     return out;
 }
@@ -181,13 +257,7 @@ std::string redact(std::string text, const Endpoint& endpoint) {
 
 std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
                                           const Endpoint& endpoint) {
-    std::erase_if(headers, [](const net::Header& h) {
-        std::string name(h.name);
-        std::ranges::transform(
-            name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return name != "retry-after" && name != "retry-after-ms" &&
-               !name.starts_with("x-ratelimit-") && !name.starts_with("anthropic-ratelimit-");
-    });
+    std::erase_if(headers, [](const net::Header& h) { return !is_decision_header(h.name); });
     for (auto& h : headers) {
         h.value = redact(std::move(h.value), endpoint);
     }

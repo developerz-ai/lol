@@ -63,21 +63,28 @@ std::string redact(std::string text, std::string_view secret) {
     const auto word = [](char c) {
         return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
     };
-    if (secret.empty()) {
+    if (secret.empty() || text.find(secret) == std::string::npos) {
         return text;
     }
+    // One pass into a new buffer: linear however often the secret repeats.
+    std::string out{};
+    out.reserve(text.size());
+    std::size_t done = 0;
     for (auto at = text.find(secret); at != std::string::npos;) {
         const auto end = at + secret.size();
         const bool alone =
             (at == 0 || !word(text[at - 1])) && (end == text.size() || !word(text[end]));
         if (secret.size() >= kLong || alone) {
-            text.replace(at, secret.size(), kMark);
-            at = text.find(secret, at + kMark.size());
+            out.append(text, done, at - done);
+            out += kMark;
+            done = end;
+            at = text.find(secret, end);
         } else {
             at = text.find(secret, at + 1);
         }
     }
-    return text;
+    out.append(text, done);
+    return out;
 }
 
 std::string describe(const Error& error) {

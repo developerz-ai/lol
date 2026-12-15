@@ -43,19 +43,23 @@ struct Endpoint {
 // ("https://x.test/v1?api-version=1", "/models") → "https://x.test/v1/models?api-version=1".
 [[nodiscard]] std::string api_url(std::string_view base_url, std::string_view path);
 
-// The base URL as cache keys may hold it: no userinfo or fragment, and query parameters kept
-// with credential values ("key", "token", "sig", …) replaced by "*". A tenant or API version
-// still tells endpoints apart; a key in the URL never reaches lol.db.
+// The base URL as cache keys may hold it: no userinfo or fragment, and the query only as a
+// short SHA-256 ("?#<16 hex>"). A tenant still tells endpoints apart; nothing in the query,
+// a credential under any name included, reaches lol.db.
 [[nodiscard]] std::string endpoint_identity(std::string_view base_url);
 
-// Everything secret an endpoint carries: its key, a userinfo password, credential query values.
+// "%2B" → "+"; a malformed escape is kept as written.
+[[nodiscard]] std::string percent_decoded(std::string_view text);
+
+// Everything secret an endpoint carries: its key, a userinfo password, query values named as
+// credentials or 8+ characters long; each also percent-decoded and JSON-escaped.
 [[nodiscard]] std::vector<std::string> secrets_of(const Endpoint& endpoint);
 
 // redact() for each of secrets_of(endpoint).
 [[nodiscard]] std::string redact(std::string text, const Endpoint& endpoint);
 
-// The response headers an Error keeps: only those retry and quota decisions read (retry-after*,
-// *ratelimit*), with secrets redacted.
+// The response headers an Error keeps: only those retry and quota decisions read, by exact
+// name (retry-after, retry-after-ms, the rate-limit windows), with secrets redacted.
 [[nodiscard]] std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
                                                         const Endpoint& endpoint);
 

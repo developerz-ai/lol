@@ -134,7 +134,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                         co_return std::unexpected(cancelled());
                     }
                 }
-                if (!out_of_fuel) {
+                if (out_of_fuel) {
+                    skipped.push_back(target); // its quota may be back after the others' backoffs
+                } else {
                     if (!can_fail_over(*last)) {
                         co_return std::unexpected(std::move(*last)); // a 400 fails anywhere
                     }

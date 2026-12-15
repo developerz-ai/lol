@@ -166,14 +166,19 @@ TEST_CASE("endpoint: API paths keep the base query; cache identities drop creden
     CHECK(api_url("https://x.example.test/v1?tenant=work", "/models?limit=1000") ==
           "https://x.example.test/v1/models?limit=1000&tenant=work");
 
-    CHECK(endpoint_identity("https://user:secret@example.com/v1/?key=secret#f") ==
-          "https://example.com/v1?key=*");
+    const auto keyed = endpoint_identity("https://user:secret@example.com/v1/?key=secret#f");
+    CHECK(keyed.starts_with("https://example.com/v1?#"));
+    CHECK(keyed.size() == std::string_view{"https://example.com/v1?#"}.size() + 16);
+    CHECK(keyed.find("secret") == std::string::npos);
     CHECK(endpoint_identity("https://x.example.test") == "https://x.example.test");
-    // A tenant tells two endpoints apart; a credential's value never shows.
-    CHECK(endpoint_identity("https://x.example.test/v1?tenant=work&token=abc") ==
-          "https://x.example.test/v1?tenant=work&token=*");
+    // A tenant tells two endpoints apart; no query value shows, whatever its name or spelling.
     CHECK(endpoint_identity("https://x.example.test/v1?tenant=work") !=
           endpoint_identity("https://x.example.test/v1?tenant=home"));
+    for (const auto* url : {"https://x.example.test/v1?client_secret=abc123",
+                            "https://x.example.test/v1?%74oken=abc123"}) {
+        CAPTURE(url);
+        CHECK(endpoint_identity(url).find("abc123") == std::string::npos);
+    }
 }
 
 TEST_CASE("redaction: every secret an endpoint carries, short keys as whole tokens",
@@ -186,9 +191,26 @@ TEST_CASE("redaction: every secret an endpoint carries, short keys as whole toke
     CHECK(redact("ashort7kb stays", e) == "ashort7kb stays"); // inside a word: not the key
     CHECK(redact("anything", std::string_view{}) == "anything");
 
+    // Decoded and JSON-escaped spellings, and a long value under any parameter name.
+    const Endpoint encoded{
+        .name = "p",
+        .base_url = "https://example.com/v1?access_token=a%2Bb%2Fc12345&client_secret=xyzxyzxyz1",
+        .key = R"(k\ey"0123456)"};
+    CHECK(redact("token a+b/c12345 and a%2Bb%2Fc12345, secret xyzxyzxyz1", encoded) ==
+          "token [redacted] and [redacted], secret [redacted]");
+    CHECK(redact(R"({"error":"bad key k\\ey"0123456"})", encoded) ==
+          R"({"error":"bad key [redacted]"})");
+    // Linear in the number of matches.
+    std::string many{};
+    for (int i = 0; i < 20000; ++i) {
+        many += "k ";
+    }
+    CHECK(redact(many, "k").starts_with("[redacted] [redacted]"));
+
     const auto kept = decision_headers({{"Retry-After", "3"},
                                         {"x-ratelimit-reset-tokens", "1s"},
                                         {"x-echo-key", "short7k"},
+                                        {"x-ratelimit-short7k", "1"}, // the key in a name
                                         {"set-cookie", "a=b"}},
                                        e);
     REQUIRE(kept.size() == 2);

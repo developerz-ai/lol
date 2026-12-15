@@ -349,3 +349,23 @@ TEST_CASE("router: a turn without a usage event has no cost", "[provider][router
     REQUIRE(w.listener.usage.size() == 1);
     CHECK_FALSE(w.listener.usage[0].cost_usd.has_value());
 }
+
+TEST_CASE("router: a target that hit its quota this turn is tried again once it is back",
+          "[provider][router]") {
+    World w;
+    auto limited = status(429);
+    limited.headers = {{"retry-after", "61"}}; // a quota wait: no retries on zai
+    w.transport.push(std::move(limited));
+    for (int i = 0; i < 5; ++i) {
+        auto busy = status(503);
+        busy.headers = {{"retry-after", "30"}}; // openrouter waits 4 × 30 s, then gives up
+        w.transport.push(std::move(busy));
+    }
+    w.transport.push_fixture("zai/text.sse");
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->provider == "zai");
+    CHECK(w.listener.parks.empty());
+}
