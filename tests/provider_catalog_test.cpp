@@ -1,0 +1,258 @@
+#include "lol/provider/catalog.hpp"
+#include "lol/provider/probe.hpp"
+
+#include "support/provider_fakes.hpp"
+
+#include <boost/json/parse.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+using namespace lol::provider;
+using namespace lol::provider::testing;
+
+namespace {
+
+// Shapes as the providers document them, trimmed to the fields lol reads plus some it ignores.
+constexpr std::string_view kOpenAiList = R"json({"object":"list","data":[
+  {"id":"gpt-test","object":"model","created":1790000000,"owned_by":"openai"}]})json";
+
+constexpr std::string_view kOpenRouterList = R"json({"data":[
+  {"id":"anthropic/claude-test","name":"Anthropic: Claude Test","created":1790000000,
+   "context_length":200000,
+   "pricing":{"prompt":"0.000003","completion":"0.000015","input_cache_read":"0.0000003",
+              "input_cache_write":"0.00000375"},
+   "top_provider":{"context_length":200000,"max_completion_tokens":64000,"is_moderated":true},
+   "supported_parameters":["tools","tool_choice","reasoning","max_tokens"]},
+  {"id":"z-ai/glm-test:free","name":"GLM Test (free)","context_length":131072,
+   "pricing":{"prompt":"0","completion":"0"},"supported_parameters":["max_tokens"]}]})json";
+
+constexpr std::string_view kAnthropicPage1 = R"json({"data":[
+  {"type":"model","id":"claude-test","display_name":"Claude Test","created_at":"2026-11-01T00:00:00Z",
+   "max_input_tokens":1000000,"max_tokens":128000}],
+  "has_more":true,"first_id":"claude-test","last_id":"claude-test"})json";
+
+constexpr std::string_view kAnthropicPage2 = R"json({"data":[
+  {"type":"model","id":"claude-old","display_name":"Claude Old","created_at":"2025-01-01T00:00:00Z"}],
+  "has_more":false,"first_id":"claude-old","last_id":"claude-old"})json";
+
+constexpr std::string_view kModelsDev = R"json({
+  "openrouter":{"id":"openrouter","models":{
+    "openai/gpt-test":{"id":"openai/gpt-test","name":"Reseller copy","limit":{"context":1,"output":1}}}},
+  "openai":{"id":"openai","models":{
+    "gpt-test":{"id":"gpt-test","name":"GPT Test","tool_call":true,"reasoning":true,
+                "release_date":"2026-10-01","limit":{"context":400000,"output":128000},
+                "cost":{"input":1.25,"output":10,"cache_read":0.125}}}},
+  "broken":{"id":"broken"}})json";
+
+Endpoint ep(std::string name, std::string base, Dialect d = Dialect::openai_chat) {
+    return Endpoint{.name = std::move(name), .base_url = std::move(base), .key = "k", .dialect = d};
+}
+
+lol::net::Response ok(std::string_view body) {
+    return response(200, std::string{body});
+}
+
+} // namespace
+
+TEST_CASE("parse_model_list refuses what is not a list", "[provider][catalog]") {
+    CHECK_FALSE(parse_model_list("<html>").has_value());
+    CHECK_FALSE(parse_model_list(R"({"error":"nope"})").has_value());
+    CHECK(parse_model_list(R"({"data":[{"object":"model"}]})")
+              ->empty()); // entries without id skipped
+    CHECK_FALSE(parse_models_dev("[]").has_value());
+}
+
+TEST_CASE("parse_model_list reads every source's shape", "[provider][catalog]") {
+    const auto openai = parse_model_list(kOpenAiList);
+    REQUIRE(openai.has_value());
+    REQUIRE(openai->size() == 1);
+    CHECK((*openai)[0] == ModelInfo{.id = "gpt-test", .created = 1790000000});
+
+    const auto openrouter = parse_model_list(kOpenRouterList);
+    REQUIRE(openrouter->size() == 2);
+    const auto& claude = (*openrouter)[0];
+    CHECK(claude.context == 200000);
+    CHECK(claude.max_output == 64000);
+    CHECK(claude.tools == true);
+    CHECK(claude.reasoning == true);
+    REQUIRE(claude.pricing.has_value());
+    CHECK_THAT(claude.pricing->in, Catch::Matchers::WithinAbs(3.0, 1e-9));
+    CHECK_THAT(claude.pricing->out, Catch::Matchers::WithinAbs(15.0, 1e-9));
+    CHECK_THAT(claude.pricing->cache_write, Catch::Matchers::WithinAbs(3.75, 1e-9));
+    CHECK((*openrouter)[1].tools == false);
+    CHECK((*openrouter)[1].pricing == Pricing{}); // free is a price: $0, not unknown
+
+    const auto anthropic = parse_model_list(kAnthropicPage1);
+    const auto& c = (*anthropic)[0];
+    CHECK(c.name == "Claude Test");
+    CHECK(c.context == 1000000);
+    CHECK(c.max_output == 128000);
+    CHECK(c.created == 1793491200);
+}
+
+TEST_CASE("models.dev: first-party entry wins, enrich fills only unknowns", "[provider][catalog]") {
+    const auto dev = parse_models_dev(kModelsDev);
+    REQUIRE(dev.has_value());
+    REQUIRE(dev->contains("gpt-test"));
+    CHECK(dev->at("gpt-test").name == "GPT Test");
+
+    auto models = *parse_model_list(kOpenAiList);
+    models.push_back(ModelInfo{.id = "openai/GPT-Test:beta", .context = 5});
+    enrich(models, *dev);
+    CHECK(models[0].context == 400000);
+    CHECK(models[0].max_output == 128000);
+    CHECK(models[0].tools == true);
+    CHECK(models[0].pricing == Pricing{.in = 1.25, .out = 10, .cache_read = 0.125});
+    CHECK(models[0].created == 1790000000); // the provider's own value stays
+    CHECK(models[1].context == 5);
+    CHECK(models[1].name == "GPT Test");
+
+    CHECK(normalize_id("openai/GPT-5.5:free") == "gpt-5.5");
+    CHECK(normalize_id("claude-test") == "claude-test");
+}
+
+TEST_CASE("context limits from overflow errors", "[provider][catalog]") {
+    CHECK_FALSE(context_limit_from_error("rate limited").has_value());
+    CHECK(context_limit_from_error(
+              "This model's maximum context length is 131072 tokens. However, you "
+              "requested 140000 tokens") == 131072);
+    CHECK(context_limit_from_error("prompt is too long: 210000 tokens > 200000 maximum") == 200000);
+    CHECK(context_limit_from_error("input exceeds the context window of 128000 tokens") == 128000);
+}
+
+TEST_CASE("catalog: a failed list is an error; models.dev failure is reported, not fatal",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(response(401, "bad key"));
+    const auto refused = run(catalog.models(ep("zai", "https://api.z.ai/api/coding/paas/v4")));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().status == 401);
+
+    t.push(ok(kOpenAiList));
+    t.push(net_error(lol::net::Code::resolve, "no dns"));
+    const auto partial = run(catalog.models(ep("openai", "https://api.openai.com/v1")));
+    REQUIRE(partial.has_value());
+    CHECK(partial->models.size() == 1);
+    REQUIRE(partial->metadata_error.has_value());
+    CHECK(partial->metadata_error->provider == "models.dev");
+}
+
+TEST_CASE("catalog: fetch, enrich, cache 24 h, learn limits", "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    const auto first = run(catalog.models(openai));
+    REQUIRE(first.has_value());
+    CHECK(first->models[0].context == 400000);
+    CHECK(t.requests[0].url == "https://api.openai.com/v1/models");
+    CHECK(lol::net::find_header(t.requests[0].headers, "authorization") == "Bearer k");
+    CHECK(t.requests[1].url == Catalog::kModelsDevUrl);
+
+    clock.advance(std::chrono::hours{23});
+    const auto cached = run(catalog.models(openai));
+    REQUIRE(cached.has_value());
+    CHECK(cached->models == first->models);
+    CHECK(t.requests.size() == 2); // no network
+
+    catalog.learn_context("openai", "gpt-test", 272000);
+    CHECK(catalog.find("openai", "gpt-test")->context == 272000);
+    CHECK_FALSE(catalog.find("openai", "nope").has_value());
+    CHECK_FALSE(catalog.find("other", "gpt-test").has_value());
+
+    clock.advance(std::chrono::hours{2}); // past 24 h: list and models.dev refetched
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    const auto fresh = run(catalog.models(openai));
+    REQUIRE(fresh.has_value());
+    CHECK(t.requests.size() == 4);
+    CHECK(fresh->models[0].context == 272000); // the learned limit outlives the list cache
+}
+
+TEST_CASE("catalog: Anthropic lists are paged", "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kAnthropicPage1));
+    t.push(ok(kAnthropicPage2));
+    t.push(ok("{}"));
+    const auto r =
+        run(catalog.models(ep("anthropic", "https://api.anthropic.com", Dialect::anthropic)));
+    REQUIRE(r.has_value());
+    REQUIRE(r->models.size() == 2);
+    CHECK(t.requests[0].url == "https://api.anthropic.com/v1/models?limit=1000");
+    CHECK(t.requests[1].url ==
+          "https://api.anthropic.com/v1/models?limit=1000&after_id=claude-test");
+    CHECK(lol::net::find_header(t.requests[0].headers, "x-api-key") == "k");
+}
+
+TEST_CASE("probe: list shapes and dialect choice", "[provider][probe]") {
+    CHECK(model_list_shape("nope") == ListShape::unknown);
+    CHECK(model_list_shape(kOpenAiList) == ListShape::openai);
+    CHECK(model_list_shape(kOpenRouterList) == ListShape::openai);
+    CHECK(model_list_shape(kAnthropicPage1) == ListShape::anthropic);
+
+    const Capabilities both{.anthropic = true, .openai_chat = true};
+    CHECK(pick_dialect(both, "claude-opus-test") == Dialect::anthropic);
+    CHECK(pick_dialect(both, "glm-test") == Dialect::openai_chat);
+    CHECK(pick_dialect({.anthropic = true}, "glm-test") == Dialect::anthropic);
+    CHECK(pick_dialect({.openai_chat = true, .openai_responses = true}, "gpt-test") ==
+          Dialect::openai_responses);
+    CHECK(pick_dialect({}, "x") == Dialect::openai_chat);
+}
+
+TEST_CASE("probe: a refused key is an error and is not cached", "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    t.push(response(401, "invalid key"));
+    const auto r = run(probe(t, kv, ep("mar", "https://router.example.test")));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 401);
+    CHECK(kv.values.empty());
+}
+
+TEST_CASE("probe: a router listing Claude models is asked one token in Anthropic format",
+          "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    const auto router = ep("mar", "https://router.example.test");
+    t.push(ok(kOpenRouterList));
+    t.push(ok(R"({"type":"message","content":[{"type":"text","text":"h"}]})"));
+    const auto r = run(probe(t, kv, router));
+    REQUIRE(r.has_value());
+    CHECK(*r == Capabilities{.anthropic = true, .openai_chat = true});
+    REQUIRE(t.requests.size() == 2);
+    CHECK(t.requests[0].url == "https://router.example.test/v1/models");
+    CHECK(t.requests[1].url == "https://router.example.test/v1/messages");
+    CHECK(boost::json::parse(t.requests[1].body).at("max_tokens") == 1);
+
+    // Cached: the second probe makes no request.
+    const auto again = run(probe(t, kv, router));
+    CHECK(*again == *r);
+    CHECK(t.requests.size() == 2);
+}
+
+TEST_CASE("probe: Anthropic itself, OpenAI itself, and a list that is missing",
+          "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    t.push(ok(kAnthropicPage2));
+    CHECK(*run(probe(t, kv, ep("anthropic", "https://api.anthropic.com"))) ==
+          Capabilities{.anthropic = true});
+
+    t.push(ok(kOpenAiList));
+    CHECK(*run(probe(t, kv, ep("openai", "https://api.openai.com/v1"))) ==
+          Capabilities{.openai_chat = true, .openai_responses = true});
+
+    t.push(response(404, "not found"));
+    CHECK(*run(probe(t, kv, ep("local", "http://localhost:8000/v1"))) ==
+          Capabilities{.openai_chat = true});
+}

@@ -1,0 +1,232 @@
+// OpenAI Responses: POST {base}/responses, Bearer auth, stateless (store: false).
+// Reasoning is not replayed: the Responses API needs its own encrypted reasoning items for that,
+// which a stateless client would have to round-trip; a fresh turn reasons again instead.
+
+#include "lol/provider/dialect.hpp"
+#include "lol/provider/dialect_util.hpp"
+#include "lol/provider/json_util.hpp"
+
+#include <algorithm>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace lol::provider {
+
+namespace {
+
+boost::json::array input_content(const Message& m) {
+    boost::json::array content{};
+    for (const auto& part : m.parts) {
+        if (const auto* t = std::get_if<Text>(&part); t != nullptr && !t->text.empty()) {
+            content.push_back({{"type", "input_text"}, {"text", t->text}});
+        } else if (const auto* img = std::get_if<Image>(&part)) {
+            content.push_back({{"type", "input_image"}, {"image_url", detail::data_url(*img)}});
+        }
+    }
+    return content;
+}
+
+void append_input(boost::json::array& input, const Message& m) {
+    switch (m.role) {
+    case Role::system:
+    case Role::user: {
+        auto content = input_content(m);
+        if (!content.empty()) {
+            input.push_back({{"role", m.role == Role::system ? "developer" : "user"},
+                             {"content", std::move(content)}});
+        }
+        return;
+    }
+    case Role::assistant: {
+        if (const auto text = text_of(m); !text.empty()) {
+            input.push_back(
+                {{"role", "assistant"},
+                 {"content", boost::json::array{{{"type", "output_text"}, {"text", text}}}}});
+        }
+        for (const auto& part : m.parts) {
+            if (const auto* call = std::get_if<ToolCall>(&part)) {
+                input.push_back({{"type", "function_call"},
+                                 {"call_id", call->id},
+                                 {"name", call->name},
+                                 {"arguments", detail::args_text(*call)}});
+            }
+        }
+        return;
+    }
+    case Role::tool: {
+        boost::json::array images{};
+        for (const auto& part : m.parts) {
+            if (const auto* r = std::get_if<ToolResult>(&part)) {
+                input.push_back({{"type", "function_call_output"},
+                                 {"call_id", r->call_id},
+                                 {"output", r->content}});
+            } else if (const auto* img = std::get_if<Image>(&part)) {
+                images.push_back({{"type", "input_image"}, {"image_url", detail::data_url(*img)}});
+            }
+        }
+        if (!images.empty()) { // function_call_output carries text only
+            input.push_back({{"role", "user"}, {"content", std::move(images)}});
+        }
+        return;
+    }
+    }
+}
+
+} // namespace
+
+net::Request encode_openai_responses(const Endpoint& endpoint, const Request& request) {
+    boost::json::object body{{"model", request.model},
+                             {"stream", true},
+                             {"store", false},
+                             {"max_output_tokens", request.max_tokens}};
+    if (!request.system.empty()) {
+        body["instructions"] = request.system;
+    }
+    boost::json::array input{};
+    for (const auto& m : request.messages) {
+        append_input(input, m);
+    }
+    body["input"] = std::move(input);
+    if (!request.tools.empty()) {
+        boost::json::array tools{};
+        for (const auto& t : request.tools) {
+            tools.push_back({{"type", "function"},
+                             {"name", t.name},
+                             {"description", t.description},
+                             {"parameters", t.schema}});
+        }
+        body["tools"] = std::move(tools);
+    }
+    if (const auto level = detail::effort(request.reasoning);
+        !level.empty() && endpoint.quirks.thinking != ThinkingFormat::none) {
+        body["reasoning"] = {{"effort", level}, {"summary", "auto"}};
+    }
+    if (endpoint.quirks.prompt_cache_key && !request.cache_key.empty()) {
+        body["prompt_cache_key"] = request.cache_key;
+    }
+    return detail::json_post(api_root(endpoint.base_url) + "/responses",
+                             body,
+                             auth_headers(Dialect::openai_responses, endpoint.key));
+}
+
+namespace {
+
+Usage usage_of(const boost::json::object& u) {
+    const auto input = json::int_at(u, "input_tokens").value_or(0);
+    std::int64_t cached = 0;
+    if (const auto* details = json::object_at(u, "input_tokens_details")) {
+        cached = json::int_at(*details, "cached_tokens").value_or(0);
+    }
+    return Usage{.in = std::max<std::int64_t>(0, input - cached),
+                 .out = json::int_at(u, "output_tokens").value_or(0),
+                 .cache_read = cached};
+}
+
+class ResponsesDecoder final : public Decoder {
+public:
+    void on_event(std::string_view /*event*/, std::string_view data, EventSink& out) override {
+        const detail::EventJson parsed(data);
+        const auto* o = parsed.object();
+        if (o == nullptr) {
+            detail::malformed(data, out);
+            return;
+        }
+        const auto type = json::string_at(*o, "type");
+        if (type == "response.output_text.delta" || type == "response.refusal.delta") {
+            refused_ = refused_ || type == "response.refusal.delta";
+            out.on_event(TextDelta{json::string_at(*o, "delta")});
+        } else if (type == "response.reasoning_summary_text.delta" ||
+                   type == "response.reasoning_text.delta") {
+            out.on_event(ThinkingDelta{.text = json::string_at(*o, "delta")});
+        } else if (type == "response.output_item.added") {
+            if (const auto* item = json::object_at(*o, "item");
+                item != nullptr && json::string_at(*item, "type") == "function_call") {
+                calls_.push_back({std::string{json::string_at(*item, "id")},
+                                  std::string{json::string_at(*item, "call_id")}});
+                out.on_event(ToolCallStart{calls_.back().call_id, json::string_at(*item, "name")});
+            }
+        } else if (type == "response.function_call_arguments.delta") {
+            if (auto* call = find(json::string_at(*o, "item_id"))) {
+                call->saw_args = true;
+                out.on_event(ToolCallArgsDelta{call->call_id, json::string_at(*o, "delta")});
+            }
+        } else if (type == "response.function_call_arguments.done") {
+            if (auto* call = find(json::string_at(*o, "item_id"));
+                call != nullptr && !call->closed) {
+                if (!call->saw_args) { // the whole args arrived only here
+                    out.on_event(
+                        ToolCallArgsDelta{call->call_id, json::string_at(*o, "arguments")});
+                }
+                call->closed = true;
+                out.on_event(ToolCallEnd{call->call_id});
+            }
+        } else if (type == "response.completed" || type == "response.incomplete") {
+            complete(*o, type == "response.incomplete", out);
+        } else if (type == "response.failed") {
+            const auto* response = json::object_at(*o, "response");
+            const auto* error = response != nullptr ? json::object_at(*response, "error") : nullptr;
+            out.on_event(ProviderError{detail::status_for_error_type(
+                                           error != nullptr ? json::string_at(*error, "code") : ""),
+                                       data});
+        } else if (type == "error") {
+            out.on_event(
+                ProviderError{detail::status_for_error_type(json::string_at(*o, "code")), data});
+        }
+    }
+
+    void finish(EventSink& out) override {
+        for (auto& call : calls_) {
+            if (!call.closed) {
+                call.closed = true;
+                out.on_event(ToolCallEnd{call.call_id});
+            }
+        }
+    }
+
+private:
+    struct Call {
+        std::string item_id{};
+        std::string call_id{};
+        bool saw_args = false;
+        bool closed = false;
+    };
+
+    Call* find(std::string_view item_id) {
+        const auto it = std::ranges::find(calls_, item_id, &Call::item_id);
+        return it != calls_.end() ? &*it : nullptr;
+    }
+
+    void complete(const boost::json::object& o, bool incomplete, EventSink& out) {
+        finish(out);
+        const auto* response = json::object_at(o, "response");
+        if (response == nullptr) {
+            detail::malformed("response.completed without response", out);
+            return;
+        }
+        if (const auto* u = json::object_at(*response, "usage")) {
+            out.on_event(UsageEvent{usage_of(*u)});
+        }
+        StopReason stop = calls_.empty() ? StopReason::end_turn : StopReason::tool_use;
+        if (refused_) {
+            stop = StopReason::refusal;
+        }
+        if (incomplete) {
+            const auto* details = json::object_at(*response, "incomplete_details");
+            const auto reason = details != nullptr ? json::string_at(*details, "reason") : "";
+            stop = reason == "content_filter" ? StopReason::refusal : StopReason::max_tokens;
+        }
+        out.on_event(Stop{stop});
+    }
+
+    std::vector<Call> calls_{};
+    bool refused_ = false;
+};
+
+} // namespace
+
+std::unique_ptr<Decoder> detail::make_openai_responses_decoder() {
+    return std::make_unique<ResponsesDecoder>();
+}
+
+} // namespace lol::provider

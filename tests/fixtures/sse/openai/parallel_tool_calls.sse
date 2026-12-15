@@ -1,0 +1,33 @@
+event: response.created
+data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"fc_2","type":"function_call","status":"in_progress","arguments":"","call_id":"call_oa_2","name":"read"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":3,"item_id":"fc_2","output_index":0,"delta":"{\"path\":\"a.txt\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":4,"item_id":"fc_2","output_index":0,"arguments":"{\"path\":\"a.txt\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":5,"output_index":0,"item":{"id":"fc_2","type":"function_call","status":"completed","arguments":"{\"path\":\"a.txt\"}","call_id":"call_oa_2","name":"read"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":6,"output_index":1,"item":{"id":"fc_3","type":"function_call","status":"in_progress","arguments":"","call_id":"call_oa_3","name":"grep"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":7,"item_id":"fc_3","output_index":1,"delta":"{\"pattern\":"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":8,"item_id":"fc_3","output_index":1,"delta":"\"TODO\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":9,"item_id":"fc_3","output_index":1,"arguments":"{\"pattern\":\"TODO\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":10,"output_index":1,"item":{"id":"fc_3","type":"function_call","status":"completed","arguments":"{\"pattern\":\"TODO\"}","call_id":"call_oa_3","name":"grep"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_1","object":"response","status":"completed","usage":{"input_tokens":30,"input_tokens_details":{"cached_tokens":0},"output_tokens":25,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":55}}}
+

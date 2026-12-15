@@ -1,0 +1,4 @@
+HTTP/1.1 429 Too Many Requests
+content-type: application/json
+
+{"error": {"type": "rate_limit_error", "message": "Session limit reached", "resetAt": "2026-12-14T13:00:00Z"}}

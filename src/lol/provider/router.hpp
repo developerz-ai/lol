@@ -1,0 +1,95 @@
+#pragma once
+
+// One role's model list (e.g. worker: [glm-5.4 on zai, glm-5.4 on openrouter]) behind one call.
+// Contracts § 2 Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s
+// (retry-after honoured), only before the first byte of output; then the next model in the
+// list; then the error. Never across profiles: a work key never spends a personal account.
+// Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
+
+#include "lol/provider/catalog.hpp"
+#include "lol/provider/error.hpp"
+#include "lol/provider/events.hpp"
+#include "lol/provider/fuel.hpp"
+#include "lol/provider/provider.hpp"
+#include "lol/provider/request.hpp"
+#include "lol/provider/seams.hpp"
+
+#include <boost/asio/awaitable.hpp>
+
+#include <array>
+#include <chrono>
+#include <expected>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace lol::provider {
+
+struct Target {
+    Provider* provider = nullptr;
+    std::string model{};
+};
+
+struct UsageRecord {
+    std::string profile{};
+    std::string provider{};
+    std::string model{};
+    Usage usage{};
+    std::optional<double> cost_usd{}; // unknown price → nullopt, never 0
+};
+
+// What the router tells the agent/UI besides the stream itself.
+class RouterListener {
+public:
+    RouterListener() = default;
+    RouterListener(const RouterListener&) = delete;
+    RouterListener& operator=(const RouterListener&) = delete;
+    RouterListener(RouterListener&&) = delete;
+    RouterListener& operator=(RouterListener&&) = delete;
+    virtual ~RouterListener() = default;
+
+    virtual void on_usage(const UsageRecord& record) = 0;
+    // Every target is out of fuel: nothing runs until `until` ("⏸ resumes 14:05").
+    virtual void on_park(SystemTime until) = 0;
+    // A target failed and the next one takes over.
+    virtual void on_failover(const Error& error, const Target& next) = 0;
+};
+
+struct RouterDeps {
+    Clock& clock;
+    FuelGauge& gauge;
+    const Catalog* catalog = nullptr; // prices for cost; nullptr = cost unknown
+    RouterListener* listener = nullptr;
+};
+
+// Cost of one call from per-million prices.
+[[nodiscard]] double cost_of(const Usage& usage, const Pricing& pricing);
+
+class Router {
+public:
+    static constexpr std::array<std::chrono::milliseconds, 4> kBackoff{std::chrono::seconds{1},
+                                                                       std::chrono::seconds{2},
+                                                                       std::chrono::seconds{4},
+                                                                       std::chrono::seconds{8}};
+
+    // Fails on an empty list, a null provider, or targets from more than one profile.
+    [[nodiscard]] static std::expected<Router, Error> create(std::vector<Target> targets,
+                                                             RouterDeps deps);
+
+    [[nodiscard]] const std::vector<Target>& targets() const { return targets_; }
+
+    // `request.model` is replaced by each target's model in turn.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>> stream(Request request,
+                                                                               EventSink& sink);
+
+private:
+    Router(std::vector<Target> targets, RouterDeps deps)
+        : targets_(std::move(targets)), deps_(deps) {}
+
+    void report_usage(const Target& target, const Message& message) const;
+
+    std::vector<Target> targets_{};
+    RouterDeps deps_;
+};
+
+} // namespace lol::provider
