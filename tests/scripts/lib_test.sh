@@ -33,7 +33,17 @@ expect_has "refused step says so" "refused to grade" "$out"
 
 out=$( (step build true; step tests echo "100% tests passed"; finish green) 2>&1)
 expect_has "summary line" "t: green in" "$out"
-expect_has "summary names steps" "build 0s" "$out"
+grep -qE '\(build [0-9]+s, tests [0-9]+s\)' <<< "$out" || fail "summary names each step's time: $out"
+
+# ctest's noise (a test named "missing ...") is not a failure; its failed entries are.
+printf '%s\n' '  Start 40: maintenance: a missing gh only means no PR info' \
+    ' 41/117 Test #40: maintenance: a missing gh ... Passed 3.51 sec' \
+    '113/117 Test #121: scripts_lib_test ....***Failed   15.50 sec' 'The following tests FAILED:' \
+    '	121 - scripts_lib_test (Failed)' > "$scratch/ctest.log"
+got=$(excerpt "$scratch/ctest.log")
+expect_lacks "passing test names are not failures" "a missing gh" "$got"
+expect_has "the failed entry" "***Failed" "$got"
+expect_has "the closing list" "121 - scripts_lib_test (Failed)" "$got"
 
 # ---- module_of -----------------------------------------------------------------------------------
 expect_eq "module of a module dir" store "$(module_of src/lol/store/db.cpp)"

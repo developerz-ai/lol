@@ -1,0 +1,48 @@
+# One vcpkg_installed tree per dependency set, shared by every checkout and worktree on the box.
+# Included before project(), where the vcpkg toolchain reads VCPKG_INSTALLED_DIR.
+#
+# A new worktree would otherwise unpack every package from the binary cache into its own
+# build/vcpkg_installed (about 40 s and 1 GB each). The tree is keyed by everything that decides
+# its contents: vcpkg.json (dependencies and baseline), the overlay ports, the manifest features and
+# the compiler (vcpkg's package ABI includes it). Two checkouts with the same key get byte-identical
+# trees, so sharing one is safe; a branch that changes vcpkg.json gets a tree of its own instead of
+# rewriting the one its neighbours compile against. vcpkg's own lock serialises concurrent installs.
+# The key is recomputed on every configure (a normal variable, which the toolchain prefers over its
+# cache entry), so switching branches in one checkout follows the manifest. -DLOL_SHARED_VCPKG=OFF
+# keeps vcpkg's default, build/vcpkg_installed.
+
+option(LOL_SHARED_VCPKG "Share vcpkg_installed across checkouts, keyed by the dependency set" ON)
+if(NOT LOL_SHARED_VCPKG)
+  return()
+endif()
+
+# The compiler as a resolved path: CMake's own choice once cached, else what it will pick ($CXX,
+# else c++), so the first configure and every re-run agree.
+if(DEFINED CACHE{CMAKE_CXX_COMPILER})
+  set(lol_cxx ${CMAKE_CXX_COMPILER})
+elseif(DEFINED ENV{CXX})
+  find_program(lol_cxx NAMES $ENV{CXX} NO_CACHE)
+else()
+  find_program(lol_cxx NAMES c++ NO_CACHE)
+endif()
+if(lol_cxx)
+  file(REAL_PATH ${lol_cxx} lol_cxx)
+endif()
+set(lol_vcpkg_key_inputs "${VCPKG_MANIFEST_FEATURES}|${lol_cxx}|")
+file(READ ${CMAKE_CURRENT_LIST_DIR}/../vcpkg.json lol_manifest)
+string(APPEND lol_vcpkg_key_inputs "${lol_manifest}")
+file(GLOB_RECURSE lol_ports RELATIVE ${CMAKE_CURRENT_LIST_DIR}/.. ${CMAKE_CURRENT_LIST_DIR}/../vcpkg-ports/*)
+list(SORT lol_ports)
+foreach(port IN LISTS lol_ports)
+  file(SHA256 ${CMAKE_CURRENT_LIST_DIR}/../${port} lol_port_hash)
+  string(APPEND lol_vcpkg_key_inputs "|${port}=${lol_port_hash}")
+endforeach()
+string(SHA256 lol_vcpkg_key "${lol_vcpkg_key_inputs}")
+string(SUBSTRING ${lol_vcpkg_key} 0 16 lol_vcpkg_key)
+
+if(DEFINED ENV{XDG_CACHE_HOME})
+  set(lol_cache_home $ENV{XDG_CACHE_HOME})
+else()
+  set(lol_cache_home $ENV{HOME}/.cache)
+endif()
+set(VCPKG_INSTALLED_DIR ${lol_cache_home}/lol-vcpkg-installed/${lol_vcpkg_key})

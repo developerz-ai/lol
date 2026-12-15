@@ -40,16 +40,25 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 
 ## Commands
 ```bash
-bin/setup                                  # toolchain check
+bin/setup                                  # toolchain check + vcpkg bootstrap (exit 75 + the fix line when a precondition is missing)
+bin/doctor [--prune]                       # after a reboot or a weird failure: toolchain, caches, stale build dirs and worktrees
 bin/dev -v                                 # debug build + run with args
-heavy bin/check                            # THE gate: clang-format, ASan+UBSan -Werror build, all tests
-cmake --preset debug && cmake --build --preset debug && ctest --preset debug -R cli   # one test
-clang-format -i <files>                    # format what you touched
+bin/test [--changed] [ctest args]          # inner loop: debug build (PCH, shared ccache), fast tests; --changed = touched modules only
+bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
+heavy bin/check                            # THE gate: public-tree scan, clang-format, ASan+UBSan+LSan -Werror, all tests, clang-tidy, TSan concurrency
+heavy bin/ci <leg>                         # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard
+heavy bin/integrate [branches|PRs]         # do the open PRs build and pass together? conflicts and breaking merges, per branch
+bin/pr-wait <pr> [--timeout 30m]           # wait for CI + the developerz.ai review without polling; 0 merge-ready, 1 red, 2 timeout
+bin/tidy <files>                           # clang-tidy with the matching LLVM runner
+bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
 ```
-Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja. (Clang 18 can't use `std::expected` with newer libstdc++.)
+Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.
+Tag every Catch2 test case with its module (`[net]`, `[store]`, …) and `[slow]`/`[e2e]`/`[concurrency]` where it applies: the scoped gate and the inner loop select by tag.
+Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja; the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
 
 ## Preventive rules
-- **`bin/check` is the only gate**: CI runs exactly it. No git hooks.
+- **`bin/check` is the only gate**: CI runs exactly it, split into legs `bin/ci <leg>` reproduces. No git hooks.
+- **Never poll CI in a loop**: `bin/pr-wait <pr>` sleeps on GitHub's event stream and prints one summary.
 - **Don't add a dependency outside `vcpkg.json`** (from M1). M0 has none on purpose; the stack is in `docs/idea/12-architecture.md`.
 - **Never log to stdout/stderr in REPL mode**: it corrupts the status line. Logs go to `~/.lol/logs/`.
 - **Never write a `.lol/` dir into a repo**: project state is `.claude/`, scratch is `tmp/lol/` ([decision 004](docs/decisions/004-claude-dir-is-home.md)).

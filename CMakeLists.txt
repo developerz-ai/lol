@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
+include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
+
 project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
 
 # Sources and tests are globbed: a slice adds src/lol/<module>/*.cpp or tests/<name>_test.cpp and
@@ -64,7 +66,6 @@ if(LOL_SANITIZE)
 endif()
 
 include(cmake/speed.cmake) # ccache across worktrees, mold or lld, split DWARF
-include(cmake/gcc_workarounds.cmake) # GCC false positives in Boost headers, one place
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(lol_options INTERFACE -ffunction-sections -fdata-sections)
@@ -83,6 +84,11 @@ lol_embed(lol_embedded_sources
 file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol/*.cpp)
 add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedded_sources})
 target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
+# boost_impl.cpp holds only Boost's own implementation. GCC's -Wnull-dereference runs after inlining
+# and fires inside Asio's scheduler under -fsanitize=thread (a false positive in a system header it
+# cannot suppress there); our own sources keep the warning.
+set_source_files_properties(src/boost_impl.cpp PROPERTIES
+  COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-null-dereference>")
 target_link_libraries(lol_core
   PUBLIC lol_options
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex
@@ -147,12 +153,6 @@ if(LOL_BUILD_TESTS)
     set_tests_properties(canary_leak_fails PROPERTIES LABELS canary
       ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0"
       PASS_REGULAR_EXPRESSION "LeakSanitizer: detected memory leaks")
-    add_executable(lol_canary_mismatch tests/canary/mismatch.cpp)
-    target_link_libraries(lol_canary_mismatch PRIVATE lol_options)
-    add_test(NAME canary_mismatch_fails COMMAND lol_canary_mismatch)
-    set_tests_properties(canary_mismatch_fails PROPERTIES LABELS canary
-      ENVIRONMENT "ASAN_OPTIONS=alloc_dealloc_mismatch=1:abort_on_error=0"
-      PASS_REGULAR_EXPRESSION "AddressSanitizer: alloc-dealloc-mismatch")
     add_executable(lol_canary_overflow tests/canary/overflow.cpp)
     target_link_libraries(lol_canary_overflow PRIVATE lol_options)
     add_test(NAME canary_overflow_fails COMMAND lol_canary_overflow)

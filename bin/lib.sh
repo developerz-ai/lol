@@ -80,7 +80,9 @@ excerpt() {
     local clean failed hits
     clean=$(sed -E 's/\x1b\[[0-9;]*m//g' "$1")
     failed=$(grep -E '^FAILED: ' <<< "$clean" | sed -E 's/^FAILED: //; s/ *$//' | awk '!seen[$0]++' || true)
-    hits=$(grep -E ': (fatal )?error:|: warning:|FAILED:|\*\*\*Failed|Timeout|undefined reference|Sanitizer|runtime error:|is red|refused|missing |no [a-z_/.]+ at ' <<< "$clean" |
+    # Compiler, linker and tidy diagnostics; Catch2 FAILED:; ctest's failed entries and its closing
+    # list; sanitizer reports; and the scripts' own "<script>: ..." refusals.
+    hits=$(grep -E ': (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception)|^[[:space:]]+[0-9]+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted)\)$|undefined reference|Sanitizer|runtime error:|^[a-z/_.-]+: .*(is red|refused|missing|no [a-z_/.]+ at )' <<< "$clean" |
         grep -vE '^FAILED: ' | sed -E 's/^[[:space:]]+//' | awk '!seen[$0]++' | head -n 60 || true)
     if [[ -n $failed ]]; then
         echo "failed to build ($(wc -l <<< "$failed" | tr -d ' ')):"

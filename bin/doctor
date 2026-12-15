@@ -7,7 +7,7 @@
 #             and kept) and their local branches
 #
 # Checks: toolchain (C++23 compiler, cmake, ninja, clang-format, clang-tidy, ccache, mold, gh,
-# heavy); vcpkg (VCPKG_ROOT, the baseline, the binary cache); ccache (size, hit rate); configured
+# heavy); vcpkg (VCPKG_ROOT, the baseline, the binary cache, the shared vcpkg_installed trees); ccache (size, hit rate); configured
 # build dirs whose toolchain file or compiler is gone (a cleared /tmp, an upgrade); stray build dirs
 # no preset makes; git locks left by a killed git; .claude/worktrees whose branch is merged, whose
 # PR is closed, whose remote branch is gone, or whose directory is missing; disk use under tmp/.
@@ -63,6 +63,11 @@ if [[ -d $archives ]]; then
     ok "binary cache $archives: $(find "$archives" -name '*.zip' | wc -l | tr -d ' ') packages, $(du -sh "$archives" | cut -f1)"
 else
     note "no vcpkg binary cache yet ($archives): the first configure builds every dependency"
+fi
+
+shared=${XDG_CACHE_HOME:-$HOME/.cache}/lol-vcpkg-installed
+if [[ -d $shared ]]; then
+    ok "shared vcpkg_installed trees ($shared): $(find "$shared" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' '), $(du -sh "$shared" | cut -f1); one per dependency set, rm -rf an old one freely"
 fi
 
 section ccache
