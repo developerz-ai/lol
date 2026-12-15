@@ -127,8 +127,9 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_link_options(lol PRIVATE -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
 endif()
 
-# Kernel throughput bench (bench/kernels.cpp): built on demand by bench/run.sh, never by default.
-add_executable(lol_bench_kernels EXCLUDE_FROM_ALL bench/kernels.cpp)
+# Kernel throughput bench (bench/kernels.cpp): run by bench/run.sh and CI (release); built in every
+# preset so its own self-test runs under the sanitizers too.
+add_executable(lol_bench_kernels bench/kernels.cpp)
 target_link_libraries(lol_bench_kernels PRIVATE lol_core)
 
 include(GNUInstallDirs)
@@ -210,6 +211,12 @@ if(LOL_BUILD_TESTS)
       ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:abort_on_error=0"
       PASS_REGULAR_EXPRESSION "ThreadSanitizer: data race")
   endif()
+
+  # The kernel bench's --summary: appended whole, or exit 1 with the reason (bench/kernels_selftest).
+  add_test(NAME bench_kernels_summary
+    COMMAND ${CMAKE_SOURCE_DIR}/bench/kernels_selftest $<TARGET_FILE:lol_bench_kernels>
+            ${CMAKE_SOURCE_DIR}/bench/kernels.json ${CMAKE_BINARY_DIR}/tmp)
+  set_tests_properties(bench_kernels_summary PROPERTIES LABELS bench)
 
   # The binary itself, end to end.
   add_test(NAME version_flag COMMAND lol -v)
