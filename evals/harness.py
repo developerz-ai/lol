@@ -58,6 +58,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -172,8 +173,9 @@ def load_checks(name: str, raw: dict) -> tuple[Check, ...]:
     for c in raw["checks"]:
         if (not isinstance(c, dict) or set(c) != {"name", "run"}
                 or not isinstance(c["name"], str) or not isinstance(c["run"], str)
-                or not CHECK_NAME.match(c["name"]) or c["name"] == NO_JUNK):
-            raise EvalError(f"{name}: each check is {{name: lower-kebab, run: str}}; "
+                or not CHECK_NAME.match(c["name"]) or c["name"] == NO_JUNK
+                or not c["run"].strip()):
+            raise EvalError(f"{name}: each check is {{name: lower-kebab, run: a non-blank command}}; "
                             f"{NO_JUNK!r} is built in")
         checks.append(Check(c["name"], c["run"]))
     if len({c.name for c in checks}) != len(checks):
@@ -477,45 +479,93 @@ SECRET_TEXT = re.compile(
 )
 
 
+# Git over the agent's tree runs with the checkers' environment and no repo-configured
+# programs: the tree is the agent's, and its .git/config or .gitattributes could name an
+# external diff, a textconv driver or an fsmonitor hook.
+SAFE_GIT = ["git", "-c", "core.fsmonitor=", "-c", "diff.external=", "-c", "core.hooksPath=/dev/null"]
+MAX_SCAN = 1 << 20  # an untracked file is read for secrets up to this size; larger is junk
+
+
+def tree_git(work: Path, *args: str) -> str:
+    return sh([*SAFE_GIT, *args], cwd=work, env=clean_env(work))
+
+
+def paths(out: str) -> set[str]:
+    return set(out.split("\0")) - {""}
+
+
 def untracked(work: Path) -> set[str]:
-    return set(git("ls-files", "--others", "--exclude-standard", "-z", cwd=work).split("\0")) - {""}
+    return paths(tree_git(work, "ls-files", "--others", "--exclude-standard", "-z"))
 
 
 def ignored_but_tracked(work: Path) -> set[str]:
-    return set(git("ls-files", "-ci", "--exclude-standard", "-z", cwd=work).split("\0")) - {""}
+    return paths(tree_git(work, "ls-files", "-ci", "--exclude-standard", "-z"))
+
+
+def changed_since(work: Path, base: str) -> set[str]:
+    return paths(tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--name-only",
+                          "--diff-filter=ACMR", "-z", base))
+
+
+def stamp(path: Path) -> tuple[int, int, int] | None:
+    """What identifies a file's state cheaply: type, size, mtime. None: gone."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    return (st.st_mode, st.st_size, st.st_mtime_ns)
 
 
 @dataclasses.dataclass(frozen=True)
 class Baseline:
-    """The tree right after setup: what setup itself left is not the agent's junk."""
+    """The tree right after setup. A path setup created or changed is exempt only while it is
+    exactly as setup left it: an agent rewriting it is the agent's change."""
 
-    untracked: frozenset[str]
+    setup_paths: dict[str, tuple[int, int, int] | None]
     ignored_tracked: frozenset[str]
 
+    def untouched(self, work: Path, path: str) -> bool:
+        return path in self.setup_paths and self.setup_paths[path] == stamp(work / path)
 
-def baseline(work: Path) -> Baseline:
-    return Baseline(frozenset(untracked(work)), frozenset(ignored_but_tracked(work)))
+
+def baseline(work: Path, base: str) -> Baseline:
+    touched = untracked(work) | changed_since(work, base)
+    return Baseline({p: stamp(work / p) for p in touched}, frozenset(ignored_but_tracked(work)))
+
+
+def redact(text: str) -> str:
+    return SECRET_TEXT.sub("[redacted]", text)
 
 
 def junk(work: Path, base: str, before: Baseline) -> list[str]:
     """Every reason the agent's tree is not clean to commit: junk paths added or changed,
-    tracked files the .gitignore excludes, secrets in added lines."""
-    changed = set(git("diff", "--name-only", "--diff-filter=ACMR", "-z", base, cwd=work).split("\0"))
-    new = (changed | untracked(work)) - before.untracked - {""}
-    found = [f"junk path: {p}" for p in sorted(new)
+    tracked files the .gitignore excludes, secrets in added lines. Ignored untracked files
+    (a gitignored build/) are not part of the change and are not junk."""
+    new_files = untracked(work)
+    new = {p for p in changed_since(work, base) | new_files if not before.untouched(work, p)}
+    found = [f"junk path: {redact(p)}" for p in sorted(new)
              if JUNK_PATH.search(p) or (KEY_PATH.search(p) and not TEST_FIXTURE.search(p))]
-    found += [f"tracked but ignored: {p}"
+    found += [f"tracked but ignored: {redact(p)}"
               for p in sorted(ignored_but_tracked(work) - before.ignored_tracked)]
-    diff = sh(["git", "diff", "--no-color", "-U0", base, "--", ".", ":(exclude,glob)**/test/**",
-               ":(exclude,glob)**/tests/**", ":(exclude,glob)**/testdata/**",
-               ":(exclude,glob)**/fixtures/**", ":(exclude,glob)**/fixture/**", ":(exclude,glob)**/spec/**"],
-              cwd=work)
-    for path in sorted(p for p in untracked(work) - before.untracked if not TEST_FIXTURE.search(p)):
+    scanned = sorted(p for p in new if not TEST_FIXTURE.search(p))
+    diff = tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", base, "--",
+                    *[p for p in scanned if p not in new_files]) if any(
+        p not in new_files for p in scanned) else ""
+    secret = any(SECRET_TEXT.search(line) for line in diff.splitlines() if line.startswith("+"))
+    for path in (p for p in scanned if p in new_files):
+        full = work / path
         try:
-            diff += "\n".join("+" + line for line in (work / path).read_text(errors="replace").splitlines())
+            st = full.lstat()
         except OSError:
-            continue  # a dangling symlink or unreadable special file: its path was checked above
-    if any(SECRET_TEXT.search(line) for line in diff.splitlines() if line.startswith("+")):
+            continue  # removed meanwhile: nothing left to scan
+        if not stat.S_ISREG(st.st_mode):
+            continue  # a symlink or special file is never followed; its path was checked above
+        if st.st_size > MAX_SCAN:
+            found.append(f"junk path: {redact(path)} (untracked, over {MAX_SCAN >> 20} MiB)")
+            continue
+        with open(full, "rb") as f:
+            secret = secret or bool(SECRET_TEXT.search(f.read(MAX_SCAN).decode(errors="replace")))
+    if secret:
         found.append("a secret in the added lines")
     return found
 
@@ -556,6 +606,7 @@ def run_check(ws: Workspace, task: Task, check: Check, work: Path, timeout_s: fl
 class Grade:
     met: dict[str, bool]
     log: str
+    unverified: tuple[str, ...] = ()  # checks that could not reach a verdict (counted as unmet)
 
     @property
     def passed(self) -> bool:
@@ -567,21 +618,39 @@ class Grade:
         return sum(self.met.values()) / len(self.met)
 
 
+class GradeError(EvalError):
+    """Some checks could not reach a verdict; `grade` holds the verdicts that were reached."""
+
+    def __init__(self, message: str, partial: Grade):
+        super().__init__(message)
+        self.grade = partial
+
+
 def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Baseline) -> Grade:
     """Every check of the task, each in a fresh graded copy (one check cannot disturb
-    another); the built-in no-junk check reads the agent's own tree."""
-    met, logs = {}, []
+    another); the built-in no-junk check reads the agent's own tree. A check that errors does
+    not cost the others their verdicts: all run, then GradeError carries the partial grade."""
+    met, logs, unverified, reasons = {}, [], [], []
     for check in task.checks:
-        if check.run is None:
-            found = junk(work, task.base, before)
-            met[check.name] = not found
-            logs += [f"[{check.name}] {f}" for f in found]
-        else:
-            ok, log = run_check(ws, task, check, work, timeout_s)
-            met[check.name] = ok
-            if log.strip():
-                logs.append(f"[{check.name}] {log[-(1500 if not ok else 300):]}")
-    return Grade(met, "\n".join(logs)[-3000:])
+        try:
+            if check.run is None:
+                found = junk(work, task.base, before)
+                met[check.name] = not found
+                logs += [f"[{check.name}] {f}" for f in found]
+            else:
+                ok, log = run_check(ws, task, check, work, timeout_s)
+                met[check.name] = ok
+                if log.strip():
+                    logs.append(f"[{check.name}] {redact(log)[-(1500 if not ok else 300):]}")
+        except EvalError as e:
+            met[check.name] = False
+            unverified.append(check.name)
+            reasons.append(f"{check.name}: {redact(str(e))[-300:]}")
+            logs.append(f"[{check.name}] no verdict: {redact(str(e))[-500:]}")
+    result = Grade(met, "\n".join(logs)[-3000:], tuple(unverified))
+    if unverified:
+        raise GradeError(f"no verdict from: {', '.join(unverified)}\n" + "\n".join(reasons), result)
+    return result
 
 
 # ---------- agents ----------
@@ -855,7 +924,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
         if task.setup:
             sh(task.setup, cwd=work, env=clean_env(work, {"EVAL_TASK_DIR": str(task.dir)}),
                timeout=timeout_s)
-        before = baseline(work)
+        before = baseline(work, task.base)
         for attempt in range(nudges + 1):
             message = task.prompt + PROMPT_SUFFIX if attempt == 0 else NUDGE
             budget = spend.remaining()
@@ -874,6 +943,8 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                 human += 1
     except SpendCapError:
         raise
+    except GradeError as e:
+        result_grade, error = e.grade, str(e)[-800:]
     except EvalError as e:
         error = str(e)[-800:]
     finally:
@@ -887,8 +958,9 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
         "model": agent.model,
         "run": run_no,
         "pass": passed,
-        "score": 0.0 if error else round(result_grade.score, 3),
-        "checks": {} if error else result_grade.met,
+        "score": round(result_grade.score, 3),
+        "checks": result_grade.met,
+        "unverified": list(result_grade.unverified),
         "human_messages": human,
         "tokens_in": total.tokens_in,
         "tokens_out": total.tokens_out,
@@ -958,7 +1030,8 @@ def total_cost(rows: list[dict]) -> float | None:
 
 def scope(rows: list[dict]) -> str:
     """Mean fraction of checks met, as a percentage: partial delivery of a big ask shows here."""
-    return f"{100 * sum(r['score'] for r in rows) / len(rows):.0f}%"
+    # Rows written before scores existed carry only `pass`: all or nothing.
+    return f"{100 * sum(r.get('score', float(r['pass'])) for r in rows) / len(rows):.0f}%"
 
 
 def report(rows: list[dict]) -> str:

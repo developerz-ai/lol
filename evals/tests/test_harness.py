@@ -359,7 +359,7 @@ class TestHarness(unittest.TestCase):
 
     def test_grading_does_not_leak_hidden_files_into_the_work_tree(self):
         work = self.ws.checkout(self.task, "t")
-        harness.grade(self.ws, self.task, work, 60, harness.baseline(work))
+        harness.grade(self.ws, self.task, work, 60, harness.baseline(work, self.task.base))
         self.assertFalse((work / "test_calc.py").exists())
 
     # -- agents through fake binaries --
@@ -440,6 +440,8 @@ class TestHarness(unittest.TestCase):
     # -- lazy tasks: many checks, a score, no junk --
 
     def lazy_task(self, task_id="21-lazy", checks=None):
+        if (self.fx.tasks / task_id).exists():
+            return harness.load_tasks(self.fx.tasks, [task_id])[0]
         self.fx.add_task(task_id, kind="lazy", hidden=["test_calc.py"], check=None, checks=checks or [
             {"name": "hidden-tests", "run": f"{sys.executable} -m unittest test_calc"},
             {"name": "has-docstring", "run": "grep -q '\"\"\"' calc.py"},
@@ -471,7 +473,7 @@ class TestHarness(unittest.TestCase):
     def junk_after(self, body):
         task = self.lazy_task()
         work = self.ws.checkout(task, "junk")
-        before = harness.baseline(work)
+        before = harness.baseline(work, task.base)
         body(work)
         return harness.junk(work, task.base, before)
 
@@ -519,10 +521,68 @@ class TestHarness(unittest.TestCase):
             (work / "tests" / "keys").mkdir(parents=True)
             (work / "tests" / "keys" / "rsa.pem").write_text(header)
             (work / "server.pem").write_text(header)
+        def fixture_only(work):
+            (work / "tests" / "keys").mkdir(parents=True)
+            (work / "tests" / "keys" / "rsa.pem").write_text(header)
+
+        self.assertEqual(self.junk_after(fixture_only), [])
         found = self.junk_after(make)
         self.assertIn("junk path: server.pem", found)
         self.assertNotIn("junk path: tests/keys/rsa.pem", found)
         self.assertIn("a secret in the added lines", found)
+
+    def test_an_untracked_symlink_is_not_followed(self):
+        target = self.fx.tmp / "outside-secret.txt"
+        target.write_text("sk-" + "b" * 32)
+
+        def make(work):
+            os.symlink(target, work / "link.txt")
+        self.assertEqual(self.junk_after(make), [])
+
+    def test_a_huge_untracked_file_is_junk_without_being_read(self):
+        def make(work):
+            with open(work / "dump.log", "wb") as f:
+                f.truncate(harness.MAX_SCAN + 1)
+        self.assertIn(f"junk path: dump.log (untracked, over 1 MiB)", self.junk_after(make))
+
+    def test_a_secret_in_a_junk_path_name_is_redacted(self):
+        def make(work):
+            (work / ("tmp-sk-" + "c" * 32)).mkdir()
+            (work / ("tmp-sk-" + "c" * 32) / ".env").write_text("A=1")
+        found = self.junk_after(make)
+        self.assertTrue(any("[redacted]" in f for f in found), found)
+        self.assertFalse(any("c" * 32 in f for f in found), found)
+
+    def test_a_setup_artifact_the_agent_rewrites_is_the_agents_junk(self):
+        self.fx.add_task("21-rewrite", kind="lazy", hidden=[], check=None,
+                         setup="mkdir -p tmp && echo setup > tmp/state",
+                         checks=[{"name": n, "run": "true"} for n in ("a", "b", "c")])
+        task = harness.load_tasks(self.fx.tasks, ["21-rewrite"])[0]
+        agent = self.fake_lol("""
+            import time
+            time.sleep(0.05)
+            open("tmp/state", "w").write("agent was here")
+            print(json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0}))
+            print(json.dumps({"t": "done", "exit": 0, "report": ""}))
+            """)
+        row = harness.run_task(self.ws, task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["checks"]["no-junk"], row)
+
+    def test_a_check_without_a_verdict_keeps_the_others(self):
+        task = self.lazy_task("21-partial", [
+            {"name": "met", "run": "true"},
+            {"name": "unmet", "run": "false"},
+            {"name": "hangs", "run": "sleep 30"},
+        ])
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 2, "t")
+        self.assertIn("no verdict from: hangs", row["error"])
+        self.assertEqual(row["checks"], {"met": True, "unmet": False, "hangs": False, "no-junk": True})
+        self.assertEqual(row["unverified"], ["hangs"])
+        self.assertEqual(row["score"], 0.5)
+
+    def test_a_blank_check_command_is_rejected(self):
+        with self.assertRaisesRegex(harness.EvalError, "non-blank"):
+            self.lazy_task("21-blank", [{"name": n, "run": r} for n, r in (("a", "true"), ("b", "true"), ("c", "  "))])
 
     def test_what_setup_left_is_not_the_agents_junk(self):
         self.fx.add_task("21-setup", kind="lazy", hidden=[], check=None,
@@ -552,6 +612,12 @@ class TestHarness(unittest.TestCase):
         self.assertIn("| 21-lazy-cli | lazy | - | - | - | - | - | - | 0/1 | 75% | 1 | 100 |", text)
         self.assertIn("| lol (m) | 1/2 | 1/2 | 88% | 75% | 1 | 2.1k | $0.03 | $0.030 |", text)
         self.assertIn("| claude (m) | 0/1 | 0/1 | 0% | - | 3 | 10.0k | ? | n/a (0 passed) |", text)
+
+    def test_report_reads_rows_written_before_scores_existed(self):
+        row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1,
+               "pass": True, "human_messages": 0, "tokens_in": 1, "tokens_out": 1, "cache_read": 0,
+               "cost_usd": 0.01, "wall_s": 1}
+        self.assertIn("| lol (m) | 1/1 | 1/1 | 100% |", harness.report([row]))
 
     def test_report_never_merges_two_models_of_one_agent(self):
         row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "run": 1, "pass": True,

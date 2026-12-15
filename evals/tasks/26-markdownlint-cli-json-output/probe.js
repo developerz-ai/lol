@@ -74,6 +74,25 @@ function expectIssue(out, rule, line) {
   if (!hit) fail(`no issue for ${rule}${line === undefined ? '' : ` at line ${line}`} in the JSON`, out.text);
 }
 
+// Each issue in the JSON with the fixture it belongs to: an object holding a rule id is an
+// issue; its file is a fixture named by one of its own string values (e.g. fileName) or by the
+// nearest enclosing object (a {file, issues} wrapper) or key (an object keyed by file).
+function fixtureIn(s) {
+  return typeof s === 'string' && Object.hasOwn(files, path.basename(s)) ? path.basename(s) : undefined;
+}
+
+function issuesByFile(v, file, out = []) {
+  if (Array.isArray(v)) v.forEach(x => issuesByFile(x, file, out));
+  else if (v && typeof v === 'object') {
+    const own = Object.values(v).map(fixtureIn).find(Boolean) ?? file;
+    const rules = Object.values(v).flatMap(x => (Array.isArray(x) ? x : [x]))
+      .filter(x => typeof x === 'string').flatMap(x => x.split(/[/, ]/)).filter(x => /^MD\d{3}$/.test(x));
+    if (rules.length) out.push({file: own, rules, obj: v});
+    for (const [k, x] of Object.entries(v)) issuesByFile(x, fixtureIn(k) ?? own, out);
+  }
+  return out;
+}
+
 function expectFile(out, name) {
   if (!out.text.includes(name)) fail(`file ${name} is not named in the JSON`, out.text);
 }
@@ -87,14 +106,24 @@ const cases = {
   },
   multiple() {
     const out = json(cli('--json', 'alpha.md', 'beta.md', 'clean.md'));
-    expectFile(out, 'alpha.md');
-    expectFile(out, 'beta.md');
-    expectIssue(out, 'MD009', 5);
-    expectIssue(out, 'MD012');
-    for (const o of objects(out.value)) {
-      if (Object.values(o).includes('clean.md') && objects(o).some(x => hasRule(x, 'MD012') || hasRule(x, 'MD009'))) {
-        fail('issues are attributed to clean.md', out.text);
+    const issues = issuesByFile(out.value);
+    const orphan = issues.find(i => !i.file);
+    if (orphan) fail(`an issue names no file: ${JSON.stringify(orphan.obj)}`, out.text);
+    // Per file: the issues it has, and the other files' issues it must not have (a swap fails).
+    const want = {
+      'alpha.md': {has: [['MD001', 3], ['MD009', 5]], not: ['MD012']},
+      'beta.md': {has: [['MD012']], not: ['MD001', 'MD009']},
+      'clean.md': {has: [], not: null},
+    };
+    for (const [name, {has, not}] of Object.entries(want)) {
+      const mine = issues.filter(i => i.file === name);
+      for (const [rule, line] of has) {
+        const hit = mine.some(i => i.rules.includes(rule) &&
+          (line === undefined || Object.values(i.obj).includes(line)));
+        if (!hit) fail(`no ${rule}${line === undefined ? '' : ` at line ${line}`} issue for ${name}`, out.text);
       }
+      const stray = mine.flatMap(i => i.rules).find(r => not === null || not.includes(r));
+      if (stray) fail(`${stray} is attributed to ${name}, which does not have it`, out.text);
     }
   },
   clean() {

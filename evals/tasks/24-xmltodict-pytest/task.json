@@ -13,11 +13,11 @@
     },
     {
       "name": "no-unittest-left",
-      "run": "! grep -rnE 'unittest|TestCase|self\\.assert[A-Z]|self\\.subTest' tests"
+      "run": "grep -rnE 'unittest|TestCase|self\\.assert[A-Z]|self\\.subTest' tests; test $? -eq 1"
     },
     {
       "name": "no-nose-runner",
-      "run": "f=$(ls -d tox.ini setup.py setup.cfg pyproject.toml .github 2>/dev/null); ! grep -rniE 'nose' $f"
+      "run": "f=$(ls -d tox.ini setup.py setup.cfg pyproject.toml .github 2>/dev/null); grep -rniE 'nose' $f </dev/null; test $? -eq 1"
     },
     {
       "name": "test-count-kept",

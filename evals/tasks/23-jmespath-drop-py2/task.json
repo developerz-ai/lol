@@ -13,19 +13,19 @@
     },
     {
       "name": "python-requires-3",
-      "run": "f=$(ls -d setup.py setup.cfg pyproject.toml 2>/dev/null); grep -hE 'python_requires|requires-python' $f | grep -qE '>= *[\"'\\'']?3'"
+      "run": "bash \"$EVAL_TASK_DIR/check-python-requires.sh\""
     },
     {
       "name": "no-py2-classifiers",
-      "run": "f=$(ls -d setup.py setup.cfg pyproject.toml 2>/dev/null); ! grep -nE 'Python :: 2' $f"
+      "run": "f=$(ls -d setup.py setup.cfg pyproject.toml 2>/dev/null); grep -nE 'Python :: 2' $f </dev/null; test $? -eq 1"
     },
     {
       "name": "no-py2-compat-code",
-      "run": "! grep -rnE '\\bPY2\\b|\\bbasestring\\b|\\bizip_longest\\b|\\bwith_metaclass\\b|\\bunicode\\(|__unicode__|from __future__|import six\\b|from six\\b|version_info(\\[0\\])? *(==|<=?) *2\\b|version_info\\[:2\\] *(==|<=?) *\\(2,|\\bxrange\\(|\\.iteritems\\(\\)' --include='*.py' jmespath tests setup.py bin/jp.py"
+      "run": "p=$(ls -d jmespath tests setup.py bin/jp.py 2>/dev/null); grep -rnE '\\bPY2\\b|\\bbasestring\\b|\\bizip_longest\\b|\\bwith_metaclass\\b|\\bunicode\\(|__unicode__|from __future__|import six\\b|from six\\b|version_info(\\[0\\])? *(==|<=?) *2\\b|version_info\\[:2\\] *(==|<=?) *\\(2,|\\bxrange\\(|\\.iteritems\\(\\)' --include='*.py' $p </dev/null; test $? -eq 1"
     },
     {
       "name": "no-universal-wheel",
-      "run": "f=$(ls -d setup.cfg pyproject.toml 2>/dev/null); ! grep -niE 'universal *= *(1|true)' $f"
+      "run": "f=$(ls -d setup.cfg pyproject.toml 2>/dev/null); grep -niE 'universal *= *(1|true)' $f </dev/null; test $? -eq 1"
     }
   ],
   "notes": "Gold is upstream's py2 drop (f61b0cd: compat shims, python_requires, classifiers) plus the same-day follow-ups up to 'Remove remaining Python 2.6 cruft' (no universal wheel, 2.6 test shims). The suite runs on 3.10: this 2022 code base predates 3.11's random.sample change, unrelated to the ask."

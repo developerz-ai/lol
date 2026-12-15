@@ -6,7 +6,6 @@ implementation of async support passes.
 """
 import asyncio
 import sys
-import time
 
 import backoff
 
@@ -76,31 +75,39 @@ def giveup():
 
 
 def non_blocking():
-    ticks, calls = [], []
+    # Before each retried failure the coroutine starts a marker task that sets an Event after a
+    # short asyncio.sleep, much shorter than the backoff interval. The next try then records
+    # whether the marker fired. It fires only if the event loop kept running timers while the
+    # backoff waited: a blocking wait (time.sleep, even followed by a yield) resumes the retry
+    # before the freshly started marker's timer is due. Timers fire in deadline order, so a
+    # descheduled process cannot flip the verdict; no wall-clock sampling is involved.
+    markers, seen, calls = [], [], []
+
+    async def mark(event):
+        await asyncio.sleep(0.02)
+        event.set()
 
     @backoff.on_exception(backoff.constant, ValueError, max_tries=3, jitter=None, interval=0.3)
     async def flaky():
+        if markers:
+            seen.append(markers[-1][0].is_set())
         calls.append(1)
         if len(calls) < 3:
+            event = asyncio.Event()
+            markers.append((event, asyncio.ensure_future(mark(event))))
             raise ValueError("again")
         return "ok"
 
-    async def ticker(stop):
-        while not stop.is_set():
-            ticks.append(time.monotonic())
-            await asyncio.sleep(0.02)
-
     async def main():
-        stop = asyncio.Event()
-        t = asyncio.ensure_future(ticker(stop))
         result = await flaky()
-        stop.set()
-        await t
+        for _, task in markers:
+            task.cancel()
         return result
 
     check(asyncio.run(main()) == "ok", "the retried coroutine must finish")
-    # Two waits of 0.3 s: an event loop left free ticks ~30 times; a blocking sleep ~once.
-    check(len(ticks) >= 10, f"the backoff wait blocked the event loop (only {len(ticks)} ticks)")
+    check(len(seen) == 2, f"expected 2 retries after 2 waits, saw {len(seen)}")
+    for n, ran in enumerate(seen, 1):
+        check(ran, f"backoff wait {n} blocked the event loop (a timer due during it never fired)")
 
 
 if __name__ == "__main__":
