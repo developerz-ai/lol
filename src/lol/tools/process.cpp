@@ -285,6 +285,11 @@ bool Child::group_gone() noexcept {
     if (group_alive(pid_)) {
         return false;
     }
+    // No live member left: the leader is a zombie (or already reaped), so reaping it is immediate.
+    // Bounded anyway, since this also runs in the destructor.
+    for (int i = 0; i < 100 && !try_reap(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     group_done_ = exit_code_.has_value();
     if (exit_code_ && token_) {
         const auto token = *token_;
