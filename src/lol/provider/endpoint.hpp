@@ -48,8 +48,9 @@ struct Endpoint {
 // a credential under any name included, reaches lol.db.
 [[nodiscard]] std::string endpoint_identity(std::string_view base_url);
 
-// "%2B" → "+"; a malformed escape is kept as written.
-[[nodiscard]] std::string percent_decoded(std::string_view text);
+// "%2B" → "+"; a malformed escape is kept as written. `form` also turns '+' into a space (query
+// strings); elsewhere '+' is literal.
+[[nodiscard]] std::string percent_decoded(std::string_view text, bool form = false);
 
 // Everything secret an endpoint carries: its key, a userinfo password, query values named as
 // credentials or 8+ characters long; each also percent-decoded and JSON-escaped.

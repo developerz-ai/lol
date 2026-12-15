@@ -176,7 +176,9 @@ public:
                 if (auto* call = find(json::string_at(*item, "id")); call != nullptr) {
                     const auto arguments = json::string_at(*item, "arguments");
                     if (!call->closed) {
-                        close_with(*call, arguments, out);
+                        if (!arguments.empty()) { // none: the terminal output may still have them
+                            close_with(*call, arguments, out);
+                        }
                     } else if (!arguments.empty() && !same_json(arguments, call->streamed)) {
                         // Closed already with other arguments: those may not run.
                         detail::malformed("tool call arguments contradict the finished item", out);
@@ -272,9 +274,15 @@ private:
                 if (item == nullptr || json::string_at(*item, "type") != "function_call") {
                     continue;
                 }
-                if (auto* call = find(json::string_at(*item, "id"));
-                    call != nullptr && !call->closed) {
-                    close_with(*call, json::string_at(*item, "arguments"), out);
+                auto* call = find(json::string_at(*item, "id"));
+                const auto arguments = json::string_at(*item, "arguments");
+                if (call == nullptr) {
+                    continue;
+                }
+                if (!call->closed) {
+                    close_with(*call, arguments, out);
+                } else if (!arguments.empty() && !same_json(arguments, call->streamed)) {
+                    detail::malformed("tool call arguments contradict the terminal output", out);
                 }
             }
         }

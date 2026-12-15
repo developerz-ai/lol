@@ -285,3 +285,25 @@ TEST_CASE("decision headers keep typed values unredacted and drop leaking ones",
     REQUIRE(kept.size() == 1);
     CHECK(kept[0].value == "3600");
 }
+
+TEST_CASE("redaction: a userinfo password keeps its literal plus when decoded",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://u:a+b%2Fcdefgh@example.com/v1", .key = "k"};
+    CHECK(redact("pw a+b/cdefgh", e) == "pw [redacted]");
+}
+
+TEST_CASE("decision headers must have their own format and never echo a key",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p", .base_url = "https://example.com/v1", .key = "1234567"};
+    const auto kept =
+        decision_headers({{"retry-after", "1234567"},
+                          {"retry-after-ms", "abcdefg"},
+                          {"anthropic-ratelimit-tokens-reset", "2026-12-14T12:30:00Z"},
+                          {"x-ratelimit-reset-tokens", "6m0s"},
+                          {"retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"}},
+                         e);
+    REQUIRE(kept.size() == 3);
+    CHECK(kept[0].name == "anthropic-ratelimit-tokens-reset");
+    CHECK(kept[1].value == "6m0s");
+    CHECK(kept[2].value == "Wed, 21 Oct 2015 07:28:00 GMT");
+}

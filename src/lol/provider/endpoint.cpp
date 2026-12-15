@@ -174,6 +174,29 @@ constexpr std::size_t kTokenLike = 8;
 // credentials: replacing every standalone "1" would garble every message.
 constexpr std::size_t kRedactFrom = 4;
 
+// The value of a decision header in its own format: a number; a duration ("1s", "6m0s",
+// "120ms"); an RFC 3339 date for a reset; an HTTP date for Retry-After.
+bool well_formed_decision_value(std::string_view name, std::string_view value) {
+    constexpr std::size_t kMaxValue = 40;
+    if (value.empty() || value.size() > kMaxValue) {
+        return false;
+    }
+    const auto only = [&](std::string_view allowed) {
+        return value.find_first_not_of(allowed) == std::string_view::npos;
+    };
+    constexpr std::string_view kNumber = "0123456789.";
+    if (only(kNumber)) {
+        return true;
+    }
+    if (iequals(name, "retry-after")) { // "Wed, 21 Oct 2015 07:28:00 GMT"
+        return value.ends_with(" GMT") && only("0123456789 :,ADFJMNOSTWabcdeghilnoprstuvyGM");
+    }
+    if (name.ends_with("-reset") || name.find("-reset-") != std::string_view::npos) {
+        return only("0123456789.hms") || only("0123456789-:TZ.+");
+    }
+    return false;
+}
+
 // Calls `f(name, value)` for each "name=value" of a query (without the leading '?').
 template <typename F>
 void each_param(std::string_view query, F&& f) {
@@ -190,7 +213,7 @@ void each_param(std::string_view query, F&& f) {
 } // namespace
 
 // Percent-decoding ("%2B" → "+"); a malformed escape is kept as written.
-std::string percent_decoded(std::string_view s) {
+std::string percent_decoded(std::string_view s, bool form) {
     std::string out{};
     out.reserve(s.size());
     for (std::size_t i = 0; i < s.size(); ++i) {
@@ -201,7 +224,7 @@ std::string percent_decoded(std::string_view s) {
             out += static_cast<char>(value);
             i += 2;
         } else {
-            out += s[i] == '+' ? ' ' : s[i];
+            out += form && s[i] == '+' ? ' ' : s[i];
         }
     }
     return out;
@@ -263,8 +286,12 @@ std::vector<std::string> secrets_of(const Endpoint& endpoint) {
     const auto add = [&](std::string_view secret) {
         if (!secret.empty()) {
             out.emplace_back(secret);
-            if (auto decoded = percent_decoded(secret); decoded != secret) {
-                out.push_back(std::move(decoded));
+            // Both decodings: a literal '+' (userinfo, a key) and the form-query space.
+            for (const bool form : {false, true}) {
+                if (auto decoded = percent_decoded(secret, form);
+                    decoded != secret && std::ranges::find(out, decoded) == out.end()) {
+                    out.push_back(std::move(decoded));
+                }
             }
         }
     };
@@ -319,21 +346,15 @@ std::string redact(std::string text, const Endpoint& endpoint) {
 
 std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
                                           const Endpoint& endpoint) {
-    // Values are never rewritten (a "3600" must stay parseable even if a short query value is
-    // also "3600"): a header is kept only when its value looks like a number, duration or date,
-    // and holds none of the endpoint's long secrets.
-    constexpr std::size_t kMaxValue = 64;
+    // Values are never rewritten (a "3600" must stay parseable even if a query value is also
+    // "3600"). A header is kept only when its value has the format its name promises (a number,
+    // a duration, a date) and is not one of the endpoint's secrets.
     const auto secrets = secrets_of(endpoint);
     std::erase_if(headers, [&](const net::Header& h) {
-        const bool typed =
-            h.value.size() <= kMaxValue && std::ranges::all_of(h.value, [](unsigned char c) {
-                return std::isalnum(c) != 0 || c == ' ' || c == '.' || c == ':' || c == ',' ||
-                       c == '+' || c == '-';
-            });
         const bool leaks = std::ranges::any_of(secrets, [&](const std::string& s) {
-            return s.size() >= kTokenLike && h.value.find(s) != std::string::npos;
+            return h.value == s || (s.size() >= kTokenLike && h.value.find(s) != std::string::npos);
         });
-        return !is_decision_header(h.name) || !typed || leaks;
+        return !is_decision_header(h.name) || !well_formed_decision_value(h.name, h.value) || leaks;
     });
     return headers;
 }
