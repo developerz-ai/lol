@@ -318,7 +318,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             }
             // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
             if (record.starts_with("?? ") || (start_commit_.empty() && record.starts_with("A"))) {
-                ev.diff_stat += std::format("\nnew file {}", record.substr(3));
+                ev.diff_stat += std::format("\nnew file {}", one_line(record.substr(3)));
             }
             if (record.starts_with("?? ")) {
                 fresh.emplace_back(record.substr(3));
@@ -329,8 +329,13 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             // `git diff` leaves untracked files out: their contents join the hash, so editing a
             // new file is progress too. Porcelain paths are root-relative wherever lol runs.
             auto top = co_await shell_.run("git rev-parse --show-toplevel", cwd_);
-            const auto root =
-                top && top->exit_code == 0 ? fs::path(std::string(trim(top->output))) : cwd_;
+            // Only the terminating newline goes: a root may end in a space.
+            auto top_path =
+                top && top->exit_code == 0 ? std::string_view(top->output) : std::string_view{};
+            if (top_path.ends_with('\n')) {
+                top_path.remove_suffix(1);
+            }
+            const auto root = top_path.empty() ? cwd_ : fs::path(std::string(top_path));
             for (const auto& f : fresh) {
                 ev.diff_hash = fnv1a(std::to_string(entry_fingerprint(root / f)), ev.diff_hash);
                 ev.diff_hash = fnv1a(f, ev.diff_hash);

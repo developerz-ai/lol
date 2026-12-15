@@ -192,6 +192,36 @@ TEST_CASE("evidence: editing an untracked file anywhere in the checkout changes 
     CHECK(before.fingerprint() != after.fingerprint());
 }
 
+TEST_CASE("evidence: an untracked name is shown on one line; a root ending in a space is kept",
+          "[agent][judge]") {
+    TempDir dir;
+    const auto root = dir.path() / "repo ";
+    dir.write("repo /f.txt", "one");
+    auto collect = [&root] {
+        FakeShell shell;
+        shell.on("git diff", 0, "");
+        shell.on("git status --porcelain", 0, porcelain_z({"?? f.txt", "?? a\nb.txt"}));
+        shell.on("git rev-parse --show-toplevel", 0, root.string() + "\n");
+        shell.on("command -v gh", 127, "");
+        CommandLog log;
+        return run_co(
+            [](FakeShell& sh,
+               const std::filesystem::path& r,
+               CommandLog& l) -> asio::awaitable<Evidence> {
+                EvidenceCollector c(sh, r, "abc");
+                co_return co_await c.collect("done", l, "goal");
+            },
+            shell,
+            root,
+            log);
+    };
+    const auto before = collect();
+    CHECK(before.diff_stat.find("new file a\\nb.txt") != std::string::npos);
+    CHECK(before.render().find("\nb.txt") == std::string::npos); // no line of its own
+    dir.write("repo /f.txt", "two");
+    CHECK(collect().fingerprint() != before.fingerprint());
+}
+
 TEST_CASE("ladder: no progress climbs rung by rung, rung 4 failing stops with Deferred",
           "[agent][judge]") {
     Ladder ladder;
