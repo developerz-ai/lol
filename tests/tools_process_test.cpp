@@ -183,7 +183,10 @@ TEST_CASE("a child dies when its parent is SIGKILLed (pdeathsig)", "[tools][proc
         asio::io_context io;
         auto c = Child::spawn(io.get_executor(), sh("sleep 30"));
         const pid_t pid = c ? (*c)->pid() : -1;
-        (void)::write(fds[1], &pid, sizeof pid);
+        // the parent fails the test if the pid never arrives; nothing to do with a short write
+        if (::write(fds[1], &pid, sizeof pid) != static_cast<ssize_t>(sizeof pid)) {
+            ::_exit(1);
+        }
         ::pause();
         ::_exit(0);
     }

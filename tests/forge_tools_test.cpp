@@ -120,6 +120,7 @@ TEST_CASE("pr_merge merges exactly the green head sha", "[tools][forge]") {
     CHECK(f.gh.count("pr merge 12 --rebase --delete-branch --match-head-commit "
                      "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") == 1);
     CHECK(f.gh.count("--admin") == 0);
+    INFO(r.content);
     CHECK(has(r.content, "merge sha 0123456789abcdef0123456789abcdef01234567"));
     CHECK(f.gh.count("api graphql") == 1); // the recorded green sha, no second status call
 }
@@ -236,9 +237,13 @@ TEST_CASE("digest_log keeps error windows once, then the tail", "[tools][forge]"
     CHECK(has(d, "step output 116"));           // 5 lines of context before line 121
     CHECK(has(d, "last 100 lines:"));
     CHECK(has(d, "step output 199"));
-    // the window around the FAILED line is printed once although two lines matched in it
+    // the windows reach into the last 100 lines: printed there, once
+    CHECK(has(d, "(all in the last lines below)"));
     const auto first = d.find("with expansion: 2 == 3");
     CHECK(d.find("with expansion: 2 == 3", first + 1) == std::string::npos);
+    // an early window stays above the tail; one inside the tail is printed only there
+    CHECK(forge::digest_log("a\nerror x\nb\nc\nd\ne\nf\nerror y\n", 1, 2) ==
+          "error lines:\na\nerror x\nb\nlast 2 lines:\nf\nerror y");
     CHECK(has(forge::digest_log("all good\nfine\n"), "(none matched"));
 }
 

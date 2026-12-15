@@ -71,6 +71,7 @@ private:
     void end_line();
     void push_line(std::string line);
     void overflow_to_disk();
+    void flush_spill();
     void write_spill(std::string_view text);
     [[nodiscard]] bool novel(std::string_view line);
 

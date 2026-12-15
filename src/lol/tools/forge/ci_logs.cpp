@@ -180,9 +180,13 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
         lines.push_back(strip_stamp(line));
         log = nl == std::string_view::npos ? std::string_view{} : log.substr(nl + 1);
     }
+    // Windows that reach into the tail are printed there, once, not twice.
+    const auto from = lines.size() > tail ? lines.size() - tail : 0;
     std::vector<bool> keep(lines.size(), false);
+    bool matched = false;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (interesting(lines[i])) {
+            matched = true;
             const auto lo = i > context ? i - context : 0;
             const auto hi = std::min(lines.size() - 1, i + context);
             for (auto k = lo; k <= hi; ++k) {
@@ -193,7 +197,7 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
     std::string out = "error lines:\n";
     std::size_t shown = 0;
     bool any = false;
-    for (std::size_t i = 0; i < lines.size(); ++i) {
+    for (std::size_t i = 0; i < from; ++i) {
         if (!keep[i]) {
             continue;
         }
@@ -209,10 +213,11 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
         any = true;
         ++shown;
     }
-    if (!any) {
+    if (!matched) {
         out += "(none matched error|failed|panic|assert|✗)\n";
+    } else if (!any) {
+        out += "(all in the last lines below)\n";
     }
-    const auto from = lines.size() > tail ? lines.size() - tail : 0;
     out += std::format("last {} lines:\n", lines.size() - from);
     for (auto i = from; i < lines.size(); ++i) {
         out += lines[i];

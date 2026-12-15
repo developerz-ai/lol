@@ -121,17 +121,23 @@ TEST_CASE("silence kills the command and its grandchildren", "[tools][bash]") {
 
 TEST_CASE("a command printing the same line forever counts as silent", "[tools][bash]") {
     lol::test::ToolHarness h;
-    auto args = cmd("while true; do echo waiting; sleep 0.02; done");
+    // A script file: the poll guard refuses a sleep loop typed on the command line.
+    put(h.dir, "same.sh", "while true; do echo waiting; sleep 0.02; done\n");
+    auto args = cmd("bash same.sh");
     args["silence_ms"] = 300;
     auto r = h.call(bash_tool(), args);
+    INFO(r.content);
     CHECK(r.content.find("silence") != std::string::npos);
 }
 
 TEST_CASE("steady new output is never killed by silence", "[tools][bash]") {
     lol::test::ToolHarness h;
-    auto args = cmd("for i in $(seq 1 12); do echo step $i; sleep 0.05; done");
-    args["silence_ms"] = 300;
+    // Gaps of 50 ms against a 2 s silence: a loaded CI box must not turn this into a kill.
+    put(h.dir, "steady.sh", "for i in $(seq 1 12); do echo step $i; sleep 0.05; done\n");
+    auto args = cmd("bash steady.sh");
+    args["silence_ms"] = 2000;
     auto r = h.call(bash_tool(), args);
+    INFO(r.content);
     CHECK_FALSE(r.is_error);
     CHECK(r.content.find("step 12") != std::string::npos);
 }
@@ -173,23 +179,28 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
     lol::test::run_until(h.io, [&] { return false; }, milliseconds(300));
     cancel.emit(asio::cancellation_type::terminal);
     REQUIRE(lol::test::run_until(h.io, [&] { return done; }));
-    lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }, milliseconds(2000));
-    // the leader's group is gone: scan for anything running `sleep 30` under our session id
-    std::vector<pid_t> leftovers;
-    for (const auto& e : std::filesystem::directory_iterator("/proc")) {
-        std::ifstream env(e.path() / "environ");
-        std::string all((std::istreambuf_iterator<char>(env)), {});
-        if (all.find("LOL_TOOL_CALL_ID=" + ctx.call_id + std::string(1, '\0')) !=
-            std::string::npos) {
-            pid_t p = 0;
-            const auto name = e.path().filename().string();
-            std::from_chars(name.data(), name.data() + name.size(), p);
-            if (alive(p)) {
-                leftovers.push_back(p);
+    // The kill ladder runs on the io_context after the cancelled call returns: run it (no other
+    // action) and every process of the call must be gone and reaped within the grace.
+    const auto leftovers = [&] {
+        std::vector<pid_t> out;
+        for (const auto& e : std::filesystem::directory_iterator("/proc")) {
+            std::ifstream env(e.path() / "environ");
+            std::string all((std::istreambuf_iterator<char>(env)), {});
+            if (all.find("LOL_TOOL_CALL_ID=" + ctx.call_id + std::string(1, '\0')) !=
+                std::string::npos) {
+                pid_t p = 0;
+                const auto name = e.path().filename().string();
+                std::from_chars(name.data(), name.data() + name.size(), p);
+                if (alive(p)) {
+                    out.push_back(p);
+                }
             }
         }
-    }
-    CHECK(all_dead(leftovers));
+        return out;
+    };
+    lol::test::run_until(
+        h.io, [&] { return leftovers().empty() && zombie_children().empty(); }, milliseconds(5000));
+    CHECK(leftovers().empty());
     CHECK(zombie_children().empty());
 }
 

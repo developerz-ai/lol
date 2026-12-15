@@ -67,6 +67,7 @@ bool OutputCapture::feed(std::string_view raw) {
     }
     raw_bytes_ += raw.size();
     sanitize(raw);
+    flush_spill(); // the log is read live (`read` on a running task), not only after finish()
     return saw_novel_;
 }
 
@@ -78,6 +79,7 @@ void OutputCapture::finish() {
     if (!line_.empty()) {
         end_line();
     }
+    flush_spill();
 }
 
 void OutputCapture::sanitize(std::string_view raw) {
@@ -211,6 +213,13 @@ void OutputCapture::overflow_to_disk() {
     for (const auto& l : tail_) {
         write_spill(l);
         write_spill("\n");
+    }
+}
+
+void OutputCapture::flush_spill() {
+    if (spill_ && std::fflush(spill_.get()) != 0) {
+        spill_error_ = std::format("{}: {}", spill_path_.string(), std::strerror(errno));
+        spill_.reset();
     }
 }
 

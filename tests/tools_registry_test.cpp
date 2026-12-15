@@ -83,7 +83,7 @@ private:
         }
         std::vector<std::string> alts{word()};
         while (peek() == '|' || (peek() == '\\' && s_.at(i_ + 1) == '|')) {
-            i_ += peek() == '\\' ? 2 : 1;
+            i_ += peek() == '\\' ? 2U : 1U;
             alts.push_back(word());
         }
         Spec t;

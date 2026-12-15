@@ -189,8 +189,10 @@ json::object coerce_object(json::object obj, const json::object& schema) {
     for (const auto& a : kArgAliases) {
         if (!p.contains(a.from) && p.contains(a.to) && obj.contains(a.from) &&
             !obj.contains(a.to)) {
-            obj[a.to] = obj[a.from];
+            // take the value out first: inserting a.to may grow obj and move every element
+            json::value value = std::move(obj[a.from]);
             obj.erase(a.from);
+            obj[a.to] = std::move(value);
         }
     }
     json::object out;
