@@ -1,14 +1,18 @@
-// The registry serves every tool schema of docs/idea/15-contracts.md § 3 / § 3b verbatim: this test
-// parses the contract's argument notation and compares it field by field with the JSON Schema each
-// tool registers. Changing a schema means changing the doc in the same PR.
+// The registry serves every tool schema of docs/idea/15-contracts.md § 3 / § 3b / § 9 verbatim:
+// this test parses the contract's argument notation and compares it field by field with the JSON
+// Schema each tool registers. Changing a schema means changing the doc in the same PR.
 
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/mcp/gateway.hpp"
+#include "lol/tools/mcp/manager.hpp"
 
 #include "support/tools_fakes.hpp"
 
+#include <boost/asio/io_context.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -31,7 +35,8 @@ std::filesystem::path repo_root() {
 // The contract notation: {a: string, b?: int (note), c: [string] (1–20), d: [{x, y?: bool}], e:
 // p|q}
 struct Spec {
-    std::string type; // string, integer, boolean, array, object
+    std::string type;  // string, integer, boolean, array, object
+    bool open = false; // `object`: any object, its properties are not part of the contract
     std::vector<std::string> enum_values;
     std::map<std::string, std::pair<bool, Spec>> fields; // name → (optional, spec)
     std::shared_ptr<Spec> items;
@@ -92,6 +97,9 @@ private:
         if (alts.size() > 1) {
             t.type = "string";
             t.enum_values = alts;
+        } else if (alts[0] == "object") {
+            t.type = "object";
+            t.open = true;
         } else if (alts[0] == "int") {
             t.type = "integer";
         } else if (alts[0] == "bool" || alts[0] == "false" || alts[0] == "true") {
@@ -149,7 +157,7 @@ private:
     std::size_t i_ = 0;
 };
 
-// | `name` | `{args}` | result | rows of the § 3 and § 3b tables.
+// | `name` | `{args}` | result | rows of the § 3, § 3b and § 9 tables.
 std::map<std::string, std::string> contract_rows() {
     std::ifstream f(repo_root() / "docs" / "idea" / "15-contracts.md");
     REQUIRE(f);
@@ -195,7 +203,7 @@ void compare(const Spec& want, const json::object& got, const std::string& where
             CHECK(got.at("maxItems").to_number<long>() == lol::test::must(want.max_items));
         }
     }
-    if (want.type == "object") {
+    if (want.type == "object" && !want.open) {
         const auto& props =
             got.contains("properties") ? got.at("properties").as_object() : json::object{};
         std::set<std::string> want_names;
@@ -231,8 +239,14 @@ void compare(const Spec& want, const json::object& got, const std::string& where
 TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
     Registry registry;
     REQUIRE(register_builtins(registry, {.done_when = true, .forge = true}));
+    boost::asio::io_context io;
+    mcp::Manager manager(io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr);
+    for (auto& t : mcp::gateway_tools(manager, Tier::main)) {
+        const auto added = registry.add(std::move(t));
+        REQUIRE(added);
+    }
     const auto rows = contract_rows();
-    // task, send, ask and set_models belong to the agent (slice 07); mcp__* is the server's own.
+    // task, send and ask belong to the agent (slice 07).
     const std::set<std::string> agent_owned{"task", "send", "ask"};
     std::set<std::string> covered;
     for (const auto& [name, args] : rows) {
@@ -261,5 +275,53 @@ TEST_CASE("built-in registration order is stable", "[tools][registry]") {
     CHECK(json::serialize(a.definitions()) == json::serialize(b.definitions()));
     CHECK(a.names().front() == "bash");
     CHECK(a.find("done_when") == nullptr);
-    CHECK(a.find("pr_status") == nullptr);
+    CHECK(a.find("pr") == nullptr);
+}
+
+TEST_CASE("the read-only tier registers read tools only", "[tools][registry]") {
+    Registry r;
+    REQUIRE(register_builtins(r, {.done_when = true, .forge = true, .tier = Tier::read_only}));
+    for (const auto* write : {"bash", "edit", "write", "todo", "undo", "done_when", "pr_write"}) {
+        INFO(write);
+        CHECK(r.find(write) == nullptr);
+    }
+    for (const auto* read : {"read", "grep", "glob", "web", "skill", "pr"}) {
+        INFO(read);
+        CHECK(r.find(read) != nullptr);
+    }
+}
+
+TEST_CASE("resolve_action: unknown, missing, and refused for the tier", "[tools][registry]") {
+    constexpr std::array<Action, 3> actions{Action{.name = "status", .read_only = true},
+                                            Action{.name = "list", .read_only = true},
+                                            Action{.name = "merge", .read_only = false}};
+    const auto ro = allowed_actions(actions, Tier::read_only);
+    const auto all = allowed_actions(actions, Tier::main);
+    CHECK(ro.size() == 2);
+    CHECK(all.size() == 3);
+
+    const auto unknown = resolve_action({{"action", "nope"}}, "t", actions, all, "status");
+    REQUIRE_FALSE(unknown);
+    CHECK(unknown.error().find("unknown action `nope`: one of status, list, merge") !=
+          std::string::npos);
+
+    const auto refused = resolve_action({{"action", "merge"}}, "t", actions, ro, "status");
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().find("not available to a read-only agent") != std::string::npos);
+    CHECK(refused.error().find("main agent") != std::string::npos);
+
+    const auto required = resolve_action({}, "t", actions, all, "");
+    REQUIRE_FALSE(required);
+    CHECK(required.error().find("`action` is required") != std::string::npos);
+
+    CHECK(resolve_action({}, "t", actions, all, "status") == std::string("status"));
+    CHECK(resolve_action({{"action", nullptr}}, "t", actions, all, "list") == std::string("list"));
+    CHECK(resolve_action({{"action", "merge"}}, "t", actions, all, "status") ==
+          std::string("merge"));
+
+    auto schema = lol::tools::schema(
+        R"json({"type":"object","properties":{"action":{"type":"string","description":"d"}}})json");
+    set_action_enum(schema, ro);
+    CHECK(json::serialize(schema.at("properties").at("action")) ==
+          R"({"type":"string","description":"d","enum":["status","list"]})");
 }

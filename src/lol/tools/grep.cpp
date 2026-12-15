@@ -1,6 +1,7 @@
 // grep (contracts § 3): `rg --json` when rg is on PATH, else Boost.Regex over the same walk rules.
 // Both engines yield GrepFindings and share one renderer, so the model sees one format.
 
+#include "lol/simd/simd.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
@@ -173,6 +174,9 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     std::size_t skipped_big = 0;
     bool too_complex = false;
     const GlobFilter filter(q.glob);
+    // No regex syntax and case-sensitive: the pattern is a literal, and most files lack it.
+    const bool literal =
+        !q.case_insensitive && q.pattern.find_first_of("\\^$.|?*+()[]{}") == std::string::npos;
     auto budget = q.max == 0 ? std::numeric_limits<std::size_t>::max() : q.max;
     // An explicitly named file is searched whatever the glob says (as rg does).
     auto search_file = [&](const std::filesystem::path& abs, std::string_view rel, bool named) {
@@ -199,6 +203,9 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
         const auto& content = *read;
         if (looks_binary(*content)) {
             return true;
+        }
+        if (literal && simd::find_literal(*content, q.pattern) == simd::kNpos) {
+            return true; // a literal absent from the file is absent from every line of it
         }
         FileHits hits{.path = display_path(abs, q.cwd), .lines = {}};
         try {

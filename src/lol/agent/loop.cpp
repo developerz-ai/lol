@@ -1,11 +1,3 @@
-// GCC's -Wnull-dereference runs after inlining and, under -O2 -fsanitize=thread, flags the
-// strand comparison Asio reaches through any_executor::equal_ex (a pointer Asio has already
-// checked); the same false positive src/lol/net silences. Suppression covers only the headers
-// first included here: this file's own code keeps the warning.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
-#endif
 #include "lol/agent/loop.hpp"
 
 #include "lol/agent/files.hpp"
@@ -25,9 +17,6 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 namespace lol::agent {
 
@@ -402,14 +391,6 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
     return {};
 }
 
-// GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
-// coroutine's ramp under -O2 and then reports the frame's own operator delete as a mismatch. It
-// is the pair Asio declares; the false positive is scoped to this one function, as in
-// src/lol/provider/fuel.cpp.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-#endif
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     // The turn runs on the strand cancel() emits on, so a cancellation check and the slot a
     // stream or tool call installs can never race the emit (from any thread).
@@ -610,8 +591,5 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
     }
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 } // namespace lol::agent

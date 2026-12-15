@@ -7,6 +7,8 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <expected>
+#include <filesystem>
 #include <string>
 
 using lol::test::ToolHarness;
@@ -105,6 +107,34 @@ TEST_CASE("write: through a symlink edits the target and keeps the link", "[tool
     REQUIRE_FALSE(write(h, "link.txt", "new\n").is_error);
     CHECK(std::filesystem::is_symlink(h.dir / "link.txt"));
     CHECK(slurp(h.dir, "real.txt") == "new\n");
+}
+
+TEST_CASE("write: ownership is checked where a symlink lands", "[tools][write]") {
+    ToolHarness h;
+    const auto owned = put(h.dir, "theirs/a.txt", "x\n");
+    const auto fresh = h.dir / "theirs/new.txt";
+    std::filesystem::create_symlink(owned, h.dir / "mine.txt");
+    std::filesystem::create_symlink(fresh, h.dir / "dangling.txt");
+    read_it(h, "mine.txt");
+    auto ctx = h.ctx();
+    const auto theirs = std::filesystem::canonical(h.dir / "theirs");
+    ctx.may_write = [&](const std::filesystem::path& p) -> std::expected<void, std::string> {
+        if (p.parent_path() == theirs) {
+            return std::unexpected(std::string("owned by worker-2"));
+        }
+        return {};
+    };
+    for (const auto* link : {"mine.txt", "dangling.txt"}) {
+        CAPTURE(link);
+        const auto r = lol::test::run(
+            h.io,
+            lol::tools::write_tool().run(
+                {{"path", (h.dir / link).string()}, {"content", "clobbered\n"}}, ctx));
+        CHECK(r.is_error);
+        CHECK(has(r.content, "owned by worker-2"));
+    }
+    CHECK(slurp(h.dir, "theirs/a.txt") == "x\n");
+    CHECK_FALSE(std::filesystem::exists(fresh));
 }
 
 TEST_CASE("write: a hard-linked file is refused, every link unchanged", "[tools][write]") {

@@ -34,6 +34,9 @@ public:
     boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,
                                                     const agent::CallContext& ctx) override;
 
+    // The named agent's per-turn tool guards start over; every other agent's stay.
+    void begin_turn(std::string_view agent) override;
+
     // The state of one agent (main's reminders are drained by the REPL between turns too).
     [[nodiscard]] tools::AgentState& state(std::string_view agent);
 

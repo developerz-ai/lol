@@ -5,8 +5,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <fstream>
+#include <future>
 #include <iterator>
 
 using namespace lol::app;
@@ -296,7 +298,7 @@ TEST_CASE(
     }
 }
 
-TEST_CASE("app: the suggested command removes the worktree and its branch, odd paths too",
+TEST_CASE("app: the suggested command shows what is unsaved now and removes nothing, odd paths too",
           "[app]") {
     const TempDir dir;
     GitRunner git{dir.path()};
@@ -313,13 +315,53 @@ TEST_CASE("app: the suggested command removes the worktree and its branch, odd p
     const auto found = removable_worktrees(root, git.runner());
     REQUIRE(found.has_value());
     REQUIRE(found->size() == 1);
-    const std::vector<std::string> argv{"sh", "-c", found->front().command};
+    // Saved after the look: the command the user is given must show it, not delete it.
+    write_file(root / ".git" / "info" / "exclude", ".env\n");
+    write_file(wt->path / ".env", "MINE=1\n");
+    const std::vector<std::string> argv{"sh", "-c", found->front().inspect};
     const auto ran = git.runner()(argv, dir.path());
     REQUIRE(ran.has_value());
     INFO(ran->err);
     CHECK(ran->exit == 0);
-    CHECK_FALSE(std::filesystem::exists(wt->path));
-    CHECK(git.git(root, {"branch", "--list", "lol/done"}).empty());
+    CHECK(ran->out.contains(".env"));
+    CHECK(slurp(wt->path / ".env") == "MINE=1\n");
+    CHECK(git.git(root, {"branch", "--list", "lol/done"}).contains("lol/done"));
+}
+
+TEST_CASE("app: two `lol -w` starts for one new name share the checkout, set up once",
+          "[app][concurrency]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / "CLAUDE.md", "## Commands\n```bash\n./setup.sh\n```\n");
+    write_file(root / "setup.sh", "echo ran >> setups\n");
+    std::filesystem::permissions(root / "setup.sh", std::filesystem::perms::owner_all);
+    git.git(root, {"add", "-A"});
+    git.git(root, {"commit", "-q", "-m", "setup"});
+
+    GitRunner other_git{dir.path()};
+    std::future<std::expected<Worktree, Error>> other;
+    // The second start runs while the first has decided to create but has not yet: without a lock
+    // it finishes in that gap, and the first one's `git worktree add` then fails.
+    const RunCommand first = [&, run = git.runner()](std::span<const std::string> argv,
+                                                     const std::filesystem::path& cwd) {
+        if (!other.valid() && std::ranges::find(argv, "add") != argv.end()) {
+            other = std::async(std::launch::async,
+                               [&] { return ensure_worktree(root, "demo", other_git.runner()); });
+            (void)other.wait_for(std::chrono::seconds{1});
+        }
+        return run(argv, cwd);
+    };
+    const auto a = ensure_worktree(root, "demo", first);
+    REQUIRE(other.valid());
+    const auto b = other.get();
+    INFO((a ? std::string{} : a.error().message) << (b ? std::string{} : b.error().message));
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK(a->created);
+    CHECK_FALSE(b->created);
+    CHECK(a->path == b->path);
+    CHECK(slurp(a->path / "setups") == "ran\n");
 }
 
 TEST_CASE("app: lol state is excluded from git only inside a repo", "[app]") {

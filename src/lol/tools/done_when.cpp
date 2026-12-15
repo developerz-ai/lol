@@ -30,7 +30,8 @@ Tool done_when_tool() {
     return Tool{
         .name = "done_when",
         .description =
-            "Record what done means for this goal: checkable outcomes (a command that passes, a PR "
+            "First call on a goal with a finish line (\"done when …\", \"make X work\"): record "
+            "what done means as checkable outcomes (a command that passes, a PR "
             "merged, a behaviour visible). Call it once at the start; call again to refine — the "
             "list is replaced. The judge checks the run against these items.",
         .schema = schema(R"({

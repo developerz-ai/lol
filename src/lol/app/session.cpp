@@ -20,6 +20,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/mcp/config.hpp"
+#include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/services.hpp"
 
 #include <signal.h>
@@ -46,7 +47,6 @@ namespace asio = boost::asio;
 namespace {
 
 constexpr std::string_view kDefaultModelKey = "default_model";
-constexpr auto kMcpSettle = std::chrono::seconds{5};
 constexpr auto kMcpShutdown = std::chrono::seconds{1};
 
 Error setup_error(std::string message, std::string fix = {}) {
@@ -631,7 +631,7 @@ std::expected<void, Error> Session::open_tools() {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); }});
 
-    // The forge tools (pr_create, pr_status, …) need a GitHub remote and a logged-in gh.
+    // The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh.
     bool forge = false;
     if (!repo_root_.empty()) {
         const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
@@ -647,11 +647,6 @@ std::expected<void, Error> Session::open_tools() {
         }
     }
     log::info("forge tools {}", forge ? "on" : "off");
-    if (auto ok = tools::register_builtins(registry_, {.done_when = false, .forge = forge}); !ok) {
-        return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
-    }
-    executor_ = std::make_unique<tools::LocalExecutor>(registry_);
-
     const auto mcp_files =
         tools::mcp::default_files(repo_root_.empty() ? cwd_ : repo_root_, home_dir());
     auto mcp_config = tools::mcp::load(mcp_files, tools::mcp::process_env());
@@ -662,21 +657,29 @@ std::expected<void, Error> Session::open_tools() {
     mcp_options.cwd = cwd_;
     mcp_ = std::make_unique<tools::mcp::Manager>(
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
-    if (!mcp_config.servers.empty()) {
-        mcp_->start(std::move(mcp_config.servers));
-        // The first turn sees the servers that came up in time; later ones join next turn.
-        const auto deadline = std::chrono::steady_clock::now() + kMcpSettle;
-        while (!mcp_->settled() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    mcp_->start(std::move(mcp_config.servers)); // dials nothing: the first mcp_* call does
+
+    // Main and workers get every tool; explore and review agents the reading ones only.
+    for (const auto tier : {tools::Tier::main, tools::Tier::read_only}) {
+        auto& set = tier == tools::Tier::main ? main_tools_ : read_only_tools_;
+        if (auto ok = tools::register_builtins(set.registry,
+                                               {.done_when = false, .forge = forge, .tier = tier});
+            !ok) {
+            return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
         }
-        mcp_->sync(registry_);
+        for (auto& tool : tools::mcp::gateway_tools(*mcp_, tier)) {
+            if (auto ok = set.registry.add(std::move(tool)); !ok) {
+                return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
+            }
+        }
+        set.executor = std::make_unique<tools::LocalExecutor>(set.registry);
+        set.toolbox = std::make_unique<RegistryToolbox>(
+            set.registry,
+            *set.executor,
+            *tool_services_,
+            RegistryToolbox::Where{
+                .repo_root = repo_root_, .scratch_dir = scratch_dir_, .session_id = {}});
     }
-    toolbox_ = std::make_unique<RegistryToolbox>(registry_,
-                                                 *executor_,
-                                                 *tool_services_,
-                                                 RegistryToolbox::Where{.repo_root = repo_root_,
-                                                                        .scratch_dir = scratch_dir_,
-                                                                        .session_id = {}});
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
     return {};
 }
@@ -838,7 +841,7 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     hive_ = agent::Hive::create(
         io_.get_executor(),
         agent::HiveDeps{.model = *hub_,
-                        .tools = *toolbox_,
+                        .tools = *main_tools_.toolbox,
                         .observer = fanout_,
                         .shell = *shell_,
                         .post = *post_,
@@ -849,7 +852,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                         .cwd = cwd_,
                         .scratch_dir = scratch_dir_,
                         .commands = &commands_,
-                        .compactor = compactors_.back().get()},
+                        .compactor = compactors_.back().get(),
+                        .read_only_tools = read_only_tools_.toolbox.get()},
         agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
                                                     : agent::kDefaultWidth,
                          .system = system_,
@@ -1066,23 +1070,23 @@ void Session::start_background() {
     });
     if (!repo_root_.empty() && launch_.run.worktree.empty()) {
         const auto root = repo_root_;
-        background_->start(
-            "worktrees", [root, tell = launch_.tell](const std::stop_token&) -> std::string {
-                auto done = removable_worktrees(root, run_git);
-                if (!done) {
-                    return done.error().message;
+        background_->start("worktrees", [this, root](const std::stop_token&) -> std::string {
+            auto done = removable_worktrees(root, run_git);
+            if (!done) {
+                return done.error().message;
+            }
+            for (const auto& w : *done) {
+                log::info("worktrees: {} is merged: {}", w.path.string(), w.inspect);
+                if (launch_.tell) {
+                    launch_.tell(scrubber_->scrub(
+                        std::format("{} is merged; nothing was unsaved when lol started. "
+                                    "Done with it? Look again before you remove it: {}",
+                                    w.branch,
+                                    w.inspect)));
                 }
-                for (const auto& w : *done) {
-                    log::info("worktrees: {} is merged: {}", w.path.string(), w.command);
-                    if (tell) {
-                        tell(std::format(
-                            "{} is merged and has nothing unsaved. If nothing uses it: {}",
-                            w.branch,
-                            w.command));
-                    }
-                }
-                return {};
-            });
+            }
+            return {};
+        });
     }
 }
 
@@ -1203,7 +1207,7 @@ Outcome Session::run_line(const std::string& line) {
         local.push_back(agent::done_when_tool(goal));
     }
     local.push_back(with_catalog(staff_board_->tool()));
-    agent::ToolSet tools(*toolbox_, std::move(local));
+    agent::ToolSet tools(*main_tools_.toolbox, std::move(local));
     Checkpointing observer(
         fanout_,
         [this](const std::vector<provider::Message>& history) { save_messages(history); },

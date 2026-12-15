@@ -1,4 +1,5 @@
 #include "lol/tools/mcp/client.hpp"
+#include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/http.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
@@ -9,6 +10,7 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -26,6 +28,17 @@ ServerConfig http_config() {
     c.url = "https://mcp.example.test/mcp";
     c.headers = {{"Authorization", "Bearer t"}};
     return c;
+}
+
+// The gateway's mcp_call, bound to m.
+lol::tools::Tool call_tool(Manager& m) {
+    for (auto& t : gateway_tools(m, lol::tools::Tier::main)) {
+        if (t.name == "mcp_call") {
+            return t;
+        }
+    }
+    FAIL("no mcp_call in the gateway");
+    return {};
 }
 
 json::value init_result() {
@@ -261,18 +274,16 @@ TEST_CASE("mcp http: after a session expiry the next call opens a new session; n
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    lol::tools::Registry reg;
-    m.sync(reg);
-    const auto* tool = reg.find("mcp__remote__a");
-    REQUIRE(tool != nullptr);
+    const auto tool = call_tool(m);
+    const json::object args{{"server", "remote"}, {"tool", "a"}};
 
-    const auto first = h.call(*tool, json::object{});
+    const auto first = h.call(tool, args); // dials (lazily), then the call meets the expiry
     CHECK(first.is_error);
     CHECK(first.content.find("session expired") != std::string::npos);
-    const auto second = h.call(*tool, json::object{});
+    const auto second = h.call(tool, args);
     INFO(second.content);
     CHECK_FALSE(second.is_error);
-    CHECK(second.content == "done");
+    CHECK(second.content == "[mcp remote · a]\ndone");
     std::size_t calls = 0;
     for (const auto& r : http.requests) {
         calls += r.body.find("tools/call") != std::string::npos ? 1UZ : 0UZ;
@@ -362,8 +373,7 @@ TEST_CASE("mcp http: diagnostics name the endpoint without query, userinfo or fr
     CHECK(said.find("frag") == std::string::npos);
 }
 
-TEST_CASE("mcp manager: a deferred one-line description never splits a UTF-8 character",
-          "[tools][mcp]") {
+TEST_CASE("mcp_list_tools: a one-line description never splits a UTF-8 character", "[tools][mcp]") {
     lol::test::ToolHarness h;
     FakeHttp http;
     http.replies.push_back(FakeHttp::json_result(init_result()));
@@ -375,40 +385,16 @@ TEST_CASE("mcp manager: a deferred one-line description never splits a UTF-8 cha
              {"name", "t"}, {"description", desc}, {"inputSchema", json::object{}}}}}}));
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
-    o.defer_threshold = 0; // every tool deferred to one line
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
-    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    lol::tools::Registry reg;
-    m.sync(reg);
-    const auto* tool = reg.find("mcp__remote__t");
-    REQUIRE(tool != nullptr);
-    CHECK(tool->description == std::string(119, 'a') + "…");
-    lol::test::run(h.io, m.shutdown());
-}
-
-TEST_CASE("mcp manager: a server down at start with no cached tools retries on its own",
-          "[tools][mcp][concurrency]") {
-    lol::test::ToolHarness h;
-    FakeHttp http;
-    http.replies.push_back(FakeHttp::status(503, "starting")); // first handshake fails
-    http.replies.push_back(FakeHttp::json_result(init_result()));
-    http.replies.push_back(FakeHttp::status(202));
-    http.replies.push_back(FakeHttp::json_result(tools_page("t")));
-    ManagerOptions o;
-    o.connect_deadline = std::chrono::seconds(5);
-    o.cold_backoff = std::chrono::milliseconds(50);
-    Manager m(h.io.get_executor(), o, nullptr, &http);
-    m.start({http_config()});
-    // No tool is advertised while it is down, so no call could retry it: the timer must.
-    CHECK(lol::test::run_until(
-        h.io,
-        [&m] {
-            return std::ranges::any_of(m.status(), [](const std::string& l) {
-                return l.find("remote: 1 tools") != std::string::npos;
-            });
-        },
-        std::chrono::seconds(3)));
+    const auto tools = gateway_tools(m, lol::tools::Tier::main);
+    const auto list =
+        std::ranges::find(tools, std::string("mcp_list_tools"), &lol::tools::Tool::name);
+    REQUIRE(list != tools.end());
+    const auto r = h.call(*list, json::object{{"server", "remote"}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content.find(std::string(119, 'a') + "…") != std::string::npos);
+    CHECK(r.content.find("\xC3…") == std::string::npos);
     lol::test::run(h.io, m.shutdown());
 }
 
@@ -424,8 +410,8 @@ TEST_CASE("mcp http: a notification past its deadline is not sent", "[tools][mcp
     CHECK(http.requests.empty());
 }
 
-TEST_CASE("mcp manager: calls after shutdown fail at once; a reconfigured server's old entry "
-          "is refused",
+TEST_CASE("mcp manager: a reconfigured server is dialled at its new address; after shutdown "
+          "calls fail at once",
           "[tools][mcp]") {
     lol::test::ToolHarness h;
     FakeHttp http;
@@ -434,34 +420,33 @@ TEST_CASE("mcp manager: calls after shutdown fail at once; a reconfigured server
         http.replies.push_back(FakeHttp::status(202));
         http.replies.push_back(FakeHttp::json_result(tools_page("a")));
     }
+    http.replies.push_back(FakeHttp::json_result(
+        json::object{{"content", json::array{json::object{{"type", "text"}, {"text", "x"}}}}}));
     ManagerOptions o;
     o.connect_deadline = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    lol::tools::Registry reg;
-    m.sync(reg);
-    const auto* old_entry = reg.find("mcp__remote__a");
-    REQUIRE(old_entry != nullptr);
-    const auto old_tool = *old_entry; // kept across the next sync, as a model's stale call would
+    CHECK(http.requests.empty()); // lazy: nothing sent before the first use
+    REQUIRE(lol::test::run(h.io, m.list({})).at(0).state == "ready");
+    CHECK(http.requests.back().url == "https://mcp.example.test/mcp");
 
     auto moved = http_config();
     moved.url = "https://other.example.test/mcp";
     m.reconcile({moved});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    const auto before = http.requests.size();
-    const auto stale = h.call(old_tool, json::object{});
-    CHECK(stale.is_error);
-    CHECK(stale.content.find("reconfigured") != std::string::npos);
-    CHECK(http.requests.size() == before); // nothing was sent to the replacement
+    const auto tool = call_tool(m);
+    CHECK_FALSE(h.call(tool, json::object{{"server", "remote"}, {"tool", "a"}}).is_error);
+    CHECK(http.requests.back().url == "https://other.example.test/mcp");
 
     lol::test::run(h.io, m.shutdown());
-    m.sync(reg);
+    const auto sent = http.requests.size();
     const auto t0 = std::chrono::steady_clock::now();
-    const auto after = h.call(old_tool, json::object{});
+    const auto after = h.call(tool, json::object{{"server", "remote"}, {"tool", "a"}});
     CHECK(after.is_error);
     CHECK(after.content.find("shut down") != std::string::npos);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+    CHECK(http.requests.size() == sent);
 }
 
 TEST_CASE("mcp manager: an image over the result cap is omitted and said so", "[tools][mcp]") {
@@ -482,18 +467,14 @@ TEST_CASE("mcp manager: an image over the result cap is omitted and said so", "[
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    lol::tools::Registry reg;
-    m.sync(reg);
-    const auto* tool = reg.find("mcp__remote__shot");
-    REQUIRE(tool != nullptr);
-    const auto r = h.call(*tool, json::object{});
+    const auto r = h.call(call_tool(m), json::object{{"server", "remote"}, {"tool", "shot"}});
     CHECK_FALSE(r.image);
     CHECK(r.content.find("a picture") != std::string::npos);
     CHECK(r.content.find("[image omitted: image/png (4096 bytes base64)") != std::string::npos);
     lol::test::run(h.io, m.shutdown());
 }
 
-TEST_CASE("mcp manager: text, image and notices share one result budget", "[tools][mcp]") {
+TEST_CASE("mcp_call: text, image and notices share one result budget", "[tools][mcp]") {
     const auto run_with = [](json::array content) {
         lol::test::ToolHarness h;
         FakeHttp http;
@@ -509,11 +490,7 @@ TEST_CASE("mcp manager: text, image and notices share one result budget", "[tool
         Manager m(h.io.get_executor(), o, nullptr, &http);
         m.start({http_config()});
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-        lol::tools::Registry reg;
-        m.sync(reg);
-        const auto* tool = reg.find("mcp__remote__shot");
-        REQUIRE(tool != nullptr);
-        auto r = h.call(*tool, json::object{});
+        auto r = h.call(call_tool(m), json::object{{"server", "remote"}, {"tool", "shot"}});
         lol::test::run(h.io, m.shutdown());
         return r;
     };
@@ -526,10 +503,34 @@ TEST_CASE("mcp manager: text, image and notices share one result budget", "[tool
         CHECK(r.content.find("[image omitted: image/png (800 bytes base64)") != std::string::npos);
         CHECK(r.content.size() <= 1024);
     }
+    SECTION("text and image that fill the cap exactly leave no room for the label") {
+        const auto r = run_with(json::array{
+            json::object{{"type", "text"}, {"text", std::string(624, 't')}},
+            json::object{
+                {"type", "image"}, {"data", std::string(400, 'A')}, {"mimeType", "image/png"}}});
+        CHECK_FALSE(r.image);
+        CHECK(r.content.size() <= 1024);
+    }
+    SECTION("text that fits, but not with the notice of a dropped image") {
+        const auto r = run_with(json::array{
+            json::object{{"type", "text"}, {"text", std::string(980, 't')}},
+            json::object{
+                {"type", "image"}, {"data", std::string(400, 'A')}, {"mimeType", "image/png"}}});
+        CHECK_FALSE(r.image);
+        CHECK(r.content.find("[image omitted: image/png") != std::string::npos);
+        CHECK(r.content.find("result kept as r1") != std::string::npos); // all of it, by handle
+        CHECK(r.content.size() <= 1024);
+    }
+    SECTION("a result that is one huge key keeps its outline short") {
+        const auto r = run_with(json::array{
+            json::object{{"type", "text"}, {"text", "{\"" + std::string(60'000, 'k') + "\": 1}"}}});
+        CHECK(r.content.find("result kept as") != std::string::npos);
+        CHECK(r.content.size() <= 1024);
+    }
     SECTION("a long text with its spill notice stays within the cap") {
         const auto r = run_with(
             json::array{json::object{{"type", "text"}, {"text", std::string(50'000, 'x')}}});
-        CHECK(r.content.find("full result:") != std::string::npos);
+        CHECK(r.content.find("result kept as") != std::string::npos);
         CHECK(r.content.size() <= 1024);
     }
 }

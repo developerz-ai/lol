@@ -88,8 +88,8 @@ Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -
 4  2 days ago  /init                            done
 ```
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest.
-- Restores the full history (compacted as stored), the model staff, the cwd/worktree, the todo list, and live background state it can re-attach to (an open PR is re-read with `pr_status`).
-- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr_status`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed.
+- Restores the full history (compacted as stored), the model staff, the cwd/worktree, the todo list, and live background state it can re-attach to (an open PR is re-read with `pr {}`).
+- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed.
 - A finished session resumes as a plain conversation with all its context.
 
 ## `/model [ref]` — pick once, every role follows

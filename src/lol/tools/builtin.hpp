@@ -6,6 +6,7 @@
 
 #include "lol/tools/tool.hpp"
 
+#include <cstddef>
 #include <expected>
 #include <string>
 
@@ -20,25 +21,28 @@ struct Services;
 [[nodiscard]] Tool grep_tool();
 [[nodiscard]] Tool glob_tool();
 [[nodiscard]] Tool todo_tool();
-[[nodiscard]] Tool fetch_tool();
-[[nodiscard]] Tool web_search_tool();
+[[nodiscard]] Tool web_tool(); // read-only: fetch or search (contracts § 3a)
 [[nodiscard]] Tool skill_tool();
 [[nodiscard]] Tool done_when_tool();
 [[nodiscard]] Tool undo_tool();
 
 namespace forge {
-[[nodiscard]] Tool pr_status_tool();
-[[nodiscard]] Tool pr_wait_tool();
-[[nodiscard]] Tool ci_logs_tool();
-[[nodiscard]] Tool pr_threads_tool();
-[[nodiscard]] Tool pr_reply_tool();
-[[nodiscard]] Tool pr_merge_tool();
-[[nodiscard]] Tool pr_create_tool();
+// contracts § 3b: `pr` reads (status, threads, logs, wait), `pr_write` acts (create, reply, merge).
+[[nodiscard]] Tool pr_tool();
+[[nodiscard]] Tool pr_write_tool();
 } // namespace forge
+
+// The standing tool block (contracts § 3c): the registry's definitions() as compact JSON, held
+// under these by tests/tools_surface_test.cpp. Tokens ≈ bytes / 4 is an estimate, not a count.
+// Measured 2026-12-15: 10,140 bytes for 17 tools (was 11,755 for 19, plus every mounted MCP tool's
+// schema). Raise these only in a reviewed diff that says what the bytes buy.
+inline constexpr std::size_t kToolBlockBudgetBytes = 11UZ * 1024;
+inline constexpr std::size_t kToolCountBudget = 19;
 
 struct BuiltinOptions {
     bool done_when = false; // /feature and -p only
     bool forge = false;     // the repo has a GitHub remote and `gh auth status` passed
+    Tier tier = Tier::main; // read_only: read tools and read actions only
 };
 
 // Registers the built-ins in their fixed order (part of the cached prompt prefix).

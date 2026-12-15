@@ -39,7 +39,7 @@ boost::json::object urls(std::initializer_list<std::string_view> list) {
 struct Fixture {
     test::ToolHarness h;
     test::ScriptedHttp http;
-    tools::Tool tool = tools::fetch_tool();
+    tools::Tool tool = tools::web_tool();
 
     Fixture() { h.services.http = &http; }
 
@@ -50,7 +50,7 @@ struct Fixture {
 
 TEST_CASE("fetch without an HTTP client is an error", "[tools][web][fetch]") {
     test::ToolHarness h;
-    const auto r = h.call(tools::fetch_tool(), urls({"https://a.example/"}));
+    const auto r = h.call(tools::web_tool(), urls({"https://a.example/"}));
     CHECK(r.is_error);
     CHECK(r.content.find("no HTTP client") != std::string::npos);
 }
@@ -429,14 +429,4 @@ TEST_CASE("question goes through the summarizer; without an answer the page stay
     CHECK(r.content.find("long page") == std::string::npos);
     REQUIRE(s.questions.size() == 1);
     CHECK(s.questions[0] == "what is it?");
-}
-
-TEST_CASE("the fetch schema matches the contract", "[tools][web][fetch]") {
-    const auto t = tools::fetch_tool();
-    CHECK(t.name == "fetch");
-    const auto& props = t.schema.at("properties").as_object();
-    CHECK(props.at("urls").at("maxItems").as_int64() == 20);
-    CHECK(props.contains("raw"));
-    CHECK(props.contains("question"));
-    CHECK(t.schema.at("required").as_array().size() == 1);
 }

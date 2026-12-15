@@ -77,6 +77,16 @@ struct AgentState {
     std::vector<TodoItem> todo{};
     std::vector<std::string> done_when{};
     std::shared_ptr<Reminders> reminders = std::make_shared<Reminders>();
+    // Bumped by the agent loop at each user (or judge) message: per-turn guards key on it.
+    std::uint64_t turn = 0;
+
+    // Per-turn counters of this agent (the MCP gateway's loop guards), cleared when turn moves on.
+    struct TurnCounts {
+        std::uint64_t turn = 0;
+        std::map<std::string, int, std::less<>> seen{};
+    };
+
+    TurnCounts turn_counts{};
 };
 
 // 64-bit FNV-1a: content identity for the stale-read guard and the edit line index.

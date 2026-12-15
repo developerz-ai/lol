@@ -51,11 +51,13 @@ inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/
                                                              std::string_view name,
                                                              const RunCommand& run);
 
-// A worktree whose work is merged, and the command that removes it and its branch.
+// A worktree whose work is merged.
 struct Removable {
     std::filesystem::path path;
     std::string branch;
-    std::string command; // for the user to run: lol never does
+    // Shows what is only there now. Not a command that removes: the look is already old when the
+    // user reads it, and `git worktree remove` deletes an ignored file edited since.
+    std::string inspect;
 };
 
 // The `.claude/worktrees/*` that look safe to remove (07-storage.md § Auto maintenance): the branch

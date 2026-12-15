@@ -37,7 +37,7 @@ ScriptedModel busy_script() {
          Call{"t2",
               "task",
               R"({"role":"worker","prompt":"AGENT-B run ./long.sh","background":true})"},
-         Call{"t3", "mcp__fake__ping", R"({})"}},
+         Call{"t3", "mcp_call", R"({"server":"fake","tool":"ping"})"}},
         {Call{"t4", "bash", R"({"command":"./long.sh"})"}},
     });
     model.agent("AGENT-A", {{Call{"a0", "bash", R"({"command":"./long.sh"})"}}});

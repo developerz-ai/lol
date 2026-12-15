@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <fstream>
 #include <string>
 #include <variant>
 
@@ -534,4 +535,146 @@ TEST_CASE("guards: a staged .env under a directory with a space is found", "[gua
     REQUIRE(hits.size() == 1);
     CHECK(hits.front().file == "my app/.env");
     CHECK_FALSE(allowed(check_commit_diff(diff)));
+}
+
+// ---- public text: GitHub writes and commit messages ---------------------------------------------
+
+namespace {
+
+// Built at runtime: the public-tree scan rightly refuses these shapes as literals in the repo.
+std::string home_path() {
+    return std::string("/ho") + "me/alice/work/repo/src/main.cpp";
+}
+
+} // namespace
+
+TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write", "[guards]") {
+    const auto cmd = GENERATE(std::string(R"x(gh pr create --title t --body "out: $(bin/check)")x"),
+                              std::string(R"x(gh pr edit 3 --body "x")x"),
+                              std::string(R"x(gh pr edit 3 --title "at $(pwd)")x"),
+                              std::string(R"x(gh pr edit 3 --title "at $HOME")x"),
+                              std::string(R"x(gh pr edit 3 -t"at ${HOME}")x"),
+                              std::string(R"x(gh pr edit 3 -b"x")x"),
+                              std::string(R"x(gh pr review 3 --comment -F - <<< "at $HOME")x"),
+                              std::string("gh pr comment 3 --body-file - < notes.txt"),
+                              std::string("gh pr comment 3 -F=- < notes.txt"),
+                              std::string("gh issue create --title t -F - <<EOF\n$(pwd)\nEOF"),
+                              std::string(R"x(gh issue edit 3 --body "x")x"),
+                              std::string(R"x(gh issue create --body-file b --title "$(pwd)")x"),
+                              std::string(R"x(gh pr comment 3 --body "x")x"),
+                              std::string(R"x(gh pr review 3 --comment -b "x")x"),
+                              std::string(R"x(gh issue create --title t --body "$(cat log)")x"),
+                              std::string(R"x(gh issue comment 4 --body "x")x"),
+                              std::string(R"x(gh api graphql -f query=q -f body="$(pwd)")x"),
+                              std::string(R"x(cd sub && gh pr create --fill --body "b")x"));
+    CAPTURE(cmd);
+    const auto v = inspect_command(cmd, repo_where());
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).starts_with("not run:"));
+}
+
+TEST_CASE("guards: the gh refusal names the exact pr_write action", "[guards]") {
+    CHECK(message(inspect_command(R"x(gh pr create --body "$(x)")x", repo_where()))
+              .contains(R"x(pr_write {action: "create")x"));
+    CHECK(message(inspect_command(R"x(gh pr comment 1 --body "x")x", repo_where()))
+              .contains(R"x(pr_write {action: "reply")x"));
+    CHECK(message(inspect_command(R"x(gh issue create --body "x")x", repo_where()))
+              .contains("--body-file"));
+}
+
+TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
+    const auto cmd = GENERATE(std::string("gh pr view 3"),
+                              std::string("gh pr edit 3 --add-label bug --title 'fix: `x`'"),
+                              std::string("gh pr edit 3 --body-file tmp/lol/pr.md"),
+                              std::string("gh pr comment 3 --body-file tmp/lol/c.md"),
+                              std::string("gh pr comment 3 -F - <<'EOF'\nuse `x`\nEOF"),
+                              std::string("gh pr review 3 --approve"),
+                              std::string(R"x(gh pr edit "$PR" --add-label bug)x"),
+                              std::string("gh pr list --state open"),
+                              std::string("gh run view 7 --log-failed"),
+                              std::string("gh issue create --title t --body-file tmp/lol/issue.md"),
+                              std::string("gh api repos/o/r/pulls/3"));
+    CAPTURE(cmd);
+    CHECK(allowed(inspect_command(cmd, repo_where())));
+}
+
+TEST_CASE("guards: public text with a home path, scratch path or secret is refused", "[guards]") {
+    const auto home = scan_public_text("ok line\nsee " + home_path() + "\n");
+    REQUIRE(home.has_value());
+    const std::string home_text = home.value_or("");
+    CHECK(home_text.contains("line 2"));
+    CHECK(home_text.contains("home directory"));
+
+    const auto scratch = scan_public_text(std::string("log at /tmp/cla") + "ude-1001/x/out.txt");
+    REQUIRE(scratch.has_value());
+    const std::string scratch_text = scratch.value_or("");
+    CHECK(scratch_text.contains("scratch path"));
+
+    const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const auto secret = scan_public_text("token " + key);
+    REQUIRE(secret.has_value());
+    const std::string secret_text = secret.value_or("");
+    CHECK(secret_text.contains("secret"));
+    CHECK_FALSE(secret_text.contains(key)); // the value never echoes back
+}
+
+TEST_CASE("guards: ordinary public text passes the scan", "[guards]") {
+    CHECK_FALSE(scan_public_text("fix: the parser\n\nruns in /home/runner/work on CI; see "
+                                 "src/lol/cli.cpp and ~/.lol/logs")
+                    .has_value());
+}
+
+TEST_CASE("guards: a commit message with a substitution or a home path is refused", "[guards]") {
+    lol::test::TempDir dir;
+    const auto subst = commit_plan(R"x(git commit -m "status: $(bin/check)")x", dir.path());
+    CHECK(subst.refusal.contains("shell substitution"));
+    const auto home = commit_plan("git commit -m 'see " + home_path() + "'", dir.path());
+    CHECK(home.refusal.contains("home directory"));
+    CHECK(commit_plan("git commit -m 'fix: plain words'", dir.path()).refusal.empty());
+    CHECK(commit_plan(R"x(git commit -am "${HOME}")x", dir.path()).refusal.contains("shell sub"));
+    CHECK(commit_plan(R"x(git commit -m "in $HOME")x", dir.path()).refusal.contains("shell sub"));
+}
+
+TEST_CASE("guards: a commit message file is scanned like an inline message", "[guards]") {
+    lol::test::TempDir dir;
+    std::ofstream(dir.path() / "bad.txt") << "fix: x\n\nsee " << home_path() << "\n";
+    std::ofstream(dir.path() / "good.txt") << "fix: `x` and $(y)\n";
+    CHECK(commit_plan("git commit -F bad.txt", dir.path()).refusal.contains("line 3"));
+    CHECK(commit_plan("git commit --file=bad.txt", dir.path()).refusal.contains("line 3"));
+    CHECK(commit_plan("git commit -F good.txt", dir.path()).refusal.empty());
+    CHECK(commit_plan("git commit -F " + (dir / "good.txt").string(), "/r").refusal.empty());
+    // A file lol cannot read as the shell would name it is refused, never skipped.
+    CHECK(commit_plan("git commit -F missing.txt", dir.path()).refusal.contains("cannot check"));
+    CHECK(commit_plan("git commit -F \"$MSG\"", dir.path()).refusal.contains("cannot check"));
+    const lol::test::ScopedEnv home({{"HOME", dir.path().c_str()}});
+    CHECK(commit_plan("git commit -F ~/bad.txt", "/r").refusal.contains("line 3"));
+}
+
+TEST_CASE("guards: a commit message from a here-document is checked", "[guards]") {
+    CHECK(commit_plan("git commit -F - <<'EOF'\nfix: `x` and $(y)\nEOF\n", "/r").refusal.empty());
+    CHECK(commit_plan("git commit -F - <<EOF\nfix: $(pwd)\nEOF\n", "/r")
+              .refusal.contains("shell substitution"));
+    CHECK(commit_plan("git commit -F - <<'EOF'\nsee " + home_path() + "\nEOF\n", "/r")
+              .refusal.contains("home directory"));
+    // Any other standard input is text lol cannot read: refused, not skipped.
+    for (const auto* cmd : {"git commit -F - < msg.txt", "git commit -F - <<< 'fix: x'"}) {
+        CAPTURE(cmd);
+        CHECK(commit_plan(cmd, "/r").refusal.contains("cannot check"));
+    }
+}
+
+TEST_CASE("guards: a path refusal never repeats the line it found", "[guards]") {
+    const auto r = scan_public_text("hush " + home_path()).value_or("");
+    CHECK(r.contains("line 1"));
+    CHECK_FALSE(r.contains("hush"));
+}
+
+TEST_CASE("guards: literal code in a commit message and a path argument are fine", "[guards]") {
+    const auto cmd = GENERATE(std::string("git commit -m 'fix: `foo` reads ${HOME} and $(pwd)'"),
+                              std::string(R"x(git commit -m "fix: \`foo\` reads \${HOME}")x"),
+                              std::string("git commit -m 'fix: x' -- \"$FILE\""),
+                              std::string("git commit -m 'costs $5'"),
+                              "git commit -m 'fix: x' -- " + home_path() + "/repo/a.cpp");
+    CAPTURE(cmd);
+    CHECK(commit_plan(cmd, "/r").refusal.empty());
 }

@@ -35,7 +35,7 @@ struct ThreadPage {
 [[nodiscard]] std::expected<ThreadPage, std::string>
 parse_thread_page(const boost::json::value& response);
 
-// The pr_threads text for these threads (the hunk cut to its last 15 lines).
+// The pr threads text for these threads (the hunk cut to its last 15 lines).
 [[nodiscard]] std::string render_threads(const std::vector<ReviewThread>& threads, bool all);
 
 } // namespace lol::tools::forge

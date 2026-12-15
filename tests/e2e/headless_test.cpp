@@ -370,7 +370,8 @@ TEST_CASE("e2e: forge tools stay off without a GitHub remote", "[e2e]") {
     INFO(show(*result));
     CHECK(result->exit.code == 0);
     CHECK(first_request_lists(*r.provider, "bash"));
-    CHECK_FALSE(first_request_lists(*r.provider, "pr_create"));
+    CHECK_FALSE(first_request_lists(*r.provider, "pr"));
+    CHECK_FALSE(first_request_lists(*r.provider, "pr_write"));
 }
 
 TEST_CASE("e2e: forge tools are offered with a GitHub remote and gh logged in", "[e2e]") {
@@ -385,7 +386,7 @@ TEST_CASE("e2e: forge tools are offered with a GitHub remote and gh logged in", 
     REQUIRE(result.has_value());
     INFO(show(*result));
     CHECK(result->exit.code == 0);
-    for (const auto* tool : {"pr_create", "pr_status", "pr_wait", "ci_logs", "pr_merge"}) {
+    for (const auto* tool : {"pr", "pr_write"}) {
         INFO(tool);
         CHECK(first_request_lists(*r.provider, tool));
     }

@@ -1,10 +1,15 @@
 #include "lol/app/worktree.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/tools/fs.hpp"
+
+#include <fcntl.h>
+#include <sys/file.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -339,6 +344,22 @@ namespace {
 // In the worktree's own git dir (.git/worktrees/<name>/): git never shows it in a status.
 constexpr std::string_view kSetupDone = "lol-setup-done";
 
+// Waits for, then holds, the flock of `dir` until destroyed: two `lol -w` starts for one name take
+// turns. The directory itself is locked, so no lock file is left behind. A filesystem that cannot
+// lock a directory (NFS) is no reason to refuse the start: it goes on unserialised, and logs it.
+tools::UniqueFd lock_dir(const fs::path& dir) {
+    tools::UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    int locked = fd.get() < 0 ? -1 : ::flock(fd.get(), LOCK_EX);
+    while (locked != 0 && errno == EINTR) {
+        locked = ::flock(fd.get(), LOCK_EX);
+    }
+    if (locked != 0) {
+        log::warn(
+            "worktrees: cannot lock {}: {}", dir.string(), std::generic_category().message(errno));
+    }
+    return fd;
+}
+
 // An existing `.claude/worktrees/<name>` is reused only when it is a worktree of this repo
 // (same common git dir), checked out at its top level, on lol/<name>.
 std::expected<void, Error>
@@ -400,6 +421,16 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
     if (auto ok = exclude_lol_state(repo_root, run); !ok) {
         return std::unexpected(ok.error());
     }
+    std::error_code ec;
+    fs::create_directories(wt.path.parent_path(), ec);
+    if (ec) {
+        return std::unexpected(Error{
+            .exit = Exit::stopped,
+            .message =
+                std::format("cannot create {}: {}", wt.path.parent_path().string(), ec.message()),
+            .fix = {}});
+    }
+    auto creating = lock_dir(wt.path.parent_path()); // create-or-reuse and .env*, one at a time
     if (fs::exists(wt.path)) {
         if (auto ok = check_reusable(repo_root, wt, run); !ok) {
             return std::unexpected(ok.error());
@@ -425,6 +456,7 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
         return std::unexpected(copied.error());
     }
     wt.copied_env = std::move(*copied);
+    creating = {};
     // Setup runs until it has succeeded once: a failed setup leaves the checkout behind, and the
     // next `lol -w` for the name must not reuse it without its deps.
     auto found = rev_parse_path(run, wt.path, "--git-dir");
@@ -438,6 +470,7 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
                   .message = std::format("cannot find the git dir of {}", wt.path.string()),
                   .fix = {}});
     }
+    const auto setting_up = lock_dir(*git_dir); // this worktree's own: another name never waits
     const fs::path marker = *git_dir / kSetupDone;
     if (fs::exists(marker)) {
         return wt;
@@ -641,14 +674,10 @@ std::expected<std::vector<Removable>, Error> removable_worktrees(const fs::path&
             !nothing_to_lose(run, e.path, repo_root, *tip)) {
             continue;
         }
-        const auto git_here = "git -C " + shell_word(repo_root.string());
-        out.push_back(Removable{.path = e.path,
-                                .branch = e.branch,
-                                .command = std::format("{} worktree remove {} && {} branch -d {}",
-                                                       git_here,
-                                                       shell_word(e.path.string()),
-                                                       git_here,
-                                                       shell_word(e.branch))});
+        out.push_back(Removable{
+            .path = e.path,
+            .branch = e.branch,
+            .inspect = std::format("git -C {} status --ignored", shell_word(e.path.string()))});
     }
     return out;
 }

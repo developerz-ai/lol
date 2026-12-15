@@ -1,5 +1,6 @@
 #include "lol/tools/output.hpp"
 
+#include "lol/simd/simd.hpp"
 #include "lol/tools/state.hpp"
 
 #include <fcntl.h>
@@ -92,7 +93,27 @@ void OutputCapture::start_spill() {
 }
 
 void OutputCapture::sanitize(std::string_view raw) {
-    for (const char ch : raw) {
+    std::size_t i = 0;
+    while (i < raw.size()) {
+        if (esc_ == Esc::none && !pending_cr_) {
+            // Printable ASCII up to the next control, escape or non-ASCII byte: appended in bulk
+            // (16 § SIMD), still broken at kMaxPartialLine.
+            const auto stop = simd::find_non_text(raw.substr(i));
+            auto run = stop == simd::kNpos ? raw.size() - i : stop;
+            while (run > 0) {
+                const auto take = std::min(run, kMaxPartialLine - line_.size());
+                line_.append(raw.substr(i, take));
+                i += take;
+                run -= take;
+                if (line_.size() >= kMaxPartialLine) {
+                    spill_partial();
+                }
+            }
+            if (i == raw.size()) {
+                break;
+            }
+        }
+        const char ch = raw[i++];
         const auto c = static_cast<unsigned char>(ch);
         switch (esc_) {
         case Esc::esc:
@@ -318,16 +339,23 @@ std::string OutputCapture::render() const {
         out += '\n';
     }
     if (truncated()) {
-        if (spill_error_.empty()) {
-            out += std::format("full output: {}\n", spill_path_.string());
-        } else {
-            out += std::format("full output not saved: {}\n", spill_error_);
-        }
+        out += log_note();
+        out += '\n';
     }
     if (!out.empty() && out.back() == '\n') {
         out.pop_back();
     }
     return out;
+}
+
+std::string OutputCapture::log_note() const {
+    if (binary_) {
+        return "no log: the output is binary";
+    }
+    if (!spill_error_.empty()) {
+        return std::format("full output not saved: {}", spill_error_);
+    }
+    return std::format("full output: {}", spill_path_.string());
 }
 
 std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_bytes) const {

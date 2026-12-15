@@ -99,7 +99,7 @@ public:
 
 private:
     static std::string summary_of(const provider::ToolCall& call) {
-        for (const auto* key : {"command", "path", "pattern", "url", "query"}) {
+        for (const auto* key : {"command", "path", "pattern", "query", "action", "tool"}) {
             if (const auto* v = call.args.if_contains(key); v != nullptr && v->is_string()) {
                 return std::string{agent::first_line(v->as_string(), 120)};
             }
@@ -502,7 +502,8 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         }
         return code(session.error().exit);
     }
-    out.say(std::format("lol · {} · {}", (*session)->model(), (*session)->cwd().string()));
+    out.say((*session)->scrubber().scrub(
+        std::format("lol · {} · {}", (*session)->model(), (*session)->cwd().string())));
     // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers. Its
     // stop token cancels the request in flight, so exit never waits on the network.
     std::jthread update_check([&out](const std::stop_token& stop) {

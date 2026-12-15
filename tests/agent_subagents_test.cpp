@@ -1,11 +1,3 @@
-// GCC 13-16 under -O2 -fsanitize=thread report two false positives in Asio code inlined into
-// these tests: -Wnull-dereference in io_context/strand executor comparison, and
-// -Wmismatched-new-delete on every awaitable frame (GCC PR 109224), at whichever test coroutine
-// the inliner picks. Test code only; the production sources scope theirs per function.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic ignored "-Wnull-dereference"
-#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-#endif
 #include "lol/agent/compact.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
@@ -70,6 +62,7 @@ struct Hive_ {
                      resolver,
                      [](const Staff&) { return std::expected<void, std::string>{}; }};
     std::size_t width = kDefaultWidth;
+    Toolbox* read_only_tools = nullptr;
 
     Hive_() {
         shell.on("git status --porcelain", 0, "");
@@ -97,7 +90,8 @@ struct Hive_ {
                                      dir.path(),
                                      dir.path() / "tmp/lol",
                                      nullptr,
-                                     nullptr},
+                                     nullptr,
+                                     read_only_tools},
                             setup);
     }
 };
@@ -398,6 +392,27 @@ TEST_CASE("task: read-only roles never see edit tools; repo roles narrow tools",
     auto brief = text_of(reqs[1].messages.front());
     CHECK(brief.starts_with("ROLE=auditor WHY=not stated by the coordinator"));
     CHECK(brief.find("FILES=none: you are read-only") != std::string::npos);
+}
+
+TEST_CASE("task: explore and review get the read-only tier, a worker every tool",
+          "[agent][subagents]") {
+    Hive_ h;
+    FakeTools reading;
+    reading.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); });
+    h.read_only_tools = &reading;
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("report")); });
+    with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
+        co_await task(hive, {{"role", "explore"}, {"prompt", "map auth"}});
+        co_await task(hive, {{"role", "review"}, {"prompt", "review the diff"}});
+        co_await task(hive, {{"role", "worker"}, {"prompt", "fix auth"}});
+        co_return 0;
+    });
+    const auto reqs = h.provider.requests();
+    REQUIRE(reqs.size() == 3);
+    CHECK(reqs[0].tools == std::vector<std::string>{"read", "send"});
+    CHECK(reqs[1].tools == std::vector<std::string>{"read", "send"});
+    CHECK(std::ranges::find(reqs[2].tools, "bash") != reqs[2].tools.end());
+    CHECK(reading.turns("explore:1") == 1);
 }
 
 TEST_CASE("task: a follow-up keeps the agent's context; a busy agent says so",

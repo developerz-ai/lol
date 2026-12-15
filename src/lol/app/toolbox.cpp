@@ -9,12 +9,12 @@ bool is_read_only_tool(std::string_view name) {
     static constexpr std::array kReadOnly = {std::string_view{"read"},
                                              std::string_view{"grep"},
                                              std::string_view{"glob"},
-                                             std::string_view{"fetch"},
-                                             std::string_view{"web_search"},
+                                             std::string_view{"web"},
                                              std::string_view{"skill"},
-                                             std::string_view{"pr_status"},
-                                             std::string_view{"ci_logs"},
-                                             std::string_view{"pr_threads"}};
+                                             std::string_view{"pr"},
+                                             std::string_view{"mcp_list_tools"},
+                                             std::string_view{"mcp_describe_tools"},
+                                             std::string_view{"mcp_fetch_result"}};
     return std::ranges::find(kReadOnly, name) != kReadOnly.end();
 }
 
@@ -48,6 +48,11 @@ tools::AgentState& RegistryToolbox::state(std::string_view agent) {
         it = states_.emplace(std::string{agent}, std::move(fresh)).first;
     }
     return *it->second;
+}
+
+// On the agent's own strand, before any tool call of the turn: nothing else touches its counter.
+void RegistryToolbox::begin_turn(std::string_view agent) {
+    ++state(agent).turn;
 }
 
 boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider::ToolCall& call,

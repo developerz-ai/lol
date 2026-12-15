@@ -51,6 +51,8 @@ struct HiveDeps {
     std::filesystem::path scratch_dir;
     CommandLog* commands = nullptr;
     Compactor* compactor = nullptr;
+    // The read-only tier (contracts § 3c), for explore and review; null = `tools` less the edits.
+    Toolbox* read_only_tools = nullptr;
 };
 
 class Hive : public std::enable_shared_from_this<Hive> {

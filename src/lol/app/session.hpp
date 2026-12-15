@@ -277,10 +277,17 @@ private:
     tools::TaskTable tasks_;
     tools::PathLocks locks_;
     std::unique_ptr<tools::Services> tool_services_;
-    tools::Registry registry_;
-    std::unique_ptr<tools::LocalExecutor> executor_;
     std::unique_ptr<tools::mcp::Manager> mcp_;
-    std::unique_ptr<RegistryToolbox> toolbox_;
+
+    // One tier's tools (contracts § 3c): what its agents see, and what runs the calls.
+    struct ToolTier {
+        tools::Registry registry;
+        std::unique_ptr<tools::LocalExecutor> executor;
+        std::unique_ptr<RegistryToolbox> toolbox;
+    };
+
+    ToolTier main_tools_;
+    ToolTier read_only_tools_;
     std::unique_ptr<ProcessShell> shell_;
 
     prompt::Library library_;

@@ -68,9 +68,9 @@ Tool todo_tool() {
     return Tool{
         .name = "todo",
         .description =
-            "The run's visible checklist. Use it when a task has 3 or more distinct steps. Send "
-            "the "
-            "full list on every call: it replaces the previous one. Mark an item in_progress when "
+            "The run's visible checklist. Use it when a task has 3 or more distinct steps, "
+            "before starting them. Send the full list on every call: it replaces the previous one. "
+            "Mark an item in_progress when "
             "you start it (one at a time) and done as soon as it is actually done.",
         .schema = schema(R"({
             "type": "object",
