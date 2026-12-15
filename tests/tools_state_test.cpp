@@ -207,16 +207,18 @@ TEST_CASE("two hard links to one file share one lock", "[tools][fs][concurrency]
     CHECK(lock_key(target) != lock_key(dir / "other.txt"));
     PathLocks locks;
     std::atomic<bool> second{false};
+    std::jthread other; // outlives the guard: joining while it is held would deadlock
     {
         auto g = locks.lock(target);
         CHECK(locks.size() == 2); // its name and its inode
-        std::jthread other([&] {
+        other = std::jthread([&] {
             auto h = locks.lock(dir / "hard.txt");
             second = true;
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         CHECK_FALSE(second.load()); // the other link waits on the shared inode
     }
+    other.join();
     CHECK(second.load());
 }
 
@@ -226,18 +228,20 @@ TEST_CASE("a path lock outlives a rename that replaces the file's inode",
     const auto p = put(dir, "f.txt", "old");
     PathLocks locks;
     std::atomic<bool> third{false};
+    std::jthread other; // outlives the guard: joining while it is held would deadlock
     {
         auto first = locks.lock(p);
         // what an atomic write does: a new inode renamed over the name
         const auto tmp = put(dir, "f.txt.tmp", "new");
         std::filesystem::rename(tmp, p);
-        std::jthread other([&] {
+        other = std::jthread([&] {
             auto g = locks.lock(p); // the new inode, the same name
             third = true;
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         CHECK_FALSE(third.load());
     }
+    other.join();
     CHECK(third.load());
 }
 

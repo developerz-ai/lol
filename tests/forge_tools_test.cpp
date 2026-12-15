@@ -244,7 +244,7 @@ TEST_CASE("a failed restart request leaves the run eligible for the next check",
 TEST_CASE("the stall clock starts per PR: a second PR on a seen sha is not stalled at once",
           "[tools][forge]") {
     FakeGhRunner gh;
-    auto t = *forge::parse_time("2026-12-14T10:00:00Z");
+    auto t = lol::test::must(forge::parse_time("2026-12-14T10:00:00Z"));
     gh.state().now = [&t] { return t; };
     const auto first = gh.state().first_seen(12, "abc");
     t += std::chrono::minutes(20);

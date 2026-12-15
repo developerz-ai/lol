@@ -251,10 +251,10 @@ private:
                 break;
             }
             // Owned here until the write completes: the outbox may change under it meanwhile.
-            self->in_flight_ = std::move(self->outbox_.front());
+            const auto& line = self->in_flight_.emplace(std::move(self->outbox_.front()));
             self->outbox_.pop_front();
             auto [ec, n] = co_await asio::async_write(
-                *in, asio::buffer(self->in_flight_->text), asio::as_tuple(asio::use_awaitable));
+                *in, asio::buffer(line.text), asio::as_tuple(asio::use_awaitable));
             self->in_flight_.reset();
             if (ec) {
                 self->die(std::format("write to the server failed: {}", ec.message()));
