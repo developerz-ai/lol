@@ -27,7 +27,12 @@ Checks: >
   -readability-identifier-length,
   -readability-magic-numbers,
   -readability-function-cognitive-complexity
-WarningsAsErrors: 'bugprone-*,clang-analyzer-*,concurrency-*,cppcoreguidelines-avoid-capturing-lambda-coroutines,performance-move-const-arg'
+# Boost.Asio's awaitable_frame::await_transform reads attached_thread_, which the
+# analyzer cannot see being set when the coroutine is spawned: every co_await of an
+# awaitable reports "Called C++ object pointer is uninitialized" (CallAndMessage) or a
+# NullDereference inside boost/asio/impl/awaitable.hpp, located in Boost, so NOLINT
+# cannot reach it. They stay enabled as warnings; ASan and UBSan cover the runtime side.
+WarningsAsErrors: 'bugprone-*,clang-analyzer-*,-clang-analyzer-core.CallAndMessage,-clang-analyzer-core.NullDereference,concurrency-*,cppcoreguidelines-avoid-capturing-lambda-coroutines,performance-move-const-arg'
 HeaderFilterRegex: '.*/(src/lol|tests)/.*'
 FormatStyle: file
 CheckOptions:

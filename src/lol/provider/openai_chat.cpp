@@ -162,7 +162,7 @@ private:
             msg["tool_calls"] = std::move(calls);
         }
         if (q_.replay_reasoning && replays_thinking(m, endpoint_) && !reasoning.empty()) {
-            msg["reasoning_content"] = std::move(reasoning);
+            msg["reasoning_content"] = reasoning;
         }
         out.push_back(std::move(msg));
     }

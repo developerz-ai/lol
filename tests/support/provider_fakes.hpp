@@ -273,7 +273,7 @@ T run(boost::asio::awaitable<T> task) {
     if (failure) {
         std::rethrow_exception(failure);
     }
-    return std::move(*out);
+    return std::move(out).value();
 }
 
 } // namespace lol::provider::testing
