@@ -362,29 +362,33 @@ std::string ScrubStream::drain(bool final) {
             mode_ = Mode::pem_body;
             continue;
         }
-        // A literal or shape prefix may be cut in half at the end of the chunk.
+        // A literal or shape prefix may be cut in half at the end of the chunk; a complete span
+        // is never cut in half.
         const auto hold = scrubber_->longest_pattern() - 1;
+        const auto settle = [&](std::size_t cut) {
+            for (const auto& span : found.spans) {
+                if (span.begin < cut && span.end > cut) {
+                    return span.begin;
+                }
+            }
+            return cut;
+        };
         std::size_t cut = pending_.size() > hold ? pending_.size() - hold : 0;
         if (found.open) {
             cut = std::min(cut, found.open_from);
         }
-        for (const auto& span : found.spans) {
-            if (span.begin < cut && span.end > cut) {
-                cut = span.begin;
-                break;
-            }
-        }
-        if (pending_.size() - cut > std::max(kMaxHold, hold)) {
-            const bool open_tail =
-                found.open && !found.spans.empty() && found.spans.back().end == pending_.size();
-            if (open_tail) {
-                // An unfinished key shape too long to hold: redact what is here, drop its rest.
+        cut = settle(cut);
+        // Only an unfinished key shape holds without bound; a held literal is at most `hold`, and
+        // a complete span crossing the cut is at most its own length.
+        if (found.open && pending_.size() - cut > std::max(kMaxHold, hold)) {
+            if (!found.spans.empty() && found.spans.back().end == pending_.size()) {
+                // A key shape too long to hold: redact what is here, drop the rest of its tail.
                 emit(pending_.size(), out);
                 mode_ = Mode::key_tail;
                 return out;
             }
-            // Never emit the last `hold` bytes: they may begin a configured key.
-            cut = pending_.size() - hold;
+            // Not (yet) a key: let it go, but never the last `hold` bytes.
+            cut = settle(pending_.size() - hold);
         }
         emit(cut, out);
         return out;
