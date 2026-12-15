@@ -1045,6 +1045,11 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
         return plan;
     }
     const auto g = git_call(commit, dir);
+    if (!g) { // the commit was found as a git call above; fail closed if it no longer parses
+        plan.refusal = "not run: lol could not read this git commit to check it for secrets. Run "
+                       "`git commit …` alone in its own bash call.";
+        return plan;
+    }
     plan.scope = scope_of(*g);
     plan.dir = g->dir;
     if (before.empty() && after.empty()) {

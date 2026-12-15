@@ -95,11 +95,12 @@ std::expected<void, std::string> rewrite_in_place(const std::filesystem::path& t
     if (!read) {
         return std::unexpected(read.error());
     }
-    if (!*read) {
+    const std::optional<std::string>& within_cap = *read;
+    if (!within_cap) {
         return std::unexpected(std::format(
             "{} is over {} bytes; the file is unchanged", target.string(), kMaxReadBytes));
     }
-    const auto& original = **read;
+    const auto& original = *within_cap;
     if (!content.empty()) {
         if (const int rc = ::posix_fallocate(fd.get(), 0, static_cast<off_t>(content.size()));
             rc != 0) {
@@ -211,11 +212,12 @@ std::expected<std::string, std::string> read_file(const std::filesystem::path& p
     if (!r) {
         return std::unexpected(r.error());
     }
-    if (!*r) {
+    std::optional<std::string>& within_cap = *r;
+    if (!within_cap) {
         return std::unexpected(
             std::format("{} is over {} bytes (it grew while being read)", p.string(), max_bytes));
     }
-    return std::move(**r);
+    return std::move(*within_cap);
 }
 
 std::expected<std::filesystem::path, std::string> write_target(const std::filesystem::path& p) {

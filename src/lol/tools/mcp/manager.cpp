@@ -340,7 +340,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         continue;
                     }
                     if (it->second.client) {
-                        to_close.push_back({.name = it->first, .client = it->second.client});
+                        to_close.push_back(
+                            {.name = it->first, .client = it->second.client, .successor = {}});
                     }
                     self->wake(it->second);
                     it = self->servers.erase(it);
@@ -359,7 +360,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                             continue;
                         }
                         if (s.client) {
-                            to_close.push_back({.name = c.name, .client = s.client});
+                            to_close.push_back(
+                                {.name = c.name, .client = s.client, .successor = {}});
                         }
                         self->wake(s);
                         self->servers.erase(it);
