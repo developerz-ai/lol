@@ -1,0 +1,20 @@
+The CI agent finished: ASan split into 6 shards, PR runs ~7 → ~3 min.
+
+Decision: kept 6 shards (18 of 20 org runners on wide PRs).
+  ✓ edit .claude/commands/fix-ci.md +1 −1
+
+Engine agent blocked on traversal.cpp; it resumes when that compiles.
+── 21:40 · 32 min in ─────────────────────────────────────────────────
+done    CI sharded (#12)
+now     engine goldens
+next    mcp, analysis
+ETA     ~40 min (±10) · PRs 1 merged / 4 planned · 2.4M tok · $3.10
+done · 41m · 2.4M tok · $6.10 · 2 PRs merged
+verified  ctest (green)
+PRs       #12 merged · #13 merged
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ plan ✓ ── merged ✓ ── build ━━━━━░░░░ ── ship ○   ETA ~40m · PRs 3 left · 2.4M tok · ~$3.10 → ~$7
+ /goal MCP + web s… · opus + glm · 4s · ETA ~40m · PRs 1/4 · 3/5 done · 2.4M tok (subs 900k) · $3.10
+ ● graph-lite   checking huge page grants                                                 27m   239k
+ ◐ engine       waiting: build blocked on graph-lite/src/traversal.cpp                    27m   239k
+ ✓ ci           done: ASan 6 shards, macOS nightly                                        27m   239k

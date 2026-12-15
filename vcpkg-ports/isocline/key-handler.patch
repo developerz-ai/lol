@@ -1,0 +1,103 @@
+isocline: a key handler, so the embedding application sees each key before the editor does.
+
+Why: stock isocline returns "" for Enter on an empty prompt, Esc on an empty prompt and Ctrl-C
+alike, and has no way to bind a key. lol needs Esc to interrupt the running agent, Ctrl-C twice to
+quit, Enter on an empty prompt to do nothing, Ctrl-O / Ctrl-T / Ctrl-S for its panels, and
+cursor-up on an empty prompt to take back the last queued message
+(docs/idea/10-ui.md, 01-cli.md § Keys).
+
+What: `ic_set_key_handler(fn, arg)`. `fn(key, input, arg)` runs for every key read, before the
+editor acts on it, and returns IC_KEY_DEFAULT (editor handles it), IC_KEY_HANDLED (consumed;
+redraw and keep editing) or IC_KEY_STOP (readline returns NULL). Additive: with no handler set,
+behaviour is unchanged. Written to be upstreamable to daanx/isocline.
+
+diff --git a/include/isocline.h b/include/isocline.h
+index 9843334..e6e3dbe 100644
+--- a/include/isocline.h
++++ b/include/isocline.h
+@@ -295,6 +295,32 @@ void ic_highlight_formatted(ic_highlight_env_t* henv, const char* input, const c
+ 
+ /// \}
+ 
++//--------------------------------------------------------------
++/// \defgroup keys Key handler
++/// Let the embedding application act on keys while the user edits.
++/// \{
++
++/// What a key handler did with a key.
++typedef enum ic_key_action_e {
++  IC_KEY_DEFAULT = 0,  ///< Not handled: the editor acts on the key as usual.
++  IC_KEY_HANDLED = 1,  ///< Consumed: the editor ignores the key, redraws, and keeps editing.
++  IC_KEY_STOP    = 2   ///< Consumed: readline returns NULL at once.
++} ic_key_action_t;
++
++/// The cursor-up key as a key handler sees it.
++#define IC_KEY_UP  (0x01000000L)
++
++/// A key handler is called for every key the editor reads, before the editor acts on it,
++/// with the input as it is at that moment. Plain and control keys are their ASCII codes
++/// (Ctrl-C = 3, Enter = 13, Esc = 27, Ctrl-O = 15, Ctrl-S = 19, Ctrl-T = 20); cursor-up is
++/// IC_KEY_UP.
++typedef ic_key_action_t (ic_key_handler_fun_t)(long key, const char* input, void* arg);
++
++/// Set the key handler (NULL removes it). There is one per process, like the highlighter.
++void ic_set_key_handler(ic_key_handler_fun_t* handler, void* arg);
++
++/// \}
++
+ //--------------------------------------------------------------
+ // Readline with a specific completer and highlighter
+ //--------------------------------------------------------------
+diff --git a/src/editline.c b/src/editline.c
+index 4444e21..5fd39d9 100644
+--- a/src/editline.c
++++ b/src/editline.c
+@@ -914,6 +914,18 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+     sbuf_clear(eb.hint);
+     sbuf_clear(eb.hint_help);
+ 
++    // the embedding application sees the key first
++    if (env->key_handler != NULL && c != KEY_NONE) {
++      const ic_key_action_t action = env->key_handler((long)c, sbuf_string(eb.input), env->key_handler_arg);
++      if (action == IC_KEY_STOP) {
++        c = KEY_EVENT_STOP;           // returns NULL below
++      }
++      else if (action == IC_KEY_HANDLED) {
++        edit_refresh(env, &eb);       // the handler may have written to the terminal
++        continue;
++      }
++    }
++
+     // if the user tries to move into a hint with left-cursor or end, we complete it first
+     if ((c == KEY_RIGHT || c == KEY_END) && had_hint) {
+       edit_generate_completions(env, &eb, true);
+diff --git a/src/env.h b/src/env.h
+index edfc100..c91a4cd 100644
+--- a/src/env.h
++++ b/src/env.h
+@@ -33,6 +33,8 @@ struct ic_env_s {
+   const char*     cprompt_marker;   // prompt marker for continuation lines (defaults to `prompt_marker`)
+   ic_highlight_fun_t* highlighter;  // highlight callback
+   void*           highlighter_arg;  // user state for the highlighter.
++  ic_key_handler_fun_t* key_handler; // key callback, sees each key before the editor
++  void*           key_handler_arg;  // user state for the key handler.
+   const char*     match_braces;     // matching braces, e.g "()[]{}"
+   const char*     auto_braces;      // auto insertion braces, e.g "()[]{}\"\"''"
+   char            multiline_eol;    // character used for multiline input ("\") (set to 0 to disable)
+diff --git a/src/isocline.c b/src/isocline.c
+index 3c1a0ca..74190db 100644
+--- a/src/isocline.c
++++ b/src/isocline.c
+@@ -330,6 +330,12 @@ ic_public void ic_set_default_highlighter(ic_highlight_fun_t* highlighter, void*
+   env->highlighter_arg = arg;
+ }
+ 
++ic_public void ic_set_key_handler(ic_key_handler_fun_t* handler, void* arg) {
++  ic_env_t* env = ic_get_env(); if (env==NULL) return;
++  env->key_handler = handler;
++  env->key_handler_arg = arg;
++}
++
+ 
+ ic_public void ic_free( void* p ) {
+   ic_env_t* env = ic_get_env(); if (env==NULL) return;

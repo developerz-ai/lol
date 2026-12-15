@@ -1,0 +1,37 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+
+namespace lol::ui {
+
+// The few looks the UI uses. Each maps to one SGR attribute with its own "off" code, so they nest.
+enum class Tone {
+    dim,
+    bold,
+    italic,
+    underline,
+    strike,
+    red,
+    green,
+    yellow,
+    magenta,
+    cyan,
+};
+
+// Colour on or off for one output. Off (`NO_COLOR`, `TERM=dumb`, not a TTY) = plain text.
+struct Style {
+    bool color = false;
+
+    [[nodiscard]] std::string paint(Tone tone, std::string_view text) const;
+
+    // The SGR that turns `tone` on / off; empty when colour is off.
+    [[nodiscard]] std::string_view on(Tone tone) const noexcept;
+    [[nodiscard]] std::string_view off(Tone tone) const noexcept;
+};
+
+// Colour is on for a TTY unless `NO_COLOR` is set (to anything non-empty) or `TERM` is `dumb`.
+// Pointers are the raw getenv values (null = unset).
+[[nodiscard]] bool color_enabled(bool is_tty, const char* no_color, const char* term) noexcept;
+
+} // namespace lol::ui

@@ -1,0 +1,54 @@
+width 100
+Result
+
+The CI agent finished: ASan split into 6 shards, PR runs ~7 → ~3 min (estimated; first real run
+measures). See ci.yml and the run (https://example.com/run/1).
+
+• kept 6 shards
+• macOS nightly
+  1. first
+  2. second
+✓ done item
+○ open item
+
+│ Engine agent blocked on traversal.cpp; it resumes when that compiles.
+
+  int main() { return 0; }
+
+stage │ time │ ok
+──────┼──────┼───
+build │   3m │ ✓
+test  │  12m │ ✓
+
+────────────────────────────────────────
+
+Last line with a hard
+break and & an entity and struck text.
+width 60
+Result
+
+The CI agent finished: ASan split into 6 shards, PR runs ~7
+→ ~3 min (estimated; first real run measures). See ci.yml
+and the run (https://example.com/run/1).
+
+• kept 6 shards
+• macOS nightly
+  1. first
+  2. second
+✓ done item
+○ open item
+
+│ Engine agent blocked on traversal.cpp; it resumes when
+│ that compiles.
+
+  int main() { return 0; }
+
+stage │ time │ ok
+──────┼──────┼───
+build │   3m │ ✓
+test  │  12m │ ✓
+
+────────────────────────────────────────
+
+Last line with a hard
+break and & an entity and struck text.

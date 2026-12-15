@@ -1,0 +1,245 @@
+#include "lol/ui/screen.hpp"
+
+#include "support/ui_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <format>
+#include <thread>
+
+using namespace lol::ui;
+using namespace std::chrono_literals;
+
+namespace {
+
+Screen::Options opts(std::size_t rows, std::size_t cols) {
+    return {.size = {rows, cols}, .style = Style{}, .sync = false};
+}
+
+std::string rule(std::size_t cols) {
+    return lol::ui::text::repeat("─", cols);
+}
+
+using V = std::vector<std::string>;
+
+} // namespace
+
+TEST_CASE("ui screen: a dead terminal is an error, not a crash", "[ui]") {
+    test::VtSink sink{8, 20};
+    sink.fail = true;
+    Screen screen{sink, opts(8, 20)};
+    const auto r = screen.open(1);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::io);
+    const V line{"x"};
+    CHECK_FALSE(screen.print(line).has_value());
+    CHECK_FALSE(screen.bell().has_value());
+}
+
+TEST_CASE("ui screen: nothing is written before open or after close", "[ui]") {
+    test::VtSink sink{8, 20};
+    Screen screen{sink, opts(8, 20)};
+    const V line{"x"};
+    REQUIRE(screen.print(line));
+    screen.set_frame({"status"});
+    CHECK(screen.tick(std::chrono::steady_clock::now()) == false);
+    CHECK(sink.writes == 0);
+}
+
+TEST_CASE("ui screen: the live area sits under the scrollback and stays at the bottom", "[ui]") {
+    test::VtSink sink{6, 20};
+    Screen screen{sink, opts(6, 20)};
+    sink.vt.feed("$ lol\r\n"); // the shell's last line, cursor now on row 2
+    REQUIRE(screen.open(2));
+    screen.set_frame({"status"});
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt.screen() == V{"$ lol", rule(20), "status", "", "", ""});
+
+    const V first{"one", "two"};
+    REQUIRE(screen.print(first));
+    CHECK(sink.vt.screen() == V{"$ lol", "one", "two", rule(20), "status", ""});
+
+    const V more{"three", "four", "a line that is longer than twenty columns"};
+    REQUIRE(screen.print(more));
+    CHECK(sink.vt.screen() ==
+          V{"four", "a line that is longe", "r than twenty column", "s", rule(20), "status"});
+    CHECK(sink.vt.transcript() == V{"$ lol",
+                                    "one",
+                                    "two",
+                                    "three",
+                                    "four",
+                                    "a line that is longe",
+                                    "r than twenty column",
+                                    "s",
+                                    rule(20),
+                                    "status"});
+}
+
+TEST_CASE("ui screen: the prompt keeps its cursor while scrollback and frames change", "[ui]") {
+    test::VtSink sink{10, 20};
+    Screen screen{sink, opts(10, 20)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status", "agent a"});
+    REQUIRE(screen.paint_now());
+    REQUIRE(screen.begin_input());
+    CHECK(sink.vt.screen() == V{rule(20), "❯", rule(20), "status", "agent a", "", "", "", "", ""});
+    CHECK(sink.vt.cursor_row() == 1);
+    CHECK(sink.vt.cursor_col() == 0);
+
+    // The line editor draws the prompt and the typed text itself.
+    sink.vt.feed("❯ hi");
+    REQUIRE(screen.input_changed("hi"));
+    const V line{"agent says"};
+    REQUIRE(screen.print(line));
+    CHECK(sink.vt.screen()[0] == "agent says");
+    CHECK(sink.vt.screen()[2] == "❯ hi");
+    CHECK(sink.vt.cursor_row() == 2);
+    CHECK(sink.vt.cursor_col() == 4);
+
+    // A frame change repaints only frame rows; the cursor is put back.
+    screen.set_frame({"status 2", "agent b"});
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt.screen()[4] == "status 2");
+    CHECK(sink.vt.cursor_row() == 2);
+    CHECK(sink.vt.cursor_col() == 4);
+
+    // A third frame row grows the live area; the prompt row moves with it.
+    screen.set_frame({"status 3", "agent b", "agent c"});
+    REQUIRE(screen.paint_now());
+    CHECK(
+        sink.vt.screen() ==
+        V{"agent says", rule(20), "❯ hi", rule(20), "status 3", "agent b", "agent c", "", "", ""});
+    CHECK(sink.vt.cursor_row() == 2);
+    CHECK(sink.vt.cursor_col() == 4);
+
+    // The editor returns: the prompt block goes, the frame closes up.
+    sink.vt.feed("\r\n");
+    REQUIRE(screen.end_input());
+    CHECK(sink.vt.screen() ==
+          V{"agent says", rule(20), "status 3", "agent b", "agent c", "", "", "", "", ""});
+}
+
+TEST_CASE("ui screen: input wider than a row makes room before the editor draws it", "[ui]") {
+    test::VtSink sink{6, 10};
+    Screen screen{sink, opts(6, 10)};
+    REQUIRE(screen.open(4));
+    screen.set_frame({"status"});
+    REQUIRE(screen.begin_input());
+    // rows: 3 rule, 4 prompt, 5 rule, 6 status (1-based); no blank rows left below.
+    CHECK(sink.vt.screen() == V{"", "", rule(10), "❯", rule(10), "status"});
+    sink.vt.feed("❯ abcdefg");
+    REQUIRE(screen.input_changed("abcdefghijk")); // 2 + 11 columns: two rows
+    // The screen scrolled one row and the cursor moved up with the prompt.
+    CHECK(sink.vt.cursor_row() == 2);
+    CHECK(sink.vt.cursor_col() == 9);
+    CHECK(sink.vt.screen() == V{"", rule(10), "❯ abcdefgh", "ijk", rule(10), "status"});
+}
+
+TEST_CASE("ui screen: the preview shows the open block and gives way to committed text", "[ui]") {
+    test::VtSink sink{8, 20};
+    Screen screen{sink, opts(8, 20)};
+    REQUIRE(screen.open(1));
+    const V preview{"Some **bold"};
+    screen.set_preview(preview);
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt.screen()[0] == "Some **bold");
+    CHECK(sink.vt.screen()[1] == rule(20));
+    screen.set_preview({});
+    const V done{"Some bold text"};
+    REQUIRE(screen.print(done));
+    CHECK(sink.vt.screen() == V{"Some bold text", rule(20), "", "", "", "", "", ""});
+
+    const V many{"1", "2", "3", "4", "5", "6", "7", "8", "9"};
+    screen.set_preview(many);
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt.screen() == V{"Some bold text", "4", "5", "6", "7", "8", "9", rule(20)});
+}
+
+TEST_CASE("ui screen: frames repaint at most 10 times a second", "[ui]") {
+    test::VtSink sink{10, 40};
+    Screen screen{sink, opts(10, 40)};
+    REQUIRE(screen.open(1));
+    test::FakeClock clock;
+    int painted = 0;
+    for (int ms = 0; ms < 1000; ++ms) {
+        screen.set_frame({std::format("tick {}", ms)});
+        const auto r = screen.tick(clock.now);
+        REQUIRE(r.has_value());
+        painted += *r ? 1 : 0;
+        clock.advance(1ms);
+    }
+    CHECK(painted == 10);
+    CHECK(screen.frames() == 10);
+    CHECK(sink.vt.screen()[1] == "tick 900");
+    CHECK(screen.tick(clock.now) == true); // the last change still lands
+    CHECK(sink.vt.screen()[1] == "tick 999");
+    CHECK(screen.tick(clock.now + 1s) == false); // nothing pending, nothing painted
+}
+
+TEST_CASE("ui screen: title, bell, synchronized output, close", "[ui]") {
+    test::VtSink sink{6, 20};
+    auto o = opts(6, 20);
+    o.sync = true;
+    Screen screen{sink, o};
+    REQUIRE(screen.open(1));
+    screen.set_title("lol · sales · \x1b[2Jbuild 60%");
+    screen.set_frame({"status"});
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt.title() == "lol · sales · build 60%");
+    CHECK(sink.vt.sync_begins() >= 2);
+    REQUIRE(screen.bell());
+    CHECK(sink.vt.bells() == 1);
+    const V line{"kept"};
+    REQUIRE(screen.print(line));
+    REQUIRE(screen.close());
+    CHECK(sink.vt.screen() == V{"kept", "", "", "", "", ""});
+    CHECK(sink.vt.cursor_row() == 1);
+    const auto writes = sink.writes;
+    REQUIRE(screen.close()); // idempotent
+    CHECK(sink.writes == writes);
+}
+
+TEST_CASE("ui screen: resize re-lays out at the new width", "[ui]") {
+    test::VtSink sink{6, 20};
+    Screen screen{sink, opts(6, 20)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"a status line that is long"});
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt.screen()[1] == "a status line that…");
+    REQUIRE(screen.resize({6, 10}));
+    CHECK(screen.size().cols == 10);
+    CHECK(sink.vt.screen()[1].starts_with("a status…"));
+}
+
+TEST_CASE("ui screen: the app thread and the line editor's thread write through one lock",
+          "[ui][concurrency]") {
+    test::VtSink sink{12, 40};
+    Screen screen{sink, opts(12, 40)};
+    REQUIRE(screen.open(1));
+    REQUIRE(screen.begin_input());
+    constexpr int kLines = 200;
+    int editor_failures = 0;  // Catch2 assertions are not thread-safe: count, check after join
+    std::jthread editor{[&] { // isocline's highlighter callback, as the user types
+        std::string typed;
+        for (int i = 0; i < kLines; ++i) {
+            typed += static_cast<char>('a' + i % 26);
+            if (!screen.input_changed(typed)) {
+                ++editor_failures;
+            }
+        }
+    }};
+    for (int i = 0; i < kLines; ++i) { // agent events, on the app thread
+        const V line{std::format("line {}", i)};
+        REQUIRE(screen.print(line));
+        screen.set_frame({std::format("status {}", i)});
+        REQUIRE(screen.paint_now());
+    }
+    editor.join();
+    CHECK(editor_failures == 0);
+    REQUIRE(screen.end_input());
+    const auto transcript = sink.vt.transcript();
+    for (int i = 0; i < kLines; ++i) {
+        CHECK(std::ranges::count(transcript, std::format("line {}", i)) == 1);
+    }
+}
