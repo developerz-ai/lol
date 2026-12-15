@@ -39,7 +39,7 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
           "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
     model.main({
-        {Call{"t0", "bash", R"({"command":"echo working; sleep 3; echo slept"})"}},
+        {Call{"t0", "bash", R"({"command":"echo working; sleep 6; echo slept"})"}},
         {Say{"saw the queued note\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
              "nothing.\nNext: nothing."}},
     });
@@ -54,7 +54,8 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("run the slow thing\r"));
-    // Wait until the slow bash is running, then type: the agent must not be interrupted.
+    // Wait until the slow bash is running, then type: the agent must not be interrupted. The
+    // bash sleeps 6 s so a loaded machine still delivers the note while it runs.
     for (int i = 0; i < 100 && (*provider)->requests().empty(); ++i) {
         std::this_thread::sleep_for(100ms);
     }

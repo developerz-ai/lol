@@ -594,7 +594,17 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         }
     }
     judge_ = std::make_unique<agent::Judge>(*hub_, staff_.judge, std::move(*judge_md));
-    compactor_ = std::make_unique<agent::Compactor>(*hub_, staff_.compact, std::move(*compact_md));
+    // The compact model's input: its window minus its output, from the catalog; 0 = unknown, no
+    // limit (the provider's context error then teaches it, 15-contracts § 2).
+    std::int64_t compact_input = 0;
+    if (const auto ref = split_ref(staff_.compact)) {
+        if (const auto info = catalog_->find(ref->provider, ref->model);
+            info && info->context > 0) {
+            compact_input = std::max<std::int64_t>(0, info->context - info->max_output);
+        }
+    }
+    compactor_ = std::make_unique<agent::Compactor>(
+        *hub_, staff_.compact, std::move(*compact_md), compact_input);
     resolver_ = std::make_unique<Resolver>(providers_);
     staff_board_ = std::make_unique<agent::StaffBoard>(
         staff_, *resolver_, [this](const agent::Staff& s) -> std::expected<void, std::string> {
