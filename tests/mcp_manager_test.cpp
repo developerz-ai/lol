@@ -1,6 +1,5 @@
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/manager.hpp"
-#include "lol/tools/mcp/names.hpp"
 #include "lol/tools/process.hpp"
 
 #include "support/tools_fakes.hpp"
@@ -31,6 +30,22 @@ ManagerOptions fast_options() {
     o.cold_backoff = 50ms;
     o.stdio = {.exit_wait = 300ms, .kill_grace = 300ms};
     return o;
+}
+
+// The text of a tools/call result, the way the gateway shows it.
+std::string text_of(const std::expected<json::value, std::string>& r) {
+    REQUIRE(r);
+    return convert_result(*r).content;
+}
+
+Manager::Listed listed_one(lol::test::ToolHarness& h, Manager& m, std::string id) {
+    auto all = lol::test::run(h.io, m.list({std::move(id)}));
+    REQUIRE(all.size() == 1);
+    return all.front();
+}
+
+bool has_tool(const Manager::Listed& l, std::string_view name) {
+    return std::ranges::any_of(l.tools, [name](const ToolDef& t) { return t.name == name; });
 }
 
 bool has_line(const std::vector<std::string>& lines, std::string_view needle) {
@@ -73,46 +88,68 @@ TEST_CASE("mcp manager: a down server is named with its reason, never absent",
     remote.url = "https://x.test/mcp";
     m.start({missing, broken, remote});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    const auto st = m.status();
+    // lazy: nothing was dialled, only the unconfigurable server is down already
+    auto st = m.status();
     CHECK(has_line(st, "gh: down: missing env GH_TOKEN"));
+    CHECK(has_line(st, "broken: not connected"));
+    CHECK(has_line(st, "remote: not connected"));
+
+    const auto listed = lol::test::run(h.io, m.list({}));
+    REQUIRE(listed.size() == 3);
+    st = m.status();
     CHECK(has_line(st, "broken: down: lol-no-such-mcp-server: command not found"));
     CHECK(has_line(st, "remote: down: no HTTP client"));
-
-    Registry reg;
-    m.sync(reg);
-    CHECK(reg.all().empty());
+    for (const auto& l : listed) {
+        CHECK(l.tools.empty());
+        CHECK(l.state.starts_with("down: "));
+    }
 }
 
-TEST_CASE("mcp manager: cached tools are served before the server answers",
+TEST_CASE("mcp manager: nothing connects until a list or call needs it",
           "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {
         SKIP("python3 not installed");
     }
     lol::test::ToolHarness h;
     lol::test::FakeCache cache;
-    auto cfg = fake_stdio("fake", {{"FAKE_MCP_DELAY", "1"}});
+    auto cfg = fake_stdio("fake");
     cache.put(
         config_hash(cfg),
         R"([{"name":"cached_tool","description":"from the cache","inputSchema":{"type":"object"}}])");
     Manager m(h.io.get_executor(), fast_options(), &cache, nullptr);
     m.start({cfg});
-    h.io.restart();
-    h.io.run_for(50ms); // the reconcile ran; the handshake is still waiting on the 1 s delay
-    Registry reg;
-    m.sync(reg);
-    CHECK(reg.find("mcp__fake__cached_tool") != nullptr);
-    CHECK(has_line(m.status(), "fake: connecting (1 cached tools)"));
-
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    m.sync(reg);
-    CHECK(reg.find("mcp__fake__cached_tool") == nullptr);
-    CHECK(reg.find("mcp__fake__echo") != nullptr);
+    CHECK(has_line(m.status(), "fake: not connected (1 cached tools)"));
+    CHECK(lol::tools::zombie_children().empty());
+
+    const auto live = listed_one(h, m, "fake");
+    CHECK(live.state == "ready");
+    CHECK(has_tool(live, "echo"));
+    CHECK_FALSE(has_tool(live, "cached_tool"));
     CHECK(has_line(m.status(), "fake: 8 tools"));
     CHECK(cache.entries.at(config_hash(cfg)).find("\"echo\"") != std::string::npos); // refreshed
     lol::test::run(h.io, m.shutdown());
 }
 
-TEST_CASE("mcp manager: calls go through the registry; results bound; list_changed at sync",
+TEST_CASE("mcp manager: ids are slugs; a slug two names share is told apart", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    ServerConfig a;
+    a.name = "My-Server";
+    a.skip_reason = "off";
+    ServerConfig b = a;
+    b.name = "my_server";
+    m.start({a, b});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    const auto refs = m.servers();
+    REQUIRE(refs.size() == 2);
+    CHECK(refs[0].id == "my_server");
+    CHECK(refs[0].label == "My-Server");
+    CHECK(refs[1].id == "my_server_2");
+    CHECK(refs[1].label == "my_server");
+}
+
+TEST_CASE("mcp manager: calls are forwarded once; list_changed refreshes the list",
           "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {
         SKIP("python3 not installed");
@@ -121,56 +158,32 @@ TEST_CASE("mcp manager: calls go through the registry; results bound; list_chang
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
     m.start({fake_stdio("fake")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    Registry reg;
-    m.sync(reg);
-    const auto* echo = reg.find("mcp__fake__echo");
-    REQUIRE(echo != nullptr);
-    CHECK(echo->description.starts_with("Echo the arguments back."));
+    CHECK(text_of(lol::test::run(h.io, m.call("fake", "echo", json::object{{"text", "yo"}}))) ==
+          R"({"text": "yo"})");
 
-    const auto r = h.call(*echo, json::object{{"text", "yo"}});
-    CHECK_FALSE(r.is_error);
-    CHECK(r.content == R"({"text": "yo"})");
+    const auto failed = lol::test::run(h.io, m.call("fake", "fail", {}));
+    REQUIRE(failed);
+    CHECK(convert_result(*failed).is_error);
+    CHECK_FALSE(lol::test::run(h.io, m.call("nope", "echo", {})));
 
-    const auto big = h.call(*reg.find("mcp__fake__big"), {});
-    CHECK(big.content.size() < 10 * 1024);
-    CHECK(big.content.find("full result: ") != std::string::npos);
-    CHECK(big.content.find("narrow the query") != std::string::npos); // read-only tool
-
-    const auto failed = h.call(*reg.find("mcp__fake__fail"), {});
-    CHECK(failed.is_error);
-
-    REQUIRE_FALSE(h.call(*reg.find("mcp__fake__trigger_change"), {}).is_error);
+    REQUIRE(lol::test::run(h.io, m.call("fake", "trigger_change", {})));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    CHECK(reg.find("mcp__fake__added") == nullptr); // not mid-turn
-    m.sync(reg);
-    CHECK(reg.find("mcp__fake__added") != nullptr);
+    CHECK(has_tool(listed_one(h, m, "fake"), "added"));
     lol::test::run(h.io, m.shutdown());
 }
 
-TEST_CASE("mcp manager: many tools are deferred; the schema comes on first use",
-          "[tools][mcp][concurrency]") {
-    if (lol::test::python3().empty()) {
-        SKIP("python3 not installed");
-    }
+TEST_CASE("mcp manager: handles keep results for the session", "[tools][mcp]") {
     lol::test::ToolHarness h;
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    m.start({fake_stdio("fake", {{"FAKE_MCP_EXTRA", "30"}})});
-    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    Registry reg;
-    m.sync(reg);
-    CHECK(m.deferred());
-    const auto* echo = reg.find("mcp__fake__echo");
-    REQUIRE(echo != nullptr);
-    CHECK(echo->description == "Echo the arguments back."); // one line
-    CHECK(echo->schema == json::object{{"type", "object"}});
-    CHECK(lol::test::must(m.full_schema("mcp__fake__echo")).contains("properties"));
-
-    const auto first = h.call(*echo, json::object{{"text", "a"}});
-    CHECK(first.is_error);
-    CHECK(first.content.find("full input schema") != std::string::npos);
-    const auto second = h.call(*echo, json::object{{"text", "a"}});
-    CHECK_FALSE(second.is_error);
-    lol::test::run(h.io, m.shutdown());
+    CHECK_FALSE(m.kept("r1"));
+    CHECK(m.handles().empty());
+    CHECK(m.keep("one") == "r1");
+    CHECK(m.keep("two") == "r2");
+    CHECK(m.kept("r2") == "two");
+    CHECK_FALSE(m.kept("r3"));
+    CHECK_FALSE(m.kept("x1"));
+    CHECK_FALSE(m.kept("r"));
+    CHECK(m.handles() == std::vector<std::string>{"r1", "r2"});
 }
 
 TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while connected",
@@ -186,6 +199,7 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
 
     REQUIRE(m.reload_if_changed(watch, env));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    (void)lol::test::run(h.io, m.list({}));
     CHECK(has_line(m.status(), "one: 8 tools"));
     CHECK_FALSE(m.reload_if_changed(watch, env)); // nothing changed: no work
 
@@ -195,6 +209,7 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
         mcp_json(stdio_entry("one") + "," + stdio_entry("two", R"({"FAKE_MCP_EXTRA": "1"})")));
     REQUIRE(m.reload_if_changed(watch, env));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    (void)lol::test::run(h.io, m.list({}));
     CHECK(has_line(m.status(), "one: 8 tools"));
     CHECK(has_line(m.status(), "two: 9 tools"));
 
@@ -202,13 +217,12 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
     put(h.dir, ".mcp.json", mcp_json(stdio_entry("two", R"({"FAKE_MCP_EXTRA": "2"})")));
     REQUIRE(m.reload_if_changed(watch, env));
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    CHECK(has_line(m.status(), "two: not connected")); // the changed server waits for its next use
+    const auto two = listed_one(h, m, "two");
     const auto st = m.status();
     CHECK_FALSE(has_line(st, "one:"));
     CHECK(has_line(st, "two: 10 tools")); // restarted with the changed env
-    Registry reg;
-    m.sync(reg);
-    CHECK(reg.find("mcp__one__echo") == nullptr);
-    CHECK(reg.find("mcp__two__t1") != nullptr);
+    CHECK(has_tool(two, "t1"));
     lol::test::run(h.io, m.shutdown());
 }
 
@@ -249,23 +263,18 @@ TEST_CASE("mcp manager: a dead server reconnects lazily on the next call",
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
     m.start({fake_stdio("fake")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    Registry reg;
-    m.sync(reg);
-    const auto who = h.call(*reg.find("mcp__fake__whoami"), {});
-    std::istringstream ids(who.content);
+    std::istringstream ids(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
     pid_t pid = 0;
     ids >> pid;
     REQUIRE(pid > 0);
     ::kill(pid, SIGKILL);
 
     // The call that finds it dead reports it (never retried), the server goes down...
-    const auto dead = h.call(*reg.find("mcp__fake__echo"), {});
-    CHECK(dead.is_error);
+    CHECK_FALSE(lol::test::run(h.io, m.call("fake", "echo", {})));
     CHECK(has_line(m.status(), "fake: down"));
     // ...and after the backoff the next call reconnects and works.
     std::this_thread::sleep_for(100ms);
-    const auto back = h.call(*reg.find("mcp__fake__echo"), json::object{{"text", "again"}});
-    CHECK_FALSE(back.is_error);
+    CHECK(lol::test::run(h.io, m.call("fake", "echo", json::object{{"text", "again"}})));
     CHECK(has_line(m.status(), "fake: 8 tools"));
     lol::test::run(h.io, m.shutdown());
 }
@@ -280,10 +289,8 @@ TEST_CASE("mcp manager: destruction leaves no server process behind", "[tools][m
         Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
         m.start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-        Registry reg;
-        m.sync(reg);
-        REQUIRE_FALSE(h.call(*reg.find("mcp__fake__spawn_child"), {}).is_error);
-        std::istringstream ids(h.call(*reg.find("mcp__fake__whoami"), {}).content);
+        REQUIRE(lol::test::run(h.io, m.call("fake", "spawn_child", {})));
+        std::istringstream ids(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
         pid_t pid = 0;
         ids >> pid >> pgid;
         REQUIRE(pgid > 0);

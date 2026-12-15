@@ -28,7 +28,7 @@ struct ToolDef {
     std::string name;
     std::string description;
     boost::json::object input_schema;
-    bool read_only = false; // annotations.readOnlyHint: decides the spill hint
+    bool read_only = false; // annotations.readOnlyHint: the spill hint, and the read_only tier
 };
 
 struct Handshake {

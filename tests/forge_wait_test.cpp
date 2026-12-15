@@ -29,12 +29,12 @@ struct WaitHarness {
 
 } // namespace
 
-TEST_CASE("pr_wait gives up after repeated failed checks and says why",
+TEST_CASE("pr wait gives up after repeated failed checks and says why",
           "[tools][forge][concurrency]") {
     WaitHarness w;
     w.gh.state().wait_error_limit = 3;
     w.gh.on({"api", "graphql"}, {.exit_code = 1, .out = "", .err = "HTTP 502: Bad Gateway"});
-    const auto r = w.h.call(lol::tools::forge::pr_wait_tool(), {{"pr", 12}});
+    const auto r = w.h.call(lol::tools::forge::pr_tool(), {{"action", "wait"}, {"pr", 12}});
     REQUIRE_FALSE(r.is_error);
     REQUIRE(run_until(w.h.io, [&] { return w.gh.state().live_waits() == 0; }));
     const auto got = w.h.agent.reminders->drain();
@@ -43,13 +43,13 @@ TEST_CASE("pr_wait gives up after repeated failed checks and says why",
     CHECK(got[0].find("502") != std::string::npos);
 }
 
-TEST_CASE("pr_wait returns a task id and wakes once when the verdict leaves pending",
+TEST_CASE("pr wait returns a task id and wakes once when the verdict leaves pending",
           "[tools][forge][concurrency]") {
     WaitHarness w;
     w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_pending.json"));
     w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_pending.json"));
     w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
-    const auto r = w.h.call(lol::tools::forge::pr_wait_tool(), {{"pr", 12}});
+    const auto r = w.h.call(lol::tools::forge::pr_tool(), {{"action", "wait"}, {"pr", 12}});
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.starts_with("task bg_"));
     CHECK(r.content.find("never poll") != std::string::npos);
@@ -65,10 +65,11 @@ TEST_CASE("pr_wait returns a task id and wakes once when the verdict leaves pend
     CHECK(w.h.agent.reminders->drain().empty());
 }
 
-TEST_CASE("pr_wait stops silently when the session ends", "[tools][forge][concurrency]") {
+TEST_CASE("pr wait stops silently when the session ends", "[tools][forge][concurrency]") {
     WaitHarness w;
     w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_pending.json"));
-    REQUIRE_FALSE(w.h.call(lol::tools::forge::pr_wait_tool(), {{"pr", 12}}).is_error);
+    REQUIRE_FALSE(
+        w.h.call(lol::tools::forge::pr_tool(), {{"action", "wait"}, {"pr", 12}}).is_error);
     REQUIRE(run_until(w.h.io, [&] { return w.gh.count("api graphql") >= 2; }));
     w.gh.state().stop_waits();
     REQUIRE(run_until(w.h.io, [&] { return w.gh.state().live_waits() == 0; }));

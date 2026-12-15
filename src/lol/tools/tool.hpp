@@ -86,8 +86,6 @@ class Registry {
 public:
     // A second tool with the same name replaces nothing: it is an error the caller must handle.
     [[nodiscard]] std::expected<void, std::string> add(Tool tool);
-    // Drops every tool whose name starts with prefix (an MCP server going away).
-    void remove_prefix(std::string_view prefix);
 
     [[nodiscard]] const Tool* find(std::string_view name) const;
 

@@ -10,6 +10,7 @@ FAKE_MCP_CYCLE      "1": always answer tools/list with the same nextCursor (pagi
 FAKE_MCP_IGNORE_EOF "1": keep running after stdin closes (forces the kill ladder)
 FAKE_MCP_NOTES      a path: every notification received is appended to it, one JSON line each
 FAKE_MCP_STDERR_ENV a variable name: print its value to stderr and exit 1 before answering anything
+FAKE_MCP_ROWS       "1": also list `rows`, which returns `count` JSON rows {id, kind, name} as text
 """
 import json
 import os
@@ -25,6 +26,7 @@ bad_tool = os.environ.get("FAKE_MCP_BAD_TOOL") == "1"
 cycle = os.environ.get("FAKE_MCP_CYCLE") == "1"
 ignore_eof = os.environ.get("FAKE_MCP_IGNORE_EOF") == "1"
 notes = os.environ.get("FAKE_MCP_NOTES")
+rows = os.environ.get("FAKE_MCP_ROWS") == "1"
 changed = False
 children = []
 
@@ -56,6 +58,8 @@ def all_tools():
     ]
     if changed:
         tools.append(tool("added", "Appeared after list_changed."))
+    if rows:
+        tools.append(tool("rows", "Return `count` JSON rows.", read_only=True))
     for i in range(extra):
         tools.append(tool("t%d" % i, "Generated tool %d." % i))
     if bad_tool:
@@ -101,6 +105,10 @@ def call(name, args):
     if name == "stall":
         time.sleep(300)  # stops reading stdin: lol's writes to it block
         return {"content": [{"type": "text", "text": "woke"}]}
+    if name == "rows":
+        n = int(args.get("count", 10))
+        data = [{"id": i, "kind": "odd" if i % 2 else "even", "name": "row %d" % i} for i in range(n)]
+        return {"content": [{"type": "text", "text": json.dumps(data)}]}
     if name == "whoami":
         return {"content": [{"type": "text", "text": "%d %d" % (os.getpid(), os.getpgid(0))}]}
     return None

@@ -56,6 +56,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - Simplicity: the minimum code that fully solves the problem. No speculative abstraction, no config nobody asked for, no handling for impossible cases.
 - Surgical: every changed line traces to the task. Fix a bug you see in a file you're already editing, and say so; don't refactor unrelated code.
 - Parallelise independent tool calls in one response: reads, searches, explorations.
+- MCP servers sit behind a gateway: `mcp_list_tools` first (`{}` lists every server), `mcp_describe_tools` only when a tool's parameters aren't clear from its list line, then `mcp_call` with the server and tool names copied verbatim from the list. Guessed or reformatted names miss; a large result comes back as a handle you page with `mcp_fetch_result`, so the context keeps only what you read.
 - Run a slow command (suite, build, typecheck) at most once per edit, output saved to a file under the scratch dir; grep the file instead of re-running with a different filter.
 - Narrowest check first (the test for the file you changed), the repo's full gate once at the end. The full gate goes through the heavy queue automatically.
 - Never poll with sleep loops, `watch`, or `--watch` flags. Start long commands with `background: true`; you are woken when they finish or print what you wait for.

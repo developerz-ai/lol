@@ -34,8 +34,10 @@ namespace forge {
 
 // The standing tool block (contracts § 3c): the registry's definitions() as compact JSON, held
 // under these by tests/tools_surface_test.cpp. Tokens ≈ bytes / 4 is an estimate, not a count.
-inline constexpr std::size_t kToolBlockBudgetBytes = 0; // set from the measured block + headroom
-inline constexpr std::size_t kToolCountBudget = 0;      // likewise
+// Measured 2026-12-15: 10,140 bytes for 17 tools (was 11,755 for 19, plus every mounted MCP tool's
+// schema). Raise these only in a reviewed diff that says what the bytes buy.
+inline constexpr std::size_t kToolBlockBudgetBytes = 11UZ * 1024;
+inline constexpr std::size_t kToolCountBudget = 19;
 
 struct BuiltinOptions {
     bool done_when = false; // /feature and -p only
