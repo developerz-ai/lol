@@ -49,7 +49,8 @@ bin/check                                  # THE gate (queues itself through hea
 bin/ci <leg>                               # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard
 bin/integrate [branches|PRs]               # do the open PRs build and pass together? conflicts and breaking merges, per branch
 bin/pr-wait <pr> [--timeout 30m]           # wait for the verdict (pr_status vocabulary) without polling; 0 green, 1 other, 2 timeout
-bin/pr-resolve <pr> [--list]               # resolve the review threads whose last word is your reply
+bin/pr-reply <pr> --file replies.json      # answer (and resolve) review threads, 10 per GraphQL mutation; bodies from JSON, never a heredoc
+bin/pr-resolve <pr> [--list]               # resolve the review threads whose last word is your reply, batched
 bin/revert-guard [<pr>]                    # does the PR, merged, delete lines main added since it forked? (CI job; `revert-ok: <reason>` in the body overrides)
 bin/tidy [--preset p] <files>              # clang-tidy, one process per file in parallel, over a preset's compile database
 bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/

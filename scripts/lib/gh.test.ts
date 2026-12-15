@@ -85,8 +85,91 @@ describe('Gh', () => {
       { run: '9', job: '1', name: 'a', steps: 0 },
       { run: '9', job: '3', name: 'c', steps: 2 },
     ]);
-    await gh.resolveThread('T1');
-    expect(line(fake.calls.at(-1) ?? [])).toContain('id=T1');
+  });
+
+  test('replyAll: one mutation per 20 threads, resolving only what was posted', async () => {
+    const inputs: { query: string; variables: Record<string, string> }[] = [];
+    const fake = fakeRunner((_argv, o) => {
+      const doc = JSON.parse(o.input ?? '{}') as {
+        query: string;
+        variables: Record<string, string>;
+      };
+      inputs.push(doc);
+      const data: Record<string, unknown> = {};
+      const errors: { message: string; path: string[] }[] = [];
+      for (const [k, v] of Object.entries(doc.variables)) {
+        if (!k.startsWith('t')) continue;
+        const alias =
+          (doc.query.includes('addPullRequestReviewThreadReply') ? 'r' : 's') + k.slice(1);
+        if (v === 'BAD') errors.push({ message: 'Could not resolve to a node', path: [alias] });
+        else data[alias] = { ok: true };
+      }
+      return { code: errors.length > 0 ? 1 : 0, stdout: JSON.stringify({ data, errors }) };
+    });
+    const items = Array.from({ length: 21 }, (_, i) => ({
+      thread: i === 3 ? 'BAD' : `T${i}`,
+      body: `reply "${i}" with $(no shell) and\nnewlines`,
+      resolve: i !== 4,
+    }));
+    const results = await new Gh(fake.run).replyAll(items, async () => undefined);
+    // 21 threads at 10 per mutation: replies in 3 mutations, resolves in 3 more.
+    expect(inputs.length).toBe(6);
+    expect(inputs[0]?.variables['b0']).toBe('reply "0" with $(no shell) and\nnewlines');
+    expect(results[3]).toEqual({
+      thread: 'BAD',
+      posted: false,
+      resolved: false,
+      error: 'Could not resolve to a node',
+    });
+    expect(results[4]).toEqual({ thread: 'T4', posted: true, resolved: false });
+    expect(results.filter((r) => r.resolved).length).toBe(19);
+  });
+
+  test('aliases refused for the request size go again in smaller batches', async () => {
+    const sizes: number[] = [];
+    const fake = fakeRunner((_argv, o) => {
+      const doc = JSON.parse(o.input ?? '{}') as {
+        query: string;
+        variables: Record<string, string>;
+      };
+      const threads = Object.keys(doc.variables).filter((k) => k.startsWith('t'));
+      const prefix = doc.query.includes('addPullRequestReviewThreadReply') ? 'r' : 's';
+      if (prefix === 'r') sizes.push(threads.length);
+      // GitHub does the first 6 of a request and refuses the rest.
+      const data: Record<string, unknown> = {};
+      const errors: { message: string; path: string[] }[] = [];
+      threads.forEach((k, i) => {
+        const alias = `${prefix}${k.slice(1)}`;
+        if (i < 6) data[alias] = {};
+        else errors.push({ message: 'Resource limits for this query exceeded.', path: [alias] });
+      });
+      return { code: errors.length > 0 ? 1 : 0, stdout: JSON.stringify({ data, errors }) };
+    });
+    const items = Array.from({ length: 10 }, (_, i) => ({
+      thread: `T${i}`,
+      body: 'b',
+      resolve: true,
+    }));
+    const results = await new Gh(fake.run).replyAll(items, async () => undefined);
+    expect(sizes).toEqual([10, 4]);
+    expect(results.map((r) => r.thread)).toEqual(items.map((i) => i.thread));
+    expect(results.every((r) => r.posted && r.resolved)).toBe(true);
+  });
+
+  test('graphql waits out the secondary rate limit, then succeeds', async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    const fake = fakeRunner(() => {
+      calls += 1;
+      return calls < 3
+        ? { code: 1, stderr: 'You have exceeded a secondary rate limit (HTTP 403)' }
+        : { stdout: '{"data":{"s0":{"thread":{"isResolved":true}}}}' };
+    });
+    const failed = await new Gh(fake.run).resolveThreads(['T1'], async (ms) => {
+      waits.push(ms);
+    });
+    expect(failed.size).toBe(0);
+    expect(waits).toEqual([60_000, 120_000]);
   });
 
   test('actionsJob reads run and job ids from a job URL', () => {

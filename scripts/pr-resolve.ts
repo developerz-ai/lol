@@ -10,7 +10,8 @@ import { Gh } from './lib/gh';
 
 export const HELP = `Usage: bin/pr-resolve <pr> [--list]
 
-Resolves every unresolved review thread on the PR whose newest comment is yours (the gh login):
+Resolves every unresolved review thread on the PR whose newest comment is yours (the gh login),
+10 threads per GraphQL mutation (smaller when GitHub refuses the size) with backoff on GitHub's secondary rate limit:
 answer a finding (fixed, or why not) first, then run this. A thread nobody answered, or where the
 reviewer wrote after your reply, stays open.
   --list   only print the unresolved threads: id, path:line, replies
@@ -33,16 +34,21 @@ export async function resolvePr(
   }
   // Answered = the last word is ours: a reviewer's follow-up reopens the question.
   const me = await gh.viewer();
-  let resolved = 0;
   const waiting: string[] = [];
-  for (const t of open) {
-    if (t.comments < 2 || t.lastAuthor !== me) {
-      waiting.push(where(t));
-      continue;
-    }
-    await gh.resolveThread(t.id);
-    resolved += 1;
-    write(`resolved ${where(t)}\n`);
+  const answered = open.filter((t) => {
+    const ok = t.comments >= 2 && t.lastAuthor === me;
+    if (!ok) waiting.push(where(t));
+    return ok;
+  });
+  // One mutation per 10 threads, not one request each (GitHub's secondary rate limit).
+  const failed = await gh.resolveThreads(answered.map((t) => t.id));
+  let resolved = 0;
+  for (const t of answered) {
+    const why = failed.get(t.id);
+    if (why === undefined) {
+      resolved += 1;
+      write(`resolved ${where(t)}\n`);
+    } else waiting.push(`${where(t)} (resolve failed: ${why})`);
   }
   for (const w of waiting) write(`open, not answered by ${me}: ${w}\n`);
   write(`bin/pr-resolve: resolved ${resolved}, ${waiting.length} still open on #${pr}\n`);

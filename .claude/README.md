@@ -19,10 +19,11 @@ The logic is Bun TypeScript in `scripts/` (tests beside each module); `bin/*` ar
 | before pushing | `bin/check <paths you touched>` (79 = pass) |
 | CI red on one leg | `bin/ci <leg>` reproduces it exactly; the job's last lines list every failing file |
 | after pushing | `bin/pr-wait <pr>`: one call, no `until gh pr checks; sleep` loops; prints a `pr_status` verdict (green · pending · failing · infra · threads · unmergeable · stalled) |
-| replied to every review thread | `bin/pr-resolve <pr>` (`--list` shows the open ones) |
+| answer review threads | `bin/pr-reply <pr> --file replies.json` (`[{"thread": <id>, "body": "…"}]`): one GraphQL mutation per 10 replies, then one to resolve; backoff on GitHub's secondary rate limit. Never one REST call per reply |
+| replied to every review thread | `bin/pr-resolve <pr>` (`--list` shows the open ones), batched the same way |
 | before opening the PR | `bin/revert-guard` (also a CI job): fails when the merge would delete lines main added since your branch forked; rebase and keep them, or `revert-ok: <reason>` in the PR body |
 | several PRs in flight that depend on each other | `bin/integrate` (or `bin/integrate <branches>`) before merging any |
 
-`bin/pr-wait` and `bin/pr-resolve` are small bootstrap helpers for building lol before it exists. Once v0.1.0 ships, this repo's PR loop dogfoods lol's own forge tools (`pr_status`, `pr_wait`, `pr_threads`, `pr_reply`, `pr_merge`, `ci_logs`; docs/idea/15-contracts.md § 3b) and these two scripts are deleted.
+`bin/pr-wait`, `bin/pr-reply` and `bin/pr-resolve` are small bootstrap helpers for building lol before it exists. Once v0.1.0 ships, this repo's PR loop dogfoods lol's own forge tools (`pr_status`, `pr_wait`, `pr_threads`, `pr_reply`, `pr_merge`, `ci_logs`; docs/idea/15-contracts.md § 3b) and these three scripts are deleted.
 
 Rules: `CLAUDE.md` wins. A skill is the "how", and a rule that repeats in two skills moves to `CLAUDE.md`. Correct a definition in place when the code moves.

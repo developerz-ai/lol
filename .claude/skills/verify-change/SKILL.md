@@ -37,7 +37,7 @@ Never write `until gh pr checks …; sleep` loops: dozens of agents doing it bur
 | green | 0 | every check passed (the required ones on this head), developerz.ai reviewed this head with no critical or major finding, no unresolved thread: merge with the printed `gh pr merge … --match-head-commit <sha>` |
 | failing | 1 | fix from the error lines it prints (each failed job's, deduped), push, wait again |
 | infra | 1 | the failed jobs never ran: re-run them (`gh run rerun --failed`), nothing to fix |
-| threads | 1 | findings or unresolved review threads: fix each valid finding, reply on every thread (fixed, or why not), `bin/pr-resolve <pr>`, push |
+| threads | 1 | findings or unresolved review threads: fix each valid finding, write every answer (fixed, or why not) into a JSON file and post them all with `bin/pr-reply <pr> --file replies.json` (batched; one REST call per reply trips GitHub's secondary rate limit), push |
 | unmergeable | 1 | conflicts (rebase onto `origin/main`) or the PR is closed |
 | stalled | 1 | no check registered for 15 minutes, or pending for 2 hours: look at the Actions tab |
 | pending | 2 | still running at the timeout: call it again |
