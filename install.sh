@@ -59,6 +59,7 @@ else
     die "needs sha256sum or shasum"
 fi
 command -v gzip >/dev/null 2>&1 || die "needs gzip"
+command -v timeout >/dev/null 2>&1 || die "needs timeout (coreutils or busybox)"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/lol-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -86,12 +87,8 @@ want=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$
 
 gzip -dc "$tmp/$asset" >"$tmp/lol" || die "$asset does not decompress"
 chmod 0755 "$tmp/lol"
-# A binary that hangs must not hang the installer: bound it when timeout(1) exists.
-if command -v timeout >/dev/null 2>&1; then
-    installed=$(timeout 10 "$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
-else
-    installed=$("$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
-fi
+# A binary that hangs must not hang the installer: TERM after 10 s, KILL 2 s later.
+installed=$(timeout -k 2 10 "$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
 # A pinned tag must get exactly that version, not an older signed release replayed in its place.
 case $version in
 latest) want_version="lol *" ;;

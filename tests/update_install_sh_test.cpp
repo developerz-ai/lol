@@ -180,7 +180,7 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
         CHECK(f.output().find("want 'lol 0.2.0'") != std::string::npos);
     }
     SECTION("binary hangs") {
-        f.publish("#!/bin/sh\nexec sleep 60\n");
+        f.publish("#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n"); // ignores SIGTERM
         CHECK(f.run() == 1);
         CHECK(f.output().find("does not run on this machine") != std::string::npos);
     }
