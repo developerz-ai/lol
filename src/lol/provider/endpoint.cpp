@@ -53,17 +53,35 @@ std::string host_of(std::string_view url) {
     return host;
 }
 
+namespace {
+
+// "v1", "v4", "v1beta", "v2alpha1": an API version path segment.
+bool version_segment(std::string_view s) {
+    if (s.size() < 2 || s[0] != 'v' || std::isdigit(static_cast<unsigned char>(s[1])) == 0) {
+        return false;
+    }
+    return std::ranges::all_of(s, [](unsigned char c) { return std::isalnum(c) != 0; });
+}
+
+} // namespace
+
 std::string api_root(std::string_view base_url) {
     while (base_url.ends_with('/')) {
         base_url.remove_suffix(1);
     }
-    const auto slash = base_url.rfind('/');
-    if (slash != std::string_view::npos) {
-        const auto last = base_url.substr(slash + 1);
-        if (last.size() >= 2 && last[0] == 'v' &&
-            std::ranges::all_of(last.substr(1),
-                                [](unsigned char c) { return std::isdigit(c) != 0; })) {
-            return std::string{base_url};
+    // Only the path counts: "https://v1" is a host, not a version.
+    const auto scheme = base_url.find("://");
+    const auto host_start = scheme == std::string_view::npos ? 0 : scheme + 3;
+    const auto path_start = base_url.find('/', host_start);
+    if (path_start != std::string_view::npos) {
+        // A version anywhere in the path marks an explicit API root ("/v4", "/v1beta/openai").
+        auto path = base_url.substr(path_start + 1);
+        while (!path.empty()) {
+            const auto next = path.find('/');
+            if (version_segment(path.substr(0, next))) {
+                return std::string{base_url};
+            }
+            path = next == std::string_view::npos ? std::string_view{} : path.substr(next + 1);
         }
     }
     return std::string{base_url} + "/v1";
@@ -91,8 +109,8 @@ bool iequals(std::string_view a, std::string_view b) {
 // Query parameters whose value is a credential by name: any name containing one of these
 // ("client_secret", "x-api-key", "auth_token", "signature", …).
 bool secret_name(std::string_view name) {
-    static constexpr std::array<std::string_view, 7> kSecret{
-        "key", "token", "secret", "sig", "pass", "auth", "credential"};
+    static constexpr std::array<std::string_view, 8> kSecret{
+        "key", "token", "secret", "sig", "pass", "auth", "credential", "code"};
     std::string lowered(name);
     std::ranges::transform(lowered, lowered.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
@@ -148,6 +166,9 @@ bool is_decision_header(std::string_view name) {
     return std::ranges::any_of(kDecisionHeaders,
                                [&](std::string_view known) { return iequals(name, known); });
 }
+
+// A secret this long is matched anywhere, not only as a whole token.
+constexpr std::size_t kTokenLike = 8;
 
 // Query values this short ("1", "v2") are not redacted from diagnostics unless named as
 // credentials: replacing every standalone "1" would garble every message.
@@ -253,7 +274,9 @@ std::vector<std::string> secrets_of(const Endpoint& endpoint) {
         const auto authority =
             url.substr(scheme + 3, url.find_first_of("/?#", scheme + 3) - (scheme + 3));
         if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
+            // The whole userinfo ("token@host" is a credential too), and the password alone.
             const auto userinfo = authority.substr(0, at);
+            add(userinfo);
             if (const auto colon = userinfo.find(':'); colon != std::string_view::npos) {
                 add(userinfo.substr(colon + 1));
             }
@@ -296,10 +319,22 @@ std::string redact(std::string text, const Endpoint& endpoint) {
 
 std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
                                           const Endpoint& endpoint) {
-    std::erase_if(headers, [](const net::Header& h) { return !is_decision_header(h.name); });
-    for (auto& h : headers) {
-        h.value = redact(std::move(h.value), endpoint);
-    }
+    // Values are never rewritten (a "3600" must stay parseable even if a short query value is
+    // also "3600"): a header is kept only when its value looks like a number, duration or date,
+    // and holds none of the endpoint's long secrets.
+    constexpr std::size_t kMaxValue = 64;
+    const auto secrets = secrets_of(endpoint);
+    std::erase_if(headers, [&](const net::Header& h) {
+        const bool typed =
+            h.value.size() <= kMaxValue && std::ranges::all_of(h.value, [](unsigned char c) {
+                return std::isalnum(c) != 0 || c == ' ' || c == '.' || c == ':' || c == ',' ||
+                       c == '+' || c == '-';
+            });
+        const bool leaks = std::ranges::any_of(secrets, [&](const std::string& s) {
+            return s.size() >= kTokenLike && h.value.find(s) != std::string::npos;
+        });
+        return !is_decision_header(h.name) || !typed || leaks;
+    });
     return headers;
 }
 

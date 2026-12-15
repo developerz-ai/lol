@@ -64,7 +64,7 @@ TEST_CASE("responses encoder golden request", "[provider][responses]") {
       "input": [
         {"role": "user", "content": [{"type": "input_text", "text": "look"},
                                      {"type": "input_image", "image_url": "data:image/png;base64,AAA"}]},
-        {"role": "assistant", "content": [{"type": "output_text", "text": "Reading."}]},
+        {"role": "assistant", "content": "Reading."},
         {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"a\"}"},
         {"type": "function_call_output", "call_id": "call_1", "output": "data"},
         {"role": "developer", "content": [{"type": "input_text", "text": "context at 75 %"}]}
@@ -277,4 +277,38 @@ TEST_CASE("responses decoder: the same arguments written differently are no cont
         sink);
     CHECK(sink.lines == std::vector<std::string>{
                             "tool_start:c:read", R"(tool_args:c:{"path":"a"})", "tool_end:c"});
+}
+
+TEST_CASE("responses encoder: system turns use the system role when developer is refused",
+          "[provider][responses]") {
+    auto ep = openai_endpoint();
+    ep.quirks.developer_role = false;
+    const Request req{.model = "gpt-test",
+                      .messages = {Message{.role = Role::system, .parts = {Text{"note"}}}},
+                      .max_tokens = 10};
+    const auto body = boost::json::parse(encode_openai_responses(ep, req).body);
+    CHECK(body.at("input").at(0).at("role") == "system");
+}
+
+TEST_CASE("responses decoder: open calls take their arguments from the terminal output",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}]}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{"tool_start:c:glob",
+                                                 "tool_args:c:{",
+                                                 R"(tool_args:c:"pattern":"*"})",
+                                                 "tool_end:c",
+                                                 "stop:tool_use"});
 }

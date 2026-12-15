@@ -29,22 +29,22 @@ boost::json::array input_content(const Message& m) {
     return content;
 }
 
-void append_input(boost::json::array& input, const Message& m) {
+void append_input(boost::json::array& input, const Message& m, bool developer_role) {
     switch (m.role) {
     case Role::system:
     case Role::user: {
         auto content = input_content(m);
         if (!content.empty()) {
-            input.push_back({{"role", m.role == Role::system ? "developer" : "user"},
+            const auto* system_role = developer_role ? "developer" : "system";
+            input.push_back({{"role", m.role == Role::system ? system_role : "user"},
                              {"content", std::move(content)}});
         }
         return;
     }
     case Role::assistant: {
         if (const auto text = text_of(m); !text.empty()) {
-            input.push_back(
-                {{"role", "assistant"},
-                 {"content", boost::json::array{{{"type", "output_text"}, {"text", text}}}}});
+            // Plain string content: an output_text item would also need its annotations.
+            input.push_back({{"role", "assistant"}, {"content", text}});
         }
         for (const auto& part : m.parts) {
             if (const auto* call = std::get_if<ToolCall>(&part)) {
@@ -87,7 +87,7 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
     }
     boost::json::array input{};
     for (const auto& m : request.messages) {
-        append_input(input, m);
+        append_input(input, m, endpoint.quirks.developer_role);
     }
     body["input"] = std::move(input);
     if (!request.tools.empty()) {
@@ -259,12 +259,26 @@ private:
     };
 
     void complete(const boost::json::object& o, bool incomplete, EventSink& out) {
-        finish(out);
         const auto* response = json::object_at(o, "response");
         if (response == nullptr) {
+            finish(out);
             detail::malformed("response.completed without response", out);
             return;
         }
+        // Calls still open take their final arguments from the terminal output, if it has them.
+        if (const auto* output = json::array_at(*response, "output")) {
+            for (const auto& v : *output) {
+                const auto* item = v.if_object();
+                if (item == nullptr || json::string_at(*item, "type") != "function_call") {
+                    continue;
+                }
+                if (auto* call = find(json::string_at(*item, "id"));
+                    call != nullptr && !call->closed) {
+                    close_with(*call, json::string_at(*item, "arguments"), out);
+                }
+            }
+        }
+        finish(out);
         if (const auto* u = json::object_at(*response, "usage")) {
             out.on_event(UsageEvent{usage_of(*u)});
         }

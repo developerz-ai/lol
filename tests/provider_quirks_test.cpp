@@ -127,6 +127,9 @@ TEST_CASE("endpoint URL helpers", "[provider][endpoint]") {
     CHECK(api_root("https://router.example.com") == "https://router.example.com/v1");
     CHECK(api_root("https://api.z.ai/api/anthropic") == "https://api.z.ai/api/anthropic/v1");
     CHECK(api_root("https://x.example/vision") == "https://x.example/vision/v1");
+    CHECK(api_root("https://v1") == "https://v1/v1"); // a host, not a version
+    CHECK(api_root("https://llm.example.test/v1beta/openai/") ==
+          "https://llm.example.test/v1beta/openai"); // an explicit root is kept
 
     CHECK(dialect_from_string("openai-responses") == Dialect::openai_responses);
     CHECK_FALSE(dialect_from_string("gemini").has_value());
@@ -215,6 +218,10 @@ TEST_CASE("redaction: every secret an endpoint carries, short keys as whole toke
           "token [redacted] and [redacted], secret [redacted]");
     CHECK(redact(R"({"error":"bad key k\\ey\"0123456"})", encoded) ==
           R"({"error":"bad key [redacted]"})");
+    // A whole userinfo is a credential too; "code" is a credential name at any length.
+    const Endpoint bare{
+        .name = "p", .base_url = "https://tok3nvalue@example.com/v1?code=abc", .key = "k"};
+    CHECK(redact("bad tok3nvalue, code abc", bare) == "bad [redacted], code [redacted]");
     // Any query value of 4+ characters stays out of diagnostics, whatever it is called.
     const Endpoint six{
         .name = "p", .base_url = "https://example.com/v1?client_id=abc123", .key = "k"};
@@ -265,4 +272,16 @@ TEST_CASE("quirks: a value error never switches the token field; require_paramet
     auto openrouter = quirks_for_host("openrouter.ai");
     CHECK_FALSE(learn_from_400("unsupported parameter: require_parameters", openrouter));
     CHECK(openrouter.require_parameters);
+}
+
+TEST_CASE("decision headers keep typed values unredacted and drop leaking ones",
+          "[provider][endpoint]") {
+    const Endpoint e{
+        .name = "p", .base_url = "https://example.com/v1?tenant=3600", .key = "sk-test-0123456789"};
+    const auto kept = decision_headers({{"retry-after", "3600"},
+                                        {"x-ratelimit-reset-tokens", "sk-test-0123456789"},
+                                        {"x-ratelimit-reset-requests", "<html>"}},
+                                       e);
+    REQUIRE(kept.size() == 1);
+    CHECK(kept[0].value == "3600");
 }
