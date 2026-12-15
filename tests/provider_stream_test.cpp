@@ -183,7 +183,7 @@ TEST_CASE("stream: rate-limit headers on a success feed the fuel gauge", "[provi
     REQUIRE(run(p.stream(hello(), sink)).has_value());
     const auto reading = gauge.reading("a");
     REQUIRE(reading.has_value());
-    CHECK(reading.value().label == "82% left");
+    CHECK(must(reading).label == "82% left");
 }
 
 TEST_CASE("stream: request goes to the dialect's endpoint with streaming on",
