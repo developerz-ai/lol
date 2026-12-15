@@ -80,14 +80,15 @@ GithubHttp::~GithubHttp() = default;
 
 std::expected<std::string, Error> GithubHttp::get(const std::string& url, std::size_t max_bytes) {
     const bool api = url.starts_with(impl_->api_prefix);
-    const bool authed = api && impl_->token && !impl_->token->empty();
+    const std::string token = api ? impl_->token.value_or(std::string{}) : std::string{};
+    const bool authed = !token.empty();
     net::Request request{.method = net::Method::get, .url = url};
     if (api) {
         request.headers.push_back({.name = "Accept", .value = "application/vnd.github+json"});
         request.headers.push_back({.name = "X-GitHub-Api-Version", .value = "2022-11-28"});
     }
     if (authed) {
-        request.headers.push_back({.name = "Authorization", .value = "Bearer " + *impl_->token});
+        request.headers.push_back({.name = "Authorization", .value = "Bearer " + token});
     }
 
     std::string body;
