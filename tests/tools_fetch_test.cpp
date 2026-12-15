@@ -24,7 +24,7 @@ boost::json::object urls(std::initializer_list<std::string_view> list) {
 
 struct Fixture {
     test::ToolHarness h;
-    test::FakeHttp http;
+    test::ScriptedHttp http;
     tools::Tool tool = tools::fetch_tool();
 
     Fixture() { h.services.http = &http; }
@@ -142,7 +142,7 @@ TEST_CASE("errors are not cached", "[tools][web][fetch]") {
 
 TEST_CASE("the cache expires after its TTL", "[tools][web][fetch]") {
     test::ToolHarness h;
-    test::FakeHttp http;
+    test::ScriptedHttp http;
     FetchState state(tools::web::FetchLimits{.ttl = 0ms});
     http.on("https://a.example/", test::response(200, "x"));
     (void)test::run(h.io, state.get(http, "https://a.example/"));

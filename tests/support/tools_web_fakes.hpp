@@ -39,7 +39,7 @@ inline tools::web::HttpResponse response(int status,
         .status = status, .headers = std::move(headers), .body = std::move(body)};
 }
 
-class FakeHttp final : public tools::web::Http {
+class ScriptedHttp final : public tools::web::Http {
 public:
     struct Route {
         std::vector<tools::web::HttpResponse> responses; // consumed in order; the last one repeats

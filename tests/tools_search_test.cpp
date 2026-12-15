@@ -56,7 +56,7 @@ std::string header(const HttpRequest& r, std::string_view name) {
 } // namespace
 
 TEST_CASE("a backend that needs a key, or a URL, says so", "[tools][web][search]") {
-    test::FakeHttp http;
+    test::ScriptedHttp http;
     for (const auto* name : {"brave", "tavily", "exa", "jina"}) {
         const auto b = make_search_backend({.backend = name}, http);
         REQUIRE_FALSE(b);
@@ -113,7 +113,7 @@ TEST_CASE("each API's recorded answer parses", "[tools][web][search]") {
 TEST_CASE("duckduckgo backs off on a rate limit, then says what to configure",
           "[tools][web][search]") {
     test::ToolHarness h;
-    test::FakeHttp http;
+    test::ScriptedHttp http;
     http.on("https://html.duckduckgo.com/html/?q=ring%20buffer",
             test::response(202, "<div class=\"anomaly-modal\"></div>"));
     auto ddg = make_search_backend({.backend = "duckduckgo", .backoff = 1ms}, http);
@@ -127,7 +127,7 @@ TEST_CASE("duckduckgo backs off on a rate limit, then says what to configure",
 
 TEST_CASE("duckduckgo recovers when the rate limit lifts", "[tools][web][search]") {
     test::ToolHarness h;
-    test::FakeHttp http;
+    test::ScriptedHttp http;
     const auto url = "https://html.duckduckgo.com/html/?q=ring%20buffer";
     http.on(url, test::response(202, ""));
     http.on(url, test::response(200, test::web_fixture("ddg.html")));
@@ -140,7 +140,7 @@ TEST_CASE("duckduckgo recovers when the rate limit lifts", "[tools][web][search]
 
 TEST_CASE("API requests carry the vendor's auth and shape", "[tools][web][search]") {
     test::ToolHarness h;
-    test::FakeHttp http;
+    test::ScriptedHttp http;
     http.on("https://api.search.brave.com/res/v1/web/search?q=ring&count=3",
             test::response(200, test::web_fixture("brave.json")));
     http.on("https://api.tavily.com/search", test::response(200, test::web_fixture("tavily.json")));
@@ -176,7 +176,7 @@ TEST_CASE("API requests carry the vendor's auth and shape", "[tools][web][search
 
 TEST_CASE("HTTP errors from an API name the backend and status", "[tools][web][search]") {
     test::ToolHarness h;
-    test::FakeHttp http;
+    test::ScriptedHttp http;
     http.on("https://api.tavily.com/search", test::response(401, "{\"detail\":\"bad key\"}"));
     auto tavily = make_search_backend({.backend = "tavily", .key = "k"}, http);
     const auto r = test::run(h.io, (*tavily)->search("q", 3));

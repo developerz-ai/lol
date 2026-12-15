@@ -81,12 +81,13 @@ TEST_CASE("an expired or zero Max-Age cookie deletes the stored one", "[tools][w
     CookieJar jar;
     jar.store("https://a.example/", {"s=1; Max-Age=10"}, kNow);
     CHECK(jar.header_for("https://a.example/", kNow) == "s=1");
-    CHECK(jar.header_for("https://a.example/", kNow + 11s).empty());
-    jar.store("https://a.example/", {"t=1"}, kNow);
-    jar.store("https://a.example/", {"t=1; Max-Age=0"}, kNow);
-    CHECK(jar.header_for("https://a.example/", kNow).empty());
-    jar.store("https://a.example/", {"u=1", "u=2"}, kNow);
-    CHECK(jar.header_for("https://a.example/", kNow) == "u=2");
+    const auto later = kNow + 11s; // the clock only moves forward from here
+    CHECK(jar.header_for("https://a.example/", later).empty());
+    jar.store("https://a.example/", {"t=1"}, later);
+    jar.store("https://a.example/", {"t=1; Max-Age=0"}, later);
+    CHECK(jar.header_for("https://a.example/", later).empty());
+    jar.store("https://a.example/", {"u=1", "u=2"}, later);
+    CHECK(jar.header_for("https://a.example/", later) == "u=2");
 }
 
 TEST_CASE("the jar is bounded", "[tools][web][cookies]") {
