@@ -487,9 +487,26 @@ TEST_CASE("client: a POST that opts in is replayed once when a pooled connection
             {.method = Method::post, .url = server.url(), .body = "$", .replay_unanswered = true}));
     REQUIRE(post.has_value());
     CHECK(post->body == "fresh");
-    CHECK(server.requests().size() == 3);
+    const auto seen_requests = server.requests();
+    REQUIRE(seen_requests.size() == 3);
+    for (std::size_t i = 1; i < 3; ++i) { // both attempts: the same method and body
+        CHECK(seen_requests[i].method == "POST");
+        CHECK(seen_requests[i].body == "$");
+    }
     CHECK(client.stats().reused == 1);
     CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: a POST dropped on a fresh connection is never replayed", "[net][client][pool]") {
+    const FakeServer server([](const Received&) { return Script{Close{}}; });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto post = run(
+        ioc,
+        client.request(
+            {.method = Method::post, .url = server.url(), .body = "$", .replay_unanswered = true}));
+    REQUIRE_FALSE(post.has_value());
+    CHECK(server.requests().size() == 1); // a cold pool: no stale socket to blame
 }
 
 TEST_CASE("client: a replayed POST is sent at most twice", "[net][client][pool]") {

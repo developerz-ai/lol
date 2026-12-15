@@ -439,3 +439,24 @@ TEST_CASE("OpenRouter's Anthropic-view ids find their price", "[provider][catalo
     CHECK(catalog.find("openrouter", "openai/gpt-test").has_value());
     CHECK(catalog.find("openrouter", "anthropic/openai/gpt-test").has_value());
 }
+
+TEST_CASE("alias lookups: exact seller key first, ambiguity is no match", "[provider][catalog]") {
+    constexpr std::string_view kDev = R"json({"openrouter":{"id":"openrouter","models":{
+      "anthropic/openai/gpt-test":{"id":"anthropic/openai/gpt-test","cost":{"input":2,"output":3}},
+      "openai/gpt-test":{"id":"openai/gpt-test","cost":{"input":9,"output":9}}}}})json";
+    const auto parsed = parse_models_dev(kDev);
+    REQUIRE(parsed.has_value());
+    std::vector<ModelInfo> models{ModelInfo{.id = "anthropic/openai/gpt-test"}};
+    enrich(models, *parsed, "openrouter");
+    CHECK(models[0].pricing == Pricing{.in = 2, .out = 3});
+
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(R"({"data":[{"id":"openai/gpt-test"},{"id":"openai/openai/gpt-test"}]})"));
+    t.push(ok("{}"));
+    REQUIRE(run(catalog.models(ep("p", "https://llm.example.test/v1"))).has_value());
+    CHECK_FALSE(catalog.find("p", "anthropic/openai/gpt-test").has_value());
+    CHECK(catalog.find("p", "openai/gpt-test").has_value()); // the exact id still wins
+}

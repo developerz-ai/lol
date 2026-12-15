@@ -275,8 +275,12 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
     for (auto& m : models) {
         const ModelInfo* own = nullptr;
         if (!seller.empty()) {
-            if (const auto it = dev.find(std::string{seller} + "/" + std::string{priced_id(m.id)});
-                it != dev.end()) {
+            // The exact id first, then its dialect alias.
+            auto it = dev.find(std::string{seller} + "/" + m.id);
+            if (it == dev.end()) {
+                it = dev.find(std::string{seller} + "/" + std::string{priced_id(m.id)});
+            }
+            if (it != dev.end()) {
                 own = &it->second;
             }
         }
@@ -611,13 +615,22 @@ std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_vi
     if (it == known_.end()) {
         return std::nullopt;
     }
-    auto m = std::ranges::find(it->second, model, &ModelInfo::id);
-    if (m == it->second.end()) {
-        m = std::ranges::find_if(it->second, [&](const ModelInfo& info) {
-            return priced_id(info.id) == priced_id(model);
-        });
+    if (const auto m = std::ranges::find(it->second, model, &ModelInfo::id);
+        m != it->second.end()) {
+        return *m;
     }
-    return m != it->second.end() ? std::optional{*m} : std::nullopt;
+    // By alias only when exactly one entry matches: two candidates at different rates would
+    // make the cost depend on list order.
+    const ModelInfo* match = nullptr;
+    for (const auto& info : it->second) {
+        if (priced_id(info.id) == priced_id(model)) {
+            if (match != nullptr) {
+                return std::nullopt;
+            }
+            match = &info;
+        }
+    }
+    return match != nullptr ? std::optional{*match} : std::nullopt;
 }
 
 } // namespace lol::provider

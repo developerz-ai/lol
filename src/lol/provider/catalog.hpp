@@ -111,8 +111,8 @@ public:
     // Records a context-overflow limit for one model; it outlives the 24 h list cache.
     void learn_context(const Endpoint& endpoint, std::string_view model, std::int64_t context);
 
-    // From the last models() result of that provider: the exact id, else the same priced_id()
-    // (a dialect prefix on either side).
+    // From the last models() result of that provider: the exact id, else the one entry with the
+    // same priced_id() (a dialect prefix on either side); nothing when that is ambiguous.
     [[nodiscard]] std::optional<ModelInfo> find(std::string_view provider,
                                                 std::string_view model) const;
 

@@ -21,7 +21,7 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 ## Sockets and HTTP
 | Trick | Why |
 |---|---|
-| **Connection pool per (host, port, TLS)**: HTTP/1.1 keep-alive, max 8 idle per host, 20 s idle timeout (below common server keep-alive, so a reused socket is rarely already closed); a model POST dropped unanswered on a reused socket is replayed once on a fresh one | every turn reuses the TLS connection: no handshake per request (saves 100–300 ms per turn) |
+| **Connection pool per (host, port, TLS)**: HTTP/1.1 keep-alive, max 8 idle per host, 20 s idle timeout (below common server keep-alive, so a reused socket is rarely already closed); a model POST dropped unanswered on a reused socket is replayed once on a fresh one | a turn reuses a pooled TLS connection when one is idle and eligible: no handshake for it (saves 100–300 ms per turn) |
 | **TLS session resumption** (`SSL_SESSION` cache per host) | a reconnect after idle skips the full handshake |
 | **`TCP_NODELAY` on, `SO_KEEPALIVE` on with 30 s idle** | requests go out immediately; dead routers/NATs are detected instead of hanging a stream |
 | **Happy eyeballs** (Asio `async_connect` over all resolved endpoints, IPv6 first with 250 ms head start) | broken IPv6 on a box doesn't add a 30 s stall |

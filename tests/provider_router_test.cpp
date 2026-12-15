@@ -375,17 +375,24 @@ TEST_CASE("router: a dialect-prefixed model id is priced from the plain listing"
     World w;
     MemoryKv kv;
     Catalog catalog(w.transport, kv, w.clock);
-    // OpenRouter's own /models pricing, authoritative for OpenRouter.
+    // OpenRouter's own /models pricing, authoritative for OpenRouter: a conflicting models.dev
+    // rate must not replace it.
     w.transport.push(response(
         200,
         R"({"data":[{"id":"openai/gpt-test","pricing":{"prompt":"0.000001","completion":"0.000002",)"
-        R"("input_cache_read":"0.0000001"}}]})")); // the fixture's usage has cached tokens
-    w.transport.push(response(200, "{}"));         // models.dev
-    REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
-    w.transport.push_fixture("zai/text.sse");
+        R"("input_cache_read":"0.0000001"}}]})"));
+    w.transport.push(response(
+        200,
+        R"({"openrouter":{"id":"openrouter","models":{"openai/gpt-test":{"id":"openai/gpt-test",)"
+        R"("cost":{"input":99,"output":99,"cache_read":99}}}}})"));
+    auto listing = endpoint("zai");
+    listing.base_url = "https://openrouter.ai/api/v1";
+    REQUIRE(run(catalog.models(listing)).has_value());
+    w.transport.push_fixture("zai/text.sse"); // usage: 12 in, 5 out, 100 cache read
     auto router = w.router({{&w.first, "anthropic/openai/gpt-test"}}, &catalog);
     RecordingSink sink;
     REQUIRE(run(router.stream(hello(), sink)).has_value());
     REQUIRE(w.listener.usage.size() == 1);
-    CHECK(w.listener.usage[0].cost_usd.has_value());
+    CHECK_THAT(must(w.listener.usage[0].cost_usd),
+               Catch::Matchers::WithinAbs((12 * 1.0 + 5 * 2.0 + 100 * 0.1) / 1e6, 1e-12));
 }
