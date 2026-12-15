@@ -71,6 +71,7 @@ struct Launch {
     cli::Run run;
     std::filesystem::path cwd;
     PickSession pick; // empty without a terminal: a bare `-r` then lists the choices
+    std::function<void(std::string)> tell; // a startup note for the user, any thread; may be empty
 };
 
 // The outcome of one judged or plain run, mapped to lol's exit codes (contracts § 13).
@@ -164,7 +165,10 @@ public:
     // Ends every background agent and waits for it. No run may start afterwards.
     void stop_agents();
 
-    // Waits for the startup tasks (maintenance, worktree prune) before exit.
+    // --max-cost was reached, by any agent.
+    [[nodiscard]] bool over_budget() const { return over_budget_; }
+
+    // Waits for the startup tasks (maintenance, the look at merged worktrees) before exit.
     void finish_background();
 
     template <class T>

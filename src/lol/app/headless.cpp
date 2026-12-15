@@ -69,8 +69,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                           return session_ptr->price(model_ref, usage);
                       });
 
-    auto session =
-        Session::open(Launch{.run = run, .cwd = cwd, .pick = {}}, run.json ? &json : nullptr);
+    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = {}, .tell = {}},
+                                 run.json ? &json : nullptr);
     if (!session) {
         return setup_failed(session.error());
     }
@@ -85,8 +85,11 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                                          .judge = staff.judge});
     }
 
-    const auto outcome = (*session)->run_line(prompt);
+    auto outcome = (*session)->run_line(prompt);
     (*session)->stop_agents(); // nothing speaks after the report or the `done` event
+    if ((*session)->over_budget() && outcome.exit == Exit::done) {
+        outcome.exit = Exit::budget; // a background agent spent past the cap meanwhile
+    }
     (*session)->finish_background();
     bool delivered = true;
     if (run.json) {

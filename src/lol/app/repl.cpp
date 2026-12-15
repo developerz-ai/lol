@@ -164,7 +164,7 @@ public:
                 return;
             }
             const auto done = session_.compact_now();
-            out_.say(done ? "compacted" : "compact failed: " + done.error());
+            say(done ? "compacted" : "compact failed: " + done.error());
             return;
         }
         if (input.kind == K::command && input.name == "model") {
@@ -251,18 +251,21 @@ public:
     [[nodiscard]] bool picking() const { return picking_; }
 
 private:
+    // What the user typed or a provider answered can hold a key.
+    void say(const std::string& line) { out_.say(session_.scrubber().scrub(line)); }
+
     // `/model` (the picker) and `/model <ref>`. On the REPL thread between two prompts, so the
     // editor is not reading the keyboard, and no run is using the model.
     void choose_model(const std::string& text) {
         const auto listing = session_.list_models(session_.provider_of(text));
         for (const auto& why : listing.failed) {
-            out_.say("no model list from " + why);
+            say("no model list from " + why);
         }
         std::expected<std::string, Error> ref;
         if (text.empty()) {
             auto picked = pick_model(listing);
             if (!picked && picked.error().code == ui::Code::cancelled) {
-                out_.say("model: " + session_.model() + " (unchanged)");
+                say("model: " + session_.model() + " (unchanged)");
                 return;
             }
             if (picked) {
@@ -282,12 +285,12 @@ private:
         }
         if (!ref) {
             const auto& e = ref.error();
-            out_.say("/model: " + e.message + (e.fix.empty() ? "" : " (fix: " + e.fix + ")"));
+            say("/model: " + e.message + (e.fix.empty() ? "" : " (fix: " + e.fix + ")"));
             return;
         }
-        out_.say(std::format("model: {}{} · saved as the default",
-                             text.empty() || text == *ref ? "" : text + " → ",
-                             *ref));
+        say(std::format("model: {}{} · saved as the default",
+                        text.empty() || text == *ref ? "" : text + " → ",
+                        *ref));
     }
 
     std::expected<ui::ModelChoice, ui::Error> pick_model(const ModelListing& listing) {
@@ -487,7 +490,8 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     const auto pick = [&screen, &style](std::span<const store::Session> sessions) {
         return pick_session(screen, style, sessions);
     };
-    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = pick}, &out);
+    const auto tell = [&out](std::string note) { out.say(std::move(note)); };
+    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = pick, .tell = tell}, &out);
     if (!session) {
         if (auto closed = screen.close(); !closed) {
             std::println(stderr, "lol: {}", closed.error().message);

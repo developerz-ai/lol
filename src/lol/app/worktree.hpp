@@ -51,19 +51,19 @@ inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/
                                                              std::string_view name,
                                                              const RunCommand& run);
 
-// Start-of-session maintenance (07-storage.md § Auto maintenance): removes every
-// `.claude/worktrees/*` that is clean and whose branch is merged: it has commits, and the
-// default branch holds them (as ancestors, or as a squash: merging the branch changes
-// nothing). A deleted upstream alone is not proof. Then `git worktree prune`, and the merged
-// `lol/*` branches it removed are deleted.
-// A worktree that cannot be inspected is kept; what failed along the way is in `warnings`
-// for the caller to log (maintenance never stops a session).
-struct Pruned {
-    std::vector<std::filesystem::path> removed;
-    std::vector<std::string> warnings;
+// A worktree whose work is merged, and the command that removes it and its branch.
+struct Removable {
+    std::filesystem::path path;
+    std::string branch;
+    std::string command; // for the user to run: lol never does
 };
 
-[[nodiscard]] std::expected<Pruned, Error>
-prune_merged_worktrees(const std::filesystem::path& repo_root, const RunCommand& run);
+// The `.claude/worktrees/*` that look safe to remove (07-storage.md § Auto maintenance): the branch
+// has commits and the base branch holds them (as ancestors, or as a squash: merging the branch
+// changes nothing), and nothing in the checkout is changed, untracked, or ignored and nowhere
+// else. A deleted upstream alone is not proof. Only looks: no worktree, branch or file is
+// touched, because a process still inside a checkout can save there at any moment.
+[[nodiscard]] std::expected<std::vector<Removable>, Error>
+removable_worktrees(const std::filesystem::path& repo_root, const RunCommand& run);
 
 } // namespace lol::app

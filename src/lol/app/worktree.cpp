@@ -1,8 +1,6 @@
 #include "lol/app/worktree.hpp"
 
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
+#include "lol/app/log.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,7 +10,6 @@
 #include <iterator>
 #include <sstream>
 #include <system_error>
-#include <utility>
 
 namespace lol::app {
 
@@ -21,52 +18,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::size_t kMaxName = 64;
-
-// One lol at a time creates, moves or removes this repo's worktrees and their branches. Held
-// until destruction; the kernel drops it when lol dies.
-class WorktreeLock {
-public:
-    // Waits for the holder, which runs a few git commands.
-    static std::expected<WorktreeLock, Error> acquire(const fs::path& git_dir) {
-        const auto path = git_dir / "lol-worktrees.lock";
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open(2) with a mode
-        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        int locked = fd < 0 ? -1 : 0;
-        if (fd >= 0) {
-            do {
-                locked = ::flock(fd, LOCK_EX);
-            } while (locked != 0 && errno == EINTR);
-        }
-        if (locked != 0) {
-            const auto why = std::generic_category().message(errno);
-            if (fd >= 0) {
-                ::close(fd);
-            }
-            return std::unexpected(
-                Error{.exit = Exit::stopped,
-                      .message = std::format("cannot lock {}: {}", path.string(), why),
-                      .fix = {}});
-        }
-        return WorktreeLock{fd};
-    }
-
-    WorktreeLock(WorktreeLock&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-
-    WorktreeLock(const WorktreeLock&) = delete;
-    WorktreeLock& operator=(const WorktreeLock&) = delete;
-    WorktreeLock& operator=(WorktreeLock&&) = delete;
-
-    ~WorktreeLock() {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-    }
-
-private:
-    explicit WorktreeLock(int fd) noexcept : fd_(fd) {}
-
-    int fd_;
-};
 
 std::string_view trim(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
@@ -152,22 +103,6 @@ std::expected<std::string, Error> read_if_exists(const fs::path& path) {
         return std::string{};
     }
     return read_file(path);
-}
-
-// The worktree lock of the repository `dir` is in.
-std::expected<WorktreeLock, Error> lock_worktrees(const RunCommand& run, const fs::path& dir) {
-    auto common = rev_parse_path(run, dir, "--git-common-dir");
-    if (!common) {
-        return std::unexpected(common.error());
-    }
-    const std::optional<fs::path> git_dir = std::move(*common);
-    if (!git_dir) {
-        return std::unexpected(
-            Error{.exit = Exit::stopped,
-                  .message = std::format("{} is not a git repository", dir.string()),
-                  .fix = {}});
-    }
-    return WorktreeLock::acquire(*git_dir);
 }
 
 // Appends `lines` to an exclude file whose current text is `existing`, keeping what is there.
@@ -465,12 +400,6 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
     if (auto ok = exclude_lol_state(repo_root, run); !ok) {
         return std::unexpected(ok.error());
     }
-    // Until the checkout is there and whole: a prune must not judge it half made.
-    auto held = lock_worktrees(run, repo_root);
-    if (!held) {
-        return std::unexpected(std::move(held.error()));
-    }
-    std::optional<WorktreeLock> lock{std::move(*held)};
     if (fs::exists(wt.path)) {
         if (auto ok = check_reusable(repo_root, wt, run); !ok) {
             return std::unexpected(ok.error());
@@ -496,7 +425,6 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
         return std::unexpected(copied.error());
     }
     wt.copied_env = std::move(*copied);
-    lock.reset(); // setup may take minutes
     // Setup runs until it has succeeded once: a failed setup leaves the checkout behind, and the
     // next `lol -w` for the name must not reuse it without its deps.
     auto found = rev_parse_path(run, wt.path, "--git-dir");
@@ -606,9 +534,9 @@ bool same_in_root(const fs::path& tree, const fs::path& root, const fs::path& re
     return mine && theirs && *mine == *theirs;
 }
 
-// Removing the checkout `tree` loses nothing: it is at `tip`, nothing is changed or untracked, and
-// every ignored file (git would delete those without a word: an edited .env) is disposable or is
-// also in the main checkout. Anything unclear is a no.
+// Nothing in the checkout `tree` is only there, as far as a look can tell: it is at `tip`, nothing
+// is changed or untracked, and every ignored file (git removes those without a word: an edited
+// .env) is disposable or is also in the main checkout. Anything unclear is a no.
 bool nothing_to_lose(const RunCommand& run,
                      const fs::path& tree,
                      const fs::path& repo_root,
@@ -634,50 +562,33 @@ bool nothing_to_lose(const RunCommand& run,
     return true;
 }
 
-// Where prune puts a checkout before it removes it. No `lol -w` name starts with a dot.
-constexpr std::string_view kAside = ".prune-";
-
-std::expected<void, Error> move_checkout(const RunCommand& run,
-                                         const fs::path& repo_root,
-                                         const fs::path& from,
-                                         const fs::path& to) {
-    if (fs::exists(to)) { // git would move it inside
-        return std::unexpected(
-            Error{.exit = Exit::stopped,
-                  .message = std::format("{} is in the way of {}", to.string(), from.string()),
-                  .fix = {}});
+// `text` as one word of a shell command.
+std::string shell_word(const std::string& text) {
+    const bool plain = std::ranges::all_of(text, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view{"/._-"}.contains(c);
+    });
+    if (plain && !text.empty()) {
+        return text;
     }
-    auto moved = git_ok(run, repo_root, {"worktree", "move", from.string(), to.string()});
-    if (!moved) {
-        return std::unexpected(std::move(moved.error()));
+    std::string quoted = "'";
+    for (const char c : text) {
+        quoted += c == '\'' ? std::string{R"('\'')"} : std::string(1, c);
     }
-    return {};
-}
-
-// Some checkout is on `ref`, or git cannot say.
-bool checked_out(const RunCommand& run, const fs::path& repo_root, const std::string& ref) {
-    auto list = git_ok(run, repo_root, {"worktree", "list", "--porcelain"});
-    return !list || ("\n" + *list).contains("\nbranch " + ref + "\n");
+    return quoted + "'";
 }
 
 } // namespace
 
-std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
-                                                    const RunCommand& run) {
-    Pruned out;
-    // Refresh remote-tracking refs so a merge on the remote is seen. Offline or no remote: the
-    // last fetched state of the base branch is what is compared against.
+std::expected<std::vector<Removable>, Error> removable_worktrees(const fs::path& repo_root,
+                                                                 const RunCommand& run) {
+    // So a merge on the remote is seen. Offline: the last fetched state is compared against.
     if (auto remotes = git_ok(run, repo_root, {"remote"}); remotes && !trim(*remotes).empty()) {
-        auto fetched = git(run, repo_root, {"fetch", "--prune", "--quiet"});
+        const auto fetched = git(run, repo_root, {"fetch", "--no-prune", "--quiet"});
         if (!fetched || fetched->exit != 0) {
-            out.warnings.push_back(
-                std::format("git fetch --prune: {}",
-                            fetched ? trim(tail(fetched->err)) : fetched.error().message));
+            log::info("worktrees: git fetch: {}",
+                      fetched ? std::string{trim(tail(fetched->err))} : fetched.error().message);
         }
-    }
-    const auto lock = lock_worktrees(run, repo_root);
-    if (!lock) {
-        return std::unexpected(lock.error());
     }
     auto list = git_ok(run, repo_root, {"worktree", "list", "--porcelain"});
     if (!list) {
@@ -707,6 +618,7 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
         std::string branch;
     };
 
+    std::vector<Removable> out;
     std::vector<Entry> entries;
     std::istringstream lines(*list);
     for (std::string line; std::getline(lines, line);) {
@@ -721,67 +633,22 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
         if (!e.path.string().starts_with(prefix) || e.branch.empty()) {
             continue;
         }
-        const auto name = e.path.filename().string();
-        if (name.starts_with(kAside)) {
-            // A prune that died halfway: back to where its owner knows it, judged next time.
-            const auto home = e.path.parent_path() / name.substr(kAside.size());
-            if (auto back = move_checkout(run, repo_root, e.path, home); !back) {
-                out.warnings.push_back(back.error().message);
-            }
-            continue;
-        }
         const auto ref = "refs/heads/" + e.branch;
         const auto tip = commit_of(run, repo_root, ref);
         // A gone upstream alone is no evidence: a branch deleted without a merge may be the only
-        // ref left holding its commits. Only the base branch containing the work counts. The
-        // checkout is inspected last, right before its removal.
+        // ref left holding its commits. Only the base branch containing the work counts.
         if (!base || !tip || !merged_into(run, repo_root, *base, ref, *tip) ||
             !nothing_to_lose(run, e.path, repo_root, *tip)) {
             continue;
         }
-        // Out of the way first, then looked at again: what is saved under its path from here on
-        // is not in the checkout that goes, and what was saved before is seen.
-        const auto aside = e.path.parent_path() / (std::string{kAside} + name);
-        if (auto moved = move_checkout(run, repo_root, e.path, aside); !moved) {
-            out.warnings.push_back(moved.error().message);
-            continue;
-        }
-        if (!nothing_to_lose(run, aside, repo_root, *tip)) {
-            if (auto back = move_checkout(run, repo_root, aside, e.path); !back) {
-                out.warnings.push_back(back.error().message);
-            }
-            continue;
-        }
-        if (auto gone_tree = git_ok(run, repo_root, {"worktree", "remove", aside.string()});
-            !gone_tree) {
-            out.warnings.push_back(gone_tree.error().message); // git saw something new in it
-            if (auto back = move_checkout(run, repo_root, aside, e.path); !back) {
-                out.warnings.push_back(back.error().message);
-            }
-            continue;
-        }
-        out.removed.push_back(e.path);
-        if (e.branch.starts_with("lol/") && !checked_out(run, repo_root, ref)) {
-            // Only the commit verified above: a commit made meanwhile keeps its branch.
-            auto deleted = git(run, repo_root, {"update-ref", "-d", ref, *tip});
-            if (!deleted || deleted->exit != 0) {
-                out.warnings.push_back(
-                    std::format("git update-ref -d {}: {}",
-                                ref,
-                                deleted ? trim(tail(deleted->err)) : deleted.error().message));
-                continue;
-            }
-            // Its upstream setting goes too, as with `git branch -D`. Non-zero: it had none.
-            if (auto section =
-                    git(run, repo_root, {"config", "--remove-section", "branch." + e.branch});
-                !section) {
-                out.warnings.push_back(section.error().message);
-            }
-        }
-    }
-    if (auto pruned = git(run, repo_root, {"worktree", "prune"}); !pruned || pruned->exit != 0) {
-        out.warnings.push_back(std::format(
-            "git worktree prune: {}", pruned ? trim(tail(pruned->err)) : pruned.error().message));
+        const auto git_here = "git -C " + shell_word(repo_root.string());
+        out.push_back(Removable{.path = e.path,
+                                .branch = e.branch,
+                                .command = std::format("{} worktree remove {} && {} branch -d {}",
+                                                       git_here,
+                                                       shell_word(e.path.string()),
+                                                       git_here,
+                                                       shell_word(e.branch))});
     }
     return out;
 }

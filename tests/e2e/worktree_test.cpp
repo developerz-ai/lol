@@ -74,7 +74,7 @@ TEST_CASE("e2e: lol -w creates a worktree on lol/<name>, runs in it, and reuses 
     CHECK(second->exit.code == 0);
 }
 
-TEST_CASE("e2e: a merged worktree is removed on the next start", "[e2e]") {
+TEST_CASE("e2e: a merged worktree is suggested for removal on the next start, and stays", "[e2e]") {
     auto model = pwd_script();
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
@@ -100,13 +100,17 @@ TEST_CASE("e2e: a merged worktree is removed on the next start", "[e2e]") {
         REQUIRE(r.has_value());
     }
 
-    const auto next = world.run(repo->root(), {"-p", "where am I"});
+    auto next = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(next.has_value());
-    INFO(show(*next));
-    INFO(model.misses_text());
-    CHECK(next->exit.code == 0);
-    CHECK_FALSE(std::filesystem::exists(wt));
+    const bool told = next->wait_for_output("lol/done1 is merged", std::chrono::seconds{60});
+    INFO(next->out());
+    CHECK(told);
+    CHECK(next->out().contains("worktree remove"));
+    REQUIRE(next->wait_for_output("❯", std::chrono::seconds{30}, 2));
+    REQUIRE(next->write("/exit\r"));
+    REQUIRE(next->wait(std::chrono::seconds{10}).has_value());
+    CHECK(std::filesystem::exists(wt / "NOTES"));
     const auto branches = repo->git({"branch", "--list", "lol/done1"});
     REQUIRE(branches.has_value());
-    CHECK(branches->empty());
+    CHECK(branches->contains("lol/done1"));
 }

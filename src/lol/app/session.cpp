@@ -562,8 +562,11 @@ std::expected<void, Error> Session::choose_models() {
             main_model_ = first->name + "/" + suggest_default(ids);
         }
     }
-    if (auto ok = check_price(main_model_); !ok) {
-        return ok;
+    // A resumed session may go on with another model: resume_model() checks the one it uses.
+    if (launch_.run.resume.empty() || !launch_.run.model.empty()) {
+        if (auto ok = check_price(main_model_); !ok) {
+            return ok;
+        }
     }
     staff_ = staff_of(main_model_);
     return {};
@@ -794,15 +797,11 @@ std::expected<void, Error> Session::open_record() {
 }
 
 std::expected<void, Error> Session::resume_model(const std::string& model) {
-    if (provider_of(model).empty() || model == main_model_) {
-        return {}; // its provider is gone from the config: the default goes on
+    if (!provider_of(model).empty()) { // else its provider left the config: the default goes on
+        main_model_ = model;
+        staff_ = staff_of(model);
     }
-    if (auto ok = check_price(model); !ok) {
-        return ok;
-    }
-    main_model_ = model;
-    staff_ = staff_of(model);
-    return {};
+    return check_price(main_model_);
 }
 
 std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
@@ -1067,19 +1066,23 @@ void Session::start_background() {
     });
     if (!repo_root_.empty() && launch_.run.worktree.empty()) {
         const auto root = repo_root_;
-        background_->start("worktrees", [root](const std::stop_token&) -> std::string {
-            auto pruned = prune_merged_worktrees(root, run_git);
-            if (!pruned) {
-                return pruned.error().message;
-            }
-            for (const auto& w : pruned->warnings) {
-                log::warn("worktrees: {}", w);
-            }
-            for (const auto& p : pruned->removed) {
-                log::info("worktrees: removed merged {}", p.string());
-            }
-            return {};
-        });
+        background_->start(
+            "worktrees", [root, tell = launch_.tell](const std::stop_token&) -> std::string {
+                auto done = removable_worktrees(root, run_git);
+                if (!done) {
+                    return done.error().message;
+                }
+                for (const auto& w : *done) {
+                    log::info("worktrees: {} is merged: {}", w.path.string(), w.command);
+                    if (tell) {
+                        tell(std::format(
+                            "{} is merged and has nothing unsaved. If nothing uses it: {}",
+                            w.branch,
+                            w.command));
+                    }
+                }
+                return {};
+            });
     }
 }
 
