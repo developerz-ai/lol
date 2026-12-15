@@ -14,7 +14,7 @@ constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 // A stream holds back at most this much of an unfinished key shape before it gives up waiting.
 constexpr std::size_t kMaxHold = std::size_t{64} * 1024;
 
-// A PEM header ("-----BEGIN RSA PRIVATE KEY-----") ends within this many bytes of its BEGIN.
+// A PEM header line ends within this many bytes of its BEGIN marker.
 constexpr std::size_t kMaxPemHeader = 128;
 
 struct Shape {
