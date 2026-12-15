@@ -44,6 +44,7 @@ fixture=$scratch/ci
 mkdir -p "$fixture/bin" "$fixture/.github/workflows" "$scratch/tools"
 cp bin/ci bin/lib.sh "$fixture/bin/"
 cp "$workflow" "$fixture/$workflow"
+# shellcheck disable=SC2016 # the fake expands these when it runs
 printf '#!/usr/bin/env bash\necho "CC=$CC CXX=$CXX shard=$LOL_TIDY_SHARD args=$*"\n' > "$fixture/bin/check"
 for tool in g++-14 clang++-19; do printf '#!/bin/sh\ncat >/dev/null\n' > "$scratch/tools/$tool"; done
 printf '#!/bin/sh\necho "LLVM version 19.1.0"\n' > "$scratch/tools/clang-tidy"
