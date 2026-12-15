@@ -85,13 +85,18 @@ public:
     // everything as shown, Ctrl-C cancels.
     FormState key(const Key& key);
 
+    // True for a key that does something (an arrow, a digit naming a row, Enter, Esc, Ctrl-C/D):
+    // only those mark the form touched and restart the idle deadline of `run_picks`.
+    [[nodiscard]] bool acts(const Key& key) const noexcept;
+
     [[nodiscard]] const std::vector<Pick>& picks() const noexcept { return picks_; }
 
     [[nodiscard]] bool touched() const noexcept { return touched_; }
 
-    // `defaults_in`: the countdown while untouched (nullopt once a key was pressed).
+    // `accept_in`: the countdown to the automatic accept, shown as `defaults in N s` while
+    // untouched and `accepting in N s` after a key acted; nullopt shows none.
     [[nodiscard]] std::vector<std::string> render(std::size_t width,
-                                                  std::optional<std::chrono::seconds> defaults_in,
+                                                  std::optional<std::chrono::seconds> accept_in,
                                                   const Style& style) const;
 
 private:
@@ -149,7 +154,8 @@ run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style);
 
 using Clock = std::function<std::chrono::steady_clock::time_point()>;
 
-// Shows the up-front picks; untouched for `timeout` → the defaults. Returns the chosen index per
+// Shows the up-front picks; untouched for `timeout` → the defaults, and `timeout` idle after the
+// last key that acted → the picks as shown, so the wait always ends. Returns the chosen index per
 // pick. Ctrl-C → Code::cancelled.
 [[nodiscard]] std::expected<std::vector<std::size_t>, Error> run_picks(
     Screen& screen,

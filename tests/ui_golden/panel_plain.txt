@@ -42,7 +42,13 @@ width 30
  ✓ ci               26m   201k
    agent       model   time
  ● graph-lite  opus     27m
+   in 200k  out 39k
+   cached 150k  cost $1.20
  ● engine      glm      26m
+   in 0  out 0  cached 0
  ◐ mcp         glm      23m
+   in 0  out 0  cached 0
  ● analysis    glm      22m
+   in 0  out 0  cached 0
  ✓ ci          glm      26m
+   in 0  out 0  cached 0

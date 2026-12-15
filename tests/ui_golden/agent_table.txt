@@ -1,0 +1,19 @@
+width 120
+   agent           model                        in    out cached    cost   time
+ ● an-agent-name!  provider/a-long-model-id   200k    39k   150k   $1.20    27m
+ ✓ ci              glm                        1.2k    300      0             3m
+width 60
+   agent           model                      time
+ ● an-agent-name!  provider/a-long-model-id    27m
+   in 200k  out 39k  cached 150k  cost $1.20
+ ✓ ci              glm                          3m
+   in 1.2k  out 300  cached 0
+width 30
+   agent            time
+ ● an-agent-name!    27m
+model provider/a-long-model-id
+   in 200k  out 39k
+   cached 150k  cost $1.20
+ ✓ ci                 3m
+   model glm  in 1.2k  out 300
+   cached 0
