@@ -37,6 +37,7 @@ public:
         pid_ = ::fork();
         if (pid_ == 0) {
             ::close(master_);
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the forked child has one thread
             if (::login_tty(::dup(slave_)) != 0) {
                 ::_exit(120);
             }

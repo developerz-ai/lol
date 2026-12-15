@@ -237,7 +237,9 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
             line += style.paint(Tone::bold, body);
             out.push_back(std::move(line));
         } else {
-            out.push_back("   " + num + body);
+            std::string line = "   " + num;
+            line += body;
+            out.push_back(std::move(line));
         }
     }
     return out;

@@ -179,7 +179,7 @@ std::expected<void, Error> Screen::redraw(std::span<const std::string> committed
     drawn_block_top_ = preview_.size();
     drawn_frame_ = frame_;
     layout_dirty_ = false;
-    return emit(std::move(out));
+    return emit(out);
 }
 
 std::expected<void, Error> Screen::open(std::size_t cursor_row) {
@@ -248,7 +248,7 @@ void Screen::set_title(std::string_view title) {
 std::expected<void, Error> Screen::paint_locked() {
     if (title_ != drawn_title_) {
         auto osc = "\x1b]2;" + title_ + "\x07";
-        if (auto r = emit(std::move(osc)); !r) {
+        if (auto r = emit(osc); !r) {
             return r;
         }
         drawn_title_ = title_;
@@ -280,7 +280,7 @@ std::expected<void, Error> Screen::paint_locked() {
         out += kSyncOff;
     }
     drawn_frame_ = frame_;
-    return emit(std::move(out));
+    return emit(out);
 }
 
 std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point now) {
