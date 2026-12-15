@@ -44,7 +44,7 @@ Budgets (`bench/kernels.json`, checked in CI and by `bench/run.sh` through `lol_
 | `find_byte`, `find_either`, `find_non_text` | ≥ 4× | 7–48×, 28–100 GB/s (glibc's AVX2 `memchr`: the same) |
 | `find_literal` | ≥ 2.5× | 4–10×, ~9.5 GB/s (`string_view::find`: 2.5–2.7 GB/s) |
 | `multi_literal` (11 patterns) | ≥ 8× (not on SSE2) | 19–32×, 26–34 GB/s |
-| `scrub` (2 configured keys + the shapes, prose) | ≥ 8× (not on SSE2) | 32×; 0.11 GB/s before (one automaton step a byte) → 33 GB/s (Zen 4) |
+| `scrub` (2 configured keys + the shapes, prose) | ≥ 4× (not on SSE2) | 8–32×; 0.11 GB/s before (one automaton step a byte) → 9.4 GB/s (Xeon) / 33 GB/s (Zen 4) |
 | `sse_parse` (OpenAI-style deltas) | ≥ 2× | 3.7–4.0×, ~2 → 6.6–8.1 GB/s |
 | `ui_sanitize` (prose) | ≥ 1.8× | 2.8×, 6 GB/s (was 0.5 GB/s decoding every byte) |
 | `ui_width` (one line) | ≥ 4× | 7–16×, 0.17 → 28–80 GB/s |
