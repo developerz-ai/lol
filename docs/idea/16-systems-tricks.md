@@ -18,10 +18,44 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 | **Lazy everything**: OpenSSL, SQLite, catalog, MCP, skills index built on first use | `lol -v` and `lol -h` touch none of it |
 | **ASan + LSan in `bin/check`; `bench/` tracks RSS** | leaks and regressions fail the gate, not a user's box |
 
+## SIMD byte scanning
+Every byte a provider streams, a tool prints or the UI draws is scanned at least once (SSE line ends, escapes and controls, secret prefixes, grep literals). Those scans run as SIMD kernels in `src/lol/simd/`.
+
+| Choice | Why |
+|---|---|
+| **Google Highway** (vcpkg `highway`) for the kernels, `HWY_DYNAMIC_DISPATCH` over every target it compiles: SSE2 → SSSE3 → SSE4 → AVX2 → AVX-512 on x86_64, NEON → SVE/SVE2 on aarch64 | release binaries are fully static musl; musl has no ifunc, so GCC `target_clones`/function multi-versioning cannot dispatch. Highway detects the CPU itself (cpuid, `getauxval`) and keeps a table of function pointers: one binary, the CPU's full width, SSE2/NEON as the floor |
+| **A scalar reference for every kernel**, same contract, selectable at run time (`simd::use_implementation("scalar")`) | the oracle: tests run every kernel on every target this CPU has *and* scalar on random input (lengths 0–4096, every alignment, hits at the first and last byte, patterns split across chunks) and require equal answers, under ASan + UBSan. The bench measures every target against it |
+| Kernels only where `bench/` shows a hot path; plain `std` elsewhere | each kernel is code compiled ~6 times; one that saves nothing measurable is not worth that |
+| Not used: `memchr`/`memmem` as the kernel | glibc's are vectorised but musl's are word-at-a-time (SWAR) and two-way, and the release is musl; one Highway kernel is fast on both |
+| Not used: simdutf, simdjson | no hot path validates or transcodes UTF-8 in bulk (the UI decodes per code point because it needs each width, Boost.JSON checks strings as it parses); a second JSON parser needs a profile that shows Boost.JSON hot first |
+
+| Kernel | Used by | How |
+|---|---|---|
+| `find_either(s, a, b)` | SSE parser: next `\n` or `\r` (`net/sse`) | two compares per vector, OR, first set lane; 4 vectors per step |
+| `find_non_text(s)` | UI `sanitize`, `width` (`ui/text`) | first byte outside printable ASCII (`< 0x20`, `0x7F`, `≥ 0x80`): the run before it is copied in bulk and is one column a byte |
+| `find_byte(s, c)` | UI `strip_ansi` (next ESC) | one compare per vector |
+| `find_literal(h, n)` | grep fallback literal prefilter, guards' diff scans (wired when tools lands) | Muła's generic SIMD search: compare the needle's first and last byte at every window, `memcmp` only where both match. Needles over 64 bytes go to libc's two-way `memmem`, so the worst case stays linear |
+| `MultiLiteral` | key scrubber prefilter (`config/scrub`): from its root the automaton jumps to the next candidate | Teddy-style: the first two bytes of every pattern in 8 buckets, matched with four nibble table lookups (`pshufb`/`tbl`) per vector; a candidate is verified by the Aho–Corasick automaton, so the automaton only runs near a possible key. A start in the last byte of a chunk is a candidate, so a stream that holds back its tail never misses a split key. SSE2 has no byte shuffle (Highway emulates it at a quarter of scalar speed), so that target runs the scalar pair scan and the `multi_literal` budget does not apply to it (`except` in `bench/kernels.json`) |
+
+Budgets (`bench/kernels.json`): the default implementation must beat the scalar reference by a minimum ratio per case. A ratio, not GB/s: it holds on any CPU. Each case runs 9 rounds that time every implementation, scalar first and last in turn so drift on a shared box hits both ends; the speedup is the median of the per-round ratios. Each budget is at most 0.75× the smallest speedup over 12 CI runs on two runner CPUs (Xeon with AVX-512, Zen 4). `bench/run.sh` grades them strictly, on a quiet box. CI's shared runners fail only on a clear regression: a case under 1.2× (a kernel gone scalar) or the scalar path dispatched while SIMD targets exist. A case between that floor and its budget is a warning in the job summary.
+
+| Case (4 MiB input) | Budget | Measured (Xeon AVX-512 / Zen 4) |
+|---|---|---|
+| `find_byte`, `find_either`, `find_non_text` | ≥ 4× | 7–48×, 28–100 GB/s (glibc's AVX2 `memchr`: the same) |
+| `find_literal` | ≥ 2.5× | 4–10×, ~9.5 GB/s (`string_view::find`: 2.5–2.7 GB/s) |
+| `multi_literal` (11 patterns) | ≥ 8× (not on SSE2) | 19–32×, 26–34 GB/s |
+| `scrub` (2 configured keys + the shapes, prose) | ≥ 4× (not on SSE2) | 8–32×; 0.11 GB/s before (one automaton step a byte) → 9.4 GB/s (Xeon) / 33 GB/s (Zen 4) |
+| `sse_parse` (OpenAI-style deltas) | ≥ 2× | 3.7–4.0×, ~2 → 6.6–8.1 GB/s |
+| `ui_sanitize` (prose) | ≥ 1.3× | 1.7–3.5×, 5–9 GB/s (was 0.5 GB/s decoding every byte) |
+| `ui_width` (one line) | ≥ 4× | 7–16×, 0.17 → 28–80 GB/s |
+| `ui_sanitize_cjk`, `ui_strip_ansi` | none | ~1×: per-code-point and per-escape work dominates (0.6–2.7 GB/s). The kernels check the first 16 bytes one by one before they dispatch, so a hit that close never pays for the dispatch |
+
+Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md)): all kernels on all targets plus Highway's dispatch are ~30 KB of code, and dispatch is resolved on a kernel's first call, never at startup.
+
 ## Sockets and HTTP
 | Trick | Why |
 |---|---|
-| **Connection pool per (host, port, TLS)**: HTTP/1.1 keep-alive, max 8 idle per host, 90 s idle timeout | every turn reuses the TLS connection: no handshake per request (saves 100–300 ms per turn) |
+| **Connection pool per (host, port, TLS)**: HTTP/1.1 keep-alive, max 8 idle per host, 20 s idle timeout (below common server keep-alive, so a reused socket is rarely already closed); a model POST dropped unanswered on a reused socket is replayed once on a fresh one | a turn reuses a pooled TLS connection when one is idle and eligible: no handshake for it (saves 100–300 ms per turn) |
 | **TLS session resumption** (`SSL_SESSION` cache per host) | a reconnect after idle skips the full handshake |
 | **`TCP_NODELAY` on, `SO_KEEPALIVE` on with 30 s idle** | requests go out immediately; dead routers/NATs are detected instead of hanging a stream |
 | **Happy eyeballs** (Asio `async_connect` over all resolved endpoints, IPv6 first with 250 ms head start) | broken IPv6 on a box doesn't add a 30 s stall |
@@ -29,7 +63,7 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 | **Stream read timeout = no bytes for 120 s** (reset per chunk), not a total timeout | long generations are fine; a silently dead stream is not |
 | **Pre-warm**: open the connection to the default provider while the user is still typing | first token appears one RTT sooner |
 | **Fixed 64 KB read buffer per connection, SSE parsed in place** (`string_view` lines, partial line kept at buffer start) | zero allocations in the hot path |
-| **gzip off for streams, on for `/models` and `fetch`** | compression adds latency per SSE chunk |
+| **gzip off for streams, on for `/models` and `web` fetches** | compression adds latency per SSE chunk |
 | **`HTTPS_PROXY`/`NO_PROXY` via CONNECT**; CA bundle probe order in [research/cpp-stack.md § 8](../research/cpp-stack.md) | works on corp networks and static OpenSSL |
 | **Cancellation = close the socket** (per-turn `cancellation_signal` bound into reads) | Esc stops token spend immediately; the provider sees the disconnect |
 | **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)` + `MSG_NOSIGNAL`) | a peer closing mid-write is an error code, not a dead process |
@@ -74,7 +108,7 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 ## Data structures and algorithms (one pick per hot path)
 | Where | Structure / algorithm | Why |
 |---|---|---|
-| Key scrubber (`config/scrub`) | **Aho–Corasick** automaton over all configured key values, built once; plus a compiled regex set for key shapes | every byte of logs, DB writes and display passes through it: O(n) in text length, independent of key count |
+| Key scrubber (`config/scrub`) | **Aho–Corasick** automaton over all configured key values of 8+ characters (no real key is shorter, and a short one such as `x` would redact ordinary text), built once; plus a compiled regex set for key shapes | every byte of logs, DB writes and display passes through it: O(n) in text length, independent of key count |
 | SSE parser (`net/sse`) | **byte-level state machine** over the read buffer, `string_view` slices, partial line carried | zero allocations, no rescans; handles splits at any byte |
 | Tool-call args streaming | Boost.JSON **`stream_parser`** fed per delta; parse only at `ToolCallEnd` | no quadratic re-parse of growing argument strings |
 | Edit matching (`tools/edit`) | **line index**: file split into lines once, each line hashed (xxh3) raw and whitespace-normalised; candidate starts = lines whose hash equals the first `old` line's, then verify the window | O(n) matching instead of substring search per ladder step; the ladder reuses the same index |

@@ -20,12 +20,11 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents.md)) |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
 | `undo` (REPL `/undo`) | restore files to before the last step, from snapshots in a private git object store under `~/.lol/snap/`; the repo's own git is never touched |
-| `fetch` | many URLs in parallel, real-browser headers + cookies, main content → markdown, optional `question` filter ([15 § 3a](15-contracts.md)) |
-| `web_search` | many queries in parallel; DuckDuckGo by default (no key), SearXNG / Brave / Tavily / Exa / Jina / provider search optional |
-| `pr_status` `pr_wait` `ci_logs` `pr_threads` `pr_reply` `pr_merge` `pr_create` | the PR loop in one call each, via `gh` ([15 § 3b](15-contracts.md)) |
+| `web` | read-only: many URLs in parallel (real-browser headers + cookies, main content → markdown, optional `question` filter) or many search queries (DuckDuckGo by default, no key; SearXNG / Brave / Tavily / Exa / Jina / provider search optional) ([15 § 3a](15-contracts.md)) |
+| `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
 
-MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and-skills.md)) are added as `mcp__server__tool`. That's the plugin system; there is no other.
+MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and-skills.md)) are reached through four constant gateway tools (`mcp_list_tools` → `mcp_describe_tools` → `mcp_call`, `mcp_fetch_result` for large results), so a connected server never grows the tool block ([15 § 9](15-contracts.md)). That's the plugin system; there is no other. The whole surface is measured and budgeted ([15 § 3c](15-contracts.md), [decision 009](../decisions/009-few-parameterized-tools.md)).
 
 **Edit format: exact-string replace.** Every leading agent converged on it or on apply_patch; replace is the one weaker models get right most often and fails loudly when stale. `write` for new files.
 
@@ -61,7 +60,7 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 - Tool error → returned to the model verbatim (exit code, stderr tail). It fixes and retries; lol never retries a tool by itself.
 - Provider error → retry with backoff on 429/5xx (respecting `retry-after`), then failover inside the role's model list ([02](02-providers-and-profiles.md)), then stop with the reason.
 - Malformed tool call → repaired when unambiguous (`"20"`→20, stringified JSON, tool-name aliases); else returned with the schema; 3 in a row → the role's next model.
-- Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1).
+- Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args, no successful state-changing call in between) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1).
 
 ## Limits
 The judge costs one small call per turn-end in `/feature`; that is the price of not stopping. A wrong "met" is possible; the gate run by the agent is the backstop, and the final report lists the commands so the user can rerun them.

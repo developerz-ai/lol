@@ -1,8 +1,3 @@
-// GCC's -Wnull-dereference runs after inlining and, under -fsanitize=thread, fires inside Asio,
-// Beast and libstdc++ headers (the false positive src/boost_impl.cpp is exempted from in
-// CMakeLists.txt). It is silenced for header code only: this file's own code keeps the warning.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
 #include "lol/net/dial.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/sse.hpp"
@@ -31,7 +26,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#pragma GCC diagnostic pop
 
 namespace {
 
@@ -470,6 +464,62 @@ TEST_CASE("client: a POST the pooled connection drops is never sent twice", "[ne
     REQUIRE_FALSE(post.has_value());
     CHECK(post.error().code == Code::closed);
     CHECK(server.requests().size() == 2);
+}
+
+TEST_CASE("client: a POST that opts in is replayed once when a pooled connection drops it",
+          "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    // A server that resets connections it considers idle: the POST on the pooled one dies.
+    const FakeServer server(
+        [&](const Received&) { return ++seen == 2 ? Script{Close{}} : ok("fresh"); });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto post = run(
+        ioc,
+        client.request(
+            {.method = Method::post, .url = server.url(), .body = "$", .replay_unanswered = true}));
+    REQUIRE(post.has_value());
+    CHECK(post->body == "fresh");
+    const auto seen_requests = server.requests();
+    REQUIRE(seen_requests.size() == 3);
+    for (std::size_t i = 1; i < 3; ++i) { // both attempts: the same method and body
+        CHECK(seen_requests[i].method == "POST");
+        CHECK(seen_requests[i].body == "$");
+    }
+    CHECK(client.stats().reused == 1);
+    CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: a POST dropped on a fresh connection is never replayed", "[net][client][pool]") {
+    const FakeServer server([](const Received&) { return Script{Close{}}; });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto post = run(
+        ioc,
+        client.request(
+            {.method = Method::post, .url = server.url(), .body = "$", .replay_unanswered = true}));
+    REQUIRE_FALSE(post.has_value());
+    CHECK(server.requests().size() == 1); // a cold pool: no stale socket to blame
+}
+
+TEST_CASE("client: a replayed POST is sent at most twice", "[net][client][pool]") {
+    std::atomic<int> seen{0};
+    const FakeServer server(
+        [&](const Received&) { return ++seen == 1 ? ok("first") : Script{Close{}}; });
+    asio::io_context ioc;
+    HttpsClient client;
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    auto post = run(
+        ioc,
+        client.request(
+            {.method = Method::post, .url = server.url(), .body = "$", .replay_unanswered = true}));
+    REQUIRE_FALSE(post.has_value()); // the fresh connection drops it too: no third send
+    CHECK(server.requests().size() == 3);
+}
+
+TEST_CASE("client: the pool keeps idle sockets 20 s by default", "[net][client][pool]") {
+    CHECK(ClientOptions{}.pool_idle_timeout == std::chrono::seconds{20});
 }
 
 TEST_CASE("client: a PUT answered only by a 1xx before the close is not replayed",

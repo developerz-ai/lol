@@ -1,7 +1,3 @@
-// GCC's -Wnull-dereference fires inside Asio/Beast headers under -fsanitize=thread (see
-// tests/net_client_test.cpp); silenced for the includes only.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
 #include "lol/net/https_client.hpp"
 #include "lol/update/github_http.hpp"
 
@@ -14,7 +10,6 @@
 #include <format>
 #include <optional>
 #include <string>
-#pragma GCC diagnostic pop
 
 namespace {
 

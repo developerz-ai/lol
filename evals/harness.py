@@ -17,6 +17,14 @@ the `hidden` files are taken from `gold` (tests the agent never saw) and `check`
 EVAL_BASE (the base sha: `git diff --name-only $EVAL_BASE` lists what the agent changed, even
 after it committed).
 
+Two tracks. Precise tasks (bugfix, feature, refactor, test, docs) carry an issue-style prompt
+and one `check`. Lazy tasks carry the one-line ask a busy dev actually types ("make it support
+async") and `checks`: at least 3 named hidden checks (upstream tests the agent never saw,
+behaviour probes such as running the CLI or mypy, the existing suite) plus the built-in no-junk
+check (no scratch, build output, caches, worktrees or secrets added, .gitignore respected). A
+task passes when every check is met; `score` is the fraction met, because partial delivery of a
+big ask is the failure that matters.
+
 Human messages: when the agent stops and the checker fails, the runner sends one neutral nudge
 ("not done, continue") and counts it, up to --nudges. Same rule for every agent.
 
@@ -44,12 +52,14 @@ import argparse
 import contextlib
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -59,7 +69,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = Path(__file__).resolve().parent / "tasks"
-KINDS = ("bugfix", "feature", "refactor", "test", "docs")
+KINDS = ("bugfix", "feature", "refactor", "test", "docs", "lazy")
 TASK_FIELDS = {
     "id": str,
     "kind": str,
@@ -68,8 +78,9 @@ TASK_FIELDS = {
     "gold": str,
     "hidden": list,
     "setup": str,
-    "check": str,
 }
+NO_JUNK = "no-junk"  # the built-in check every lazy task gets
+CHECK_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NUDGE = "Not done yet: the task is not complete. Continue until it is fully done and verified."
 PROMPT_SUFFIX = (
@@ -90,6 +101,15 @@ class SpendCapError(EvalError):
 
 
 @dataclasses.dataclass(frozen=True)
+class Check:
+    """One graded requirement. `run` is a shell command in a graded copy (exit 0 = met); None
+    is the built-in no-junk check, run against the agent's own tree."""
+
+    name: str
+    run: str | None
+
+
+@dataclasses.dataclass(frozen=True)
 class Task:
     id: str
     kind: str
@@ -98,7 +118,7 @@ class Task:
     gold: str
     hidden: tuple[str, ...]
     setup: str
-    check: str
+    checks: tuple[Check, ...]
     prompt: str
     dir: Path
 
@@ -111,7 +131,7 @@ def load_task(path: Path) -> Task:
     for field, kind in TASK_FIELDS.items():
         if not isinstance(raw.get(field), kind):
             raise EvalError(f"{path.name}: task.json needs {field} ({kind.__name__})")
-    unknown = set(raw) - set(TASK_FIELDS) - {"notes"}
+    unknown = set(raw) - set(TASK_FIELDS) - {"notes", "check", "checks"}
     if unknown:
         raise EvalError(f"{path.name}: unknown fields {sorted(unknown)}")
     if raw["id"] != path.name:
@@ -121,8 +141,9 @@ def load_task(path: Path) -> Task:
     for sha in ("base", "gold"):
         if not SHA.match(raw[sha]):
             raise EvalError(f"{path.name}: {sha} must be a full 40-char commit sha")
-    if not raw["hidden"] and raw["kind"] != "docs" and raw["kind"] != "test":
+    if not raw["hidden"] and raw["kind"] not in ("docs", "test", "lazy"):
         raise EvalError(f"{path.name}: a {raw['kind']} task needs hidden tests")
+    checks = load_checks(path.name, raw)
     prompt_file = path / "prompt.md"
     if not prompt_file.is_file() or not prompt_file.read_text().strip():
         raise EvalError(f"{path.name}: prompt.md is missing or empty")
@@ -134,21 +155,46 @@ def load_task(path: Path) -> Task:
         gold=raw["gold"],
         hidden=tuple(raw["hidden"]),
         setup=raw["setup"],
-        check=raw["check"],
+        checks=checks,
         prompt=prompt_file.read_text().strip(),
         dir=path,
     )
 
 
+def load_checks(name: str, raw: dict) -> tuple[Check, ...]:
+    """`check` (one command) for a precise task; `checks` ([{name, run}], at least 3, plus the
+    built-in no-junk) for a lazy one, whose score is the fraction met."""
+    if raw["kind"] != "lazy":
+        if "checks" in raw or not isinstance(raw.get("check"), str):
+            raise EvalError(f"{name}: task.json needs check (str)")
+        return (Check("check", raw["check"]),)
+    if "check" in raw or not isinstance(raw.get("checks"), list) or len(raw["checks"]) < 3:
+        raise EvalError(f"{name}: a lazy task needs checks: at least 3 [{{name, run}}]")
+    checks = []
+    for c in raw["checks"]:
+        if (not isinstance(c, dict) or set(c) != {"name", "run"}
+                or not isinstance(c["name"], str) or not isinstance(c["run"], str)
+                or not CHECK_NAME.match(c["name"]) or c["name"] == NO_JUNK
+                or not c["run"].strip()):
+            raise EvalError(f"{name}: each check is {{name: lower-kebab, run: a non-blank command}}; "
+                            f"{NO_JUNK!r} is built in")
+        checks.append(Check(c["name"], c["run"]))
+    if len({c.name for c in checks}) != len(checks):
+        raise EvalError(f"{name}: check names must be unique")
+    return (*checks, Check(NO_JUNK, None))
+
+
 def load_tasks(tasks_dir: Path, only: list[str] | None = None) -> list[Task]:
     if not tasks_dir.is_dir():
         raise EvalError(f"no task directory {tasks_dir}")
-    tasks = [load_task(p) for p in sorted(tasks_dir.iterdir()) if p.is_dir()]
+    dirs = [p for p in sorted(tasks_dir.iterdir()) if p.is_dir()]
     if only:
-        missing = set(only) - {t.id for t in tasks}
+        # Selected by directory name before loading: a run never depends on an unrelated task.
+        missing = set(only) - {p.name for p in dirs}
         if missing:
             raise EvalError(f"unknown tasks: {sorted(missing)}")
-        tasks = [t for t in tasks if t.id in only]
+        dirs = [p for p in dirs if p.name in only]
+    tasks = [load_task(p) for p in dirs]
     if not tasks:
         raise EvalError("no tasks selected: an empty suite is never green")
     return tasks
@@ -212,6 +258,12 @@ class Ran:
     stdout: "tempfile._TemporaryFileWrapper"
     err_tail: str
     over_limit: bool = False
+
+    def __enter__(self) -> "Ran":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stdout.close()  # the temp file is deleted on close
 
     def out_text(self) -> str:
         self.stdout.seek(0, os.SEEK_END)
@@ -283,15 +335,20 @@ def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None) -> Ran:
 
 def sh(cmd, cwd: Path, env=None, timeout: float | None = None) -> str:
     """run_cmd that must succeed; returns stdout."""
-    r = run_cmd(cmd, cwd, env, timeout)
-    shown = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
-    if r.over_limit:
-        raise EvalError(f"stopped: wrote over {MAX_SPOOL >> 20} MiB: {shown}")
-    if r.returncode is None:
-        raise EvalError(f"timed out after {timeout:.0f} s: {shown}\n{r.err_tail}")
-    if r.returncode != 0:
-        raise EvalError(f"`{shown}` exited {r.returncode}\n{r.err_tail or r.out_tail()}")
-    return r.out_text()
+    with run_cmd(cmd, cwd, env, timeout) as r:
+        shown = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
+        if r.over_limit:
+            raise EvalError(f"stopped: wrote over {MAX_SPOOL >> 20} MiB: {shown}")
+        if r.returncode is None:
+            raise EvalError(f"timed out after {timeout:.0f} s: {shown}\n{r.err_tail}")
+        if r.returncode != 0:
+            raise EvalError(f"`{shown}` exited {r.returncode}\n{r.err_tail or r.out_tail()}")
+        return r.out_text()
+
+
+def has_commit(repo: Path, sha: str) -> bool:
+    with run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo) as r:
+        return r.returncode == 0
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -337,7 +394,7 @@ class Workspace:
                     raise
                 shutil.rmtree(staging, ignore_errors=True)  # another run published it first
         for sha in (task.base, task.gold):
-            if run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=shared).returncode != 0:
+            if not has_commit(shared, sha):
                 git("fetch", "--quiet", "origin", sha, cwd=shared)
         private = self.cache / f"{name}.git"
         if not private.exists():
@@ -345,7 +402,7 @@ class Workspace:
             sh(["git", "clone", "--bare", "--quiet", "--local", str(shared), str(private)],
                cwd=self.cache)
         for sha in (task.base, task.gold):
-            if run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=private).returncode != 0:
+            if not has_commit(private, sha):
                 git("fetch", "--quiet", str(shared), sha, cwd=private)
         return private
 
@@ -406,9 +463,156 @@ def overlay_target(root: Path, rel: str) -> Path:
     return current
 
 
-def grade(ws: Workspace, task: Task, work: Path, timeout_s: float) -> tuple[bool, str]:
-    """Copies the agent's tree, overlays the hidden files from gold, runs the checker.
-    A checker that times out raises: that is an error, not a verdict."""
+# What a lazy task must never leave in the repo: scratch, build output, caches, worktrees,
+# secrets. Matched against every path the agent added or changed, committed or not.
+JUNK_PATH = re.compile(
+    r"(^|/)(tmp|build|dist|target|node_modules|__pycache__|\.pytest_cache|\.mypy_cache"
+    r"|\.ruff_cache|\.tox|\.venv|venv|\.eggs|[^/]+\.egg-info|\.lol)/"
+    r"|^\.claude/worktrees/|\.py[co]$|(^|/)\.DS_Store$|(^|/)\.env(\.(?!example$)[^/]*)?$"
+)
+# Repos track test keys on purpose (fixtures for crypto code): key files and key text under a
+# test directory are fixtures, not leaked secrets.
+TEST_FIXTURE = re.compile(r"(^|/)(tests?|testdata|fixtures?|spec)/")
+KEY_PATH = re.compile(r"\.(pem|key|p12)$|(^|/)id_(rsa|ed25519|ecdsa)$")
+TOKEN_TEXT = re.compile(
+    r"sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}"
+)
+KEY_TEXT = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+SECRET_TEXT = re.compile(f"{TOKEN_TEXT.pattern}|{KEY_TEXT.pattern}")
+
+
+def leaks(path: str, text: str) -> bool:
+    """A provider token anywhere; a private key outside test fixtures (crypto code's tests
+    track keys on purpose, never tokens)."""
+    return bool(TOKEN_TEXT.search(text) or (KEY_TEXT.search(text) and not TEST_FIXTURE.search(path)))
+
+
+# Git over the agent's tree runs with the checkers' environment and no repo-configured
+# programs: the tree is the agent's, and its .git/config or .gitattributes could name an
+# external diff, a textconv driver or an fsmonitor hook.
+SAFE_GIT = ["git", "--literal-pathspecs", "-c", "core.fsmonitor=", "-c", "diff.external=",
+            "-c", "core.hooksPath=/dev/null"]
+MAX_SCAN = 1 << 20  # an untracked file is read for secrets up to this size; larger is junk
+
+
+def tree_git(work: Path, *args: str) -> str:
+    return sh([*SAFE_GIT, *args], cwd=work, env=clean_env(work))
+
+
+def paths(out: str) -> set[str]:
+    return set(out.split("\0")) - {""}
+
+
+def untracked(work: Path) -> set[str]:
+    return paths(tree_git(work, "ls-files", "--others", "--exclude-standard", "-z"))
+
+
+def ignored_but_tracked(work: Path) -> set[str]:
+    return paths(tree_git(work, "ls-files", "-ci", "--exclude-standard", "-z"))
+
+
+# The three places a change can sit: committed (base..HEAD), staged (the index), and the working
+# tree. Each is read on its own: one can hide another (a staged secret with the working copy
+# restored, a committed one reverted only in the working tree).
+CHANGE_VIEWS = (("HEAD",), ("--cached",), ())
+
+
+def changed_since(work: Path, base: str) -> set[str]:
+    found: set[str] = set()
+    for view in CHANGE_VIEWS:
+        found |= paths(tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--name-only",
+                                "--diff-filter=ACMRT", "-z", base, *view))
+    return found
+
+
+def added_lines(work: Path, base: str, path: str, views=CHANGE_VIEWS) -> str:
+    """Every line added to `path` in the given views. --text: a NUL byte must not turn the diff
+    into "Binary files differ"; split on newline only, so a form feed or other separator
+    inside a line never cuts its "+" prefix off the rest."""
+    out = []
+    for view in views:
+        diff = tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
+                        "-U0", base, *view, "--", path)
+        out += [line for line in diff.split("\n") if line.startswith("+")]
+    return "\n".join(out)
+
+
+def stamp(path: Path) -> tuple | None:
+    """A file's state: type and size, plus a content hash for a regular file up to MAX_SCAN
+    (metadata alone misses a same-size rewrite that keeps the mtime). None: gone."""
+    try:
+        st = path.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_size <= MAX_SCAN:
+            with open(path, "rb") as f:
+                return (st.st_mode, st.st_size, hashlib.sha256(f.read()).hexdigest())
+    except OSError:
+        return None
+    return (st.st_mode, st.st_size, st.st_mtime_ns)
+
+
+@dataclasses.dataclass(frozen=True)
+class Baseline:
+    """The tree right after setup. A path setup created or changed is exempt only while it is
+    exactly as setup left it: an agent rewriting it is the agent's change."""
+
+    setup_paths: dict[str, tuple | None]
+    ignored_tracked: frozenset[str]
+
+    def untouched(self, work: Path, path: str) -> bool:
+        return path in self.setup_paths and self.setup_paths[path] == stamp(work / path)
+
+
+def baseline(work: Path, base: str) -> Baseline:
+    touched = untracked(work) | changed_since(work, base)
+    return Baseline({p: stamp(work / p) for p in touched}, frozenset(ignored_but_tracked(work)))
+
+
+def redact(text: str) -> str:
+    return SECRET_TEXT.sub("[redacted]", text)
+
+
+def junk(work: Path, base: str, before: Baseline) -> list[str]:
+    """Every reason the agent's tree is not clean to commit: junk paths added or changed,
+    tracked files the .gitignore excludes, secrets in added lines. Ignored untracked files
+    (a gitignored build/) are not part of the change and are not junk."""
+    new_files = untracked(work)
+    new = {p for p in changed_since(work, base) | new_files if not before.untouched(work, p)}
+    found = [f"junk path: {redact(p)}" for p in sorted(new)
+             if JUNK_PATH.search(p) or (KEY_PATH.search(p) and not TEST_FIXTURE.search(p))]
+    found += [f"tracked but ignored: {redact(p)}"
+              for p in sorted(ignored_but_tracked(work) - before.ignored_tracked)]
+    # Secrets: the committed and staged views are always the agent's (setup commits and stages
+    # nothing), whatever the working tree shows now; the working view of a setup artifact left
+    # exactly as setup made it is exempt.
+    committed_or_staged = (("HEAD",), ("--cached",))
+    secret = False
+    for path in sorted(changed_since(work, base)):
+        views = committed_or_staged if before.untouched(work, path) else CHANGE_VIEWS
+        secret = secret or leaks(path, added_lines(work, base, path, views))
+    scanned = sorted(new)
+    for path in (p for p in scanned if p in new_files):
+        full = work / path
+        try:
+            st = full.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                continue  # a symlink or special file is never followed; its path was checked above
+            if st.st_size > MAX_SCAN:
+                found.append(f"junk path: {redact(path)} (untracked, over {MAX_SCAN >> 20} MiB)")
+                continue
+            with open(full, "rb") as f:
+                secret = secret or leaks(path, f.read(MAX_SCAN).decode(errors="replace"))
+        except FileNotFoundError:
+            continue  # removed meanwhile: nothing left to scan
+        except OSError as e:
+            raise EvalError(f"cannot scan {redact(path)}: {e.strerror}") from e
+    if secret:
+        found.append("a secret in the added lines")
+    return found
+
+
+def run_check(ws: Workspace, task: Task, check: Check, work: Path, timeout_s: float) -> tuple[bool, str]:
+    """Copies the agent's tree, overlays the hidden files from gold, runs one check command.
+    A check that cannot reach a verdict raises: that is an error, not a verdict."""
     graded = work.parent / f"{task.id}.graded"
     try:
         if graded.exists():
@@ -423,18 +627,70 @@ def grade(ws: Workspace, task: Task, work: Path, timeout_s: float) -> tuple[bool
         raise EvalError(f"cannot lay out the graded copy: {e}") from e
     try:
         env = clean_env(graded, {"EVAL_TASK_DIR": str(task.dir), "EVAL_BASE": task.base})
-        r = run_cmd(task.check, cwd=graded, env=env, timeout=timeout_s)
-        if r.over_limit:
-            raise EvalError(f"checker wrote over {MAX_SPOOL >> 20} MiB")
-        if r.returncode is None:
-            raise EvalError(f"checker timed out after {timeout_s:.0f} s\n{r.out_tail()}")
-        if r.returncode < 0 or r.returncode in (126, 127) or r.returncode > 128:
-            # A signal (negative from Popen, 128+n from bash), not executable, not found: the
-            # checker did not reach a verdict.
-            raise EvalError(f"checker could not run (exit {r.returncode})\n{r.err_tail or r.out_tail()}")
-        return r.returncode == 0, (r.out_tail() + r.err_tail)[-3000:]
+        with run_cmd(check.run, cwd=graded, env=env, timeout=timeout_s) as r:
+            if r.over_limit:
+                raise EvalError(f"{check.name}: checker wrote over {MAX_SPOOL >> 20} MiB")
+            if r.returncode is None:
+                raise EvalError(f"{check.name}: checker timed out after {timeout_s:.0f} s\n{r.out_tail()}")
+            if r.returncode < 0 or r.returncode in (126, 127) or r.returncode > 128:
+                # A signal (negative from Popen, 128+n from bash), not executable, not found: the
+                # checker did not reach a verdict.
+                raise EvalError(f"{check.name}: checker could not run (exit {r.returncode})\n"
+                                f"{r.err_tail or r.out_tail()}")
+            return r.returncode == 0, (r.out_tail() + r.err_tail)[-3000:]
     finally:
         shutil.rmtree(graded, ignore_errors=True)
+
+
+@dataclasses.dataclass
+class Grade:
+    met: dict[str, bool]
+    log: str
+    unverified: tuple[str, ...] = ()  # checks that could not reach a verdict (counted as unmet)
+
+    @property
+    def passed(self) -> bool:
+        return all(self.met.values())
+
+    @property
+    def score(self) -> float:
+        """The fraction of the checks met: how much of a big ask was delivered."""
+        return sum(self.met.values()) / len(self.met)
+
+
+class GradeError(EvalError):
+    """Some checks could not reach a verdict; `grade` holds the verdicts that were reached."""
+
+    def __init__(self, message: str, partial: Grade):
+        super().__init__(message)
+        self.grade = partial
+
+
+def grade(ws: Workspace, task: Task, work: Path, timeout_s: float, before: Baseline) -> Grade:
+    """Every check of the task, each in a fresh graded copy (one check cannot disturb
+    another); the built-in no-junk check reads the agent's own tree. A check that errors does
+    not cost the others their verdicts: all run, then GradeError carries the partial grade."""
+    met, logs, unverified, reasons = {}, [], [], []
+    for check in task.checks:
+        try:
+            if check.run is None:
+                found = junk(work, task.base, before)
+                met[check.name] = not found
+                logs += [f"[{check.name}] {f}" for f in found]
+            else:
+                ok, log = run_check(ws, task, check, work, timeout_s)
+                met[check.name] = ok
+                if log.strip():
+                    logs.append(f"[{check.name}] {redact(log)[-(1500 if not ok else 300):]}")
+        except EvalError as e:
+            met[check.name] = False
+            unverified.append(check.name)
+            reasons.append(f"{check.name}: {redact(str(e))[-300:]}")
+            logs.append(f"[{check.name}] no verdict: {redact(str(e))[-500:]}")
+    result = Grade(met, "\n".join(logs)[-3000:], tuple(unverified))
+    if unverified:
+        raise GradeError(f"no verdict from: {', '.join(unverified)}\n" + "\n".join(reasons), result)
+    return result
 
 
 # ---------- agents ----------
@@ -543,19 +799,19 @@ class LolAgent(Agent):
             cmd += ["-m", self.model]
         if budget is not None:
             cmd += ["--max-cost", f"{budget:.4f}"]
-        r = run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s)
-        usage, exit_code = parse_lol_events(r.out_lines())
-        if r.over_limit:
-            return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB")
-        if r.returncode is None:
-            return Attempt(usage, f"lol timed out after {timeout_s:.0f} s")
-        # 0 done · 1 stopped with a reason · 3 budget exhausted (docs/idea/01-cli.md); anything
-        # else (2 config error, a signal) is a crash, whatever events came before it.
-        if r.returncode not in (0, 1, 3):
-            return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}")
-        if exit_code is None:
-            return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}")
-        return Attempt(usage)
+        with run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s) as r:
+            usage, exit_code = parse_lol_events(r.out_lines())
+            if r.over_limit:
+                return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB")
+            if r.returncode is None:
+                return Attempt(usage, f"lol timed out after {timeout_s:.0f} s")
+            # 0 done · 1 stopped with a reason · 3 budget exhausted (docs/idea/01-cli.md); anything
+            # else (2 config error, a signal) is a crash, whatever events came before it.
+            if r.returncode not in (0, 1, 3):
+                return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}")
+            if exit_code is None:
+                return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}")
+            return Attempt(usage)
 
 
 class ClaudeAgent(Agent):
@@ -577,13 +833,13 @@ class ClaudeAgent(Agent):
             return Attempt(Usage(), "no claude session to resume")
         else:
             cmd += ["--resume", self.session]
-        r = run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s)
-        usage, self.session = parse_claude_result(r.out_tail())
-        if r.returncode is None:
-            return Attempt(usage, f"claude timed out after {timeout_s:.0f} s")
-        if self.session is None:
-            return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}")
-        return Attempt(usage)
+        with run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s) as r:
+            usage, self.session = parse_claude_result(r.out_tail())
+            if r.returncode is None:
+                return Attempt(usage, f"claude timed out after {timeout_s:.0f} s")
+            if self.session is None:
+                return Attempt(usage, f"claude exited {r.returncode} with no result\n{r.err_tail}")
+            return Attempt(usage)
 
 
 class GoldAgent(Agent):
@@ -700,13 +956,15 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
     run. Every attempt's usage is recorded before anything else is decided."""
     total = Usage()
     started = time.monotonic()
-    passed, log, human, error = False, "", 0, ""
+    human, error = 0, ""
+    result_grade = Grade({c.name: False for c in task.checks}, "")
     work = None
     try:
         work = ws.checkout(task, label)
         if task.setup:
             sh(task.setup, cwd=work, env=clean_env(work, {"EVAL_TASK_DIR": str(task.dir)}),
                timeout=timeout_s)
+        before = baseline(work, task.base)
         for attempt in range(nudges + 1):
             message = task.prompt + PROMPT_SUFFIX if attempt == 0 else NUDGE
             budget = spend.remaining()
@@ -718,18 +976,21 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
             if result.error:
                 error = result.error[-800:]
                 break
-            passed, log = grade(ws, task, work, timeout_s)
-            if passed:
+            result_grade = grade(ws, task, work, timeout_s, before)
+            if result_grade.passed:
                 break
             if attempt < nudges:
                 human += 1
     except SpendCapError:
         raise
+    except GradeError as e:
+        result_grade, error = e.grade, str(e)[-800:]
     except EvalError as e:
-        passed, error = False, str(e)[-800:]
+        error = str(e)[-800:]
     finally:
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
+    passed = result_grade.passed and not error
     return {
         "task": task.id,
         "kind": task.kind,
@@ -737,13 +998,16 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
         "model": agent.model,
         "run": run_no,
         "pass": passed,
+        "score": round(result_grade.score, 3),
+        "checks": result_grade.met,
+        "unverified": list(result_grade.unverified),
         "human_messages": human,
         "tokens_in": total.tokens_in,
         "tokens_out": total.tokens_out,
         "cache_read": total.cache_read,
         "cost_usd": total.cost_usd,
         "wall_s": round(time.monotonic() - started, 1),
-        "check_tail": log[-800:],
+        "check_tail": result_grade.log[-800:],
         "error": error,
     }
 
@@ -761,7 +1025,11 @@ def dry_run(ws: Workspace, tasks: list[Task], timeout_s: float) -> int:
         bad += not ok
 
         def verdict(row):
-            return "error" if row["error"] else "pass" if row["pass"] else "fail"
+            if row["error"]:
+                return "error"
+            met = row["checks"]
+            scope = f" ({sum(met.values())}/{len(met)})" if len(met) > 1 else ""
+            return ("pass" if row["pass"] else "fail") + scope
 
         print(f"{'ok  ' if ok else 'FAIL'} {task.id:<32} gold={verdict(gold)} null={verdict(null)}")
         if not ok:
@@ -800,6 +1068,12 @@ def total_cost(rows: list[dict]) -> float | None:
     return None if None in costs else sum(costs)
 
 
+def scope(rows: list[dict]) -> str:
+    """Mean fraction of checks met, as a percentage: partial delivery of a big ask shows here."""
+    # Rows written before scores existed carry only `pass`: all or nothing.
+    return f"{100 * sum(r.get('score', float(r['pass'])) for r in rows) / len(rows):.0f}%"
+
+
 def report(rows: list[dict]) -> str:
     """One column group per (agent, model): results of different models are never merged."""
     if not rows:
@@ -810,26 +1084,29 @@ def report(rows: list[dict]) -> str:
     lines = [
         f"# Evals: {' vs '.join(names)}",
         "",
-        "pass = the checker exits 0 with the hidden upstream tests; msgs = nudges the agent needed",
+        "pass = every check met (hidden upstream tests, behaviour probes, no junk); "
+        "scope = mean fraction of checks met; msgs = nudges the agent needed",
         "",
-        "| task | kind | " + " | ".join(f"{n} pass | msgs | tokens | cost | wall" for n in names) + " |",
-        "|---|---|" + "---|---|---|---|---|" * len(columns),
+        "| task | kind | " + " | ".join(f"{n} pass | scope | msgs | tokens | cost | wall" for n in names)
+        + " |",
+        "|---|---|" + "---|---|---|---|---|---|" * len(columns),
     ]
     for task, kind in tasks:
         cells = []
         for a, m in columns:
             rs = [r for r in rows if r["agent"] == a and str(r["model"]) == m and r["task"] == task]
             if not rs:
-                cells.append("- | - | - | - | -")
+                cells.append("- | - | - | - | - | -")
                 continue
             cells.append(
-                f"{sum(r['pass'] for r in rs)}/{len(rs)} | {sum(r['human_messages'] for r in rs)} | "
+                f"{sum(r['pass'] for r in rs)}/{len(rs)} | {scope(rs)} | "
+                f"{sum(r['human_messages'] for r in rs)} | "
                 f"{fmt_tokens(sum(r['tokens_in'] + r['tokens_out'] for r in rs))} | "
                 f"{fmt_cost(total_cost(rs))} | {sum(r['wall_s'] for r in rs) / 60:.1f} min"
             )
         lines.append(f"| {task} | {kind} | " + " | ".join(cells) + " |")
-    lines += ["", "| agent (model) | tasks passed | runs passed | human msgs | tokens | cost | cost/success |",
-              "|---|---|---|---|---|---|---|"]
+    lines += ["", "| agent (model) | tasks passed | runs passed | scope | lazy scope | human msgs | tokens "
+              "| cost | cost/success |", "|---|---|---|---|---|---|---|---|---|"]
     for (a, m), name in zip(columns, names):
         rs = [r for r in rows if r["agent"] == a and str(r["model"]) == m]
         by_task: dict[str, list[bool]] = {}
@@ -838,9 +1115,10 @@ def report(rows: list[dict]) -> str:
         cost = total_cost(rs)
         wins = sum(r["pass"] for r in rs)
         per_success = "n/a (0 passed)" if wins == 0 else "?" if cost is None else f"${cost / wins:.3f}"
+        lazy = [r for r in rs if r["kind"] == "lazy"]
         lines.append(
             f"| {name} | {sum(any(v) for v in by_task.values())}/{len(by_task)} | {wins}/{len(rs)} | "
-            f"{sum(r['human_messages'] for r in rs)} | "
+            f"{scope(rs)} | {scope(lazy) if lazy else '-'} | {sum(r['human_messages'] for r in rs)} | "
             f"{fmt_tokens(sum(r['tokens_in'] + r['tokens_out'] for r in rs))} | {fmt_cost(cost)} | "
             f"{per_success} |"
         )

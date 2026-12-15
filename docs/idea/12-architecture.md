@@ -16,11 +16,13 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | markdown | **md4c** → own ANSI renderer | streaming-friendly SAX; no full-screen TUI |
 | subprocess | **Boost.Process v2** | async pipes, own process group, tree kill |
 | config | **toml++** | good errors with positions |
+| SIMD | **Google Highway** (runtime dispatch, own CPU detection) | one static musl binary runs SSE2…AVX-512 / NEON…SVE at the CPU's width; musl has no ifunc, so `target_clones` is out ([16 § SIMD](16-systems-tricks.md#simd-byte-scanning)) |
 | search | `rg --json` when on PATH, else Boost.Regex + fs walk | rg is unbeatable; Regex guards catastrophic patterns |
 | logging | **spdlog** async to `~/.lol/logs/` | never stdout in the REPL |
 | allocator | **mimalloc** static (Linux) | musl malloc is slow under string/JSON churn |
 | tests | **Catch2 v3** (M0: plain asserts) | per-test ctest entries, benchmarks |
-| format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`) | in `bin/check` |
+| format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`), **LLVM 19** locally and in CI (pinned in `scripts/lib/llvm.ts`, asserted against `ci.yml`) | in `bin/check`; another major is refused, never used: 22 flags code 19 passes |
+| dev scripts | **Bun + TypeScript** in `scripts/` (devDependencies: typescript, @biomejs/biome, @types/bun, pinned in `bun.lock`) | typed, unit-tested orchestration for `bin/`; nothing of it ships ([decision 008](../decisions/008-dev-scripts-in-bun.md)) |
 
 ## Modules
 ```
@@ -31,13 +33,14 @@ src/lol/provider/         anthropic, openai-chat, openai-responses dialects → 
 src/lol/config/           ~/.lol/config.toml (providers only), env providers, fuzzy model refs, key scrubbing
 src/lol/store/            lol.db: sessions, usage, catalog, kv, heavy slots, run queue; migrations
 src/lol/agent/            loop, judge, compaction, subagents (task), context assembly
-src/lol/tools/            executor.hpp (Local only; the seam for a parked remote mode: [17](17-client-server.md)), bash, read, edit, write, grep, glob, todo, fetch, skill, mcp client
+src/lol/tools/            executor.hpp (Local only; the seam for a parked remote mode: [17](17-client-server.md)), bash, read, edit, write, grep, glob, todo, web, skill, pr/pr_write (forge/), the MCP client and its 4-tool gateway
 src/lol/guards/           hygiene guards (09)
 src/lol/ui/               repl (isocline), status line, agent panel, markdown renderer
 src/lol/update/           lol update
+src/lol/simd/             byte-scanning kernels (Highway): find byte/either/non-text/literal, multi-literal prefilter
 prompts/ skills/          embedded at build time (cmake → generated .cpp of string_views)
 ```
-Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config`. Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
+Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config` → `simd` (a leaf: any module may use it, it uses none). Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
 
 ## Concurrency
 Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent; subagents = parallel coroutines (`experimental::parallel_group`), not threads. Ctrl-C/Esc → one `cancellation_signal` per turn propagates into HTTP reads and child processes. Blocking work (SQLite, regex over big trees) on a separate 2-thread pool. The line editor owns the main thread.
@@ -60,28 +63,37 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 `std::expected`, `std::print`, `ranges::to`, deducing `this`, `std::span`, `std::generator` (GCC 14+ libstdc++), designated initializers, `[[nodiscard]]` everywhere. `std::flat_map` needs GCC 15: use `boost::container::flat_map` until the floor moves. Minimum: GCC 14, Clang 19 (with libstdc++). When macOS returns, re-check libc++ gaps (research § 5).
 
 ## Dev experience
-Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, a C++23 compiler, a configured preset: it refused to grade), anything else when red; the scoped `bin/check <paths>` exits 79 when it passed (CI grades the rest). Wrap builds in `heavy` on a shared box.
+Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, a C++23 compiler, bun: it refused to grade), anything else when red; the scoped `bin/check <paths>` exits 79 when it passed (CI grades the rest). Every script has `-h`. The logic lives in `scripts/<command>.ts` and `scripts/lib/` (Bun TypeScript, [decision 008](../decisions/008-dev-scripts-in-bun.md)); `bin/<command>` is a thin entry point. Output is terse: one summary line with each step's time and the ccache hit rate, the error lines on failure, full logs under `tmp/lol/<script>/` (`LOL_VERBOSE=1` streams them). Builds keep going past a failing file (`ninja -k 0`) and end with a deduped list of every failed file and diagnostic. Heavy steps (builds, test suites) queue through `heavy` by themselves on a shared box.
 
 | Command | Does |
 |---|---|
-| `bin/setup` | checks cmake ≥ 3.28, ninja, GCC 14+/Clang 19+; bootstraps vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}` at the manifest's baseline |
+| `bin/setup` | checks cmake ≥ 3.28, ninja, GCC 14+/Clang 19+, bun; bootstraps vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}` at the manifest's baseline; `bun install` |
+| `bin/doctor [--prune]` | toolchain, vcpkg and its caches, ccache, build dirs left stale by a reboot or upgrade, stray build dirs, stale git locks, `.claude/worktrees` whose PR merged or branch is gone (`--prune` removes the clean ones, keeps a branch whose commits are nowhere else), disk |
 | `bin/dev [args]` | debug build + run: `bin/dev -v` |
-| `bin/test [ctest args]` | the inner loop: debug build, `ctest -LE "slow\|e2e"`, a ccache hit line; `bin/test -R embed` for one area |
-| `bin/check` | the gate, CI runs exactly it: public-tree scan, clang-format, ASan+UBSan+LSan build with `-Werror` + every test, clang-tidy, TSan build + `ctest -L concurrency` |
-| `bin/check <paths>` | the scoped fast gate: public-tree scan, format + clang-tidy on those files, debug build, the tests of the touched modules (ctest label `<module>`); exit 79 |
-| `bin/tidy [--all] [files]` | clang-tidy, one process per file in parallel: changed files on a branch/PR, all on main (`clang-analyzer-*` is the static analyzer) |
+| `bin/test [--changed] [ctest args]` | the inner loop: debug build, `ctest -LE "slow\|e2e"`; `--changed` runs only the modules changed against `origin/main` and those including a changed header (every fast test when a change belongs to no module); `bin/test -R embed` for one area |
+| `bin/check [--only\|--skip <stages>]` | the gate, CI runs exactly it: stages `public-tree`, `format`, `scripts` (bun test, tsc, biome, shellcheck), `asan` (ASan+UBSan+LSan build with `-Werror`, every test), `tidy`, `tsan` (TSan test binaries, `ctest -L concurrency`), `bench` |
+| `bin/check <paths>` | the scoped fast gate: public-tree scan, format + clang-tidy on those files (and the files including a touched header), the `scripts` stage for `bin/`/`scripts/`, debug build, the tests of the touched modules (ctest label `<module>`); exit 79 |
+| `bin/ci <leg>` | one CI leg locally, exactly: compiler, stages and tidy shard read from that leg's line in `ci.yml`; `bin/ci --list` |
+| `bin/tidy [--all] [files]` | clang-tidy, one process per file in parallel, over a preset's compile database (`bin/check` passes it the scope) |
+| `bin/integrate [branches\|PRs]` | merges the given branches (default: every open same-repo PR) onto `origin/main` in a throwaway worktree, rebuilding after each merge; reports conflicts and the merge that broke the build, runs `bin/test`, cleans up |
+| `bin/pr-wait <pr> [--timeout 30m]` | waits on GitHub's event stream (no polling) for a verdict in `pr_status`'s vocabulary (green · pending · failing · infra · threads · unmergeable · stalled); one summary with failed-log excerpts; exit 0 green, 1 other, 2 timeout. A bootstrap helper until lol's forge tools ship |
+| `bin/pr-reply <pr> --file f.json` | answers review threads from a JSON file, 10 per GraphQL mutation (aliased `addPullRequestReviewThreadReply`), then resolves the posted ones in one more; backoff on the secondary rate limit. The shape of the forge `pr_reply` tool. A bootstrap helper |
+| `bin/pr-resolve <pr> [--list]` | resolves the review threads whose newest comment is your reply, batched the same way; `--list` shows the open ones. A bootstrap helper until lol's forge tools ship |
+| `bin/revert-guard [<pr>]` | fails when the PR, merged onto main, deletes lines main added since the branch forked, naming each file:line and the commit; `revert-ok: <reason>` in the PR body overrides. A CI job of its own, part of the required `check` |
 | `bin/mem valgrind\|heaptrack [spec]` | memcheck (definite leaks fail) or a heap profile, of the tests or (`--lol`) of lol |
 | `bin/check-public-tree [--self-test]` | fails on a home path, private host/repo, email, key or token, or third-party source/archives in a tracked file |
 
-Tests: every `tests/*_test.cpp` is one Catch2 binary; each `TEST_CASE` is a ctest entry and its tags are ctest labels: tag every case with its module (`[net]`, `[cli]`) so the scoped gate finds it, plus `[slow]`, `[concurrency]` or `[e2e]` where they apply. Shared doubles live in `tests/support/` (`temp_dir.hpp`; `<module>_fakes.hpp` per module). Sanitizer canaries (`tests/canary/`) prove ASan/LSan, UBSan and TSan each report a planted bug. ccache auto, mold on debug builds when installed, `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
+Tests: every `tests/*_test.cpp` is one Catch2 binary; each `TEST_CASE` is a ctest entry and its tags are ctest labels: tag every case with its module (`[net]`, `[cli]`) so the scoped gate finds it, plus `[slow]`, `[concurrency]` or `[e2e]` where they apply. Shared doubles live in `tests/support/` (`temp_dir.hpp`; `<module>_fakes.hpp` per module). The scripts are tested by `scripts/**/*.test.ts` (`bun test scripts`: a fake Runner for gh and builds, throwaway git repos, the network sealed). Sanitizer canaries (`tests/canary/`) prove ASan/LSan, UBSan and TSan each report a planted bug.
+
+Build speed (`cmake/speed.cmake`): one ccache for the main checkout and every `.claude/worktrees/*` (`base_dir` + `hash_dir=false`, so a new worktree's first build is mostly hits); mold, else lld; split DWARF in the debug preset. One `vcpkg_installed` tree per dependency set, shared by every checkout (`cmake/vcpkg_installed.cmake`: `~/.cache/lol-vcpkg-installed/<key>`, keyed by `vcpkg.json`, the overlay ports, the manifest features, the triplets and the compiler), so a new worktree unpacks nothing; a branch that changes `vcpkg.json` gets its own tree. Precompiled headers exist (`-DLOL_PCH=ON`, `cmake/pch.cmake`) but are off: measured slower on this tree (see the file). `compile_commands.json` for clangd. Asio/Beast compiled once in `src/boost_impl.cpp`, not in every TU.
 
 ## CI (efficient)
 - One `ci.yml`, triggers `pull_request` + push to `main`. A PR's newer push cancels its older run; runs on `main` never cancel each other.
 - Change detection by `git diff`, fail closed: a PR touching only docs/metadata skips the build; any detection error builds.
-- Matrix: Ubuntu 24.04, GCC 14 and Clang 19, each runs `bin/check`. The aggregate `check` job is the one required check.
-- Caches via `actions/cache`: vcpkg archives (`~/.cache/vcpkg/archives`, keyed by compiler + `vcpkg.json` + overlay ports; vcpkg removed its `x-gha` provider) and ccache. Warm run target: < 5 min.
+- Matrix: Ubuntu 24.04, Bun 1.4.5 for the scripts. GCC 14 and Clang 19 legs run `bin/check --skip tidy`; four legs run `bin/check --only tidy` with `LOL_TIDY_SHARD=k/4`. clang-tidy's scope: every file on `main`; on a PR the changed `.cpp` files and every `.cpp` including a changed header (all of them when `.clang-tidy`, CMake, the presets or a port changed). The aggregate `check` job is the one required check.
+- Caches via `actions/cache`: vcpkg archives (`~/.cache/vcpkg/archives`, keyed by compiler + `vcpkg.json` + overlay ports; vcpkg removed its `x-gha` provider) and ccache (per leg, per PR, falling back to `main`'s; saved only when the run compiled something, older entries of each lineage pruned by `cache-prune.yml`, a `workflow_run` workflow whose definition always comes from the default branch, so no PR can change what holds the cache-write token). Each leg writes a job summary: stage times, cache hits, test counts. Warm run target: < 5 min.
 - `release.yml` on tags: static musl in Alpine on native x86_64 + arm64 runners; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)).
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.
 
 ## Limits
-No precompiled headers yet (needs ccache sloppiness and a measured win). include-what-you-use is not run (not packaged here; `misc-include-cleaner` is off). TSan runs only tests labelled `concurrency`, and vcpkg deps are not sanitizer-instrumented. Memory budgets are targets until `bench/` exists.
+No unity builds (anonymous-namespace helpers collide across test files, and a batch recompiles on any edit in it). include-what-you-use is not run (not packaged here; `misc-include-cleaner` is off). TSan runs only tests labelled `concurrency`, and vcpkg deps are not sanitizer-instrumented. Memory budgets are targets until `bench/` exists.

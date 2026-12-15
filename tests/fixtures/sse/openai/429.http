@@ -1,0 +1,10 @@
+HTTP/1.1 429 Too Many Requests
+content-type: application/json
+x-ratelimit-limit-requests: 500
+x-ratelimit-remaining-requests: 0
+x-ratelimit-reset-requests: 1s
+x-ratelimit-limit-tokens: 30000
+x-ratelimit-remaining-tokens: 0
+x-ratelimit-reset-tokens: 2s
+
+{"error": {"message": "Rate limit reached for requests", "type": "requests", "param": null, "code": "rate_limit_exceeded"}}

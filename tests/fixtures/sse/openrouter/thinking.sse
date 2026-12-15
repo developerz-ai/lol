@@ -1,0 +1,12 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Plan: "},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{"content":"","reasoning":"answer briefly."},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{"content":"42"},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"anthropic/claude-test","provider":"Anthropic","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0}}}
+
+data: [DONE]
+

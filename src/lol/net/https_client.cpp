@@ -1,8 +1,3 @@
-// GCC's -Wnull-dereference runs after inlining and, under -fsanitize=thread, fires inside Asio,
-// Beast and libstdc++ headers (the false positive src/boost_impl.cpp is exempted from in
-// CMakeLists.txt). It is silenced for header code only: this file's own code keeps the warning.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
 #include "lol/net/https_client.hpp"
 
 #include "lol/net/ca.hpp"
@@ -57,7 +52,6 @@
 #include <unordered_set>
 #include <utility>
 #include <variant>
-#pragma GCC diagnostic pop
 
 namespace lol::net {
 
@@ -1042,9 +1036,10 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
     const std::string key = pool_key(url, via, owner);
     // A pooled connection the server closed meanwhile fails before any response byte. An
     // idempotent request is retried once on a fresh connection; a POST may have been
-    // processed, so it is never sent twice.
+    // processed, so it is sent twice only when the caller opts in (Request::replay_unanswered).
     const bool replayable = request.method == Method::get || request.method == Method::head ||
-                            request.method == Method::put || request.method == Method::delete_;
+                            request.method == Method::put || request.method == Method::delete_ ||
+                            request.replay_unanswered;
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto conn = attempt == 0 ? take_idle(key) : nullptr;
         const bool was_reused = conn != nullptr;

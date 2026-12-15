@@ -1,0 +1,447 @@
+// GitHub through the `gh` CLI (its login; no token handling here), through a Runner so tests use
+// a fake. Each read is one call; a failed call ends the script naming the command, never reads as
+// "nothing there".
+
+import type { Runner, RunOptions, RunResult } from './exec';
+import { EXIT, ScriptExit } from './exit';
+
+export interface PrView {
+  readonly number: number;
+  readonly url: string;
+  readonly head: string;
+  readonly headRef: string;
+  /** OPEN · CLOSED · MERGED */
+  readonly state: string;
+  /** MERGEABLE · CONFLICTING · UNKNOWN */
+  readonly mergeable: string;
+}
+
+export interface Check {
+  readonly name: string;
+  /** pass · fail · pending · skipping · cancel */
+  readonly bucket: string;
+  readonly link: string;
+}
+
+export interface Thread {
+  readonly id: string;
+  readonly path: string;
+  readonly line: number | null;
+  /** Comments on the thread: more than one means someone replied to the finding. */
+  readonly comments: number;
+  /** Who wrote the newest comment: a reviewer's follow-up means the thread is not answered. */
+  readonly lastAuthor: string;
+  /** The REST id of the finding (the thread's first comment), as review tooling quotes it; a
+   * string: the ids outgrow GraphQL's 32-bit Int. */
+  readonly firstComment: string;
+}
+
+export interface ReplyItem {
+  /** The thread's GraphQL id (PRRT_…). */
+  readonly thread: string;
+  readonly body: string;
+  /** Resolve it once the reply is posted. */
+  readonly resolve: boolean;
+}
+
+export interface ReplyResult {
+  readonly thread: string;
+  readonly posted: boolean;
+  readonly resolved: boolean;
+  readonly error?: string;
+}
+
+/**
+ * Threads per mutation. GitHub caps the work one request may do ("Resource limits for this query
+ * exceeded" on the aliases past it, about a dozen mutations); what it refuses goes again in a
+ * smaller batch.
+ */
+export const BATCH = 10;
+const RESOURCE_LIMIT = /resource limits for this query exceeded/i;
+
+/** Waits between attempts after GitHub's secondary (abuse) rate limit answers, in ms. */
+export const BACKOFF_MS = [60_000, 120_000, 240_000, 480_000];
+
+export interface FailedJob {
+  readonly run: string;
+  readonly job: string;
+  readonly name: string;
+  /** Steps the job recorded: zero means it never ran (an infrastructure failure). */
+  readonly steps: number;
+}
+
+const THREADS_QUERY = `query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){
+  repository(owner:$owner,name:$name){pullRequest(number:$pr){
+    reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
+      nodes{id isResolved path line comments(last:1){totalCount nodes{author{login}}}
+        opening:comments(first:1){nodes{fullDatabaseId}}}}}}}`;
+
+/** One mutation answering many threads, an alias each (r0, r1, …): one request, not one each. */
+export function replyMutation(items: readonly ReplyItem[]): {
+  query: string;
+  variables: Record<string, string>;
+} {
+  const params: string[] = [];
+  const fields: string[] = [];
+  const variables: Record<string, string> = {};
+  items.forEach((item, i) => {
+    params.push(`$t${i}:ID!`, `$b${i}:String!`);
+    fields.push(
+      `r${i}:addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t${i},body:$b${i}}){comment{id}}`,
+    );
+    variables[`t${i}`] = item.thread;
+    variables[`b${i}`] = item.body;
+  });
+  return { query: `mutation(${params.join(',')}){${fields.join(' ')}}`, variables };
+}
+
+/** One mutation resolving many threads, an alias each (s0, s1, …). */
+export function resolveMutation(threads: readonly string[]): {
+  query: string;
+  variables: Record<string, string>;
+} {
+  const params: string[] = [];
+  const fields: string[] = [];
+  const variables: Record<string, string> = {};
+  threads.forEach((id, i) => {
+    params.push(`$t${i}:ID!`);
+    fields.push(`s${i}:resolveReviewThread(input:{threadId:$t${i}}){thread{isResolved}}`);
+    variables[`t${i}`] = id;
+  });
+  return { query: `mutation(${params.join(',')}){${fields.join(' ')}}`, variables };
+}
+
+interface GraphqlResponse {
+  readonly data?: Record<string, unknown> | null;
+  readonly errors?: readonly { message: string; path?: readonly (string | number)[] }[];
+}
+
+/** alias → its first error message. */
+const errorsByAlias = (r: GraphqlResponse): Map<string, string> => {
+  const out = new Map<string, string>();
+  for (const e of r.errors ?? []) {
+    const alias = String(e.path?.[0] ?? '');
+    if (!out.has(alias)) out.set(alias, e.message);
+  }
+  return out;
+};
+
+const SECONDARY_LIMIT = /secondary rate limit|abuse|HTTP 403|was submitted too quickly/i;
+
+/** The run and job ids in an Actions job URL. */
+export function actionsJob(link: string): { run: string; job: string } | undefined {
+  const match = /\/actions\/runs\/(\d+)\/job\/(\d+)/.exec(link);
+  return match === null ? undefined : { run: match[1] ?? '', job: match[2] ?? '' };
+}
+
+export class Gh {
+  /**
+   * `left` bounds every call: the milliseconds the caller still has, or undefined for no limit.
+   * A call past it ends the script with exit 2 (timed out), never a hang.
+   */
+  constructor(
+    private readonly run: Runner,
+    private readonly cwd: string = process.cwd(),
+    private readonly left: () => number | undefined = () => undefined,
+  ) {}
+
+  private async exec(args: readonly string[], extra: RunOptions = {}): Promise<RunResult> {
+    const ms = this.left();
+    if (ms !== undefined && ms <= 0) throw new ScriptExit(EXIT.timeout, 'bin/pr-wait: timed out');
+    const result = await this.run(['gh', ...args], {
+      cwd: this.cwd,
+      ...extra,
+      ...(ms === undefined ? {} : { timeoutMs: ms }),
+    });
+    if (result.timedOut)
+      throw new ScriptExit(EXIT.timeout, `gh ${args.slice(0, 3).join(' ')} timed out`);
+    return result;
+  }
+
+  private async call(args: readonly string[], extra: RunOptions = {}): Promise<string> {
+    const result = await this.exec(args, extra);
+    if (result.code !== 0) {
+      const why = result.stderr
+        .split('\n')
+        .find((l) => l.trim() !== '' && !l.startsWith('hint:') && !l.startsWith('  '));
+      throw new ScriptExit(
+        1,
+        `gh ${args.slice(0, 3).join(' ')} failed (${result.code}): ${why ?? ''}`.trim(),
+      );
+    }
+    return result.stdout;
+  }
+
+  private async json<T>(args: readonly string[]): Promise<T> {
+    return JSON.parse(await this.call(args)) as T;
+  }
+
+  async prView(pr: number): Promise<PrView> {
+    const v = await this.json<{
+      number: number;
+      url: string;
+      headRefOid: string;
+      headRefName: string;
+      state: string;
+      mergeable: string;
+    }>(['pr', 'view', String(pr), '--json', 'number,url,headRefOid,headRefName,state,mergeable']);
+    return {
+      number: v.number,
+      url: v.url,
+      head: v.headRefOid,
+      headRef: v.headRefName,
+      state: v.state,
+      mergeable: v.mergeable,
+    };
+  }
+
+  /** The checks on the PR's head; [] while none has registered. gh exits 8 while any is pending. */
+  async checks(pr: number): Promise<Check[]> {
+    const result = await this.exec(['pr', 'checks', String(pr), '--json', 'name,bucket,link']);
+    if (
+      result.code === 0 ||
+      result.code === 8 ||
+      (result.code === 1 && result.stdout.trim().startsWith('['))
+    ) {
+      return JSON.parse(result.stdout) as Check[];
+    }
+    if (/no checks reported/.test(result.stderr)) return [];
+    throw new ScriptExit(1, `gh pr checks ${pr} failed (${result.code}): ${result.stderr.trim()}`);
+  }
+
+  /** The body of the newest review by exactly `login` whose body passes `keep`, or undefined. */
+  async latestReviewBody(
+    pr: number,
+    login: string,
+    keep: (body: string) => boolean,
+  ): Promise<string | undefined> {
+    // Every page (oldest first): the newest review can be past the first hundred.
+    const out = await this.call([
+      'api',
+      '--paginate',
+      `repos/{owner}/{repo}/pulls/${pr}/reviews?per_page=100`,
+      '--jq',
+      '.[] | {login: (.user.login // ""), body} | @json',
+    ]);
+    let newest: string | undefined;
+    for (const text of out.split('\n')) {
+      if (text.trim() === '') continue;
+      const r = JSON.parse(text) as { login: string; body: string };
+      // The exact account: a look-alike login must never pass for the reviewer.
+      if (r.login === login && keep(r.body)) newest = r.body;
+    }
+    return newest;
+  }
+
+  /** Every review thread, all pages (GraphQL, 100 per page). */
+  async threads(pr: number): Promise<(Thread & { resolved: boolean })[]> {
+    const repo = (
+      await this.call(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])
+    ).trim();
+    const [owner, name] = repo.split('/');
+    const out = await this.call([
+      'api',
+      'graphql',
+      '--paginate',
+      '-F',
+      `owner=${owner ?? ''}`,
+      '-F',
+      `name=${name ?? ''}`,
+      '-F',
+      `pr=${pr}`,
+      '-f',
+      `query=${THREADS_QUERY}`,
+      '--jq',
+      '.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, path, line, comments: .comments.totalCount, lastAuthor: (.comments.nodes[0].author.login // ""), firstComment: (.opening.nodes[0].fullDatabaseId // "")} | @json',
+    ]);
+    const seen = new Set<string>();
+    const threads: (Thread & { resolved: boolean })[] = [];
+    for (const text of out.split('\n')) {
+      if (text.trim() === '') continue;
+      const t = JSON.parse(text) as {
+        id: string;
+        isResolved: boolean;
+        path: string;
+        line: number | null;
+        comments: number;
+        lastAuthor: string;
+        firstComment: string;
+      };
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      threads.push({
+        id: t.id,
+        path: t.path,
+        line: t.line,
+        comments: t.comments,
+        lastAuthor: t.lastAuthor,
+        firstComment: t.firstComment,
+        resolved: t.isResolved,
+      });
+    }
+    return threads;
+  }
+
+  /** The login gh is authenticated as. */
+  async viewer(): Promise<string> {
+    return (await this.call(['api', 'user', '--jq', '.login'])).trim();
+  }
+
+  /**
+   * A GraphQL request, the document on stdin (bodies never pass through a shell or argv). A
+   * response is returned as is, partial errors included: only a request GitHub refused whole (no
+   * response document) is retried, after a backoff when it was the secondary rate limit.
+   */
+  async graphql(
+    doc: { query: string; variables: Record<string, string> },
+    sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms),
+  ): Promise<GraphqlResponse> {
+    for (let attempt = 0; ; attempt += 1) {
+      const result = await this.exec(['api', 'graphql', '--input', '-'], {
+        input: JSON.stringify(doc),
+      });
+      // gh exits 1 when the response holds errors; the response still says which alias failed.
+      if (result.stdout.trim().startsWith('{')) {
+        const response = JSON.parse(result.stdout) as GraphqlResponse;
+        if (response.data != null) return response;
+      }
+      const limited = SECONDARY_LIMIT.test(result.stderr) || SECONDARY_LIMIT.test(result.stdout);
+      if (limited && attempt < BACKOFF_MS.length) {
+        await sleep(BACKOFF_MS[attempt] ?? 0);
+        continue;
+      }
+      throw new ScriptExit(
+        1,
+        `gh api graphql failed (${result.code}): ${(result.stderr || result.stdout).trim()}`,
+      );
+    }
+  }
+
+  /**
+   * One aliased mutation per batch over `count` inputs; the error of each input that failed
+   * (undefined when it succeeded), by input index. An alias refused for the request's size goes
+   * again in a halved batch; one refused by the rate limit goes again after a backoff. An alias
+   * that succeeded is never sent twice.
+   */
+  private async batched(
+    count: number,
+    build: (indices: readonly number[]) => { query: string; variables: Record<string, string> },
+    alias: (position: number) => string,
+    sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms),
+  ): Promise<(string | undefined)[]> {
+    const outcome: (string | undefined)[] = Array.from({ length: count }, () => 'not sent');
+    let queue = Array.from({ length: count }, (_, i) => i);
+    let size = BATCH;
+    let throttled = 0;
+    while (queue.length > 0) {
+      const chunk = queue.slice(0, size);
+      queue = queue.slice(size);
+      let r: GraphqlResponse;
+      try {
+        r = await this.graphql(build(chunk), sleep);
+      } catch (error) {
+        // The request failed without a response: GitHub may or may not have applied it. Earlier
+        // batches stay confirmed; this one is unknown (check before a rerun); the rest unsent.
+        const why = error instanceof Error ? error.message : String(error);
+        for (const index of chunk)
+          outcome[index] =
+            `unknown, the request failed (${why}): check the thread before sending again`;
+        for (const index of queue) outcome[index] = `not sent: an earlier request failed (${why})`;
+        return outcome;
+      }
+      const errors = errorsByAlias(r);
+      const again: number[] = [];
+      let limited = false;
+      chunk.forEach((index, position) => {
+        const name = alias(position);
+        if (r.data?.[name] != null) {
+          outcome[index] = undefined;
+          return;
+        }
+        const why = errors.get(name) ?? 'no result';
+        if (RESOURCE_LIMIT.test(why) && size > 1) again.push(index);
+        else if (SECONDARY_LIMIT.test(why) && throttled < BACKOFF_MS.length) {
+          again.push(index);
+          limited = true;
+        } else outcome[index] = why;
+      });
+      if (again.length === 0) continue;
+      if (limited) {
+        await sleep(BACKOFF_MS[throttled] ?? 0);
+        throttled += 1;
+      } else size = Math.max(1, Math.floor(size / 2));
+      queue = [...again, ...queue];
+    }
+    return outcome;
+  }
+
+  /** Resolve threads, BATCH per mutation; the ids that failed, with why. */
+  async resolveThreads(
+    ids: readonly string[],
+    sleep?: (ms: number) => Promise<void>,
+  ): Promise<Map<string, string>> {
+    const outcome = await this.batched(
+      ids.length,
+      (chunk) => resolveMutation(chunk.map((i) => ids[i] ?? '')),
+      (p) => `s${p}`,
+      sleep,
+    );
+    const failed = new Map<string, string>();
+    outcome.forEach((why, i) => {
+      if (why !== undefined) failed.set(ids[i] ?? '', why);
+    });
+    return failed;
+  }
+
+  /**
+   * Reply to threads, BATCH per mutation, then resolve (batched too) only those whose reply was
+   * posted and that asked for it: never a resolved thread without its answer. One result per
+   * input, in order.
+   */
+  async replyAll(
+    items: readonly ReplyItem[],
+    sleep?: (ms: number) => Promise<void>,
+  ): Promise<ReplyResult[]> {
+    const replied = await this.batched(
+      items.length,
+      (chunk) => replyMutation(chunk.map((i) => items[i] as ReplyItem)),
+      (p) => `r${p}`,
+      sleep,
+    );
+    const toResolve = items.flatMap((item, i) =>
+      replied[i] === undefined && item.resolve ? [i] : [],
+    );
+    const resolved = await this.batched(
+      toResolve.length,
+      (chunk) => resolveMutation(chunk.map((k) => items[toResolve[k] ?? 0]?.thread ?? '')),
+      (p) => `s${p}`,
+      sleep,
+    );
+    const resolveError = new Map(toResolve.map((i, k) => [i, resolved[k]] as const));
+    return items.map((item, i) => {
+      const posted = replied[i] === undefined;
+      const error = posted ? resolveError.get(i) : replied[i];
+      return {
+        thread: item.thread,
+        posted,
+        resolved: posted && item.resolve && resolveError.get(i) === undefined,
+        ...(error === undefined ? {} : { error }),
+      };
+    });
+  }
+
+  /** The failed jobs of an Actions run, with how many steps each recorded. */
+  async failedJobs(run: string): Promise<FailedJob[]> {
+    const v = await this.json<{
+      jobs: { databaseId: number; name: string; conclusion: string; steps: unknown[] }[];
+    }>(['run', 'view', run, '--json', 'jobs']);
+    return v.jobs
+      .filter((j) => j.conclusion === 'failure')
+      .map((j) => ({ run, job: String(j.databaseId), name: j.name, steps: j.steps.length }));
+  }
+
+  /** The failed steps' log of one job, written to `file`: a noisy job is never held in memory. */
+  async failedLog(run: string, job: string, file: string): Promise<void> {
+    await this.call(['run', 'view', run, '--job', job, '--log-failed'], { logFile: file });
+  }
+}

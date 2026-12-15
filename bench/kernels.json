@@ -1,0 +1,11 @@
+{
+  "find_byte": { "min_speedup": 4 },
+  "find_either": { "min_speedup": 4 },
+  "find_non_text": { "min_speedup": 4 },
+  "find_literal": { "min_speedup": 2.5 },
+  "multi_literal": { "min_speedup": 8, "except": ["SSE2", "EMU128", "SCALAR"] },
+  "scrub": { "min_speedup": 4, "except": ["SSE2", "EMU128", "SCALAR"] },
+  "sse_parse": { "min_speedup": 2 },
+  "ui_sanitize": { "min_speedup": 1.3 },
+  "ui_width": { "min_speedup": 4 }
+}

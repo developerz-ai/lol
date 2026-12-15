@@ -1,0 +1,101 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "number": 12,
+        "url": "https://github.com/acme/widget/pull/12",
+        "state": "OPEN",
+        "headRefOid": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": "REVIEW_REQUIRED",
+        "isDraft": false,
+        "reviewThreads": {
+          "nodes": [
+            {
+              "isResolved": false
+            },
+            {
+              "isResolved": true
+            }
+          ]
+        },
+        "commits": {
+          "nodes": [
+            {
+              "commit": {
+                "committedDate": "2026-12-14T09:58:00Z",
+                "statusCheckRollup": {
+                  "contexts": {
+                    "nodes": [
+                      {
+                        "__typename": "CheckRun",
+                        "name": "build",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                        "startedAt": "2026-12-14T10:00:00Z",
+                        "completedAt": "2026-12-14T10:03:12Z",
+                        "databaseId": 101,
+                        "checkSuite": {
+                          "workflowRun": {
+                            "databaseId": 9001
+                          }
+                        },
+                        "steps": {
+                          "totalCount": 6
+                        },
+                        "annotations": {
+                          "nodes": []
+                        }
+                      },
+                      {
+                        "__typename": "CheckRun",
+                        "name": "test",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "startedAt": "2026-12-14T10:00:00Z",
+                        "completedAt": "2026-12-14T10:03:12Z",
+                        "databaseId": 102,
+                        "checkSuite": {
+                          "workflowRun": {
+                            "databaseId": 9001
+                          }
+                        },
+                        "steps": {
+                          "totalCount": 6
+                        },
+                        "annotations": {
+                          "nodes": []
+                        }
+                      },
+                      {
+                        "__typename": "CheckRun",
+                        "name": "lint",
+                        "status": "IN_PROGRESS",
+                        "conclusion": null,
+                        "startedAt": "2026-12-14T10:00:00Z",
+                        "completedAt": null,
+                        "databaseId": 103,
+                        "checkSuite": {
+                          "workflowRun": {
+                            "databaseId": 9001
+                          }
+                        },
+                        "steps": {
+                          "totalCount": 6
+                        },
+                        "annotations": {
+                          "nodes": []
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

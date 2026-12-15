@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
+include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
+
 project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGUAGES CXX)
 
 # Sources and tests are globbed: a slice adds src/lol/<module>/*.cpp or tests/<name>_test.cpp and
@@ -8,8 +10,10 @@ project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGU
 # ---- options ----------------------------------------------------------------
 option(LOL_BUILD_TESTS "Build unit tests" ON)
 option(LOL_WERROR "Treat warnings as errors (CI)" OFF)
-option(LOL_USE_MOLD "Link with mold when it is installed (Linux dev builds)" OFF)
+option(LOL_USE_MOLD "Link with mold, else lld, when installed (Linux dev builds)" OFF)
+option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF)
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
+option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; measured, off by default)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
 set(LOL_VERSION_STRING "${PROJECT_VERSION}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
 
@@ -24,12 +28,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "In-source builds are not allowed; use a preset: cmake --preset debug")
 endif()
 
-# ccache when installed and no launcher was chosen.
-find_program(LOL_CCACHE ccache)
-if(LOL_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
-  set(CMAKE_CXX_COMPILER_LAUNCHER ${LOL_CCACHE})
-endif()
-
 # ---- dependencies (all from the vcpkg manifest) -------------------------------
 find_package(Boost 1.92 CONFIG REQUIRED
   COMPONENTS asio beast json process regex container describe url)
@@ -40,6 +38,7 @@ find_package(fmt CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
+find_package(hwy CONFIG REQUIRED)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(mimalloc CONFIG REQUIRED)
 endif()
@@ -65,17 +64,22 @@ target_compile_definitions(lol_options INTERFACE
 if(LOL_SANITIZE)
   target_compile_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE} -fno-sanitize-recover=all)
   target_link_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE})
-endif()
-
-if(LOL_USE_MOLD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_program(LOL_MOLD mold)
-  if(LOL_MOLD)
-    # CMake >= 3.29 could use CMAKE_LINKER_TYPE=MOLD; this works on 3.28 too.
-    target_link_options(lol_options INTERFACE -fuse-ld=mold)
-  else()
-    message(STATUS "lol: mold not found, linking with the default linker")
+  # GCC + TSan only: -Wnull-dereference fires in shared_ptr::get inlined from
+  # asio::operator==(strand, strand) (a pointer Asio has checked). The GCC ASan build compiles the
+  # same sources at the same -O2 with the warning as an error, so lol's own code stays covered.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND LOL_SANITIZE MATCHES "thread")
+    target_compile_options(lol_options INTERFACE -Wno-null-dereference)
   endif()
 endif()
+# GCC only, every build: GCC bug 109224 (still in 14 and 16) inlines Asio's awaitable-frame
+# operator new down to aligned_alloc in a coroutine's ramp at -O2, then reports the frame's own
+# operator delete as a mismatch. Which coroutine trips it depends on inlining, so no per-file or
+# per-function scope holds; this is the one place it is silenced. Clang keeps the warning.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(lol_options INTERFACE -Wno-mismatched-new-delete)
+endif()
+
+include(cmake/speed.cmake) # ccache across worktrees, mold or lld, split DWARF
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(lol_options INTERFACE -ffunction-sections -fdata-sections)
@@ -94,17 +98,12 @@ lol_embed(lol_embedded_sources
 file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol/*.cpp)
 add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedded_sources})
 target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
-# boost_impl.cpp holds only Boost's own implementation. GCC's -Wnull-dereference runs after inlining
-# and fires inside Asio's scheduler under -fsanitize=thread (a false positive in a system header it
-# cannot suppress there); our own sources keep the warning.
-set_source_files_properties(src/boost_impl.cpp PROPERTIES
-  COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-null-dereference>")
 target_link_libraries(lol_core
   PUBLIC lol_options
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex
          Boost::container Boost::describe Boost::url
          OpenSSL::SSL OpenSSL::Crypto
-         SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c
+         SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
          CLI11::CLI11 isocline::isocline)
 
 # ---- executable ---------------------------------------------------------------------
@@ -127,6 +126,11 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_link_options(lol PRIVATE -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
 endif()
+
+# Kernel throughput bench (bench/kernels.cpp): run by bench/run.sh and CI (release); built in every
+# preset so its own self-test runs under the sanitizers too.
+add_executable(lol_bench_kernels bench/kernels.cpp)
+target_link_libraries(lol_bench_kernels PRIVATE lol_core)
 
 include(GNUInstallDirs)
 install(TARGETS lol RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -170,6 +174,27 @@ if(LOL_BUILD_TESTS)
       ENVIRONMENT "ASAN_OPTIONS=abort_on_error=0"
       PASS_REGULAR_EXPRESSION "AddressSanitizer: heap-buffer-overflow")
   endif()
+  if(LOL_SANITIZE MATCHES "address")
+    # GCC's compile-time mismatch check is off (bug 109224): ASan still catches one at runtime.
+    add_executable(lol_canary_mismatch tests/canary/mismatch.cpp)
+    target_link_libraries(lol_canary_mismatch PRIVATE lol_options)
+    target_compile_options(lol_canary_mismatch PRIVATE
+      $<$<CXX_COMPILER_ID:Clang>:-Wno-mismatched-new-delete>) # planted on purpose
+    add_test(NAME canary_mismatch_fails COMMAND lol_canary_mismatch)
+    set_tests_properties(canary_mismatch_fails PROPERTIES LABELS canary
+      ENVIRONMENT "ASAN_OPTIONS=alloc_dealloc_mismatch=1:abort_on_error=0"
+      PASS_REGULAR_EXPRESSION "alloc-dealloc-mismatch")
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # ...and Clang refuses one at compile time with lol's own flags.
+    add_executable(lol_canary_mismatch_static EXCLUDE_FROM_ALL tests/canary/mismatch_static.cpp)
+    target_link_libraries(lol_canary_mismatch_static PRIVATE lol_options)
+    target_compile_options(lol_canary_mismatch_static PRIVATE -Werror) # also with LOL_WERROR=OFF
+    add_test(NAME canary_mismatch_refused_by_clang
+      COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target lol_canary_mismatch_static)
+    set_tests_properties(canary_mismatch_refused_by_clang PROPERTIES LABELS canary
+      PASS_REGULAR_EXPRESSION "error: .*Wmismatched-new-delete")
+  endif()
   if(LOL_SANITIZE MATCHES "undefined")
     add_executable(lol_canary_ub tests/canary/ub.cpp)
     target_link_libraries(lol_canary_ub PRIVATE lol_options)
@@ -188,9 +213,18 @@ if(LOL_BUILD_TESTS)
       PASS_REGULAR_EXPRESSION "ThreadSanitizer: data race")
   endif()
 
+  # The kernel bench's --summary: appended whole, or exit 1 with the reason (bench/kernels_selftest).
+  add_test(NAME bench_kernels_summary
+    COMMAND ${CMAKE_SOURCE_DIR}/bench/kernels_selftest $<TARGET_FILE:lol_bench_kernels>
+            ${CMAKE_SOURCE_DIR}/bench/kernels.json ${CMAKE_BINARY_DIR}/tmp)
+  set_tests_properties(bench_kernels_summary PROPERTIES LABELS bench)
+
   # The binary itself, end to end.
   add_test(NAME version_flag COMMAND lol -v)
   set_tests_properties(version_flag PROPERTIES PASS_REGULAR_EXPRESSION "^lol ${LOL_VERSION_STRING}")
   add_test(NAME unknown_flag_fails COMMAND lol --nope)
   set_tests_properties(unknown_flag_fails PROPERTIES WILL_FAIL TRUE)
 endif()
+
+# ---- precompiled headers (cmake/pch.cmake) -----------------------------------------------
+include(cmake/pch.cmake)

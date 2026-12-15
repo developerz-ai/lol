@@ -7,6 +7,9 @@ lol asks nothing. The few brakes it has exist to keep **repos** clean, and each 
 |---|---|---|
 | Worktree placement | `git worktree add <path>` outside `<repo>/.claude/worktrees/` | refuse, return the correct command ([06](06-worktrees-and-queues.md)) |
 | No secrets in git | `git commit` whose staged diff matches key patterns (`sk-…`, `mar_live_…`, `ghp_…`, PEM headers, `.env`) | refuse, name the file:line, suggest `.gitignore` |
+| A commit runs alone | `git commit` in a bash call with any other command (only `cd <dir> &&` before it, or `git -C`), so what is scanned is exactly what is committed | refuse, listing the separate calls to run in order |
+| GitHub text never goes through a shell | `gh pr create`; `gh pr edit\|comment\|review` and `gh issue create\|edit\|comment` with inline text, or a title the shell would expand; `gh api … -f body=`: double quotes expand `$(…)`, backticks and variables, pasting local output (home paths, env values) into a public page | refuse, naming the `pr_write` action (`create`, `reply`); text no action covers (a PR edit, a top-level comment, an issue) takes `--body-file` written with the write tool, or `-` with a quoted here-document (other standard input is text lol cannot see). `gh pr edit --add-label`, `gh pr review --approve` and the like run |
+| Public text is scanned before it leaves | `pr_write` create (title + body) and reply bodies, and a commit message (`-m` texts, the `-F` file or here-document, never path arguments), checked for secret shapes, `/home/<user>/` or `/Users/<user>/`, and agent scratch paths; a commit command where the shell would expand `$(…)`, backticks, `${…}` or `$NAME` in the message (literal in single quotes: fine), or a `-F` file lol cannot read | refuse with the line number and what was found (never a secret's value) |
 | No root clutter | `write` of a scratch-looking file at repo root (`*.log`, `notes*.md`, `test_*.py` one-offs, `out.*`) | write it to `tmp/lol/` instead, tell the model the real path |
 | No `git stash` | any `git stash` | refuse: agents share the checkout; the stash is one global stack |
 | No force-push to default branch | `git push -f` / `--force` to `main`/`master` | refuse |
@@ -14,6 +17,8 @@ lol asks nothing. The few brakes it has exist to keep **repos** clean, and each 
 | No poll loops | `bash` with `sleep N` in a loop / `watch` | rewritten advice: use `background` + wake ([03](03-agent-loop.md)) |
 
 All guards are always on. There is no setting for them.
+
+**What the guards are for.** They catch the mistakes an honest model makes on a normal run: a key file staged with `git add -A`, a `.env` under a directory with a space in its name, a scratch log at the root, a stash in a shared checkout. They are not a security boundary against a model or a user trying to get past them: lol is not a sandbox ([decision 002](../decisions/002-yolo-only.md)). A bypass that needs a deliberately crafted command (shell tricks around `git commit`, rewriting git's diff config, splitting a secret across lines on purpose) is out of scope; a mistake a careful model plausibly makes is a guard bug and gets fixed.
 
 ## Cleanup duties (the agent does these, unprompted)
 - Scratch, logs, clones, downloads → `./tmp/lol/` (if the repo has `tmp/`), never the root, never `/tmp` of a shared box.

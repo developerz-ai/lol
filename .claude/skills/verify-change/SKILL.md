@@ -1,31 +1,55 @@
 ---
 name: verify-change
-description: "Use before every commit or PR in lol: prove the change with the repo's own gate, inner loop first, bin/check last."
+description: "Use before every commit or PR in lol: prove the change with the repo's own gate, inner loop first, bin/check last, then wait for CI with bin/pr-wait."
 ---
 
 # Verify a change in lol
 
 | Step | Command | Notes |
 |---|---|---|
-| setup | `bin/setup` | toolchain check; bootstraps vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`. Re-run after a `vcpkg.json` change |
-| inner loop | `heavy cmake --build --preset debug && ctest --preset debug -R <name> -LE "slow\|e2e"` | seconds; ccache + mold |
+| setup | `bin/setup`, then `bin/doctor` | toolchain and bun check, vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`, `bun install`. Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
+| inner loop | `bin/test --changed` or `bin/test -R <name>` | the touched modules only; a ccache shared by every worktree, mold. One summary line; the logs are in `tmp/lol/test/last/` |
 | run | `bin/dev <args>` | debug build + run: `bin/dev -v`, `bin/dev -p "…"` |
-| gate | `heavy bin/check` | format, clang-tidy, ASan+UBSan+LSan `-Werror` build, all tests, TSan concurrency tests. CI runs exactly this |
+| scoped gate | `bin/check <paths>` | your files, the `.cpp` files including a header you touched, and the tests of every module those files belong to (a header in A included from B runs A's and B's); every fast test for a `prompts/` or `skills/` path; the `scripts` stage for `bin/` and `scripts/`. 79 = pass |
+| gate | `bin/check` | public tree, format, scripts, ASan+UBSan+LSan `-Werror` build and every test, clang-tidy, TSan concurrency tests. CI runs exactly this, split in legs |
+| one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml` |
+| together | `bin/integrate <branches>` | when your PR depends on another open one: merges them on `origin/main` and builds after each merge |
+| before the PR | `bin/revert-guard` | your branch, merged onto origin/main, must not delete lines main added since you forked (a stale checkout copied over a rebase); CI runs it too |
+| after the push | `bin/pr-wait <pr>`, then `bin/pr-resolve <pr>` | waits on GitHub events, not a poll; see below |
 
-## Exit codes of `bin/check`
+The build and test steps queue through `heavy` by themselves on a shared box (`heavy bin/check` is fine too: a nested call does not queue twice).
+
+**clang-format and clang-tidy are CI's major (19)**: `bin/check` uses `clang-tidy-19`/`clang-format-19` and refuses (75, with the apt line) rather than grade with another version, because 22 flags code 19 passes. **For the compiler, a local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI grades GCC 14 and Clang 19 with clang-tidy 19. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
+
+## Exit codes
 | Exit | Means |
 |---|---|
 | 0 | the change passes |
 | 75 | a tool or precondition is missing: the gate refused to grade. Blame the environment, not the change |
 | 79 | a scoped run (`bin/check <paths>`) passed everything it ran; CI grades the rest. A pass, not a red |
-| other | red: fix the cause |
+| other | red: the summary's error lines say what; the full log is in `tmp/lol/<script>/` |
+
+## Waiting for CI and the review: `bin/pr-wait`
+Never write `until gh pr checks …; sleep` loops: dozens of agents doing it burn the box. `bin/pr-wait <pr> [--timeout 30m]` sleeps on `gh event listen` (check suites, reviews, pushes, close), re-reads the PR on each event, and prints one summary in the vocabulary of lol's own `pr_status` tool (docs/idea/15-contracts.md § 3b):
+
+| Verdict | Exit | Do |
+|---|---|---|
+| green | 0 | every check passed (the required ones on this head), developerz.ai reviewed this head with no critical or major finding, no unresolved thread: merge with the printed `gh pr merge … --match-head-commit <sha>` |
+| failing | 1 | fix from the error lines it prints (each failed job's, deduped), push, wait again |
+| infra | 1 | the failed jobs never ran: re-run them (`gh run rerun --failed`), nothing to fix |
+| threads | 1 | findings or unresolved review threads: fix each valid finding, write every answer (fixed, or why not) into a JSON file and post them all with `bin/pr-reply <pr> --file replies.json` (batched; one REST call per reply trips GitHub's secondary rate limit), push |
+| unmergeable | 1 | conflicts (rebase onto `origin/main`) or the PR is closed |
+| stalled | 1 | no check registered for 15 minutes, or pending for 2 hours: look at the Actions tab |
+| pending | 2 | still running at the timeout: call it again |
+
+`bin/pr-wait` and `bin/pr-resolve` are bootstrap helpers: once lol v0.1.0 ships, this repo's PR loop uses lol's own forge tools and they go.
 
 ## Several agents in one checkout or box
-Each agent runs the inner loop on its own paths. `bin/check` is the whole-repo gate: run it once at the end, under `heavy`, by whoever owns the branch. Never use a check that diffs the working tree to decide what to run: it would grade the other agents' half-written files.
+Each agent runs the inner loop on its own paths. `bin/check` is the whole-repo gate: run it once at the end by whoever owns the branch. Never use a check that diffs the working tree to decide what to run: it would grade the other agents' half-written files.
 
 ## Rules
 1. Write the failing test first; a green that never went red proves nothing.
-2. Run the gate once, with its output saved to `tmp/lol/gate.log`. Grep the log rather than re-running to filter.
+2. Run the gate once; its logs stay in `tmp/lol/check/last/`. Read the log rather than re-running to filter.
 3. Red → fix the root cause. Never loosen a warning, a tidy check or a test.
 4. Exercise the real path too: `bin/dev` with a real input and the recorded-provider fixtures. Report what you saw.
 5. Stop everything you started. `git status` is clean apart from your change.

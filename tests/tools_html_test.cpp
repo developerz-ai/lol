@@ -1,0 +1,178 @@
+#include "lol/tools/web/html.hpp"
+
+#include "support/tools_web_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+using namespace lol::tools::web;
+
+TEST_CASE("malformed HTML never crashes and keeps its text", "[tools][web][html]") {
+    CHECK(extract("", "https://a.example/", false).markdown.empty());
+    CHECK(extract("<p>unclosed <b>bold <i>both", "https://a.example/", false).markdown ==
+          "unclosed **bold *both***");
+    CHECK(extract("a < b and <3 hearts", "https://a.example/", false).markdown ==
+          "a < b and <3 hearts");
+    CHECK(extract("<div attr='x' other=\"y\" bare>text</span></div>", "https://a.example/", false)
+              .markdown == "text");
+    std::string deep;
+    for (int i = 0; i < 5000; ++i) {
+        deep += "<div>";
+    }
+    deep += "bottom";
+    CHECK(extract(deep, "https://a.example/", false).markdown == "bottom");
+}
+
+TEST_CASE("entities decode, unknown ones stay literal", "[tools][web][html]") {
+    CHECK(decode_entities("a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x41;&#66;") ==
+          "a & b <c> \"d\" 'e' AB");
+    CHECK(decode_entities("&mdash;&nbsp;&hellip;") == "— …");
+    CHECK(decode_entities("&nosuch; & alone &#xZZ;") == "&nosuch; & alone &#xZZ;");
+    CHECK(decode_entities("&#0;") == "\xEF\xBF\xBD");
+}
+
+TEST_CASE("a hidden article never beats a visible main", "[tools][web][html]") {
+    const auto page = extract("<body><div hidden><article><p>hidden text that must not show up "
+                              "anywhere</p></article></div><main><p>the visible main text of "
+                              "this page</p></main></body>",
+                              "https://a.example/");
+    CHECK(page.markdown == "the visible main text of this page");
+}
+
+TEST_CASE("one very wide row cuts the table instead of padding every row", "[tools][web][html]") {
+    std::string html = "<table><tr>";
+    for (int i = 0; i < 1000; ++i) {
+        html += "<td>c</td>";
+    }
+    html += "</tr>";
+    for (int i = 0; i < 1000; ++i) {
+        html += "<tr><td>r</td></tr>";
+    }
+    html += "</table>";
+    const auto md = extract(html, "https://a.example/", false).markdown;
+    CHECK(md.ends_with("[table cut at 64 columns]"));
+    CHECK(md.size() < 1001UZ * 64 * 5); // 64 columns of " x |" per row, not 1000
+}
+
+TEST_CASE("bare ampersands decode in one pass and keep their text", "[tools][web][html]") {
+    std::string text;
+    for (int i = 0; i < 20000; ++i) {
+        text += "a & b ";
+    }
+    CHECK(decode_entities(text) == text);
+    CHECK(decode_entities("&amp;" + std::string(40, 'x') + ";") ==
+          "&" + std::string(40, 'x') + ";");
+}
+
+TEST_CASE("relative URLs resolve against the base", "[tools][web][html]") {
+    CHECK(resolve_url("https://a.example/x/y", "z") == "https://a.example/x/z");
+    CHECK(resolve_url("https://a.example/x/y", "/root") == "https://a.example/root");
+    CHECK(resolve_url("https://a.example/x/y", "//cdn.example/p") == "https://cdn.example/p");
+    CHECK(resolve_url("https://a.example/x/y", "http://b.example/") == "http://b.example/");
+    CHECK(resolve_url("https://a.example/x/y", "../up?q=1") == "https://a.example/up?q=1");
+    CHECK_FALSE(resolve_url("not a url", "rel"));
+}
+
+TEST_CASE("the article is extracted and page chrome dropped", "[tools][web][html]") {
+    const auto page =
+        extract(lol::test::web_fixture("article.html"), "https://blog.example/posts/ring");
+    CHECK(page.title == "Ring buffers in practice — Example Blog");
+    CHECK(page.markdown == lol::test::web_fixture("article.md"));
+    CHECK(page.markdown.find("cookies") == std::string::npos);
+    CHECK(page.markdown.find("Archive") == std::string::npos);
+    CHECK(page.markdown.find("Share") == std::string::npos);
+    CHECK(page.markdown.find("window.track") == std::string::npos);
+}
+
+TEST_CASE("without an article the densest text block wins", "[tools][web][html]") {
+    const auto page = extract(lol::test::web_fixture("densest.html"), "https://a.example/");
+    CHECK(page.markdown.starts_with("This is the first paragraph"));
+    CHECK(page.markdown.find("[A](") == std::string::npos);
+    const auto whole = extract(lol::test::web_fixture("densest.html"), "https://a.example/", false);
+    CHECK(whole.markdown.find("[A](https://a.example/a)") != std::string::npos);
+}
+
+TEST_CASE("titles fall back to og:title, then the first h1", "[tools][web][html]") {
+    CHECK(extract("<meta property=\"og:title\" content=\" OG  title \"><h1>H</h1>", "https://a/")
+              .title == "OG title");
+    CHECK(extract("<h1>The <b>h1</b></h1>", "https://a/").title == "The h1");
+}
+
+TEST_CASE("markdown covers headings, lists, code, quotes, tables and links", "[tools][web][html]") {
+    const auto md = [](std::string_view html) {
+        return extract(html, "https://a.example/d/", false).markdown;
+    };
+    CHECK(md("<h3>Three</h3><p>x</p>") == "### Three\n\nx");
+    CHECK(md("<ul><li>a<li>b</ul>") == "- a\n- b");
+    CHECK(md("<ol><li>one</li><li>two<ol><li>inner</li></ol></li></ol>") ==
+          "1. one\n2. two\n   1. inner");
+    CHECK(md("<pre class=\"lang-py\">x = 1\n\n  y</pre>") == "```py\nx = 1\n\n  y\n```");
+    CHECK(md("<blockquote>q<p>r</p></blockquote>") == "> q\n>\n> r");
+    CHECK(md("<table><tr><td>a</td><td>b|c</td></tr><tr><td>1</td></tr></table>") ==
+          "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+    CHECK(md("<p><a href=\"x\">rel</a> <a href=\"#top\">anchor</a> <a "
+             "href=\"javascript:void(0)\">js</a></p>") == "[rel](https://a.example/d/x) anchor js");
+    CHECK(md("<p>a<br>b</p><hr><p>c</p>") == "a\nb\n\n---\n\nc");
+    CHECK(md("<base href=\"https://cdn.example/\"><a href=\"f\">f</a>") ==
+          "[f](https://cdn.example/f)");
+    CHECK(md("<dl><dt>term</dt><dd>def</dd></dl>") == "**term**\ndef");
+    CHECK(md("<p hidden>no</p><p style=\"display: none\">no</p><p>yes</p>") == "yes");
+    // a code delimiter outlasts the backticks inside; a sample keeps its blank lines
+    CHECK(md("<p><code>a`b</code></p>") == "``a`b``");
+    CHECK(md("<pre>```\nx\n```</pre>") == "````\n```\nx\n```\n````");
+    CHECK(md("<pre>s = \"\"\"a\n\n\n\nb\"\"\"</pre>") == "```\ns = \"\"\"a\n\n\n\nb\"\"\"\n```");
+    // colspan keeps the cells after it under their own headers
+    CHECK(md("<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td colspan=2>Group</td>"
+             "<td>9</td></tr></table>") == "| A | B | C |\n| --- | --- | --- |\n| Group |  | 9 |");
+}
+
+TEST_CASE("a row of wide colspans stops at the column budget", "[tools][web][html]") {
+    std::string row;
+    for (int i = 0; i < 20'000; ++i) {
+        row += "<td colspan=64>c</td>";
+    }
+    const auto out =
+        extract("<table><tr>" + row + "</tr></table>", "https://a.example/", false).markdown;
+    CHECK(out.find("[table cut at") != std::string::npos);
+    CHECK(out.size() < 4096); // one row of the budget, not 20,000 cells of 64 columns
+}
+
+TEST_CASE("an article's own header is content; the site header is chrome", "[tools][web][html]") {
+    const auto page = extract("<body><header><p>Site banner menu</p></header><article><header>"
+                              "<h1>The headline</h1><p>The opening paragraph of the story.</p>"
+                              "</header><p>The body of the story continues here.</p></article>"
+                              "</body>",
+                              "https://a.example/");
+    CHECK(page.markdown.find("The headline") != std::string::npos);
+    CHECK(page.markdown.find("The opening paragraph") != std::string::npos);
+    CHECK(page.markdown.find("Site banner") == std::string::npos);
+}
+
+TEST_CASE("a script's raw text ends only at its own end tag", "[tools][web][html]") {
+    const auto md = extract("<script>var s = \"</scripture> more code();\";</script><p>visible</p>",
+                            "https://a.example/",
+                            false)
+                        .markdown;
+    CHECK(md == "visible");
+}
+
+TEST_CASE("meta refresh targets are found", "[tools][web][html]") {
+    CHECK(meta_refresh("<meta http-equiv=\"Refresh\" content=\"0; URL='/next?a=1'\">") ==
+          "/next?a=1");
+    CHECK(meta_refresh("<meta http-equiv=refresh content=\"5;url=https://b.example/\">") ==
+          "https://b.example/");
+    CHECK_FALSE(meta_refresh("<meta http-equiv=\"refresh\" content=\"30\">"));
+    // a target without `url=` whose path holds "url" is kept whole
+    CHECK(meta_refresh("<meta http-equiv=\"refresh\" content=\"0; /url-guide\">") == "/url-guide");
+    CHECK_FALSE(meta_refresh("<p>no meta</p>"));
+}
+
+TEST_CASE("the DOM exposes classes and attributes for the search parsers", "[tools][web][html]") {
+    const auto doc =
+        parse_html("<a class=\"x result__a y\" href='h'>T</a><script>if (a<b) {}</script>");
+    const auto links = find_all(*doc, "a");
+    REQUIRE(links.size() == 1);
+    CHECK(links[0]->has_class("result__a"));
+    CHECK_FALSE(links[0]->has_class("result"));
+    CHECK(links[0]->attr("href") == "h");
+    CHECK(text_of(*doc) == "T");
+}

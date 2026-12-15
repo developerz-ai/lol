@@ -1,0 +1,503 @@
+#include "lol/tools/builtin.hpp"
+#include "lol/tools/process.hpp"
+#include "lol/tools/tasks.hpp"
+
+#include "support/tools_fakes.hpp"
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <charconv>
+#include <cstdint>
+#include <format>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace lol::tools;
+namespace asio = boost::asio;
+using std::chrono::milliseconds;
+
+namespace {
+
+boost::json::object cmd(std::string c) {
+    return boost::json::object{{"command", std::move(c)}};
+}
+
+// Pids a command printed as "pid=<n>" lines.
+std::vector<pid_t> pids_in(std::string_view text) {
+    std::vector<pid_t> out;
+    for (std::size_t at = text.find("pid="); at != std::string_view::npos;
+         at = text.find("pid=", at + 4)) {
+        pid_t p = 0;
+        std::from_chars(text.data() + at + 4, text.data() + text.size(), p);
+        out.push_back(p);
+    }
+    return out;
+}
+
+bool alive(pid_t pid) {
+    // a zombie still answers kill(0): count it as dead only once /proc says it is not running
+    std::ifstream f(std::format("/proc/{}/stat", pid));
+    std::string line;
+    if (!std::getline(f, line)) {
+        return false;
+    }
+    const auto close = line.rfind(')');
+    return close != std::string::npos && line.at(close + 2) != 'Z';
+}
+
+bool all_dead(const std::vector<pid_t>& pids) {
+    for (int i = 0; i < 200; ++i) {
+        if (std::ranges::none_of(pids, alive)) {
+            return true;
+        }
+        std::this_thread::sleep_for(milliseconds(10));
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("bash refuses an empty command", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto r = h.call(bash_tool(), cmd("  "));
+    CHECK(r.is_error);
+}
+
+TEST_CASE("bash reports exit code, duration and output", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto r = h.call(bash_tool(), cmd("echo hi; exit 3"));
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("exit=3 ("));
+    CHECK(r.content.find(" ms)\nhi") != std::string::npos);
+    auto okr = h.call(bash_tool(), cmd("echo fine"));
+    CHECK_FALSE(okr.is_error);
+}
+
+TEST_CASE("bash reports its process group on spawn, then the same token once it is gone",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    std::vector<std::pair<pid_t, std::string>> spawned;
+    std::vector<std::uint64_t> exited;
+    h.services.on_spawn = [&](pid_t pgid, std::string_view command) {
+        spawned.emplace_back(pgid, std::string(command));
+        return std::uint64_t{41} + spawned.size();
+    };
+    h.services.on_exit = [&](std::uint64_t token) { exited.push_back(token); };
+    // field 5 of /proc/<pid>/stat is the process group
+    auto r = h.call(bash_tool(), cmd("echo pid=$(cut -d' ' -f5 /proc/$$/stat)"));
+    INFO(r.content);
+    REQUIRE_FALSE(r.is_error);
+    REQUIRE(spawned.size() == 1);
+    CHECK(spawned.front().second == "bash"); // the executable only: arguments may hold secrets
+    const auto pgids = pids_in(r.content);
+    REQUIRE(pgids.size() == 1);
+    CHECK(pgids.front() == spawned.front().first);
+    h.io.run_for(milliseconds(50));
+    REQUIRE(exited.size() == 1);
+    CHECK(exited.front() == 42);
+}
+
+TEST_CASE("a prompting command fails fast because stdin is /dev/null", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto r = h.call(bash_tool(), cmd("read -r answer && echo got || echo no-input"));
+    CHECK(r.content.find("no-input") != std::string::npos);
+}
+
+TEST_CASE("children get the non-interactive env and lol's ids, not provider keys",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    h.services.secret_env = {"LOL_TEST_PROVIDER_KEY"};
+    const lol::test::ScopedEnv vars{{"LOL_TEST_PROVIDER_KEY", "secret-value"},
+                                    {"ANTHROPIC_API_KEY", "sk-ant-not-real"}};
+    auto r = h.call(bash_tool(),
+                    cmd("echo ci=$CI prompt=$GIT_TERMINAL_PROMPT key=${ANTHROPIC_API_KEY:-none} "
+                        "mine=${LOL_TEST_PROVIDER_KEY:-none} call=$LOL_TOOL_CALL_ID"));
+    CHECK(r.content.find("ci=1 prompt=0 key=none mine=none call=call_") != std::string::npos);
+}
+
+TEST_CASE("cd persists across calls", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    std::filesystem::create_directories(h.dir / "sub");
+    (void)h.call(bash_tool(), cmd("cd sub"));
+    CHECK(h.cwd == h.dir / "sub");
+    auto r = h.call(bash_tool(), cmd("pwd"));
+    CHECK(r.content.find((h.dir / "sub").string()) != std::string::npos);
+}
+
+TEST_CASE("silence kills the command and its grandchildren", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto args = cmd("sleep 30 & echo pid=$!; sh -c 'echo pid=$$; sleep 30'");
+    args["silence_ms"] = 300;
+    const auto start = std::chrono::steady_clock::now();
+    auto r = h.call(bash_tool(), args);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
+    CHECK(r.is_error);
+    CHECK(r.content.find("[killed by lol: silence") != std::string::npos);
+    const auto pids = pids_in(r.content);
+    REQUIRE(pids.size() == 2);
+    CHECK(all_dead(pids));
+    CHECK(zombie_children().empty());
+}
+
+TEST_CASE("a command printing the same line forever counts as silent", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    // A script file: the poll guard refuses a sleep loop typed on the command line.
+    put(h.dir, "same.sh", "while true; do echo waiting; sleep 0.02; done\n");
+    auto args = cmd("bash same.sh");
+    args["silence_ms"] = 300;
+    auto r = h.call(bash_tool(), args);
+    INFO(r.content);
+    CHECK(r.content.find("silence") != std::string::npos);
+}
+
+TEST_CASE("steady new output is never killed by silence", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    // Gaps of 50 ms against a 2 s silence: a loaded CI box must not turn this into a kill.
+    put(h.dir, "steady.sh", "for i in $(seq 1 12); do echo step $i; sleep 0.05; done\n");
+    auto args = cmd("bash steady.sh");
+    args["silence_ms"] = 2000;
+    auto r = h.call(bash_tool(), args);
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.find("step 12") != std::string::npos);
+}
+
+TEST_CASE("output is truncated to the tail with the full log saved", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto r = h.call(bash_tool(), cmd("seq 1 5000"));
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.find("lines elided") != std::string::npos);
+    CHECK(r.content.find("\n5000\nfull output: ") != std::string::npos);
+    const auto log_at = r.content.rfind("full output: ");
+    const auto log = std::filesystem::path(r.content.substr(log_at + 13));
+    CHECK(log.string().starts_with((h.dir / "tmp" / "lol" / "bash").string()));
+    auto full = read_file(log);
+    REQUIRE(full);
+    CHECK(full->ends_with("4999\n5000\n"));
+}
+
+TEST_CASE("leftover processes in the command's group are stopped when it exits", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto r = h.call(bash_tool(), cmd("sleep 30 & echo pid=$!"));
+    CHECK(r.content.find("background:true") != std::string::npos);
+    CHECK(all_dead(pids_in(r.content)));
+}
+
+TEST_CASE("cancelling a foreground call leaves no process of it alive",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    pid_t pgid = 0;
+    h.services.on_spawn = [&](pid_t g, std::string_view) {
+        pgid = g;
+        return std::uint64_t{1};
+    };
+    const auto tool = bash_tool();
+    auto ctx = h.ctx();
+    auto args = cmd("echo pid=$$; sleep 30 & echo pid=$!; sleep 30");
+    asio::cancellation_signal cancel;
+    bool done = false;
+    asio::co_spawn(h.io,
+                   tool.run(args, ctx),
+                   asio::bind_cancellation_slot(
+                       cancel.slot(), [&](std::exception_ptr, ToolResult) { done = true; }));
+    // the leader and both sleeps are running before the cancel, so the check below is not vacuous
+    REQUIRE(lol::test::run_until(
+        h.io, [&] { return pgid != 0 && group_members(pgid).size() >= 3; }, milliseconds(5000)));
+    cancel.emit(asio::cancellation_type::terminal);
+    REQUIRE(lol::test::run_until(h.io, [&] { return done; }));
+    // The kill ladder runs on the io_context after the cancelled call returns: run it (no other
+    // action) and every process of the call must be gone and reaped within the grace.
+    const auto leftovers = [&] {
+        std::vector<pid_t> out;
+        for (const auto& e : std::filesystem::directory_iterator("/proc")) {
+            std::ifstream env(e.path() / "environ");
+            std::string all((std::istreambuf_iterator<char>(env)), {});
+            if (all.find("LOL_TOOL_CALL_ID=" + ctx.call_id + std::string(1, '\0')) !=
+                std::string::npos) {
+                pid_t p = 0;
+                const auto name = e.path().filename().string();
+                std::from_chars(name.data(), name.data() + name.size(), p);
+                if (alive(p)) {
+                    out.push_back(p);
+                }
+            }
+        }
+        return out;
+    };
+    lol::test::run_until(
+        h.io, [&] { return leftovers().empty() && zombie_children().empty(); }, milliseconds(5000));
+    CHECK(leftovers().empty());
+    CHECK(group_members(pgid).empty());
+    CHECK(zombie_children().empty());
+}
+
+TEST_CASE("background returns a task id and a reminder wakes the agent on exit",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(100);
+    int wakes = 0;
+    h.agent.reminders->on_push([&] { ++wakes; });
+    auto args = cmd("sleep 0.4; echo finished-ok");
+    args["background"] = true;
+    args["description"] = "short job";
+    auto r = h.call(bash_tool(), args);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.starts_with("task bg_1 started"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return wakes > 0; }));
+    const auto notes = h.agent.reminders->drain();
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("task bg_1 (short job) exited=0") != std::string::npos);
+    CHECK(notes[0].find("finished-ok") != std::string::npos);
+}
+
+TEST_CASE("a background command that dies at once returns its exit, not a task", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto args = cmd("echo bad flag; exit 2");
+    args["background"] = true;
+    auto r = h.call(bash_tool(), args);
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("exit=2"));
+    CHECK(h.tasks.list().empty());
+}
+
+TEST_CASE("a foreground command past the window moves to the background, not killed",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.foreground_window = milliseconds(200);
+    auto r = h.call(bash_tool(), cmd("echo started; sleep 0.6; echo late"));
+    CHECK(r.content.find("moved to the background as bg_1") != std::string::npos);
+    CHECK(r.content.find("started") != std::string::npos);
+    REQUIRE(h.tasks.running() == 1);
+    REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+    const auto notes = h.agent.reminders->drain();
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("late") != std::string::npos);
+}
+
+TEST_CASE("a job moved to the background names a log only when it has one",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.foreground_window = milliseconds(200);
+    h.services.bash.fast_fail_window = milliseconds(200);
+    const auto note_of = [&h](boost::json::object args) {
+        const auto r = h.call(bash_tool(), std::move(args));
+        REQUIRE_FALSE(r.is_error);
+        REQUIRE(h.tasks.running() == 1);
+        REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+        const auto notes = h.agent.reminders->drain();
+        REQUIRE(notes.size() == 1);
+        return std::pair{r.content, notes[0]};
+    };
+    SECTION("text: the log holds what came before the move too") {
+        const auto note = note_of(cmd("echo early; sleep 0.6; echo late")).second;
+        const auto at = note.find("full output: ");
+        REQUIRE(at != std::string::npos);
+        const auto log = read_file(note.substr(at + std::string_view("full output: ").size()));
+        REQUIRE(log);
+        CHECK(*log == "early\nlate\n");
+    }
+    SECTION("binary: no log is named") {
+        const auto note = note_of(cmd("printf 'a\\0b'; sleep 0.6")).second;
+        CHECK(note.contains("no log: the output is binary"));
+        CHECK_FALSE(note.contains(".log"));
+    }
+    SECTION("binary, started in the background") {
+        auto args = cmd("printf 'a\\0b'; sleep 0.6");
+        args["background"] = true;
+        const auto [reply, note] = note_of(std::move(args));
+        CHECK(reply.contains("no log: the output is binary"));
+        CHECK(note.contains("no log: the output is binary"));
+    }
+}
+
+TEST_CASE("session exit kills every background task", "[tools][bash][concurrency]") {
+    std::vector<pid_t> pids;
+    {
+        lol::test::ToolHarness h;
+        h.services.bash.fast_fail_window = milliseconds(50);
+        auto args = cmd("echo pid=$$; sleep 30");
+        args["background"] = true;
+        auto r = h.call(bash_tool(), args);
+        REQUIRE(r.content.starts_with("task bg_1"));
+        lol::test::run_until(h.io, [] { return false; }, milliseconds(100));
+        const auto list = h.tasks.list();
+        REQUIRE(list.size() == 1);
+        pids.push_back(list[0].pgid);
+    }
+    CHECK(all_dead(pids));
+    CHECK(zombie_children().empty());
+}
+
+TEST_CASE("session exit while the executor is busy takes the group down by signals alone",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(50);
+    auto args = cmd("sleep 30 & sleep 30; wait");
+    args["background"] = true;
+    REQUIRE(h.call(bash_tool(), args).content.starts_with("task bg_1"));
+    lol::test::run_until(h.io, [] { return false; }, milliseconds(100));
+    const auto list = h.tasks.list();
+    REQUIRE(list.size() == 1);
+    const pid_t pgid = list[0].pgid;
+    REQUIRE_FALSE(group_members(pgid).empty());
+    // the only executor thread is busy past kClaimWait while the job's supervisor is live on it
+    asio::post(h.io, [] { std::this_thread::sleep_for(milliseconds(300)); });
+    std::thread runner([&h] { h.io.run_for(milliseconds(1500)); });
+    h.tasks.kill_all();
+    CHECK(group_members(pgid).empty());
+    runner.join();
+    CHECK(lol::test::run_until(h.io, [] { return zombie_children().empty(); }, milliseconds(3000)));
+}
+
+TEST_CASE("cd then exit still carries the cwd to the next call", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    std::filesystem::create_directories(h.dir / "sub");
+    const auto r = h.call(bash_tool(), cmd("cd sub; exit 0"));
+    CHECK_FALSE(r.is_error);
+    CHECK(h.cwd == h.dir / "sub");
+    CHECK(h.call(bash_tool(), cmd("cd ..; exit 4")).content.starts_with("exit=4"));
+    CHECK(h.cwd == h.dir.path());
+}
+
+TEST_CASE("a commit with anything else in its call is refused with the calls to run instead",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && echo hi > a.txt")).is_error);
+    const auto r = h.call(bash_tool(), cmd("git add a.txt && git commit -m 'first one'"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("must run alone") != std::string::npos);
+    CHECK(r.content.find("\n  1. git add a.txt\n") != std::string::npos);
+    CHECK(r.content.find("\n  2. git commit -m 'first one'") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error); // nothing ran
+}
+
+TEST_CASE("a tracked file changed in the same call as `git commit -a` is never committed",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo safe > c.txt && git add c.txt")).is_error);
+    const auto r = h.call(bash_tool(),
+                          cmd(std::string("echo 'K=sk-or-v1-") +
+                              "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > c.txt; git commit -qam x"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("must run alone") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("a commit after a `cd` to a missing directory is refused, not run where it is",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && printf 'A=1\\n' > .env && git add -f .env"))
+            .is_error);
+    const auto r = h.call(bash_tool(), cmd("cd missing; git commit -m update"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("is not a directory") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("`git commit --include` with a credential staged in another file is refused",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo safe > a.txt && echo b > b.txt && git add ."))
+            .is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
+    // the key is staged in a.txt, then gone from its working copy; b.txt is the named path
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd(std::string("echo 'K=sk-or-v1-") +
+                             "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > a.txt && git add a.txt && "
+                             "echo safe > a.txt && echo b2 > b.txt"))
+                      .is_error);
+    const auto r = h.call(bash_tool(), cmd("git " + id + " commit -q --include b.txt -m x"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("a.txt") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git show HEAD:a.txt")).content.find("sk-or") ==
+          std::string::npos); // nothing was committed
+}
+
+TEST_CASE("`git commit -a` refuses a credential still in the index; re-staging the fix clears it",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo safe > c.txt && git add c.txt")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd(std::string("echo 'K=sk-or-v1-") +
+                             "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > c.txt && git add c.txt && "
+                             "echo fixed > c.txt"))
+                      .is_error);
+    // the index and the working tree are both scanned: the staged key counts
+    CHECK(h.call(bash_tool(), cmd("git " + id + " commit -qam fix")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git add c.txt")).is_error);
+    const auto r = h.call(bash_tool(), cmd("git " + id + " commit -qam fix"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(h.call(bash_tool(), cmd("git show HEAD:c.txt")).content.find("fixed") !=
+          std::string::npos);
+}
+
+TEST_CASE("a staged .env on an unborn branch stops `git commit -am`", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && printf 'A=1\\n' > .env && git add -f .env"))
+            .is_error);
+    const auto r = h.call(bash_tool(), cmd("git commit -am init"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find(".env") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("the first commit of a SHA-256 repository is checked and runs", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd("git init -q --object-format=sha256 && git config user.name t && "
+                             "git config user.email t@t.test && echo one > a.txt && git add a.txt"))
+                      .is_error);
+    const auto r = h.call(bash_tool(), cmd("git commit -qam first"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK_FALSE(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("`git -C other commit` scans the other repository's index", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd("mkdir other && cd other && git init -q && printf 'A=1\\n' > .env && "
+                             "git add -f .env"))
+                      .is_error);
+    h.cwd = h.dir.path();
+    const auto r = h.call(bash_tool(), cmd("git -C other commit -m init"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find(".env") != std::string::npos);
+}
+
+TEST_CASE("the hygiene guards run before the command", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    auto r = h.call(bash_tool(), cmd("git stash"));
+    CHECK(r.is_error);
+    CHECK(r.content.find("stash") != std::string::npos);
+}
+
+TEST_CASE("heavy classification", "[tools][bash]") {
+    const std::vector<std::string> gates{"bin/check"};
+    CHECK(is_heavy("ctest --preset debug", {}));
+    CHECK(is_heavy("npm test", {}));
+    CHECK(is_heavy("cargo build --release", {}));
+    CHECK(is_heavy("heavy bin/check", gates));
+    CHECK_FALSE(is_heavy("ls -la", gates));
+    CHECK_FALSE(is_heavy("git status", {}));
+}

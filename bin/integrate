@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Merge branches or open PRs onto origin/main in a throwaway worktree, building after each merge.
+# The logic is scripts/integrate.ts; `bin/integrate -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/integrate: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/integrate.ts" "$@"

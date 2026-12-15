@@ -1,0 +1,527 @@
+#include "lol/tools/mcp/stdio.hpp"
+
+#include "lol/tools/process.hpp"
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <format>
+#include <map>
+#include <optional>
+#include <utility>
+
+namespace lol::tools::mcp {
+
+namespace asio = boost::asio;
+namespace json = boost::json;
+
+namespace {
+
+constexpr std::array<std::string_view, 17> kEnvFloor{
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+};
+
+constexpr std::size_t kStderrTail = 8UZ * 1024;
+constexpr std::size_t kLogLines = 20;
+constexpr std::size_t kLogLineBytes = 200;
+constexpr std::size_t kReadChunk = 64UZ * 1024;
+
+std::string last_lines(std::string_view text, std::size_t n) {
+    std::size_t pos = text.size();
+    while (pos > 0 && (text[pos - 1] == '\n' || text[pos - 1] == '\r')) {
+        --pos;
+    }
+    const auto end = pos;
+    for (std::size_t seen = 0; pos > 0; --pos) {
+        if (text[pos - 1] == '\n' && ++seen == n) {
+            break;
+        }
+    }
+    return std::string(text.substr(pos, end - pos));
+}
+
+// A configured value shorter than this is not redacted (it would hit common words).
+constexpr std::size_t kMinSecret = 4;
+constexpr std::string_view kRedacted = "[redacted]";
+
+class StdioTransport final : public Transport, public std::enable_shared_from_this<StdioTransport> {
+public:
+    StdioTransport(asio::any_io_executor ex,
+                   std::unique_ptr<Child> child,
+                   std::string name,
+                   StdioOptions options,
+                   std::vector<std::string> secrets)
+        : ex_(std::move(ex))
+        , child_(std::move(child))
+        , name_(std::move(name))
+        , options_(options)
+        , secrets_(std::move(secrets)) {
+        child_->set_grace(options_.kill_grace);
+    }
+
+    StdioTransport(const StdioTransport&) = delete;
+    StdioTransport& operator=(const StdioTransport&) = delete;
+    StdioTransport(StdioTransport&&) = delete;
+    StdioTransport& operator=(StdioTransport&&) = delete;
+    ~StdioTransport() override = default; // child_'s destructor runs the ladder if never closed
+
+    void begin() {
+        asio::co_spawn(ex_, read_loop(shared_from_this()), asio::detached);
+        asio::co_spawn(ex_, drain_stderr(shared_from_this()), asio::detached);
+    }
+
+    asio::awaitable<std::expected<json::value, RpcError>>
+    request(std::string method, json::value params, Clock::time_point deadline) override {
+        if (!alive_) {
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::transport, .message = diagnostics()});
+        }
+        if (Clock::now() >= deadline) {
+            co_return std::unexpected(RpcError{.kind = RpcError::Kind::timeout,
+                                               .message = std::format("{} got no answer", method)});
+        }
+        const auto id = next_id_++;
+        Pending p{.timer = asio::steady_timer(ex_, deadline), .result = std::nullopt};
+        pending_.emplace(id, &p);
+        enqueue(json::serialize(make_request(id, method, std::move(params))), id);
+        (void)co_await p.timer.async_wait(asio::as_tuple(asio::use_awaitable));
+        pending_.erase(id);
+        if (p.result) {
+            co_return std::move(*p.result);
+        }
+        const auto cs = co_await asio::this_coro::cancellation_state;
+        const bool cancelled = cs.cancelled() != asio::cancellation_type::none;
+        if (cancelled) {
+            // The cleanup below must run to the end: a cancelled state would throw at its first
+            // co_await and leave a server that stopped reading alive. Reported as cancelled after.
+            co_await asio::this_coro::reset_cancellation_state();
+        }
+        switch (withdraw(id)) {
+        case Withdrawn::unsent:
+            break; // the server never saw it: nothing to cancel, and it will never be sent
+        case Withdrawn::writing:
+            // stdin did not take one line within the whole request budget: the server stopped
+            // reading, and a half-written line cannot be taken back. Close it.
+            die(std::format("the server stopped reading its stdin ({} not delivered)", method));
+            (void)co_await child_->kill_tree(options_.kill_grace);
+            break;
+        case Withdrawn::sent:
+            // Let the server stop computing what nobody will read.
+            enqueue(json::serialize(make_notification(
+                "notifications/cancelled",
+                json::object{{"requestId", id}, {"reason", cancelled ? "cancelled" : "timeout"}})));
+            break;
+        }
+        if (cancelled) {
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::cancelled, .message = method});
+        }
+        co_return std::unexpected(RpcError{.kind = RpcError::Kind::timeout,
+                                           .message = std::format("{} got no answer", method)});
+    }
+
+    asio::awaitable<std::expected<void, RpcError>>
+    notify(std::string method, json::value params, Clock::time_point /*deadline*/) override {
+        // Queued, not awaited: the write loop owns delivery and dies on a write error.
+        if (!alive_) {
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::transport, .message = diagnostics()});
+        }
+        enqueue(json::serialize(make_notification(method, std::move(params))));
+        co_return std::expected<void, RpcError>{};
+    }
+
+    void on_notification(NotificationFn fn) override { on_notification_ = std::move(fn); }
+
+    asio::awaitable<void> close() override {
+        if (closed_) {
+            co_return;
+        }
+        closed_ = true;
+        // Dead for new requests at once: the writer would drop them on the closed pipe and they
+        // would wait out their whole deadline.
+        alive_ = false;
+        if (dead_reason_.empty()) {
+            dead_reason_ = "closed";
+        }
+        auto self = shared_from_this();
+        fail_all("closed");
+        boost::system::error_code
+            ignored; // closing our end: the server sees EOF, nothing to report
+        if (auto* in = child_->in()) {
+            in->close(ignored);
+        }
+        // Spec order: stdin closed → wait for a voluntary exit → the shared kill ladder.
+        co_await reap(self);
+        child_->out().close(ignored);
+        if (auto* err = child_->err()) {
+            err->close(ignored);
+        }
+    }
+
+    void kill_now() noexcept override {
+        closed_ = true;
+        alive_ = false;
+        fail_all("closed");
+        (void)child_->kill_tree_sync(options_.kill_grace);
+    }
+
+    bool alive() const override { return alive_; }
+
+    std::string diagnostics() const override {
+        std::string out = dead_reason_.empty() ? std::string("connection closed") : dead_reason_;
+        // Redacted before it is cut: a credential spanning the cut would leave a part behind.
+        if (const auto tail = last_lines(redact(stderr_tail_), 5); !tail.empty()) {
+            out += "; stderr: " + tail;
+        }
+        return redact(std::move(out)); // a server may print its configured credential
+    }
+
+    // Every configured env value (the server's credentials) replaced in text lol shows.
+    [[nodiscard]] std::string redact(std::string text) const {
+        for (const auto& secret : secrets_) {
+            for (auto at = text.find(secret); at != std::string::npos;
+                 at = text.find(secret, at + kRedacted.size())) {
+                text.replace(at, secret.size(), kRedacted);
+            }
+        }
+        return text;
+    }
+
+private:
+    struct Pending {
+        asio::steady_timer timer;
+        std::optional<std::expected<json::value, RpcError>> result;
+    };
+
+    struct Line {
+        std::string text;
+        std::int64_t request_id = 0; // 0: a notification or a reply
+    };
+
+    enum class Withdrawn : std::uint8_t { unsent, writing, sent };
+
+    // Takes an expired request back out of the outbox. The line being written lives in
+    // in_flight_, outside the outbox, so erasing a queued line never moves the buffer
+    // async_write is reading; every line still in the outbox has not reached the pipe yet.
+    Withdrawn withdraw(std::int64_t id) {
+        if (in_flight_ && in_flight_->request_id == id) {
+            return Withdrawn::writing;
+        }
+        const auto it = std::ranges::find(outbox_, id, &Line::request_id);
+        if (it == outbox_.end()) {
+            return Withdrawn::sent;
+        }
+        outbox_.erase(it);
+        return Withdrawn::unsent;
+    }
+
+    // Waits up to exit_wait for the server to exit by itself, then runs the kill ladder on what is
+    // left of its group. Bounded either way.
+    static asio::awaitable<void> reap(std::shared_ptr<StdioTransport> self) {
+        auto exited = std::make_shared<bool>(false);
+        auto timer = std::make_shared<asio::steady_timer>(self->ex_, self->options_.exit_wait);
+        asio::co_spawn(self->ex_, await_exit(self, exited, timer), asio::detached);
+        (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
+        if (!*exited || !group_members(self->child_->pid()).empty()) {
+            (void)co_await self->child_->kill_tree(self->options_.kill_grace);
+        }
+    }
+
+    void enqueue(std::string line, std::int64_t request_id = 0) {
+        line.push_back('\n');
+        outbox_.push_back(Line{.text = std::move(line), .request_id = request_id});
+        if (!writing_) {
+            writing_ = true;
+            asio::co_spawn(ex_, write_loop(shared_from_this()), asio::detached);
+        }
+    }
+
+    static asio::awaitable<void> await_exit(std::shared_ptr<StdioTransport> self,
+                                            std::shared_ptr<bool> exited,
+                                            std::shared_ptr<asio::steady_timer> timer) {
+        try {
+            (void)co_await self->child_->wait();
+        } catch (const boost::system::system_error&) {
+            co_return; // the io_context is going away; the Child destructor kills
+        }
+        *exited = true;
+        timer->cancel();
+    }
+
+    static asio::awaitable<void> write_loop(std::shared_ptr<StdioTransport> self) {
+        while (!self->outbox_.empty()) {
+            auto* in = self->child_->in();
+            if (in == nullptr || !in->is_open()) {
+                self->outbox_.clear();
+                break;
+            }
+            // Owned here until the write completes: the outbox may change under it meanwhile.
+            const auto& line = self->in_flight_.emplace(std::move(self->outbox_.front()));
+            self->outbox_.pop_front();
+            auto [ec, n] = co_await asio::async_write(
+                *in, asio::buffer(line.text), asio::as_tuple(asio::use_awaitable));
+            self->in_flight_.reset();
+            if (ec) {
+                self->die(std::format("write to the server failed: {}", ec.message()));
+                self->outbox_.clear();
+                break;
+            }
+        }
+        self->writing_ = false;
+    }
+
+    static asio::awaitable<void> read_loop(std::shared_ptr<StdioTransport> self) {
+        std::array<char, kReadChunk> buf{};
+        for (;;) {
+            auto [ec, n] = co_await self->child_->out().async_read_some(
+                asio::buffer(buf), asio::as_tuple(asio::use_awaitable));
+            if (n > 0) {
+                auto framed =
+                    self->framer_.feed(std::string_view(buf.data(), n),
+                                       [&self](std::string_view line) { self->handle_line(line); });
+                if (!framed) {
+                    self->die(framed.error());
+                    if (!self->closed_) {
+                        (void)co_await self->child_->kill_tree(self->options_.kill_grace);
+                    }
+                    co_return;
+                }
+            }
+            if (ec) {
+                break;
+            }
+        }
+        if (self->closed_) {
+            co_return;
+        }
+        self->die("the server closed its stdout");
+        // A server that closed stdout but keeps running is useless: bounded wait, then the ladder,
+        // so reconnects never pile up live servers.
+        co_await reap(self);
+        if (const auto code = self->child_->exit_code()) {
+            self->dead_reason_ = std::format("server exited ({})", *code);
+        }
+    }
+
+    static asio::awaitable<void> drain_stderr(std::shared_ptr<StdioTransport> self) {
+        std::array<char, 4096> buf{};
+        auto* err = self->child_->err();
+        if (err == nullptr) {
+            co_return;
+        }
+        for (;;) {
+            auto [ec, n] = co_await err->async_read_some(asio::buffer(buf),
+                                                         asio::as_tuple(asio::use_awaitable));
+            self->stderr_tail_.append(buf.data(), n);
+            if (self->stderr_tail_.size() > 2 * kStderrTail) {
+                self->stderr_tail_.erase(0, self->stderr_tail_.size() - kStderrTail);
+            }
+            if (ec) {
+                co_return;
+            }
+        }
+    }
+
+    void handle_line(std::string_view line) {
+        if (line.find_first_not_of(" \t\r") == std::string_view::npos) {
+            return;
+        }
+        boost::system::error_code ec;
+        const auto v = json::parse(line, ec);
+        std::optional<Incoming> in;
+        if (!ec) {
+            in = classify(v);
+        }
+        if (!in) {
+            // Servers print banners and logs to stdout; skipping beats killing a working server.
+            log_.emplace_back(line.substr(0, kLogLineBytes));
+            if (log_.size() > kLogLines) {
+                log_.pop_front();
+            }
+            return;
+        }
+        switch (in->kind) {
+        case Incoming::Kind::response: {
+            const auto id = id_of(in->id);
+            if (!id) {
+                return;
+            }
+            const auto it = pending_.find(*id);
+            if (it == pending_.end()) {
+                return; // late answer to a request that timed out
+            }
+            if (in->error) {
+                auto error = *in->error;
+                error.message = redact(std::move(error.message));
+                it->second->result = std::unexpected(std::move(error));
+            } else {
+                it->second->result = std::move(in->result);
+            }
+            it->second->timer.cancel();
+            return;
+        }
+        case Incoming::Kind::notification:
+            if (on_notification_) {
+                on_notification_(in->method, in->params);
+            }
+            return;
+        case Incoming::Kind::request:
+            if (in->method == "ping") {
+                enqueue(json::serialize(make_result(in->id, json::object{})));
+            } else {
+                enqueue(json::serialize(make_error(in->id, -32601, "method not supported by lol")));
+            }
+            return;
+        }
+    }
+
+    void die(std::string reason) {
+        if (!alive_) {
+            return;
+        }
+        alive_ = false;
+        dead_reason_ = std::move(reason);
+        fail_all(dead_reason_);
+    }
+
+    void fail_all(const std::string& why) {
+        for (auto& [id, p] : pending_) {
+            if (!p->result) {
+                p->result =
+                    std::unexpected(RpcError{.kind = RpcError::Kind::transport, .message = why});
+            }
+            p->timer.cancel();
+        }
+    }
+
+    asio::any_io_executor ex_;
+    std::unique_ptr<Child> child_;
+    std::string name_;
+    StdioOptions options_;
+    std::vector<std::string> secrets_; // longest first
+    LineFramer framer_;
+    std::map<std::int64_t, Pending*> pending_;
+    std::int64_t next_id_ = 1;
+    std::deque<Line> outbox_;
+    std::optional<Line> in_flight_; // the line async_write is reading now
+    bool writing_ = false;
+    bool alive_ = true;
+    bool closed_ = false;
+    std::string dead_reason_;
+    std::string stderr_tail_;
+    std::deque<std::string> log_;
+    NotificationFn on_notification_;
+};
+
+// What start_stdio hands out. The readers hold the transport itself; dropping the last handle
+// kills the server (bounded, blocking, the destructor path), which ends both readers, which frees
+// the transport. Without it an idle server would outlive every owner.
+class StdioHandle final : public Transport {
+public:
+    explicit StdioHandle(std::shared_ptr<StdioTransport> inner) : inner_(std::move(inner)) {}
+
+    StdioHandle(const StdioHandle&) = delete;
+    StdioHandle& operator=(const StdioHandle&) = delete;
+    StdioHandle(StdioHandle&&) = delete;
+    StdioHandle& operator=(StdioHandle&&) = delete;
+
+    ~StdioHandle() override { inner_->kill_now(); }
+
+    asio::awaitable<std::expected<json::value, RpcError>>
+    request(std::string method, json::value params, Clock::time_point deadline) override {
+        co_return co_await inner_->request(std::move(method), std::move(params), deadline);
+    }
+
+    asio::awaitable<std::expected<void, RpcError>>
+    notify(std::string method, json::value params, Clock::time_point deadline) override {
+        co_return co_await inner_->notify(std::move(method), std::move(params), deadline);
+    }
+
+    void on_notification(NotificationFn fn) override { inner_->on_notification(std::move(fn)); }
+
+    asio::awaitable<void> close() override { co_await inner_->close(); }
+
+    void kill_now() noexcept override { inner_->kill_now(); }
+
+    bool alive() const override { return inner_->alive(); }
+
+    std::string diagnostics() const override { return inner_->diagnostics(); }
+
+private:
+    std::shared_ptr<StdioTransport> inner_;
+};
+
+} // namespace
+
+std::vector<std::string> server_environment(const ServerConfig& c, const EnvLookup& env) {
+    std::vector<std::string> out;
+    for (const auto name : kEnvFloor) {
+        if (const auto v = env(name)) {
+            out.push_back(std::format("{}={}", name, *v));
+        }
+    }
+    for (const auto& [k, v] : c.env) {
+        std::erase_if(out, [&k](const std::string& kv) { return kv.starts_with(k + "="); });
+        out.push_back(std::format("{}={}", k, v));
+    }
+    return out;
+}
+
+std::expected<std::shared_ptr<Transport>, std::string>
+start_stdio(const asio::any_io_executor& executor,
+            const ServerConfig& config,
+            const std::filesystem::path& cwd,
+            StdioOptions options) {
+    SpawnSpec spec;
+    spec.argv.push_back(config.command);
+    spec.argv.insert(spec.argv.end(), config.args.begin(), config.args.end());
+    spec.cwd = cwd;
+    spec.env = server_environment(config, process_env());
+    spec.stdin_pipe = true;
+    spec.separate_stderr = true;
+    spec.hooks = options.hooks;
+    auto child = Child::spawn(executor, spec);
+    if (!child) {
+        return std::unexpected(child.error());
+    }
+    std::vector<std::string> secrets;
+    for (const auto& [k, v] : config.env) {
+        if (v.size() >= kMinSecret) {
+            secrets.push_back(v);
+        }
+    }
+    std::ranges::sort(secrets, [](const auto& a, const auto& b) { return a.size() > b.size(); });
+    auto t = std::make_shared<StdioTransport>(
+        executor, std::move(*child), config.name, options, std::move(secrets));
+    t->begin();
+    return std::shared_ptr<Transport>(std::make_shared<StdioHandle>(std::move(t)));
+}
+
+} // namespace lol::tools::mcp

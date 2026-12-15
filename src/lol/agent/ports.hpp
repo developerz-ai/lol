@@ -1,0 +1,115 @@
+#pragma once
+
+#include "lol/provider/error.hpp"
+#include "lol/provider/events.hpp"
+#include "lol/provider/message.hpp"
+#include "lol/provider/request.hpp"
+
+#include <boost/asio/awaitable.hpp>
+
+#include <expected>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// The seams the agent layer talks through. Production adapts slice 06's tool registry and
+// executor to them; tests pass in-process fakes (tests/support/agent_fakes.hpp).
+namespace lol::agent {
+
+// One role's model (main, judge, compact, subagent). The app adapts slice 05's provider::Router
+// (retry and failover inside) to it; tests script it. An error here is final for the turn.
+class Model {
+public:
+    virtual ~Model() = default;
+    virtual boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
+    stream(const provider::Request& request, provider::EventSink& sink) = 0;
+};
+
+// An already-computed value as an awaitable: a synchronous body behind a coroutine interface,
+// without a capturing coroutine lambda (whose state would live in a closure the frame does not
+// own).
+template <typename T>
+boost::asio::awaitable<T> ready(T value) {
+    co_return value;
+}
+
+struct CallContext {
+    std::string_view agent; // the calling agent's name: "main", "worker:src/net"
+    std::filesystem::path cwd;
+};
+
+struct CallOutcome {
+    provider::ToolResult result;
+    // The call could not be parsed or repaired (unknown tool, schema mismatch). Three in a row
+    // move the agent to its role's next model (docs/idea/03 § Errors).
+    bool malformed = false;
+};
+
+class Toolbox {
+public:
+    virtual ~Toolbox() = default;
+    [[nodiscard]] virtual std::vector<provider::ToolDef> defs() const = 0;
+    // Read-only tools may run beside each other inside one model step.
+    [[nodiscard]] virtual bool parallel_safe(std::string_view name) const = 0;
+    virtual boost::asio::awaitable<CallOutcome> call(const provider::ToolCall& call,
+                                                     const CallContext& ctx) = 0;
+
+    // A new incoming user or judge message for `agent`: that agent's per-turn tool state (the MCP
+    // gateway's repeat and pagination guards, tools::AgentState::turn) starts over. The toolbox
+    // is shared across a hive, so only the named agent's state moves.
+    virtual void begin_turn(std::string_view /*agent*/) {}
+};
+
+struct ShellResult {
+    int exit_code = 0;
+    std::string output; // stdout + stderr, as the tool shows it
+};
+
+// Short, non-interactive commands the harness runs itself (git status, diff stat, gh pr list,
+// a command file's `!cmd`). An error is "could not run", a non-zero exit is still a result.
+class Shell {
+public:
+    virtual ~Shell() = default;
+    virtual boost::asio::awaitable<std::expected<ShellResult, std::string>>
+    run(std::string command, std::filesystem::path cwd) = 0;
+};
+
+enum class AgentPhase { start, done };
+
+struct Verdict;
+
+// What the UI and the session log see. Called from any agent's strand: implementations are
+// thread-safe. Every method has a no-op default so a sink overrides only what it shows.
+class Observer {
+public:
+    virtual ~Observer() = default;
+
+    virtual void on_text(std::string_view /*agent*/, std::string_view /*delta*/) {}
+
+    virtual void on_tool(std::string_view /*agent*/, const provider::ToolCall& /*call*/) {}
+
+    virtual void on_tool_result(std::string_view /*agent*/,
+                                const provider::ToolResult& /*result*/) {}
+
+    virtual void on_agent(std::string_view /*name*/,
+                          std::string_view /*role*/,
+                          AgentPhase /*state*/,
+                          std::string_view /*model*/,
+                          const std::vector<std::string>& /*files*/) {}
+
+    virtual void on_usage(std::string_view /*agent*/,
+                          std::string_view /*model*/,
+                          const provider::Usage& /*usage*/) {}
+
+    virtual void on_judge(const Verdict& /*verdict*/) {}
+
+    // `✉ from → to: text`
+    virtual void
+    on_mail(std::string_view /*from*/, std::string_view /*to*/, std::string_view /*text*/) {}
+
+    virtual void
+    on_compact(std::string_view /*agent*/, std::int64_t /*before*/, std::int64_t /*after*/) {}
+};
+
+} // namespace lol::agent

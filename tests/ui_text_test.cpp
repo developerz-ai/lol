@@ -1,6 +1,15 @@
+#include "lol/simd/simd.hpp"
 #include "lol/ui/text.hpp"
 
+#include "support/simd_fakes.hpp"
+
 #include <catch2/catch_test_macros.hpp>
+
+#include <random>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace lol::ui;
 
@@ -64,4 +73,58 @@ TEST_CASE("ui text: sanitize keeps untrusted text from driving the terminal", "[
     CHECK(text::sanitize("c1 \xc2\x9b") == "c1 �"); // U+009B is a one-byte CSI on some terms
     CHECK(text::sanitize("bad \xff") == "bad �");
     CHECK(text::sanitize("日本") == "日本");
+}
+
+TEST_CASE("ui text: every SIMD implementation sanitizes and measures like the scalar reference",
+          "[ui]") {
+    std::mt19937 rng(20261215);
+    const std::vector<std::string_view> pieces{"plain words ",
+                                               "\x1b[1m",
+                                               "bold",
+                                               "\x1b[22m",
+                                               "\t",
+                                               "\n",
+                                               "日本語",
+                                               "é",
+                                               "🚀",
+                                               "\x7f",
+                                               "\xc2\x9b",
+                                               "\xff",
+                                               "\xe2\x94",
+                                               "\x1b]2;t\a",
+                                               "a longer run of plain ascii text "};
+    std::vector<std::string> inputs;
+    for (int round = 0; round < 60; ++round) {
+        std::string s;
+        const auto n = rng() % 200;
+        for (std::size_t i = 0; i < n; ++i) {
+            s += pieces[rng() % pieces.size()];
+        }
+        inputs.push_back(std::move(s));
+    }
+
+    struct Out {
+        std::string sanitized;
+        std::string stripped;
+        std::size_t cols;
+        bool operator==(const Out&) const = default;
+    };
+
+    const auto run = [&] {
+        std::vector<Out> out;
+        for (const auto& s : inputs) {
+            out.push_back({text::sanitize(s), text::strip_ansi(s), text::width(s)});
+        }
+        return out;
+    };
+    std::vector<Out> want;
+    {
+        const lol::test::ScopedImplementation scalar("scalar");
+        want = run();
+    }
+    for (const auto& name : lol::simd::implementations()) {
+        INFO(name);
+        const lol::test::ScopedImplementation use(name);
+        CHECK(run() == want);
+    }
 }

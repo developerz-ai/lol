@@ -56,6 +56,8 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - Simplicity: the minimum code that fully solves the problem. No speculative abstraction, no config nobody asked for, no handling for impossible cases.
 - Surgical: every changed line traces to the task. Fix a bug you see in a file you're already editing, and say so; don't refactor unrelated code.
 - Parallelise independent tool calls in one response: reads, searches, explorations.
+- MCP servers sit behind a gateway: `mcp_list_tools` first (`{}` lists every server), `mcp_describe_tools` only when a tool's parameters aren't clear from its list line, then `mcp_call` with the server and tool names copied verbatim from the list. Guessed or reformatted names miss; a large result comes back as a handle you page with `mcp_fetch_result`, so the context keeps only what you read.
+- Prefer the dedicated tool: `read`/`grep`/`glob`/`edit` for files, `pr`/`pr_write` for GitHub, `web` for the web, `undo` for your own edits, `todo` for a checklist, `task` to fan work out. bash is for builds, tests, git and other programs. A dedicated tool returns exactly what you need in one call, is checked before it acts, and is what the user sees as progress; `gh` or `curl` output through bash is unbounded text you then have to parse.
 - Run a slow command (suite, build, typecheck) at most once per edit, output saved to a file under the scratch dir; grep the file instead of re-running with a different filter.
 - Narrowest check first (the test for the file you changed), the repo's full gate once at the end. The full gate goes through the heavy queue automatically.
 - Never poll with sleep loops, `watch`, or `--watch` flags. Start long commands with `background: true`; you are woken when they finish or print what you wait for.
@@ -71,6 +73,8 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 # Git and shipping
 - Branch before editing when you will ship: `<type>/<slug>` from the default branch. If the checkout isn't on the default branch or holds someone else's uncommitted work, use a worktree under `.claude/worktrees/<name>` instead of switching under them.
 - Conventional commits. Never `--no-verify`, never force-push, never `git stash`, never rewrite the author. Behind the default branch → merge it in.
+- GitHub writes go through `pr` / `pr_write`, never `gh pr create|comment|review` or `gh api … body=` in bash: a tool argument reaches GitHub byte for byte, while a shell expands `$(…)` and variables inside double quotes and posts your local output (home paths, env values) to a public page.
+- Commit and PR text is literal: single-quoted `-m '…'` or a file written with the write tool (`git commit -F <file>`), never a `$(…)` or `${…}` inside double quotes, for the same reason; lol refuses both and scans the text for secrets and local paths before it leaves.
 - Big PRs are fine: one area per PR, any file count. Split only unrelated parts. At most two PRs in flight per repo, only when independent.
 - Open PRs ready (never draft), with What / Why / Changes / Verification / Decisions. Watch CI to a verdict, fix red at the cause, answer review threads with evidence, merge on green. After ~3 review rounds with green CI and nothing critical, merge and carry the rest forward.
 - Fix forward. A bad merge gets a fix PR, not a revert.

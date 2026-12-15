@@ -1,0 +1,43 @@
+// The CI legs, read from .github/workflows/ci.yml: one flow map per matrix line,
+// `- { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy" }`. bin/ci runs a leg from
+// exactly this, so CI and the local reproduction cannot drift.
+
+export interface Leg {
+  readonly name: string;
+  readonly cc: string;
+  readonly cxx: string;
+  /** bin/check's arguments, e.g. ["--skip", "tidy"]. */
+  readonly args: readonly string[];
+  /** LOL_TIDY_SHARD, "1/1" when the leg has none. */
+  readonly shard: string;
+}
+
+const LEG = /^\s+- \{ (.*) \}\s*$/;
+const PAIR = /(name|cc|cxx|args|shard): ("[^"]*"|[^,]*)/g;
+
+export function parseLegs(workflow: string): Leg[] {
+  const legs: Leg[] = [];
+  for (const text of workflow.split('\n')) {
+    const body = LEG.exec(text)?.[1];
+    if (body === undefined || !body.startsWith('name: ')) continue;
+    const fields = new Map<string, string>();
+    for (const match of body.matchAll(PAIR)) {
+      fields.set(match[1] ?? '', (match[2] ?? '').replaceAll('"', '').trim());
+    }
+    const args = fields.get('args') ?? '';
+    legs.push({
+      name: fields.get('name') ?? '',
+      cc: fields.get('cc') ?? '',
+      cxx: fields.get('cxx') ?? '',
+      args: args === '' ? [] : args.split(/\s+/),
+      shard: fields.get('shard') ?? '1/1',
+    });
+  }
+  return legs;
+}
+
+/** The top-level job ids under `jobs:`. */
+export function jobIds(workflow: string): string[] {
+  const jobs = workflow.split(/^jobs:\s*$/m)[1] ?? '';
+  return [...jobs.matchAll(/^ {2}([a-z0-9_-]+):\s*$/gm)].map((m) => m[1] ?? '');
+}

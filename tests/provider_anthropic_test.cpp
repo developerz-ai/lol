@@ -1,0 +1,193 @@
+#include "lol/provider/dialect.hpp"
+
+#include "support/provider_fakes.hpp"
+
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+
+using namespace lol::provider;
+using lol::provider::testing::RecordingSink;
+
+namespace {
+
+Endpoint anthropic_endpoint() {
+    return Endpoint{.name = "anthropic",
+                    .base_url = "https://api.anthropic.com",
+                    .key = "test-key",
+                    .dialect = Dialect::anthropic};
+}
+
+Request conversation() {
+    return Request{
+        .model = "claude-test",
+        .system = "You are lol.",
+        .messages = {Message{.role = Role::user, .parts = {Text{"read main"}}},
+                     Message{.role = Role::assistant,
+                             .parts = {Thinking{.text = "look first", .signature = "sig-a"},
+                                       Text{""},
+                                       ToolCall{.id = "toolu_1",
+                                                .name = "read",
+                                                .args = {{"path", "main.cpp"}}}},
+                             .provider = "anthropic"},
+                     Message{.role = Role::tool,
+                             .parts = {ToolResult{.call_id = "toolu_1", .content = "int main() {}"},
+                                       Image{.media_type = "image/png", .base64 = "AAA"}}},
+                     Message{.role = Role::user, .parts = {Text{"thanks"}}}},
+        .tools = {ToolDef{
+                      .name = "read", .description = "Read a file", .schema = {{"type", "object"}}},
+                  ToolDef{.name = "bash", .description = "Run", .schema = {{"type", "object"}}}},
+        .max_tokens = 32000,
+        .reasoning = Reasoning::high};
+}
+
+boost::json::value body_of(const lol::net::Request& r) {
+    return boost::json::parse(r.body);
+}
+
+std::vector<std::string> replay(std::string_view name) {
+    return lol::provider::testing::decode_fixture(Dialect::anthropic, name);
+}
+
+} // namespace
+
+TEST_CASE("anthropic decoder: malformed and error events become ProviderError",
+          "[provider][anthropic]") {
+    auto decoder = make_decoder(Dialect::anthropic);
+    RecordingSink sink;
+    decoder->on_event("content_block_delta", "{not json", sink);
+    decoder->on_event(
+        "error", R"({"type":"error","error":{"type":"overloaded_error","message":"x"}})", sink);
+    decoder->on_event(
+        "error", R"({"type":"error","error":{"type":"rate_limit_error","message":"x"}})", sink);
+    CHECK(sink.lines == std::vector<std::string>{"error:0", "error:529", "error:429"});
+}
+
+TEST_CASE("anthropic encoder golden request", "[provider][anthropic]") {
+    const auto r = encode_anthropic(anthropic_endpoint(), conversation());
+    CHECK(r.method == lol::net::Method::post);
+    CHECK(r.url == "https://api.anthropic.com/v1/messages");
+    REQUIRE(lol::net::find_header(r.headers, "x-api-key") == "test-key");
+    CHECK(lol::net::find_header(r.headers, "anthropic-version") == "2023-06-01");
+    CHECK(lol::net::find_header(r.headers, "content-type") == "application/json");
+
+    const auto want = boost::json::parse(R"({
+      "model": "claude-test", "max_tokens": 32000, "stream": true,
+      "system": [{"type": "text", "text": "You are lol.", "cache_control": {"type": "ephemeral"}}],
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "read main"}]},
+        {"role": "assistant", "content": [
+          {"type": "thinking", "thinking": "look first", "signature": "sig-a"},
+          {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "main.cpp"}}]},
+        {"role": "user", "content": [
+          {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": false, "content": [
+            {"type": "text", "text": "int main() {}"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}]},
+          {"type": "text", "text": "thanks", "cache_control": {"type": "ephemeral"}}]}
+      ],
+      "tools": [
+        {"name": "read", "description": "Read a file", "input_schema": {"type": "object"}},
+        {"name": "bash", "description": "Run", "input_schema": {"type": "object"},
+         "cache_control": {"type": "ephemeral"}}],
+      "thinking": {"type": "enabled", "budget_tokens": 24576}
+    })");
+    const auto body = body_of(r);
+    INFO(boost::json::serialize(body));
+    CHECK(body == want); // object equality ignores key order
+}
+
+TEST_CASE("anthropic encoder drops another provider's thinking", "[provider][anthropic]") {
+    auto req = conversation();
+    req.messages[1].provider = "openrouter";
+    req.messages.push_back(Message{.role = Role::assistant,
+                                   .parts = {Thinking{.text = "only thought", .signature = "s"}},
+                                   .provider = "zai"});
+    const auto body = body_of(encode_anthropic(anthropic_endpoint(), req));
+    const auto& messages = body.at("messages").as_array();
+    REQUIRE(messages.size() == 3); // the thinking-only turn from zai vanished entirely
+    const auto& assistant = messages[1].at("content").as_array();
+    REQUIRE(assistant.size() == 1);
+    CHECK(assistant[0].at("type") == "tool_use");
+}
+
+TEST_CASE("anthropic encoder: redacted thinking replays as redacted_thinking",
+          "[provider][anthropic]") {
+    Request req{
+        .model = "claude-test",
+        .messages = {Message{.role = Role::assistant,
+                             .parts = {Thinking{.signature = "blob", .redacted = true}, Text{"ok"}},
+                             .provider = "anthropic"}}};
+    const auto body = body_of(encode_anthropic(anthropic_endpoint(), req));
+    const auto& content = body.at("messages").as_array()[0].at("content").as_array();
+    CHECK(content[0] == boost::json::parse(R"({"type":"redacted_thinking","data":"blob"})"));
+}
+
+TEST_CASE("anthropic encoder: small max_tokens or reasoning off sends no thinking",
+          "[provider][anthropic]") {
+    auto req = conversation();
+    req.max_tokens = 1500;
+    CHECK_FALSE(
+        body_of(encode_anthropic(anthropic_endpoint(), req)).as_object().contains("thinking"));
+    req.max_tokens = 4096;
+    req.reasoning = Reasoning::off;
+    CHECK_FALSE(
+        body_of(encode_anthropic(anthropic_endpoint(), req)).as_object().contains("thinking"));
+    req.reasoning = Reasoning::medium;
+    CHECK(body_of(encode_anthropic(anthropic_endpoint(), req)).at("thinking").at("budget_tokens") ==
+          3072);
+}
+
+TEST_CASE("anthropic encoder: a router base without /v1 and no system", "[provider][anthropic]") {
+    auto ep = anthropic_endpoint();
+    ep.base_url = "https://api.z.ai/api/anthropic";
+    const auto r =
+        encode_anthropic(ep, Request{.model = "glm", .messages = {Message{.parts = {Text{"hi"}}}}});
+    CHECK(r.url == "https://api.z.ai/api/anthropic/v1/messages");
+    const auto body = body_of(r).as_object();
+    CHECK_FALSE(body.contains("system"));
+    CHECK_FALSE(body.contains("tools"));
+}
+
+TEST_CASE("anthropic decoder replays recorded streams", "[provider][anthropic]") {
+    CHECK(replay("anthropic/text.sse") == std::vector<std::string>{"usage:12/1/100/0",
+                                                                   "text:",
+                                                                   "text:Hello",
+                                                                   "text: from",
+                                                                   "text: lol.",
+                                                                   "usage:0/5/0/0",
+                                                                   "stop:end_turn"});
+    CHECK(replay("anthropic/tool_call.sse") ==
+          std::vector<std::string>{"usage:20/1/0/0",
+                                   "text:",
+                                   "text:Reading it.",
+                                   "tool_start:toolu_01A:read",
+                                   "tool_args:toolu_01A:",
+                                   R"(tool_args:toolu_01A:{"path": "src/)",
+                                   R"(tool_args:toolu_01A:main.cpp"})",
+                                   "tool_end:toolu_01A",
+                                   "usage:0/15/0/0",
+                                   "stop:tool_use"});
+    const auto thinking = replay("anthropic/thinking.sse");
+    CHECK(thinking[1] == "thinking::");
+    CHECK(thinking[2] == "thinking:Plan: :");
+    CHECK(thinking[4] == "thinking::EqQBCgIYAhIM1gbcDa9GJwZA2b3h");
+    const auto error = replay("anthropic/error.sse");
+    CHECK(error.back() == "error:529");
+}
+
+TEST_CASE("anthropic decoder: a body cut after message_delta claims no stop",
+          "[provider][anthropic]") {
+    auto decoder = make_decoder(Dialect::anthropic);
+    RecordingSink sink;
+    decoder->on_event(
+        "message_delta",
+        R"({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}})",
+        sink);
+    decoder->finish(sink);
+    CHECK(std::ranges::none_of(sink.lines,
+                               [](const std::string& l) { return l.starts_with("stop:"); }));
+    decoder->on_event("message_stop", R"({"type":"message_stop"})", sink);
+    CHECK(sink.lines.back() == "stop:end_turn");
+}

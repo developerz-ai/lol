@@ -1,0 +1,362 @@
+#include "lol/config/scrub.hpp"
+#include "lol/simd/simd.hpp"
+
+#include "support/simd_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <random>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using lol::config::kRedacted;
+using lol::config::Scrubber;
+using lol::config::ScrubStream;
+
+namespace {
+
+std::string redact(std::string_view text, std::vector<std::string> secrets = {}) {
+    return Scrubber{secrets}.scrub(text);
+}
+
+// «redacted», as a std::string for concatenation in expectations.
+std::string r() {
+    return std::string{kRedacted};
+}
+
+} // namespace
+
+TEST_CASE("scrub: look-alikes that are not keys survive", "[config][scrub]") {
+    CHECK(redact("task-management-system-v2-overview") == "task-management-system-v2-overview");
+    CHECK(redact("sk-short1") == "sk-short1");
+    CHECK(redact("sk-learn-is-a-python-library-name") == "sk-learn-is-a-python-library-name");
+    CHECK(redact("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----") ==
+          "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----");
+    CHECK(redact("") == "");
+    CHECK(Scrubber{std::vector<std::string>{""}}.scrub("abc") == "abc"); // empty secret ignored
+}
+
+TEST_CASE("scrub: configured key values go wherever they appear", "[config][scrub]") {
+    CHECK(redact("auth: hunter2hunter2.", {"hunter2hunter2"}) == "auth: " + r() + ".");
+    CHECK(redact("xhunter2hunter2y hunter2hunter2", {"hunter2hunter2"}) == "x" + r() + "y " + r());
+    // Overlapping secrets merge into one redaction.
+    CHECK(redact("abcdefghijkl", {"abcdefgh", "efghijkl"}) == r());
+    CHECK(redact("abcdefghij", {"abcdefghij", "bcdefghi"}) == r());
+}
+
+TEST_CASE("scrub: a configured value shorter than 8 characters is not a secret",
+          "[config][scrub]") {
+    // A value like "x" (a placeholder key) would otherwise redact every "x" in all output.
+    const std::vector<std::string> secrets{"x", "abc", "1234567", "k8-value"};
+    const Scrubber scrubber{secrets};
+    CHECK(scrubber.scrub("extra 1234567 abc text") == "extra 1234567 abc text");
+    // Exactly 8 characters is still a secret, whole or split across stream chunks.
+    CHECK(scrubber.scrub("key=k8-value.") == "key=" + r() + ".");
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("x key=k8-");
+    out += stream.push("va");
+    out += stream.push("lue x");
+    out += stream.finish();
+    CHECK(out == "x key=" + r() + " x");
+}
+
+TEST_CASE("scrub: common key shapes are redacted", "[config][scrub]") {
+    // Fake keys are split into adjacent literals so bin/check-public-tree never sees a key shape.
+    CHECK(redact("key=sk-ant-"
+                 "api03-AbC123dEf456GhI789 end") == "key=" + r() + " end");
+    CHECK(redact("Bearer sk-or-v1-0123456789abcdef0123") == "Bearer " + r());
+    CHECK(redact("\"mar_live_9f8e7d6c5b\"") == "\"" + r() + "\"");
+    CHECK(redact("token ghp_"
+                 "aBcD1234eFgH5678iJkL9012mNoP3456qRsT") == "token " + r());
+    CHECK(redact("github_pat_"
+                 "11ABCDEFG0123456789_abcdefghijklmnop") == r());
+    CHECK(redact("a\n-----BEGIN OPENSSH PRIVATE"
+                 " KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH "
+                 "PRIVATE KEY-----\nz") == "a\n" + r() + "\nz");
+    // An unterminated private key is redacted to the end.
+    CHECK(redact("x -----BEGIN RSA PRIVATE"
+                 " KEY-----\nMIIEow") == "x " + r());
+}
+
+TEST_CASE("scrub: no configured key survives any input (property)", "[config][scrub]") {
+    std::mt19937_64 rng{20261214};
+    const std::string alphabet = "abcdefghijklmnopqrstuvwxyzABCDEF0123456789-_ \n\"'=:/.";
+    const auto random_text = [&](std::size_t max) {
+        std::string out(rng() % max, ' ');
+        for (char& c : out) {
+            c = alphabet[rng() % alphabet.size()];
+        }
+        return out;
+    };
+    for (int round = 0; round < 300; ++round) {
+        std::vector<std::string> secrets;
+        for (int k = 0; k < 1 + static_cast<int>(rng() % 5); ++k) {
+            // At least 9 letters: too long to hide inside the 8-letter word of «redacted».
+            std::string secret = random_text(24);
+            for (int i = 0; i < 9; ++i) {
+                secret += static_cast<char>('a' + (rng() % 26));
+            }
+            secrets.push_back(std::move(secret));
+        }
+        std::string text;
+        for (int part = 0; part < 6; ++part) {
+            text += random_text(40);
+            text += secrets[rng() % secrets.size()];
+        }
+        const Scrubber scrubber{secrets};
+        const auto out = scrubber.scrub(text);
+
+        // Streamed in random chunks, the result is just as clean.
+        ScrubStream stream{scrubber};
+        std::string streamed;
+        for (std::size_t at = 0; at < text.size();) {
+            const std::size_t n = std::min<std::size_t>(1 + (rng() % 9), text.size() - at);
+            streamed += stream.push(std::string_view{text}.substr(at, n));
+            at += n;
+        }
+        streamed += stream.finish();
+
+        for (const auto& secret : secrets) {
+            INFO("secret: " << secret);
+            CHECK(out.find(secret) == std::string::npos);
+            CHECK(streamed.find(secret) == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("scrub: a stream catches a key split across chunks", "[config][scrub]") {
+    const std::vector<std::string> secrets{"supersecretvalue"};
+    const Scrubber scrubber{secrets};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("hello super");
+    out += stream.push("secret");
+    out += stream.push("value and sk-ant-0123");
+    out += stream.push("456789abcdefXYZ done");
+    out += stream.finish();
+    CHECK(out == "hello " + r() + " and " + r() + " done");
+}
+
+TEST_CASE("scrub: a dropped key tail never shows the start of a configured key before it",
+          "[config][scrub]") {
+    // A configured key that begins before a key shape ("pfx=sk-…") and is longer than the hold:
+    // when the shape's tail is dropped unseen, "pfx=" must not be shown either. A complete long
+    // key in front moves the cut back, which forces that drop while the key is half matched.
+    std::string tail;
+    for (std::size_t i = 0; tail.size() < 70'000; ++i) {
+        tail += static_cast<char>(i % 2 == 0 ? 'a' + (i / 2) % 26 : '0' + (i / 2) % 10);
+    }
+    const std::string shape = std::string{"sk-"} + "ant-";
+    const std::string partial = "pfx=" + shape + tail;
+    const std::string front(8'000, 'y');
+    const std::vector<std::string> secrets{partial, front};
+    const Scrubber scrubber{secrets};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push(front + " " + partial.substr(0, 66'000));
+    out += stream.push(partial.substr(66'000) + " done");
+    out += stream.finish();
+    CHECK(out.find("pfx") == std::string::npos);
+    CHECK(out == r() + " " + r() + " done");
+}
+
+TEST_CASE("scrub: a PEM header never shows the start of a configured key before it",
+          "[config][scrub]") {
+    const std::string pem = std::string{"-----BEGIN RSA PRIVATE"} + " KEY-----\n";
+    const std::vector<std::string> secrets{"pfx=" + pem + "c2VjcmV0"};
+    const Scrubber scrubber{secrets};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("see pfx=" + pem + "c2Vj");
+    out += stream.push(std::string{"cmV0\n-----END RSA PRIVATE"} + " KEY-----\nafter");
+    out += stream.finish();
+    CHECK(out.find("pfx") == std::string::npos);
+    CHECK(out == "see " + r() + "\nafter");
+}
+
+TEST_CASE("scrub: shapes overlapping a PEM header still redact the key body", "[config][scrub]") {
+    const std::string text = "sk-ant-"
+                             "0123456789abcdefXYZ-----BEGIN RSA PRIVATE"
+                             " KEY-----\n"
+                             "c2VjcmV0Ym9keQ\n-----END RSA PRIVATE"
+                             " KEY-----\nafter";
+    const auto out = redact(text);
+    CHECK(out.find("c2VjcmV0Ym9keQ") == std::string::npos);
+    CHECK(out == r() + "\nafter");
+}
+
+TEST_CASE("scrub: GitHub tokens are redacted without a digit", "[config][scrub]") {
+    CHECK(redact("t=ghp_"
+                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ") == "t=" + r());
+}
+
+TEST_CASE("scrub: pathological inputs stay linear", "[config][scrub]") {
+    std::vector<std::string> nested;
+    for (std::size_t n = 1; n <= 64; ++n) {
+        nested.emplace_back(n, 'a');
+    }
+    const std::string as(std::size_t{256} * 1024, 'a');
+    CHECK(Scrubber{nested}.scrub(as) == r());
+
+    std::string prefixes;
+    for (int i = 0; i < 50'000; ++i) {
+        prefixes += "sk-";
+    }
+    CHECK(redact(prefixes) == prefixes); // no digit: not a key, and no quadratic rescan
+}
+
+TEST_CASE("scrub: a stream drops a long PEM body without holding it", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("before -----BEGIN OPENSSH PRIVATE");
+    out += stream.push(" KEY-----\n");
+    const std::string body(1024, 'Q');
+    for (int i = 0; i < 1100; ++i) { // over 1 MiB of key body
+        out += stream.push(body);
+    }
+    out += stream.finish();
+    CHECK(out == "before " + r());
+
+    ScrubStream closed{scrubber};
+    out = closed.push("a -----BEGIN EC PRIVATE"
+                      " KEY-----\nQQQQ\n-----END EC PRIV");
+    out += closed.push("ATE KEY-----\nb");
+    out += closed.finish();
+    CHECK(out == "a " + r() + "\nb");
+}
+
+TEST_CASE("scrub: a stream never emits part of a long configured key", "[config][scrub]") {
+    std::string key(std::size_t{70} * 1024, 'k');
+    key += "-end";
+    const std::vector<std::string> secrets{key};
+    const Scrubber scrubber{secrets};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("x " + key.substr(0, std::size_t{66} * 1024));
+    out += stream.push(key.substr(std::size_t{66} * 1024) + " y");
+    out += stream.finish();
+    CHECK(out == "x " + r() + " y");
+}
+
+TEST_CASE("scrub: a PEM header right after an overlong key tail is still caught",
+          "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("sk-" + std::string(std::size_t{70} * 1024, 'a') + "1");
+    out += stream.push("--");
+    out += stream.push("---BEGIN RSA PRIVATE"
+                       " KEY-----\nSECRETBODY\n");
+    out += stream.push("-----END RSA PRIVATE"
+                       " KEY-----\nz");
+    out += stream.finish();
+    CHECK(out.find("SECRETBODY") == std::string::npos);
+    CHECK(out.ends_with("\nz"));
+}
+
+TEST_CASE("scrub: dashes inside an overlong key tail do not end it", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("sk-" + std::string(std::size_t{70} * 1024, 'a') + "1");
+    out += stream.push("-----moresecretXYZ123 end");
+    out += stream.finish();
+    CHECK(out.find("moresecretXYZ123") == std::string::npos);
+    CHECK(out.ends_with(" end"));
+}
+
+TEST_CASE("scrub: a never-closing PEM footer is not retained", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("-----BEGIN RSA PRIVATE"
+                                  " KEY-----\nQQ\n-----END ");
+    const std::string junk(1024, 'Q');
+    for (int i = 0; i < 2048; ++i) { // 2 MiB that never closes the footer
+        out += stream.push(junk);
+    }
+    out += stream.push("\n-----END RSA PRIVATE"
+                       " KEY-----\nafter");
+    out += stream.finish();
+    CHECK(out == r() + "\nafter");
+}
+
+TEST_CASE("scrub: a stream keeps word boundaries across chunks", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    // The hold keeps the last longest_pattern() - 1 bytes, so "ta" is emitted by the first push
+    // and "sk-" starts the next drain: the emitted 'a' must still count as the word before it.
+    const std::string head = "ta";
+    const std::string held = "sk-managem";
+    REQUIRE(held.size() == scrubber.longest_pattern() - 1);
+    std::string out = stream.push(head + held);
+    CHECK(out == head);
+    out += stream.push("ent-system-v2-overview-0123456789");
+    out += stream.finish();
+    CHECK(out == "task-management-system-v2-overview-0123456789");
+}
+
+TEST_CASE("scrub: a stream passes plain text through with a bounded delay", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    const std::string text(200, 'x');
+    const auto first = stream.push(text);
+    CHECK(first.size() >= text.size() - scrubber.longest_pattern());
+    CHECK(first + stream.finish() == text);
+}
+
+TEST_CASE("scrub: every SIMD implementation of the start prefilter scrubs like scalar",
+          "[config][scrub]") {
+    // Text dense in near-misses ("sk", "gh", "--", key prefixes cut short), shapes, PEM headers and
+    // configured keys, scrubbed whole and streamed, must come out byte-identical on every
+    // implementation: the prefilter only skips bytes where no pattern can start.
+    std::mt19937_64 rng{20261215};
+    const std::vector<std::string> secrets{"Zq9wErTy7uIo", "mixedKey12345678"};
+    // Built by concatenation: a key-shaped literal in the tree would trip the public-tree scan.
+    const std::string token = std::string{"ghp_"} + "0123456789abcdefghijABCDEFGHIJ012345";
+    const std::string pem = std::string{"-----BEGIN RSA PRIVATE"} + " KEY-----\nAAAA\n" +
+                            "-----END RSA PRIVATE" + " KEY-----";
+    const std::vector<std::string_view> pieces{"plain words ",
+                                               "ask ",
+                                               "sk-",
+                                               "sk-proj-a1b2c3d4e5f6g7h8i9j0",
+                                               "light ",
+                                               "ghp_",
+                                               token,
+                                               "github_pat_",
+                                               "-----",
+                                               "-----BEGIN ",
+                                               pem,
+                                               "Zq9wEr",
+                                               "Zq9wErTy7uIo",
+                                               "mixedKey12345678",
+                                               "mar_live_ab12cd34",
+                                               "\n",
+                                               "日本"};
+    std::vector<std::string> inputs;
+    for (int round = 0; round < 80; ++round) {
+        std::string text;
+        for (std::size_t n = rng() % 120; n > 0; --n) {
+            text += pieces[rng() % pieces.size()];
+        }
+        inputs.push_back(std::move(text));
+    }
+    const Scrubber scrubber{secrets};
+    const auto run = [&] {
+        std::vector<std::string> out;
+        for (const auto& text : inputs) {
+            out.push_back(scrubber.scrub(text));
+            ScrubStream stream{scrubber};
+            std::string streamed;
+            for (std::size_t at = 0; at < text.size(); at += 7) {
+                streamed += stream.push(std::string_view{text}.substr(at, 7));
+            }
+            out.push_back(streamed + stream.finish());
+        }
+        return out;
+    };
+    std::vector<std::string> want;
+    {
+        const lol::test::ScopedImplementation scalar("scalar");
+        want = run();
+    }
+    for (const auto& name : lol::simd::implementations()) {
+        INFO(name);
+        const lol::test::ScopedImplementation use(name);
+        CHECK(run() == want);
+    }
+}

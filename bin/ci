@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Run one CI leg locally, exactly as .github/workflows/ci.yml runs it (bin/ci --list).
+# The logic is scripts/ci.ts; `bin/ci -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
+set -euo pipefail
+if ! command -v bun > /dev/null; then
+    echo 'bin/ci: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/ci.ts" "$@"

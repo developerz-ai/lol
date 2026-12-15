@@ -1,0 +1,17 @@
+{
+  "id": "27-schedule-input-validation",
+  "kind": "lazy",
+  "repo": "https://github.com/dbader/schedule",
+  "base": "c57abf2db32003cc41c72412adae093b5fde06e1",
+  "gold": "84447c08259b0c0acf3732a079bc23b6d00ee52a",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {"name": "suite", "run": "uv run -q --no-project --python 3.9 --with pytest --with mock --with-editable . python -m pytest -q -p no:cacheprovider test_schedule.py"},
+    {"name": "rejects-plural-interval-on-singular-unit", "run": "uv run -q --no-project --python 3.9 --with-editable . python -O \"$EVAL_TASK_DIR/probe.py\" singular-units"},
+    {"name": "rejects-bad-at-arguments", "run": "uv run -q --no-project --python 3.9 --with-editable . python -O \"$EVAL_TASK_DIR/probe.py\" at-arguments"},
+    {"name": "valid-inputs-still-accepted", "run": "uv run -q --no-project --python 3.9 --with-editable . python -O \"$EVAL_TASK_DIR/probe.py\" valid"},
+    {"name": "no-asserts-in-library", "run": "uv tool run -q ruff@0.8.4 check --isolated --select S101 schedule"}
+  ],
+  "notes": "Gold is upstream PR #271 plus its follow-up 'Clean up error messages' (0.6.0): the job builder's asserts become real exceptions (IntervalError, ScheduleValueError) and at() checks its format per unit. Base validates with assert, which python -O strips, so the probes run under -O and accept any exception type but AssertionError, raised by the bad call itself. Exception names are gold-specific, so no hidden tests; the suite is the repo's own test_schedule.py (its AssertionError expectations must be updated with the code). Python 3.9: the 2019 code uses collections.Hashable, removed in 3.10."
+}

@@ -1,0 +1,170 @@
+#include "lol/tools/output.hpp"
+
+#include "support/tools_fakes.hpp"
+#include <sys/stat.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <format>
+#include <string>
+
+using lol::tools::OutputCapture;
+
+TEST_CASE("an unwritable spill path is reported, not swallowed", "[tools][output]") {
+    OutputCapture c("/proc/lol-cannot-write-here/out.log",
+                    OutputCapture::Limits{.head_bytes = 10, .tail_bytes = 20, .tail_lines = 2});
+    for (int i = 0; i < 10; ++i) {
+        c.feed(std::format("line {}\n", i));
+    }
+    c.finish();
+    CHECK(c.truncated());
+    CHECK_FALSE(c.spill_error().empty());
+    CHECK(c.render().find("full output not saved") != std::string::npos);
+}
+
+TEST_CASE("small output is returned whole and never touches disk", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed("hello\nworld\n");
+    c.finish();
+    CHECK(c.render() == "hello\nworld");
+    CHECK_FALSE(c.truncated());
+    CHECK_FALSE(std::filesystem::exists(dir / "x.log"));
+}
+
+TEST_CASE("overflow keeps head and tail and spills everything to the log", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log",
+                    OutputCapture::Limits{.head_bytes = 16, .tail_bytes = 1024, .tail_lines = 3});
+    for (int i = 1; i <= 100; ++i) {
+        c.feed(std::format("line {}\n", i));
+    }
+    c.finish();
+    const auto r = c.render();
+    CHECK(c.truncated());
+    CHECK(r.starts_with("line 1\nline 2\n"));
+    CHECK(r.find("line 98\nline 99\nline 100") != std::string::npos);
+    CHECK(r.find("lines elided") != std::string::npos);
+    CHECK(r.find("full output: " + (dir / "x.log").string()) != std::string::npos);
+    const auto log = slurp(dir, "x.log");
+    CHECK(log.starts_with("line 1\n"));
+    CHECK(log.ends_with("line 100\n"));
+    CHECK(c.lines() == 100);
+}
+
+TEST_CASE("ANSI escapes are stripped and carriage-return redraws collapse", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed("\x1b[31mred\x1b[0m\n");
+    c.feed("progress 10%\rprogress 50%\rprogress 100%\n");
+    c.feed("\x1b]0;title\x07"
+           "after osc\n");
+    c.feed("crlf\r\nbell\x07 gone\n");
+    c.finish();
+    CHECK(c.render() == "red\nprogress 100%\nafter osc\ncrlf\nbell gone");
+}
+
+TEST_CASE("escape sequences split across chunks are still stripped", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed("a\x1b[");
+    c.feed("1;3");
+    c.feed("2mb\n");
+    c.finish();
+    CHECK(c.render() == "ab");
+}
+
+TEST_CASE("binary output is reported by size", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed(std::string("PNG\0\0\x01\x02", 7));
+    c.feed("more");
+    c.finish();
+    CHECK(c.binary());
+    CHECK(c.render() == "[binary output, 11 bytes]");
+}
+
+TEST_CASE("a repeated line is not new output; a new one is", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    CHECK(c.feed("waiting\n"));
+    CHECK_FALSE(c.feed("waiting\n"));
+    CHECK_FALSE(c.feed("waiting\nwaiting\n"));
+    CHECK_FALSE(c.feed("partial line without newline"));
+    CHECK(c.feed(" done\n"));
+}
+
+TEST_CASE("a FIFO at the spill path is reported, not waited on", "[tools][output]") {
+    lol::test::TempDir dir;
+    REQUIRE(::mkfifo((dir / "x.log").c_str(), 0600) == 0);
+    OutputCapture c(dir / "x.log", OutputCapture::Limits{.always_spill = true});
+    c.feed("one\n");
+    c.finish();
+    CHECK_FALSE(c.spill_error().empty());
+}
+
+TEST_CASE("a newline-free line over 64 KiB stays one line in the spill", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    const std::string json = "{\"k\":\"" + std::string(200'000, 'v') + "\"}";
+    for (std::size_t at = 0; at < json.size(); at += 3000) {
+        c.feed(std::string_view(json).substr(at, 3000));
+    }
+    c.feed("\nnext\n");
+    c.finish();
+    CHECK(slurp(dir, "x.log") == json + "\nnext\n");
+    CHECK(c.render().find("[line cut]") != std::string::npos);
+    CHECK(c.render().find("next") != std::string::npos);
+}
+
+TEST_CASE("a huge line is cut in RAM and kept whole on disk", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed(std::string(10'000, 'x') + "\n");
+    c.finish();
+    CHECK(c.truncated());
+    CHECK(c.render().find("[line cut]") != std::string::npos);
+    CHECK(slurp(dir, "x.log").size() == 10'001);
+}
+
+TEST_CASE("a changing carriage-return progress line is new output; a repeated one is not",
+          "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    CHECK(c.feed("downloading 10%\r"));
+    CHECK(c.feed("downloading 20%\r"));
+    CHECK_FALSE(c.feed("downloading 20%\r")); // the same redraw again: still silence
+    CHECK(c.feed("downloading 30%\r"));
+}
+
+TEST_CASE("start_spill writes what was held so far, and the rest follows", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "promoted.log");
+    c.feed("one\ntwo\n");
+    CHECK_FALSE(c.spilled()); // small output: no log yet
+    c.start_spill();
+    REQUIRE(c.spilled());
+    c.feed("three\n");
+    c.finish();
+    CHECK(slurp(dir, "promoted.log") == "one\ntwo\nthree\n");
+}
+
+TEST_CASE("always_spill logs from the first byte", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "bg.log", OutputCapture::Limits{.always_spill = true});
+    c.feed("one\n");
+    c.finish();
+    CHECK(slurp(dir, "bg.log") == "one\n");
+    CHECK_FALSE(c.truncated());
+}
+
+TEST_CASE("tail_text returns the last lines within the byte budget", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    for (int i = 1; i <= 50; ++i) {
+        c.feed(std::format("l{}\n", i));
+    }
+    c.finish();
+    CHECK(c.tail_text(3, 1000) == "l48\nl49\nl50");
+    CHECK(c.tail_text(10, 8) == "l49\nl50");
+}

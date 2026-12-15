@@ -1,0 +1,387 @@
+#include "lol/tools/process.hpp"
+
+#include "support/tools_fakes.hpp"
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <format>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace lol::tools;
+namespace asio = boost::asio;
+using std::chrono::milliseconds;
+
+namespace {
+
+SpawnSpec sh(std::string script, const std::filesystem::path& cwd = "/") {
+    return SpawnSpec{
+        .argv = {"bash", "-c", std::move(script)}, .cwd = cwd, .env = child_environment({})};
+}
+
+asio::awaitable<std::string> read_all(asio::readable_pipe& p) {
+    std::string out;
+    std::array<char, 4096> buf{};
+    for (;;) {
+        auto [ec, n] =
+            co_await p.async_read_some(asio::buffer(buf), asio::as_tuple(asio::use_awaitable));
+        out.append(buf.data(), n);
+        if (ec) {
+            co_return out;
+        }
+    }
+}
+
+bool gone(pid_t pgid) {
+    // killed members can linger as zombies of init for a moment: poll briefly
+    for (int i = 0; i < 100; ++i) {
+        if (group_members(pgid).empty()) {
+            return true;
+        }
+        std::this_thread::sleep_for(milliseconds(10));
+    }
+    return group_members(pgid).empty();
+}
+
+} // namespace
+
+TEST_CASE("spawn fails with a named error for a missing program", "[tools][process]") {
+    asio::io_context io;
+    auto c =
+        Child::spawn(io.get_executor(), SpawnSpec{.argv = {"lol-no-such-program-xyz"}, .cwd = "/"});
+    REQUIRE_FALSE(c);
+    CHECK(c.error().find("not found") != std::string::npos);
+}
+
+TEST_CASE("spawn rejects an empty argv", "[tools][process]") {
+    asio::io_context io;
+    REQUIRE_FALSE(Child::spawn(io.get_executor(), SpawnSpec{}));
+}
+
+TEST_CASE("child runs in its own process group with stdin /dev/null", "[tools][process]") {
+    asio::io_context io;
+    auto c = Child::spawn(io.get_executor(),
+                          sh("ps -o pgid= -p $$; read x && echo got-input || echo eof"));
+    REQUIRE(c);
+    auto& child = **c;
+    const auto out = lol::test::run(io, read_all(child.out()));
+    const auto code = lol::test::run(io, child.wait());
+    CHECK(code == 0);
+    CHECK(out.find(std::to_string(child.pid())) != std::string::npos); // pgid == its own pid
+    CHECK(out.find("eof") != std::string::npos);
+    CHECK(child.reaped());
+}
+
+TEST_CASE("exit status and signal deaths map to shell codes", "[tools][process]") {
+    asio::io_context io;
+    auto a = Child::spawn(io.get_executor(), sh("exit 7"));
+    REQUIRE(a);
+    CHECK(lol::test::run(io, (*a)->wait()) == 7);
+    auto b = Child::spawn(io.get_executor(), sh("kill -KILL $$"));
+    REQUIRE(b);
+    CHECK(lol::test::run(io, (*b)->wait()) == 128 + SIGKILL);
+    CHECK((*b)->term_signal() == SIGKILL);
+    CHECK_FALSE((*b)->killed_by_us());
+}
+
+TEST_CASE("the environment is non-interactive and free of provider keys", "[tools][process]") {
+    const lol::test::ScopedEnv vars{{"OPENAI_API_KEY", "sk-test-not-a-real-key"},
+                                    {"LOL_PRIVATE_SOCKET", "x"},
+                                    {"MY_CONFIGURED_KEY", "y"}};
+    const auto env =
+        child_environment({.strip = {"MY_CONFIGURED_KEY"}, .set = {"LOL_TOOL_CALL_ID=c1"}});
+    auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
+    auto has_key = [&](std::string_view k) {
+        return std::ranges::any_of(
+            env, [k](const std::string& e) { return e.starts_with(std::string(k) + "="); });
+    };
+    CHECK_FALSE(has_key("OPENAI_API_KEY"));
+    CHECK_FALSE(has_key("LOL_PRIVATE_SOCKET"));
+    CHECK_FALSE(has_key("MY_CONFIGURED_KEY"));
+    CHECK(has("CI=1"));
+    CHECK(has("GIT_TERMINAL_PROMPT=0"));
+    CHECK(has("PAGER=cat"));
+    CHECK(has("NO_COLOR=1"));
+    CHECK(has("LOL_AGENT=1"));
+    CHECK(has("LOL_TOOL_CALL_ID=c1"));
+}
+
+TEST_CASE("kill_tree takes down grandchildren and leaves no zombie", "[tools][process]") {
+    asio::io_context io;
+    // the shell ignores TERM; its grandchild sleeps: the ladder must escalate to KILL
+    auto c = Child::spawn(io.get_executor(), sh("trap '' TERM; sleep 30 & sleep 30 & wait"));
+    REQUIRE(c);
+    const pid_t pgid = (*c)->pid();
+    std::this_thread::sleep_for(milliseconds(100));
+    CHECK(group_members(pgid).size() >= 2);
+    const auto outcome = lol::test::run(io, (*c)->kill_tree(milliseconds(200)));
+    CHECK(outcome == KillOutcome::killed);
+    CHECK(gone(pgid));
+    CHECK((*c)->reaped());
+    CHECK(zombie_children().empty());
+}
+
+TEST_CASE("the destructor kills an unreaped child's whole group", "[tools][process]") {
+    asio::io_context io;
+    pid_t pgid = 0;
+    {
+        auto c = Child::spawn(io.get_executor(), sh("sleep 30 & sleep 30 & wait"));
+        REQUIRE(c);
+        pgid = (*c)->pid();
+        (*c)->set_grace(milliseconds(200));
+        std::this_thread::sleep_for(milliseconds(100));
+        REQUIRE_FALSE(group_members(pgid).empty());
+    }
+    CHECK(gone(pgid));
+    CHECK(zombie_children().empty());
+}
+
+TEST_CASE("cancelling a wait and dropping the child leaves nothing",
+          "[tools][process][concurrency]") {
+    asio::io_context io;
+    auto c = Child::spawn(io.get_executor(), sh("sleep 30"));
+    REQUIRE(c);
+    std::shared_ptr<Child> child(std::move(*c));
+    const pid_t pgid = child->pid();
+    asio::cancellation_signal cancel;
+    bool aborted = false;
+    asio::co_spawn(
+        io,
+        [](std::shared_ptr<Child> waited) -> asio::awaitable<int> {
+            co_return co_await waited->wait();
+        }(child),
+        asio::bind_cancellation_slot(cancel.slot(),
+                                     [&](std::exception_ptr e, int) { aborted = e != nullptr; }));
+    io.run_for(milliseconds(50));
+    cancel.emit(asio::cancellation_type::terminal);
+    io.run_for(milliseconds(50));
+    CHECK(aborted);
+    child->set_grace(milliseconds(100));
+    child.reset();
+    io.run_for(milliseconds(10));
+    CHECK(gone(pgid));
+}
+
+TEST_CASE("a child dies when its parent is SIGKILLed (pdeathsig)", "[tools][process]") {
+    // A middle process spawns a Child then dies by SIGKILL; the grandchild must not survive.
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    const pid_t middle = ::fork();
+    REQUIRE(middle >= 0);
+    if (middle == 0) {
+        ::close(fds[0]);
+        asio::io_context io;
+        auto c = Child::spawn(io.get_executor(), sh("sleep 30"));
+        const pid_t pid = c ? (*c)->pid() : -1;
+        // the parent fails the test if the pid never arrives; nothing to do with a short write
+        if (::write(fds[1], &pid, sizeof pid) != static_cast<ssize_t>(sizeof pid) || pid < 0) {
+            ::_exit(1); // a failed spawn: exit, never pause with nothing to wait for
+        }
+        ::pause();
+        ::_exit(0);
+    }
+
+    // The middle process is killed and reaped on every exit, a failed REQUIRE below included.
+    struct Reaper {
+        pid_t pid;
+
+        explicit Reaper(pid_t p) : pid(p) {}
+
+        Reaper(const Reaper&) = delete;
+        Reaper& operator=(const Reaper&) = delete;
+        Reaper(Reaper&&) = delete;
+        Reaper& operator=(Reaper&&) = delete;
+
+        ~Reaper() {
+            ::kill(pid, SIGKILL);
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+        }
+    };
+
+    std::optional<Reaper> reaper(std::in_place, middle);
+    ::close(fds[1]);
+    pid_t grandchild = -1;
+    REQUIRE(::read(fds[0], &grandchild, sizeof grandchild) == sizeof grandchild);
+    ::close(fds[0]);
+    REQUIRE(grandchild > 0);
+    reaper.reset(); // SIGKILL the middle and reap it: pdeathsig must take the grandchild along
+    CHECK(gone(grandchild));
+}
+
+TEST_CASE("reported_cwd reads fd 3", "[tools][process]") {
+    asio::io_context io;
+    lol::test::TempDir dir;
+    auto spec = sh("cd " + dir.path().string() + " && pwd -P >&3");
+    spec.report_cwd = true;
+    auto c = Child::spawn(io.get_executor(), spec);
+    REQUIRE(c);
+    (void)lol::test::run(io, read_all((*c)->out()));
+    CHECK(lol::test::run(io, (*c)->wait()) == 0);
+    CHECK(lol::test::must((*c)->reported_cwd()) == dir.path());
+}
+
+TEST_CASE("run_command collects stdout and stderr separately", "[tools][process]") {
+    asio::io_context io;
+    auto r = lol::test::run(
+        io, run_command(sh("echo out; echo err >&2; exit 3"), 1024, milliseconds(5000)));
+    REQUIRE(r);
+    CHECK(r->exit_code == 3);
+    CHECK(r->out == "out\n");
+    CHECK(r->err.find("err") != std::string::npos);
+}
+
+TEST_CASE("run_command kills a command past its deadline", "[tools][process]") {
+    asio::io_context io;
+    auto r = lol::test::run(io, run_command(sh("sleep 30"), 1024, milliseconds(200)));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("deadline") != std::string::npos);
+    CHECK(zombie_children().empty());
+}
+
+TEST_CASE("run_command returns at its deadline when a process outside the group holds its output",
+          "[tools][process]") {
+    asio::io_context io;
+    lol::test::TempDir dir;
+    // The command exits at once; its escaped child (own session) keeps both pipes open.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto r = lol::test::run(
+        io,
+        run_command(sh(std::format("setsid sleep 20 & echo $! > '{}'", (dir / "pid").string())),
+                    1024,
+                    milliseconds(500)));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    pid_t escaped = 0;
+    std::ifstream(dir / "pid") >> escaped;
+    REQUIRE(escaped > 0);
+    ::kill(escaped, SIGKILL);
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("deadline") != std::string::npos);
+    CHECK(took < std::chrono::seconds(15)); // not the 20 s the holder lives
+}
+
+TEST_CASE("run_command caps stdout and says so", "[tools][process]") {
+    asio::io_context io;
+    auto r =
+        lol::test::run(io, run_command(sh("head -c 10000 /dev/zero"), 100, milliseconds(5000)));
+    REQUIRE(r);
+    CHECK(r->out.size() == 100);
+    CHECK(r->truncated);
+}
+
+TEST_CASE("find_program looks on PATH", "[tools][process]") {
+    CHECK_FALSE(find_program("bash").empty());
+    CHECK(find_program("lol-no-such-program-xyz").empty());
+}
+
+TEST_CASE("200 spawns while other threads allocate never hang between fork and exec",
+          "[tools][process][concurrency][slow]") {
+    // lol is multithreaded: a child that allocates after fork can deadlock on a lock another
+    // thread held at that instant (malloc's, ASan's). The child must run only
+    // async-signal-safe calls, so this never hangs, however busy the other threads are.
+    // A watchdog fails the test at the deadline even if a spawn never returns.
+    std::jthread watchdog([](const std::stop_token& done) {
+        std::mutex m;
+        std::condition_variable_any cv;
+        std::unique_lock lock(m);
+        if (!cv.wait_for(lock, done, std::chrono::seconds(90), [] { return false; }) &&
+            !done.stop_requested()) {
+            std::fputs("200 spawns did not finish in 90 s: a child hung between fork and exec\n",
+                       stderr);
+            std::abort();
+        }
+    });
+    std::vector<std::jthread> churn; // destroyed first: stop requested, then joined
+    for (int t = 0; t < 4; ++t) {
+        churn.emplace_back([](const std::stop_token& stop) {
+            std::vector<std::string> keep;
+            while (!stop.stop_requested()) {
+                keep.emplace_back(std::string(97, 'x'));
+                if (keep.size() > 512) {
+                    keep.clear();
+                }
+            }
+        });
+    }
+    asio::io_context io;
+    for (int i = 0; i < 200; ++i) {
+        auto c = Child::spawn(io.get_executor(), sh("exit 3"));
+        REQUIRE(c);
+        CHECK(lol::test::run(io, (*c)->wait()) == 3);
+    }
+}
+
+TEST_CASE("an exec failure is reported with errno, and the child is reaped", "[tools][process]") {
+    asio::io_context io;
+    lol::test::TempDir dir;
+    const auto script = put(dir, "not-executable.sh", "#!/bin/sh\necho hi\n");
+    auto c = Child::spawn(io.get_executor(), SpawnSpec{.argv = {script.string()}, .cwd = "/"});
+    REQUIRE_FALSE(c);
+    CHECK(c.error().find("Permission denied") != std::string::npos);
+    // The failed child was reaped: this test process has no child left (ctest runs each test
+    // case in its own process).
+    errno = 0;
+    CHECK(::waitpid(-1, nullptr, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+}
+
+TEST_CASE("a child starts with no signal blocked even when the spawning thread blocks one",
+          "[tools][process]") {
+    asio::io_context io;
+    sigset_t usr1;
+    sigset_t old;
+    ::sigemptyset(&usr1);
+    ::sigaddset(&usr1, SIGUSR1);
+    REQUIRE(::pthread_sigmask(SIG_BLOCK, &usr1, &old) == 0);
+    auto c = Child::spawn(
+        io.get_executor(),
+        SpawnSpec{.argv = {"grep", "-q", "^SigBlk:[[:space:]]*0*$", "/proc/self/status"},
+                  .cwd = "/",
+                  .env = child_environment({})});
+    REQUIRE(::pthread_sigmask(SIG_SETMASK, &old, nullptr) == 0);
+    REQUIRE(c);
+    CHECK(lol::test::run(io, (*c)->wait()) == 0);
+}
+
+TEST_CASE("a child inherits no descriptor lol opened without CLOEXEC", "[tools][process]") {
+    asio::io_context io;
+    const int leaked = ::open("/dev/null", O_RDONLY); // no O_CLOEXEC, as some libraries do
+    REQUIRE(leaked >= 0);
+    auto c = Child::spawn(io.get_executor(), sh(std::format("test -e /proc/self/fd/{}", leaked)));
+    REQUIRE(c);
+    CHECK(lol::test::run(io, (*c)->wait()) == 1);
+    ::close(leaked);
+}
+
+TEST_CASE("a child starts with SIGPIPE at its default even when lol ignores it",
+          "[tools][process]") {
+    asio::io_context io;
+    struct sigaction old{};
+    struct sigaction ign{};
+    ign.sa_handler = SIG_IGN;
+    REQUIRE(::sigaction(SIGPIPE, &ign, &old) == 0);
+    auto c =
+        Child::spawn(io.get_executor(), sh("grep -q '^SigIgn:[[:space:]]*0*$' /proc/self/status"));
+    REQUIRE(c);
+    CHECK(lol::test::run(io, (*c)->wait()) == 0);
+    REQUIRE(::sigaction(SIGPIPE, &old, nullptr) == 0);
+}
