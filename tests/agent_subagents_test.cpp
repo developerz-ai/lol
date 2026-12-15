@@ -176,8 +176,7 @@ TEST_CASE("task: two workers with disjoint sets edit in parallel; a collision is
             }
             return say("ui done");
         }
-        return FakeProvider::Reply(
-            std::unexpected(fake_error(0, "unexpected brief: " + t));
+        return FakeProvider::Reply(std::unexpected(fake_error(0, "unexpected brief: " + t)));
     });
     auto reports =
         with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {

@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -78,6 +79,10 @@ public:
     Agent& operator=(Agent&&) = delete;
     ~Agent() = default;
 
+    // Resume (-c/-r): seeds the history from the store. Only before the first run: a live
+    // history is never swapped underneath the loop.
+    [[nodiscard]] std::expected<void, std::string> restore(std::vector<provider::Message> history);
+
     // Appends `user_text` and loops model ↔ tools until end_turn, Esc, or a hard error.
     // Mail that arrives while the model is ending its turn keeps the loop going.
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
@@ -124,6 +129,7 @@ private:
     AgentSpec spec_;
     Services services_;
     std::vector<provider::Message> history_;
+    bool started_ = false; // run() was called: restore() is refused from here on
     provider::Usage usage_;
     std::size_t model_index_ = 0;
     int malformed_streak_ = 0;

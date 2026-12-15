@@ -338,7 +338,17 @@ void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes) {
     }
 }
 
+std::expected<void, std::string> Agent::restore(std::vector<provider::Message> history) {
+    if (started_) {
+        return std::unexpected(std::format(
+            "agent {}: restore after the agent ran; resume seeds a fresh agent only", spec_.name));
+    }
+    history_ = std::move(history);
+    return {};
+}
+
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
+    started_ = true;
     cancelled_ = false;
     if (!user_text.empty()) {
         // After an Esc mid-stream the last message is the unanswered user turn: extend it.

@@ -10,6 +10,8 @@
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <tuple>
+
 namespace {
 
 using namespace lol::agent;
@@ -59,8 +61,7 @@ std::vector<const lol::provider::ToolResult*> results_of(const Message& m) {
 
 TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]") {
     Rig rig;
-    rig.provider.push(
-        FakeProvider::Reply(std::unexpected(fake_error(503, "upstream down")));
+    rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(503, "upstream down"))));
     auto end = run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
             Agent agent(ex2, r.spec(), r.services());
@@ -69,6 +70,40 @@ TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]"
     });
     CHECK(end.status == TurnEnd::Status::failed);
     CHECK(end.text == "provider error: 503 http — upstream down");
+}
+
+TEST_CASE("loop: restore after a run is refused; before, the history leads the next request",
+          "[agent][loop]") {
+    Rig rig;
+    rig.provider.push(say("first"));
+    rig.provider.push(say("resumed"));
+    auto [late, early, end] = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<std::tuple<std::expected<void, std::string>,
+                                                                  std::expected<void, std::string>,
+                                                                  TurnEnd>> {
+            Agent used(ex2, r.spec(), r.services());
+            const auto first = co_await used.run("hi");
+            CHECK(first.text == "first");
+            auto refused = used.restore({user_message("old")});
+
+            Agent fresh(ex2, r.spec(), r.services());
+            std::vector<Message> stored{user_message("earlier question"), say("earlier answer")};
+            auto restored = fresh.restore(std::move(stored));
+            auto ended = co_await fresh.run("go on");
+            co_return std::tuple{std::move(refused), std::move(restored), std::move(ended)};
+        }(ex, rig);
+    });
+    REQUIRE_FALSE(late);
+    CHECK(late.error().find("restore after the agent ran") != std::string::npos);
+    REQUIRE(early);
+    CHECK(end.text == "resumed");
+    auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    const auto& msgs = reqs[1].messages;
+    REQUIRE(msgs.size() == 3);
+    CHECK(text_of(msgs[0]) == "earlier question");
+    CHECK(text_of(msgs[1]) == "earlier answer");
+    CHECK(text_of(msgs[2]) == "go on");
 }
 
 TEST_CASE("loop: tool round trip, then end_turn", "[agent][loop]") {

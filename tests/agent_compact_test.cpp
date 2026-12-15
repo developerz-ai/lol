@@ -89,7 +89,7 @@ TEST_CASE("tail: starts at a real user turn and fits the budget", "[agent][compa
 
 TEST_CASE("summary: a failing compact call is an error, history untouched", "[agent][compact]") {
     FakeProvider p;
-    p.push(FakeProvider::Reply(std::unexpected(fake_error(429, "slow down")));
+    p.push(FakeProvider::Reply(std::unexpected(fake_error(429, "slow down"))));
     auto h = rounds(3, "z");
     auto before = h.size();
     auto r = run_async([&](auto) -> asio::awaitable<std::expected<void, std::string>> {

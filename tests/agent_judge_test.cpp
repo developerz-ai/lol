@@ -299,8 +299,7 @@ TEST_CASE("run: same evidence counts as no progress even when the judge says pro
     for (int i = 0; i < 3; ++i) {
         rig.model.push(say("talk\nChanged: x\nVerified: y\nDeferred: none\nNext: z"));
     }
-    rig.model.push(
-        FakeProvider::Reply(std::unexpected(fake_error(500, "stop here")));
+    rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(500, "stop here"))));
     auto result = drive_with_judge(rig, "goal");
     CHECK(result.status == RunResult::Status::failed);
     auto reqs = rig.model.requests();
