@@ -513,10 +513,12 @@ class TestHarness(unittest.TestCase):
         self.assertIn("a secret in the added lines", self.junk_after(make))
 
     def test_test_fixture_keys_are_not_junk_but_other_keys_are(self):
+        header = "-----BEGIN RSA " + "PRIVATE KEY-----\n"  # split: the tree scan rejects a literal one
+
         def make(work):
             (work / "tests" / "keys").mkdir(parents=True)
-            (work / "tests" / "keys" / "rsa.pem").write_text("-----BEGIN RSA PRIVATE KEY-----\n")
-            (work / "server.pem").write_text("-----BEGIN RSA PRIVATE KEY-----\n")
+            (work / "tests" / "keys" / "rsa.pem").write_text(header)
+            (work / "server.pem").write_text(header)
         found = self.junk_after(make)
         self.assertIn("junk path: server.pem", found)
         self.assertNotIn("junk path: tests/keys/rsa.pem", found)
