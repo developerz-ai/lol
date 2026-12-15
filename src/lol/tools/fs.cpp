@@ -170,7 +170,9 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
     struct TempGuard {
         const std::filesystem::path& path;
         bool armed = true;
+
         explicit TempGuard(const std::filesystem::path& p) : path(p) {}
+
         TempGuard(const TempGuard&) = delete;
         TempGuard& operator=(const TempGuard&) = delete;
         TempGuard(TempGuard&&) = delete;
