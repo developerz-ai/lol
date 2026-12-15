@@ -1,0 +1,10 @@
+{
+  "id": "19-optparse-load-tests",
+  "kind": "test",
+  "repo": "https://github.com/ruby/optparse",
+  "base": "078638ee6da875680ebcfd06efa50bb573fd1af2",
+  "gold": "fb34a1d3a36aa33a5d2a02d511fbd705887505b0",
+  "hidden": [],
+  "setup": "",
+  "check": "bash \"$EVAL_TASK_DIR/check.sh\""
+}

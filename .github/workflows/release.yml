@@ -1,0 +1,129 @@
+# Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
+# linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
+# install.sh + `lol update` checked against the published release on four distros per arch.
+# Spec: docs/idea/11-release-and-site.md. Secret: LOL_RELEASE_SIGNING_KEY (Ed25519 private PEM).
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-musl-${{ matrix.target }}-
+      - name: Build (Alpine, musl, fully static)
+        run: |
+          mkdir -p .vcpkg-cache
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e LOL_VERSION="${GITHUB_REF_NAME#v}" \
+            -e VCPKG_BINARY_SOURCES="clear;files,/src/.vcpkg-cache,readwrite" \
+            alpine:3.23 sh ci/build-musl.sh
+          sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache
+      - name: Package
+        run: |
+          name="lol-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp build/dist-linux/lol LICENSE README.md "dist/$name/"
+          # .gz is the single file install.sh and `lol update` fetch; .tar.gz is for humans.
+          gzip -9n -c build/dist-linux/lol > "dist/$name.gz"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the release
+      actions: write # dispatch the Pages rebuild
+      id-token: write # sign the provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 } # release notes read the commits since the previous tag
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      - name: Checksums + Ed25519 signature
+        env:
+          LOL_RELEASE_SIGNING_KEY: ${{ secrets.LOL_RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "$LOL_RELEASE_SIGNING_KEY" || { echo "secret LOL_RELEASE_SIGNING_KEY is not set" >&2; exit 1; }
+          cd dist
+          cp ../install.sh .
+          sha256sum -- *.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
+          key="$RUNNER_TEMP/release-key.pem"
+          ( umask 077; printf '%s\n' "$LOL_RELEASE_SIGNING_KEY" > "$key" )
+          trap 'shred -u "$key"' EXIT
+          openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig
+          # The key that verifies is the one install.sh (and pubkey.hpp) ships: prove they match.
+          sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' ../install.sh | tr -d "'" | sed 's/^pubkey=//' > "$RUNNER_TEMP/pub.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.gz
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sh ci/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "lol ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag $pre
+      - name: Rebuild the site (changelog)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A release made with github.token fires no `release` workflow event; a dispatch does run.
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  verify:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ["alpine:3.23", "debian:11", "ubuntu:24.04", "fedora:latest"]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: install.sh + lol update on ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" "${{ matrix.image }}" sh -euc '
+            # Minimal images: give each the downloader install.sh needs (alpine: busybox wget).
+            case "$(. /etc/os-release && echo "$ID")" in
+              debian) apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null ;;
+              ubuntu) apt-get update -qq && apt-get install -y -qq curl ca-certificates openssl >/dev/null ;;
+            esac
+            LOL_VERSION="$TAG" sh /src/install.sh
+            lol=$HOME/.local/bin/lol
+            "$lol" -v
+            test "$("$lol" -v)" = "lol ${TAG#v}"
+            case "$TAG" in *-*) pre=--pre ;; *) pre= ;; esac
+            "$lol" update $pre | tee /tmp/update.out
+            grep -q "is up to date" /tmp/update.out
+          '

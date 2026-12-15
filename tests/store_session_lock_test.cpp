@@ -1,0 +1,77 @@
+#include "lol/store/session_lock.hpp"
+
+#include "support/store_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <format>
+
+using namespace lol::store;
+using lol::store::test::Child;
+using lol::store::test::TempDir;
+
+TEST_CASE("session lock: a second taker is refused with the holder's pid", "[store]") {
+    const TempDir dir;
+    auto first = SessionLock::acquire(dir.path() / "locks", 1);
+    REQUIRE(first);
+    auto second = SessionLock::acquire(dir.path() / "locks", 1);
+    REQUIRE_FALSE(second);
+    CHECK(second.error().code == Code::locked);
+    CHECK(second.error().message == std::format("session 1 is live in pid {}", ::getpid()));
+    CHECK(SessionLock::acquire(dir.path() / "locks", 2)); // other sessions are free
+}
+
+TEST_CASE("session lock: an unwritable locks dir is an io error", "[store]") {
+    const TempDir dir;
+    lol::store::test::write_file(dir.path() / "locks", "a file, not a dir");
+    auto lock = SessionLock::acquire(dir.path() / "locks", 1);
+    REQUIRE_FALSE(lock);
+    CHECK(lock.error().code == Code::io);
+}
+
+TEST_CASE("session lock: release removes the file and frees the session", "[store]") {
+    const TempDir dir;
+    std::filesystem::path file;
+    {
+        auto lock = SessionLock::acquire(dir.path() / "locks", 3).value();
+        file = lock.path();
+        CHECK(std::filesystem::exists(file));
+        auto moved = std::move(lock);
+        CHECK(std::filesystem::exists(file));
+    }
+    CHECK_FALSE(std::filesystem::exists(file));
+    CHECK(SessionLock::acquire(dir.path() / "locks", 3));
+}
+
+TEST_CASE("session lock: a holder killed with -9 leaves a file but no lock",
+          "[store][concurrency]") {
+    TempDir dir;
+    std::array<int, 2> ready{};
+    REQUIRE(::pipe(ready.data()) == 0);
+    Child holder([&] {
+        auto lock = SessionLock::acquire(dir.path() / "locks", 9);
+        const char ok = lock ? '1' : '0';
+        if (::write(ready[1], &ok, 1) != 1) {
+            return 1;
+        }
+        for (;;) {
+            ::pause();
+        }
+        return 0;
+    });
+    char got = 0;
+    REQUIRE(::read(ready[0], &got, 1) == 1);
+    REQUIRE(got == '1');
+    ::close(ready[0]);
+    ::close(ready[1]);
+
+    auto refused = SessionLock::acquire(dir.path() / "locks", 9);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().message == std::format("session 9 is live in pid {}", holder.pid()));
+
+    holder.kill(SIGKILL);
+    holder.wait();
+    CHECK(std::filesystem::exists(dir.path() / "locks" / "9.lock"));
+    CHECK(SessionLock::acquire(dir.path() / "locks", 9));
+}

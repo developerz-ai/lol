@@ -1,0 +1,13 @@
+{
+  "id": "12-semver-wildcard-error",
+  "kind": "bugfix",
+  "repo": "https://github.com/dtolnay/semver",
+  "base": "86af56502bc58a6268a1b0892e0f0ee5e5f1a61e",
+  "gold": "af79743e2011378d769174dca84c5e909a3e4dd6",
+  "hidden": [
+    "tests/test_version_req.rs"
+  ],
+  "setup": "cargo fetch --quiet",
+  "check": "cargo test --quiet --offline --test test_version_req test_wildcard_and_another -- --exact",
+  "notes": "setup resolves and downloads dependencies once, so the check runs offline and fast."
+}

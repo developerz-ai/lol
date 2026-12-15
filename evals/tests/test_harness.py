@@ -1,0 +1,473 @@
+"""Hermetic tests of the eval harness: a local upstream repo, fake agents, no network, no model.
+
+Run: python3 -m unittest discover -s evals/tests
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("harness", HERE.parent / "harness.py")
+harness = importlib.util.module_from_spec(spec)
+sys.modules["harness"] = harness
+spec.loader.exec_module(harness)
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+}
+
+BUGGY = "def add(a, b):\n    return a - b\n"
+FIXED = "def add(a, b):\n    return a + b\n"
+TEST = textwrap.dedent(
+    """\
+    import unittest
+    from calc import add
+
+    class T(unittest.TestCase):
+        def test_add(self):
+            self.assertEqual(add(2, 3), 5)
+    """
+)
+
+
+def git(cwd, *args):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        env={**os.environ, **GIT_ENV},
+    ).stdout.strip()
+
+
+class Fixture:
+    """An upstream repo (base: buggy add, gold: fixed add + test) and a task dir pointing at it."""
+
+    def __init__(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="evals-test-"))
+        self.upstream = self.tmp / "upstream"
+        self.upstream.mkdir()
+        git(self.upstream, "init", "-q", "-b", "main")
+        (self.upstream / "calc.py").write_text(BUGGY)
+        git(self.upstream, "add", "-A")
+        git(self.upstream, "commit", "-qm", "base")
+        self.base = git(self.upstream, "rev-parse", "HEAD")
+        (self.upstream / "calc.py").write_text(FIXED)
+        (self.upstream / "test_calc.py").write_text(TEST)
+        git(self.upstream, "add", "-A")
+        git(self.upstream, "commit", "-qm", "gold")
+        self.gold = git(self.upstream, "rev-parse", "HEAD")
+        self.tasks = self.tmp / "tasks"
+        self.add_task("01-calc-add")
+        self.work = self.tmp / "work"
+
+    def add_task(self, task_id, **over):
+        d = self.tasks / task_id
+        d.mkdir(parents=True)
+        task = {
+            "id": task_id,
+            "kind": "bugfix",
+            "repo": str(self.upstream),
+            "base": self.base,
+            "gold": self.gold,
+            "hidden": ["test_calc.py"],
+            "setup": "",
+            "check": f"{sys.executable} -m unittest test_calc",
+        }
+        task.update(over)
+        (d / "task.json").write_text(json.dumps(task))
+        (d / "prompt.md").write_text("add() subtracts; make it add.\n")
+        return d
+
+    def close(self):
+        shutil.rmtree(self.tmp)
+
+
+class TestHarness(unittest.TestCase):
+    def setUp(self):
+        # Hermetic: no billing endpoint and no ambient credentials, whatever the caller exported.
+        key_usage = mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: None))
+        key_usage.start()
+        self.addCleanup(key_usage.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for k in [k for k in os.environ if re.search(r"KEY|TOKEN|SECRET|PASSWORD", k)]:
+            del os.environ[k]
+        self.fx = Fixture()
+        self.ws = harness.Workspace(self.fx.work / "shared", self.fx.work / "run")
+        self.task = harness.load_tasks(self.fx.tasks)[0]
+
+    def tearDown(self):
+        self.fx.close()
+
+    # -- failure cases first --
+
+    def test_empty_suite_is_never_green(self):
+        shutil.rmtree(self.fx.tasks / "01-calc-add")
+        with self.assertRaisesRegex(harness.EvalError, "never green"):
+            harness.load_tasks(self.fx.tasks)
+
+    def test_task_with_short_sha_is_rejected(self):
+        self.fx.add_task("02-bad", base="abc123")
+        with self.assertRaisesRegex(harness.EvalError, "40-char"):
+            harness.load_tasks(self.fx.tasks)
+
+    def test_task_id_must_match_dir(self):
+        self.fx.add_task("02-bad", id="other")
+        with self.assertRaisesRegex(harness.EvalError, "differs"):
+            harness.load_tasks(self.fx.tasks)
+
+    def test_bugfix_without_hidden_tests_is_rejected(self):
+        self.fx.add_task("02-bad", hidden=[])
+        with self.assertRaisesRegex(harness.EvalError, "hidden tests"):
+            harness.load_tasks(self.fx.tasks)
+
+    def test_empty_report_is_never_green(self):
+        with self.assertRaisesRegex(harness.EvalError, "never green"):
+            harness.report([])
+
+    def test_spend_cap_stops_the_run(self):
+        spend = harness.Spend(0.10)
+        spend.record(harness.Usage(cost_usd=0.10))
+        with self.assertRaisesRegex(harness.SpendCapError, "spend cap"):
+            spend.remaining()
+
+    def test_a_cap_that_is_not_a_positive_number_is_refused(self):
+        for cap in (float("nan"), float("inf"), 0.0, -1.0):
+            with self.assertRaisesRegex(harness.EvalError, "positive"):
+                harness.Spend(cap)
+        self.assertEqual(harness.main(["run", "lol", "--max-cost", "nan",
+                                       "--tasks-dir", str(self.fx.tasks)]), 1)
+
+    def test_lol_reporting_no_usage_under_a_cap_stops_before_the_next_attempt(self):
+        calls = self.fx.tmp / "calls"
+        agent = self.fake_lol(f"""
+            open({str(calls)!r}, "a").write("call\\n")
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
+            """)
+        with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+            harness.run_task(self.ws, self.task, agent, 1, 3, harness.Spend(5.0), 60, "t")
+        self.assertEqual(calls.read_text().count("call"), 1)
+
+    def test_unknown_cost_with_a_fresh_billing_reading_continues(self):
+        readings = iter([10.0, 10.5])
+        with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: next(readings))):
+            spend = harness.Spend(5.0, "openrouter")
+            spend.record(harness.Usage(cost_usd=None))
+            self.assertAlmostEqual(spend.remaining(), 4.5)
+
+    def test_unknown_cost_when_billing_reads_start_failing_stops(self):
+        readings = iter([10.0, None])
+        with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: next(readings))):
+            spend = harness.Spend(5.0, "openrouter")
+            spend.record(harness.Usage(cost_usd=None))
+            with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+                spend.remaining()
+
+    def test_unpriced_claude_attempt_without_billing_stops_a_capped_run(self):
+        path = self.fx.tmp / "fake-claude"
+        path.write_text(f"#!{sys.executable}\nimport json\n"
+                        "print(json.dumps({'type': 'result', 'session_id': 's', 'usage': {}}))\n")
+        path.chmod(0o755)
+        with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+            harness.run_task(self.ws, self.task, harness.ClaudeAgent(str(path), "m"), 1, 0,
+                             harness.Spend(5.0), 60, "t")
+
+    def test_billing_is_refused_for_an_agent_it_does_not_bill(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = harness.main(["run", "claude", "--max-cost", "1", "--billing", "openrouter",
+                                 "--tasks-dir", str(self.fx.tasks)])
+        self.assertEqual(code, 1)
+        self.assertIn("billed elsewhere", err.getvalue())
+
+    def test_a_missing_agent_binary_is_that_tasks_failure(self):
+        agent = harness.LolAgent(str(self.fx.tmp / "no-such-lol"), "m")
+        row = harness.run_task(self.ws, self.task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("cannot start", row["error"])
+
+    def test_lol_crashing_after_its_done_event_is_not_credited(self):
+        agent = self.fake_lol(f"""
+            open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}), flush=True)
+            sys.exit(139)
+            """)
+        row = harness.run_task(self.ws, self.task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("exited 139", row["error"])
+
+    def test_a_command_writing_past_the_spool_limit_is_stopped(self):
+        with mock.patch.object(harness, "MAX_SPOOL", 4096):
+            with self.assertRaisesRegex(harness.EvalError, "wrote over"):
+                harness.sh("yes", cwd=self.fx.tmp, timeout=30)
+
+    def test_an_oversized_event_line_makes_usage_unknown(self):
+        usage, _ = harness.parse_lol_events(
+            [json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0.1}), None])
+        self.assertIsNone(usage.cost_usd)
+
+    def test_the_budget_offered_is_rounded_down(self):
+        self.assertEqual(harness.Spend(1.00006).remaining(), 1.0)
+        spend = harness.Spend(0.00009)
+        with self.assertRaisesRegex(harness.SpendCapError, "reached"):
+            spend.remaining()
+
+    def test_a_command_that_exits_after_writing_past_the_limit_is_still_stopped(self):
+        with mock.patch.object(harness, "MAX_SPOOL", 100):
+            with self.assertRaisesRegex(harness.EvalError, "wrote over"):
+                harness.sh("head -c 1000 /dev/zero", cwd=self.fx.tmp, timeout=30)
+
+    def test_a_checker_killed_by_a_signal_is_an_error_not_a_verdict(self):
+        self.fx.add_task("02-killed", check="kill -TERM $$")
+        task = harness.load_tasks(self.fx.tasks, ["02-killed"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertIn("could not run", row["error"])
+
+    def test_a_timed_out_attempt_is_still_charged(self):
+        agent = self.fake_lol("""
+            import time
+            print(json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0.3}), flush=True)
+            time.sleep(30)
+            """)
+        spend = harness.Spend(1.0)
+        row = harness.run_task(self.ws, self.task, agent, 1, 3, spend, 2, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("timed out", row["error"])
+        self.assertAlmostEqual(spend.reported, 0.3)
+
+    def test_a_failing_clone_is_that_tasks_failure_not_the_runs(self):
+        self.fx.add_task("02-no-repo", repo=str(self.fx.tmp / "missing"))
+        task = harness.load_tasks(self.fx.tasks, ["02-no-repo"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("git clone", row["error"])
+
+    # -- checkouts and grading --
+
+    def test_checkout_hides_gold(self):
+        work = self.ws.checkout(self.task, "t")
+        self.assertEqual((work / "calc.py").read_text(), BUGGY)
+        self.assertFalse((work / "test_calc.py").exists())
+        r = subprocess.run(["git", "cat-file", "-t", self.fx.gold], cwd=work, capture_output=True)
+        self.assertNotEqual(r.returncode, 0, "the gold commit must be unreachable from the checkout")
+        self.assertEqual(git(work, "remote"), "", "the checkout has no remote")
+
+    def test_dry_run_gold_passes_null_fails(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(harness.dry_run(self.ws, [self.task], 60), 0)
+
+    def test_dry_run_fails_a_checker_that_cannot_discriminate(self):
+        self.fx.add_task("02-always-pass", check="echo always-ok")
+        tasks = harness.load_tasks(self.fx.tasks, ["02-always-pass"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(harness.dry_run(self.ws, tasks, 60), 1)
+        self.assertIn("null: always-ok", out.getvalue(), "an unexpected null pass shows its check output")
+
+    def test_gold_diff_ending_in_a_blank_context_line_applies(self):
+        up = self.fx.tmp / "blank-tail"
+        up.mkdir()
+        git(up, "init", "-q", "-b", "main")
+        (up / "f.txt").write_text("a\nb\n\n")
+        git(up, "add", "-A")
+        git(up, "commit", "-qm", "base")
+        base = git(up, "rev-parse", "HEAD")
+        (up / "f.txt").write_text("A\nb\n\n")
+        git(up, "commit", "-qam", "gold")
+        gold = git(up, "rev-parse", "HEAD")
+        self.fx.add_task("02-blank-tail", repo=str(up), base=base, gold=gold, kind="docs", hidden=[],
+                         check="grep -qx A f.txt")
+        task = harness.load_tasks(self.fx.tasks, ["02-blank-tail"])[0]
+        self.assertTrue(self.ws.gold_diff(task).endswith(" \n"))
+        row = harness.run_task(self.ws, task, harness.GoldAgent(self.ws), 1, 0, harness.Spend(None), 60, "t")
+        self.assertTrue(row["pass"], row)
+
+    def test_dry_run_counts_a_null_checker_timeout_as_not_discriminating(self):
+        self.fx.add_task("02-slow-null", check=f"grep -q 'a + b' calc.py || sleep 30")
+        tasks = harness.load_tasks(self.fx.tasks, ["02-slow-null"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(harness.dry_run(self.ws, tasks, 2), 1)
+
+    def test_dry_run_counts_a_null_checker_that_cannot_run_as_not_discriminating(self):
+        self.fx.add_task("02-missing-tool", check="grep -q 'a + b' calc.py || no-such-tool")
+        tasks = harness.load_tasks(self.fx.tasks, ["02-missing-tool"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(harness.dry_run(self.ws, tasks, 60), 1)
+        self.assertIn("null=error", out.getvalue())
+
+    def test_a_directory_where_a_hidden_file_goes_is_that_tasks_failure(self):
+        agent = self.fake_lol("""
+            os.mkdir("test_calc.py")
+            print(json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0}))
+            print(json.dumps({"t": "done", "exit": 0, "report": ""}))
+            """)
+        row = harness.run_task(self.ws, self.task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("graded copy", row["error"])
+
+    def test_checker_gets_no_credentials(self):
+        os.environ["OPENROUTER_API_KEY"] = "sk-test-not-real"
+        os.environ["DOCKER_AUTH_CONFIG"] = "{}"
+        self.fx.add_task("02-env", check='test -z "${OPENROUTER_API_KEY:-}${DOCKER_AUTH_CONFIG:-}"')
+        task = harness.load_tasks(self.fx.tasks, ["02-env"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertTrue(row["pass"], row)
+
+    def test_overlay_refuses_a_planted_symlink(self):
+        outside = self.fx.tmp / "outside"
+        outside.mkdir()
+        agent = self.fake_lol(f"""
+            os.symlink({str(outside)!r}, "tests")
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
+            """)
+        self.fx.add_task("02-link", hidden=["tests/test_calc.py"])
+        task = harness.load_tasks(self.fx.tasks, ["02-link"])[0]
+        with mock.patch.object(harness.Workspace, "hidden_files",
+                               lambda ws, t: {"tests/test_calc.py": b"x"}):
+            row = harness.run_task(self.ws, task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertIn("symlink", row["error"])
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_the_cache_is_sealed_while_an_agent_runs(self):
+        seen = self.fx.tmp / "seen"
+        agent = self.fake_lol(f"""
+            readable = os.access({str(self.ws.cache)!r}, os.R_OK)
+            open({str(seen)!r}, "w").write("readable" if readable else "sealed")
+            print(json.dumps({{"t": "usage", "in": 1, "out": 1, "cost_usd": 0}}))
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
+            """)
+        harness.run_task(self.ws, self.task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertEqual(seen.read_text(), "sealed")
+        self.assertTrue(os.access(self.ws.cache, os.R_OK), "the seal is lifted afterwards")
+
+    def test_grading_does_not_leak_hidden_files_into_the_work_tree(self):
+        work = self.ws.checkout(self.task, "t")
+        harness.grade(self.ws, self.task, work, 60)
+        self.assertFalse((work / "test_calc.py").exists())
+
+    # -- agents through fake binaries --
+
+    def fake_lol(self, body):
+        path = self.fx.tmp / "fake-lol"
+        path.write_text(f"#!{sys.executable}\nimport sys, json, os\n{textwrap.dedent(body)}")
+        path.chmod(0o755)
+        return harness.LolAgent(str(path), "cheap-model")
+
+    def test_lol_agent_fixing_first_time_needs_no_messages(self):
+        agent = self.fake_lol(
+            f"""
+            open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"t": "usage", "agent": "main", "in": 1000, "out": 200,
+                              "cache_read": 50, "cost_usd": 0.01}}))
+            print(json.dumps({{"t": "done", "exit": 0, "report": "fixed"}}))
+            """
+        )
+        row = harness.run_task(self.ws, self.task, agent, 1, 3, harness.Spend(1.0), 60, "t")
+        self.assertTrue(row["pass"])
+        self.assertEqual(row["human_messages"], 0)
+        self.assertEqual((row["tokens_in"], row["tokens_out"], row["cache_read"]), (1000, 200, 50))
+        self.assertAlmostEqual(row["cost_usd"], 0.01)
+
+    def test_lol_agent_nudged_once_counts_one_message_and_gets_the_remaining_budget(self):
+        budgets = self.fx.tmp / "budgets"
+        agent = self.fake_lol(
+            f"""
+            args = sys.argv[1:]
+            open({str(budgets)!r}, "a").write(args[args.index("--max-cost") + 1] + " ")
+            if "-c" in args:
+                open("calc.py", "w").write({FIXED!r})
+            print(json.dumps({{"t": "usage", "in": 10, "out": 1, "cost_usd": 0.02}}))
+            print(json.dumps({{"t": "done", "exit": 0, "report": ""}}))
+            """
+        )
+        row = harness.run_task(self.ws, self.task, agent, 1, 3, harness.Spend(1.0), 60, "t")
+        self.assertTrue(row["pass"])
+        self.assertEqual(row["human_messages"], 1)
+        self.assertAlmostEqual(row["cost_usd"], 0.04)
+        self.assertEqual(budgets.read_text().split(), ["1.0000", "0.9800"])
+
+    def test_lol_agent_that_never_finishes_fails_after_all_nudges(self):
+        agent = self.fake_lol('print(json.dumps({"t": "done", "exit": 1, "report": ""}))\n')
+        row = harness.run_task(self.ws, self.task, agent, 1, 2, harness.Spend(None), 60, "t")
+        self.assertFalse(row["pass"])
+        self.assertEqual(row["human_messages"], 2)
+
+    def test_failing_setup_is_that_tasks_failure_not_the_runs(self):
+        self.fx.add_task("02-bad-setup", setup="exit 7")
+        task = harness.load_tasks(self.fx.tasks, ["02-bad-setup"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertFalse(row["pass"])
+        self.assertIn("exited 7", row["error"])
+
+    def test_check_sees_the_base_sha(self):
+        self.fx.add_task("02-base", check='test "$EVAL_BASE" = ' + self.fx.base)
+        task = harness.load_tasks(self.fx.tasks, ["02-base"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertTrue(row["pass"], row)
+
+    def test_claude_result_is_parsed(self):
+        usage, session = harness.parse_claude_result(json.dumps({
+            "type": "result", "session_id": "s1", "total_cost_usd": 0.5,
+            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 5,
+                      "output_tokens": 7, "cache_read_input_tokens": 100},
+        }))
+        self.assertEqual(session, "s1")
+        self.assertEqual((usage.tokens_in, usage.tokens_out, usage.cache_read), (15, 7, 100))
+        self.assertEqual(usage.cost_usd, 0.5)
+
+    def test_claude_without_a_result_has_unknown_cost(self):
+        usage, session = harness.parse_claude_result("crashed\n")
+        self.assertIsNone(session)
+        self.assertIsNone(usage.cost_usd)
+
+    # -- report --
+
+    def test_report_table(self):
+        rows = [
+            {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1,
+             "pass": True, "human_messages": 0, "tokens_in": 1500, "tokens_out": 500,
+             "cache_read": 0, "cost_usd": 0.02, "wall_s": 60},
+            {"task": "01-calc-add", "kind": "bugfix", "agent": "claude", "model": "m", "run": 1,
+             "pass": False, "human_messages": 3, "tokens_in": 9000, "tokens_out": 1000,
+             "cache_read": 0, "cost_usd": None, "wall_s": 120},
+        ]
+        text = harness.report(rows)
+        self.assertIn("| 01-calc-add | bugfix | 0/1 | 3 | 10.0k | ? | 2.0 min | 1/1 | 0 | 2.0k | $0.02 | 1.0 min |", text)
+        self.assertIn("| lol (m) | 1/1 | 1/1 | 0 | 2.0k | $0.02 | $0.020 |", text)
+        self.assertIn("| claude (m) | 0/1 | 0/1 | 3 | 10.0k | ? | n/a (0 passed) |", text)
+
+    def test_report_never_merges_two_models_of_one_agent(self):
+        row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "run": 1, "pass": True,
+               "human_messages": 0, "tokens_in": 1, "tokens_out": 1, "cache_read": 0,
+               "cost_usd": 0.01, "wall_s": 1}
+        text = harness.report([{**row, "model": "a"}, {**row, "model": "b", "pass": False}])
+        self.assertIn("| lol (a) | 1/1 |", text)
+        self.assertIn("| lol (b) | 0/1 |", text)
+
+
+class TestCommittedTasks(unittest.TestCase):
+    def test_the_task_set_is_valid(self):
+        tasks = harness.load_tasks(harness.TASKS_DIR)
+        self.assertEqual(len(tasks), 20)
+        self.assertEqual({t.kind for t in tasks}, set(harness.KINDS))
+        self.assertTrue(all(t.repo.startswith("https://github.com/") for t in tasks))
+
+
+if __name__ == "__main__":
+    unittest.main()

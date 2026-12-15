@@ -1,0 +1,10 @@
+{
+  "id": "10-parse-extra-types-docs",
+  "kind": "docs",
+  "repo": "https://github.com/r1chardj0n3s/parse",
+  "base": "0d2d28fbccf023d0485be21aaccc95de88e92eaa",
+  "gold": "f50fa73d0d767823ad90a8a86f6b396197c4b6fb",
+  "hidden": [],
+  "setup": "",
+  "check": "bash \"$EVAL_TASK_DIR/check.sh\""
+}

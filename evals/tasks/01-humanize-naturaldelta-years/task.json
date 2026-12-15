@@ -1,0 +1,12 @@
+{
+  "id": "01-humanize-naturaldelta-years",
+  "kind": "bugfix",
+  "repo": "https://github.com/python-humanize/humanize",
+  "base": "ca892b368a535a79cc5e2181d052245b94fd6652",
+  "gold": "392aef707c0e74341ab4a51420984e9ea6b566c5",
+  "hidden": [
+    "tests/test_time.py"
+  ],
+  "setup": "",
+  "check": "uv run -q --no-project --python 3.12 --with pytest --with freezegun --with-editable . python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_time.py -k naturaldelta"
+}

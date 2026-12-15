@@ -1,0 +1,12 @@
+{
+  "id": "07-tabulate-preserve-whitespace-arg",
+  "kind": "refactor",
+  "repo": "https://github.com/astanin/python-tabulate",
+  "base": "62203dea1a5cdea16d70099b94a56d9007cc81e8",
+  "gold": "422b36ec1191f07ff0816a0e3701ee3874afdb96",
+  "hidden": [
+    "test/test_output.py"
+  ],
+  "setup": "",
+  "check": "PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider -o addopts='' test/test_output.py -k preserve_whitespace && PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -c 'import tabulate; assert not hasattr(tabulate, \"PRESERVE_WHITESPACE\"), \"module constant PRESERVE_WHITESPACE still exists\"'"
+}

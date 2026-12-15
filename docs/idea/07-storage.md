@@ -16,20 +16,25 @@ lol never creates `.lol/` inside a repo. It reads `.opencode/`, `.codex/`, `.cur
 
 ## `lol.db` schema (sketch)
 ```sql
-sessions   (id, parent_id, cwd, repo_root, branch, title, models_json, model, created_at, updated_at, status,
+sessions   (id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, updated_at, status,
             message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, cost_usd)   -- counter caches
-messages   (id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached, created_at)
+messages   (id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached,
+            snapshot_tree, complete, created_at)   -- complete = 0 while a streamed message is partial
 usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd, at)
-catalog    (profile, provider, model_id, context, fetched_at)
-kv         (key, value)                 -- default_model, last_session:<repo>, update_check_at
-heavy_slots(id, pid, host, repo, cmd, started_at)
+usage_daily(day, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd)  -- rollups of pruned sessions
+catalog    (profile, provider, model_id, context, price_in, price_out, fetched_at)
+kv         (key, value)                 -- default_model, last_session:<repo>, update_check_at, maintenance_at
+heavy_slots(id, pid, pid_start, host, repo, cmd, started_at)
+heavy_queue(id, pid, pid_start, host, repo, cmd, requested_at)   -- FIFO waiters for a heavy slot
+procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started_at)  -- child groups to reap after a crash
 ```
-- Messages are written as they stream (a crash loses at most one partial chunk). `lol -c` resumes from the DB.
+`scope` is the retention key (repo root, else cwd). `cost_usd` is NULL while no price is known (shown blank, never `$0`); on a session it includes its subagents, and `tokens_subs` is their tokens.
+- Messages are written as they stream: the row exists from the first delta and is checkpointed every 2 s, so a crash loses at most the last 2 s of a partial message. `lol -c` resumes from the DB.
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
 - Migrations: `PRAGMA user_version`, forward-only, run on open.
 
 ## One process per session
-Resuming takes a lock: `~/.lol/locks/<session>.lock` created with `O_CREAT|O_EXCL`, holding pid + process start time. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. A lock whose pid is dead or whose start time doesn't match (PID reuse) is stale and taken over.
+Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover).
 
 ## Retention: latest 4
 - **Sessions: the latest 4 per repo** (per cwd outside a repo). Starting a 5th deletes the oldest's messages and snapshots. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.

@@ -1,16 +1,16 @@
 # 11 — Release, update, site
 
 ## Releases
-- Tag `vX.Y.Z` on `main` → GitHub Actions builds the matrix, attaches `lol-<os>-<arch>.tar.gz` + `SHA256SUMS`, writes notes from conventional commits.
+- Tag `vX.Y.Z` on `main` → `.github/workflows/release.yml` builds the matrix, attaches `lol-<os>-<arch>.gz` (the bare binary: what `install.sh` and `lol update` fetch, no tar parser needed) + `lol-<os>-<arch>.tar.gz` (binary, LICENSE, README) + `SHA256SUMS` + `SHA256SUMS.sig` (Ed25519, key in `src/lol/update/pubkey.hpp` and `install.sh`) + `install.sh`, a build-provenance attestation, and notes from conventional commits (`ci/release-notes.sh`). A tag with a `-` (`v0.2.0-rc.1`) is a pre-release. After publishing, CI runs `install.sh` + `lol update` on Alpine, Debian 11, Ubuntu 24.04 and Fedora, on both arches.
 - Matrix: `linux-x86_64`, `linux-aarch64`, fully static musl ([12-architecture.md](12-architecture.md)). **Linux first**: macOS arm64 comes after v1 ([decision 005](../decisions/005-linux-first.md)).
-- Install: `curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh` → `~/.local/bin/lol` (adds it to PATH via the shell rc if missing), then runs `lol init` when stdin is a TTY. AUR / deb later.
+- Install: `curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh` → `~/.local/bin/lol` (adds it to PATH via the shell rc if missing), then runs `lol init` when on a terminal (`/dev/tty`: under `curl | sh` stdin is the pipe). It verifies the signature with OpenSSL 3 when present (else checks SHA-256 only and says so), then the SHA-256, then runs `lol --version` before installing. `LOL_VERSION=v0.2.0` pins a tag. AUR / deb later.
 
 ## `lol update`
-1. `GET https://api.github.com/repos/developerz-ai/lol/releases/latest` (or `--pre`).
-2. Same version → "up to date", exit 0.
-3. Download the asset for this os/arch + `SHA256SUMS`; verify; extract next to the binary as `lol.new`.
-4. `rename(lol.new, lol)` (atomic on the same fs); print old → new + the release notes' first lines.
-- Passive check once a day (timestamp in `lol.db kv`), one dim line in the REPL banner: `lol 0.4.0 available · lol update`. Never auto-installs.
+1. `GET https://api.github.com/repos/developerz-ai/lol/releases/latest` (or `--pre`: the newest of `/releases`, pre-releases included). `GITHUB_TOKEN` is sent to the API only.
+2. Same or older version → "up to date", exit 0. A package-managed path (`/usr/bin`, `/nix/store`, snap, Homebrew) → "update lol with <manager>"; an unwritable dir → `fix: sudo lol update`.
+3. Download `SHA256SUMS` + `.sig` and verify the Ed25519 signature against the compiled-in key, then the `.gz` for this os/arch against the signed sum; decompress (CRC-checked) next to the binary as `.lol.update.<pid>`, fsync, and smoke-test `--version`.
+4. `rename(.lol.update.<pid>, lol)` (atomic on the same fs) + fsync the dir; print old → new + the release notes' first lines. Any failure leaves the old binary and no temp file.
+- Passive check once a day (timestamp in `lol.db kv`), one dim line in the REPL banner: `lol 0.4.0 available · lol update`. Never auto-installs. Off with `LOL_NO_UPDATE_CHECK=1`.
 
 ## Site — GitHub Pages, a Bun script
 - `site/build.ts` renders static HTML to `site/dist/`, deployed to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` touching `site/`, `docs/idea/`, `install.sh` or `README.md`, and on every published release. Not Ultimate: its static export can't serve under `/lol/` ([decision 006](../decisions/006-site-generator.md)).

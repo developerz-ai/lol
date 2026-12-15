@@ -1,0 +1,146 @@
+#pragma once
+
+#include "lol/store/clock.hpp"
+#include "lol/store/db.hpp"
+#include "lol/store/error.hpp"
+#include "lol/store/usage.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::store {
+
+// Retention (docs/idea/07-storage.md): the latest 4 top-level sessions per repo (per cwd outside a
+// repo). Subagent sessions hang off their parent and go with it.
+inline constexpr int kSessionsKept = 4;
+
+// Defaults are spelled out so designated initializers may omit fields under GCC's
+// -Wmissing-field-initializers.
+// NOLINTBEGIN(readability-redundant-member-init)
+struct NewSession {
+    std::optional<std::int64_t> parent_id = {}; // set for a subagent's session
+    std::string cwd = {};
+    std::string repo_root = {}; // empty outside a repo
+    std::string branch = {};
+    std::string title = {};
+    std::string model = {};
+    std::string models_json = "[]";
+};
+
+// NOLINTEND(readability-redundant-member-init)
+
+struct Session {
+    std::int64_t id = 0;
+    std::optional<std::int64_t> parent_id;
+    std::string cwd;
+    std::string repo_root;
+    std::string branch;
+    std::string scope;
+    std::string title;
+    std::string models_json;
+    std::string model;
+    TimePoint created_at;
+    TimePoint updated_at;
+    std::string status;
+    std::int64_t message_count = 0;
+    Tokens tokens;                  // own
+    std::int64_t tokens_subs = 0;   // all descendants' in + out + cached
+    std::optional<double> cost_usd; // own + descendants; nullopt = no known price yet
+};
+
+struct Created {
+    std::int64_t id = 0;
+    std::vector<std::int64_t> pruned; // sessions deleted by retention (their snapshots go too)
+};
+
+// NOLINTBEGIN(readability-redundant-member-init)
+struct NewMessage {
+    std::string role = {};         // system | user | assistant | tool
+    std::string content_json = {}; // the contracts § 1 Message as JSON; opaque to the store
+    std::string model = {};
+    Tokens tokens = {};
+    std::optional<std::string> snapshot_tree = {};
+    bool complete = true; // false while a streamed message is still arriving
+};
+
+// NOLINTEND(readability-redundant-member-init)
+
+struct StoredMessage {
+    std::int64_t id = 0;
+    std::int64_t seq = 0;
+    std::string role;
+    std::string content_json;
+    std::string model;
+    Tokens tokens;
+    std::optional<std::string> snapshot_tree;
+    bool complete = true;
+    TimePoint created_at;
+};
+
+// The retention key: repo root when in a repo, else the cwd.
+[[nodiscard]] std::string scope_of(std::string_view cwd, std::string_view repo_root);
+
+} // namespace lol::store
+
+namespace lol::store::sessions {
+
+// Creates a session. A top-level one also enforces retention on its scope in the same
+// transaction: the 5th session prunes the oldest (rolling its usage up into usage_daily first).
+[[nodiscard]] Result<Created> create(Db& db, const NewSession& session, TimePoint now);
+
+[[nodiscard]] Result<Session> get(Db& db, std::int64_t id);
+
+// Top-level sessions of a scope, most recently used first: /resume, lol -r N, lol -c.
+[[nodiscard]] Result<std::vector<Session>>
+latest(Db& db, std::string_view scope, int limit = kSessionsKept);
+
+// A session's direct subagents, oldest first (status line: per-subagent counters).
+[[nodiscard]] Result<std::vector<Session>> children(Db& db, std::int64_t id);
+
+// Every scope that has a top-level session: the repos lol has seen.
+[[nodiscard]] Result<std::vector<std::string>> scopes(Db& db);
+
+// Every repo root a session was started in.
+[[nodiscard]] Result<std::vector<std::string>> repo_roots(Db& db);
+
+[[nodiscard]] Result<void> set_title(Db& db, std::int64_t id, std::string_view title);
+
+[[nodiscard]] Result<void> set_status(Db& db, std::int64_t id, std::string_view status);
+
+[[nodiscard]] Result<void>
+set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
+
+// Keeps the newest `keep` top-level sessions of a scope; returns every deleted id.
+[[nodiscard]] Result<std::vector<std::int64_t>>
+prune(Db& db, std::string_view scope, int keep = kSessionsKept);
+
+// Deletes a session with its subagents, messages and usage (usage rolled up first); returns
+// every deleted id.
+[[nodiscard]] Result<std::vector<std::int64_t>> remove(Db& db, std::int64_t id);
+
+} // namespace lol::store::sessions
+
+namespace lol::store::messages {
+
+// Appends with the next seq and bumps the session's message_count and updated_at in one txn.
+// Returns the message id.
+[[nodiscard]] Result<std::int64_t>
+append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now);
+
+// Rewrites a message's content (a streamed message's checkpoint, or its final form).
+[[nodiscard]] Result<void> update(Db& db,
+                                  std::int64_t message_id,
+                                  std::string_view content_json,
+                                  bool complete,
+                                  const Tokens& tokens,
+                                  TimePoint now);
+
+[[nodiscard]] Result<void> set_snapshot(Db& db, std::int64_t message_id, std::string_view tree);
+
+// A session's messages in seq order, partial ones included (complete == false).
+[[nodiscard]] Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id);
+
+} // namespace lol::store::messages

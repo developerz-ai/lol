@@ -1,0 +1,12 @@
+{
+  "id": "04-parse-uppercase-types",
+  "kind": "feature",
+  "repo": "https://github.com/r1chardj0n3s/parse",
+  "base": "4ded1bc8897b29f7a1c905b21ce1cf40f9e733a6",
+  "gold": "ffad578b1129bfe2a572a3eb35329fc37bfcd22b",
+  "hidden": [
+    "tests/test_parse.py"
+  ],
+  "setup": "",
+  "check": "PYTHONPATH=. uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_parse.py -k test_numbers"
+}

@@ -1,0 +1,14 @@
+{
+  "id": "13-content-disposition-empty-filename",
+  "kind": "bugfix",
+  "repo": "https://github.com/jshttp/content-disposition",
+  "base": "cecbb49f858c6e9cb50718483cea6c98b353f42f",
+  "gold": "5d5d71cb07062c9571e998a9b0ad28e02457f9bb",
+  "hidden": [
+    "src/create.spec.ts",
+    "src/format.spec.ts"
+  ],
+  "setup": "npm install --ignore-scripts --no-audit --no-fund --no-package-lock",
+  "check": "npx vitest run src/create.spec.ts src/format.spec.ts -t 'empty (file name|parameter values)'",
+  "notes": "base has no package-lock.json (it is gitignored there), so setup installs the devDependency ranges without writing a lock file."
+}

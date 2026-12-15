@@ -1,0 +1,7 @@
+{
+  "startup_ms": { "budget": 5, "min_delta": 0.5, "unit": "ms, median of `lol -v`" },
+  "binary_mb": { "budget": 15, "min_delta": 0.25, "unit": "MiB, stripped release binary" },
+  "idle_rss_mb": { "budget": 25, "min_delta": 1, "unit": "MiB, REPL after 2 s idle" },
+  "stream_rss_mb": { "budget": 80, "min_delta": 2, "unit": "MiB, peak with 6 subagents streaming" },
+  "first_token_ms": { "budget": 10, "min_delta": 1, "unit": "ms, spawn to first text event" }
+}

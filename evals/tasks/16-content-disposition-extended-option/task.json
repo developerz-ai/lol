@@ -1,0 +1,14 @@
+{
+  "id": "16-content-disposition-extended-option",
+  "kind": "feature",
+  "repo": "https://github.com/jshttp/content-disposition",
+  "base": "3d217fb8d86a4d914ffcb9955fedd114d5f7ed46",
+  "gold": "c6b15c86fc2ce66ab4861f11aca6d533c46e38ce",
+  "hidden": [
+    "src/format.spec.ts",
+    "src/parse.spec.ts"
+  ],
+  "setup": "npm install --ignore-scripts --no-audit --no-fund --no-package-lock",
+  "check": "npx vitest run src/format.spec.ts src/parse.spec.ts -t '\"extended\" option'",
+  "notes": "base has no package-lock.json (it is gitignored there), so setup installs the devDependency ranges without writing a lock file."
+}

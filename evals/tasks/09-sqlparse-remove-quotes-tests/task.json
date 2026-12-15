@@ -1,0 +1,10 @@
+{
+  "id": "09-sqlparse-remove-quotes-tests",
+  "kind": "test",
+  "repo": "https://github.com/andialbrecht/sqlparse",
+  "base": "e2698819c4481ad6fdf04f2caf018ff4b6181e6c",
+  "gold": "4235eb89a904216aef9d9ef36a0381be885c87a9",
+  "hidden": [],
+  "setup": "",
+  "check": "bash \"$EVAL_TASK_DIR/check.sh\""
+}
