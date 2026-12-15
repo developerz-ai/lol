@@ -584,18 +584,21 @@ TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
 TEST_CASE("guards: public text with a home path, scratch path or secret is refused", "[guards]") {
     const auto home = scan_public_text("ok line\nsee " + home_path() + "\n");
     REQUIRE(home.has_value());
-    CHECK(home->contains("line 2"));
-    CHECK(home->contains("home directory"));
+    const std::string home_text = home.value_or("");
+    CHECK(home_text.contains("line 2"));
+    CHECK(home_text.contains("home directory"));
 
     const auto scratch = scan_public_text(std::string("log at /tmp/cla") + "ude-1001/x/out.txt");
     REQUIRE(scratch.has_value());
-    CHECK(scratch->contains("scratch path"));
+    const std::string scratch_text = scratch.value_or("");
+    CHECK(scratch_text.contains("scratch path"));
 
     const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
     const auto secret = scan_public_text("token " + key);
     REQUIRE(secret.has_value());
-    CHECK(secret->contains("secret"));
-    CHECK_FALSE(secret->contains(key)); // the value never echoes back
+    const std::string secret_text = secret.value_or("");
+    CHECK(secret_text.contains("secret"));
+    CHECK_FALSE(secret_text.contains(key)); // the value never echoes back
 }
 
 TEST_CASE("guards: ordinary public text passes the scan", "[guards]") {

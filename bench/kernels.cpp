@@ -291,7 +291,7 @@ std::vector<Case> cases(std::size_t mib) {
                            (void)cap.feed(std::string_view(*text).substr(at, kChunk));
                        }
                        cap.finish();
-                       return static_cast<std::size_t>(cap.lines());
+                       return cap.lines();
                    }});
     return out;
 }

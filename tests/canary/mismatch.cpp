@@ -10,6 +10,7 @@ int* volatile block = nullptr; // NOLINT(cppcoreguidelines-avoid-non-const-globa
 
 int main() {
     block = new int[16]{}; // NOLINT(cppcoreguidelines-owning-memory)
-    delete block;          // NOLINT(cppcoreguidelines-owning-memory): the planted mismatch
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,clang-analyzer-unix.MismatchedDeallocator)
+    delete block; // the planted mismatch
     return 0;
 }

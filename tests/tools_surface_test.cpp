@@ -49,7 +49,8 @@ struct Surface {
     explicit Surface(Tier tier) {
         REQUIRE(register_builtins(registry, {.done_when = true, .forge = true, .tier = tier}));
         for (auto& t : mcp::gateway_tools(manager, tier)) {
-            REQUIRE(registry.add(std::move(t)));
+            const bool added = registry.add(std::move(t));
+            REQUIRE(added);
         }
     }
 };
@@ -220,10 +221,12 @@ TEST_CASE("tool_surface: the MCP gateway's definitions never depend on the manag
     Registry a;
     Registry b;
     for (auto& t : mcp::gateway_tools(empty, Tier::main)) {
-        REQUIRE(a.add(std::move(t)));
+        const bool added = a.add(std::move(t));
+        REQUIRE(added);
     }
     for (auto& t : mcp::gateway_tools(other, Tier::main)) {
-        REQUIRE(b.add(std::move(t)));
+        const bool added = b.add(std::move(t));
+        REQUIRE(added);
     }
     CHECK(a.names() == std::vector<std::string>{
                            "mcp_list_tools", "mcp_describe_tools", "mcp_call", "mcp_fetch_result"});
