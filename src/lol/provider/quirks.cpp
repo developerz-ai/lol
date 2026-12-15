@@ -113,16 +113,19 @@ bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
     // "'max_tokens' is not supported … use 'max_completion_tokens'": the first named is the bad
     // one. Only a refused name switches fields: "invalid value for max_completion_tokens: must
     // be at least 1" is about the value, and the other spelling would fail the same way.
-    const bool refused = names_an_unsupported_parameter(body);
+    // With one name in the message, that one is refused; with both, the first.
     const auto max_tokens_at = body.find("max_tokens");
     const auto completion_at = body.find("max_completion_tokens");
-    if (refused && max_tokens_at != body.npos && completion_at != body.npos &&
-        max_tokens_at < completion_at && quirks.max_tokens_field == MaxTokensField::max_tokens) {
-        quirks.max_tokens_field = MaxTokensField::max_completion_tokens;
-    } else if (refused && completion_at != body.npos &&
-               (max_tokens_at == body.npos || completion_at < max_tokens_at) &&
-               quirks.max_tokens_field == MaxTokensField::max_completion_tokens) {
-        quirks.max_tokens_field = MaxTokensField::max_tokens;
+    if (names_an_unsupported_parameter(body) &&
+        (max_tokens_at != body.npos || completion_at != body.npos)) {
+        const auto refused_field = max_tokens_at < completion_at
+                                       ? MaxTokensField::max_tokens
+                                       : MaxTokensField::max_completion_tokens;
+        if (quirks.max_tokens_field == refused_field) {
+            quirks.max_tokens_field = refused_field == MaxTokensField::max_tokens
+                                          ? MaxTokensField::max_completion_tokens
+                                          : MaxTokensField::max_tokens;
+        }
     }
 
     if (mentions(body, "stream_options")) {
@@ -134,10 +137,13 @@ bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
     if (mentions(body, "prompt_cache_key")) {
         quirks.prompt_cache_key = false;
     }
+    // ThinkingFormat::openai is reasoning_effort in Chat and a reasoning object in Responses: a
+    // refusal naming either turns it off.
     if (mentions(body, "reasoning_content")) {
         quirks.replay_reasoning = false;
-    } else if ((quirks.thinking == ThinkingFormat::openai && mentions(body, "reasoning_effort")) ||
-               (quirks.thinking == ThinkingFormat::openrouter && mentions(body, "reasoning")) ||
+    } else if (((quirks.thinking == ThinkingFormat::openai ||
+                 quirks.thinking == ThinkingFormat::openrouter) &&
+                mentions(body, "reasoning")) ||
                (quirks.thinking == ThinkingFormat::thinking_object && mentions(body, "thinking")) ||
                (quirks.thinking == ThinkingFormat::qwen && mentions(body, "enable_thinking"))) {
         quirks.thinking = ThinkingFormat::none;

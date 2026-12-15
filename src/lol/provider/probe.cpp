@@ -91,6 +91,18 @@ Dialect pick_dialect(const Capabilities& caps, std::string_view model) {
     return caps.anthropic ? Dialect::anthropic : Dialect::openai_chat;
 }
 
+namespace {
+
+// An Anthropic Messages response: {"type": "message", ...}.
+bool is_message(std::string_view body) {
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(body, ec);
+    const auto* o = ec ? nullptr : v.if_object();
+    return o != nullptr && json::string_at(*o, "type") == "message";
+}
+
+} // namespace
+
 std::string probe_cache_key(std::string_view name, std::string_view base_url) {
     return std::format("probe:{}:{}", name, endpoint_identity(base_url));
 }
@@ -124,7 +136,7 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
         co_return std::unexpected(Error{.kind = ErrorKind::http,
                                         .status = static_cast<int>(list->status),
                                         .message = "the key was refused",
-                                        .body = redact(std::move(list->body), endpoint.key),
+                                        .body = redact(std::move(list->body), endpoint),
                                         .provider = endpoint.name});
     }
 
@@ -135,12 +147,14 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
         co_return std::unexpected(Error{.kind = ErrorKind::http,
                                         .status = static_cast<int>(list->status),
                                         .message = "the model list is unavailable",
-                                        .body = redact(std::move(list->body), endpoint.key),
+                                        .body = redact(std::move(list->body), endpoint),
                                         .provider = endpoint.name});
     }
     Capabilities caps{};
-    bool conclusive = true;
     const auto shape = listed ? model_list_shape(list->body) : ListShape::unknown;
+    // A 200 that is no model list (a maintenance page) says nothing: assume Chat for now, but
+    // ask again next time. Only a missing list endpoint (404/405) is an answer.
+    bool conclusive = !listed || shape != ListShape::unknown;
     if (shape == ListShape::anthropic) {
         caps.anthropic = true;
     } else {
@@ -163,11 +177,13 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
             if (!one) {
                 co_return std::unexpected(transport_error(one.error(), endpoint));
             }
-            caps.anthropic = one->status >= 200 && one->status < 300;
-            // 400/401/403/404/405: the Messages API is refused. 429 or 5xx: no answer yet, so
-            // use the result for now and probe again next time.
+            // Support needs a real Messages answer, not just a 200 (a router's HTML fallback).
+            caps.anthropic = one->status >= 200 && one->status < 300 && is_message(one->body);
+            // 400/401/403/404/405: the Messages API is refused. 429, 5xx or a 200 that is no
+            // message: no answer yet, so use the result for now and probe again next time.
             constexpr std::array<unsigned, 6> kRefused{400, 401, 403, 404, 405, 422};
-            conclusive = caps.anthropic || std::ranges::contains(kRefused, one->status);
+            conclusive =
+                conclusive && (caps.anthropic || std::ranges::contains(kRefused, one->status));
         }
     }
     if (conclusive) {

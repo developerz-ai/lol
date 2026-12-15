@@ -271,16 +271,24 @@ StopReason map_finish(std::string_view reason) {
 }
 
 // prompt_tokens counts cached input too; split it so Usage::in means uncached input everywhere.
+// Token counts are untrusted: negative ones count as zero, and the cached parts are clamped to
+// the prompt, so the subtraction can neither overflow nor go below zero.
+std::int64_t count_at(const boost::json::object& o, std::string_view key) {
+    return std::max<std::int64_t>(0, json::int_at(o, key).value_or(0));
+}
+
 Usage usage_of(const boost::json::object& u) {
-    const auto prompt = json::int_at(u, "prompt_tokens").value_or(0);
-    std::int64_t cached = json::int_at(u, "prompt_cache_hit_tokens").value_or(0); // DeepSeek
+    const auto prompt = count_at(u, "prompt_tokens");
+    std::int64_t cached = count_at(u, "prompt_cache_hit_tokens"); // DeepSeek
     std::int64_t written = 0;
     if (const auto* details = json::object_at(u, "prompt_tokens_details")) {
-        cached = std::max(cached, json::int_at(*details, "cached_tokens").value_or(0));
-        written = json::int_at(*details, "cache_write_tokens").value_or(0);
+        cached = std::max(cached, count_at(*details, "cached_tokens"));
+        written = count_at(*details, "cache_write_tokens");
     }
-    return Usage{.in = std::max<std::int64_t>(0, prompt - cached - written),
-                 .out = json::int_at(u, "completion_tokens").value_or(0),
+    cached = std::min(cached, prompt);
+    written = std::min(written, prompt - cached);
+    return Usage{.in = prompt - cached - written,
+                 .out = count_at(u, "completion_tokens"),
                  .cache_read = cached,
                  .cache_write = written};
 }
@@ -339,6 +347,10 @@ private:
             if (const auto refusal = json::string_at(*delta, "refusal"); !refusal.empty()) {
                 refused_ = true;
                 out.on_event(TextDelta{refusal});
+            }
+            if (const auto* legacy = json::object_at(*delta, "function_call")) {
+                // The pre-tools API: one call, no id, the function object directly in the delta.
+                on_tool_delta(boost::json::object{{"index", 0}, {"function", *legacy}}, 0, out);
             }
             if (const auto* calls = json::array_at(*delta, "tool_calls")) {
                 std::int64_t position = 0;

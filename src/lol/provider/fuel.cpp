@@ -36,7 +36,15 @@ std::optional<int> digits(std::string_view s, std::size_t pos, std::size_t width
     return value;
 }
 
+// Years a provider timestamp may carry. SystemTime counts nanoseconds from 1970 and holds about
+// ±292 years; keeping dates inside 1970–2200 leaves room for offsets and for `t - now`.
+constexpr int kFirstYear = 1970;
+constexpr int kLastYear = 2200;
+
 std::optional<SystemTime> make_time(int y, int mo, int d, int h, int mi, int s) {
+    if (y < kFirstYear || y > kLastYear) {
+        return std::nullopt;
+    }
     const std::chrono::year_month_day ymd{std::chrono::year{y},
                                           std::chrono::month{static_cast<unsigned>(mo)},
                                           std::chrono::day{static_cast<unsigned>(d)}};
@@ -175,8 +183,8 @@ Error http_error(net::Response& r, const Endpoint& endpoint) {
     return Error{.kind = ErrorKind::http,
                  .status = static_cast<int>(r.status),
                  .message = "fuel reading failed",
-                 .body = redact(std::move(r.body), endpoint.key),
-                 .headers = std::move(r.headers),
+                 .body = redact(std::move(r.body), endpoint),
+                 .headers = decision_headers(std::move(r.headers), endpoint),
                  .provider = endpoint.name};
 }
 
@@ -299,7 +307,9 @@ std::optional<milliseconds> parse_duration(std::string_view text) {
 std::optional<milliseconds> retry_after(std::span<const net::Header> headers, SystemTime now) {
     if (const auto ms = net::find_header(headers, "retry-after-ms")) {
         if (const auto v = to_double(*ms)) {
-            return to_wait(*v);
+            if (const auto wait = to_wait(*v)) {
+                return wait; // an unusable value falls through to Retry-After
+            }
         }
     }
     const auto value = net::find_header(headers, "retry-after");
@@ -315,30 +325,53 @@ std::optional<milliseconds> retry_after(std::span<const net::Header> headers, Sy
     return std::nullopt;
 }
 
+namespace {
+
+// Request and token windows, Anthropic's and OpenAI's spelling.
+struct Window {
+    std::string_view limit, remaining, reset;
+};
+
+constexpr std::array<Window, 6> kWindows{{
+    {"anthropic-ratelimit-requests-limit",
+     "anthropic-ratelimit-requests-remaining",
+     "anthropic-ratelimit-requests-reset"},
+    {"anthropic-ratelimit-tokens-limit",
+     "anthropic-ratelimit-tokens-remaining",
+     "anthropic-ratelimit-tokens-reset"},
+    {"anthropic-ratelimit-input-tokens-limit",
+     "anthropic-ratelimit-input-tokens-remaining",
+     "anthropic-ratelimit-input-tokens-reset"},
+    {"anthropic-ratelimit-output-tokens-limit",
+     "anthropic-ratelimit-output-tokens-remaining",
+     "anthropic-ratelimit-output-tokens-reset"},
+    {"x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests"},
+    {"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"},
+}};
+
+// The latest reset among windows at zero: quota decisions need every exhausted window (a request
+// window back in 1 s does not help while the token window is empty for an hour).
+std::optional<SystemTime> latest_exhausted_reset(std::span<const net::Header> headers,
+                                                 SystemTime now) {
+    std::optional<SystemTime> latest{};
+    for (const auto& w : kWindows) {
+        const auto remaining_text = net::find_header(headers, w.remaining);
+        const auto remaining = remaining_text ? to_double(*remaining_text) : std::nullopt;
+        const auto reset_text = net::find_header(headers, w.reset);
+        if (!remaining || *remaining > 0 || !reset_text) {
+            continue;
+        }
+        if (const auto reset = parse_reset(*reset_text, now)) {
+            latest = latest ? std::max(*latest, *reset) : *reset;
+        }
+    }
+    return latest;
+}
+
+} // namespace
+
 std::optional<FuelReading> reading_from_rate_limit_headers(std::span<const net::Header> headers,
                                                            SystemTime now) {
-    struct Window {
-        std::string_view limit, remaining, reset;
-    };
-
-    static constexpr std::array<Window, 6> kWindows{{
-        {"anthropic-ratelimit-requests-limit",
-         "anthropic-ratelimit-requests-remaining",
-         "anthropic-ratelimit-requests-reset"},
-        {"anthropic-ratelimit-tokens-limit",
-         "anthropic-ratelimit-tokens-remaining",
-         "anthropic-ratelimit-tokens-reset"},
-        {"anthropic-ratelimit-input-tokens-limit",
-         "anthropic-ratelimit-input-tokens-remaining",
-         "anthropic-ratelimit-input-tokens-reset"},
-        {"anthropic-ratelimit-output-tokens-limit",
-         "anthropic-ratelimit-output-tokens-remaining",
-         "anthropic-ratelimit-output-tokens-reset"},
-        {"x-ratelimit-limit-requests",
-         "x-ratelimit-remaining-requests",
-         "x-ratelimit-reset-requests"},
-        {"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"},
-    }};
     std::optional<FuelReading> scarcest{};
     for (const auto& w : kWindows) {
         const auto limit_text = net::find_header(headers, w.limit);
@@ -421,7 +454,7 @@ std::optional<FuelReading> reading_from_pool_status(std::string_view body) {
 }
 
 std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
-    if (error.status != 429 && error.status != 402) {
+    if (error.status != 429 && error.status != 402 && error.status != 529) { // 529: overloaded
         return std::nullopt;
     }
     // Every source is checked: a short Retry-After (retry in 5 s) can sit next to a body that
@@ -445,10 +478,7 @@ std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) 
     if (auto t = long_enough(reset_in_text(error.body))) {
         return t;
     }
-    if (const auto r = reading_from_rate_limit_headers(error.headers, now); r && r->exhausted) {
-        return long_enough(r->reset_at);
-    }
-    return std::nullopt;
+    return long_enough(latest_exhausted_reset(error.headers, now));
 }
 
 void FuelGauge::update(std::string_view provider, FuelReading reading) {

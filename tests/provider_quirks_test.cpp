@@ -151,6 +151,8 @@ TEST_CASE("endpoint: plain http is refused except to a local model", "[provider]
     CHECK(at("http://localhost:8000/v1").has_value());
     CHECK(at("http://127.0.0.1:8000/v1").has_value());
     CHECK(at("http://[::1]:8000/v1").has_value());
+    CHECK_FALSE(at("http://127.0.0.1.example.test/v1").has_value()); // a name, not an address
+    CHECK_FALSE(at("http://127.evil.example.test/v1").has_value());
 }
 
 TEST_CASE("endpoint: API paths keep the base query; cache identities drop credentials",
@@ -161,9 +163,51 @@ TEST_CASE("endpoint: API paths keep the base query; cache identities drop creden
           "https://x.example.test/openai/v1/models");
     CHECK(api_url("https://x.example.test/v1/", "/models") == "https://x.example.test/v1/models");
 
+    CHECK(api_url("https://x.example.test/v1?tenant=work", "/models?limit=1000") ==
+          "https://x.example.test/v1/models?limit=1000&tenant=work");
+
     CHECK(endpoint_identity("https://user:secret@example.com/v1/?key=secret#f") ==
-          "https://example.com/v1");
+          "https://example.com/v1?key=*");
     CHECK(endpoint_identity("https://x.example.test") == "https://x.example.test");
+    // A tenant tells two endpoints apart; a credential's value never shows.
+    CHECK(endpoint_identity("https://x.example.test/v1?tenant=work&token=abc") ==
+          "https://x.example.test/v1?tenant=work&token=*");
+    CHECK(endpoint_identity("https://x.example.test/v1?tenant=work") !=
+          endpoint_identity("https://x.example.test/v1?tenant=home"));
+}
+
+TEST_CASE("redaction: every secret an endpoint carries, short keys as whole tokens",
+          "[provider][endpoint]") {
+    const Endpoint e{.name = "p",
+                     .base_url = "https://user:pa55word@example.com/v1?sig=abcdefghij",
+                     .key = "short7k"};
+    CHECK(redact("bad key short7k, sig abcdefghij, pw pa55word", e) ==
+          "bad key [redacted], sig [redacted], pw [redacted]");
+    CHECK(redact("ashort7kb stays", e) == "ashort7kb stays"); // inside a word: not the key
+    CHECK(redact("anything", std::string_view{}) == "anything");
+
+    const auto kept = decision_headers({{"Retry-After", "3"},
+                                        {"x-ratelimit-reset-tokens", "1s"},
+                                        {"x-echo-key", "short7k"},
+                                        {"set-cookie", "a=b"}},
+                                       e);
+    REQUIRE(kept.size() == 2);
+    CHECK(kept[0].name == "Retry-After");
+    CHECK(kept[1].name == "x-ratelimit-reset-tokens");
+}
+
+TEST_CASE("quirks: a refused active field switches even without the other name",
+          "[provider][quirks]") {
+    Quirks q{.max_tokens_field = MaxTokensField::max_tokens};
+    CHECK(learn_from_400(R"({"error":{"message":"Unknown parameter: 'max_tokens'."}})", q));
+    CHECK(q.max_tokens_field == MaxTokensField::max_completion_tokens);
+    CHECK(learn_from_400(
+        R"({"error":{"message":"Unsupported parameter: 'max_completion_tokens'."}})", q));
+    CHECK(q.max_tokens_field == MaxTokensField::max_tokens);
+
+    Quirks r{.thinking = ThinkingFormat::openai};
+    CHECK(learn_from_400(R"({"error":{"message":"Unsupported parameter: 'reasoning'."}})", r));
+    CHECK(r.thinking == ThinkingFormat::none);
 }
 
 TEST_CASE("quirks: a value error never switches the token field; require_parameters stays",

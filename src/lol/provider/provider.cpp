@@ -20,7 +20,13 @@ constexpr std::size_t kTurnArenaBytes = std::size_t{64} << 10U;
 // caps their sum, so a provider that never stops cannot grow the message until memory runs out.
 constexpr std::size_t kMaxTurnBytes = std::size_t{32} << 20U;
 
+// What an event makes the assembler keep. A tool call costs its id and name plus a fixed record,
+// so a stream of empty calls cannot grow without bound either.
 std::size_t payload_bytes(const StreamEvent& event) {
+    constexpr std::size_t kCallRecord = 128;
+    if (const auto* e = std::get_if<ToolCallStart>(&event)) {
+        return kCallRecord + e->id.size() + e->name.size();
+    }
     if (const auto* e = std::get_if<TextDelta>(&event)) {
         return e->text.size();
     }
@@ -38,7 +44,8 @@ std::size_t payload_bytes(const StreamEvent& event) {
 // nothing more is forwarded and reading stops).
 class TurnSink final : public EventSink {
 public:
-    TurnSink(EventSink& caller, Assembler& assembler) : caller_(caller), assembler_(assembler) {}
+    TurnSink(EventSink& caller, Assembler& assembler, const Endpoint& endpoint)
+        : caller_(caller), assembler_(assembler), endpoint_(endpoint) {}
 
     void on_event(const StreamEvent& event) override {
         if (over_budget_) {
@@ -52,8 +59,16 @@ public:
         if (is_output(event)) {
             output_started_ = true;
         }
-        if (const auto* e = std::get_if<ProviderError>(&event); e != nullptr && !error_) {
-            error_ = std::pair{e->status, std::string{e->body}};
+        if (const auto* e = std::get_if<ProviderError>(&event)) {
+            // An error event may echo the key: the caller only ever sees it redacted.
+            auto body = redact(std::string{e->body}, endpoint_);
+            const StreamEvent safe = ProviderError{.status = e->status, .body = body};
+            caller_.on_event(safe);
+            assembler_.on_event(safe);
+            if (!error_) {
+                error_ = std::pair{e->status, std::move(body)};
+            }
+            return;
         }
         caller_.on_event(event);
         assembler_.on_event(event);
@@ -68,6 +83,7 @@ public:
 private:
     EventSink& caller_;
     Assembler& assembler_;
+    const Endpoint& endpoint_;
     bool output_started_ = false;
     bool over_budget_ = false;
     std::size_t bytes_ = 0;
@@ -140,7 +156,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         net::SseParser parser(&arena);
         auto decoder = make_decoder(dialect_);
         Assembler assembler{};
-        TurnSink turn(sink, assembler);
+        TurnSink turn(sink, assembler, endpoint);
         std::optional<std::string> parse_error{};
 
         const auto drain = [&](auto&& pull) {
@@ -186,8 +202,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             }
             base.kind = ErrorKind::http;
             base.status = static_cast<int>(response->status);
-            base.body = redact(std::move(response->body), endpoint.key);
-            base.headers = std::move(response->headers);
+            base.body = redact(std::move(response->body), endpoint);
+            base.headers = decision_headers(std::move(response->headers), endpoint);
             co_return std::unexpected(std::move(base));
         }
         if (turn.over_budget()) {
@@ -201,7 +217,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             decoder->finish(turn);
         }
         base.output_started = turn.output_started();
-        base.headers = std::move(response->headers);
+        base.headers = decision_headers(std::move(response->headers), endpoint);
         if (parse_error) {
             base.kind = ErrorKind::stream;
             base.message = *parse_error;
@@ -211,7 +227,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             base.kind = ErrorKind::stream;
             base.status = e->first;
             base.message = e->first == 0 ? "malformed stream event" : "error event in stream";
-            base.body = redact(e->second, endpoint.key);
+            base.body = e->second; // redacted when the event arrived
             co_return std::unexpected(std::move(base));
         }
         if (!assembler.stopped()) {

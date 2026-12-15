@@ -1,5 +1,7 @@
 #include "lol/provider/endpoint.hpp"
 
+#include <boost/asio/ip/address.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -62,16 +64,57 @@ std::string api_root(std::string_view base_url) {
 
 std::string api_url(std::string_view base_url, std::string_view path) {
     const auto cut = base_url.find_first_of("?#");
-    const auto query = cut == std::string_view::npos ? std::string_view{} : base_url.substr(cut);
+    auto query = cut == std::string_view::npos ? std::string_view{} : base_url.substr(cut);
+    query = query.substr(0, query.find('#'));
     std::string url = api_root(base_url.substr(0, cut)) + std::string{path};
-    if (query.starts_with('?')) {
-        url += query.substr(0, query.find('#'));
+    if (query.size() > 1) { // "?a=b": joined with the path's own query, if it has one
+        url += path.find('?') == std::string_view::npos ? '?' : '&';
+        url += query.substr(1);
     }
     return url;
 }
 
+namespace {
+
+bool iequals(std::string_view a, std::string_view b) {
+    return std::ranges::equal(
+        a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
+// Query parameters whose value is a credential by name.
+bool secret_name(std::string_view name) {
+    static constexpr std::array<std::string_view, 9> kSecret{"key",
+                                                             "api_key",
+                                                             "apikey",
+                                                             "api-key",
+                                                             "token",
+                                                             "access_token",
+                                                             "secret",
+                                                             "sig",
+                                                             "password"};
+    return std::ranges::any_of(kSecret, [&](std::string_view s) { return iequals(name, s); });
+}
+
+// Calls `f(name, value)` for each "name=value" of a query (without the leading '?').
+template <typename F>
+void each_param(std::string_view query, F&& f) {
+    while (!query.empty()) {
+        const auto amp = query.find('&');
+        const auto pair = query.substr(0, amp);
+        const auto eq = pair.find('=');
+        f(pair.substr(0, eq),
+          eq == std::string_view::npos ? std::string_view{} : pair.substr(eq + 1));
+        query = amp == std::string_view::npos ? std::string_view{} : query.substr(amp + 1);
+    }
+}
+
+} // namespace
+
 std::string endpoint_identity(std::string_view base_url) {
-    base_url = base_url.substr(0, base_url.find_first_of("?#"));
+    base_url = base_url.substr(0, base_url.find('#'));
+    const auto q = base_url.find('?');
+    const auto query = q == std::string_view::npos ? std::string_view{} : base_url.substr(q + 1);
+    base_url = base_url.substr(0, q);
     std::string_view scheme{};
     if (const auto at = base_url.find("://"); at != std::string_view::npos) {
         scheme = base_url.substr(0, at + 3);
@@ -89,7 +132,66 @@ std::string endpoint_identity(std::string_view base_url) {
     std::string out{scheme};
     out += authority;
     out += path;
+    // Non-secret parameters (a tenant, an API version) tell two endpoints apart; a credential's
+    // value never appears.
+    char sep = '?';
+    each_param(query, [&](std::string_view name, std::string_view value) {
+        out += sep;
+        out += name;
+        out += '=';
+        out += secret_name(name) ? std::string_view{"*"} : value;
+        sep = '&';
+    });
     return out;
+}
+
+std::vector<std::string> secrets_of(const Endpoint& endpoint) {
+    std::vector<std::string> out{};
+    if (!endpoint.key.empty()) {
+        out.push_back(endpoint.key);
+    }
+    std::string_view url = endpoint.base_url;
+    if (const auto scheme = url.find("://"); scheme != std::string_view::npos) {
+        const auto authority =
+            url.substr(scheme + 3, url.find_first_of("/?#", scheme + 3) - (scheme + 3));
+        if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
+            const auto userinfo = authority.substr(0, at);
+            if (const auto colon = userinfo.find(':'); colon != std::string_view::npos) {
+                out.emplace_back(userinfo.substr(colon + 1));
+            }
+        }
+    }
+    if (const auto q = url.find('?'); q != std::string_view::npos) {
+        each_param(url.substr(q + 1, url.find('#', q) - q - 1),
+                   [&](std::string_view name, std::string_view value) {
+                       if (secret_name(name) && !value.empty()) {
+                           out.emplace_back(value);
+                       }
+                   });
+    }
+    return out;
+}
+
+std::string redact(std::string text, const Endpoint& endpoint) {
+    for (const auto& secret : secrets_of(endpoint)) {
+        text = redact(std::move(text), secret);
+    }
+    return text;
+}
+
+std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
+                                          const Endpoint& endpoint) {
+    std::erase_if(headers, [](const net::Header& h) {
+        std::string name(h.name);
+        std::ranges::transform(
+            name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return name != "retry-after" && name != "retry-after-ms" &&
+               !name.starts_with("x-ratelimit-") && !name.starts_with("anthropic-ratelimit-");
+    });
+    for (auto& h : headers) {
+        h.value = redact(std::move(h.value), endpoint);
+    }
+    return headers;
 }
 
 std::expected<void, Error> check_endpoint(const Endpoint& endpoint) {
@@ -97,8 +199,11 @@ std::expected<void, Error> check_endpoint(const Endpoint& endpoint) {
     if (url.starts_with("https://")) {
         return {};
     }
+    // Loopback means the address itself, not a name that merely starts with "127.".
     const auto host = host_of(url);
-    const bool loopback = host == "localhost" || host == "::1" || host.starts_with("127.");
+    boost::system::error_code ec{};
+    const auto address = boost::asio::ip::make_address(host, ec);
+    const bool loopback = host == "localhost" || (!ec && address.is_loopback());
     if (url.starts_with("http://") && loopback) {
         return {};
     }

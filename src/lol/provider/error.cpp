@@ -1,6 +1,7 @@
 #include "lol/provider/error.hpp"
 
 #include <array>
+#include <cctype>
 #include <format>
 #include <utility>
 
@@ -56,14 +57,25 @@ bool can_fail_over(const Error& error) {
 
 std::string redact(std::string text, std::string_view secret) {
     constexpr std::string_view kMark = "[redacted]";
-    // Real keys are long; replacing a few characters would garble text and protect nothing.
-    constexpr std::size_t kMinSecret = 8;
-    if (secret.size() < kMinSecret) {
+    // A long secret is replaced wherever it appears. A short one only where it stands alone as a
+    // token, so a seven-character key echoed back is hidden while "k" inside a word is not.
+    constexpr std::size_t kLong = 8;
+    const auto word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
+    };
+    if (secret.empty()) {
         return text;
     }
-    for (auto at = text.find(secret); at != std::string::npos;
-         at = text.find(secret, at + kMark.size())) {
-        text.replace(at, secret.size(), kMark);
+    for (auto at = text.find(secret); at != std::string::npos;) {
+        const auto end = at + secret.size();
+        const bool alone =
+            (at == 0 || !word(text[at - 1])) && (end == text.size() || !word(text[end]));
+        if (secret.size() >= kLong || alone) {
+            text.replace(at, secret.size(), kMark);
+            at = text.find(secret, at + kMark.size());
+        } else {
+            at = text.find(secret, at + 1);
+        }
     }
     return text;
 }

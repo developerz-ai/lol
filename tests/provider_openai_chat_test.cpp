@@ -256,3 +256,31 @@ TEST_CASE("chat encoder: tool images follow the whole run of tool replies", "[pr
     CHECK(m[3].at("role") == "user");
     CHECK(m[3].at("content").as_array()[0].at("image_url").at("url") == "data:image/png;base64,P");
 }
+
+TEST_CASE("chat decoder: the legacy function_call delta is a tool call", "[provider][chat]") {
+    auto decoder = make_decoder(Dialect::openai_chat);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"choices":[{"index":0,"delta":{"function_call":{"name":"read","arguments":"{\"path\":"}}}]})",
+        sink);
+    decoder->on_event(
+        "", R"({"choices":[{"index":0,"delta":{"function_call":{"arguments":"\"a\"}"}}}]})", sink);
+    decoder->on_event(
+        "", R"({"choices":[{"index":0,"delta":{},"finish_reason":"function_call"}]})", sink);
+    decoder->finish(sink);
+    const auto starts = std::ranges::count_if(
+        sink.lines, [](const std::string& l) { return l.starts_with("tool_start:"); });
+    CHECK(starts == 1);
+    CHECK(std::ranges::find(sink.lines, "stop:tool_use") != sink.lines.end());
+}
+
+TEST_CASE("chat decoder: hostile token counts never overflow", "[provider][chat]") {
+    auto decoder = make_decoder(Dialect::openai_chat);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"choices":[],"usage":{"prompt_tokens":9223372036854775807,"completion_tokens":1,"prompt_cache_hit_tokens":-1}})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, "usage:9223372036854775807/1/0/0") != sink.lines.end());
+}

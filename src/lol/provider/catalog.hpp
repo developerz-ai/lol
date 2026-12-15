@@ -48,7 +48,8 @@ struct ModelInfo {
     bool operator==(const ModelInfo&) const = default;
 };
 
-// models.dev, reduced to what lol reads, keyed by normalize_id() (first-party entries win).
+// models.dev, reduced to what lol reads, keyed "<models.dev provider id>/<model id>" exactly
+// ("openai/gpt-5", "openrouter/openai/gpt-5").
 using ModelsDev = std::map<std::string, ModelInfo, std::less<>>;
 
 // "openai/GPT-5.5:free" → "gpt-5.5": lower case, vendor prefix and ":variant" dropped.
@@ -64,9 +65,13 @@ parse_model_list(std::string_view body);
 // limit: {context, output}, cost: {input, output, cache_read, cache_write}, release_date}}}}.
 [[nodiscard]] std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body);
 
-// Fills fields the provider's list left unknown; the provider's own values win. A
-// provider-qualified id ("vendor/x") never takes a first-party price: resellers set their own.
-void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev);
+// The models.dev provider id of the seller behind an endpoint ("" when unknown).
+[[nodiscard]] std::string models_dev_seller(const Endpoint& endpoint);
+
+// Fills fields the provider's list left unknown; the provider's own values win. Limits and names
+// come from any entry of the same model; a price only from `seller`'s entry for that exact id, so
+// an unknown seller (a local server, a router lol has no table for) never gets someone else's.
+void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller);
 
 // The real context limit a context-overflow error states, e.g. "maximum context length is
 // 131072 tokens" or "prompt is too long: 210000 tokens > 200000 maximum".

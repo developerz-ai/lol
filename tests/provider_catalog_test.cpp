@@ -93,12 +93,13 @@ TEST_CASE("parse_model_list reads every source's shape", "[provider][catalog]") 
 TEST_CASE("models.dev: first-party entry wins, enrich fills only unknowns", "[provider][catalog]") {
     const auto dev = parse_models_dev(kModelsDev);
     REQUIRE(dev.has_value());
-    REQUIRE(dev->contains("gpt-test"));
-    CHECK(dev->at("gpt-test").name == "GPT Test");
+    REQUIRE(dev->contains("openai/gpt-test"));
+    REQUIRE(dev->contains("openrouter/openai/gpt-test"));
+    CHECK(dev->at("openai/gpt-test").name == "GPT Test");
 
     auto models = *parse_model_list(kOpenAiList);
     models.push_back(ModelInfo{.id = "openai/GPT-Test:beta", .context = 5});
-    enrich(models, *dev);
+    enrich(models, *dev, "openai");
     CHECK(models[0].context == 400000);
     CHECK(models[0].max_output == 128000);
     CHECK(models[0].tools == true);
@@ -343,7 +344,65 @@ TEST_CASE("catalog: enrichment is retried after a models.dev outage; resellers k
     CHECK(t.requests.size() == 3);
 
     std::vector<ModelInfo> resold{ModelInfo{.id = "reseller/gpt-test"}};
-    enrich(resold, *parse_models_dev(kModelsDev));
+    enrich(resold, *parse_models_dev(kModelsDev), "openrouter");
     CHECK(resold[0].context == 400000);         // limits carry over
     CHECK_FALSE(resold[0].pricing.has_value()); // the first party's price does not
+}
+
+TEST_CASE("enrich prices only from the serving seller's own entry", "[provider][catalog]") {
+    const auto dev = must(parse_models_dev(kModelsDev));
+    // A local server listing the same id: limits help, OpenAI's price would be a made-up cost.
+    std::vector<ModelInfo> local{ModelInfo{.id = "gpt-test"}};
+    enrich(local, dev, models_dev_seller(ep("local", "http://localhost:8000/v1")));
+    CHECK(local[0].context == 400000);
+    CHECK_FALSE(local[0].pricing.has_value());
+
+    std::vector<ModelInfo> direct{ModelInfo{.id = "gpt-test"}};
+    enrich(direct, dev, models_dev_seller(ep("openai", "https://api.openai.com/v1")));
+    CHECK(direct[0].pricing == Pricing{.in = 1.25, .out = 10, .cache_read = 0.125});
+
+    CHECK(models_dev_seller(ep("zai", "https://api.z.ai/api/coding/paas/v4")) == "zai-coding-plan");
+    CHECK(models_dev_seller(ep("x", "https://llm.example.com/v1")).empty());
+}
+
+TEST_CASE("probe: a 200 that is no model list or no message is not cached", "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    const auto maintenance = ep("m", "https://llm.example.test/v1");
+    t.push(ok("<html>maintenance</html>"));
+    CHECK(*run(probe(t, kv, maintenance)) == Capabilities{.openai_chat = true});
+    CHECK(kv.values.empty());
+
+    const auto router = ep("r", "https://router.example.test");
+    t.push(ok(kOpenRouterList));
+    t.push(ok("<html>fallback</html>")); // /messages answered by a catch-all page
+    CHECK(*run(probe(t, kv, router)) == Capabilities{.openai_chat = true});
+    CHECK(kv.values.empty());
+}
+
+TEST_CASE("catalog: cancelling the models.dev fetch cancels the call", "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(net_error(lol::net::Code::cancelled, "cancelled"));
+    const auto r = run(catalog.models(ep("openai", "https://api.openai.com/v1")));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::cancelled);
+}
+
+TEST_CASE("catalog: endpoints that differ by tenant keep separate lists", "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(ep("p", "https://llm.example.test/v1?tenant=work"))).has_value());
+    t.push(ok(R"({"data":[{"id":"home-model"}]})"));
+    const auto home = run(catalog.models(ep("p", "https://llm.example.test/v1?tenant=home")));
+    REQUIRE(home.has_value());
+    REQUIRE(home->models.size() == 1);
+    CHECK(home->models[0].id == "home-model");
 }

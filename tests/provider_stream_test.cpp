@@ -247,3 +247,45 @@ TEST_CASE("stream: a turn that outgrows its byte budget is stopped", "[provider]
     CHECK(r.error().message == "turn output over 32 MiB");
     CHECK(r.error().output_started);
 }
+
+TEST_CASE("stream: an error event echoing the key reaches the caller redacted",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(response(
+        200, "data: {\"error\":{\"code\":401,\"message\":\"bad key sk-test-0123456789\"}}\n\n"));
+    auto ep = chat_endpoint();
+    ep.key = "sk-test-0123456789";
+    Provider p(ep, {.transport = transport});
+
+    struct ErrorBodies final : EventSink {
+        std::vector<std::string> bodies;
+
+        void on_event(const StreamEvent& event) override {
+            if (const auto* e = std::get_if<ProviderError>(&event)) {
+                bodies.emplace_back(e->body);
+            }
+        }
+    } sink;
+
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    REQUIRE(sink.bodies.size() == 1);
+    CHECK(sink.bodies[0].find("sk-test") == std::string::npos);
+    CHECK(sink.bodies[0].find("[redacted]") != std::string::npos);
+    CHECK(r.error().body.find("sk-test") == std::string::npos);
+}
+
+TEST_CASE("stream: an error keeps only the headers retries and quotas read", "[provider][stream]") {
+    FakeTransport transport;
+    auto r401 = response(401, "{}");
+    r401.headers = {{"retry-after", "1"}, {"x-echo", "sk-test-0123456789"}};
+    transport.push(std::move(r401));
+    auto ep = chat_endpoint();
+    ep.key = "sk-test-0123456789";
+    Provider p(ep, {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    REQUIRE(r.error().headers.size() == 1);
+    CHECK(r.error().headers[0].name == "retry-after");
+}

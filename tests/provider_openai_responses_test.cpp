@@ -106,3 +106,47 @@ TEST_CASE("responses decoder: arguments only in .done still arrive", "[provider]
     CHECK(sink.lines == std::vector<std::string>{
                             "tool_start:c:glob", R"(tool_args:c:{"pattern":"*"})", "tool_end:c"});
 }
+
+TEST_CASE("responses decoder: an empty delta does not hide the final arguments",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "", R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":""})", sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"pattern\":\"*\"}"})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, R"(tool_args:c:{"pattern":"*"})") != sink.lines.end());
+}
+
+TEST_CASE("responses decoder: arguments only in the finished item still arrive",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}})",
+        sink);
+    CHECK(sink.lines == std::vector<std::string>{
+                            "tool_start:c:glob", R"(tool_args:c:{"pattern":"*"})", "tool_end:c"});
+}
+
+TEST_CASE("responses decoder: hostile token counts never go negative", "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.completed","response":{"usage":{"input_tokens":9223372036854775807,"output_tokens":-5,"input_tokens_details":{"cached_tokens":-1}}}})",
+        sink);
+    CHECK(sink.lines ==
+          std::vector<std::string>{"usage:9223372036854775807/0/0/0", "stop:end_turn"});
+}

@@ -43,9 +43,21 @@ struct Endpoint {
 // ("https://x.test/v1?api-version=1", "/models") → "https://x.test/v1/models?api-version=1".
 [[nodiscard]] std::string api_url(std::string_view base_url, std::string_view path);
 
-// The base URL without userinfo, query or fragment: what cache keys may hold. A key in the
-// URL ("?key=…", "user:pass@") must never reach lol.db.
+// The base URL as cache keys may hold it: no userinfo or fragment, and query parameters kept
+// with credential values ("key", "token", "sig", …) replaced by "*". A tenant or API version
+// still tells endpoints apart; a key in the URL never reaches lol.db.
 [[nodiscard]] std::string endpoint_identity(std::string_view base_url);
+
+// Everything secret an endpoint carries: its key, a userinfo password, credential query values.
+[[nodiscard]] std::vector<std::string> secrets_of(const Endpoint& endpoint);
+
+// redact() for each of secrets_of(endpoint).
+[[nodiscard]] std::string redact(std::string text, const Endpoint& endpoint);
+
+// The response headers an Error keeps: only those retry and quota decisions read (retry-after*,
+// *ratelimit*), with secrets redacted.
+[[nodiscard]] std::vector<net::Header> decision_headers(std::vector<net::Header> headers,
+                                                        const Endpoint& endpoint);
 
 // Refuses to send the key in clear text: https, or http to a loopback host (a local model).
 [[nodiscard]] std::expected<void, Error> check_endpoint(const Endpoint& endpoint);

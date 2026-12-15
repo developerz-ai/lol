@@ -217,29 +217,68 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
                     info.created = unix_seconds(*t);
                 }
             }
-            const bool reseller = raw_id.find('/') != std::string_view::npos;
-            // First-party entries (bare ids) win the normalized key over resellers' copies.
-            auto key = normalize_id(raw_id);
-            if (const auto it = out.find(key);
-                it == out.end() || (!reseller && it->second.id.find('/') != std::string::npos)) {
-                out.insert_or_assign(std::move(key), std::move(info));
-            }
+            out.insert_or_assign(std::string{std::string_view{provider_id}} + "/" +
+                                     std::string{raw_id},
+                                 std::move(info));
         }
     }
     return out;
 }
 
-void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev) {
+std::string models_dev_seller(const Endpoint& endpoint) {
+    const auto host = host_of(endpoint.base_url);
+
+    struct Seller {
+        std::string_view host, id;
+    };
+
+    static constexpr std::array<Seller, 10> kSellers{{
+        {"api.openai.com", "openai"},
+        {"api.anthropic.com", "anthropic"},
+        {"openrouter.ai", "openrouter"},
+        {"api.deepseek.com", "deepseek"},
+        {"open.bigmodel.cn", "zhipuai"},
+        {"api.moonshot.ai", "moonshotai"},
+        {"api.moonshot.cn", "moonshotai-cn"},
+        {"dashscope.aliyuncs.com", "alibaba"},
+        {"api.groq.com", "groq"},
+        {"api.mistral.ai", "mistral"},
+    }};
+    if (host == "api.z.ai") { // the coding plan is a subscription, priced apart from the API
+        return endpoint.base_url.find("/coding/") != std::string::npos ? "zai-coding-plan" : "zai";
+    }
+    const auto* it = std::ranges::find(kSellers, host, &Seller::host);
+    return it != kSellers.end() ? std::string{it->id} : std::string{};
+}
+
+void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller) {
+    // Limits and names may come from any seller's entry of the same model, the first party's
+    // (a bare id) preferred. Prices only from the serving seller's own entry for that exact id.
+    std::map<std::string, const ModelInfo*, std::less<>> by_name{};
+    for (const auto& [key, info] : dev) {
+        auto name = normalize_id(info.id);
+        const auto it = by_name.find(name);
+        if (it == by_name.end() || (info.id.find('/') == std::string::npos &&
+                                    it->second->id.find('/') != std::string::npos)) {
+            by_name.insert_or_assign(std::move(name), &info);
+        }
+    }
     for (auto& m : models) {
-        const auto it = dev.find(normalize_id(m.id));
-        if (it == dev.end()) {
+        const ModelInfo* own = nullptr;
+        if (!seller.empty()) {
+            if (const auto it = dev.find(std::string{seller} + "/" + m.id); it != dev.end()) {
+                own = &it->second;
+            }
+        }
+        const ModelInfo* any = own;
+        if (any == nullptr) {
+            const auto it = by_name.find(normalize_id(m.id));
+            any = it != by_name.end() ? it->second : nullptr;
+        }
+        if (any == nullptr) {
             continue;
         }
-        const auto& d = it->second;
-        // A reseller's "vendor/x" matched to the first party's "x": limits and names carry over,
-        // the price does not (the reseller sets its own). Unknown beats wrong.
-        const bool same_seller =
-            m.id.find('/') == std::string::npos || d.id.find('/') != std::string::npos;
+        const auto& d = *any;
         if (m.name.empty()) {
             m.name = d.name;
         }
@@ -249,8 +288,8 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev) {
         if (m.max_output == 0) {
             m.max_output = d.max_output;
         }
-        if (!m.pricing && same_seller) {
-            m.pricing = d.pricing;
+        if (!m.pricing && own != nullptr) {
+            m.pricing = own->pricing;
         }
         if (!m.tools) {
             m.tools = d.tools;
@@ -381,7 +420,8 @@ void Catalog::remember(std::string_view provider, const std::vector<ModelInfo>& 
 }
 
 boost::asio::awaitable<std::expected<ModelsDev, Error>> Catalog::models_dev() {
-    constexpr std::string_view kKey = "models.dev";
+    // v2: keyed "<seller>/<id>"; a v1 record (keyed by normalized id) is simply not read.
+    constexpr std::string_view kKey = "models.dev:v2";
     if (const auto raw = cache_.get(kKey)) {
         boost::system::error_code ec{};
         const auto v = boost::json::parse(*raw, ec);
@@ -454,12 +494,13 @@ Catalog::fetch_list(const Endpoint& endpoint) {
             co_return std::unexpected(fetch_error(r.error(), endpoint.name));
         }
         if (r->status != 200) {
-            co_return std::unexpected(Error{.kind = ErrorKind::http,
-                                            .status = static_cast<int>(r->status),
-                                            .message = "model list",
-                                            .body = redact(std::move(r->body), endpoint.key),
-                                            .headers = std::move(r->headers),
-                                            .provider = endpoint.name});
+            co_return std::unexpected(
+                Error{.kind = ErrorKind::http,
+                      .status = static_cast<int>(r->status),
+                      .message = "model list",
+                      .body = redact(std::move(r->body), endpoint),
+                      .headers = decision_headers(std::move(r->headers), endpoint),
+                      .provider = endpoint.name});
         }
         auto parsed = parse_model_list(r->body);
         if (!parsed) {
@@ -517,7 +558,9 @@ Catalog::models(const Endpoint& endpoint) {
     CatalogResult result{};
     auto dev = co_await models_dev();
     if (dev) {
-        enrich(models, *dev);
+        enrich(models, *dev, models_dev_seller(endpoint));
+    } else if (dev.error().kind == ErrorKind::cancelled) {
+        co_return std::unexpected(std::move(dev.error())); // cancelled, not a metadata outage
     } else {
         result.metadata_error = std::move(dev.error());
     }
@@ -530,6 +573,8 @@ Catalog::models(const Endpoint& endpoint) {
 void Catalog::learn_context(const Endpoint& endpoint,
                             std::string_view model,
                             std::int64_t context) {
+    // One lock across read, merge and write: two models learned at once must not drop either.
+    const std::scoped_lock lock(mutex_);
     const auto key = context_key(endpoint);
     boost::json::object learned{};
     if (const auto raw = cache_.get(key)) {
@@ -541,7 +586,6 @@ void Catalog::learn_context(const Endpoint& endpoint,
     }
     learned[model] = context;
     cache_.put(key, boost::json::serialize(learned));
-    const std::scoped_lock lock(mutex_);
     if (const auto it = known_.find(endpoint.name); it != known_.end()) {
         for (auto& m : it->second) {
             if (m.id == model) {

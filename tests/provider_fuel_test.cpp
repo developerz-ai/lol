@@ -168,6 +168,10 @@ TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
 
     CHECK(usage_limit_reset(Error{.status = 429, .headers = {{"retry-after", "3600"}}}, now) ==
           at("2026-12-14T13:00:00Z"));
+    // A 529 (overloaded) with a long reset is a wait too: fail over instead of sleeping an hour.
+    CHECK(usage_limit_reset(Error{.status = 529, .headers = {{"retry-after", "3600"}}}, now) ==
+          at("2026-12-14T13:00:00Z"));
+    CHECK_FALSE(usage_limit_reset(Error{.status = 529, .headers = {{"retry-after", "5"}}}, now));
     CHECK(usage_limit_reset(
               Error{.status = 429,
                     .body = R"({"error":{"details":[{"reset_at":"2026-12-14T13:00:00Z"}]}})"},
@@ -196,6 +200,31 @@ TEST_CASE("usage limits: only far resets are waits", "[provider][fuel]") {
                                 {"anthropic-ratelimit-tokens-remaining", "0"},
                                 {"anthropic-ratelimit-tokens-reset", "2026-12-14T12:30:00Z"}}},
               now) == at("2026-12-14T12:30:00Z"));
+}
+
+TEST_CASE("usage limits: every exhausted window counts, the latest reset wins",
+          "[provider][fuel]") {
+    const auto now = at("2026-12-14T12:00:00Z");
+    CHECK(usage_limit_reset(Error{.status = 429,
+                                  .headers = {{"x-ratelimit-limit-requests", "10"},
+                                              {"x-ratelimit-remaining-requests", "0"},
+                                              {"x-ratelimit-reset-requests", "1s"},
+                                              {"x-ratelimit-limit-tokens", "1000"},
+                                              {"x-ratelimit-remaining-tokens", "0"},
+                                              {"x-ratelimit-reset-tokens", "1h"}}},
+                            now) == at("2026-12-14T13:00:00Z"));
+}
+
+TEST_CASE("time parsers: dates SystemTime cannot hold are refused", "[provider][fuel]") {
+    const auto now = at("2026-12-14T12:00:00Z");
+    CHECK_FALSE(parse_rfc3339("2400-01-01T00:00:00Z").has_value());
+    CHECK_FALSE(parse_rfc3339("1700-01-01T00:00:00Z").has_value());
+    CHECK_FALSE(retry_after({{"retry-after", "Fri, 01 Jan 1700 00:00:00 GMT"}}, now).has_value());
+    CHECK_FALSE(usage_limit_reset(
+        Error{.status = 429, .body = R"({"resetAt":"2400-01-01T00:00:00Z"})"}, now));
+    // An unusable millisecond hint falls back to Retry-After.
+    CHECK(retry_after({{"retry-after-ms", "-1"}, {"retry-after", "3600"}}, now) ==
+          std::chrono::milliseconds{3600000});
 }
 
 TEST_CASE("fuel gauge", "[provider][fuel]") {

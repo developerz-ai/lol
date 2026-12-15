@@ -115,15 +115,18 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
 
 namespace {
 
+// Token counts are untrusted: negative ones count as zero, so the subtraction cannot overflow.
+std::int64_t count_at(const boost::json::object& o, std::string_view key) {
+    return std::max<std::int64_t>(0, json::int_at(o, key).value_or(0));
+}
+
 Usage usage_of(const boost::json::object& u) {
-    const auto input = json::int_at(u, "input_tokens").value_or(0);
+    const auto input = count_at(u, "input_tokens");
     std::int64_t cached = 0;
     if (const auto* details = json::object_at(u, "input_tokens_details")) {
-        cached = json::int_at(*details, "cached_tokens").value_or(0);
+        cached = std::min(input, count_at(*details, "cached_tokens"));
     }
-    return Usage{.in = std::max<std::int64_t>(0, input - cached),
-                 .out = json::int_at(u, "output_tokens").value_or(0),
-                 .cache_read = cached};
+    return Usage{.in = input - cached, .out = count_at(u, "output_tokens"), .cache_read = cached};
 }
 
 class ResponsesDecoder final : public Decoder {
@@ -151,18 +154,23 @@ public:
             }
         } else if (type == "response.function_call_arguments.delta") {
             if (auto* call = find(json::string_at(*o, "item_id"))) {
-                call->saw_args = true;
-                out.on_event(ToolCallArgsDelta{call->call_id, json::string_at(*o, "delta")});
+                const auto delta = json::string_at(*o, "delta");
+                call->saw_args = call->saw_args || !delta.empty();
+                out.on_event(ToolCallArgsDelta{call->call_id, delta});
             }
         } else if (type == "response.function_call_arguments.done") {
             if (auto* call = find(json::string_at(*o, "item_id"));
                 call != nullptr && !call->closed) {
-                if (!call->saw_args) { // the whole args arrived only here
-                    out.on_event(
-                        ToolCallArgsDelta{call->call_id, json::string_at(*o, "arguments")});
+                close_with(*call, json::string_at(*o, "arguments"), out);
+            }
+        } else if (type == "response.output_item.done") {
+            // Some servers put the arguments only in the finished item.
+            if (const auto* item = json::object_at(*o, "item");
+                item != nullptr && json::string_at(*item, "type") == "function_call") {
+                if (auto* call = find(json::string_at(*item, "id"));
+                    call != nullptr && !call->closed) {
+                    close_with(*call, json::string_at(*item, "arguments"), out);
                 }
-                call->closed = true;
-                out.on_event(ToolCallEnd{call->call_id});
             }
         } else if (type == "response.completed" || type == "response.incomplete") {
             complete(*o, type == "response.incomplete", out);
@@ -194,6 +202,15 @@ private:
         bool saw_args = false;
         bool closed = false;
     };
+
+    // Ends a call; `arguments` is the full JSON, sent only when no delta carried any.
+    static void close_with(Call& call, std::string_view arguments, EventSink& out) {
+        if (!call.saw_args && !arguments.empty()) {
+            out.on_event(ToolCallArgsDelta{call.call_id, arguments});
+        }
+        call.closed = true;
+        out.on_event(ToolCallEnd{call.call_id});
+    }
 
     Call* find(std::string_view item_id) {
         const auto it = std::ranges::find(calls_, item_id, &Call::item_id);
