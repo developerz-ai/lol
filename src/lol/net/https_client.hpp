@@ -26,6 +26,11 @@ struct Header {
     std::string value;
 };
 
+// A blocking host lookup: the host's addresses as text ("127.0.0.1", "::1"), or why not.
+// Runs on a thread of its own, which the client never waits for.
+using HostResolver = std::function<std::expected<std::vector<std::string>, std::string>(
+    const std::string& host, std::uint16_t port)>;
+
 // The `{}` initializers below look redundant to clang-tidy, but without them GCC's
 // -Wmissing-field-initializers (an error under -Werror) fires on every designated
 // initializer that leaves a field out, which is how these option structs are meant to be used.
@@ -60,6 +65,7 @@ struct ClientOptions {
     ProxyConfig proxy{};      // default: direct; the app passes ProxyConfig::from_env(std::getenv)
     std::string ca_file{};    // [network] ca_file; empty = probe (find_ca_bundle)
     std::string user_agent{}; // empty = "lol/<version>"
+    HostResolver resolver{};  // empty = the system's getaddrinfo; tests pass a fake
     std::size_t max_idle_per_host = 8;
     std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{90}};
     std::chrono::milliseconds dns_ttl{std::chrono::seconds{60}};

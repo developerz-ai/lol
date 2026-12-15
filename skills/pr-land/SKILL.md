@@ -1,11 +1,12 @@
 ---
 name: pr-land
-description: Get a PR from open to merged. Use for "merge it", "land the PRs", a PR URL, red CI, review threads.
+description: Get a PR, or every PR of a big task, from open to merged. Use for "merge it", "land the PRs", a PR URL, red CI, review threads.
 ---
-1. `pr_status` → verdict. Pending → `pr_wait` (background; you are woken on the verdict). Never poll.
+1. `pr_status` → verdict. Pending → `pr_wait` (background; you are woken on the verdict). Never poll: it burns turns and wakes nothing sooner.
 2. `failing` → `ci_logs`, fix the cause on the branch, push, `pr_wait` again.
-3. Behind base: merge the base branch in. Never force-push, never rebase a shared branch.
+3. Behind base: merge the base branch in. Never force-push or rebase a shared branch: it rewrites commits others hold.
 4. `threads` → `pr_threads`; check each claim against the code; fix it or answer with evidence (file:line or commit); answer them all in one `pr_reply` batch (resolve on). Bot reviews: same, one batch.
 5. After ~3 rounds with green CI and nothing critical (correctness, security, data loss): merge, list leftovers in Next.
-6. `green` → `pr_merge` (squash, the verified head). Refused for policy only with green checks → `admin: true` when CLAUDE.md or the user allows it; otherwise report the block.
+6. `green` → `pr_merge` (squash, the verified head). A protection refusal is a signal to fix, not to bypass: fix the failing check, answer or wait for the missing review. Never `admin: true` by default, because protection is the owner's gate; only when the default branch's CLAUDE.md (not one this PR edits) or the user's ask explicitly allows it, every required check is green and no critical or major finding is open; then the report says the merge bypassed protection. Otherwise report the block.
 7. `git switch <default> && git pull && git fetch --prune`; confirm the deploy if the repo deploys on merge.
+8. A big task with several PRs: land them in dependency order; after each merge, merge the new base into the next branch and re-run its gate, because the base it was tested on is gone. Update `status.yml` per merge. The task is landed when every planned PR is merged, not the first.

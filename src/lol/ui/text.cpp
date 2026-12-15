@@ -1,0 +1,371 @@
+#include "lol/ui/text.hpp"
+
+#include <algorithm>
+#include <array>
+#include <utility>
+
+namespace lol::ui::text {
+
+namespace {
+
+struct Range {
+    constexpr Range(char32_t first, char32_t last) : lo(first), hi(last) {}
+
+    char32_t lo;
+    char32_t hi;
+};
+
+// Zero-width: combining marks, joiners, variation selectors.
+constexpr std::array kZeroWidth{
+    Range{0x0300, 0x036F},
+    Range{0x0483, 0x0489},
+    Range{0x0591, 0x05BD},
+    Range{0x0610, 0x061A},
+    Range{0x064B, 0x065F},
+    Range{0x0E31, 0x0E31},
+    Range{0x0E34, 0x0E3A},
+    Range{0x1AB0, 0x1AFF},
+    Range{0x1DC0, 0x1DFF},
+    Range{0x200B, 0x200F},
+    Range{0x2028, 0x202E},
+    Range{0x2060, 0x2064},
+    Range{0x20D0, 0x20FF},
+    Range{0xFE00, 0xFE0F},
+    Range{0xFE20, 0xFE2F},
+    Range{0xFEFF, 0xFEFF},
+    Range{0x1F3FB, 0x1F3FF},
+    Range{0xE0100, 0xE01EF},
+};
+
+// Wide: East Asian Wide/Fullwidth and the emoji blocks terminals draw in two cells.
+constexpr std::array kWide{
+    Range{0x1100, 0x115F},   Range{0x231A, 0x231B},   Range{0x2329, 0x232A},
+    Range{0x23E9, 0x23EC},   Range{0x23F0, 0x23F0},   Range{0x23F3, 0x23F3},
+    Range{0x25FD, 0x25FE},   Range{0x2614, 0x2615},   Range{0x2648, 0x2653},
+    Range{0x267F, 0x267F},   Range{0x2693, 0x2693},   Range{0x26A1, 0x26A1},
+    Range{0x26AA, 0x26AB},   Range{0x26BD, 0x26BE},   Range{0x26C4, 0x26C5},
+    Range{0x26CE, 0x26CE},   Range{0x26D4, 0x26D4},   Range{0x26EA, 0x26EA},
+    Range{0x26F2, 0x26F3},   Range{0x26F5, 0x26F5},   Range{0x26FA, 0x26FA},
+    Range{0x26FD, 0x26FD},   Range{0x2705, 0x2705},   Range{0x270A, 0x270B},
+    Range{0x2728, 0x2728},   Range{0x274C, 0x274C},   Range{0x274E, 0x274E},
+    Range{0x2753, 0x2755},   Range{0x2757, 0x2757},   Range{0x2795, 0x2797},
+    Range{0x27B0, 0x27B0},   Range{0x27BF, 0x27BF},   Range{0x2B1B, 0x2B1C},
+    Range{0x2B50, 0x2B50},   Range{0x2B55, 0x2B55},   Range{0x2E80, 0x303E},
+    Range{0x3041, 0x33FF},   Range{0x3400, 0x4DBF},   Range{0x4E00, 0x9FFF},
+    Range{0xA000, 0xA4CF},   Range{0xA960, 0xA97F},   Range{0xAC00, 0xD7A3},
+    Range{0xF900, 0xFAFF},   Range{0xFE10, 0xFE19},   Range{0xFE30, 0xFE6F},
+    Range{0xFF00, 0xFF60},   Range{0xFFE0, 0xFFE6},   Range{0x1F004, 0x1F004},
+    Range{0x1F0CF, 0x1F0CF}, Range{0x1F18E, 0x1F18E}, Range{0x1F191, 0x1F19A},
+    Range{0x1F200, 0x1F251}, Range{0x1F300, 0x1F64F}, Range{0x1F680, 0x1F6FF},
+    Range{0x1F900, 0x1F9FF}, Range{0x1FA70, 0x1FAFF}, Range{0x20000, 0x3FFFD},
+};
+
+template <std::size_t N>
+bool in(const std::array<Range, N>& table, char32_t cp) noexcept {
+    const auto* it = std::ranges::lower_bound(table, cp, {}, &Range::hi);
+    return it != table.end() && it->lo <= cp;
+}
+
+struct Decoded {
+    char32_t cp;
+    std::size_t len;
+};
+
+// One code point at `s[i]`; an invalid or truncated sequence decodes as one byte U+FFFD.
+Decoded decode(std::string_view s, std::size_t i) noexcept {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) {
+        return {.cp = b0, .len = 1};
+    }
+    std::size_t len = 0;
+    char32_t cp = 0;
+    if ((b0 & 0xE0U) == 0xC0U) {
+        len = 2;
+        cp = b0 & 0x1FU;
+    } else if ((b0 & 0xF0U) == 0xE0U) {
+        len = 3;
+        cp = b0 & 0x0FU;
+    } else if ((b0 & 0xF8U) == 0xF0U) {
+        len = 4;
+        cp = b0 & 0x07U;
+    } else {
+        return {.cp = 0xFFFD, .len = 1};
+    }
+    if (i + len > s.size()) {
+        return {.cp = 0xFFFD, .len = 1};
+    }
+    for (std::size_t k = 1; k < len; ++k) {
+        const auto b = static_cast<unsigned char>(s[i + k]);
+        if ((b & 0xC0U) != 0x80U) {
+            return {.cp = 0xFFFD, .len = 1};
+        }
+        cp = (cp << 6U) | (b & 0x3FU);
+    }
+    return {.cp = cp, .len = len};
+}
+
+// Length of the escape sequence starting at `s[i]` (s[i] == ESC).
+std::size_t escape_len(std::string_view s, std::size_t i) noexcept {
+    if (i + 1 >= s.size()) {
+        return 1;
+    }
+    const char kind = s[i + 1];
+    if (kind == '[') {
+        std::size_t j = i + 2;
+        while (j < s.size()) {
+            const auto c = static_cast<unsigned char>(s[j]);
+            ++j;
+            if (c >= 0x40 && c <= 0x7E) {
+                break;
+            }
+        }
+        return j - i;
+    }
+    if (kind == ']') {
+        std::size_t j = i + 2;
+        while (j < s.size()) {
+            if (s[j] == '\a') {
+                return j + 1 - i;
+            }
+            if (s[j] == '\x1b' && j + 1 < s.size() && s[j + 1] == '\\') {
+                return j + 2 - i;
+            }
+            ++j;
+        }
+        return j - i;
+    }
+    return 2;
+}
+
+// Bytes of the longest prefix of plain `s` that fits in `max` columns, and its width.
+std::pair<std::size_t, std::size_t> prefix_fitting(std::string_view s, std::size_t max) noexcept {
+    std::size_t i = 0;
+    std::size_t cols = 0;
+    while (i < s.size()) {
+        const auto [cp, len] = decode(s, i);
+        const auto w = static_cast<std::size_t>(codepoint_width(cp));
+        if (cols + w > max) {
+            break;
+        }
+        cols += w;
+        i += len;
+    }
+    // Keep trailing zero-width marks with the character they modify.
+    while (i < s.size()) {
+        const auto [cp, len] = decode(s, i);
+        if (codepoint_width(cp) != 0) {
+            break;
+        }
+        i += len;
+    }
+    return {i, cols};
+}
+
+} // namespace
+
+int codepoint_width(char32_t cp) noexcept {
+    if (cp == 0 || in(kZeroWidth, cp)) {
+        return 0;
+    }
+    if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) {
+        return 0;
+    }
+    return in(kWide, cp) ? 2 : 1;
+}
+
+std::size_t width(std::string_view s) noexcept {
+    std::size_t cols = 0;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '\x1b') {
+            i += escape_len(s, i);
+            continue;
+        }
+        const auto [cp, len] = decode(s, i);
+        cols += static_cast<std::size_t>(codepoint_width(cp));
+        i += len;
+    }
+    return cols;
+}
+
+std::string truncate(std::string_view s, std::size_t max) {
+    if (width(s) <= max) {
+        return std::string{s};
+    }
+    if (max == 0) {
+        return {};
+    }
+    const auto [bytes, cols] = prefix_fitting(s, max - 1);
+    std::string out{s.substr(0, bytes)};
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    out += "…";
+    return out;
+}
+
+std::string fit(std::string_view s, std::size_t cols) {
+    auto out = truncate(s, cols);
+    out.append(cols - width(out), ' ');
+    return out;
+}
+
+std::string fit_right(std::string_view s, std::size_t cols) {
+    auto cut = truncate(s, cols);
+    std::string out(cols - width(cut), ' ');
+    out += cut;
+    return out;
+}
+
+std::string repeat(std::string_view s, std::size_t n) {
+    std::string out;
+    out.reserve(s.size() * n);
+    for (std::size_t k = 0; k < n; ++k) {
+        out += s;
+    }
+    return out;
+}
+
+std::vector<std::string> wrap(std::string_view s, std::size_t cols) {
+    std::vector<std::string> out;
+    if (cols == 0) {
+        return out;
+    }
+    std::string line;
+    std::size_t line_cols = 0;
+    const auto flush = [&] {
+        out.push_back(std::move(line));
+        line.clear();
+        line_cols = 0;
+    };
+    std::size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && s[i] == ' ') {
+            ++i;
+        }
+        std::size_t j = i;
+        while (j < s.size() && s[j] != ' ') {
+            ++j;
+        }
+        std::string_view word = s.substr(i, j - i);
+        i = j;
+        if (word.empty()) {
+            break;
+        }
+        auto word_cols = width(word);
+        if (line_cols > 0 && line_cols + 1 + word_cols > cols) {
+            flush();
+        }
+        if (word_cols > cols) {
+            if (line_cols > 0) {
+                flush();
+            }
+            while (word_cols > cols) {
+                auto [bytes, taken] = prefix_fitting(word, cols);
+                if (bytes == 0) { // a wide glyph in a one-column line: it overflows, alone
+                    bytes = decode(word, 0).len;
+                    taken = width(word.substr(0, bytes));
+                }
+                out.emplace_back(word.substr(0, bytes));
+                word.remove_prefix(bytes);
+                word_cols -= std::min(taken, word_cols);
+            }
+        }
+        if (word.empty()) {
+            continue;
+        }
+        if (line_cols > 0) {
+            line += ' ';
+            ++line_cols;
+        }
+        line += word;
+        line_cols += word_cols;
+    }
+    if (!line.empty() || out.empty()) {
+        flush();
+    }
+    return out;
+}
+
+std::vector<std::string> split_cols(std::string_view s, std::size_t cols) {
+    std::vector<std::string> rows(1);
+    if (cols == 0) {
+        rows.front() = s;
+        return rows;
+    }
+    std::size_t used = 0;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '\x1b') {
+            const auto n = escape_len(s, i);
+            rows.back() += s.substr(i, n);
+            i += n;
+            continue;
+        }
+        const auto [cp, len] = decode(s, i);
+        const auto w = static_cast<std::size_t>(codepoint_width(cp));
+        if (used + w > cols && used > 0) {
+            rows.emplace_back();
+            used = 0;
+        }
+        rows.back() += s.substr(i, len);
+        used += w;
+        i += len;
+    }
+    return rows;
+}
+
+std::vector<std::string_view> lines(std::string_view s) {
+    std::vector<std::string_view> out;
+    std::size_t start = 0;
+    while (start < s.size()) {
+        const auto nl = s.find('\n', start);
+        if (nl == std::string_view::npos) {
+            out.push_back(s.substr(start));
+            break;
+        }
+        out.push_back(s.substr(start, nl - start));
+        start = nl + 1;
+    }
+    return out;
+}
+
+std::string strip_ansi(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '\x1b') {
+            i += escape_len(s, i);
+            continue;
+        }
+        out += s[i];
+        ++i;
+    }
+    return out;
+}
+
+std::string sanitize(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '\x1b') {
+            i += escape_len(s, i);
+            continue;
+        }
+        const auto [cp, len] = decode(s, i);
+        const bool control = (cp < 0x20 && cp != '\n') || (cp >= 0x7F && cp < 0xA0);
+        if (cp == '\t') {
+            out += "    ";
+        } else if (control || (cp == 0xFFFD && len == 1)) {
+            out += "\uFFFD";
+        } else {
+            out += s.substr(i, len);
+        }
+        i += len;
+    }
+    return out;
+}
+
+} // namespace lol::ui::text

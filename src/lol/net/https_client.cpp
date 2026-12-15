@@ -19,7 +19,6 @@
 #include <sys/socket.h>
 
 #include <boost/asio/as_tuple.hpp>
-#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/execution/context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/query.hpp>
@@ -27,7 +26,6 @@
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
@@ -49,11 +47,14 @@
 #include <cstdlib>
 #include <deque>
 #include <format>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <ranges>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #pragma GCC diagnostic pop
@@ -79,6 +80,8 @@ constexpr int kKeepAliveIdleSeconds = 30;
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
 constexpr std::size_t kMaxCachedSessions = 64; // TLS sessions, one per host
 constexpr std::size_t kMaxDnsEntries = 256;
+constexpr std::size_t kMaxLookups = 32; // lookup threads alive in the process
+constexpr unsigned kMaxInterim = 8;     // 1xx heads before the final one
 
 constexpr std::array<std::string_view, 5> kCrossOriginSafe = {
     "accept", "accept-language", "cache-control", "content-type", "user-agent"};
@@ -121,6 +124,11 @@ std::string base64(std::string_view in) {
                                   static_cast<int>(in.size()));
     out.resize(static_cast<std::size_t>(n));
     return out;
+}
+
+// A request target without its query, for messages: a query may carry an API key.
+std::string_view without_query(std::string_view target) {
+    return target.substr(0, target.find('?'));
 }
 
 // Host header: the port only when it isn't the scheme's default.
@@ -182,11 +190,18 @@ struct Connection {
     // Plain TCP, or TLS over it (heap-held: an SSL stream is not cheaply movable).
     using Transport = std::variant<beast::tcp_stream, std::unique_ptr<TlsStream>>;
 
-    Connection(std::string pool_key, std::string tls_host, Transport t)
-        : key(std::move(pool_key)), host(std::move(tls_host)), transport(std::move(t)) {}
+    Connection(std::string pool_key,
+               std::string tls_host,
+               asio::execution_context* context,
+               Transport t)
+        : key(std::move(pool_key))
+        , owner(context)
+        , host(std::move(tls_host))
+        , transport(std::move(t)) {}
 
     std::string key;
-    std::string host; // for the TLS session cache
+    asio::execution_context* owner; // the io_context whose services run this socket
+    std::string host;               // for the TLS session cache
     Transport transport;
     beast::flat_buffer buffer;
     std::unique_ptr<std::array<char, kReadBuffer>> body; // allocated on first body read
@@ -230,8 +245,52 @@ using detail::Connection;
 
 namespace detail {
 
+using Endpoints = std::vector<tcp::endpoint>;
+
+// One name lookup per host:port at a time: callers arriving while it runs wait for its answer
+// instead of starting another, so a stalled DNS server never piles up resolver work. Callers
+// poll for the answer: the lookup's thread never touches a caller's io_context.
+struct Lookup {
+    std::mutex mutex;
+    std::optional<std::expected<Endpoints, std::string>> result;
+};
+
+// The DNS cache and the running lookups. Shared with the lookup threads, which outlive the
+// client when getaddrinfo stalls: nothing here refers back to the client.
+struct DnsState {
+    struct Entry {
+        Endpoints endpoints;
+        Clock::time_point expires;
+    };
+
+    std::mutex mutex; // guards both maps
+    std::unordered_map<std::string, Entry> cache;
+    std::unordered_map<std::string, std::shared_ptr<Lookup>> running;
+
+    // Under `mutex`.
+    std::optional<Endpoints> cached(const std::string& key) const {
+        if (auto it = cache.find(key); it != cache.end() && it->second.expires > Clock::now()) {
+            return it->second.endpoints;
+        }
+        return std::nullopt;
+    }
+
+    // Under `mutex`.
+    void store(const std::string& key, Endpoints endpoints, std::chrono::milliseconds ttl) {
+        if (cache.size() >= kMaxDnsEntries) {
+            const auto now = Clock::now();
+            std::erase_if(cache, [&](const auto& entry) { return entry.second.expires <= now; });
+            if (cache.size() >= kMaxDnsEntries) {
+                cache.erase(cache.begin());
+            }
+        }
+        cache.insert_or_assign(
+            key, Entry{.endpoints = std::move(endpoints), .expires = Clock::now() + ttl});
+    }
+};
+
 // Shared by the client and every open Stream (which returns its connection here).
-struct ClientCore {
+struct ClientCore : std::enable_shared_from_this<ClientCore> {
     explicit ClientCore(ClientOptions opts) : options(std::move(opts)) {
         if (options.user_agent.empty()) {
             options.user_agent = std::format("lol/{}", kVersion);
@@ -263,14 +322,10 @@ struct ClientCore {
     std::mutex mutex; // guards everything below
     std::unordered_map<std::string, std::deque<std::unique_ptr<Connection>>> pool;
 
-    struct DnsEntry {
-        std::vector<tcp::endpoint> endpoints;
-        Clock::time_point expires;
-    };
-
-    std::unordered_map<std::string, DnsEntry> dns;
     std::map<std::string, SessionPtr, std::less<>> sessions;
     std::optional<std::expected<ssl::context, Error>> tls_context; // built on first https use
+    std::unordered_set<const asio::execution_context*> watched;    // contexts with a PoolService
+    std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
     std::expected<ssl::context*, Error> context();
     std::unique_ptr<Connection> take_idle(const std::string& key);
@@ -278,11 +333,15 @@ struct ClientCore {
     void collect_stale(Clock::time_point now, std::vector<std::unique_ptr<Connection>>& out);
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
+    void forget_context(const asio::execution_context* context);
 
     asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
     resolve(const std::string& host, std::uint16_t port);
     asio::awaitable<std::expected<std::unique_ptr<Connection>, Error>>
-    connect(const Url& url, const std::optional<Url>& proxy, std::string key);
+    connect(const Url& url,
+            const std::optional<Url>& proxy,
+            std::string key,
+            asio::execution_context* owner);
     asio::awaitable<std::expected<void, Error>>
     tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy) const;
     asio::awaitable<std::expected<std::unique_ptr<TlsStream>, Error>>
@@ -433,9 +492,72 @@ void ClientCore::remember_session(Connection& conn) {
     sessions.insert_or_assign(conn.host, std::move(session));
 }
 
+// Lives in each io_context that has pooled sockets. Its shutdown runs before the services
+// those sockets use are destroyed, and closes them, so a client may outlive the io_context.
+class PoolService : public asio::execution_context::service {
+public:
+    static inline asio::execution_context::id id; // the key asio::use_service looks up
+
+    explicit PoolService(asio::execution_context& owner) : service(owner) {}
+
+    void watch(std::weak_ptr<ClientCore> core) {
+        const std::scoped_lock lock(mutex_);
+        std::erase_if(clients_, [](const auto& weak) { return weak.expired(); });
+        clients_.push_back(std::move(core));
+    }
+
+private:
+    void shutdown() override {
+        std::vector<std::weak_ptr<ClientCore>> watching;
+        {
+            const std::scoped_lock lock(mutex_);
+            watching.swap(clients_);
+        }
+        for (const auto& weak : watching) {
+            if (const auto core = weak.lock()) {
+                core->forget_context(&context());
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::vector<std::weak_ptr<ClientCore>> clients_;
+};
+
+void ClientCore::forget_context(const asio::execution_context* context) {
+    std::vector<std::unique_ptr<Connection>> dropped;
+    {
+        const std::scoped_lock lock(mutex);
+        watched.erase(context);
+        for (auto it = pool.begin(); it != pool.end();) {
+            auto& idle = it->second;
+            for (auto conn = idle.begin(); conn != idle.end();) {
+                if ((*conn)->owner == context) {
+                    dropped.push_back(std::move(*conn));
+                    conn = idle.erase(conn);
+                } else {
+                    ++conn;
+                }
+            }
+            it = idle.empty() ? pool.erase(it) : std::next(it);
+        }
+    }
+    for (auto& conn : dropped) {
+        conn->close();
+    }
+}
+
 void ClientCore::release(std::unique_ptr<Connection> conn) {
     remember_session(*conn);
     conn->idle_since = Clock::now();
+    bool first_in_context = false;
+    {
+        const std::scoped_lock lock(mutex);
+        first_in_context = watched.insert(conn->owner).second;
+    }
+    if (first_in_context) {
+        asio::use_service<PoolService>(*conn->owner).watch(weak_from_this());
+    }
     std::vector<std::unique_ptr<Connection>> stale;
     {
         const std::scoped_lock lock(mutex);
@@ -452,54 +574,108 @@ void ClientCore::release(std::unique_ptr<Connection> conn) {
 
 namespace {
 
-// One DNS lookup, shared between its completion handler and the waiting coroutine.
-struct Lookup {
-    explicit Lookup(const asio::any_io_executor& ex) : resolver(ex), deadline(ex) {}
+using detail::Endpoints;
+using detail::Lookup;
 
-    tcp::resolver resolver;
-    asio::steady_timer deadline;
-    std::optional<std::pair<boost::system::error_code, tcp::resolver::results_type>> result;
+// Lookup threads alive in this process, whichever client started them. A thread holds its
+// permit until its blocking lookup returns, so clients replaced after a stalled lookup can't
+// pile up threads stuck in getaddrinfo.
+std::atomic<std::size_t>& lookup_threads() {
+    static std::atomic<std::size_t> count{0};
+    return count;
+}
+
+struct LookupPermit {
+    LookupPermit() = default;
+    LookupPermit(const LookupPermit&) = delete;
+    LookupPermit& operator=(const LookupPermit&) = delete;
+    LookupPermit(LookupPermit&&) = delete;
+    LookupPermit& operator=(LookupPermit&&) = delete;
+
+    ~LookupPermit() { lookup_threads().fetch_sub(1); }
 };
 
-// Runs on a strand. getaddrinfo can't be interrupted, so when the deadline or a cancellation
-// comes first the lookup is left to finish on its own (it owns its state) and the caller
-// gets Code::timeout or Code::cancelled at once.
-asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
-lookup(std::string host, std::string port, std::chrono::milliseconds timeout) {
-    auto state = std::make_shared<Lookup>(co_await asio::this_coro::executor);
-    state->deadline.expires_after(timeout);
-    state->resolver.async_resolve(
-        host, port, [state](boost::system::error_code ec, tcp::resolver::results_type results) {
-            state->result.emplace(ec, std::move(results));
-            state->deadline.cancel();
-        });
-    (void)co_await state->deadline.async_wait(kTuple);
-    if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-        asio::cancellation_type::none) {
-        state->resolver.cancel();
-        co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
+// The blocking lookup a lookup thread runs: the configured resolver, else getaddrinfo.
+std::expected<Endpoints, std::string>
+lookup_blocking(const HostResolver& resolver, const std::string& host, std::uint16_t port) {
+    if (!resolver) {
+        asio::io_context context; // a synchronous resolve runs getaddrinfo on this thread
+        tcp::resolver system(context);
+        boost::system::error_code ec;
+        const auto results = system.resolve(host, std::to_string(port), ec);
+        if (ec) {
+            return std::unexpected(ec.message());
+        }
+        Endpoints endpoints;
+        endpoints.reserve(results.size());
+        for (const auto& entry : results) {
+            endpoints.push_back(entry.endpoint());
+        }
+        return endpoints;
     }
-    const auto& result = state->result;
+    std::expected<std::vector<std::string>, std::string> addresses;
+    try {
+        addresses = resolver(host, port);
+    } catch (const std::exception& e) { // a throwing resolver must not end the process
+        return std::unexpected(std::format("the resolver failed: {}", e.what()));
+    } catch (...) {
+        return std::unexpected(std::string("the resolver failed"));
+    }
+    if (!addresses) {
+        return std::unexpected(std::move(addresses.error()));
+    }
+    Endpoints endpoints;
+    for (const auto& text : *addresses) {
+        boost::system::error_code ec;
+        const auto address = asio::ip::make_address(text, ec);
+        if (ec) {
+            return std::unexpected(std::format("the resolver returned '{}', not an IP", text));
+        }
+        endpoints.emplace_back(address, port);
+    }
+    return endpoints;
+}
+
+// Waits for `lookup` to answer, at most `timeout`, polling with a backoff of 1 to 20 ms.
+// A lookup can't be interrupted, so on a deadline or a cancellation it is left to finish on
+// its own thread.
+asio::awaitable<std::expected<Endpoints, Error>>
+await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::milliseconds timeout) {
+    using std::chrono::milliseconds;
+    const auto deadline = Clock::now() + timeout;
+    asio::steady_timer tick(co_await asio::this_coro::executor);
+    milliseconds pause{1};
+    std::optional<std::expected<Endpoints, std::string>> result;
+    for (;;) {
+        {
+            const std::scoped_lock lock(lookup->mutex);
+            result = lookup->result;
+        }
+        const auto now = Clock::now();
+        if (result || now >= deadline) {
+            break;
+        }
+        tick.expires_at(std::min(now + pause, deadline));
+        (void)co_await tick.async_wait(kTuple);
+        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+            asio::cancellation_type::none) {
+            co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
+        }
+        pause = std::min(pause * 2, milliseconds{20});
+    }
     if (!result) {
-        state->resolver.cancel();
         co_return std::unexpected(
             make_error(Code::timeout,
                        std::format("cannot resolve '{}': no answer in {}", host, timeout),
                        "check the box's DNS"));
     }
-    const auto& [ec, results] = *result;
-    if (ec) {
+    if (!*result) {
         co_return std::unexpected(
             make_error(Code::resolve,
-                       std::format("cannot resolve '{}': {}", host, ec.message()),
+                       std::format("cannot resolve '{}': {}", host, result->error()),
                        "check the host in base_url and the box's DNS"));
     }
-    std::vector<tcp::endpoint> endpoints;
-    endpoints.reserve(results.size());
-    for (const auto& entry : results) {
-        endpoints.push_back(entry.endpoint());
-    }
-    co_return endpoints;
+    co_return std::move(**result);
 }
 
 } // namespace
@@ -507,36 +683,66 @@ lookup(std::string host, std::string port, std::chrono::milliseconds timeout) {
 asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
 ClientCore::resolve(const std::string& host, std::uint16_t port) {
     const std::string key = std::format("{}:{}", host, port);
+    std::shared_ptr<Lookup> lookup;
+    bool start = false;
     {
-        const std::scoped_lock lock(mutex);
-        if (auto it = dns.find(key); it != dns.end() && it->second.expires > Clock::now()) {
+        const std::scoped_lock lock(dns->mutex);
+        if (auto hit = dns->cached(key)) {
             ++dns_hits;
-            co_return it->second.endpoints;
+            co_return std::move(*hit);
         }
-    }
-    auto ex = co_await asio::this_coro::executor;
-    auto found =
-        co_await asio::co_spawn(asio::make_strand(ex),
-                                lookup(host, std::to_string(port), options.connect_timeout),
-                                asio::use_awaitable);
-    if (!found) {
-        co_return std::unexpected(std::move(found.error()));
-    }
-    ++dns_lookups;
-    std::vector<tcp::endpoint>& endpoints = *found;
-    {
-        const std::scoped_lock lock(mutex);
-        if (dns.size() >= kMaxDnsEntries) {
-            const auto now = Clock::now();
-            std::erase_if(dns, [&](const auto& entry) { return entry.second.expires <= now; });
-            if (dns.size() >= kMaxDnsEntries) {
-                dns.erase(dns.begin());
+        auto& running = dns->running[key];
+        if (!running) {
+            if (lookup_threads().fetch_add(1) >= kMaxLookups) {
+                lookup_threads().fetch_sub(1);
+                dns->running.erase(key);
+                co_return std::unexpected(
+                    make_error(Code::resolve,
+                               std::format("cannot resolve '{}': {} DNS lookups already wait "
+                                           "for an answer",
+                                           host,
+                                           kMaxLookups),
+                               "check the box's DNS"));
             }
+            running = std::make_shared<Lookup>();
+            start = true;
         }
-        dns.insert_or_assign(
-            key, DnsEntry{.endpoints = endpoints, .expires = Clock::now() + options.dns_ttl});
+        lookup = running;
     }
-    co_return endpoints;
+    if (start) {
+        ++dns_lookups; // lookups started: concurrent callers share one
+        // A thread per lookup (at most kMaxLookups run): getaddrinfo can't be interrupted, so
+        // one stalled host must not hold up another, and the client must not wait for it when
+        // it is destroyed. The thread owns what it touches; it ends when the lookup does.
+        try {
+            std::thread([state = dns,
+                         lookup,
+                         key,
+                         host,
+                         port,
+                         resolver = options.resolver,
+                         ttl = options.dns_ttl] {
+                const LookupPermit permit; // taken in resolve(), returned when the lookup ends
+                auto answer = lookup_blocking(resolver, host, port);
+                const std::scoped_lock lock(state->mutex);
+                if (answer) {
+                    state->store(key, *answer, ttl); // cached before it leaves `running`
+                }
+                state->running.erase(key);
+                const std::scoped_lock answered(lookup->mutex);
+                lookup->result = std::move(answer);
+            }).detach();
+        } catch (...) {                    // copying the resolver or starting the thread failed
+            lookup_threads().fetch_sub(1); // no thread took the permit
+            {
+                const std::scoped_lock lock(dns->mutex);
+                dns->running.erase(key);
+            }
+            co_return std::unexpected(
+                make_error(Code::resolve, std::format("cannot start a DNS lookup for '{}'", host)));
+        }
+    }
+    co_return co_await await_lookup(lookup, host, options.connect_timeout);
 }
 
 asio::awaitable<std::expected<void, Error>>
@@ -620,7 +826,10 @@ ClientCore::handshake(beast::tcp_stream stream, const Url& url) {
 }
 
 asio::awaitable<std::expected<std::unique_ptr<Connection>, Error>>
-ClientCore::connect(const Url& url, const std::optional<Url>& proxy, std::string key) {
+ClientCore::connect(const Url& url,
+                    const std::optional<Url>& proxy,
+                    std::string key,
+                    asio::execution_context* owner) {
     const Url& hop = proxy ? *proxy : url;
     auto endpoints = co_await resolve(hop.host, hop.port);
     if (!endpoints) {
@@ -648,9 +857,9 @@ ClientCore::connect(const Url& url, const std::optional<Url>& proxy, std::string
         if (!tls) {
             co_return std::unexpected(std::move(tls.error()));
         }
-        co_return std::make_unique<Connection>(std::move(key), url.host, std::move(*tls));
+        co_return std::make_unique<Connection>(std::move(key), url.host, owner, std::move(*tls));
     }
-    co_return std::make_unique<Connection>(std::move(key), url.host, std::move(stream));
+    co_return std::make_unique<Connection>(std::move(key), url.host, owner, std::move(stream));
 }
 
 // ---- stream ------------------------------------------------------------------
@@ -676,7 +885,9 @@ struct Stream::Impl {
             return;
         }
         // Bytes already buffered past this response belong to no request: never pool them.
-        if (!error && parser->is_done() && parser->keep_alive() && conn->buffer.size() == 0) {
+        // A 101 switched the socket to another protocol: never HTTP again.
+        if (!error && parser->is_done() && parser->keep_alive() && conn->buffer.size() == 0 &&
+            parser->get().result() != http::status::switching_protocols) {
             client->release(std::move(conn));
         } else {
             client->remember_session(*conn);
@@ -741,30 +952,54 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
     if (!s.conn->body) {
         s.conn->body = std::make_unique<std::array<char, kReadBuffer>>();
     }
+    auto& buffer = s.conn->buffer;
     while (!s.parser->is_done()) {
         auto& body = s.parser->get().body();
         body.data = s.conn->body->data();
         body.size = kReadBuffer;
+        if (buffer.size() > 0) {
+            boost::system::error_code ec;
+            const std::size_t used = s.parser->put(buffer.data(), ec);
+            buffer.consume(used);
+            const std::size_t got = kReadBuffer - body.size;
+            if (ec && ec != http::error::need_more && ec != http::error::need_buffer) {
+                const Error& failed = s.fail(to_error(ec, "reading response body", Code::protocol));
+                if (got == 0) {
+                    co_return std::unexpected(failed);
+                }
+                // Deliver what arrived before the failure; the next read() reports it.
+            }
+            if (got > 0) {
+                co_return std::span<const char>(s.conn->body->data(), got);
+            }
+            if (used > 0) {
+                continue; // chunk framing parsed: maybe more is buffered
+            }
+        }
+        // Framing that never completes (an endless chunk extension, say) must not grow the
+        // buffer without bound just because its bytes keep the idle timeout alive.
+        if (buffer.size() >= kHeaderLimit) {
+            co_return std::unexpected(s.fail(make_error(
+                Code::too_large, std::format("chunk framing over {} bytes", kHeaderLimit))));
+        }
+        // A raw read, so the idle timeout restarts on every byte, chunk framing included
+        // (Beast's read_some waits under one deadline until it can parse something).
         s.conn->tcp().expires_after(s.idle_timeout);
-        // read_some, not read: hand over whatever arrived instead of waiting to fill 64 KB.
         auto [ec, n] = co_await s.conn->with_stream([&](auto& stream) {
-            return http::async_read_some(stream, s.conn->buffer, *s.parser, kTuple);
+            return stream.async_read_some(buffer.prepare(kReadBuffer), kTuple);
         });
+        buffer.commit(n);
         if ((co_await asio::this_coro::cancellation_state).cancelled() !=
             asio::cancellation_type::none) {
             co_return std::unexpected(
                 s.fail(make_error(Code::cancelled, "response read cancelled")));
         }
-        const std::size_t got = kReadBuffer - body.size;
-        if (ec && ec != http::error::need_buffer) {
-            const Error& failed = s.fail(to_error(ec, "reading response body", Code::protocol));
-            if (got == 0) {
-                co_return std::unexpected(failed);
-            }
-            // Deliver what arrived before the failure; the next read() reports it.
+        if (ec == asio::error::eof && n == 0) {
+            s.parser->put_eof(ec); // ends a close-delimited body; anything else is cut short
         }
-        if (got > 0) {
-            co_return std::span<const char>(s.conn->body->data(), got);
+        if (ec) {
+            co_return std::unexpected(
+                s.fail(to_error(ec, "reading response body", Code::protocol)));
         }
     }
     co_return std::span<const char>{};
@@ -803,7 +1038,8 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
 
     // Sockets belong to the io_context that created them: never lend one to another.
     const auto ex = co_await asio::this_coro::executor;
-    const std::string key = pool_key(url, via, &asio::query(ex, asio::execution::context));
+    asio::execution_context* const owner = &asio::query(ex, asio::execution::context);
+    const std::string key = pool_key(url, via, owner);
     // A pooled connection the server closed meanwhile fails before any response byte. An
     // idempotent request is retried once on a fresh connection; a POST may have been
     // processed, so it is never sent twice.
@@ -815,7 +1051,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         if (was_reused) {
             ++reused;
         } else {
-            auto fresh = co_await connect(url, via, key);
+            auto fresh = co_await connect(url, via, key, owner);
             if (!fresh) {
                 co_return std::unexpected(std::move(fresh.error()));
             }
@@ -830,6 +1066,8 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         auto [wec, wn] = co_await c.with_stream(
             [&](auto& stream) { return http::async_write(stream, req, kTuple); });
         boost::system::error_code ec = wec;
+        bool answered = false; // any response byte arrived: a replay could duplicate the request
+        unsigned interim = 0;
         // The head, read in raw pieces and fed to the parser, so the idle timeout restarts
         // whenever bytes arrive (Beast's own reads wait for the whole head under one
         // deadline). Interim responses (100 Continue, 103 Early Hints) are skipped.
@@ -838,6 +1076,10 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
             if (parser.is_header_done()) {
                 const unsigned status = parser.get().result_int();
                 if (status / 100 != 1 || status == 101) {
+                    break;
+                }
+                if (++interim > kMaxInterim) {
+                    ec = http::error::bad_status; // a peer looping on 1xx: give up
                     break;
                 }
                 impl->reset_parser();
@@ -857,6 +1099,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
                 return stream.async_read_some(c.buffer.prepare(kHeadRead), kTuple);
             });
             c.buffer.commit(rn);
+            answered = answered || rn > 0;
             ec = rec;
             if ((co_await asio::this_coro::cancellation_state).cancelled() !=
                 asio::cancellation_type::none) {
@@ -868,11 +1111,15 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
             co_return std::unexpected(impl->fail(make_error(Code::cancelled, "request cancelled")));
         }
         if (ec) {
-            const Error& failed = impl->fail(
-                to_error(ec,
-                         std::format("{} {}", std::string_view(req.method_string()), impl->url),
-                         Code::protocol));
-            if (replayable && was_reused && is_closed(ec) && c.buffer.size() == 0) {
+            // Origin and path only: the query may carry an API key.
+            const Error& failed =
+                impl->fail(to_error(ec,
+                                    std::format("{} {}{}",
+                                                std::string_view(req.method_string()),
+                                                url.origin(),
+                                                without_query(url.target)),
+                                    Code::protocol));
+            if (replayable && was_reused && !answered && is_closed(ec)) {
                 continue;
             }
             co_return std::unexpected(failed);
@@ -933,10 +1180,9 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
             co_return stream;
         }
         if (redirects == impl_->options.max_redirects) {
-            co_return std::unexpected(make_error(Code::too_many_redirects,
-                                                 std::format("more than {} redirects, last to {}",
-                                                             impl_->options.max_redirects,
-                                                             location)));
+            co_return std::unexpected(
+                make_error(Code::too_many_redirects,
+                           std::format("more than {} redirects", impl_->options.max_redirects)));
         }
         auto next_text = resolve_url(stream->url(), location);
         if (!next_text) {
@@ -947,10 +1193,12 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
             co_return std::unexpected(std::move(next.error()));
         }
         const bool cross_origin = next->origin() != url->origin();
-        if (cross_origin && original != Method::get) {
+        // A body is never sent to an origin it wasn't meant for, whatever the method.
+        if (cross_origin && (original != Method::get || !request.body.empty())) {
             co_return std::unexpected(make_error(
                 Code::redirect_refused,
-                std::format("refused to follow a redirect of a non-GET request from {} to {}",
+                std::format("refused to follow a redirect of a request with a method other than "
+                            "GET or with a body from {} to {}",
                             url->origin(),
                             next->origin()),
                 "point base_url at the final address"));

@@ -8,6 +8,8 @@ vcpkg_from_github(
     REF 8d6dc1ef95b1b46711e66eb23d39d4467a0fcdac
     SHA512 cd53f4d20c0f887eb09ccb199784817345deb439e4fa5c398cb2d7587e04f68f5eddaeacf3ff80a46fa9a95af519ef89fb43030f57ba07259352f8423ec2ffcb
     HEAD_REF main
+    PATCHES
+        key-handler.patch # ic_set_key_handler: lol's Esc / Ctrl-C / Ctrl-O/T/S keys
 )
 
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.txt" DESTINATION "${SOURCE_PATH}/lol-port")

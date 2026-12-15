@@ -1,0 +1,8 @@
+ Before I start — 2 picks (defaults in 60 s):
+ 1  Pay for a z.ai coding plan to run workers on GLM?   ▸ no, use the router   yes
+ 2  Pricing page style                                  ▸ match the docs site   bold landing
+ ←/→ choose · 1-2 jump · Enter accept all
+ Before I start — 2 picks:
+ \e[36m1\e[39m  Pay for a z.ai coding pl…   \e[1m▸ no, use the router\e[22m
+ 2  Pricing page style          \e[1m▸ match the docs site\e[22m
+\e[2m ←/→ choose · 1-2 jump · Enter accept all\e[22m

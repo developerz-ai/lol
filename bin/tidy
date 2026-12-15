@@ -97,17 +97,24 @@ for i in "${!targets[@]}"; do printf '%s\0%s\0' "$i" "${targets[$i]}"; done |
         'clang-tidy -p "$0" --quiet --extra-arg=-Wno-unknown-warning-option "$3" >"$1/$2.log" 2>&1
          echo $? >"$1/$2.status"' "$db" "$out"
 
-# A clang-analyzer finding located in a third-party header (Asio's coroutine frames, Catch2's
-# macros) is still reported when its path passes through our code: such a note overrides
-# HeaderFilterRegex. The analyzer does not model C++20 coroutine promises, and the header can be
-# neither fixed nor NOLINTed from here, so exactly that finding is dropped with its notes.
+# Two verified analyzer false positives inside third-party headers are still reported when their
+# path passes through our code (such a note overrides HeaderFilterRegex), and the header can be
+# neither fixed nor NOLINTed from here, so exactly these are dropped with their notes:
+#   boost/asio/   core.CallAndMessage, core.NullDereference: the analyzer does not model C++20
+#                 coroutine promises, so every co_await sees an "uninitialized" frame pointer
+#   catch2/       optin.core.EnumCastOutOfRange: REQUIRE_FALSE ORs ResultDisposition flags
+# Any other finding, in any file, stays.
 # filter <log>: prints the log without those findings; the last line is "<errors> <dropped>".
 filter() {
     awk -v src="$root/src/" -v tests="$root/tests/" '
         /^\/[^:]+:[0-9]+:[0-9]+: (warning|error): / {
             path = substr($0, 1, index($0, ":") - 1)
             ours = index(path, src) == 1 || index(path, tests) == 1
-            drop = !ours && $0 ~ /\[clang-analyzer-[^],]*[],]/
+            asio = index(path, "/include/boost/asio/") > 0 &&
+                $0 ~ /\[clang-analyzer-core\.(CallAndMessage|NullDereference)[],]/
+            catch2 = index(path, "/include/catch2/") > 0 &&
+                $0 ~ /\[clang-analyzer-optin\.core\.EnumCastOutOfRange[],]/
+            drop = !ours && (asio || catch2)
             if (drop) dropped++
             else if ($0 ~ /: error: /) errors++
         }

@@ -73,3 +73,28 @@ TEST_CASE("embed: every placeholder is in the allowed set", "[embed]") {
         }
     }
 }
+
+// Real asks are one vague line for big work; these anchors keep the built-in prompts on that
+// path (infer scope, never ask, whole ask or not met) and keep lol's state out of .gitignore.
+TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules", "[embed]") {
+    const auto contains = [](std::string_view path, std::string_view needle) {
+        const auto text = lol::embedded::get(path);
+        INFO(path);
+        INFO(needle);
+        REQUIRE(text.has_value());
+        CHECK(text->find(needle) != std::string_view::npos);
+    };
+    contains("prompts/system.md", "Never ask a clarifying question");
+    contains("prompts/system.md", "Deliver the whole ask");
+    contains("prompts/system.md", "`git rev-parse --git-path info/exclude`");
+    contains("prompts/system.md", "never a `.gitignore` diff");
+    contains("prompts/system.md", "Assumed:");
+    contains("prompts/commands/feature.md", "Record it with `done_when`");
+    contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
+    contains("prompts/judge.md", "delivering one slice of it is `not_met`");
+    contains("prompts/compact.md", "## Slices");
+    contains("prompts/subagent.md", "Status:     done | partial | blocked");
+    contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");
+    contains("prompts/compact.md", "`<redacted>`");
+    contains("skills/pr-land/SKILL.md", "Never `admin: true` by default");
+}
