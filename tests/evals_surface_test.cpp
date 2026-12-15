@@ -5,7 +5,7 @@
 // prompt assembly renders it for a fixed environment. The test compares the result with the
 // committed evals/tool-selection/surface.json, so a renamed tool, a reworded description or a
 // changed schema fails here until the snapshot is regenerated (and the eval re-run) in the same
-// PR: LOL_UPDATE_EVAL_SURFACE=1 ctest --preset debug -R evals
+// PR: LOL_UPDATE_EVAL_SURFACE=1 ctest --preset debug -R tool-selection
 // `set_models` is left out on purpose: it is offered only when the message names a model.
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wnull-dereference"
@@ -127,15 +127,16 @@ std::string build_surface() {
 TEST_CASE("the tool-selection eval's surface is the agent's real surface", "[evals]") {
     const std::string surface = build_surface();
     const auto path = snapshot_path();
-    if (const char* update = std::getenv("LOL_UPDATE_EVAL_SURFACE");
-        update != nullptr && std::string_view(update) == "1") {
+    const char* update =
+        std::getenv("LOL_UPDATE_EVAL_SURFACE"); // NOLINT(concurrency-mt-unsafe): read-only use
+    if (update != nullptr && std::string_view(update) == "1") {
         std::ofstream(path, std::ios::binary) << surface;
     }
-    std::ifstream in(path, std::ios::binary);
+    const std::ifstream in(path, std::ios::binary);
     REQUIRE(in.good());
     std::ostringstream committed;
     committed << in.rdbuf();
     INFO("the tool surface changed: regenerate the snapshot with LOL_UPDATE_EVAL_SURFACE=1 "
-         "ctest --preset debug -R evals, then re-run evals/run.sh tools");
+         "ctest --preset debug -R tool-selection, then re-run evals/run.sh tools");
     CHECK(committed.str() == surface);
 }
