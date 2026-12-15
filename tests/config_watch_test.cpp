@@ -113,7 +113,7 @@ namespace {
 // it falls inside the timeout, else to the timeout; collect() takes every event due.
 struct Script {
     std::vector<Debounce::Clock::time_point> events; // ascending
-    Debounce::Clock::time_point now{};
+    Debounce::Clock::time_point now;
     int collects = 0;
 
     std::expected<void, lol::config::Error> run(std::chrono::milliseconds quiet) {
@@ -633,7 +633,7 @@ TEST_CASE("watch: a link re-pointed during the debounce of its own edit is follo
     }};
     REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
     writer.join();
-    (void)watcher->wait(0ms); // a late re-point, if any
+    REQUIRE(watcher->wait(0ms).has_value()); // takes a late re-point, if any
 
     write(dir.path() / "b" / "config.toml", "[z]\n"); // the final target is watched
     const auto edited = watcher->wait(kEvent);
