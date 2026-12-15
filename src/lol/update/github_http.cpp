@@ -104,17 +104,22 @@ struct GithubHttp::Impl {
     net::HttpsClient client;
     std::optional<std::string> token;
     std::string api_origin;
+    std::chrono::milliseconds idle_timeout;
 
-    Impl(const net::ClientOptions& options, std::optional<std::string> t, std::string_view origin)
-        : client(options), token(std::move(t)), api_origin(origin) {}
+    Impl(const net::ClientOptions& options,
+         std::optional<std::string> t,
+         std::string_view origin,
+         std::chrono::milliseconds idle)
+        : client(options), token(std::move(t)), api_origin(origin), idle_timeout(idle) {}
 
     [[nodiscard]] bool is_api(std::string_view url) const { return is_api_url(url, api_origin); }
 };
 
 GithubHttp::GithubHttp(const net::ClientOptions& options,
                        std::optional<std::string> token,
-                       std::string_view api_origin)
-    : impl_(std::make_unique<Impl>(options, std::move(token), api_origin)) {
+                       std::string_view api_origin,
+                       std::chrono::milliseconds idle_timeout)
+    : impl_(std::make_unique<Impl>(options, std::move(token), api_origin, idle_timeout)) {
 }
 
 GithubHttp::~GithubHttp() = default;
@@ -123,7 +128,8 @@ std::expected<std::string, Error> GithubHttp::get(const std::string& url, std::s
     const bool api = impl_->is_api(url);
     const std::string token = api ? impl_->token.value_or(std::string{}) : std::string{};
     const bool authed = !token.empty();
-    net::Request request{.method = net::Method::get, .url = url};
+    net::Request request{
+        .method = net::Method::get, .url = url, .idle_timeout = impl_->idle_timeout};
     if (api) {
         request.headers.push_back({.name = "Accept", .value = "application/vnd.github+json"});
         request.headers.push_back({.name = "X-GitHub-Api-Version", .value = "2022-11-28"});
