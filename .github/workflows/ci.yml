@@ -129,9 +129,7 @@ jobs:
         run: |
           source bench/lib.sh
           kernels=$(build_release_target lol_bench_kernels)
-          for run in 1 2 3 4 5; do # TEMPORARY: five runs to show the gate is steady
-            "$kernels" --check bench/kernels.json --floor 1.2 --summary "$GITHUB_STEP_SUMMARY"
-          done
+          "$kernels" --check bench/kernels.json --floor 1.2 --summary "$GITHUB_STEP_SUMMARY"
       - name: Job summary
         if: always()
         env:
