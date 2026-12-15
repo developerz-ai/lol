@@ -136,11 +136,21 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
             return screen.print(bye) && screen.close() ? 0 : 14;
         }};
     REQUIRE(child.ok());
+    // On a miss, show what the child's terminal got.
+    const auto seen = [&](std::string_view needle,
+                          std::chrono::milliseconds timeout = std::chrono::seconds{10},
+                          std::size_t from = 0) {
+        const bool found = child.wait_for(needle, timeout, from);
+        if (!found) {
+            UNSCOPED_INFO("no `" << needle << "` in:\n" << test::visible(child.output()));
+        }
+        return found;
+    };
     REQUIRE(child.wait_raw());
 
     child.type("hello\r");
-    REQUIRE(child.wait_for("[queued 1: prompt hello]"));
-    REQUIRE(child.wait_for("queued: 1"));
+    REQUIRE(seen("[queued 1: prompt hello]"));
+    REQUIRE(seen("queued: 1"));
     REQUIRE(child.wait_raw()); // the next prompt is up
 
     // A lone Esc is told from an escape sequence by a pause; give the editor that pause.
@@ -149,21 +159,21 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
         std::this_thread::sleep_for(std::chrono::milliseconds{400});
     };
     esc(); // Esc on an empty prompt while busy
-    REQUIRE(child.wait_for("[interrupt]"));
+    REQUIRE(seen("[interrupt]"));
 
     child.type("\x0f");
-    REQUIRE(child.wait_for("[key 0]"));
+    REQUIRE(seen("[key 0]"));
     child.type("\x14");
-    REQUIRE(child.wait_for("[key 1]"));
+    REQUIRE(seen("[key 1]"));
     child.type("\x13");
-    REQUIRE(child.wait_for("[key 2]"));
+    REQUIRE(seen("[key 2]"));
     child.type("\x1b[A"); // ↑ on an empty prompt: recall the queued "hello" from history
-    REQUIRE(child.wait_for("[key 3]"));
+    REQUIRE(seen("[key 3]"));
     esc(); // Esc on text clears it, no interrupt
 
     child.type("/fe\t");
     child.type(" add tests\r");
-    REQUIRE(child.wait_for("[queued 2: command feature add tests]"));
+    REQUIRE(seen("[queued 2: command feature add tests]"));
     REQUIRE(child.wait_raw());
 
     const auto mark = child.output().size();
@@ -171,9 +181,9 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     child.type("abc");
     esc();              // Esc on text clears it, no interrupt
     child.type("\x03"); // Ctrl-C: interrupts (busy) and arms quit
-    REQUIRE(child.wait_for("Ctrl-C again to quit", std::chrono::seconds{10}, mark));
+    REQUIRE(seen("Ctrl-C again to quit", std::chrono::seconds{10}, mark));
     child.type("\x03");
-    REQUIRE(child.wait_for("[bye]", std::chrono::seconds{10}, mark));
+    REQUIRE(seen("[bye]", std::chrono::seconds{10}, mark));
     CHECK(child.wait_exit() == 0);
 
     const auto after = child.output().substr(mark);

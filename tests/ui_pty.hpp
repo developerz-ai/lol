@@ -40,6 +40,12 @@ public:
                 ::_exit(120);
             }
             ::close(slave_);
+            // Hermetic: the runner's TERM may be unset or `dumb` (line editors then stop
+            // editing), and COLUMNS/LINES would override the pty's size.
+            ::setenv("TERM", "xterm-256color", 1);
+            ::unsetenv("COLUMNS");
+            ::unsetenv("LINES");
+            ::unsetenv("NO_COLOR");
             ::_exit(body()); // _exit: the parent's atexit handlers and buffers are not ours to run
         }
     }
