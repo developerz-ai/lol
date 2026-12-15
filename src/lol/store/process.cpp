@@ -1,23 +1,31 @@
 #include "lol/store/process.hpp"
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <array>
 #include <charconv>
-#include <fstream>
-#include <iterator>
+#include <string>
 #include <string_view>
 
 namespace lol::store {
 
 namespace {
 
+// One read: the kernel builds /proc/<pid>/stat whole on read, and it is well under 1 KiB.
 std::optional<std::string> read_stat(pid_t pid) {
-    std::ifstream in("/proc/" + std::to_string(pid) + "/stat");
-    if (!in) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return std::nullopt;
     }
-    return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    std::array<char, 4096> buf{};
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    ::close(fd);
+    if (n <= 0) {
+        return std::nullopt;
+    }
+    return std::string(buf.data(), static_cast<std::size_t>(n));
 }
 
 // Field n (1-based, n >= 3) of a /proc/<pid>/stat line. Field 2 (comm) may hold spaces and ')',
