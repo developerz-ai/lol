@@ -12,6 +12,7 @@
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -20,6 +21,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -139,6 +141,37 @@ TEST_CASE("client: a redirect loop stops at the limit", "[net][client]") {
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == Code::too_many_redirects);
     CHECK(server.requests().size() == 6);
+}
+
+TEST_CASE("client: the redirect-limit error never repeats a Location", "[net][client]") {
+    std::atomic<std::uint16_t> port{0}; // read on the server's thread
+    const FakeServer server([&](const Received&) {
+        return Script{Send{http_response(
+            302,
+            "",
+            std::format("Location: http://user:secret@127.0.0.1:{}/l?k=key\r\n", port.load()))}};
+    });
+    port = server.port();
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.max_redirects = 2});
+    auto res = run(ioc, client.request({.url = server.url("/loop")}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::too_many_redirects);
+    CHECK(res.error().message.find("secret") == std::string::npos);
+    CHECK(res.error().message.find("key") == std::string::npos);
+}
+
+TEST_CASE("client: chunk framing that never ends is Code::too_large", "[net][client]") {
+    const FakeServer server([](const Received&) {
+        return Script{Send{chunked_head(200, "text/plain")},
+                      Send{"5;" + std::string(std::size_t{100} << 10U, 'x')},
+                      AwaitClose{}};
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    auto res = run(ioc, client.request({.url = server.url(), .idle_timeout = 10s}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::too_large);
 }
 
 TEST_CASE("client: an untrusted certificate is Code::tls with a fix", "[net][client][tls]") {
@@ -502,6 +535,22 @@ TEST_CASE("client: concurrent lookups of one host share one getaddrinfo",
     ioc.run();
     CHECK(done == 8);
     CHECK(client.stats().dns_lookups == 1);
+}
+
+TEST_CASE("client: an io_context torn down mid-lookup doesn't strand the host",
+          "[net][client][concurrency]") {
+    const FakeServer server([](const Received&) { return ok(); });
+    HttpsClient client;
+    {
+        asio::io_context first;
+        asio::co_spawn(
+            first, client.request({.url = server.url("/", "localhost")}), asio::detached);
+        first.poll(); // the lookup has started; the context dies without waiting for it
+    }
+    asio::io_context second;
+    auto res = run(second, client.request({.url = server.url("/", "localhost")}));
+    REQUIRE(res.has_value());
+    CHECK(res->body == "ok");
 }
 
 TEST_CASE("client: bytes past a response are never pooled", "[net][client][pool]") {

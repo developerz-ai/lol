@@ -30,6 +30,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/core/stream_traits.hpp>
@@ -252,10 +253,10 @@ namespace detail {
 struct Lookup {
     std::mutex mutex;
     std::optional<std::pair<boost::system::error_code, tcp::resolver::results_type>> result;
-    std::vector<std::function<void()>> waiters; // each wakes one waiting coroutine
+    std::vector<std::weak_ptr<asio::steady_timer>> waiters; // one per waiting coroutine
 };
 
-// The running lookups. Shared with resolver handlers, which may outlive the client.
+// The running lookups, keyed by host:port. Shared with the resolver handlers.
 struct Lookups {
     std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<Lookup>> running;
@@ -304,6 +305,9 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::optional<std::expected<ssl::context, Error>> tls_context; // built on first https use
     std::unordered_set<const asio::execution_context*> watched;    // contexts with a PoolService
     std::shared_ptr<Lookups> lookups = std::make_shared<Lookups>();
+    // Runs every getaddrinfo. Declared last, so it is joined first: no resolver handler runs
+    // once the rest of the client is gone. Joining waits for a getaddrinfo already started.
+    asio::thread_pool dns_threads{1};
 
     std::expected<ssl::context*, Error> context();
     std::unique_ptr<Connection> take_idle(const std::string& key);
@@ -565,15 +569,17 @@ await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::mill
         const std::scoped_lock lock(lookup->mutex);
         answered = lookup->result.has_value();
         if (!answered) {
-            lookup->waiters.emplace_back([weak = std::weak_ptr(wake)] {
-                if (const auto timer = weak.lock()) {
-                    asio::post(timer->get_executor(), [timer] { timer->cancel(); });
-                }
-            });
+            lookup->waiters.emplace_back(wake);
         }
     }
     if (!answered) {
         (void)co_await wake->async_wait(kTuple);
+        // Leaving, answered or not: a stalled lookup keeps no trace of this caller.
+        const std::scoped_lock lock(lookup->mutex);
+        std::erase_if(lookup->waiters, [&](const auto& weak) {
+            const auto timer = weak.lock();
+            return !timer || timer == wake;
+        });
     }
     if ((co_await asio::this_coro::cancellation_state).cancelled() !=
         asio::cancellation_type::none) {
@@ -641,13 +647,15 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
     }
     if (start) {
         ++dns_lookups; // lookups started: concurrent callers share one
-        auto resolver = std::make_shared<tcp::resolver>(ex);
+        // On the client's own DNS thread, never the caller's io_context: a context that stops
+        // or dies mid-lookup can't strand the entry other callers wait on.
+        auto resolver = std::make_shared<tcp::resolver>(dns_threads.get_executor());
         resolver->async_resolve(
             host,
             std::to_string(port),
             [resolver, lookup, all = lookups, key](boost::system::error_code ec,
                                                    tcp::resolver::results_type results) {
-                std::vector<std::function<void()>> waiters;
+                std::vector<std::weak_ptr<asio::steady_timer>> waiters;
                 {
                     const std::scoped_lock lock(lookup->mutex);
                     lookup->result.emplace(ec, std::move(results));
@@ -657,8 +665,10 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                     const std::scoped_lock lock(all->mutex);
                     all->running.erase(key);
                 }
-                for (const auto& wake : waiters) {
-                    wake();
+                for (const auto& weak : waiters) {
+                    if (const auto timer = weak.lock()) {
+                        asio::post(timer->get_executor(), [timer] { timer->cancel(); });
+                    }
                 }
             });
     }
@@ -915,6 +925,12 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
                 continue; // chunk framing parsed: maybe more is buffered
             }
         }
+        // Framing that never completes (an endless chunk extension, say) must not grow the
+        // buffer without bound just because its bytes keep the idle timeout alive.
+        if (buffer.size() >= kHeaderLimit) {
+            co_return std::unexpected(s.fail(make_error(
+                Code::too_large, std::format("chunk framing over {} bytes", kHeaderLimit))));
+        }
         // A raw read, so the idle timeout restarts on every byte, chunk framing included
         // (Beast's read_some waits under one deadline until it can parse something).
         s.conn->tcp().expires_after(s.idle_timeout);
@@ -1113,10 +1129,9 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
             co_return stream;
         }
         if (redirects == impl_->options.max_redirects) {
-            co_return std::unexpected(make_error(Code::too_many_redirects,
-                                                 std::format("more than {} redirects, last to {}",
-                                                             impl_->options.max_redirects,
-                                                             without_query(location))));
+            co_return std::unexpected(
+                make_error(Code::too_many_redirects,
+                           std::format("more than {} redirects", impl_->options.max_redirects)));
         }
         auto next_text = resolve_url(stream->url(), location);
         if (!next_text) {
