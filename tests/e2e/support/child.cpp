@@ -229,9 +229,18 @@ bool Child::try_reap(int options) {
     return false;
 }
 
-bool Child::wait_for_output(std::string_view needle, std::chrono::milliseconds timeout) {
+bool Child::wait_for_output(std::string_view needle,
+                            std::chrono::milliseconds timeout,
+                            std::size_t times) {
     const auto deadline = Clock::now() + timeout;
-    while (out_.find(needle) == std::string::npos) {
+    const auto seen = [&] {
+        std::size_t n = 0;
+        for (auto at = out_.find(needle); at != std::string::npos; at = out_.find(needle, at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    while (seen() < times) {
         if (out_fd_ < 0 || Clock::now() >= deadline) {
             return false;
         }

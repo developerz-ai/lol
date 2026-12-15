@@ -122,7 +122,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
 
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
-    REQUIRE(lol->wait_for_output("❯", 60s));
+    REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("start everything\r"));
     const bool busy = wait_until_busy(lol->pid(), lol->pid(), 60s);
     INFO("output so far:\n" << lol->out());

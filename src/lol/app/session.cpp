@@ -22,6 +22,8 @@
 
 #include <signal.h>
 
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -42,6 +44,7 @@ namespace {
 constexpr std::string_view kDefaultModelKey = "default_model";
 constexpr auto kMcpSettle = std::chrono::seconds{5};
 constexpr std::size_t kMinSecret = 8;
+constexpr auto kMcpShutdown = std::chrono::seconds{1};
 
 Error setup_error(std::string message, std::string fix = {}) {
     return Error{.exit = Exit::config, .message = std::move(message), .fix = std::move(fix)};
@@ -174,7 +177,13 @@ Session::~Session() {
     log::info("exit: tasks and agents stopped after {} ms", ms());
     if (mcp_) {
         try {
-            block_on(mcp_->shutdown());
+            // Polite first, bounded: every server's group was already stopped by stop_all (or
+            // dies with the guard), so a server that ignores its closed stdin costs at most this.
+            block_on([](tools::mcp::Manager& m) -> asio::awaitable<void> {
+                using namespace asio::experimental::awaitable_operators;
+                asio::steady_timer limit(co_await asio::this_coro::executor, kMcpShutdown);
+                (void)co_await (m.shutdown() || limit.async_wait(asio::use_awaitable));
+            }(*mcp_));
         } catch (const std::exception& e) {
             log::warn("mcp shutdown: {}", e.what());
         }
@@ -681,11 +690,8 @@ void Session::queue(std::string text) {
 }
 
 void Session::stop_all(std::chrono::milliseconds grace) {
-    cancel();
-    tasks_.kill_all();
-    if (hive_) {
-        hive_->cancel_all();
-    }
+    // Every group at once first: stopping them one by one, each with its own grace, is what
+    // made an exit slow.
     std::vector<pid_t> groups;
     {
         const std::scoped_lock lock(db_mutex_);
@@ -696,14 +702,27 @@ void Session::stop_all(std::chrono::milliseconds grace) {
     for (const auto pgid : groups) {
         (void)::kill(-pgid, SIGTERM); // ESRCH: already gone, which is the goal
     }
+    cancel();
+    if (hive_) {
+        hive_->cancel_all();
+    }
     const auto deadline = std::chrono::steady_clock::now() + grace;
     for (const auto pgid : groups) {
         while (::kill(-pgid, 0) == 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
         }
-        (void)::kill(-pgid, SIGKILL);
     }
-    log::info("exit: {} process groups stopped", groups.size());
+    for (const auto pgid : groups) {
+        (void)::kill(-pgid, SIGKILL); // zombies ignore it; the tools reap them
+    }
+    // The tools reap what died; once they have, the table's own (one by one) kill_all at
+    // destruction has nothing left to wait for.
+    const auto reaped_by = std::chrono::steady_clock::now() + grace;
+    while (tasks_.running() > 0 && std::chrono::steady_clock::now() < reaped_by) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    log::info(
+        "exit: {} process groups stopped, {} tasks still running", groups.size(), tasks_.running());
 }
 
 std::optional<std::string> Session::recall() {

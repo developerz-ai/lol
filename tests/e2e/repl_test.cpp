@@ -24,7 +24,7 @@ TEST_CASE("e2e: the REPL answers a prompt and /exit quits with 0", "[e2e]") {
 
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
-    REQUIRE(lol->wait_for_output("❯", 60s)); // type once the prompt is up, like a person
+    REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("say hello\r"));
     const bool answered = lol->wait_for_output("hello from the fake model", 30s);
     INFO(lol->out());
@@ -52,7 +52,7 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
 
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
-    REQUIRE(lol->wait_for_output("❯", 60s)); // type once the prompt is up, like a person
+    REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("run the slow thing\r"));
     // Wait until the slow bash is running, then type: the agent must not be interrupted.
     for (int i = 0; i < 100 && (*provider)->requests().empty(); ++i) {

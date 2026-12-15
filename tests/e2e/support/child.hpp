@@ -48,7 +48,10 @@ public:
 
     // Reads output until `needle` shows up on stdout (or the terminal), the child's output ends,
     // or the timeout passes. True when the needle was seen.
-    [[nodiscard]] bool wait_for_output(std::string_view needle, std::chrono::milliseconds timeout);
+    // Until `needle` appeared `times` times in the output so far.
+    [[nodiscard]] bool wait_for_output(std::string_view needle,
+                                       std::chrono::milliseconds timeout,
+                                       std::size_t times = 1);
 
     // Reads all output and reaps the child. Empty when the timeout passed first (the child is
     // left running; the destructor kills it).
