@@ -140,7 +140,7 @@ inline void write_file(const std::filesystem::path& path, std::string_view text)
 }
 
 inline std::string read_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
+    const std::ifstream in(path, std::ios::binary);
     std::ostringstream out;
     out << in.rdbuf();
     return std::move(out).str();

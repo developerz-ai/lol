@@ -119,7 +119,7 @@ TEST_CASE("procs: a group whose leader exited still counts while a member runs",
     REQUIRE(::write(go[1], "x", 1) == 1);
     ::close(go[1]);
     REQUIRE(leader.wait() == 0);
-    REQUIRE_FALSE(alive(child));
+    REQUIRE(!alive(child)); // the leader is gone; only its group member runs
 
     const ProcessId owner_gone{.pid = 0x3ffffffe, .start = 1};
     const auto id = procs::record(db, owner_gone, pgid, child, "npm run dev", clock.at()).value();
