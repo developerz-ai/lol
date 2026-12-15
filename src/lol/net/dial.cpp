@@ -1,3 +1,8 @@
+// GCC's -Wnull-dereference runs after inlining and, under -fsanitize=thread, fires inside Asio,
+// Beast and libstdc++ headers (the false positive src/boost_impl.cpp is exempted from in
+// CMakeLists.txt). It is silenced for header code only: this file's own code keeps the warning.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnull-dereference"
 #include "lol/net/dial.hpp"
 
 #include <boost/asio/as_tuple.hpp>
@@ -11,6 +16,7 @@
 #include <algorithm>
 #include <format>
 #include <memory>
+#pragma GCC diagnostic pop
 
 namespace lol::net::detail {
 
