@@ -43,7 +43,6 @@ namespace {
 
 constexpr std::string_view kDefaultModelKey = "default_model";
 constexpr auto kMcpSettle = std::chrono::seconds{5};
-constexpr std::size_t kMinSecret = 8;
 constexpr auto kMcpShutdown = std::chrono::seconds{1};
 
 Error setup_error(std::string message, std::string fix = {}) {
@@ -278,10 +277,7 @@ std::expected<void, Error> Session::open_config() {
             log::warn("provider {}: {}", p.name, key.error().message);
         }
     }
-    // A value this short is not a real key, and scrubbing it would mangle ordinary text
-    // (a test key "x" turned every x into «redacted»).
-    auto secrets = keys_->resolved_values();
-    std::erase_if(secrets, [](const std::string& s) { return s.size() < kMinSecret; });
+    const auto secrets = keys_->resolved_values();
     scrubber_ = std::make_unique<config::Scrubber>(secrets);
     if (!guard_error_.empty()) {
         log::warn("no process guard ({}): a kill -9 leaves groups for the next start",
