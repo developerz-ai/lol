@@ -26,6 +26,23 @@ TEST_CASE("cli: bad arguments are errors", "[cli]") {
     CHECK_FALSE(parse(Args{"--json", "hi"}).has_value());
 }
 
+TEST_CASE("cli: --json requires -p", "[cli]") {
+    using lol::cli::parse;
+
+    // --json without -p should fail
+    CHECK_FALSE(parse(Args{"--json"}).has_value());
+    CHECK_FALSE(parse(Args{"--json", "prompt"}).has_value());
+
+    // --json with -p should succeed
+    auto result = parse(Args{"-p", "--json", "prompt"});
+    REQUIRE(result.has_value());
+    REQUIRE(std::holds_alternative<lol::cli::Run>(*result));
+    const auto& run = std::get<lol::cli::Run>(*result);
+    CHECK(run.headless);
+    CHECK(run.json);
+    CHECK(run.prompt == "prompt");
+}
+
 TEST_CASE("cli: subcommands and info flags", "[cli]") {
     using namespace lol::cli;
     CHECK(std::holds_alternative<Version>(*parse(Args{"-v"})));
