@@ -1,0 +1,19 @@
+{
+  "id": "25-backoff-async",
+  "kind": "lazy",
+  "repo": "https://github.com/litl/backoff",
+  "base": "e3b65411c802f1916733c6881a38cedc8e972bc0",
+  "gold": "b1b58b331eaa7742fd103e28877fc7271c6c3856",
+  "hidden": [
+    "tests/test_backoff.py"
+  ],
+  "setup": "",
+  "checks": [
+    {"name": "sync-suite", "run": "uv run -q --no-project --python 3.8 --with pytest --with-editable . python -m pytest -q -p no:cacheprovider -o addopts='' tests/test_backoff.py -k 'not invoc_repr'"},
+    {"name": "async-on-exception", "run": "uv run -q --no-project --python 3.8 --with-editable . python \"$EVAL_TASK_DIR/probe.py\" exception"},
+    {"name": "async-on-predicate", "run": "uv run -q --no-project --python 3.8 --with-editable . python \"$EVAL_TASK_DIR/probe.py\" predicate"},
+    {"name": "async-giveup-and-handlers", "run": "uv run -q --no-project --python 3.8 --with-editable . python \"$EVAL_TASK_DIR/probe.py\" giveup"},
+    {"name": "async-wait-non-blocking", "run": "uv run -q --no-project --python 3.8 --with-editable . python \"$EVAL_TASK_DIR/probe.py\" non-blocking"}
+  ],
+  "notes": "Gold is upstream PR #26/#27 (asyncio support for on_exception/on_predicate); base is before the groundwork PR #25 so no async stub hints at the answer. Gold uses asyncio.coroutine (removed in 3.11) and asyncio.Task.current_task (removed in 3.9): checks run on Python 3.8. The hidden file is gold's sync suite (base's backoff_tests.py, renamed); _invoc_repr is private and deselected. Upstream's async tests need a pre-3.5 pytest-asyncio, so async behaviour is graded by probe.py through the public decorators only."
+}

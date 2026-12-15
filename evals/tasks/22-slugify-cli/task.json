@@ -1,0 +1,17 @@
+{
+  "id": "22-slugify-cli",
+  "kind": "lazy",
+  "repo": "https://github.com/un33k/python-slugify",
+  "base": "e785874f0ea053cea393d396b615235e7c0ad179",
+  "gold": "866551b09cc0de12fde216bf836a289cc397e7c0",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {"name": "existing-tests", "run": "uv run -q --no-project --python 3.12 --with pytest --with-editable . python -m pytest -q -p no:cacheprovider test.py"},
+    {"name": "module-help", "run": "out=$(uv run -q --no-project --python 3.12 --with-editable . python -m slugify --help 2>&1); rc=$?; echo \"$out\"; [ $rc -eq 0 ] && grep -qi 'usage' <<<\"$out\""},
+    {"name": "module-slugifies-args", "run": "out=$(uv run -q --no-project --python 3.12 --with-editable . python -m slugify 'Hello World!' 2>&1); rc=$?; echo \"$out\"; [ $rc -eq 0 ] && [ \"$out\" = hello-world ]"},
+    {"name": "separator-option", "run": "out=$(uv run -q --no-project --python 3.12 --with-editable . python -m slugify --separator _ 'Hello World!' 2>&1); rc=$?; echo \"$out\"; [ $rc -eq 0 ] && [ \"$out\" = hello_world ]"},
+    {"name": "console-script", "run": "out=$(uv run -q --no-project --python 3.12 --with . slugify 'Hello World!' 2>&1); rc=$?; echo \"$out\"; [ $rc -eq 0 ] && [ \"$out\" = hello-world ]"}
+  ],
+  "notes": "Upstream added slugify/__main__.py exposing every slugify() parameter as a flag (gold is the next-day fix of its console-script entry point). The base already has a bare `slugify TEXT` script: the console-script check guards it. `--separator` is the slugify() keyword name, the flag any parameter-to-flag CLI ends up with."
+}
