@@ -164,7 +164,7 @@ TEST_CASE("mcp manager: many tools are deferred; the schema comes on first use",
     CHECK(echo->description == "Echo the arguments back."); // one line
     CHECK(echo->schema == json::object{{"type", "object"}});
     REQUIRE(m.full_schema("mcp__fake__echo"));
-    CHECK(m.full_schema("mcp__fake__echo")->contains("properties"));
+    CHECK(m.full_schema("mcp__fake__echo").value().contains("properties"));
 
     const auto first = h.call(*echo, json::object{{"text", "a"}});
     CHECK(first.is_error);

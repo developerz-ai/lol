@@ -78,7 +78,7 @@ TEST_CASE("mcp config: http servers by type or by url", "[tools][mcp]") {
 }
 
 TEST_CASE("mcp config: project beats global; the first file wins per name", "[tools][mcp]") {
-    lol::test::TempDir dir;
+    const lol::test::TempDir dir;
     const auto project =
         put(dir, "repo/.mcp.json", R"({"mcpServers": {"db": {"command": "project-db"}}})");
     const auto global =
@@ -115,7 +115,7 @@ TEST_CASE("mcp config: the cache hash ignores env values; the fingerprint does n
 }
 
 TEST_CASE("mcp config: ConfigWatch sees create, edit and delete", "[tools][mcp]") {
-    lol::test::TempDir dir;
+    const lol::test::TempDir dir;
     const auto f = dir / ".mcp.json";
     ConfigWatch w({f});
     CHECK(w.changed()); // the first call always reports

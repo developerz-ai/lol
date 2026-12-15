@@ -68,7 +68,7 @@ asio::awaitable<ToolResult> run_pr_reply(const Args& args, Ctx& ctx) {
     const auto doc = reply_document(replies);
     std::vector<std::string> argv{"api", "graphql", "-f", "query=" + doc.query};
     for (const auto& [k, v] : doc.variables) {
-        argv.insert(argv.end(), {"-f", k + "=" + v});
+        argv.insert(argv.end(), {"-f", std::format("{}={}", k, v)});
     }
     auto resp = co_await run_json(*gh, std::move(argv), ctx.cwd);
     if (!resp) {

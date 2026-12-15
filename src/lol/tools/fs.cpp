@@ -18,7 +18,8 @@ namespace lol::tools {
 namespace {
 
 std::string sys_error(const std::filesystem::path& p, std::string_view what) {
-    return std::format("{}: {} failed: {}", p.string(), what, std::strerror(errno));
+    return std::format(
+        "{}: {} failed: {}", p.string(), what, std::generic_category().message(errno));
 }
 
 std::expected<void, std::string>

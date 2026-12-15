@@ -92,7 +92,8 @@ public:
                    const tools::web::HttpRequest& req)
                    -> std::expected<tools::web::HttpResponse, std::string> {
             const auto sent = boost::json::parse(req.body);
-            boost::json::object msg{{"jsonrpc", "2.0"}, {"id", sent.at("id")}, {"result", result}};
+            const boost::json::object msg{
+                {"jsonrpc", "2.0"}, {"id", sent.at("id")}, {"result", result}};
             tools::web::HttpResponse r;
             r.status = 200;
             r.headers = headers;

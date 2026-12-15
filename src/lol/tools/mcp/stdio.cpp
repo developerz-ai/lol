@@ -46,10 +46,10 @@ constexpr std::array<std::string_view, 17> kEnvFloor{
     "SSL_CERT_DIR",
 };
 
-constexpr std::size_t kStderrTail = 8 * 1024;
+constexpr std::size_t kStderrTail = 8UZ * 1024;
 constexpr std::size_t kLogLines = 20;
 constexpr std::size_t kLogLineBytes = 200;
-constexpr std::size_t kReadChunk = 64 * 1024;
+constexpr std::size_t kReadChunk = 64UZ * 1024;
 
 std::string last_lines(std::string_view text, std::size_t n) {
     std::size_t pos = text.size();
@@ -93,7 +93,7 @@ public:
                 RpcError{.kind = RpcError::Kind::transport, .message = diagnostics()});
         }
         const auto id = next_id_++;
-        Pending p{asio::steady_timer(ex_, deadline), std::nullopt};
+        Pending p{.timer = asio::steady_timer(ex_, deadline), .result = std::nullopt};
         pending_.emplace(id, &p);
         enqueue(json::serialize(make_request(id, method, std::move(params))));
         (void)co_await p.timer.async_wait(asio::as_tuple(asio::use_awaitable));

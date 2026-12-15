@@ -43,7 +43,9 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
         Done& operator=(Done&&) = delete;
 
         ~Done() { h.done = true; }
-    } done{*handle};
+    };
+
+    const Done done{*handle};
 
     try {
         asio::steady_timer timer(co_await asio::this_coro::executor);

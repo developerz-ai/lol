@@ -40,21 +40,21 @@ TEST_CASE("mcp jsonrpc: classify tells responses, errors, notifications and requ
     CHECK_FALSE(classify(json::parse(R"({"jsonrpc":"2.0"})")));
     const auto resp = classify(json::parse(R"({"jsonrpc":"2.0","id":3,"result":{"ok":true}})"));
     REQUIRE(resp);
-    CHECK(resp->kind == Incoming::Kind::response);
-    CHECK(id_of(resp->id) == 3);
+    CHECK(resp.value().kind == Incoming::Kind::response);
+    CHECK(id_of(resp.value().id) == 3);
     const auto err =
         classify(json::parse(R"({"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"no"}})"));
     REQUIRE(err);
-    REQUIRE(err->error);
-    CHECK(err->error->code == -32601);
+    REQUIRE(err.value().error);
+    CHECK(err.value().error.value().code == -32601);
     const auto note =
         classify(json::parse(R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})"));
     REQUIRE(note);
-    CHECK(note->kind == Incoming::Kind::notification);
+    CHECK(note.value().kind == Incoming::Kind::notification);
     const auto req = classify(json::parse(R"({"jsonrpc":"2.0","id":"x","method":"ping"})"));
     REQUIRE(req);
-    CHECK(req->kind == Incoming::Kind::request);
-    CHECK_FALSE(id_of(req->id)); // lol only issues integer ids
+    CHECK(req.value().kind == Incoming::Kind::request);
+    CHECK_FALSE(id_of(req.value().id)); // lol only issues integer ids
 }
 
 TEST_CASE("mcp jsonrpc: SSE bodies yield their data payloads", "[tools][mcp]") {
@@ -96,8 +96,8 @@ TEST_CASE("mcp client: results keep one image and flag errors", "[tools][mcp]") 
         ]})"));
     CHECK(r.is_error);
     REQUIRE(r.image);
-    CHECK(r.image->media_type == "image/jpeg");
-    CHECK(r.image->base64 == "aGk=");
+    CHECK(r.image.value().media_type == "image/jpeg");
+    CHECK(r.image.value().base64 == "aGk=");
     CHECK(r.content == "a\n[image omitted: one image per result]\nbody\n[resource file:///y]");
     const auto structured =
         convert_result(json::parse(R"({"content": [], "structuredContent": {"n": 1}})"));

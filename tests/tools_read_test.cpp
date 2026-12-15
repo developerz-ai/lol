@@ -125,8 +125,8 @@ TEST_CASE("read: an image comes back as an image part", "[tools][read]") {
     const auto r = read(h, "x.png");
     CHECK_FALSE(r.is_error);
     REQUIRE(r.image.has_value());
-    CHECK(r.image->media_type == "image/png");
-    CHECK(r.image->base64 == "iVBORw0KGgoAAAANSUhEUg==");
+    CHECK(r.image.value().media_type == "image/png");
+    CHECK(r.image.value().base64 == "iVBORw0KGgoAAAANSUhEUg==");
 }
 
 TEST_CASE("read: records the file for the stale-read guard, even a partial read", "[tools][read]") {

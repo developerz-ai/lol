@@ -331,11 +331,12 @@ std::size_t count_lines(std::string_view s) noexcept {
 }
 
 std::string miss_hint(std::string_view text, std::string_view old, std::string_view new_text) {
-    if (!new_text.empty() && find(text, new_text)) {
-        const auto at = find(text, new_text)->spans.front().begin;
-        return std::format("already applied: `new` is in the file at line {} and `old` is not; "
-                           "nothing to do",
-                           line_of(text, at));
+    if (!new_text.empty()) {
+        if (const auto hit = find(text, new_text)) {
+            return std::format("already applied: `new` is in the file at line {} and `old` is "
+                               "not; nothing to do",
+                               line_of(text, hit->spans.front().begin));
+        }
     }
     const auto lines = split_lines(text);
     std::unordered_map<std::string, std::vector<std::size_t>> where;
@@ -406,8 +407,8 @@ Normalized::Normalized(std::string_view raw) {
 }
 
 std::size_t Normalized::raw_offset(std::size_t text_offset) const {
-    const auto crs = static_cast<std::size_t>(
-        std::lower_bound(cr_before_.begin(), cr_before_.end(), text_offset) - cr_before_.begin());
+    const auto crs = static_cast<std::size_t>(std::ranges::lower_bound(cr_before_, text_offset) -
+                                              cr_before_.begin());
     return (conv_.bom ? 3 : 0) + text_offset + crs;
 }
 

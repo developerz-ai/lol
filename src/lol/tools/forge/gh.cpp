@@ -19,7 +19,7 @@ namespace json = boost::json;
 
 namespace {
 
-constexpr std::size_t kMaxOut = 32 * 1024 * 1024;
+constexpr std::size_t kMaxOut = 32UZ * 1024 * 1024;
 constexpr std::size_t kExcerpt = 200;
 
 std::string tail(std::string_view s, std::size_t n) {

@@ -24,7 +24,7 @@ using std::chrono::steady_clock;
 
 namespace {
 
-constexpr std::size_t kReadChunk = 64 * 1024;
+constexpr std::size_t kReadChunk = 64UZ * 1024;
 constexpr std::size_t kKeepSettled = 64;
 constexpr std::size_t kReminderLines = 20;
 constexpr std::size_t kReminderBytes = 3000;
@@ -41,8 +41,8 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
     , pgid_(child_->pid())
     , spec_(std::move(spec))
     , output_(spec_.log,
-              OutputCapture::Limits{.head_bytes = 8 * 1024,
-                                    .tail_bytes = 50 * 1024,
+              OutputCapture::Limits{.head_bytes = 8UZ * 1024,
+                                    .tail_bytes = 50UZ * 1024,
                                     .tail_lines = 2000,
                                     .novelty_window = 256,
                                     .always_spill = spec_.log_always})
@@ -146,9 +146,10 @@ asio::awaitable<void> Job::do_kill(std::string reason) {
 void Job::kill(std::string reason) {
     asio::co_spawn(
         strand_,
-        [self = shared_from_this(), reason = std::move(reason)]() mutable -> asio::awaitable<void> {
-            co_await self->do_kill(std::move(reason));
-        },
+        // parameters, not captures: the coroutine frame owns them (the lambda dies first)
+        [](std::shared_ptr<Job> self, std::string why) -> asio::awaitable<void> {
+            co_await self->do_kill(std::move(why));
+        }(shared_from_this(), std::move(reason)),
         asio::detached);
 }
 
@@ -195,7 +196,7 @@ asio::awaitable<bool> Job::wait_for(milliseconds limit) {
     auto self = shared_from_this();
     co_return co_await asio::co_spawn(
         strand_,
-        [self, limit]() -> asio::awaitable<bool> {
+        [](std::shared_ptr<Job> self, milliseconds limit) -> asio::awaitable<bool> {
             const auto deadline = steady_clock::now() + limit;
             while (!self->settled_) {
                 const auto now = steady_clock::now();
@@ -212,7 +213,7 @@ asio::awaitable<bool> Job::wait_for(milliseconds limit) {
                 }
             }
             co_return true;
-        },
+        }(self, limit),
         asio::use_awaitable);
 }
 

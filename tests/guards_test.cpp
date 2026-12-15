@@ -12,7 +12,9 @@ using namespace lol::guards;
 
 namespace {
 
-const Where kRepo{.repo_root = "/r", .cwd = "/r"};
+Where repo_where() {
+    return {.repo_root = "/r", .cwd = "/r"};
+}
 
 std::string message(const Verdict& v) {
     const auto* r = std::get_if<Redirect>(&v);
@@ -42,14 +44,14 @@ TEST_CASE("guards: a worktree outside .claude/worktrees is redirected", "[guards
                               std::string("git worktree add .claude/worktrees"),
                               std::string("echo hi; git worktree add -b x ../sib main"),
                               std::string("bash -c 'git worktree add ../x'"));
-    const auto v = inspect_command(cmd, kRepo);
+    const auto v = inspect_command(cmd, repo_where());
     INFO(cmd);
     REQUIRE_FALSE(allowed(v));
     CHECK(message(v).find("git worktree add .claude/worktrees/") != std::string::npos);
 }
 
 TEST_CASE("guards: the redirect names the branch given with -b", "[guards]") {
-    const auto v = inspect_command("git worktree add ../repo-x -b feat/x", kRepo);
+    const auto v = inspect_command("git worktree add ../repo-x -b feat/x", repo_where());
     CHECK(message(v).ends_with("git worktree add .claude/worktrees/repo-x -b feat/x"));
 }
 
@@ -60,7 +62,7 @@ TEST_CASE("guards: worktrees under .claude/worktrees are allowed", "[guards]") {
                               std::string("git worktree list"),
                               std::string("git worktree remove ../old"));
     INFO(cmd);
-    CHECK(allowed(inspect_command(cmd, kRepo)));
+    CHECK(allowed(inspect_command(cmd, repo_where())));
 }
 
 TEST_CASE("guards: worktree add outside any repo is git's business", "[guards]") {
@@ -77,7 +79,7 @@ TEST_CASE("guards: every git stash form is refused", "[guards]") {
                               std::string("make && git stash"),
                               std::string("x=$(git stash create)"));
     INFO(cmd);
-    const auto v = inspect_command(cmd, kRepo);
+    const auto v = inspect_command(cmd, repo_where());
     REQUIRE_FALSE(allowed(v));
     CHECK(message(v).find("stash") != std::string::npos);
 }
@@ -87,7 +89,7 @@ TEST_CASE("guards: words that only mention stash are fine", "[guards]") {
                               std::string("grep -r stash src"),
                               std::string("git log --grep stash"));
     INFO(cmd);
-    CHECK(allowed(inspect_command(cmd, kRepo)));
+    CHECK(allowed(inspect_command(cmd, repo_where())));
 }
 
 // ---- force-push to the default branch -----------------------------------------------------------
@@ -135,7 +137,7 @@ TEST_CASE("guards: poll loops get the background advice", "[guards]") {
                  std::string("watch -n 5 kubectl get pods"),
                  std::string("while :\ndo\n  sleep 5\ndone"));
     INFO(cmd);
-    const auto v = inspect_command(cmd, kRepo);
+    const auto v = inspect_command(cmd, repo_where());
     REQUIRE_FALSE(allowed(v));
     CHECK(message(v).find("background:true") != std::string::npos);
 }
@@ -146,7 +148,7 @@ TEST_CASE("guards: loops without sleep, and a lone sleep, are fine", "[guards]")
                               std::string("while read l; do echo $l; done < f"),
                               std::string("echo 'while true; do sleep 1; done'"));
     INFO(cmd);
-    CHECK(allowed(inspect_command(cmd, kRepo)));
+    CHECK(allowed(inspect_command(cmd, repo_where())));
 }
 
 // ---- commits ------------------------------------------------------------------------------------
@@ -271,7 +273,7 @@ TEST_CASE("guards: line numbers follow hunks; '--' and '++' content is not a hea
 // ---- root clutter ---------------------------------------------------------------------------
 
 TEST_CASE("guards: scratch files at the repo root go to tmp/lol", "[guards]") {
-    lol::test::TempDir repo;
+    const lol::test::TempDir repo;
     const Where where{.repo_root = repo.path(), .cwd = repo.path()};
     const auto name = GENERATE(std::string("build.log"),
                                std::string("notes.md"),
@@ -285,13 +287,13 @@ TEST_CASE("guards: scratch files at the repo root go to tmp/lol", "[guards]") {
     INFO(name);
     const auto r = redirect_write(repo.path() / name, where);
     REQUIRE(r);
-    CHECK(r->path == repo.path() / "tmp" / "lol" / name);
-    CHECK(r->note.find("tmp/lol") != std::string::npos);
+    CHECK(r.value().path == repo.path() / "tmp" / "lol" / name);
+    CHECK(r.value().note.find("tmp/lol") != std::string::npos);
 }
 
 TEST_CASE("guards: real files, subdirs, existing files and non-repos are written as asked",
           "[guards]") {
-    lol::test::TempDir repo;
+    const lol::test::TempDir repo;
     const Where where{.repo_root = repo.path(), .cwd = repo.path()};
     CHECK_FALSE(redirect_write(repo.path() / "README.md", where));
     CHECK_FALSE(redirect_write(repo.path() / "outline.md", where));
@@ -354,12 +356,12 @@ TEST_CASE("guards: removing a skip or an ordinary change is not loosening", "[gu
 // ---- .git/info/exclude ---------------------------------------------------------------------
 
 TEST_CASE("guards: excludes fail outside a git repo", "[guards]") {
-    lol::test::TempDir dir;
+    const lol::test::TempDir dir;
     CHECK_FALSE(ensure_git_excludes(dir.path()));
 }
 
 TEST_CASE("guards: excludes are appended once and existing lines kept", "[guards]") {
-    lol::test::TempDir repo;
+    const lol::test::TempDir repo;
     put(repo, ".git/info/exclude", "# user line\n*.swp");
     REQUIRE(ensure_git_excludes(repo.path()));
     REQUIRE(ensure_git_excludes(repo.path()));
@@ -367,7 +369,7 @@ TEST_CASE("guards: excludes are appended once and existing lines kept", "[guards
 }
 
 TEST_CASE("guards: a worktree's excludes go to the common git dir", "[guards]") {
-    lol::test::TempDir root;
+    const lol::test::TempDir root;
     put(root, "main/.git/HEAD", "ref: refs/heads/main\n");
     put(root, "main/.git/worktrees/w/commondir", "../..\n");
     put(root, "w/.git", "gitdir: " + (root.path() / "main/.git/worktrees/w").string() + "\n");

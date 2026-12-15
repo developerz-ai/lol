@@ -18,8 +18,8 @@
 
 namespace lol::tools {
 
-inline constexpr std::size_t kResultCapBytes = 50 * 1024; // one result, to the model
-inline constexpr std::size_t kStepCapBytes = 60 * 1024;   // all results of one model step
+inline constexpr std::size_t kResultCapBytes = 50UZ * 1024; // one result, to the model
+inline constexpr std::size_t kStepCapBytes = 60UZ * 1024;   // all results of one model step
 
 // The per-step output budget (contracts § 3): parallel calls of one step share it; the first
 // results are shown verbatim, later ones past the cap are spilled whole to a file.

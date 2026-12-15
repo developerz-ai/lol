@@ -22,7 +22,7 @@ struct HttpRequest {
     Headers headers{};
     std::string body{};
     std::chrono::milliseconds idle_timeout{30'000}; // no bytes for this long → error
-    std::size_t max_body = 16 * 1024 * 1024;        // larger → error, never a silent cut
+    std::size_t max_body = 16UZ * 1024 * 1024;      // larger → error, never a silent cut
 };
 
 struct HttpResponse {

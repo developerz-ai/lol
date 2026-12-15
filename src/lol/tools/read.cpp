@@ -24,11 +24,12 @@ using std::chrono::milliseconds;
 
 constexpr std::int64_t kDefaultLimit = 2000;
 constexpr std::size_t kMaxLineChars = 2000;
-constexpr std::size_t kMaxOutputBytes = 48 * 1024; // under the 50 KB result cap: page, never spill
+// Under the 50 KB result cap: page, never spill.
+constexpr std::size_t kMaxOutputBytes = 48UZ * 1024;
 constexpr std::size_t kMaxListing = 200;
 constexpr std::size_t kMaxSuggestions = 5;
-constexpr std::size_t kMaxImageBytes = 5 * 1024 * 1024;
-constexpr std::size_t kMaxPdfText = 4 * 1024 * 1024;
+constexpr std::size_t kMaxImageBytes = 5UZ * 1024 * 1024;
+constexpr std::size_t kMaxPdfText = 4UZ * 1024 * 1024;
 constexpr milliseconds kPdfDeadline{60'000};
 
 std::string base64(std::string_view in) {

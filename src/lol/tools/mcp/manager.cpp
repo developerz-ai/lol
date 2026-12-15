@@ -31,7 +31,7 @@ namespace {
 enum class State : std::uint8_t { connecting, ready, down };
 
 constexpr std::size_t kOneLine = 120;
-constexpr std::size_t kSpillPreview = 2 * 1024;
+constexpr std::size_t kSpillPreview = 2UZ * 1024;
 
 std::string one_line(std::string_view text) {
     auto line = text.substr(0, text.find('\n'));
@@ -101,13 +101,13 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         return d;
     }
 
-    void wake(Server& s) {
+    static void wake(Server& s) {
         for (auto* w : s.waiters) {
             w->cancel();
         }
     }
 
-    void mark_down(Server& s, std::string reason) {
+    void mark_down(Server& s, std::string reason) const {
         s.state = State::down;
         s.client.reset();
         ++s.failures;
@@ -142,7 +142,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         pending.clear();
     }
 
-    std::expected<std::shared_ptr<Transport>, std::string> open(const ServerConfig& c) {
+    std::expected<std::shared_ptr<Transport>, std::string> open(const ServerConfig& c) const {
         if (c.kind == Kind::http) {
             if (http == nullptr) {
                 return std::unexpected(std::string("no HTTP client available"));
@@ -175,7 +175,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             co_return;
         }
         auto client = std::make_shared<Client>(*transport);
-        std::weak_ptr<Impl> weak = self;
+        const std::weak_ptr<Impl> weak = self;
         (*transport)
             ->on_notification([weak, name, gen](const std::string& method, const json::value&) {
                 if (method != "notifications/tools/list_changed") {
@@ -608,7 +608,7 @@ void Manager::sync(Registry& registry) {
         total += s.tools.size();
     }
     const bool defer = total > impl_->options.defer_threshold;
-    std::weak_ptr<Impl> weak = impl_;
+    const std::weak_ptr<Impl> weak = impl_;
     for (const auto& [server, s] : impl_->servers) {
         for (const auto& t : s.tools) {
             const auto wire = impl_->names.assign(server, t.name);
@@ -620,7 +620,7 @@ void Manager::sync(Registry& registry) {
                 return call_tool(weak, srv, raw, wire, args, ctx);
             };
             if (defer) {
-                impl_->deferred_tools.emplace(wire, ToolRef{server, t.name});
+                impl_->deferred_tools.emplace(wire, ToolRef{.server = server, .tool = t.name});
             }
             if (auto added = registry.add(std::move(tool)); !added) {
                 impl_->load_errors.push_back(added.error());

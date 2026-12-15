@@ -28,6 +28,7 @@ public:
 
     [[nodiscard]] std::vector<std::string> names() const override {
         std::vector<std::string> out;
+        out.reserve(skills_.size());
         for (const auto& [n, unused] : skills_) {
             out.push_back(n);
         }

@@ -17,7 +17,7 @@ namespace {
 TimePoint t(const char* iso) {
     auto p = parse_time(iso);
     REQUIRE(p);
-    return *p;
+    return p.value();
 }
 
 Check check(std::string name, CheckState s, int steps = 4) {
@@ -45,7 +45,9 @@ PrFacts base() {
     return f;
 }
 
-const TimePoint kNow = std::chrono::sys_days(std::chrono::year(2026) / 12 / 14) + 10h + 5min;
+TimePoint test_now() {
+    return std::chrono::sys_days(std::chrono::year(2026) / 12 / 14) + 10h + 5min;
+}
 
 } // namespace
 
@@ -56,7 +58,8 @@ TEST_CASE("parse_time rejects malformed timestamps", "[tools][forge][verdict]") 
     CHECK_FALSE(parse_time("2026-12-14T25:00:00Z"));
     CHECK_FALSE(parse_time("2026-12-xxT10:00:00Z"));
     CHECK(parse_time("2026-12-14T10:00:00.123Z") == parse_time("2026-12-14T10:00:00Z"));
-    CHECK(*parse_time("2026-12-14T10:00:01Z") - *parse_time("2026-12-14T10:00:00Z") == 1s);
+    CHECK(parse_time("2026-12-14T10:00:01Z").value() - parse_time("2026-12-14T10:00:00Z").value() ==
+          1s);
 }
 
 TEST_CASE("facts_from_json refuses a response without a PR", "[tools][forge][verdict]") {
@@ -70,6 +73,9 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
         void (*edit)(PrFacts&);
         Verdict want;
         const char* reason_has;
+
+        Row(const char* w, void (*e)(PrFacts&), Verdict v, const char* r)
+            : what(w), edit(e), want(v), reason_has(r) {}
     };
 
     const std::vector<Row> rows = {
@@ -131,7 +137,7 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
         {"running for 3 h",
          [](PrFacts& f) {
              f.checks[1].state = CheckState::pending;
-             f.checks[1].started = kNow - 3h;
+             f.checks[1].started = test_now() - 3h;
          },
          Verdict::stalled,
          "more than 2 h"},
@@ -139,7 +145,7 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
         {"no checks for 20 min",
          [](PrFacts& f) {
              f.checks.clear();
-             f.head_committed = kNow - 20min;
+             f.head_committed = test_now() - 20min;
          },
          Verdict::stalled,
          "15 min"},
@@ -177,7 +183,7 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
         INFO(row.what);
         auto f = base();
         row.edit(f);
-        const auto d = decide(f, kNow);
+        const auto d = decide(f, test_now());
         CHECK(to_string(d.verdict) == to_string(row.want));
         CHECK(d.reason.find(row.reason_has) != std::string::npos);
     }
@@ -195,7 +201,7 @@ TEST_CASE("facts and render from a recorded status response", "[tools][forge][ve
     CHECK(f->checks[1].run_id == 9001);
     CHECK(f->checks[1].steps == 6);
     CHECK(f->unresolved_threads == 1);
-    const auto d = decide(*f, kNow);
+    const auto d = decide(*f, test_now());
     CHECK(d.verdict == Verdict::failing);
     const auto text = render_status(*f, d);
     CHECK(text.starts_with("verdict: failing — 1 failed: test"));

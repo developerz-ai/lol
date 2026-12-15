@@ -25,7 +25,7 @@ namespace lol::test {
 inline std::string web_fixture(std::string_view name) {
     const auto path =
         std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures" / "web" / name;
-    std::ifstream f(path, std::ios::binary);
+    const std::ifstream f(path, std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
     return ss.str();

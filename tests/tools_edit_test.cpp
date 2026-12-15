@@ -94,10 +94,10 @@ TEST_CASE("edit: overlapping edits are refused, nothing written", "[tools][edit]
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", "abcdef\n");
     read_it(h, p);
-    json::object args{{"path", p.string()},
-                      {"edits",
-                       json::array{json::object{{"old", "abcd"}, {"new", "1"}},
-                                   json::object{{"old", "cdef"}, {"new", "2"}}}}};
+    const json::object args{{"path", p.string()},
+                            {"edits",
+                             json::array{json::object{{"old", "abcd"}, {"new", "1"}},
+                                         json::object{{"old", "cdef"}, {"new", "2"}}}}};
     const auto r = h.call(lol::tools::edit_tool(), args);
     CHECK(r.is_error);
     CHECK(has(r.content, "overlap"));
@@ -108,10 +108,10 @@ TEST_CASE("edit: a failing edit in the list writes none of them", "[tools][edit]
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", "one\ntwo\n");
     read_it(h, p);
-    json::object args{{"path", p.string()},
-                      {"edits",
-                       json::array{json::object{{"old", "one"}, {"new", "1"}},
-                                   json::object{{"old", "three"}, {"new", "3"}}}}};
+    const json::object args{{"path", p.string()},
+                            {"edits",
+                             json::array{json::object{{"old", "one"}, {"new", "1"}},
+                                         json::object{{"old", "three"}, {"new", "3"}}}}};
     CHECK(h.call(lol::tools::edit_tool(), args).is_error);
     CHECK(slurp(h.dir, "a.txt") == "one\ntwo\n");
 }
@@ -138,10 +138,10 @@ TEST_CASE("edit: multiple edits against the original, with counts", "[tools][edi
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", "a\nb\nc\nd\n");
     read_it(h, p);
-    json::object args{{"path", p.string()},
-                      {"edits",
-                       json::array{json::object{{"old", "a\n"}, {"new", "A\nA2\n"}},
-                                   json::object{{"old", "c\n"}, {"new", ""}}}}};
+    const json::object args{{"path", p.string()},
+                            {"edits",
+                             json::array{json::object{{"old", "a\n"}, {"new", "A\nA2\n"}},
+                                         json::object{{"old", "c\n"}, {"new", ""}}}}};
     const auto r = h.call(lol::tools::edit_tool(), args);
     CHECK_FALSE(r.is_error);
     CHECK(r.content == "ok: 2 edits, +2 −2");
@@ -202,19 +202,20 @@ TEST_CASE("edit: parallel edits to one file serialise and both land", "[tools][e
     // Each call has its own agent state (two agents) so neither trips the other's stale check.
     lol::tools::AgentState a;
     lol::tools::AgentState b;
-    auto run_one = [&](lol::tools::AgentState& agent, std::string old, std::string replacement) {
-        lol::tools::Ctx ctx{.cwd = h.dir.path(),
-                            .repo_root = {},
-                            .scratch_dir = h.dir / "tmp",
-                            .session_id = "s",
-                            .call_id = old,
-                            .services = h.services,
-                            .agent = agent,
-                            .step = nullptr,
-                            .may_write = {}};
-        return boost::asio::co_spawn(
-            pool, edit_on(ctx, one_edit(p, old, replacement)), boost::asio::use_future);
-    };
+    auto run_one =
+        [&](lol::tools::AgentState& agent, const std::string& old, const std::string& replacement) {
+            const lol::tools::Ctx ctx{.cwd = h.dir.path(),
+                                      .repo_root = {},
+                                      .scratch_dir = h.dir / "tmp",
+                                      .session_id = "s",
+                                      .call_id = old,
+                                      .services = h.services,
+                                      .agent = agent,
+                                      .step = nullptr,
+                                      .may_write = {}};
+            return boost::asio::co_spawn(
+                pool, edit_on(ctx, one_edit(p, old, replacement)), boost::asio::use_future);
+        };
     auto f1 = run_one(a, "first", "FIRST");
     auto f2 = run_one(b, "second", "SECOND");
     CHECK_FALSE(f1.get().is_error);

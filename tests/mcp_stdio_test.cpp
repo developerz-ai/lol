@@ -32,7 +32,7 @@ Started start(boost::asio::io_context& io,
               StdioOptions o = {.exit_wait = 300ms, .kill_grace = 300ms}) {
     auto t = start_stdio(io.get_executor(), c, std::filesystem::current_path(), o);
     REQUIRE(t);
-    return Started{*t, std::make_unique<Client>(*t)};
+    return Started{.transport = *t, .client = std::make_unique<Client>(*t)};
 }
 
 std::string text_of(const json::value& result) {
@@ -158,8 +158,8 @@ TEST_CASE("mcp stdio: a cancelled call sends notifications/cancelled and reports
     io.run_for(100ms);
     cancel.emit(boost::asio::cancellation_type::terminal);
     REQUIRE(lol::test::run_until(io, [&out] { return out.has_value(); }));
-    REQUIRE_FALSE(*out);
-    CHECK(out->error().kind == RpcError::Kind::cancelled);
+    REQUIRE_FALSE(out.value());
+    CHECK(out.value().error().kind == RpcError::Kind::cancelled);
     run(io, s.transport->close());
 }
 

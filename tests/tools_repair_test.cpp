@@ -27,19 +27,19 @@ Tool echo(std::string name, std::string_view schema_text) {
 
 Registry registry() {
     Registry r;
-    (void)r.add(echo("bash", R"({"type":"object","properties":{"command":{"type":"string"},
-        "silence_ms":{"type":"integer"},"background":{"type":"boolean"}},"required":["command"]})"));
-    (void)r.add(echo("read", R"({"type":"object","properties":{"path":{"type":"string"},
-        "offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]})"));
-    (void)r.add(echo("edit", R"({"type":"object","properties":{"path":{"type":"string"},
+    REQUIRE(r.add(echo("bash", R"({"type":"object","properties":{"command":{"type":"string"},
+        "silence_ms":{"type":"integer"},"background":{"type":"boolean"}},"required":["command"]})")));
+    REQUIRE(r.add(echo("read", R"({"type":"object","properties":{"path":{"type":"string"},
+        "offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]})")));
+    REQUIRE(r.add(echo("edit", R"({"type":"object","properties":{"path":{"type":"string"},
         "edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},
         "new":{"type":"string"},"all":{"type":"boolean"}},"required":["old","new"]}}},
-        "required":["path","edits"]})"));
-    (void)r.add(echo("web_search", R"({"type":"object","properties":{"queries":{"type":"array",
-        "items":{"type":"string"},"minItems":1,"maxItems":10}},"required":["queries"]})"));
-    (void)r.add(echo("todo", R"({"type":"object","properties":{"items":{"type":"array","items":{
+        "required":["path","edits"]})")));
+    REQUIRE(r.add(echo("web_search", R"({"type":"object","properties":{"queries":{"type":"array",
+        "items":{"type":"string"},"minItems":1,"maxItems":10}},"required":["queries"]})")));
+    REQUIRE(r.add(echo("todo", R"({"type":"object","properties":{"items":{"type":"array","items":{
         "type":"object","properties":{"text":{"type":"string"},"status":{"type":"string",
-        "enum":["pending","in_progress","done"]}},"required":["text","status"]}}},"required":["items"]})"));
+        "enum":["pending","in_progress","done"]}},"required":["text","status"]}}},"required":["items"]})")));
     return r;
 }
 
@@ -134,9 +134,9 @@ TEST_CASE("a duplicate registration is an error, remove_prefix drops a server's 
           "[tools][registry]") {
     auto r = registry();
     CHECK_FALSE(r.add(echo("bash", R"({"type":"object"})")));
-    (void)r.add(echo("mcp__gh__issues", R"({"type":"object"})"));
-    (void)r.add(echo("mcp__gh__prs", R"({"type":"object"})"));
-    (void)r.add(echo("mcp__db__query", R"({"type":"object"})"));
+    REQUIRE(r.add(echo("mcp__gh__issues", R"({"type":"object"})")));
+    REQUIRE(r.add(echo("mcp__gh__prs", R"({"type":"object"})")));
+    REQUIRE(r.add(echo("mcp__db__query", R"({"type":"object"})")));
     r.remove_prefix("mcp__gh__");
     CHECK(r.find("mcp__gh__issues") == nullptr);
     CHECK(r.find("mcp__db__query") != nullptr);
@@ -149,16 +149,16 @@ TEST_CASE("a duplicate registration is an error, remove_prefix drops a server's 
 TEST_CASE("the executor bounds a huge result and appends reminders", "[tools][executor]") {
     lol::test::ToolHarness h;
     Registry r;
-    (void)r.add(Tool{.name = "big",
-                     .description = "",
-                     .schema = schema(R"({"type":"object","properties":{}})"),
-                     .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
-                         std::string s;
-                         for (int i = 0; i < 20'000; ++i) {
-                             s += "0123456789\n";
-                         }
-                         co_return ok(std::move(s));
-                     }});
+    REQUIRE(r.add(Tool{.name = "big",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{}})"),
+                       .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           std::string s;
+                           for (int i = 0; i < 20'000; ++i) {
+                               s += "0123456789\n";
+                           }
+                           co_return ok(std::move(s));
+                       }}));
     LocalExecutor exec(r);
     h.agent.reminders->push("task bg_1 exited=0");
     auto res = h.call(exec, "big", json::object{});
@@ -173,12 +173,12 @@ TEST_CASE("the executor turns a repair failure and a throwing tool into error re
           "[tools][executor]") {
     lol::test::ToolHarness h;
     Registry r;
-    (void)r.add(Tool{.name = "boom",
-                     .description = "",
-                     .schema = schema(R"({"type":"object","properties":{}})"),
-                     .run = [](const Args& a, Ctx&) -> boost::asio::awaitable<ToolResult> {
-                         co_return ok(std::string(a.at("missing").as_string()));
-                     }});
+    REQUIRE(r.add(Tool{.name = "boom",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{}})"),
+                       .run = [](const Args& a, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(std::string(a.at("missing").as_string()));
+                       }}));
     LocalExecutor exec(r);
     auto unknown = h.call(exec, "nope", json::object{});
     CHECK(unknown.is_error);
@@ -191,12 +191,12 @@ TEST_CASE("the executor turns a repair failure and a throwing tool into error re
 TEST_CASE("the step budget shows the first results and spills the rest", "[tools][executor]") {
     lol::test::ToolHarness h;
     Registry r;
-    (void)r.add(Tool{.name = "kb40",
-                     .description = "",
-                     .schema = schema(R"({"type":"object","properties":{}})"),
-                     .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
-                         co_return ok(std::string(40 * 1024, 'x'));
-                     }});
+    REQUIRE(r.add(Tool{.name = "kb40",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{}})"),
+                       .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(std::string(40UZ * 1024, 'x'));
+                       }}));
     LocalExecutor exec(r);
     StepBudget step;
     auto c1 = h.ctx();

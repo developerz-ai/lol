@@ -139,9 +139,9 @@ public:
 
     void kill_now() noexcept override { closed_ = true; }
 
-    bool alive() const override { return !closed_ && last_error_.empty(); }
+    [[nodiscard]] bool alive() const override { return !closed_ && last_error_.empty(); }
 
-    std::string diagnostics() const override {
+    [[nodiscard]] std::string diagnostics() const override {
         return last_error_.empty() ? std::string("connection closed") : last_error_;
     }
 
@@ -155,7 +155,7 @@ private:
         return std::string(body.substr(0, kExcerpt));
     }
 
-    web::Headers base_headers() const {
+    [[nodiscard]] web::Headers base_headers() const {
         web::Headers h{{"Content-Type", "application/json"},
                        {"Accept", "application/json, text/event-stream"},
                        {"MCP-Protocol-Version", std::string(kProtocolVersion)}};

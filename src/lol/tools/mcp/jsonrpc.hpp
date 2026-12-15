@@ -15,7 +15,7 @@
 
 namespace lol::tools::mcp {
 
-inline constexpr std::size_t kMaxMessageBytes = 16 * 1024 * 1024;
+inline constexpr std::size_t kMaxMessageBytes = 16UZ * 1024 * 1024;
 
 struct RpcError {
     enum class Kind : std::uint8_t {

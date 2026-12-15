@@ -74,7 +74,7 @@ std::string wire_name(std::string_view server, std::string_view tool) {
 }
 
 std::string NameTable::assign(std::string_view server, std::string_view tool) {
-    const ToolRef ref{std::string(server), std::string(tool)};
+    const ToolRef ref{.server = std::string(server), .tool = std::string(tool)};
     const auto base = wire_name(server, tool);
     auto name = base;
     for (int n = 2;; ++n) {

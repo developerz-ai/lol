@@ -94,14 +94,11 @@ TEST_CASE("exit status and signal deaths map to shell codes", "[tools][process]"
 }
 
 TEST_CASE("the environment is non-interactive and free of provider keys", "[tools][process]") {
-    ::setenv("OPENAI_API_KEY", "sk-test-not-a-real-key", 1);
-    ::setenv("LOL_PRIVATE_SOCKET", "x", 1);
-    ::setenv("MY_CONFIGURED_KEY", "y", 1);
+    const lol::test::ScopedEnv vars{{"OPENAI_API_KEY", "sk-test-not-a-real-key"},
+                                    {"LOL_PRIVATE_SOCKET", "x"},
+                                    {"MY_CONFIGURED_KEY", "y"}};
     const auto env =
         child_environment({.strip = {"MY_CONFIGURED_KEY"}, .set = {"LOL_TOOL_CALL_ID=c1"}});
-    ::unsetenv("OPENAI_API_KEY");
-    ::unsetenv("LOL_PRIVATE_SOCKET");
-    ::unsetenv("MY_CONFIGURED_KEY");
     auto has = [&](std::string_view kv) { return std::ranges::find(env, kv) != env.end(); };
     auto has_key = [&](std::string_view k) {
         return std::ranges::any_of(
@@ -159,7 +156,9 @@ TEST_CASE("cancelling a wait and dropping the child leaves nothing",
     bool aborted = false;
     asio::co_spawn(
         io,
-        [child]() -> asio::awaitable<int> { co_return co_await child->wait(); },
+        [](std::shared_ptr<Child> c) -> asio::awaitable<int> {
+            co_return co_await c->wait();
+        }(child),
         asio::bind_cancellation_slot(cancel.slot(),
                                      [&](std::exception_ptr e, int) { aborted = e != nullptr; }));
     io.run_for(milliseconds(50));
@@ -212,7 +211,7 @@ TEST_CASE("reported_cwd reads fd 3", "[tools][process]") {
     CHECK(lol::test::run(io, (*c)->wait()) == 0);
     const auto cwd = (*c)->reported_cwd();
     REQUIRE(cwd);
-    CHECK(*cwd == dir.path());
+    CHECK(cwd.value() == dir.path());
 }
 
 TEST_CASE("run_command collects stdout and stderr separately", "[tools][process]") {

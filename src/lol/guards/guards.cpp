@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cctype>
 #include <charconv>
 #include <format>
@@ -238,7 +239,8 @@ std::string read_head_branch(const std::filesystem::path& repo_root) {
         std::string d = f->substr(7);
         std::erase_if(d, [](char c) { return c == '\n' || c == '\r'; });
         const auto first = d.find_first_not_of(' ');
-        std::filesystem::path gd(first == std::string::npos ? std::string() : d.substr(first));
+        const std::filesystem::path gd(first == std::string::npos ? std::string()
+                                                                  : d.substr(first));
         git = gd.is_absolute() ? gd : repo_root / gd;
     }
     auto head = tools::read_file(git / "HEAD");
@@ -337,12 +339,12 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
             return Redirect{std::string(kAdvice)};
         }
         // a loop keyword may sit behind skipped keywords too
-        for (std::size_t k = 0; k < w.size(); ++k) {
-            if (w[k] == "while" || w[k] == "until" || w[k] == "for") {
+        for (const auto& word : w) {
+            if (word == "while" || word == "until" || word == "for") {
                 in_loop = true;
-            } else if (in_loop && w[k] == "sleep") {
+            } else if (in_loop && word == "sleep") {
                 slept = true;
-            } else if (in_loop && w[k] == "done" && slept) {
+            } else if (in_loop && word == "done" && slept) {
                 return Redirect{std::string(kAdvice)};
             }
         }
@@ -486,7 +488,7 @@ struct Shape {
 };
 
 const std::vector<Shape>& shapes() {
-    static const std::vector<Shape> kShapes = [] {
+    static const std::vector<Shape> table = [] {
         std::vector<Shape> s;
         s.push_back(
             {"Anthropic API key", boost::regex(R"(\bsk-ant-[A-Za-z0-9_\-]{20,})"), true, 7});
@@ -509,7 +511,7 @@ const std::vector<Shape>& shapes() {
                      0});
         return s;
     }();
-    return kShapes;
+    return table;
 }
 
 bool random_looking(std::string_view body) {
@@ -518,12 +520,12 @@ bool random_looking(std::string_view body) {
     const bool alpha = std::ranges::any_of(
         body, [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; });
     const auto distinct = [&] {
-        std::array<bool, 256> seen{};
+        std::bitset<256> seen;
         std::size_t n = 0;
         for (const char c : body) {
-            auto& s = seen[static_cast<unsigned char>(c)];
-            n += s ? 0 : 1;
-            s = true;
+            const auto i = static_cast<unsigned char>(c);
+            n += seen.test(i) ? 0 : 1;
+            seen.set(i);
         }
         return n;
     }();
@@ -633,19 +635,19 @@ std::vector<SecretHit> scan_diff(std::string_view unified_diff) {
     };
     walk_diff(
         unified_diff,
-        [&](const DiffLine& l) {
-            if (l.kind != '+') {
+        [&](const DiffLine& added) {
+            if (added.kind != '+') {
                 return;
             }
             for (const auto& s : shapes()) {
                 boost::cmatch m;
-                const char* begin = l.text.data();
-                const char* end = begin + l.text.size();
+                const char* begin = added.text.data();
+                const char* end = begin + added.text.size();
                 while (boost::regex_search(begin, end, m, s.re)) {
                     const std::string_view match(m[0].first,
                                                  static_cast<std::size_t>(m[0].length()));
                     if (!s.needs_mixed_body || random_looking(match.substr(s.prefix_len))) {
-                        add(l.file, l.line, s.kind);
+                        add(added.file, added.line, s.kind);
                         break;
                     }
                     begin = m[0].second;
@@ -710,39 +712,39 @@ std::vector<Loosening> loosened(std::string_view unified_diff) {
     };
 
     static constexpr std::array<Marker, 24> kMarkers{{
-        {"eslint-disable", "lint rule disabled (eslint-disable)"},
-        {"# noqa", "lint rule disabled (# noqa)"},
-        {"NOLINT", "lint rule disabled (NOLINT)"},
-        {"//nolint", "lint rule disabled (//nolint)"},
-        {"rubocop:disable", "lint rule disabled (rubocop:disable)"},
-        {"@ts-ignore", "type check disabled (@ts-ignore)"},
-        {"@ts-nocheck", "type check disabled (@ts-nocheck)"},
-        {"#[allow(", "lint rule disabled (#[allow(…)])"},
-        {"pylint: disable", "lint rule disabled (pylint: disable)"},
-        {"pylint:disable", "lint rule disabled (pylint:disable)"},
-        {"biome-ignore", "lint rule disabled (biome-ignore)"},
-        {"@pytest.mark.skip", "test skipped (pytest skip)"},
-        {".skip(", "test skipped (.skip)"},
-        {"it.only(", "tests narrowed (.only)"},
-        {"describe.only(", "tests narrowed (.only)"},
-        {"test.only(", "tests narrowed (.only)"},
-        {"xit(", "test skipped (xit)"},
-        {"xdescribe(", "tests skipped (xdescribe)"},
-        {"xfail", "test marked xfail"},
-        {"t.Skip(", "test skipped (t.Skip)"},
-        {"#[ignore]", "test ignored (#[ignore])"},
-        {"SKIP(", "test skipped (SKIP)"},
-        {"@Disabled", "test disabled (@Disabled)"},
-        {"pytest.skip(", "test skipped (pytest.skip)"},
+        {.needle = "eslint-disable", .what = "lint rule disabled (eslint-disable)"},
+        {.needle = "# noqa", .what = "lint rule disabled (# noqa)"},
+        {.needle = "NOLINT", .what = "lint rule disabled (NOLINT)"},
+        {.needle = "//nolint", .what = "lint rule disabled (//nolint)"},
+        {.needle = "rubocop:disable", .what = "lint rule disabled (rubocop:disable)"},
+        {.needle = "@ts-ignore", .what = "type check disabled (@ts-ignore)"},
+        {.needle = "@ts-nocheck", .what = "type check disabled (@ts-nocheck)"},
+        {.needle = "#[allow(", .what = "lint rule disabled (#[allow(…)])"},
+        {.needle = "pylint: disable", .what = "lint rule disabled (pylint: disable)"},
+        {.needle = "pylint:disable", .what = "lint rule disabled (pylint:disable)"},
+        {.needle = "biome-ignore", .what = "lint rule disabled (biome-ignore)"},
+        {.needle = "@pytest.mark.skip", .what = "test skipped (pytest skip)"},
+        {.needle = ".skip(", .what = "test skipped (.skip)"},
+        {.needle = "it.only(", .what = "tests narrowed (.only)"},
+        {.needle = "describe.only(", .what = "tests narrowed (.only)"},
+        {.needle = "test.only(", .what = "tests narrowed (.only)"},
+        {.needle = "xit(", .what = "test skipped (xit)"},
+        {.needle = "xdescribe(", .what = "tests skipped (xdescribe)"},
+        {.needle = "xfail", .what = "test marked xfail"},
+        {.needle = "t.Skip(", .what = "test skipped (t.Skip)"},
+        {.needle = "#[ignore]", .what = "test ignored (#[ignore])"},
+        {.needle = "SKIP(", .what = "test skipped (SKIP)"},
+        {.needle = "@Disabled", .what = "test disabled (@Disabled)"},
+        {.needle = "pytest.skip(", .what = "test skipped (pytest.skip)"},
     }};
-    static const boost::regex kCoverage(
+    static const boost::regex coverage_re(
         R"(\b(fail_under|fail-under|cov-fail-under|coverageThreshold|branches|lines|functions|statements|min_coverage|minimum_coverage)\b[^0-9\n]{0,12}([0-9]+(?:\.[0-9]+)?))");
     std::vector<Loosening> out;
     std::map<std::string, double> removed; // key → old floor, per file
     std::string file;
     auto coverage = [](std::string_view text) -> std::optional<std::pair<std::string, double>> {
         boost::cmatch m;
-        if (!boost::regex_search(text.data(), text.data() + text.size(), m, kCoverage)) {
+        if (!boost::regex_search(text.data(), text.data() + text.size(), m, coverage_re)) {
             return std::nullopt;
         }
         double v = 0;
@@ -752,30 +754,30 @@ std::vector<Loosening> loosened(std::string_view unified_diff) {
     };
     walk_diff(
         unified_diff,
-        [&](const DiffLine& l) {
-            if (l.file != file) {
-                file = std::string(l.file);
+        [&](const DiffLine& dl) {
+            if (dl.file != file) {
+                file = std::string(dl.file);
                 removed.clear();
             }
-            if (l.kind == '-') {
-                if (auto c = coverage(l.text)) {
+            if (dl.kind == '-') {
+                if (auto c = coverage(dl.text)) {
                     removed[c->first] = c->second;
                 }
                 return;
             }
             for (const auto& mk : kMarkers) {
-                if (contains_marker(l.text, mk.needle)) {
+                if (contains_marker(dl.text, mk.needle)) {
                     out.push_back(
-                        Loosening{.file = file, .line = l.line, .what = std::string(mk.what)});
+                        Loosening{.file = file, .line = dl.line, .what = std::string(mk.what)});
                     break;
                 }
             }
-            if (auto c = coverage(l.text)) {
+            if (auto c = coverage(dl.text)) {
                 if (const auto it = removed.find(c->first);
                     it != removed.end() && c->second < it->second) {
                     out.push_back(
                         Loosening{.file = file,
-                                  .line = l.line,
+                                  .line = dl.line,
                                   .what = std::format("coverage floor lowered ({} {} → {})",
                                                       c->first,
                                                       it->second,
@@ -810,7 +812,7 @@ std::expected<void, std::string> ensure_git_excludes(const std::filesystem::path
         if (auto c = tools::read_file(gd / "commondir")) {
             std::string cd = *c;
             std::erase_if(cd, [](char ch) { return ch == '\n' || ch == '\r'; });
-            std::filesystem::path cp(cd);
+            const std::filesystem::path cp(cd);
             common = (cp.is_absolute() ? cp : gd / cp).lexically_normal();
         }
     } else {
@@ -834,11 +836,11 @@ std::expected<void, std::string> ensure_git_excludes(const std::filesystem::path
         std::string_view rest = text;
         while (!rest.empty()) {
             const auto nl = rest.find('\n');
-            auto l = rest.substr(0, nl);
-            while (!l.empty() && (l.back() == ' ' || l.back() == '\r')) {
-                l.remove_suffix(1);
+            auto row = rest.substr(0, nl);
+            while (!row.empty() && (row.back() == ' ' || row.back() == '\r')) {
+                row.remove_suffix(1);
             }
-            if (l == entry) {
+            if (row == entry) {
                 return true;
             }
             rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);

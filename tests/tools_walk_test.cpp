@@ -34,23 +34,23 @@ TEST_CASE("wildmatch refuses what git refuses", "[tools][walk]") {
     };
 
     const std::vector<Row> rows{
-        {"*.log", "a/b.log", false}, // `*` never crosses '/'
-        {"a?c", "a/c", false},
-        {"[!a]x", "ax", false},
-        {"a/**/b", "a/xb", false},
-        {"[abc", "b", false}, // unterminated class is a literal '['
-        {"*.log", "b.log", true},
-        {"a/**/b", "a/b", true},
-        {"a/**/b", "a/x/y/b", true},
-        {"**/foo", "foo", true},
-        {"**/foo", "x/y/foo", true},
-        {"a/**", "a/x/y", true},
-        {"[a-c]x", "bx", true},
-        {"[!a]x", "bx", true},
-        {"\\*x", "*x", true},
-        {"[abc", "[abc", true},
-        {"src/*.ts", "src/a.ts", true},
-        {"x**y", "xaby", true}, // `**` not a whole segment acts as `*`
+        {.pattern = "*.log", .path = "a/b.log", .match = false}, // `*` never crosses '/'
+        {.pattern = "a?c", .path = "a/c", .match = false},
+        {.pattern = "[!a]x", .path = "ax", .match = false},
+        {.pattern = "a/**/b", .path = "a/xb", .match = false},
+        {.pattern = "[abc", .path = "b", .match = false}, // unterminated class is a literal '['
+        {.pattern = "*.log", .path = "b.log", .match = true},
+        {.pattern = "a/**/b", .path = "a/b", .match = true},
+        {.pattern = "a/**/b", .path = "a/x/y/b", .match = true},
+        {.pattern = "**/foo", .path = "foo", .match = true},
+        {.pattern = "**/foo", .path = "x/y/foo", .match = true},
+        {.pattern = "a/**", .path = "a/x/y", .match = true},
+        {.pattern = "[a-c]x", .path = "bx", .match = true},
+        {.pattern = "[!a]x", .path = "bx", .match = true},
+        {.pattern = "\\*x", .path = "*x", .match = true},
+        {.pattern = "[abc", .path = "[abc", .match = true},
+        {.pattern = "src/*.ts", .path = "src/a.ts", .match = true},
+        {.pattern = "x**y", .path = "xaby", .match = true}, // `**` not a whole segment acts as `*`
     };
     for (const auto& r : rows) {
         INFO(r.pattern << " vs " << r.path);
@@ -91,20 +91,22 @@ TEST_CASE("IgnoreRules: git's matching table", "[tools][walk]") {
     };
 
     const std::vector<Row> rows{
-        {"src/main.cpp", false, std::nullopt},      // no rule
-        {"build", false, std::nullopt},             // dir-only rule, a file named build
-        {"sub/root-only.txt", false, std::nullopt}, // anchored to this dir
-        {"docs/sub/a.md", false, std::nullopt},     // `*` stops at '/'
-        {"a.log", false, true},
-        {"deep/x/a.log", false, true}, // unanchored: any depth
-        {"keep.log", false, false},    // negation re-includes
-        {"build", true, true},
-        {"x/build", true, true},
-        {"root-only.txt", false, true},
-        {"docs/a.md", false, true},
-        {"a/gen/b/c.txt", false, true},
-        {"#hash", false, true},
-        {"trailing", false, true},
+        {.rel = "src/main.cpp", .is_dir = false, .want = std::nullopt}, // no rule
+        {.rel = "build",
+         .is_dir = false,
+         .want = std::nullopt}, // dir-only rule, a file named build
+        {.rel = "sub/root-only.txt", .is_dir = false, .want = std::nullopt}, // anchored to this dir
+        {.rel = "docs/sub/a.md", .is_dir = false, .want = std::nullopt},     // `*` stops at '/'
+        {.rel = "a.log", .is_dir = false, .want = true},
+        {.rel = "deep/x/a.log", .is_dir = false, .want = true}, // unanchored: any depth
+        {.rel = "keep.log", .is_dir = false, .want = false},    // negation re-includes
+        {.rel = "build", .is_dir = true, .want = true},
+        {.rel = "x/build", .is_dir = true, .want = true},
+        {.rel = "root-only.txt", .is_dir = false, .want = true},
+        {.rel = "docs/a.md", .is_dir = false, .want = true},
+        {.rel = "a/gen/b/c.txt", .is_dir = false, .want = true},
+        {.rel = "#hash", .is_dir = false, .want = true},
+        {.rel = "trailing", .is_dir = false, .want = true},
     };
     for (const auto& r : rows) {
         INFO(r.rel);

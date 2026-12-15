@@ -61,8 +61,8 @@ private:
     std::size_t size_ = 0;
 };
 
-inline constexpr std::size_t kBinarySniffBytes = 8 * 1024;
-inline constexpr std::size_t kMaxEditableBytes = 5 * 1024 * 1024;
+inline constexpr std::size_t kBinarySniffBytes = 8UZ * 1024;
+inline constexpr std::size_t kMaxEditableBytes = 5UZ * 1024 * 1024;
 
 // git's buffer_is_binary: a NUL in the first 8 KiB.
 [[nodiscard]] bool looks_binary(std::string_view bytes) noexcept;

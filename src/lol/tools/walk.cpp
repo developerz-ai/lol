@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -17,7 +18,7 @@ namespace lol::tools::search {
 
 namespace {
 
-constexpr std::size_t kMaxIgnoreFile = 5 * 1024 * 1024;
+constexpr std::size_t kMaxIgnoreFile = 5UZ * 1024 * 1024;
 constexpr std::string_view kGlobMeta = "*?[{\\";
 
 // p[i] == '['. On a well-formed class: sets `hit` and moves i past ']'. A '[' without a closing
@@ -195,8 +196,12 @@ private:
                 break;
             }
         }
-        auto repo =
-            root_is_repo ? opt_.root : (chain.empty() ? std::filesystem::path() : chain.back());
+        std::filesystem::path repo;
+        if (root_is_repo) {
+            repo = opt_.root;
+        } else if (!chain.empty()) {
+            repo = chain.back();
+        }
         if (repo.empty()) {
             return;
         }
@@ -210,19 +215,19 @@ private:
                 scopes_.push_back(Scope{.rules = std::move(ex), .lead = lead_of(repo), .strip = 0});
             }
         }
-        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-            auto rules = load_rules(*it / ".gitignore");
+        for (const auto& dir : std::views::reverse(chain)) {
+            auto rules = load_rules(dir / ".gitignore");
             if (!rules.empty()) {
                 scopes_.push_back(
-                    Scope{.rules = std::move(rules), .lead = lead_of(*it), .strip = 0});
+                    Scope{.rules = std::move(rules), .lead = lead_of(dir), .strip = 0});
             }
         }
     }
 
     [[nodiscard]] bool ignored(const std::string& rel, bool is_dir) const {
-        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-            const auto local = it->lead + rel.substr(it->strip);
-            if (const auto verdict = it->rules.match(local, is_dir)) {
+        for (const auto& scope : std::views::reverse(scopes_)) {
+            const auto local = scope.lead + rel.substr(scope.strip);
+            if (const auto verdict = scope.rules.match(local, is_dir)) {
                 return *verdict;
             }
         }
@@ -332,9 +337,10 @@ std::vector<std::string> expand_braces(std::string_view pattern) {
             }
         } else if (c == ',' && depth == 1) {
             commas.push_back(i);
-        } else if (c == '}' && depth > 0 && --depth == 0) {
-            if (commas.empty()) {
-                continue; // "{x}" is literal
+        } else if (c == '}' && depth > 0) {
+            --depth;
+            if (depth != 0 || commas.empty()) {
+                continue; // nested, or "{x}" which is literal
             }
             const auto head = pattern.substr(0, open);
             const auto tail = pattern.substr(i + 1);
@@ -390,7 +396,7 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
             line.remove_suffix(1);
         }
         while (!line.empty() && line.back() == ' ' &&
-               !(line.size() >= 2 && line[line.size() - 2] == '\\')) {
+               (line.size() < 2 || line[line.size() - 2] != '\\')) {
             line.remove_suffix(1);
         }
         if (line.empty() || line.front() == '#') {
@@ -421,12 +427,12 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
 }
 
 std::optional<bool> IgnoreRules::match(std::string_view rel, bool is_dir) const {
-    for (auto it = rules_.rbegin(); it != rules_.rend(); ++it) {
-        if (it->dir_only && !is_dir) {
+    for (const auto& rule : std::views::reverse(rules_)) {
+        if (rule.dir_only && !is_dir) {
             continue;
         }
-        if (wildmatch(it->pattern, it->anchored ? rel : basename(rel))) {
-            return !it->negate;
+        if (wildmatch(rule.pattern, rule.anchored ? rel : basename(rel))) {
+            return !rule.negate;
         }
     }
     return std::nullopt;
@@ -456,7 +462,7 @@ WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEn
 
 std::string display_path(const std::filesystem::path& abs, const std::filesystem::path& cwd) {
     const auto rel = abs.lexically_normal().lexically_relative(cwd.lexically_normal());
-    const auto s = rel.generic_string();
+    auto s = rel.generic_string();
     if (s.empty() || s.starts_with("..")) {
         return abs.lexically_normal().string();
     }

@@ -52,12 +52,12 @@ make_search_backend(const SearchConfig& config, Http& http);
 parse_duckduckgo(std::string_view html);
 [[nodiscard]] bool duckduckgo_rate_limited(int status, std::string_view body);
 [[nodiscard]] std::expected<std::vector<SearchHit>, std::string>
-parse_searxng(std::string_view json);
-[[nodiscard]] std::expected<std::vector<SearchHit>, std::string> parse_brave(std::string_view json);
+parse_searxng(std::string_view body);
+[[nodiscard]] std::expected<std::vector<SearchHit>, std::string> parse_brave(std::string_view body);
 [[nodiscard]] std::expected<std::vector<SearchHit>, std::string>
-parse_tavily(std::string_view json);
-[[nodiscard]] std::expected<std::vector<SearchHit>, std::string> parse_exa(std::string_view json);
-[[nodiscard]] std::expected<std::vector<SearchHit>, std::string> parse_jina(std::string_view json);
+parse_tavily(std::string_view body);
+[[nodiscard]] std::expected<std::vector<SearchHit>, std::string> parse_exa(std::string_view body);
+[[nodiscard]] std::expected<std::vector<SearchHit>, std::string> parse_jina(std::string_view body);
 
 // The URL identity used to dedupe results across queries (no fragment, no trailing slash,
 // lowercase scheme and host).

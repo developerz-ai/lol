@@ -136,7 +136,7 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
     } else if (type.empty() || type == "stdio") {
         const auto* cmd = o.if_contains("command");
         if (cmd == nullptr) {
-            return std::unexpected(std::string("needs \"command\" (stdio) or \"url\" (http)"));
+            return std::unexpected(std::string(R"(needs "command" (stdio) or "url" (http))"));
         }
         auto command = expand_field(*cmd, env, missing);
         if (!command || command->empty()) {
@@ -290,7 +290,7 @@ bool ConfigWatch::changed() {
         struct stat st{};
         if (::stat(files_[i].c_str(), &st) == 0) {
             now = Stamp{.exists = true,
-                        .mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000 +
+                        .mtime_ns = (static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000) +
                                     st.st_mtim.tv_nsec,
                         .size = static_cast<std::uintmax_t>(st.st_size),
                         .inode = static_cast<std::uint64_t>(st.st_ino)};

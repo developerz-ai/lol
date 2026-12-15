@@ -19,12 +19,16 @@
 #include <boost/json/value.hpp>
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace lol::test {
 
@@ -42,6 +46,32 @@ put(const TempDir& dir, std::string_view rel, std::string_view content) {
     auto r = tools::read_file(dir / rel);
     return r ? *r : std::string("<missing: ") + r.error() + ">";
 }
+
+// Sets environment variables for one test and removes them when it ends. setenv is not thread
+// safe; it runs here before the test starts any thread, and only here.
+class ScopedEnv {
+public:
+    ScopedEnv(std::initializer_list<std::pair<const char*, const char*>> vars) {
+        for (const auto& [k, v] : vars) {
+            ::setenv(k, v, 1); // NOLINT(concurrency-mt-unsafe)
+            names_.emplace_back(k);
+        }
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ScopedEnv(ScopedEnv&&) = delete;
+    ScopedEnv& operator=(ScopedEnv&&) = delete;
+
+    ~ScopedEnv() {
+        for (const auto& k : names_) {
+            ::unsetenv(k.c_str()); // NOLINT(concurrency-mt-unsafe)
+        }
+    }
+
+private:
+    std::vector<std::string> names_;
+};
 
 // Runs one awaitable to completion on io (and anything it spawned that finishes with it).
 template <typename T>

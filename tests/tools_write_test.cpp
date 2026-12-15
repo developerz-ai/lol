@@ -66,8 +66,8 @@ TEST_CASE("write: refuses .git, lockfiles and huge content", "[tools][write]") {
     ToolHarness h;
     CHECK(has(write(h, ".git/config", "x").content, ".git/"));
     CHECK(has(write(h, "yarn.lock", "x").content, "yarn install"));
-    CHECK(
-        has(write(h, "big.txt", std::string(6 * 1024 * 1024, 'a')).content, "refuses files over"));
+    CHECK(has(write(h, "big.txt", std::string(6UZ * 1024 * 1024, 'a')).content,
+              "refuses files over"));
 }
 
 TEST_CASE("write: creates parent dirs and counts lines", "[tools][write]") {

@@ -124,7 +124,7 @@ class DuckDuckGo final : public SearchBackend {
 public:
     DuckDuckGo(Http& http, std::chrono::milliseconds backoff) : http_(http), backoff_(backoff) {}
 
-    std::string_view name() const noexcept override { return "duckduckgo"; }
+    [[nodiscard]] std::string_view name() const noexcept override { return "duckduckgo"; }
 
     asio::awaitable<std::expected<std::vector<SearchHit>, std::string>> search(std::string query,
                                                                                int max) override {
@@ -173,7 +173,7 @@ public:
     JsonApi(std::string name, Http& http, Build build, Parse parse)
         : name_(std::move(name)), http_(http), build_(std::move(build)), parse_(parse) {}
 
-    std::string_view name() const noexcept override { return name_; }
+    [[nodiscard]] std::string_view name() const noexcept override { return name_; }
 
     asio::awaitable<std::expected<std::vector<SearchHit>, std::string>> search(std::string query,
                                                                                int max) override {
@@ -198,7 +198,7 @@ private:
     Parse parse_;
 };
 
-HttpRequest api_get(boost::urls::url u, Headers extra) {
+HttpRequest api_get(const boost::urls::url& u, Headers extra) {
     auto h = api_headers();
     for (auto& kv : extra) {
         h.push_back(std::move(kv));
@@ -327,7 +327,7 @@ std::expected<std::vector<SearchHit>, std::string> parse_duckduckgo(std::string_
                 }
             }
             if (url.starts_with("//")) {
-                url = "https:" + url;
+                url.insert(0, "https:");
             }
             out.push_back(SearchHit{.title = text_of(*n), .url = std::move(url), .snippet = {}});
         } else if (n->has_class("result__snippet") && !skipping && !out.empty() &&
@@ -405,7 +405,7 @@ make_search_backend(const SearchConfig& c, Http& http) {
         auto base = boost::urls::parse_uri(c.url);
         if (!base) {
             return std::unexpected(std::format(
-                "searxng needs a URL: [search] searxng = \"https://your-searxng/\" (got \"{}\")",
+                R"(searxng needs a URL: [search] searxng = "https://your-searxng/" (got "{}"))",
                 c.url));
         }
         std::string root(base->buffer());
@@ -419,7 +419,7 @@ make_search_backend(const SearchConfig& c, Http& http) {
                 boost::urls::url u(root + "/search");
                 u.params().append({"q", q});
                 u.params().append({"format", "json"});
-                return api_get(std::move(u), {});
+                return api_get(u, {});
             },
             &parse_searxng);
     }
@@ -436,7 +436,7 @@ make_search_backend(const SearchConfig& c, Http& http) {
                 boost::urls::url u("https://api.search.brave.com/res/v1/web/search");
                 u.params().append({"q", q});
                 u.params().append({"count", std::to_string(max)});
-                return api_get(std::move(u), {{"X-Subscription-Token", key}});
+                return api_get(u, {{"X-Subscription-Token", key}});
             },
             &parse_brave);
     }
@@ -472,8 +472,7 @@ make_search_backend(const SearchConfig& c, Http& http) {
                 boost::urls::url u("https://s.jina.ai/");
                 u.params().append({"q", q});
                 return api_get(
-                    std::move(u),
-                    {{"Authorization", "Bearer " + key}, {"X-Respond-With", "no-content"}});
+                    u, {{"Authorization", "Bearer " + key}, {"X-Respond-With", "no-content"}});
             },
             &parse_jina);
     }

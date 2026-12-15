@@ -89,13 +89,13 @@ std::optional<Clock::time_point> parse_http_date(std::string_view text) {
     int ss = -1;
     std::size_t i = 0;
     while (i < text.size()) {
-        while (i < text.size() && !std::isalnum(static_cast<unsigned char>(text[i])) &&
+        while (i < text.size() && std::isalnum(static_cast<unsigned char>(text[i])) == 0 &&
                text[i] != ':') {
             ++i;
         }
         std::size_t j = i;
         while (j < text.size() &&
-               (std::isalnum(static_cast<unsigned char>(text[j])) || text[j] == ':')) {
+               (std::isalnum(static_cast<unsigned char>(text[j])) != 0 || text[j] == ':')) {
             ++j;
         }
         const auto tok = text.substr(i, j - i);
@@ -118,16 +118,15 @@ std::optional<Clock::time_point> parse_http_date(std::string_view text) {
             if (day < 0 && tok.size() <= 2) {
                 day = n;
             } else if (year < 0 && (tok.size() == 4 || tok.size() == 2)) {
-                year = tok.size() == 2 ? (n < 70 ? 2000 + n : 1900 + n) : n;
+                const int century = n < 70 ? 2000 : 1900; // RFC 6265 § 5.1.1 two-digit years
+                year = tok.size() == 2 ? century + n : n;
             }
             continue;
         }
         if (month < 0 && tok.size() >= 3) {
             const auto m = lower(tok.substr(0, 3));
-            for (std::size_t k = 0; k < kMonths.size(); ++k) {
-                if (kMonths[k] == m) {
-                    month = static_cast<int>(k);
-                }
+            if (const auto it = std::ranges::find(kMonths, m); it != kMonths.end()) {
+                month = static_cast<int>(it - kMonths.begin());
             }
         }
     }

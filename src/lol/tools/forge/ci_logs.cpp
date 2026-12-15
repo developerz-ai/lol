@@ -18,7 +18,6 @@
 namespace lol::tools::forge {
 
 namespace asio = boost::asio;
-namespace json = boost::json;
 
 namespace {
 

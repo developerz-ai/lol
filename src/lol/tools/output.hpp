@@ -20,8 +20,8 @@ namespace lol::tools {
 class OutputCapture {
 public:
     struct Limits {
-        std::size_t head_bytes = 8 * 1024;
-        std::size_t tail_bytes = 50 * 1024;
+        std::size_t head_bytes = 8UZ * 1024;
+        std::size_t tail_bytes = 50UZ * 1024;
         std::size_t tail_lines = 2000;
         std::size_t novelty_window = 256; // a line is "new" if its hash is not among the last N
         bool always_spill = false;        // log from the first byte (background tasks)
@@ -75,33 +75,30 @@ private:
     void write_spill(std::string_view text);
     [[nodiscard]] bool novel(std::string_view line);
 
+    // Ordered large to small (clang-analyzer optin.performance.Padding).
     std::filesystem::path spill_path_;
     Limits limits_;
+    std::string line_; // the line being assembled, carried across chunks
+    std::vector<std::string> head_;
+    std::deque<std::string> tail_;
+    std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)
+    std::unique_ptr<std::FILE, FileCloser> spill_;
+    std::string spill_error_;
+    std::size_t head_size_ = 0;
+    std::size_t tail_size_ = 0;
+    std::uint64_t elided_lines_ = 0;
+    std::uint64_t first_elided_line_ = 0; // 1-based line number where the gap starts
+    std::uint64_t raw_bytes_ = 0;
+    std::uint64_t line_count_ = 0;
 
     // sanitizer state, carried across chunks
     enum class Esc : std::uint8_t { none, esc, csi, osc, osc_esc };
     Esc esc_ = Esc::none;
     bool pending_cr_ = false;
-    std::string line_;
-
-    std::vector<std::string> head_;
-    std::size_t head_size_ = 0;
     bool head_full_ = false;
-    std::deque<std::string> tail_;
-    std::size_t tail_size_ = 0;
-    std::uint64_t elided_lines_ = 0;
-    std::uint64_t first_elided_line_ = 0; // 1-based line number where the gap starts
     bool cut_line_ = false;
-
-    std::uint64_t raw_bytes_ = 0;
-    std::uint64_t line_count_ = 0;
     bool binary_ = false;
-
-    std::deque<std::uint64_t> recent_;
     bool saw_novel_ = false;
-
-    std::unique_ptr<std::FILE, FileCloser> spill_;
-    std::string spill_error_;
 };
 
 } // namespace lol::tools

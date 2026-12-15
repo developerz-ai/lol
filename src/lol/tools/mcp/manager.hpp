@@ -51,7 +51,7 @@ struct ManagerOptions {
     std::chrono::milliseconds cold_backoff{2'000}; // never connected: 2 s · 4^(n-1), 6 tries
     int cold_tries = 6;
     std::size_t defer_threshold = 25; // more MCP tools than this → names + one line, schema on use
-    std::size_t result_cap = 50 * 1024;
+    std::size_t result_cap = 50UZ * 1024;
     StdioOptions stdio;
 };
 

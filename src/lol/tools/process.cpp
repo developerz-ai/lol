@@ -117,7 +117,7 @@ struct Pipe {
 std::expected<Pipe, std::string> make_pipe() {
     std::array<int, 2> fds{-1, -1};
     if (::pipe2(fds.data(), O_CLOEXEC) != 0) {
-        return std::unexpected(std::format("pipe: {}", std::strerror(errno)));
+        return std::unexpected(std::format("pipe: {}", std::generic_category().message(errno)));
     }
     return Pipe{.read = UniqueFd(fds[0]), .write = UniqueFd(fds[1])};
 }
@@ -218,12 +218,10 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
     std::unique_ptr<Child> child(new Child(executor, pid));
     child->out_.assign(out->read.release());
     if (err) {
-        child->err_.emplace(executor);
-        child->err_->assign(err->read.release());
+        child->err_.emplace(executor).assign(err->read.release());
     }
     if (in) {
-        child->in_.emplace(executor);
-        child->in_->assign(in->write.release());
+        child->in_.emplace(executor).assign(in->write.release());
     }
     if (cwd) {
         child->cwd_fd_ = cwd->read.release();
@@ -232,10 +230,9 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
 }
 
 Child::~Child() {
-    if (!exit_code_) {
+    // unreaped, or the leader exited and stragglers of its group are still alive
+    if (!exit_code_ || group_alive(pid_)) {
         (void)kill_tree_sync(grace_);
-    } else if (group_alive(pid_)) {
-        (void)kill_tree_sync(grace_); // leader exited; stragglers of its group still die
     }
     if (cwd_fd_ >= 0) {
         (void)::close(cwd_fd_);
@@ -273,7 +270,7 @@ bool Child::try_reap() noexcept {
 
 asio::awaitable<int> Child::wait() {
     if (exit_code_) {
-        co_return *exit_code_;
+        co_return exit_code_.value(); // try_reap() set it
     }
     const int pidfd = open_pidfd(pid_);
     if (pidfd >= 0) {
@@ -289,12 +286,12 @@ asio::awaitable<int> Child::wait() {
             t.expires_after(kPoll);
             co_await t.async_wait(asio::use_awaitable);
         }
-        co_return *exit_code_;
+        co_return exit_code_.value(); // try_reap() set it
     }
     while (!try_reap()) {
         std::this_thread::yield();
     }
-    co_return *exit_code_;
+    co_return exit_code_.value(); // try_reap() set it
 }
 
 std::optional<std::filesystem::path> Child::reported_cwd() {
@@ -383,7 +380,7 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
 
 namespace {
 
-constexpr std::size_t kErrTail = 8 * 1024;
+constexpr std::size_t kErrTail = 8UZ * 1024;
 
 // Kills and reaps on every exit path of run_command (return, deadline, cancellation).
 struct RunGuard {
@@ -453,7 +450,7 @@ run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadl
     asio::co_spawn(ex, drain_tail(guard.child, err), asio::detached);
     asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline), asio::detached);
     CommandOutput result;
-    std::array<char, 16 * 1024> buf{};
+    std::array<char, 16UZ * 1024> buf{};
     for (;;) {
         auto [ec, n] = co_await guard.child->out().async_read_some(
             asio::buffer(buf), asio::as_tuple(asio::use_awaitable));

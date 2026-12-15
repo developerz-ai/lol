@@ -189,8 +189,8 @@ void compare(const Spec& want, const json::object& got, const std::string& where
         compare(*want.items, got.at("items").as_object(), where + "[]");
         if (want.min_items) {
             CHECK(got.contains("minItems"));
-            CHECK(got.at("minItems").to_number<long>() == *want.min_items);
-            CHECK(got.at("maxItems").to_number<long>() == *want.max_items);
+            CHECK(got.at("minItems").to_number<long>() == want.min_items.value());
+            CHECK(got.at("maxItems").to_number<long>() == want.max_items.value());
         }
     }
     if (want.type == "object") {

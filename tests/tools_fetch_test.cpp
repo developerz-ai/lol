@@ -145,8 +145,8 @@ TEST_CASE("the cache expires after its TTL", "[tools][web][fetch]") {
     test::ScriptedHttp http;
     FetchState state(tools::web::FetchLimits{.ttl = 0ms});
     http.on("https://a.example/", test::response(200, "x"));
-    (void)test::run(h.io, state.get(http, "https://a.example/"));
-    (void)test::run(h.io, state.get(http, "https://a.example/"));
+    CHECK(test::run(h.io, state.get(http, "https://a.example/")));
+    CHECK(test::run(h.io, state.get(http, "https://a.example/")));
     CHECK(http.count("https://a.example/") == 2);
 }
 
@@ -200,8 +200,9 @@ TEST_CASE("JSON is pretty-printed; raw returns the body", "[tools][web][fetch]")
 
 TEST_CASE("the full text is saved and the shown part is capped at 100 KB", "[tools][web][fetch]") {
     Fixture f;
-    f.http.on("https://a.example/big",
-              test::response(200, std::string(150 * 1024, 'x'), {{"Content-Type", "text/plain"}}));
+    f.http.on(
+        "https://a.example/big",
+        test::response(200, std::string(150UZ * 1024, 'x'), {{"Content-Type", "text/plain"}}));
     const auto r = f.fetch(urls({"https://a.example/big"}));
     CHECK(r.content.find("[cut at 100 KB; full text: ") != std::string::npos);
     const auto at = r.content.find("saved: ") + 7;

@@ -35,7 +35,7 @@ bool is_heavy(std::string_view command, std::span<const std::string> gate_comman
 
 namespace {
 
-constexpr std::size_t kDiffCap = 8 * 1024 * 1024;
+constexpr std::size_t kDiffCap = 8UZ * 1024 * 1024;
 constexpr milliseconds kGitDeadline{30'000};
 constexpr std::size_t kTailLines = 20;
 constexpr std::size_t kTailBytes = 3000;
@@ -101,9 +101,10 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
 asio::awaitable<std::string> tail_of(const std::shared_ptr<Job>& job) {
     co_return co_await asio::co_spawn(
         job->strand(),
-        [job]() -> asio::awaitable<std::string> {
-            co_return job->output().tail_text(kTailLines, kTailBytes);
-        },
+        // parameters, not captures: the coroutine frame owns them (the lambda dies first)
+        [](std::shared_ptr<Job> j) -> asio::awaitable<std::string> {
+            co_return j->output().tail_text(kTailLines, kTailBytes);
+        }(job),
         asio::use_awaitable);
 }
 

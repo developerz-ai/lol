@@ -85,13 +85,11 @@ TEST_CASE("children get the non-interactive env and lol's ids, not provider keys
           "[tools][bash]") {
     lol::test::ToolHarness h;
     h.services.secret_env = {"LOL_TEST_PROVIDER_KEY"};
-    ::setenv("LOL_TEST_PROVIDER_KEY", "secret-value", 1);
-    ::setenv("ANTHROPIC_API_KEY", "sk-ant-not-real", 1);
+    const lol::test::ScopedEnv vars{{"LOL_TEST_PROVIDER_KEY", "secret-value"},
+                                    {"ANTHROPIC_API_KEY", "sk-ant-not-real"}};
     auto r = h.call(bash_tool(),
                     cmd("echo ci=$CI prompt=$GIT_TERMINAL_PROMPT key=${ANTHROPIC_API_KEY:-none} "
                         "mine=${LOL_TEST_PROVIDER_KEY:-none} call=$LOL_TOOL_CALL_ID"));
-    ::unsetenv("LOL_TEST_PROVIDER_KEY");
-    ::unsetenv("ANTHROPIC_API_KEY");
     CHECK(r.content.find("ci=1 prompt=0 key=none mine=none call=call_") != std::string::npos);
 }
 

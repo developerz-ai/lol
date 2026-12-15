@@ -29,8 +29,9 @@ namespace json = boost::json;
 std::filesystem::path Ctx::resolve(std::string_view path) const {
     std::filesystem::path p(path);
     if (!path.empty() && path.front() == '~') {
-        if (const char* home = std::getenv("HOME");
-            home != nullptr) { // NOLINT(concurrency-mt-unsafe)
+        // lol never calls setenv once its threads run, so this read cannot race a write.
+        // NOLINTNEXTLINE(concurrency-mt-unsafe)
+        if (const char* home = std::getenv("HOME"); home != nullptr) {
             p = std::filesystem::path(home) / std::string(path.substr(path.size() > 1 ? 2 : 1));
         }
     }

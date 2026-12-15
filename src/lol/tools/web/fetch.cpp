@@ -36,7 +36,7 @@ namespace json = boost::json;
 namespace {
 
 constexpr std::size_t kMaxHosts = 256;
-constexpr std::size_t kShownBytes = 100 * 1024;
+constexpr std::size_t kShownBytes = 100UZ * 1024;
 constexpr std::size_t kTinyBody = 2048;
 constexpr std::chrono::milliseconds kPdfDeadline{60'000};
 
@@ -124,7 +124,7 @@ save(const std::filesystem::path& dir, const std::string& name, std::string_view
     if (ec) {
         return std::unexpected(std::format("{}: {}", dir.string(), ec.message()));
     }
-    const auto path = dir / name;
+    auto path = dir / name;
     if (auto w = write_atomic(path, content); !w) {
         return std::unexpected(w.error());
     }
@@ -153,7 +153,7 @@ asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf) {
     SpawnSpec spec{.argv = {"pdftotext", "-layout", pdf.string(), "-"},
                    .cwd = pdf.parent_path(),
                    .env = child_environment({})};
-    auto out = co_await run_command(std::move(spec), 16 * 1024 * 1024, kPdfDeadline);
+    auto out = co_await run_command(std::move(spec), 16UZ * 1024 * 1024, kPdfDeadline);
     if (!out) {
         co_return std::format("PDF saved: {} (pdftotext failed: {})", pdf.string(), out.error());
     }
@@ -167,19 +167,19 @@ asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf) {
 asio::awaitable<Item> fetch_one(Request req, std::string url) {
     auto got = co_await req.state->get(*req.http, url);
     if (!got) {
-        co_return Item{std::format("## {}\nerror: {}", url, got.error()), false};
+        co_return Item{.text = std::format("## {}\nerror: {}", url, got.error()), .ok = false};
     }
     const auto& f = *got;
     const auto type = lower(f.content_type);
     const auto id = hex_id(f.final_url);
     if (looks_blocked(f.status, f.body)) {
-        co_return Item{
-            std::format("## {}\nstatus: {}\nblocked: needs a real browser. Use a browser MCP "
-                        "tool (playwright, browser-use, chrome-devtools) if one is "
-                        "configured; lol ships no browser.",
-                        f.final_url,
-                        f.status),
-            false};
+        co_return Item{.text = std::format(
+                           "## {}\nstatus: {}\nblocked: needs a real browser. Use a browser MCP "
+                           "tool (playwright, browser-use, chrome-devtools) if one is "
+                           "configured; lol ships no browser.",
+                           f.final_url,
+                           f.status),
+                       .ok = false};
     }
     std::string title;
     std::string content;
@@ -188,7 +188,8 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
         auto pdf = save(req.dir, id + ".pdf", f.body);
         if (!pdf) {
             co_return Item{
-                std::format("## {}\nerror: saving the PDF: {}", f.final_url, pdf.error()), false};
+                .text = std::format("## {}\nerror: saving the PDF: {}", f.final_url, pdf.error()),
+                .ok = false};
         }
         content = co_await pdf_text(*pdf);
         ext = "txt";
@@ -212,8 +213,8 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                       : std::format("[binary content, {} bytes; saving failed: {}]",
                                     f.body.size(),
                                     bin.error());
-        co_return Item{std::format("## {}\nstatus: {}\n{}", f.final_url, f.status, content),
-                       f.status < 400};
+        co_return Item{.text = std::format("## {}\nstatus: {}\n{}", f.final_url, f.status, content),
+                       .ok = f.status < 400};
     } else {
         content = f.body;
         ext = "txt";
@@ -239,7 +240,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
         head += std::format("\ntitle: {}", title);
     }
     head += std::format("\nsaved: {}", saved_note);
-    co_return Item{std::format("{}\n\n{}", head, content), f.status < 400};
+    co_return Item{.text = std::format("{}\n\n{}", head, content), .ok = f.status < 400};
 }
 
 asio::awaitable<ToolResult>
@@ -247,13 +248,14 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
     if (ctx.services.http == nullptr) {
         co_return fail("fetch: no HTTP client in this session");
     }
-    Request req{.state = std::move(state),
-                .http = ctx.services.http,
-                .summarizer = ctx.services.summarizer,
-                .dir = ctx.scratch_dir / "web",
-                .raw = args.contains("raw") && args.at("raw").as_bool(),
-                .question = args.contains("question") ? std::string(args.at("question").as_string())
-                                                      : std::string()};
+    const Request req{.state = std::move(state),
+                      .http = ctx.services.http,
+                      .summarizer = ctx.services.summarizer,
+                      .dir = ctx.scratch_dir / "web",
+                      .raw = args.contains("raw") && args.at("raw").as_bool(),
+                      .question = args.contains("question")
+                                      ? std::string(args.at("question").as_string())
+                                      : std::string()};
     const auto ex = co_await asio::this_coro::executor;
     using Op = decltype(asio::co_spawn(ex, fetch_one(req, std::string()), asio::deferred));
     std::vector<Op> ops;
@@ -293,7 +295,7 @@ bool looks_blocked(int status, std::string_view body) {
         "access denied",
         "please turn javascript on",
     };
-    const auto low = lower(body.substr(0, 64 * 1024));
+    const auto low = lower(body.substr(0, 64UZ * 1024));
     const bool marker = std::ranges::any_of(
         kMarkers, [&low](std::string_view m) { return low.find(m) != std::string::npos; });
     if (status == 403 || status == 429 || status == 503) {

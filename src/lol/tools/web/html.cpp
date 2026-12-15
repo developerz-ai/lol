@@ -192,7 +192,7 @@ private:
     std::string name() {
         const auto start = pos_;
         while (pos_ < html_.size() &&
-               (std::isalnum(static_cast<unsigned char>(html_[pos_])) || html_[pos_] == '-' ||
+               (std::isalnum(static_cast<unsigned char>(html_[pos_])) != 0 || html_[pos_] == '-' ||
                 html_[pos_] == ':' || html_[pos_] == '_')) {
             ++pos_;
         }
@@ -217,7 +217,7 @@ private:
             return;
         }
         if (pos_ + 1 >= html_.size() ||
-            !std::isalpha(static_cast<unsigned char>(html_[pos_ + 1]))) {
+            std::isalpha(static_cast<unsigned char>(html_[pos_ + 1])) == 0) {
             add_text("<");
             ++pos_;
             return;
@@ -340,7 +340,7 @@ private:
         stack_.push_back(raw);
     }
 
-    std::size_t find_close(std::string_view tag) const {
+    [[nodiscard]] std::size_t find_close(std::string_view tag) const {
         auto at = pos_;
         for (;;) {
             at = html_.find("</", at);
@@ -415,11 +415,11 @@ std::vector<std::string_view> tokens(std::string_view s) {
     std::vector<std::string_view> out;
     std::size_t i = 0;
     while (i < s.size()) {
-        while (i < s.size() && !std::isalnum(static_cast<unsigned char>(s[i]))) {
+        while (i < s.size() && std::isalnum(static_cast<unsigned char>(s[i])) == 0) {
             ++i;
         }
         auto j = i;
-        while (j < s.size() && std::isalnum(static_cast<unsigned char>(s[j]))) {
+        while (j < s.size() && std::isalnum(static_cast<unsigned char>(s[j])) != 0) {
             ++j;
         }
         if (j > i) {
@@ -594,7 +594,7 @@ private:
         return out;
     }
 
-    std::string href(std::string_view raw) const {
+    [[nodiscard]] std::string href(std::string_view raw) const {
         if (raw.empty() || raw.front() == '#' || lower(raw).starts_with("javascript:")) {
             return {};
         }
@@ -836,7 +836,7 @@ private:
     std::string base_;
 };
 
-std::string squeeze_blank_lines(std::string s) {
+std::string squeeze_blank_lines(std::string_view s) {
     std::string out;
     int newlines = 0;
     for (const char c : s) {

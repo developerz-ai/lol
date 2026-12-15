@@ -13,9 +13,9 @@ namespace lol::tools {
 
 namespace {
 
-constexpr std::size_t kSniffBytes = 8 * 1024;      // git's buffer_is_binary window
-constexpr std::size_t kMaxLineInRam = 4 * 1024;    // longer lines are cut in RAM, whole on disk
-constexpr std::size_t kMaxPartialLine = 64 * 1024; // a newline-free stream is broken here
+constexpr std::size_t kSniffBytes = 8UZ * 1024;      // git's buffer_is_binary window
+constexpr std::size_t kMaxLineInRam = 4UZ * 1024;    // longer lines are cut in RAM, whole on disk
+constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // a newline-free stream is broken here
 
 std::string cut_line(std::string line) {
     if (line.size() > kMaxLineInRam) {
@@ -200,12 +200,12 @@ void OutputCapture::overflow_to_disk() {
         return;
     }
     // "e" = O_CLOEXEC: children never inherit the log fd.
-    std::FILE* f = std::fopen(spill_path_.c_str(), "ae");
-    if (f == nullptr) {
-        spill_error_ = std::format("{}: {}", spill_path_.string(), std::strerror(errno));
+    spill_.reset(std::fopen(spill_path_.c_str(), "ae"));
+    if (!spill_) {
+        spill_error_ =
+            std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
         return;
     }
-    spill_.reset(f);
     for (const auto& l : head_) {
         write_spill(l);
         write_spill("\n");
@@ -218,7 +218,8 @@ void OutputCapture::overflow_to_disk() {
 
 void OutputCapture::flush_spill() {
     if (spill_ && std::fflush(spill_.get()) != 0) {
-        spill_error_ = std::format("{}: {}", spill_path_.string(), std::strerror(errno));
+        spill_error_ =
+            std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
         spill_.reset();
     }
 }
@@ -228,7 +229,8 @@ void OutputCapture::write_spill(std::string_view text) {
         return;
     }
     if (std::fwrite(text.data(), 1, text.size(), spill_.get()) != text.size()) {
-        spill_error_ = std::format("{}: {}", spill_path_.string(), std::strerror(errno));
+        spill_error_ =
+            std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
         spill_.reset();
     }
 }

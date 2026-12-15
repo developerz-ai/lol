@@ -25,7 +25,7 @@ namespace search {
 
 namespace {
 
-constexpr std::size_t kMaxFileBytes = 5 * 1024 * 1024;
+constexpr std::size_t kMaxFileBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kMaxLineChars = 500;
 
 std::string clip(std::string_view line) {
@@ -228,9 +228,9 @@ GrepFindings parse_rg_json(std::string_view json_lines) {
             path.erase(0, 2);
         }
         std::string text(text_of(d.if_contains("lines")));
-        if (const auto* l = d.if_contains("lines");
-            text.empty() && l != nullptr && l->is_object()) {
-            if (const auto* b = l->get_object().if_contains("bytes");
+        if (const auto* lines = d.if_contains("lines");
+            text.empty() && lines != nullptr && lines->is_object()) {
+            if (const auto* b = lines->get_object().if_contains("bytes");
                 b != nullptr && b->is_string()) {
                 text = base64_decode(b->get_string());
             }
@@ -265,17 +265,21 @@ std::string render_grep(GrepFindings findings, std::size_t max) {
             break;
         }
         std::uint64_t prev = 0;
-        for (const auto& l : f.lines) {
+        for (const auto& line : f.lines) {
             if (shown >= max) {
                 break;
             }
-            if (findings.context && prev != 0 && l.number > prev + 1) {
+            if (findings.context && prev != 0 && line.number > prev + 1) {
                 out += "--\n";
             }
-            out += std::format(
-                "{}{}{}{}{}\n", f.path, l.match ? ':' : '-', l.number, l.match ? ':' : '-', l.text);
-            prev = l.number;
-            shown += l.match ? 1 : 0;
+            out += std::format("{}{}{}{}{}\n",
+                               f.path,
+                               line.match ? ':' : '-',
+                               line.number,
+                               line.match ? ':' : '-',
+                               line.text);
+            prev = line.number;
+            shown += line.match ? 1 : 0;
         }
     }
     if (total == 0) {
@@ -296,7 +300,7 @@ namespace {
 
 namespace asio = boost::asio;
 
-constexpr std::size_t kRgOutputCap = 16 * 1024 * 1024;
+constexpr std::size_t kRgOutputCap = 16UZ * 1024 * 1024;
 constexpr std::chrono::milliseconds kRgDeadline{60'000};
 constexpr std::int64_t kDefaultMax = 200;
 constexpr std::int64_t kMaxContext = 20;
@@ -373,7 +377,8 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
             std::format("rg reported errors: {}", err.substr(0, err.find('\n'))));
     }
     if (run->truncated) {
-        findings.notes.push_back("rg output cut at 16 MB: results are partial; narrow the pattern");
+        findings.notes.emplace_back(
+            "rg output cut at 16 MB: results are partial; narrow the pattern");
     }
     co_return findings;
 }

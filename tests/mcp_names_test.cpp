@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <string>
 
 using lol::tools::mcp::NameTable;
@@ -14,14 +15,10 @@ bool valid(const std::string& n) {
     if (n.size() > 64) {
         return false;
     }
-    for (const char c : n) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-';
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(n, [](const char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '-';
+    });
 }
 
 std::size_t delimiters(const std::string& n) {
@@ -80,7 +77,7 @@ TEST_CASE("mcp names: raw identities never share a name and every name resolves 
     CHECK(c1 != c2);
     REQUIRE(t.lookup(c1));
     REQUIRE(t.lookup(c2));
-    CHECK(t.lookup(c1)->server == "a_b");
-    CHECK(t.lookup(c2)->server == "a.b");
+    CHECK(t.lookup(c1).value().server == "a_b");
+    CHECK(t.lookup(c2).value().server == "a.b");
     CHECK_FALSE(t.lookup("mcp__nope__x"));
 }

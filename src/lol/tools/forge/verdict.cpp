@@ -182,22 +182,23 @@ std::optional<TimePoint> parse_time(std::string_view iso) {
 
 Decision decide(const PrFacts& f, TimePoint now) {
     if (f.state == "MERGED") {
-        return {Verdict::green, "already merged"};
+        return {.verdict = Verdict::green, .reason = "already merged"};
     }
     if (f.state == "CLOSED") {
-        return {Verdict::unmergeable, "the PR is closed"};
+        return {.verdict = Verdict::unmergeable, .reason = "the PR is closed"};
     }
     for (const auto& c : f.checks) {
         for (const auto& a : c.annotations) {
             if (names_billing(a)) {
-                return {
-                    Verdict::billing,
-                    std::format("{} names a billing/account lock: {}", c.name, a.substr(0, 160))};
+                return {.verdict = Verdict::billing,
+                        .reason = std::format(
+                            "{} names a billing/account lock: {}", c.name, a.substr(0, 160))};
             }
         }
     }
     if (f.mergeable == "CONFLICTING" || f.merge_state == "DIRTY") {
-        return {Verdict::unmergeable, "merge conflicts with the base branch: rebase and resolve"};
+        return {.verdict = Verdict::unmergeable,
+                .reason = "merge conflicts with the base branch: rebase and resolve"};
     }
     std::vector<const Check*> failed;
     std::vector<const Check*> running;
@@ -212,12 +213,13 @@ Decision decide(const PrFacts& f, TimePoint now) {
         const bool never_ran =
             std::ranges::all_of(failed, [](const Check* c) { return c->steps == 0; });
         if (never_ran) {
-            return {Verdict::infra,
-                    std::format("{} failed job(s) recorded zero steps (never ran): {}",
-                                failed.size(),
-                                join_names(failed))};
+            return {.verdict = Verdict::infra,
+                    .reason = std::format("{} failed job(s) recorded zero steps (never ran): {}",
+                                          failed.size(),
+                                          join_names(failed))};
         }
-        return {Verdict::failing, std::format("{} failed: {}", failed.size(), join_names(failed))};
+        return {.verdict = Verdict::failing,
+                .reason = std::format("{} failed: {}", failed.size(), join_names(failed))};
     }
     if (!running.empty()) {
         std::optional<TimePoint> earliest;
@@ -228,38 +230,41 @@ Decision decide(const PrFacts& f, TimePoint now) {
             }
         }
         if (earliest && now - *earliest > kPendingStall) {
-            return {Verdict::stalled,
-                    std::format("pending for more than 2 h: {}", join_names(running))};
+            return {.verdict = Verdict::stalled,
+                    .reason = std::format("pending for more than 2 h: {}", join_names(running))};
         }
-        return {Verdict::pending,
-                std::format("{} running: {}", running.size(), join_names(running))};
+        return {.verdict = Verdict::pending,
+                .reason = std::format("{} running: {}", running.size(), join_names(running))};
     }
     if (f.checks.empty()) {
         if (f.head_committed && now - *f.head_committed > kNoChecksStall) {
-            return {Verdict::stalled, "no checks registered for 15 min"};
+            return {.verdict = Verdict::stalled, .reason = "no checks registered for 15 min"};
         }
-        return {Verdict::pending, "waiting for checks to register"};
+        return {.verdict = Verdict::pending, .reason = "waiting for checks to register"};
     }
     if (f.mergeable == "UNKNOWN" || f.merge_state == "UNKNOWN") {
-        return {Verdict::pending, "GitHub is still computing mergeability"};
+        return {.verdict = Verdict::pending, .reason = "GitHub is still computing mergeability"};
     }
     if (f.draft || f.merge_state == "DRAFT") {
-        return {Verdict::unmergeable, "draft PR: mark it ready (gh pr ready)"};
+        return {.verdict = Verdict::unmergeable, .reason = "draft PR: mark it ready (gh pr ready)"};
     }
     if (f.merge_state == "BEHIND") {
-        return {Verdict::unmergeable, "behind the base branch: gh pr update-branch, or rebase"};
+        return {.verdict = Verdict::unmergeable,
+                .reason = "behind the base branch: gh pr update-branch, or rebase"};
     }
     if (f.unresolved_threads > 0) {
-        return {Verdict::threads,
-                std::format("{} unresolved review thread(s)", f.unresolved_threads)};
+        return {.verdict = Verdict::threads,
+                .reason = std::format("{} unresolved review thread(s)", f.unresolved_threads)};
     }
     if (f.review_decision == "CHANGES_REQUESTED") {
-        return {Verdict::threads, "a reviewer requested changes"};
+        return {.verdict = Verdict::threads, .reason = "a reviewer requested changes"};
     }
     if (f.merge_state == "BLOCKED") {
-        return {Verdict::unmergeable, "blocked by branch rules (required reviews or checks)"};
+        return {.verdict = Verdict::unmergeable,
+                .reason = "blocked by branch rules (required reviews or checks)"};
     }
-    return {Verdict::green, std::format("all {} checks passed; mergeable", f.checks.size())};
+    return {.verdict = Verdict::green,
+            .reason = std::format("all {} checks passed; mergeable", f.checks.size())};
 }
 
 std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {

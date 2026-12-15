@@ -27,7 +27,7 @@ public:
     std::map<std::string, std::vector<SearchHit>> answers;
     int calls = 0;
 
-    std::string_view name() const noexcept override { return "table"; }
+    [[nodiscard]] std::string_view name() const noexcept override { return "table"; }
 
     boost::asio::awaitable<std::expected<std::vector<SearchHit>, std::string>>
     search(std::string query, int max) override {
@@ -43,6 +43,11 @@ public:
         co_return hits;
     }
 };
+
+SearchHit hit(std::string title, std::string url, std::string snippet = {}) {
+    return SearchHit{
+        .title = std::move(title), .url = std::move(url), .snippet = std::move(snippet)};
+}
 
 std::string header(const HttpRequest& r, std::string_view name) {
     for (const auto& [k, v] : r.headers) {
@@ -128,7 +133,7 @@ TEST_CASE("duckduckgo backs off on a rate limit, then says what to configure",
 TEST_CASE("duckduckgo recovers when the rate limit lifts", "[tools][web][search]") {
     test::ToolHarness h;
     test::ScriptedHttp http;
-    const auto url = "https://html.duckduckgo.com/html/?q=ring+buffer";
+    const auto* const url = "https://html.duckduckgo.com/html/?q=ring+buffer";
     http.on(url, test::response(202, ""));
     http.on(url, test::response(200, test::web_fixture("ddg.html")));
     auto ddg = make_search_backend({.backend = "duckduckgo", .backoff = 1ms}, http);
@@ -177,7 +182,7 @@ TEST_CASE("API requests carry the vendor's auth and shape", "[tools][web][search
 TEST_CASE("HTTP errors from an API name the backend and status", "[tools][web][search]") {
     test::ToolHarness h;
     test::ScriptedHttp http;
-    http.on("https://api.tavily.com/search", test::response(401, "{\"detail\":\"bad key\"}"));
+    http.on("https://api.tavily.com/search", test::response(401, R"({"detail":"bad key"})"));
     auto tavily = make_search_backend({.backend = "tavily", .key = "k"}, http);
     const auto r = test::run(h.io, (*tavily)->search("q", 3));
     REQUIRE_FALSE(r);
@@ -194,11 +199,11 @@ TEST_CASE("web_search with neither a backend nor HTTP is an error", "[tools][web
 TEST_CASE("web_search dedupes across queries and keeps per-query errors", "[tools][web][search]") {
     test::ToolHarness h;
     TableBackend backend;
-    backend.answers["a"] = {{"A1", "https://x.example/1", "s1"},
-                            {"A2", "https://x.example/2/", ""}};
-    backend.answers["b"] = {{"B dup", "https://X.example/2#frag", "dup"},
-                            {"B1", "https://y.example/", "s"}};
-    backend.answers["c"] = {{"C dup", "https://x.example/1", ""}};
+    backend.answers["a"] = {hit("A1", "https://x.example/1", "s1"),
+                            hit("A2", "https://x.example/2/")};
+    backend.answers["b"] = {hit("B dup", "https://X.example/2#frag", "dup"),
+                            hit("B1", "https://y.example/", "s")};
+    backend.answers["c"] = {hit("C dup", "https://x.example/1")};
     h.services.search = &backend;
     const auto r = h.call(tools::web_search_tool(), queries({"a", "b", "c", "missing"}));
     CHECK_FALSE(r.is_error);
@@ -214,7 +219,7 @@ TEST_CASE("web_search fails only when every query failed; max caps results",
     test::ToolHarness h;
     TableBackend backend;
     backend.answers["a"] = {
-        {"1", "https://a/1", ""}, {"2", "https://a/2", ""}, {"3", "https://a/3", ""}};
+        hit("1", "https://a/1"), hit("2", "https://a/2"), hit("3", "https://a/3")};
     h.services.search = &backend;
     CHECK(h.call(tools::web_search_tool(), queries({"nope"})).is_error);
     auto args = queries({"a"});
