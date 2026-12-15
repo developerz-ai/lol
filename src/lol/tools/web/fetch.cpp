@@ -201,10 +201,8 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                                 bin ? "saved: " + bin->string() : "saving failed: " + bin.error()),
             .ok = f.status < 400};
     }
-    if (req.raw) {
-        content = f.body;
-        ext = "txt";
-    } else if (pdf_body) {
+    // raw: the body as is (the final branch); otherwise by what the body is
+    if (!req.raw && pdf_body) {
         auto pdf = save(req.dir, id + ".pdf", f.body);
         if (!pdf) {
             co_return Item{
@@ -213,14 +211,14 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
         }
         content = co_await pdf_text(*pdf, req.hooks);
         ext = "txt";
-    } else if (type.find("json") != std::string::npos) {
+    } else if (!req.raw && type.find("json") != std::string::npos) {
         content = pretty_json(f.body).value_or(f.body);
         ext = "json";
-    } else if (looks_html(type, f.body)) {
+    } else if (!req.raw && looks_html(type, f.body)) {
         auto page = extract(f.body, f.final_url);
         title = std::move(page.title);
         content = std::move(page.markdown);
-    } else if (looks_binary(f.body)) {
+    } else if (!req.raw && looks_binary(f.body)) {
         auto bin = save(req.dir, id + ".bin", f.body);
         content = bin ? std::format("[binary content, {} bytes, {}] saved: {}",
                                     f.body.size(),

@@ -95,7 +95,7 @@ asio::awaitable<std::expected<std::string, std::string>> read_diff(std::vector<s
         co_return std::unexpected(std::format(
             "not run: the diff to commit is over {} MiB, too large to check for secrets in full. "
             "Commit it in smaller parts.",
-            kDiffCap / (1024 * 1024)));
+            kDiffCap / (1024UZ * 1024UZ)));
     }
     co_return std::move(diff->out);
 }

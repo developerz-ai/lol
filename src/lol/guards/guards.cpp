@@ -803,14 +803,14 @@ CommitScope scope_of(const GitCall& g) {
             }
             break;
         }
-        if (a == "--all" || a == "--only" || a == "--include" ||
-            a.starts_with("--pathspec-from-file")) {
-            scope = CommitScope::all;
-        } else if (std::ranges::find(kLongValue, a) != kLongValue.end()) {
+        // options that commit named paths count like a pathspec (the final branch)
+        const bool names_paths = a == "--all" || a == "--only" || a == "--include" ||
+                                 a.starts_with("--pathspec-from-file");
+        if (!names_paths && std::ranges::find(kLongValue, a) != kLongValue.end()) {
             ++k; // its value
-        } else if (a.starts_with("--")) {
+        } else if (!names_paths && a.starts_with("--")) {
             continue;
-        } else if (a.starts_with("-") && a.size() > 1) {
+        } else if (!names_paths && a.starts_with("-") && a.size() > 1) {
             const auto letters = a.substr(1);
             for (std::size_t j = 0; j < letters.size(); ++j) {
                 const char c = letters[j];
@@ -828,7 +828,7 @@ CommitScope scope_of(const GitCall& g) {
                 }
             }
         } else {
-            scope = CommitScope::all; // a pathspec
+            scope = CommitScope::all; // a pathspec, or an option that names paths
         }
     }
     return scope;
