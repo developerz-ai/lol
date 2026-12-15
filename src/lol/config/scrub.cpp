@@ -91,9 +91,13 @@ void Scrubber::add(std::string_view text, Pattern pattern) {
             next = static_cast<std::uint32_t>(nodes_.size());
             auto& edges = nodes_.at(node).next;
             edges.insert(std::ranges::lower_bound(edges, byte, {}, &Edge::first), Edge{byte, next});
-            nodes_.emplace_back();
+            const auto depth = nodes_.at(node).depth + 1;
+            nodes_.emplace_back().depth = depth;
         }
         node = next;
+        if (pattern.kind == Kind::literal) {
+            nodes_.at(node).starts_literal = true;
+        }
     }
     auto& end = nodes_.at(node);
     if (pattern.kind == Kind::literal) {
@@ -144,6 +148,21 @@ std::uint32_t Scrubber::step(std::uint32_t node, unsigned char byte) const {
         }
         node = nodes_.at(node).fail;
     }
+}
+
+std::size_t Scrubber::literal_prefix(std::string_view text) const {
+    std::uint32_t node = 0;
+    for (const char c : text) {
+        node = step(node, static_cast<unsigned char>(c));
+    }
+    // The state is the longest suffix that is a prefix of any pattern; its fail chain holds the
+    // shorter ones, longest first.
+    for (; node != 0; node = nodes_.at(node).fail) {
+        if (nodes_.at(node).starts_literal) {
+            return nodes_.at(node).depth;
+        }
+    }
+    return 0;
 }
 
 Scrubber::Found Scrubber::find(std::string_view text, char before) const {
@@ -286,6 +305,18 @@ std::string ScrubStream::finish() {
     return drain(true);
 }
 
+std::size_t ScrubStream::unseen_from(const Scrubber::Found& found, std::size_t at) const {
+    // Everything from `at` is about to be dropped unseen, so a configured key that started
+    // before it and would end in it can never be matched: redact its start too.
+    auto from = at - scrubber_->literal_prefix(std::string_view{pending_}.substr(0, at));
+    for (const auto& span : found.spans) {
+        if (span.begin < from && span.end > from) {
+            from = span.begin; // never cut a span in half
+        }
+    }
+    return from;
+}
+
 void ScrubStream::emit(std::size_t n, std::string& out) {
     if (n == 0) {
         return;
@@ -356,9 +387,11 @@ std::string ScrubStream::drain(bool final) {
         const auto found = scrubber_->find(pending_, before_);
         if (found.pem_open) {
             // A private key header: show the redaction now, drop the body as it streams in.
-            emit(found.pem_from, out);
+            const auto from = unseen_from(found, found.pem_from);
+            emit(from, out);
             out.append(kRedacted);
-            pending_.erase(0, kPemBegin.size()); // the body loop finds its END, even half of one
+            // The body loop finds its END, even half of one.
+            pending_.erase(0, found.pem_from - from + kPemBegin.size());
             mode_ = Mode::pem_body;
             continue;
         }
@@ -383,7 +416,10 @@ std::string ScrubStream::drain(bool final) {
         if (found.open && pending_.size() - cut > std::max(kMaxHold, hold)) {
             if (!found.spans.empty() && found.spans.back().end == pending_.size()) {
                 // A key shape too long to hold: redact what is here, drop the rest of its tail.
-                emit(pending_.size(), out);
+                emit(unseen_from(found, found.spans.back().begin), out);
+                out.append(kRedacted);
+                before_ = pending_.back();
+                pending_.clear();
                 mode_ = Mode::key_tail;
                 return out;
             }

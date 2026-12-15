@@ -2,6 +2,7 @@
 
 #include "lol/config/error.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <expected>
 #include <filesystem>
@@ -11,6 +12,35 @@
 #include <vector>
 
 namespace lol::config {
+
+// How long a watched file must stay quiet before its change is reported.
+inline constexpr std::chrono::milliseconds kDefaultDebounce{50};
+
+// The debounce rule, apart from the kernel and the clock so it is tested with plain time points:
+// a burst of events is reported once `quiet` passed with no further event, or `kMaxPeriods`
+// quiet periods after its first event for a file that never stops changing. An isolated edit is
+// reported one quiet period after its event.
+class Debounce {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr int kMaxPeriods = 20;
+
+    Debounce(std::chrono::milliseconds quiet, Clock::time_point first)
+        : quiet_{quiet}, first_{first}, last_{first} {}
+
+    // Another event of the burst arrived.
+    void event(Clock::time_point at) { last_ = std::max(last_, at); }
+
+    // When the burst is reported, unless another event arrives first.
+    [[nodiscard]] Clock::time_point report_at() const {
+        return std::min(last_ + quiet_, first_ + kMaxPeriods * quiet_);
+    }
+
+private:
+    std::chrono::milliseconds quiet_;
+    Clock::time_point first_;
+    Clock::time_point last_;
+};
 
 // Watches files (config.toml, .mcp.json, ~/.lol/mcp.json) for edits, debounced: a burst of writes
 // (an editor's save, `lol init`) is reported once. Linux inotify on the parent directory, so
@@ -22,7 +52,7 @@ namespace lol::config {
 class FileWatcher {
 public:
     [[nodiscard]] static std::expected<FileWatcher, Error>
-    create(std::chrono::milliseconds debounce = std::chrono::milliseconds{50});
+    create(std::chrono::milliseconds debounce = kDefaultDebounce);
 
     FileWatcher(FileWatcher&& other) noexcept;
     FileWatcher& operator=(FileWatcher&& other) noexcept;
@@ -36,9 +66,8 @@ public:
     // Readable when an event is pending: hand it to an event loop, then call wait(0ms).
     [[nodiscard]] int fd() const { return fd_; }
 
-    // Waits up to `timeout` for a watched file to change, then until `debounce` passes with no
-    // further event (at most 20 periods). Returns the changed files (sorted, unique); empty on
-    // timeout.
+    // Waits up to `timeout` for a watched file to change, then until the burst settles (see
+    // Debounce). Returns the changed files (sorted, unique); empty on timeout.
     [[nodiscard]] std::expected<std::vector<std::filesystem::path>, Error>
     wait(std::chrono::milliseconds timeout);
 

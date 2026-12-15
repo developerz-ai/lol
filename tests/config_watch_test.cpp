@@ -9,9 +9,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <thread>
 
 using namespace std::chrono_literals;
+using lol::config::Debounce;
 using lol::config::FileWatcher;
 
 namespace {
@@ -83,35 +83,34 @@ TEST_CASE("watch: an edit fires on its event, a burst once", "[config][watch]") 
     CHECK(again->empty());
 }
 
-TEST_CASE("watch: writes during the debounce are folded into one report",
-          "[config][watch][concurrency]") {
-    const lol::test::TempDir dir;
-    const auto config = dir.path() / "config.toml";
-    write(config, "[a]\n");
-    // The writer below must land inside this quiet period after wait() drains the first event;
-    // 3 s leaves room for a stalled thread on a loaded machine.
-    auto watcher = FileWatcher::create(3s);
-    REQUIRE(watcher.has_value());
-    REQUIRE(watcher->add(config).has_value());
+// The debounce rule on synthetic time points: no scheduler, no kernel, no flake.
+TEST_CASE("watch: an isolated edit is reported one quiet period after its event, within 500 ms",
+          "[config][watch]") {
+    const Debounce::Clock::time_point t0{};
+    const Debounce burst{lol::config::kDefaultDebounce, t0};
+    CHECK(burst.report_at() == t0 + lol::config::kDefaultDebounce);
+    CHECK(burst.report_at() - t0 <= 500ms); // the plan's bound, plus the kernel's delivery
+}
 
-    write(config, "[b]\n");
-    // The second write waits until wait() has drained the first event, i.e. until it is in the
-    // debounce phase: the fd stops being readable only when wait() read it.
-    std::jthread writer{[&] {
-        pollfd pending{.fd = watcher->fd(), .events = POLLIN, .revents = 0};
-        for (int i = 0; i < 5000 && ::poll(&pending, 1, 0) == 1; ++i) {
-            std::this_thread::sleep_for(1ms);
-        }
-        write(config, "[c]\n");
-    }};
-    const auto changed = watcher->wait(kEvent);
-    writer.join();
-    REQUIRE(changed.has_value());
-    CHECK(*changed == std::vector<std::filesystem::path>{config});
-    // Without the debounce, the second write would still be waiting here.
-    const auto again = watcher->wait(0ms);
-    REQUIRE(again.has_value());
-    CHECK(again->empty());
+TEST_CASE("watch: events inside the quiet period fold into one report", "[config][watch]") {
+    const Debounce::Clock::time_point t0{};
+    Debounce burst{50ms, t0};
+    burst.event(t0 + 30ms); // before t0 + 50 ms: same burst, the report moves
+    CHECK(burst.report_at() == t0 + 80ms);
+    burst.event(t0 + 79ms);
+    CHECK(burst.report_at() == t0 + 129ms);
+    burst.event(t0 + 10ms); // late delivery of an older event never pulls it earlier
+    CHECK(burst.report_at() == t0 + 129ms);
+}
+
+TEST_CASE("watch: a file that never stops changing is reported after 20 periods",
+          "[config][watch]") {
+    const Debounce::Clock::time_point t0{};
+    Debounce burst{50ms, t0};
+    for (auto at = t0; at < t0 + 5s; at += 10ms) {
+        burst.event(at);
+    }
+    CHECK(burst.report_at() == t0 + Debounce::kMaxPeriods * 50ms);
 }
 
 TEST_CASE("watch: a symlinked file fires when its target is edited", "[config][watch]") {

@@ -133,6 +133,41 @@ TEST_CASE("scrub: a stream catches a key split across chunks", "[config][scrub]"
     CHECK(out == "hello " + r() + " and " + r() + " done");
 }
 
+TEST_CASE("scrub: a dropped key tail never shows the start of a configured key before it",
+          "[config][scrub]") {
+    // A configured key that begins before a key shape ("pfx=sk-…") and is longer than the hold:
+    // when the shape's tail is dropped unseen, "pfx=" must not be shown either. A complete long
+    // key in front moves the cut back, which forces that drop while the key is half matched.
+    std::string tail;
+    for (std::size_t i = 0; tail.size() < 70'000; ++i) {
+        tail += static_cast<char>(i % 2 == 0 ? 'a' + (i / 2) % 26 : '0' + (i / 2) % 10);
+    }
+    const std::string shape = std::string{"sk-"} + "ant-";
+    const std::string partial = "pfx=" + shape + tail;
+    const std::string front(8'000, 'y');
+    const std::vector<std::string> secrets{partial, front};
+    const Scrubber scrubber{secrets};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push(front + " " + partial.substr(0, 66'000));
+    out += stream.push(partial.substr(66'000) + " done");
+    out += stream.finish();
+    CHECK(out.find("pfx") == std::string::npos);
+    CHECK(out == r() + " " + r() + " done");
+}
+
+TEST_CASE("scrub: a PEM header never shows the start of a configured key before it",
+          "[config][scrub]") {
+    const std::string pem = std::string{"-----BEGIN RSA PRIVATE"} + " KEY-----\n";
+    const std::vector<std::string> secrets{"pfx=" + pem + "c2VjcmV0"};
+    const Scrubber scrubber{secrets};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("see pfx=" + pem + "c2Vj");
+    out += stream.push(std::string{"cmV0\n-----END RSA PRIVATE"} + " KEY-----\nafter");
+    out += stream.finish();
+    CHECK(out.find("pfx") == std::string::npos);
+    CHECK(out == "see " + r() + "\nafter");
+}
+
 TEST_CASE("scrub: shapes overlapping a PEM header still redact the key body", "[config][scrub]") {
     const std::string text = "sk-ant-"
                              "0123456789abcdefXYZ-----BEGIN RSA PRIVATE"

@@ -46,6 +46,10 @@ public:
 
     [[nodiscard]] std::string scrub(std::string_view text, char before) const;
 
+    // The length of the longest suffix of `text` that a configured literal starts with: bytes a
+    // stream must not emit before dropping what follows unseen.
+    [[nodiscard]] std::size_t literal_prefix(std::string_view text) const;
+
     // Bytes a stream must hold back so a literal or a shape prefix split across chunks is caught.
     [[nodiscard]] std::size_t longest_pattern() const { return longest_; }
 
@@ -65,6 +69,8 @@ private:
         std::size_t longest_literal = 0;     // longest literal ending here (self or fail chain)
         std::vector<std::uint32_t> specials; // shape and PEM patterns ending exactly here
         std::uint32_t special_link = 0;      // nearest node (self or fail chain) with specials
+        std::uint32_t depth = 0;             // bytes from the root
+        bool starts_literal = false;         // some configured literal starts with this node's text
     };
 
     void add(std::string_view text, Pattern pattern);
@@ -91,6 +97,9 @@ private:
     enum class Mode : std::uint8_t { text, pem_body, key_tail };
 
     [[nodiscard]] std::string drain(bool final);
+    // Where to start redacting when pending_[at, …) is dropped unseen: before any partial
+    // configured key that runs into it, and never inside a span.
+    [[nodiscard]] std::size_t unseen_from(const Scrubber::Found& found, std::size_t at) const;
     // Emits pending_[0, n) scrubbed and drops it.
     void emit(std::size_t n, std::string& out);
 

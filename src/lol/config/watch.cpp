@@ -407,11 +407,15 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
             return std::vector<fs::path>{};
         }
     }
-    // Debounce: keep collecting until the burst is quiet, but report a file that never stops
-    // changing after 20 debounce periods.
-    const auto settle_by = std::chrono::steady_clock::now() + 20 * debounce_;
-    while (std::chrono::steady_clock::now() < settle_by) {
-        auto ready = readable(debounce_);
+    // Keep collecting until the burst settles; every poll waits exactly until its report time.
+    Debounce burst{debounce_, std::chrono::steady_clock::now()};
+    while (true) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+            burst.report_at() - std::chrono::steady_clock::now());
+        if (left <= std::chrono::milliseconds{0}) {
+            break;
+        }
+        auto ready = readable(left);
         if (!ready) {
             return std::unexpected(std::move(ready.error()));
         }
@@ -423,6 +427,7 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
         }
         rearm(changed);
         refresh_links(changed);
+        burst.event(std::chrono::steady_clock::now());
     }
     return std::vector<fs::path>{changed.begin(), changed.end()};
 }
