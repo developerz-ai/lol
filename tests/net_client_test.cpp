@@ -22,10 +22,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -568,9 +570,25 @@ TEST_CASE("client: destroying a client never waits for a stalled lookup", "[net]
     asio::io_context ioc;
     auto res = run(ioc, client->request({.url = "http://slow.test:9/"}));
     REQUIRE_FALSE(res.has_value());
-    const auto started = std::chrono::steady_clock::now();
-    client.reset();
-    CHECK(std::chrono::steady_clock::now() - started < 100ms);
+    // Destroyed on another thread with a bounded wait: if teardown ever joined the held
+    // lookup again, the test fails instead of hanging, and the release below unblocks it.
+    auto destroyed = std::async(std::launch::async, [&] { client.reset(); });
+    const bool prompt = destroyed.wait_for(500ms) == std::future_status::ready;
+    dns.release();
+    destroyed.wait();
+    CHECK(prompt);
+}
+
+TEST_CASE("client: a throwing resolver is Code::resolve, not a crash", "[net][client][dns]") {
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.resolver = [](const std::string&, std::uint16_t)
+                                         -> std::expected<std::vector<std::string>, std::string> {
+        throw std::runtime_error("resolver bug");
+    }});
+    auto res = run(ioc, client.request({.url = "http://boom.test:9/"}));
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == Code::resolve);
+    CHECK(res.error().message.find("resolver bug") != std::string::npos);
 }
 
 TEST_CASE("client: an io_context torn down mid-lookup doesn't strand the host",

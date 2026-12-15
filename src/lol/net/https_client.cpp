@@ -81,7 +81,7 @@ constexpr int kKeepAliveIdleSeconds = 30;
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
 constexpr std::size_t kMaxCachedSessions = 64; // TLS sessions, one per host
 constexpr std::size_t kMaxDnsEntries = 256;
-constexpr std::size_t kMaxLookups = 32; // getaddrinfo calls in flight, across hosts
+constexpr std::size_t kMaxLookups = 32; // lookup threads alive in the process
 constexpr unsigned kMaxInterim = 8;     // 1xx heads before the final one
 
 constexpr std::array<std::string_view, 5> kCrossOriginSafe = {
@@ -578,6 +578,24 @@ namespace {
 using detail::Endpoints;
 using detail::Lookup;
 
+// Lookup threads alive in this process, whichever client started them. A thread holds its
+// permit until its blocking lookup returns, so clients replaced after a stalled lookup can't
+// pile up threads stuck in getaddrinfo.
+std::atomic<std::size_t>& lookup_threads() {
+    static std::atomic<std::size_t> count{0};
+    return count;
+}
+
+struct LookupPermit {
+    LookupPermit() = default;
+    LookupPermit(const LookupPermit&) = delete;
+    LookupPermit& operator=(const LookupPermit&) = delete;
+    LookupPermit(LookupPermit&&) = delete;
+    LookupPermit& operator=(LookupPermit&&) = delete;
+
+    ~LookupPermit() { lookup_threads().fetch_sub(1); }
+};
+
 // The blocking lookup a lookup thread runs: the configured resolver, else getaddrinfo.
 std::expected<Endpoints, std::string>
 lookup_blocking(const HostResolver& resolver, const std::string& host, std::uint16_t port) {
@@ -596,7 +614,14 @@ lookup_blocking(const HostResolver& resolver, const std::string& host, std::uint
         }
         return endpoints;
     }
-    auto addresses = resolver(host, port);
+    std::expected<std::vector<std::string>, std::string> addresses;
+    try {
+        addresses = resolver(host, port);
+    } catch (const std::exception& e) { // a throwing resolver must not end the process
+        return std::unexpected(std::format("the resolver failed: {}", e.what()));
+    } catch (...) {
+        return std::unexpected(std::string("the resolver failed"));
+    }
     if (!addresses) {
         return std::unexpected(std::move(addresses.error()));
     }
@@ -669,7 +694,8 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
         }
         auto& running = dns->running[key];
         if (!running) {
-            if (dns->running.size() > kMaxLookups) {
+            if (lookup_threads().fetch_add(1) >= kMaxLookups) {
+                lookup_threads().fetch_sub(1);
                 dns->running.erase(key);
                 co_return std::unexpected(
                     make_error(Code::resolve,
@@ -697,6 +723,7 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                          port,
                          resolver = options.resolver,
                          ttl = options.dns_ttl] {
+                const LookupPermit permit; // taken in resolve(), returned when the lookup ends
                 auto answer = lookup_blocking(resolver, host, port);
                 const std::scoped_lock lock(state->mutex);
                 if (answer) {
@@ -707,6 +734,7 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                 lookup->result = std::move(answer);
             }).detach();
         } catch (const std::system_error& e) {
+            lookup_threads().fetch_sub(1); // the thread that would have returned it never ran
             {
                 const std::scoped_lock lock(dns->mutex);
                 dns->running.erase(key);
