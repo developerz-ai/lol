@@ -3,6 +3,8 @@
 #include "lol/cli.hpp"
 
 #include <filesystem>
+#include <optional>
+#include <string>
 
 namespace lol::app {
 
@@ -15,6 +17,13 @@ namespace lol::app {
 
 // `lol models [profile]`: every configured provider's models, one `provider/model` per line.
 [[nodiscard]] int run_models(const cli::Models& models);
+
+// `lol update [--pre]`: install the newest signed release over this binary.
+[[nodiscard]] int run_update(const cli::Update& update);
+
+// The REPL banner's passive check: the newer release, when there is one and the 24 h cache
+// says to ask (LOL_NO_UPDATE_CHECK turns it off). Blocking; never an error the user sees.
+[[nodiscard]] std::optional<std::string> newer_release();
 
 // `lol init`.
 [[nodiscard]] int run_init_command();

@@ -12,6 +12,7 @@
 #include "lol/ui/status.hpp"
 #include "lol/ui/style.hpp"
 #include "lol/ui/terminal.hpp"
+#include "lol/update/self_update.hpp"
 
 #include <unistd.h>
 
@@ -356,6 +357,12 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         return code(session.error().exit);
     }
     out.say(std::format("lol · {} · {}", (*session)->model(), (*session)->cwd().string()));
+    // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers.
+    std::jthread update_check([&out] {
+        if (const auto newer = newer_release()) {
+            out.say(update::banner_line(*newer));
+        }
+    });
 
     int exit_code = 0;
     {
@@ -409,6 +416,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
             exit_code = code(Exit::stopped);
         }
     }
+    update_check.join(); // its banner line needs the screen still open
     screen.set_title("");
     (*session)->finish_background();
     if (auto closed = screen.close(); !closed) {

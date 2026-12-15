@@ -1,5 +1,6 @@
 #include "lol/app/init.hpp"
 #include "lol/app/kv_cache.hpp"
+#include "lol/app/log.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/run.hpp"
 #include "lol/config/env.hpp"
@@ -9,6 +10,10 @@
 #include "lol/provider/net_transport.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/paths.hpp"
+#include "lol/update/github_http.hpp"
+#include "lol/update/replace.hpp"
+#include "lol/update/self_update.hpp"
+#include "lol/version.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -207,6 +212,69 @@ int run_init_command() {
         return code(done.error().exit);
     }
     return 0;
+}
+
+net::ClientOptions update_client_options() {
+    net::ClientOptions o{};
+    o.proxy = net::ProxyConfig::from_env(std::getenv); // NOLINT(concurrency-mt-unsafe)
+    o.connect_timeout = std::chrono::seconds{10};
+    return o;
+}
+
+std::optional<std::string> github_token() {
+    const char* token = std::getenv("GITHUB_TOKEN"); // NOLINT(concurrency-mt-unsafe)
+    if (token == nullptr || *token == '\0') {
+        return std::nullopt;
+    }
+    return std::string{token};
+}
+
+int run_update(const cli::Update& command) {
+    auto exe = update::current_exe();
+    if (!exe) {
+        print_error(exe.error().message, exe.error().fix);
+        return code(Exit::stopped);
+    }
+    update::GithubHttp http(update_client_options(), github_token());
+    update::Options options{};
+    options.current_version = kVersion;
+    options.exe = *exe;
+    options.pre = command.pre;
+    auto outcome = update::self_update(options, http);
+    if (!outcome) {
+        print_error(outcome.error().message, outcome.error().fix);
+        return code(Exit::stopped);
+    }
+    std::println("{}", update::describe(*outcome));
+    return 0;
+}
+
+std::optional<std::string> newer_release() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread of lol writes the env
+    if (update::passive_check_disabled(std::getenv(update::kNoCheckEnv.data()))) {
+        return std::nullopt;
+    }
+    auto paths = store::Paths::from_env();
+    if (!paths) {
+        log::warn("update check: {}", paths.error().message);
+        return std::nullopt;
+    }
+    auto db = store::Db::open(paths->db());
+    if (!db) {
+        log::warn("update check: {}", db.error().message);
+        return std::nullopt;
+    }
+    DbUpdateKv kv(std::move(*db));
+    update::GithubHttp http(update_client_options(), github_token());
+    update::PassiveOptions options{};
+    options.current_version = kVersion;
+    options.now = std::chrono::system_clock::now();
+    auto newer = update::passive_check(options, kv, http);
+    if (!newer) {
+        log::warn("update check: {}", newer.error().message); // offline is normal: never shown
+        return std::nullopt;
+    }
+    return *newer;
 }
 
 } // namespace lol::app

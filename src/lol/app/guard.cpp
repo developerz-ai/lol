@@ -24,7 +24,7 @@ void sleep_ms(long ms) {
     }
 }
 
-[[noreturn]] void guard_main(int in, long grace_ms) {
+[[noreturn]] void guard_main(int in, std::chrono::milliseconds::rep grace_ms) {
     // Own group: a Ctrl-C at the terminal reaches lol, not the guard.
     (void)::setpgid(0, 0);
     for (const int sig : {SIGINT, SIGHUP, SIGQUIT, SIGTSTP, SIGPIPE, SIGTTIN, SIGTTOU}) {
@@ -83,7 +83,7 @@ void sleep_ms(long ms) {
     for (std::size_t k = 0; k < count; ++k) {
         (void)::kill(-groups[k], SIGTERM);
     }
-    for (long waited = 0; waited < grace_ms; waited += 50) {
+    for (std::chrono::milliseconds::rep waited = 0; waited < grace_ms; waited += 50) {
         bool alive = false;
         for (std::size_t k = 0; k < count; ++k) {
             alive = alive || ::kill(-groups[k], 0) == 0;
@@ -119,7 +119,7 @@ std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::millis
     }
     if (pid == 0) {
         ::close(fds[1]);
-        guard_main(fds[0], static_cast<long>(grace.count()));
+        guard_main(fds[0], grace.count());
     }
     ::close(fds[0]);
     return ProcessGuard(pid, fds[1]);

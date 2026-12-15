@@ -42,12 +42,7 @@ int main(int argc, char** argv) {
                               std::println("lol {}", lol::kVersion);
                               return 0;
                           },
-                          [](const lol::cli::Update&) {
-                              // Wired when slice 10's GitHub HTTPS adapter lands
-                              // (update::self_update).
-                              std::println(stderr, "lol: lol update is not built yet");
-                              return 1;
-                          },
+                          [](const lol::cli::Update& u) { return lol::app::run_update(u); },
                           [](const lol::cli::Init&) { return lol::app::run_init_command(); },
                           [](const lol::cli::Models& m) { return lol::app::run_models(m); },
                           [&cwd](const lol::cli::Run& run) {

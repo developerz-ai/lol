@@ -166,29 +166,34 @@ Session::~Session() {
             .count();
     };
     tasks_.kill_all();
+    log::info("exit: tasks stopped after {} ms", ms());
     if (hive_) {
         hive_->cancel_all();
-        try {
-            block_on(hive_->shutdown());
-        } catch (const std::exception& e) {
-            log::warn("hive shutdown: {}", e.what());
-        }
     }
-    log::info("exit: tasks and agents stopped after {} ms", ms());
-    if (mcp_) {
-        try {
-            // Polite first, bounded: every server's group was already stopped by stop_all (or
-            // dies with the guard), so a server that ignores its closed stdin costs at most this.
-            block_on([](tools::mcp::Manager& m) -> asio::awaitable<void> {
-                using namespace asio::experimental::awaitable_operators;
+    try {
+        // The hive drains its agents while the MCP servers close: side by side, not in turn.
+        // MCP is bounded: every server's group was already stopped by stop_all (or dies with
+        // the guard), so a server that ignores its closed stdin costs at most kMcpShutdown.
+        block_on([](agent::Hive* hive, tools::mcp::Manager* mcp) -> asio::awaitable<void> {
+            using namespace asio::experimental::awaitable_operators;
+            auto agents = [](agent::Hive* h) -> asio::awaitable<void> {
+                if (h != nullptr) {
+                    co_await h->shutdown();
+                }
+            };
+            auto servers = [](tools::mcp::Manager* m) -> asio::awaitable<void> {
+                if (m == nullptr) {
+                    co_return;
+                }
                 asio::steady_timer limit(co_await asio::this_coro::executor, kMcpShutdown);
-                (void)co_await (m.shutdown() || limit.async_wait(asio::use_awaitable));
-            }(*mcp_));
-        } catch (const std::exception& e) {
-            log::warn("mcp shutdown: {}", e.what());
-        }
+                (void)co_await (m->shutdown() || limit.async_wait(asio::use_awaitable));
+            };
+            co_await (agents(hive) && servers(mcp));
+        }(hive_.get(), mcp_.get()));
+    } catch (const std::exception& e) {
+        log::warn("agents/mcp shutdown: {}", e.what());
     }
-    log::info("exit: mcp stopped after {} ms", ms());
+    log::info("exit: agents and mcp stopped after {} ms", ms());
     if (background_) {
         background_->join();
     }
