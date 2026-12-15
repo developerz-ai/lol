@@ -97,19 +97,22 @@ std::string what(const std::exception_ptr& thrown) {
 
 } // namespace
 
+bool is_api_url(std::string_view url, std::string_view api_origin) {
+    const auto api = origin_of(api_origin);
+    return api.has_value() && origin_of(url) == api;
+}
+
 struct GithubHttp::Impl {
     // Declared before the client: the client's sockets must die before their io_context.
     asio::io_context io;
     net::HttpsClient client;
     std::optional<std::string> token;
-    std::optional<std::string> api_origin; // parsed: scheme, host and effective port
+    std::string api_origin;
 
     Impl(const net::ClientOptions& options, std::optional<std::string> t, std::string_view origin)
-        : client(options), token(std::move(t)), api_origin(origin_of(origin)) {}
+        : client(options), token(std::move(t)), api_origin(origin) {}
 
-    [[nodiscard]] bool is_api(std::string_view url) const {
-        return api_origin.has_value() && origin_of(url) == api_origin;
-    }
+    [[nodiscard]] bool is_api(std::string_view url) const { return is_api_url(url, api_origin); }
 };
 
 GithubHttp::GithubHttp(const net::ClientOptions& options,

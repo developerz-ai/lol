@@ -44,6 +44,24 @@ struct Fixture {
 
 } // namespace
 
+TEST_CASE("github http: the API is matched by parsed origin, never by text", "[update]") {
+    using lol::update::is_api_url;
+    using lol::update::kGithubApiOrigin;
+    for (const auto* not_api : {"http://api.github.com/x",
+                                "https://api.github.com:8443/x",
+                                "https://api.github.com.evil.example/x",
+                                "https://evil.example/?api.github.com",
+                                "https://user@evil.example/api.github.com/x",
+                                "not a url"}) {
+        INFO(not_api);
+        CHECK(!is_api_url(not_api, kGithubApiOrigin));
+    }
+    CHECK(!is_api_url("https://api.github.com/x", "not a url"));
+    CHECK(is_api_url("https://api.github.com:443/x", kGithubApiOrigin));
+    CHECK(is_api_url("https://api.github.com/x", kGithubApiOrigin));
+    CHECK(is_api_url("https://api.github.com/repos/o/lol/releases?per_page=30", kGithubApiOrigin));
+}
+
 TEST_CASE("github http: API and download failures are update errors", "[update]") {
     Fixture f;
     SECTION("no release yet") {

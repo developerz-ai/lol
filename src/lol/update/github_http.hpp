@@ -17,6 +17,10 @@ namespace lol::update {
 
 inline constexpr std::string_view kGithubApiOrigin = "https://api.github.com";
 
+// Whether `url` is on `api_origin`: same scheme, host and effective port (`:443` is https's
+// default), parsed rather than compared as text. False when either does not parse.
+[[nodiscard]] bool is_api_url(std::string_view url, std::string_view api_origin);
+
 // update::Http over net::HttpsClient: each get() runs one request on a private io_context.
 // Requests to `api_origin` carry the GitHub API headers and, when set, `token` (GITHUB_TOKEN,
 // for the rate limit). Nothing else gets the token: release assets redirect to a CDN, and
