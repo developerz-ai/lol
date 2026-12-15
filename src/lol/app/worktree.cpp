@@ -301,16 +301,22 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
     return wt;
 }
 
-std::expected<std::vector<fs::path>, Error> prune_merged_worktrees(const fs::path& repo_root,
-                                                                   const RunCommand& run) {
+std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
+                                                    const RunCommand& run) {
     auto list = git_ok(run, repo_root, {"worktree", "list", "--porcelain"});
     if (!list) {
         return std::unexpected(list.error());
     }
+    Pruned out;
     // Refresh remote-tracking refs so a branch deleted on merge shows as [gone]. Offline or no
     // remote: the [gone] rule just does not fire this time.
     if (auto remotes = git_ok(run, repo_root, {"remote"}); remotes && !trim(*remotes).empty()) {
-        (void)git(run, repo_root, {"fetch", "--prune", "--quiet"});
+        auto fetched = git(run, repo_root, {"fetch", "--prune", "--quiet"});
+        if (!fetched || fetched->exit != 0) {
+            out.warnings.push_back(
+                std::format("git fetch --prune: {}",
+                            fetched ? trim(tail(fetched->err)) : fetched.error().message));
+        }
     }
     // The branch work merges into: origin's HEAD, else the first of these that exists.
     std::string base;
@@ -346,7 +352,6 @@ std::expected<std::vector<fs::path>, Error> prune_merged_worktrees(const fs::pat
         }
     }
 
-    std::vector<fs::path> removed;
     for (const auto& e : entries) {
         if (!e.path.string().starts_with(prefix) || e.branch.empty()) {
             continue;
@@ -371,16 +376,29 @@ std::expected<std::vector<fs::path>, Error> prune_merged_worktrees(const fs::pat
         if (!gone && !merged) {
             continue;
         }
-        if (!git_ok(run, repo_root, {"worktree", "remove", e.path.string()})) {
+        if (auto gone_tree = git_ok(run, repo_root, {"worktree", "remove", e.path.string()});
+            !gone_tree) {
+            out.warnings.push_back(gone_tree.error().message);
             continue;
         }
-        removed.push_back(e.path);
+        out.removed.push_back(e.path);
         if (e.branch.starts_with("lol/")) {
-            (void)git(run, repo_root, {"branch", gone ? "-D" : "-d", "--", e.branch});
+            // -D: merged was verified above against the base, which may be origin's; -d would
+            // only compare with the local HEAD.
+            auto deleted = git(run, repo_root, {"branch", "-D", "--", e.branch});
+            if (!deleted || deleted->exit != 0) {
+                out.warnings.push_back(
+                    std::format("git branch -D {}: {}",
+                                e.branch,
+                                deleted ? trim(tail(deleted->err)) : deleted.error().message));
+            }
         }
     }
-    (void)git(run, repo_root, {"worktree", "prune"});
-    return removed;
+    if (auto pruned = git(run, repo_root, {"worktree", "prune"}); !pruned || pruned->exit != 0) {
+        out.warnings.push_back(std::format(
+            "git worktree prune: {}", pruned ? trim(tail(pruned->err)) : pruned.error().message));
+    }
+    return out;
 }
 
 } // namespace lol::app

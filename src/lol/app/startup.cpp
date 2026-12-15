@@ -1,7 +1,8 @@
 #include "lol/app/startup.hpp"
 
-#include <csignal>
 #include <sys/resource.h>
+
+#include <csignal>
 #include <utility>
 
 namespace lol::app {
@@ -16,7 +17,8 @@ void harden_process() {
     }
 }
 
-BackgroundTasks::BackgroundTasks(Report report) : report_(std::move(report)) {}
+BackgroundTasks::BackgroundTasks(Report report) : report_(std::move(report)) {
+}
 
 BackgroundTasks::~BackgroundTasks() {
     const std::lock_guard lock(mutex_);

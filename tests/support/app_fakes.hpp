@@ -4,49 +4,19 @@
 
 #include "lol/app/command.hpp"
 
-#include <cstdlib>
+#include "support/temp_dir.hpp"
+
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <print>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include <vector>
 
 namespace lol::app::test {
 
-// A fresh dir under $TMPDIR, removed (with everything in it) by the destructor.
-class TempDir {
-public:
-    TempDir() {
-        const char* base = std::getenv("TMPDIR");
-        std::string tmpl = std::format("{}/lol-app-XXXXXX", base && *base ? base : "/tmp");
-        if (::mkdtemp(tmpl.data()) == nullptr) {
-            throw std::runtime_error("mkdtemp failed: " + tmpl);
-        }
-        path_ = std::filesystem::canonical(tmpl);
-    }
-
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-        if (ec) {
-            std::println(stderr, "app test: leftover {}: {}", path_.string(), ec.message());
-        }
-    }
-
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    TempDir(TempDir&&) = delete;
-    TempDir& operator=(TempDir&&) = delete;
-
-    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
+using TempDir = lol::test::TempDir;
 
 inline void write_file(const std::filesystem::path& path, std::string_view text) {
     std::filesystem::create_directories(path.parent_path());
@@ -70,9 +40,9 @@ public:
                                              "GIT_CONFIG_NOSYSTEM=1",
                                              "GIT_CONFIG_GLOBAL=" + (home_ / ".gitconfig").string(),
                                              "GIT_AUTHOR_NAME=t",
-                                             "GIT_AUTHOR_EMAIL=t@lol.invalid",
+                                             "GIT_AUTHOR_EMAIL=t@example.com",
                                              "GIT_COMMITTER_NAME=t",
-                                             "GIT_COMMITTER_EMAIL=t@lol.invalid"};
+                                             "GIT_COMMITTER_EMAIL=t@example.com"};
             wrapped.insert(wrapped.end(), argv.begin(), argv.end());
             return run_command(wrapped, cwd);
         };

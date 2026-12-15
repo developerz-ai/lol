@@ -43,8 +43,14 @@ struct Worktree {
 // `.claude/worktrees/*` that is clean and whose branch is done: its upstream is gone from the
 // remote (merged with --delete-branch), or it has commits and they are all on the default
 // branch. Then `git worktree prune`, and the merged `lol/*` branches it removed are deleted.
-// Returns the removed paths. Failures to inspect one worktree skip it (it is kept).
-[[nodiscard]] std::expected<std::vector<std::filesystem::path>, Error>
+// A worktree that cannot be inspected is kept; what failed along the way is in `warnings`
+// for the caller to log (maintenance never stops a session).
+struct Pruned {
+    std::vector<std::filesystem::path> removed;
+    std::vector<std::string> warnings;
+};
+
+[[nodiscard]] std::expected<Pruned, Error>
 prune_merged_worktrees(const std::filesystem::path& repo_root, const RunCommand& run);
 
 } // namespace lol::app

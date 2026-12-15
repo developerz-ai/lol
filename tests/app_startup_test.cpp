@@ -1,12 +1,13 @@
 #include "lol/app/startup.hpp"
 
+#include <sys/resource.h>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <mutex>
-#include <sys/resource.h>
 #include <thread>
 
 using lol::app::BackgroundTasks;

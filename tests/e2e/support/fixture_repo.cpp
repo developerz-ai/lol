@@ -24,9 +24,9 @@ std::vector<std::string> git_env(const std::filesystem::path& home) {
         "GIT_CONFIG_NOSYSTEM=1",
         std::format("GIT_CONFIG_GLOBAL={}", (home / ".gitconfig").string()),
         "GIT_AUTHOR_NAME=lol e2e",
-        "GIT_AUTHOR_EMAIL=e2e@lol.invalid",
+        "GIT_AUTHOR_EMAIL=e2e@example.com",
         "GIT_COMMITTER_NAME=lol e2e",
-        "GIT_COMMITTER_EMAIL=e2e@lol.invalid",
+        "GIT_COMMITTER_EMAIL=e2e@example.com",
         "GIT_TERMINAL_PROMPT=0",
         "LANG=C.UTF-8",
     };

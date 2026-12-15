@@ -160,7 +160,8 @@ TEST_CASE("app: prune keeps fresh and dirty worktrees, removes merged and gone o
 
     const auto removed = prune_merged_worktrees(root, git.runner());
     REQUIRE(removed.has_value());
-    CHECK(removed->size() == 2);
+    CHECK(removed->removed.size() == 2);
+    CHECK(removed->warnings.empty());
     CHECK(std::filesystem::exists(fresh));
     CHECK(std::filesystem::exists(dirty));
     CHECK_FALSE(std::filesystem::exists(merged));
