@@ -107,8 +107,7 @@ TEST_CASE("e2e: a merged worktree is suggested for removal on the next start, an
     CHECK(told);
     CHECK(next->out().contains("worktree remove"));
     REQUIRE(next->wait_for_output("❯", std::chrono::seconds{30}, 2));
-    REQUIRE(next->write("/exit\r"));
-    REQUIRE(next->wait(std::chrono::seconds{10}).has_value());
+    REQUIRE(quit(*next).has_value());
     CHECK(std::filesystem::exists(wt / "NOTES"));
     const auto branches = repo->git({"branch", "--list", "lol/done1"});
     REQUIRE(branches.has_value());

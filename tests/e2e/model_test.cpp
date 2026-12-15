@@ -7,8 +7,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <atomic>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -31,17 +29,20 @@ ScriptedModel two_models() {
     return model;
 }
 
-// Every model request from `from` on whose body holds `needle` ran on `model`, and there is one.
+// Every model request from `from` on whose body holds `needle` (and not `except`) ran on `model`,
+// and there is one.
 bool ran_on(const FakeProvider& provider,
             std::size_t from,
             std::string_view needle,
-            std::string_view model) {
+            std::string_view model,
+            std::string_view except = {}) {
     const auto requests = provider.requests();
     const auto field = "\"model\":\"" + std::string{model} + "\"";
     bool seen = false;
     for (std::size_t i = from; i < requests.size(); ++i) {
         const auto& r = requests[i];
-        if (r.method != "POST" || !r.body.contains(needle)) {
+        if (r.method != "POST" || !r.body.contains(needle) ||
+            (!except.empty() && r.body.contains(except))) {
             continue;
         }
         if (!r.body.contains(field)) {
@@ -116,8 +117,7 @@ TEST_CASE("e2e: /model opens the picker, switches the session and becomes the de
     REQUIRE(second);
     REQUIRE(lol->wait_for_output("judge: met", 30s, 2));
     CHECK(ran_on(**provider, before, "AFTER-SWITCH", "claude-e2e-two")); // the judge included
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
 
@@ -153,8 +153,7 @@ TEST_CASE("e2e: /model <name> takes a fuzzy or exact ref and refuses an unknown 
     INFO(lol->out());
     REQUIRE(answered);
     CHECK(ran_on(**provider, 0, "ON-ONE", "claude-e2e-one"));
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
 }
@@ -193,9 +192,12 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
     const bool second = enter(*lol, "NEXT-MESSAGE go on", "second answer");
     INFO(lol->out());
     REQUIRE(second);
-    CHECK(ran_on(**provider, before, "NEXT-MESSAGE", "claude-e2e-two"));
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    REQUIRE(lol->wait_for_output("judge: met", 30s, 2));
+    // Only main was moved: the judge, whose prompt quotes the message too, stays where it was.
+    constexpr std::string_view kJudge = "You are the judge of an autonomous engineering run";
+    CHECK(ran_on(**provider, before, "NEXT-MESSAGE", "claude-e2e-two", kJudge));
+    CHECK(ran_on(**provider, before, kJudge, "claude-e2e-one"));
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
 
@@ -208,10 +210,8 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
 
 TEST_CASE("e2e: a provider that does not list its models gives no default to a typo", "[e2e]") {
     const auto model = two_models();
-    // The list works until the session is up, then fails.
-    auto down = std::make_shared<std::atomic<bool>>(false);
-    auto provider = FakeProvider::start([answer = model.responder(), down](const HttpRequest& r) {
-        if (*down && r.target.contains("/models")) {
+    auto provider = FakeProvider::start([answer = model.responder()](const HttpRequest& r) {
+        if (r.target.contains("/models")) {
             return HttpResponse{
                 .status = 500, .content_type = "application/json", .body = "{}", .event_gap = {}};
         }
@@ -221,7 +221,6 @@ TEST_CASE("e2e: a provider that does not list its models gives no default to a t
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
     const LolWorld world{(*provider)->base_url()};
-    *down = true;
     auto lol = world.start(repo->root(), {"-m", "env.anthropic/claude-e2e-one"}, /*pty=*/true);
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2));
@@ -229,8 +228,7 @@ TEST_CASE("e2e: a provider that does not list its models gives no default to a t
     INFO(lol->out());
     CHECK(refused);
     CHECK_FALSE(lol->out().contains("saved as the default"));
-    REQUIRE(lol->write("/exit\r"));
-    REQUIRE(lol->wait(10s).has_value());
+    REQUIRE(quit(*lol).has_value());
 }
 
 TEST_CASE("e2e: a resumed session goes on with its own model", "[e2e]") {

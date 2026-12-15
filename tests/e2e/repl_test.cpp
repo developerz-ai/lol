@@ -33,8 +33,7 @@ TEST_CASE("e2e: the REPL answers a prompt and /exit quits with 0", "[e2e]") {
     const bool answered = lol->wait_for_output("hello from the fake model", 30s);
     INFO(lol->out());
     CHECK(answered);
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 }
@@ -95,8 +94,7 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     CHECK(r.text.contains("slept"));
     REQUIRE(r.request < requests.size());
     CHECK(requests[r.request].body.contains("QUEUED-NOTE also check the readme"));
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 }
@@ -124,8 +122,7 @@ TEST_CASE("e2e: lol \"<prompt>\" runs the prompt at once, with no keystroke", "[
     }
     CHECK(sent);
     REQUIRE(lol->wait_for_output("❯", 30s, 2)); // idle again, and the editor owns the tty
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 }
@@ -153,8 +150,7 @@ TEST_CASE("e2e: the REPL never shows the provider key, from argv or from a reply
     CHECK_FALSE(lol->out().contains(key));
     CHECK_FALSE(lol->out().contains(key.substr(0, 12)));
     REQUIRE(lol->wait_for_output("❯", 30s, 2));
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
 }

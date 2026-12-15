@@ -134,8 +134,7 @@ TEST_CASE("e2e: lol -r on a terminal picks a session, newest first, and resumes 
         continued = continued || (body.contains("OLDER-GOAL") && body.contains("RESUMED-LINE"));
     }
     CHECK(continued);
-    REQUIRE(lol->write("/exit\r"));
-    const auto exit = lol->wait(10s);
+    const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
 }
@@ -172,8 +171,7 @@ TEST_CASE("e2e: what follows a /compact is there after a resume", "[e2e]") {
     REQUIRE(compacted);
     std::this_thread::sleep_for(500ms);
     say("AFTER-COMPACT go");
-    REQUIRE(lol->write("/exit\r"));
-    REQUIRE(lol->wait(10s).has_value());
+    REQUIRE(quit(*lol).has_value());
 
     const auto before = (*provider)->requests().size();
     const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
