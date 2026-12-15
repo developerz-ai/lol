@@ -5,16 +5,18 @@ The exact shapes an implementer needs. Where a research doc already holds the de
 ## 1. Internal message model (`src/lol/provider/message.hpp`)
 ```cpp
 enum class Role { system, user, assistant, tool };
-struct ToolCall   { std::string id; std::string name; boost::json::object args; };
+struct ToolCall   { std::string id; std::string name; boost::json::object args;
+                    std::string raw_args; };  // set only when the streamed args were not a JSON object
 struct ToolResult { std::string call_id; std::string content; bool is_error = false; };
-struct Part = std::variant<Text{std::string}, Thinking{std::string, std::string signature},
+struct Part = std::variant<Text{std::string}, Thinking{std::string, std::string signature, bool redacted},
                            Image{std::string media_type, std::string base64},
                            ToolCall, ToolResult>;
-struct Message    { Role role; std::vector<Part> parts; std::string model; Usage usage; };
-struct Usage      { int64_t in = 0, out = 0, cache_read = 0, cache_write = 0; };
+struct Message    { Role role; std::vector<Part> parts; std::string model; std::string provider;
+                    Usage usage; StopReason stop; };
+struct Usage      { int64_t in = 0, out = 0, cache_read = 0, cache_write = 0; };  // in = uncached input
 enum class StopReason { end_turn, tool_use, max_tokens, refusal, error };
 ```
-Thinking parts are kept and **replayed** to the same provider (Anthropic signatures, OpenAI-compat `reasoning_content` per the quirk flag); dropped when the next turn goes to a different provider.
+Thinking parts are kept and **replayed** to the same provider (`Message::provider` names it; Anthropic signatures and `redacted_thinking`, OpenAI-compat `reasoning_content` per the quirk flag); dropped when the next turn goes to a different provider. OpenAI Responses never replays reasoning (it needs its own encrypted items; requests are stateless, `store: false`).
 
 ## 2. Dialects (`src/lol/provider/{anthropic,openai_chat,openai_responses}.cpp`)
 | Dialect | Endpoint | Stream events mapped to `StreamEvent` |

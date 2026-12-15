@@ -1,0 +1,4 @@
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"Qwen/Qwen3-Coder-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"},"finish_reason":null,"logprobs":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1765713600,"model":"Qwen/Qwen3-Coder-test","choices":[{"index":0,"delta":{"content":" fr"},"finish_reason":null,"logprobs":null}]}
+

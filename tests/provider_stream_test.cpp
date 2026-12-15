@@ -1,0 +1,203 @@
+// Provider::stream failure paths, quirk learning and fuel readings.
+
+#include "lol/provider/provider.hpp"
+
+#include "support/provider_fakes.hpp"
+
+#include <boost/json/parse.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+using namespace lol::provider;
+using namespace lol::provider::testing;
+
+namespace {
+
+Endpoint chat_endpoint(std::string base = "https://llm.example.test/v1") {
+    return Endpoint{.name = "compat",
+                    .base_url = base,
+                    .key = "k",
+                    .dialect = Dialect::openai_chat,
+                    .quirks = quirks_for_host(host_of(base))};
+}
+
+Request hello() {
+    return Request{.model = "m", .messages = {Message{.parts = {Text{"hi"}}}}};
+}
+
+} // namespace
+
+TEST_CASE("stream: no connection is a transport error before any output", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(net_error(lol::net::Code::connect, "refused"));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::transport);
+    CHECK_FALSE(r.error().output_started);
+    CHECK(is_retryable(r.error()));
+    CHECK(r.error().provider == "compat");
+    CHECK(r.error().model == "m");
+    CHECK(sink.lines.empty());
+}
+
+TEST_CASE("stream: cancellation is never retried", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(net_error(lol::net::Code::cancelled, "esc"));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::cancelled);
+    CHECK_FALSE(is_retryable(r.error()));
+    CHECK_FALSE(can_fail_over(r.error()));
+}
+
+TEST_CASE("stream: an HTTP error keeps status, body and headers", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("anthropic/429.http");
+    Provider p(Endpoint{.name = "anthropic",
+                        .base_url = "https://api.anthropic.com",
+                        .key = "k",
+                        .dialect = Dialect::anthropic},
+               {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::http);
+    CHECK(r.error().status == 429);
+    CHECK(r.error().body.find("rate_limit_error") != std::string::npos);
+    CHECK(lol::net::find_header(r.error().headers, "retry-after") == "3");
+    CHECK(is_retryable(r.error()));
+    CHECK(describe(r.error()).starts_with("anthropic/m: 429 http — {"));
+}
+
+TEST_CASE("stream: an error event mid-stream after output cannot be retried",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(
+        response(200,
+                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n"
+                 "data: {\"error\":{\"code\":502,\"message\":\"upstream died\"}}\n\n"
+                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"never read\"}}]}\n\n"));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::stream);
+    CHECK(r.error().status == 502);
+    CHECK(r.error().output_started);
+    CHECK_FALSE(is_retryable(r.error()));
+    CHECK_FALSE(can_fail_over(r.error()));
+    CHECK(sink.lines == std::vector<std::string>{"text:Hel", "error:502"});
+}
+
+TEST_CASE("stream: an error event before output is retryable", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("anthropic/error.sse");
+    Provider p(Endpoint{.name = "a",
+                        .base_url = "https://api.anthropic.com",
+                        .key = "k",
+                        .dialect = Dialect::anthropic},
+               {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 529);
+    CHECK(is_retryable(r.error()));
+}
+
+TEST_CASE("stream: a body that ends before a stop is truncated", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("vllm/truncated.sse");
+    Provider p(chat_endpoint("http://localhost:8000/v1"), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::truncated);
+    CHECK(r.error().output_started);
+}
+
+TEST_CASE("stream: a malformed event fails the turn instead of being skipped",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push(response(200, "data: {\"choices\": [\n\n"));
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().kind == ErrorKind::stream);
+    CHECK(r.error().status == 0);
+    CHECK(r.error().message == "malformed stream event");
+}
+
+TEST_CASE("stream: a 400 naming a parameter teaches a quirk, re-sends once, and is cached",
+          "[provider][stream]") {
+    FakeTransport transport;
+    MemoryKv kv;
+    transport.push_fixture("router/400-max-tokens.http");
+    transport.push_fixture("vllm/text.sse");
+    Provider p(chat_endpoint(), {.transport = transport, .cache = &kv});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    REQUIRE(transport.requests.size() == 2);
+    CHECK(boost::json::parse(transport.requests[0].body).as_object().contains("max_tokens"));
+    CHECK(boost::json::parse(transport.requests[1].body)
+              .as_object()
+              .contains("max_completion_tokens"));
+    CHECK(p.endpoint().quirks.max_tokens_field == MaxTokensField::max_completion_tokens);
+    REQUIRE(kv.values.contains("quirks:llm.example.test"));
+
+    // A new Provider for the same host starts with what was learned.
+    Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
+    CHECK(again.endpoint().quirks.max_tokens_field == MaxTokensField::max_completion_tokens);
+}
+
+TEST_CASE("stream: a 400 that teaches nothing is returned at once", "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("router/400-context.http");
+    Provider p(chat_endpoint(), {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().status == 400);
+    CHECK(transport.requests.size() == 1);
+    CHECK_FALSE(can_fail_over(r.error()));
+}
+
+TEST_CASE("stream: rate-limit headers on a success feed the fuel gauge", "[provider][stream]") {
+    FakeTransport transport;
+    FakeClock clock;
+    FuelGauge gauge;
+    auto ok = fixture("anthropic/text.sse");
+    ok.headers.push_back({"anthropic-ratelimit-tokens-limit", "1000"});
+    ok.headers.push_back({"anthropic-ratelimit-tokens-remaining", "820"});
+    transport.push(std::move(ok));
+    Provider p(Endpoint{.name = "a",
+                        .base_url = "https://api.anthropic.com",
+                        .key = "k",
+                        .dialect = Dialect::anthropic},
+               {.transport = transport, .gauge = &gauge, .clock = &clock});
+    RecordingSink sink;
+    REQUIRE(run(p.stream(hello(), sink)).has_value());
+    const auto reading = gauge.reading("a");
+    REQUIRE(reading.has_value());
+    CHECK(must(reading).label == "82% left");
+}
+
+TEST_CASE("stream: request goes to the dialect's endpoint with streaming on",
+          "[provider][stream]") {
+    FakeTransport transport;
+    transport.push_fixture("openai/text.sse");
+    Provider p(Endpoint{.name = "openai",
+                        .base_url = "https://api.openai.com/v1",
+                        .key = "k",
+                        .dialect = Dialect::openai_responses},
+               {.transport = transport});
+    RecordingSink sink;
+    REQUIRE(run(p.stream(hello(), sink)).has_value());
+    REQUIRE(transport.requests.size() == 1);
+    CHECK(transport.requests[0].url == "https://api.openai.com/v1/responses");
+    CHECK(lol::net::find_header(transport.requests[0].headers, "accept") == "text/event-stream");
+}

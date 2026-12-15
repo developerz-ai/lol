@@ -1,0 +1,536 @@
+#include "lol/provider/fuel.hpp"
+
+#include "lol/net/sse.hpp"
+#include "lol/provider/json_util.hpp"
+
+#include <boost/json/parse.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <format>
+#include <utility>
+
+namespace lol::provider {
+
+namespace {
+
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+constexpr auto kLongWait = std::chrono::minutes{1};
+
+// Reads exactly `width` digits at `pos`.
+std::optional<int> digits(std::string_view s, std::size_t pos, std::size_t width) {
+    if (pos + width > s.size()) {
+        return std::nullopt;
+    }
+    int value = 0;
+    const auto* first = s.data() + pos;
+    const auto [ptr, ec] = std::from_chars(first, first + width, value);
+    if (ec != std::errc{} || ptr != first + width) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<SystemTime> make_time(int y, int mo, int d, int h, int mi, int s) {
+    const std::chrono::year_month_day ymd{std::chrono::year{y},
+                                          std::chrono::month{static_cast<unsigned>(mo)},
+                                          std::chrono::day{static_cast<unsigned>(d)}};
+    if (!ymd.ok() || h > 23 || mi > 59 || s > 60) {
+        return std::nullopt;
+    }
+    return std::chrono::sys_days{ymd} + std::chrono::hours{h} + std::chrono::minutes{mi} +
+           seconds{s};
+}
+
+bool iequals(std::string_view a, std::string_view b) {
+    return std::ranges::equal(
+        a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
+std::optional<double> to_double(std::string_view s) {
+    double v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    return ec == std::errc{} && ptr == s.data() + s.size() ? std::optional{v} : std::nullopt;
+}
+
+// A reset header is either RFC 3339 (Anthropic) or a duration from now (OpenAI style).
+std::optional<SystemTime> parse_reset(std::string_view value, SystemTime now) {
+    if (auto t = parse_rfc3339(value)) {
+        return t;
+    }
+    if (auto d = parse_duration(value)) {
+        return now + *d;
+    }
+    return std::nullopt;
+}
+
+// The first RFC 3339 timestamp a JSON body names under a reset key, searched depth-first.
+std::optional<SystemTime> reset_in_json(const boost::json::value& v) {
+    if (const auto* o = v.if_object()) {
+        for (const auto& [key, value] : *o) {
+            const std::string_view k = key;
+            if (iequals(k, "resetAt") || iequals(k, "reset_at") || iequals(k, "resets_at")) {
+                if (const auto* s = value.if_string()) {
+                    if (auto t = parse_rfc3339(*s)) {
+                        return t;
+                    }
+                }
+                if (const auto* i = value.if_int64()) { // unix seconds
+                    return SystemTime{seconds{*i}};
+                }
+            }
+            if (auto t = reset_in_json(value)) {
+                return t;
+            }
+        }
+    } else if (const auto* a = v.if_array()) {
+        for (const auto& item : *a) {
+            if (auto t = reset_in_json(item)) {
+                return t;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// Plain-text notices: "… session limit · resets at 2026-12-14T13:00:00Z".
+std::optional<SystemTime> reset_in_text(std::string_view body) {
+    for (auto pos = body.find("resets"); pos != std::string_view::npos;
+         pos = body.find("resets", pos + 1)) {
+        const auto rest = body.substr(pos);
+        for (std::size_t i = 0; i + 20 <= rest.size() && i < 40; ++i) {
+            if (std::isdigit(static_cast<unsigned char>(rest[i])) != 0) {
+                const auto end = rest.find_first_of(" \"',)\n", i);
+                if (auto t = parse_rfc3339(rest.substr(i, end - i))) {
+                    return t;
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::string percent_label(double fraction) {
+    return std::format("{}% left", static_cast<int>(std::lround(fraction * 100)));
+}
+
+// Next UTC boundary of an OpenRouter `limit_reset` period.
+std::optional<SystemTime> next_period(std::string_view period, SystemTime now) {
+    const auto today = std::chrono::floor<std::chrono::days>(now);
+    if (period == "daily") {
+        return today + std::chrono::days{1};
+    }
+    if (period == "weekly") { // weeks start Monday
+        const std::chrono::weekday wd{today};
+        const auto until_monday = (std::chrono::Monday - wd).count();
+        return today + std::chrono::days{until_monday == 0 ? 7 : until_monday};
+    }
+    if (period == "monthly") {
+        const std::chrono::year_month_day ymd{today};
+        const auto next = std::chrono::year_month{ymd.year(), ymd.month()} + std::chrono::months{1};
+        return std::chrono::sys_days{next / std::chrono::day{1}};
+    }
+    return std::nullopt;
+}
+
+Error fetch_error(const net::Error& e, const Endpoint& endpoint) {
+    return Error{.kind =
+                     e.code == net::Code::cancelled ? ErrorKind::cancelled : ErrorKind::transport,
+                 .message = e.message,
+                 .provider = endpoint.name};
+}
+
+Error http_error(net::Response& r, const Endpoint& endpoint) {
+    return Error{.kind = ErrorKind::http,
+                 .status = static_cast<int>(r.status),
+                 .message = "fuel reading failed",
+                 .body = std::move(r.body),
+                 .headers = std::move(r.headers),
+                 .provider = endpoint.name};
+}
+
+std::string pool_url(const Endpoint& endpoint, std::string_view pool, std::string_view leaf) {
+    return std::format("{}/pools/{}/{}", api_root(endpoint.base_url), pool, leaf);
+}
+
+} // namespace
+
+std::optional<SystemTime> parse_rfc3339(std::string_view t) {
+    // YYYY-MM-DDTHH:MM:SS
+    if (t.size() < 19 || t[4] != '-' || t[7] != '-' ||
+        (t[10] != 'T' && t[10] != 't' && t[10] != ' ') || t[13] != ':' || t[16] != ':') {
+        return std::nullopt;
+    }
+    const auto y = digits(t, 0, 4);
+    const auto mo = digits(t, 5, 2);
+    const auto d = digits(t, 8, 2);
+    const auto h = digits(t, 11, 2);
+    const auto mi = digits(t, 14, 2);
+    const auto s = digits(t, 17, 2);
+    if (!y || !mo || !d || !h || !mi || !s) {
+        return std::nullopt;
+    }
+    auto time = make_time(*y, *mo, *d, *h, *mi, *s);
+    if (!time) {
+        return std::nullopt;
+    }
+    std::size_t pos = 19;
+    if (pos < t.size() && t[pos] == '.') {
+        std::size_t end = pos + 1;
+        while (end < t.size() && std::isdigit(static_cast<unsigned char>(t[end])) != 0) {
+            ++end;
+        }
+        const std::size_t width = std::min<std::size_t>(end - pos - 1, 3);
+        auto ms = width == 0 ? std::nullopt : digits(t, pos + 1, width);
+        if (!ms) {
+            return std::nullopt;
+        }
+        for (std::size_t i = width; i < 3; ++i) {
+            *ms *= 10;
+        }
+        *time += milliseconds{*ms};
+        pos = end;
+    }
+    if (pos == t.size()) {
+        return time; // no zone: treat as UTC
+    }
+    if ((t[pos] == 'Z' || t[pos] == 'z') && pos + 1 == t.size()) {
+        return time;
+    }
+    if ((t[pos] == '+' || t[pos] == '-') && pos + 6 == t.size() && t[pos + 3] == ':') {
+        const auto oh = digits(t, pos + 1, 2);
+        const auto om = digits(t, pos + 4, 2);
+        if (!oh || !om) {
+            return std::nullopt;
+        }
+        const auto offset = std::chrono::hours{*oh} + std::chrono::minutes{*om};
+        return t[pos] == '+' ? *time - offset : *time + offset;
+    }
+    return std::nullopt;
+}
+
+std::optional<SystemTime> parse_http_date(std::string_view t) {
+    // "Wed, 21 Oct 2015 07:28:00 GMT"
+    static constexpr std::array<std::string_view, 12> kMonths{
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    if (t.size() != 29 || t[3] != ',' || !t.ends_with(" GMT")) {
+        return std::nullopt;
+    }
+    const auto d = digits(t, 5, 2);
+    const auto* month = std::ranges::find(kMonths, t.substr(8, 3));
+    const auto y = digits(t, 12, 4);
+    const auto h = digits(t, 17, 2);
+    const auto mi = digits(t, 20, 2);
+    const auto s = digits(t, 23, 2);
+    if (!d || month == kMonths.end() || !y || !h || !mi || !s) {
+        return std::nullopt;
+    }
+    return make_time(*y, static_cast<int>(month - kMonths.begin()) + 1, *d, *h, *mi, *s);
+}
+
+std::optional<milliseconds> parse_duration(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    double total_ms = 0;
+    while (!text.empty()) {
+        std::size_t n = 0;
+        while (n < text.size() &&
+               (std::isdigit(static_cast<unsigned char>(text[n])) != 0 || text[n] == '.')) {
+            ++n;
+        }
+        const auto number = to_double(text.substr(0, n));
+        if (!number) {
+            return std::nullopt;
+        }
+        text.remove_prefix(n);
+        double unit = 0;
+        if (text.starts_with("ms")) {
+            unit = 1;
+            text.remove_prefix(2);
+        } else if (text.starts_with('h')) {
+            unit = 3'600'000;
+            text.remove_prefix(1);
+        } else if (text.starts_with('m')) {
+            unit = 60'000;
+            text.remove_prefix(1);
+        } else if (text.starts_with('s')) {
+            unit = 1000;
+            text.remove_prefix(1);
+        } else {
+            return std::nullopt;
+        }
+        total_ms += *number * unit;
+    }
+    return milliseconds{static_cast<std::int64_t>(std::llround(total_ms))};
+}
+
+std::optional<milliseconds> retry_after(std::span<const net::Header> headers, SystemTime now) {
+    if (const auto ms = net::find_header(headers, "retry-after-ms")) {
+        if (const auto v = to_double(*ms)) {
+            return milliseconds{static_cast<std::int64_t>(*v)};
+        }
+    }
+    const auto value = net::find_header(headers, "retry-after");
+    if (!value) {
+        return std::nullopt;
+    }
+    if (const auto v = to_double(*value)) {
+        return milliseconds{static_cast<std::int64_t>(*v * 1000)};
+    }
+    if (const auto at = parse_http_date(*value)) {
+        return std::max(milliseconds{0}, std::chrono::duration_cast<milliseconds>(*at - now));
+    }
+    return std::nullopt;
+}
+
+std::optional<FuelReading> reading_from_rate_limit_headers(std::span<const net::Header> headers,
+                                                           SystemTime now) {
+    struct Window {
+        std::string_view limit, remaining, reset;
+    };
+
+    static constexpr std::array<Window, 6> kWindows{{
+        {"anthropic-ratelimit-requests-limit",
+         "anthropic-ratelimit-requests-remaining",
+         "anthropic-ratelimit-requests-reset"},
+        {"anthropic-ratelimit-tokens-limit",
+         "anthropic-ratelimit-tokens-remaining",
+         "anthropic-ratelimit-tokens-reset"},
+        {"anthropic-ratelimit-input-tokens-limit",
+         "anthropic-ratelimit-input-tokens-remaining",
+         "anthropic-ratelimit-input-tokens-reset"},
+        {"anthropic-ratelimit-output-tokens-limit",
+         "anthropic-ratelimit-output-tokens-remaining",
+         "anthropic-ratelimit-output-tokens-reset"},
+        {"x-ratelimit-limit-requests",
+         "x-ratelimit-remaining-requests",
+         "x-ratelimit-reset-requests"},
+        {"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"},
+    }};
+    std::optional<FuelReading> scarcest{};
+    for (const auto& w : kWindows) {
+        const auto limit_text = net::find_header(headers, w.limit);
+        const auto remaining_text = net::find_header(headers, w.remaining);
+        if (!limit_text || !remaining_text) {
+            continue;
+        }
+        const auto limit = to_double(*limit_text);
+        const auto remaining = to_double(*remaining_text);
+        if (!limit || !remaining || *limit <= 0) {
+            continue;
+        }
+        const double fraction = std::clamp(*remaining / *limit, 0.0, 1.0);
+        if (scarcest && scarcest->left_fraction.value_or(1.0) <= fraction) {
+            continue;
+        }
+        std::optional<SystemTime> reset{};
+        if (const auto r = net::find_header(headers, w.reset)) {
+            reset = parse_reset(*r, now);
+        }
+        scarcest = FuelReading{.label = percent_label(fraction),
+                               .left_fraction = fraction,
+                               .reset_at = reset,
+                               .exhausted = *remaining <= 0};
+    }
+    return scarcest;
+}
+
+std::optional<FuelReading> reading_from_openrouter_key(std::string_view body, SystemTime now) {
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(body, ec);
+    const auto* root = ec ? nullptr : v.if_object();
+    const auto* data = root != nullptr ? json::object_at(*root, "data") : nullptr;
+    if (data == nullptr) {
+        return std::nullopt;
+    }
+    const auto limit = json::number_at(*data, "limit");
+    const auto remaining = json::number_at(*data, "limit_remaining");
+    if (!limit || !remaining || *limit <= 0) {
+        return std::nullopt; // no spending limit on this key: nothing to run out of
+    }
+    return FuelReading{
+        .label = std::format("OR ${} left", static_cast<long long>(std::floor(*remaining))),
+        .left_fraction = std::clamp(*remaining / *limit, 0.0, 1.0),
+        .reset_at = next_period(json::string_at(*data, "limit_reset"), now),
+        .exhausted = *remaining <= 0};
+}
+
+std::optional<FuelReading> reading_from_pool_status(std::string_view body) {
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(body, ec);
+    const auto* root = ec ? nullptr : v.if_object();
+    const auto* accounts = root != nullptr ? json::array_at(*root, "accounts") : nullptr;
+    if (accounts == nullptr || accounts->empty()) {
+        return std::nullopt;
+    }
+    std::size_t ready = 0;
+    std::optional<SystemTime> earliest{};
+    for (const auto& a : *accounts) {
+        const auto* account = a.if_object();
+        if (account == nullptr) {
+            continue;
+        }
+        if (json::string_at(*account, "state") == "ready") {
+            ++ready;
+        } else if (const auto at = parse_rfc3339(json::string_at(*account, "resetAt"))) {
+            earliest = earliest ? std::min(*earliest, *at) : *at;
+        }
+    }
+    const auto total = accounts->size();
+    return FuelReading{.label = std::format("pool {}/{} ready", ready, total),
+                       .left_fraction = static_cast<double>(ready) / static_cast<double>(total),
+                       .reset_at = earliest,
+                       .exhausted = ready == 0};
+}
+
+std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
+    if (error.status != 429 && error.status != 402) {
+        return std::nullopt;
+    }
+    std::optional<SystemTime> reset{};
+    if (const auto wait = retry_after(error.headers, now)) {
+        reset = now + *wait;
+    }
+    if (!reset) {
+        boost::system::error_code ec{};
+        const auto v = boost::json::parse(error.body, ec);
+        reset = ec ? reset_in_text(error.body) : reset_in_json(v);
+    }
+    if (!reset) {
+        if (const auto r = reading_from_rate_limit_headers(error.headers, now); r && r->exhausted) {
+            reset = r->reset_at;
+        }
+    }
+    if (reset && *reset - now >= kLongWait) {
+        return reset;
+    }
+    return std::nullopt;
+}
+
+void FuelGauge::update(std::string_view provider, FuelReading reading) {
+    const std::scoped_lock lock(mutex_);
+    readings_.insert_or_assign(std::string{provider}, std::move(reading));
+}
+
+void FuelGauge::mark_exhausted(std::string_view provider, SystemTime until) {
+    const std::scoped_lock lock(mutex_);
+    auto& r = readings_[std::string{provider}];
+    r.exhausted = true;
+    r.reset_at = until;
+    if (r.label.empty()) {
+        r.label = "out of fuel";
+    }
+}
+
+std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = readings_.find(provider);
+    return it != readings_.end() ? std::optional{it->second} : std::nullopt;
+}
+
+std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
+                                                     SystemTime now) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = readings_.find(provider);
+    if (it == readings_.end() || !it->second.exhausted) {
+        return std::nullopt;
+    }
+    const auto& reset = it->second.reset_at;
+    if (!reset || *reset <= now) {
+        return std::nullopt;
+    }
+    return reset;
+}
+
+boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
+read_openrouter_key(Transport& transport, const Endpoint& endpoint, SystemTime now) {
+    auto r = co_await transport.request(http_get(api_root(endpoint.base_url) + "/key",
+                                                 auth_headers(Dialect::openai_chat, endpoint.key)));
+    if (!r) {
+        co_return std::unexpected(fetch_error(r.error(), endpoint));
+    }
+    if (r->status != 200) {
+        co_return std::unexpected(http_error(*r, endpoint));
+    }
+    co_return reading_from_openrouter_key(r->body, now);
+}
+
+boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
+read_pool_status(Transport& transport, const Endpoint& endpoint, std::string_view pool) {
+    auto r = co_await transport.request(
+        http_get(pool_url(endpoint, pool, "status"), auth_headers(endpoint.dialect, endpoint.key)));
+    if (!r) {
+        co_return std::unexpected(fetch_error(r.error(), endpoint));
+    }
+    if (r->status != 200) {
+        co_return std::unexpected(http_error(*r, endpoint));
+    }
+    co_return reading_from_pool_status(r->body);
+}
+
+// GCC (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in
+// this coroutine's ramp under -O2 and then reports the frame's own operator delete as
+// a mismatch. It is the pair Asio declares; the false positive is scoped to this one
+// function so the warning still guards every other allocation.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+boost::asio::awaitable<std::expected<void, Error>> watch_pool_events(Transport& transport,
+                                                                     const Endpoint& endpoint,
+                                                                     std::string_view pool,
+                                                                     FuelGauge& gauge) {
+    net::SseParser parser{};
+    std::optional<Error> broken{};
+    const auto apply = [&](const net::SseEvent& event) {
+        if (auto reading = reading_from_pool_status(event.data)) {
+            gauge.update(endpoint.name, std::move(*reading));
+        }
+    };
+    auto headers = auth_headers(endpoint.dialect, endpoint.key);
+    headers.push_back({"accept", "text/event-stream"});
+    auto request = http_get(pool_url(endpoint, pool, "events"), std::move(headers));
+    request.idle_timeout = std::chrono::hours{24}; // events are rare; the stream is meant to idle
+    auto r = co_await transport.stream(std::move(request), [&](std::span<const char> chunk) {
+        parser.feed(std::string_view{chunk.data(), chunk.size()});
+        while (true) {
+            auto next = parser.next();
+            if (!next) {
+                broken = Error{.kind = ErrorKind::stream,
+                               .message = next.error().message,
+                               .provider = endpoint.name};
+                return false;
+            }
+            if (!*next) {
+                return true;
+            }
+            apply(**next);
+        }
+    });
+    if (!r) {
+        co_return std::unexpected(fetch_error(r.error(), endpoint));
+    }
+    if (r->status != 200) {
+        co_return std::unexpected(http_error(*r, endpoint));
+    }
+    if (broken) {
+        co_return std::unexpected(std::move(*broken));
+    }
+    if (auto last = parser.finish(); last) {
+        if (const auto& event = *last) {
+            apply(*event);
+        }
+    }
+    co_return std::expected<void, Error>{};
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+} // namespace lol::provider

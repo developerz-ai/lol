@@ -1,0 +1,38 @@
+#pragma once
+
+#include "lol/net/url.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace lol::net {
+
+// Reads an environment variable; nullptr when unset. std::getenv fits.
+using EnvLookup = std::function<const char*(const char*)>;
+
+// HTTPS_PROXY / HTTP_PROXY / NO_PROXY, as curl reads them (upper case wins).
+// Default-constructed = direct connections; the app passes from_env(std::getenv)
+// so tests stay hermetic whatever the box's environment holds.
+struct ProxyConfig {
+    std::string https{}; // proxy URL for https:// targets (tunnelled with CONNECT)
+    std::string http{};  // proxy URL for http:// targets (absolute-form requests)
+    std::string no_proxy{};
+
+    [[nodiscard]] static ProxyConfig from_env(const EnvLookup& env);
+};
+
+// The proxy to use for `target`, or nullopt for a direct connection.
+// A configured but unparsable proxy URL is an error, never a silent bypass.
+[[nodiscard]] std::expected<std::optional<Url>, Error> proxy_for(const ProxyConfig& config,
+                                                                 const Url& target);
+
+// NO_PROXY match: comma/space separated entries; `*` matches everything;
+// `example.com` and `.example.com` match the host and its subdomains;
+// `host:port` matches only that port; IP literals match exactly.
+[[nodiscard]] bool
+no_proxy_matches(std::string_view no_proxy, std::string_view host, std::uint16_t port);
+
+} // namespace lol::net

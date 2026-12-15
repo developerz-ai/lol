@@ -1,0 +1,280 @@
+#include "lol/net/sse.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstddef>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <memory_resource>
+#include <random>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using lol::net::Code;
+using lol::net::SseEvent;
+using lol::net::SseParser;
+using namespace std::string_view_literals;
+
+struct Ev {
+    std::string event;
+    std::string data;
+    std::string id;
+
+    friend bool operator==(const Ev&, const Ev&) = default;
+};
+
+Ev copy(const SseEvent& e) {
+    return {std::string(e.event), std::string(e.data), std::string(e.id)};
+}
+
+// Parses `input` fed in the given pieces, then finish().
+std::vector<Ev> parse_pieces(const std::vector<std::string_view>& pieces) {
+    SseParser parser;
+    std::vector<Ev> out;
+    for (const auto piece : pieces) {
+        parser.feed(piece);
+        for (;;) {
+            auto ev = parser.next();
+            REQUIRE(ev.has_value());
+            if (!*ev) {
+                break;
+            }
+            out.push_back(copy(**ev));
+        }
+    }
+    for (;;) {
+        auto ev = parser.finish();
+        REQUIRE(ev.has_value());
+        if (!*ev) {
+            break;
+        }
+        out.push_back(copy(**ev));
+    }
+    return out;
+}
+
+// Every way of cutting the input that matters: whole, at each offset, byte by byte.
+void check_all_splits(std::string_view input, const std::vector<Ev>& want) {
+    CHECK(parse_pieces({input}) == want);
+    for (std::size_t cut = 1; cut < input.size(); ++cut) {
+        INFO("split at " << cut);
+        CHECK(parse_pieces({input.substr(0, cut), input.substr(cut)}) == want);
+    }
+    std::vector<std::string_view> bytes;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        bytes.push_back(input.substr(i, 1));
+    }
+    CHECK(parse_pieces(bytes) == want);
+}
+
+std::string read_fixture(std::string_view name) {
+    const auto path = std::filesystem::path(LOL_SOURCE_DIR) / "tests" / "net_fixtures" / name;
+    std::ifstream in(path, std::ios::binary);
+    REQUIRE(in.good());
+    std::ostringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+// Counts every allocation that reaches it.
+class CountingResource : public std::pmr::memory_resource {
+public:
+    std::size_t allocations = 0;
+
+private:
+    void* do_allocate(std::size_t bytes, std::size_t align) override {
+        ++allocations;
+        return std::pmr::new_delete_resource()->allocate(bytes, align);
+    }
+
+    void do_deallocate(void* p, std::size_t bytes, std::size_t align) override {
+        std::pmr::new_delete_resource()->deallocate(p, bytes, align);
+    }
+
+    [[nodiscard]] bool do_is_equal(const memory_resource& other) const noexcept override {
+        return this == &other;
+    }
+};
+
+} // namespace
+
+TEST_CASE("sse: a line longer than the limit is an error, not unbounded memory", "[net][sse]") {
+    SseParser parser(std::pmr::get_default_resource(), 16);
+    const std::string line = "data: " + std::string(32, 'x'); // no newline: stays partial
+    parser.feed(line);
+    auto ev = parser.next();
+    REQUIRE_FALSE(ev.has_value());
+    CHECK(ev.error().code == Code::too_large);
+}
+
+TEST_CASE("sse: an event built from many data lines over the limit is an error", "[net][sse]") {
+    SseParser parser(std::pmr::get_default_resource(), 64);
+    std::string input;
+    for (int i = 0; i < 20; ++i) {
+        input += "data: 0123456789\n";
+    }
+    std::string_view rest = input;
+    bool failed = false;
+    // Split mid-line so the partial-line path sees the overflow.
+    for (std::size_t at = 0; at < rest.size() && !failed; at += 7) {
+        parser.feed(rest.substr(at, 7));
+        for (;;) {
+            auto ev = parser.next();
+            if (!ev) {
+                CHECK(ev.error().code == Code::too_large);
+                failed = true;
+                break;
+            }
+            if (!*ev) {
+                break;
+            }
+        }
+    }
+    CHECK(failed);
+}
+
+TEST_CASE("sse: edge cases parse the same at every chunk split", "[net][sse]") {
+    struct Case {
+        const char* name;
+        std::string_view input;
+        std::vector<Ev> want;
+    };
+
+    const std::vector<Case> cases = {
+        {"single event", "data: hi\n\n", {{"message", "hi", ""}}},
+        {"CRLF line ends", "event: a\r\ndata: x\r\n\r\n", {{"a", "x", ""}}},
+        {"lone CR line ends", "event: a\rdata: x\r\r", {{"a", "x", ""}}},
+        {"mixed line ends",
+         "data: 1\r\n\ndata: 2\r\rdata: 3\n\r\n",
+         {{"message", "1", ""}, {"message", "2", ""}, {"message", "3", ""}}},
+        {"comments are skipped", ": keep-alive\n:\ndata: x\n: mid\n\n", {{"message", "x", ""}}},
+        {"multi-line data joins with LF",
+         "data: a\ndata: b\ndata:\ndata: c\n\n",
+         {{"message", "a\nb\n\nc", ""}}},
+        {"no space after colon", "data:x\n\n", {{"message", "x", ""}}},
+        {"only one leading space is stripped", "data:  x \n\n", {{"message", " x ", ""}}},
+        {"field without colon", "data\n\n", {{"message", "", ""}}},
+        {"colon inside value", "data: {\"a\":1}\n\n", {{"message", "{\"a\":1}", ""}}},
+        {"event without data is not dispatched and resets the type",
+         "event: x\n\ndata: y\n\n",
+         {{"message", "y", ""}}},
+        {"blank lines alone dispatch nothing", "\n\n\r\n\r\r", {}},
+        {"unknown fields and retry are ignored",
+         "retry: 10\nfoo: bar\ndata: x\n\n",
+         {{"message", "x", ""}}},
+        {"id persists across events",
+         "id: 7\ndata: a\n\ndata: b\n\n",
+         {{"message", "a", "7"}, {"message", "b", "7"}}},
+        {"id with NUL is ignored",
+         "id: 1\ndata: a\n\nid: 2\0x\ndata: b\n\n"sv,
+         {{"message", "a", "1"}, {"message", "b", "1"}}},
+        {"missing final newline dispatches the last event",
+         "data: a\n\ndata: [DONE]",
+         {{"message", "a", ""}, {"message", "[DONE]", ""}}},
+        {"missing final blank line dispatches the last event",
+         "event: e\ndata: z\n",
+         {{"e", "z", ""}}},
+        {"trailing CR at end of stream", "data: q\r", {{"message", "q", ""}}},
+        {"empty stream", "", {}},
+    };
+    for (const auto& c : cases) {
+        SECTION(c.name) {
+            check_all_splits(c.input, c.want);
+        }
+    }
+}
+
+TEST_CASE("sse: replayed provider fixtures", "[net][sse]") {
+    SECTION("anthropic, CRLF, with a ping comment") {
+        const auto text = read_fixture("anthropic_text.sse");
+        const auto events = parse_pieces({text});
+        REQUIRE(events.size() == 7);
+        CHECK(events[0].event == "message_start");
+        CHECK(events[2].data.find("\"text\":\"Hello\"") != std::string::npos);
+        CHECK(events[6].event == "message_stop");
+        check_all_splits(text, events);
+    }
+    SECTION("openai-chat tool call, ends without a newline") {
+        const auto text = read_fixture("openai_tool_call.sse");
+        const auto events = parse_pieces({text});
+        REQUIRE(events.size() == 6);
+        CHECK(events[2].data.find("\"name\":\"read\"") != std::string::npos);
+        CHECK(events[5].data == "[DONE]");
+        check_all_splits(text, events);
+    }
+}
+
+TEST_CASE("sse: an event inside one chunk is a view into that chunk", "[net][sse]") {
+    SseParser parser;
+    const std::string chunk = "data: zero-copy\n\n";
+    parser.feed(chunk);
+    auto ev = parser.next();
+    REQUIRE(ev.has_value());
+    REQUIRE(ev->has_value());
+    const auto data = (*ev)->data;
+    CHECK(data == "zero-copy");
+    CHECK(data.data() >= chunk.data());
+    CHECK(data.data() < chunk.data() + chunk.size());
+}
+
+TEST_CASE("sse: 10k events parse with zero allocations after warm-up", "[net][sse]") {
+    std::string stream;
+    for (int i = 0; i < 10'000; ++i) {
+        if (i % 3 == 0) {
+            stream += std::format("event: delta\r\ndata: {{\"i\":{}}}\r\ndata: more\r\n\r\n", i);
+        } else {
+            stream += std::format(": ping\ndata: {{\"text\":\"token {}\"}}\n\n", i);
+        }
+    }
+    CountingResource memory;
+    SseParser parser(&memory);
+    std::size_t events = 0;
+    std::size_t warm_allocations = 0;
+    constexpr std::size_t kRead = 997; // odd size: lines split across reads
+    for (std::size_t at = 0; at < stream.size(); at += kRead) {
+        parser.feed(std::string_view(stream).substr(at, kRead));
+        for (;;) {
+            auto ev = parser.next();
+            REQUIRE(ev.has_value());
+            if (!*ev) {
+                break;
+            }
+            ++events;
+            if (events == 100) {
+                warm_allocations = memory.allocations;
+            }
+        }
+    }
+    auto last = parser.finish();
+    REQUIRE(last.has_value());
+    CHECK_FALSE(last->has_value());
+    CHECK(events == 10'000);
+    CHECK(memory.allocations == warm_allocations);
+}
+
+TEST_CASE("sse: random bytes at random splits parse like one chunk", "[net][sse]") {
+    // In-gate fuzzing: no CMake target for libFuzzer exists, so a seeded generator drives
+    // the same property: chunking never changes the events, and nothing crashes.
+    std::mt19937 rng(20261214);
+    constexpr std::string_view kAlphabet = "data:event:id: \r\n\n\nxyz{}\"0";
+    for (int round = 0; round < 300; ++round) {
+        std::string input(rng() % 200, '\0');
+        for (auto& c : input) {
+            c = (rng() % 8 == 0) ? static_cast<char>(rng() % 256)
+                                 : kAlphabet[rng() % kAlphabet.size()];
+        }
+        std::vector<std::string_view> pieces;
+        for (std::size_t at = 0; at < input.size();) {
+            const std::size_t n = 1 + rng() % 17;
+            pieces.push_back(std::string_view(input).substr(at, n));
+            at += n;
+        }
+        INFO("round " << round);
+        CHECK(parse_pieces(pieces) == parse_pieces({input}));
+    }
+}
