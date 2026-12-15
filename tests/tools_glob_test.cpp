@@ -108,3 +108,12 @@ TEST_CASE("glob: a directory symlink loop is not followed", "[tools][glob]") {
     const auto r = h.call(glob_tool(), {{"pattern", "**/*.txt"}});
     CHECK(r.content == "a/x.txt");
 }
+
+TEST_CASE("glob: outside a repo, a literal prefix honours the base's .gitignore", "[tools][glob]") {
+    ToolHarness h; // a temp dir: no .git above it
+    (void)put(h.dir, ".gitignore", "gen/\n");
+    (void)put(h.dir, "gen/out.ts", "x");
+    (void)put(h.dir, "src/a.ts", "x");
+    CHECK(h.call(glob_tool(), {{"pattern", "**/*.ts"}}).content == "src/a.ts");
+    CHECK(h.call(glob_tool(), {{"pattern", "gen/*.ts"}}).content == "no files match gen/*.ts");
+}

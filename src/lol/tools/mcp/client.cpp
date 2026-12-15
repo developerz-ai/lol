@@ -154,11 +154,18 @@ Client::initialize(Clock::time_point deadline) {
     if (!init) {
         co_return std::unexpected(init.error());
     }
-    if (init->is_object()) {
+    // The result must say which version it speaks: never assume one (nor keep the last one on a
+    // re-initialize) before notifications/initialized commits to it.
+    const json::value* pv =
+        init->is_object() ? init->get_object().if_contains("protocolVersion") : nullptr;
+    if (pv == nullptr || !pv->is_string()) {
+        co_return std::unexpected(
+            RpcError{.kind = RpcError::Kind::transport,
+                     .message = "initialize: the result has no protocolVersion string"});
+    }
+    {
         const auto& o = init->get_object();
-        if (const auto* pv = o.if_contains("protocolVersion"); pv != nullptr && pv->is_string()) {
-            protocol_ = std::string(pv->get_string());
-        }
+        protocol_ = std::string(pv->get_string());
         if (std::ranges::find(kSupportedProtocols, protocol_) == kSupportedProtocols.end()) {
             co_return std::unexpected(RpcError{
                 .kind = RpcError::Kind::transport,

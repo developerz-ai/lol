@@ -285,15 +285,11 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
         return std::nullopt;
     }
     static constexpr std::array<std::string_view, 3> kWithValue{"-b", "-B", "--reason"};
-    bool named_branch = false;
     std::optional<std::size_t> path_at;
     for (std::size_t i = 1; i < g.args.size(); ++i) {
         const auto& a = g.args[i];
         if (std::ranges::find(kWithValue, a) != kWithValue.end() && i + 1 < g.args.size()) {
-            named_branch = named_branch || a == "-b" || a == "-B";
             ++i;
-        } else if (a == "--detach" || a == "-d") {
-            named_branch = true; // detached: no branch to name (git refuses -b with it)
         } else if (!a.starts_with("-") && !path_at) {
             path_at = i;
         }
@@ -329,10 +325,6 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
         if (i != *path_at) {
             append(g.args[i]);
         }
-    }
-    if (!named_branch) {
-        append("-b");
-        append(name);
     }
     return Redirect{std::format(
         "refused: worktrees live under {}/ (sibling or elsewhere checkouts are never cleaned up). "
@@ -650,7 +642,11 @@ void walk_diff(std::string_view diff, OnLine on_line, OnFile on_file) {
                                               : std::string(line.substr(b + 3)));
             have_file = true;
         } else if (line.starts_with("+++ ")) {
-            auto p = git_path(line.substr(4));
+            auto field = line.substr(4);
+            if (field.ends_with('\t')) {
+                field.remove_suffix(1); // git ends an unquoted path holding a space with a tab
+            }
+            auto p = git_path(field);
             if (p == "/dev/null") {
                 file.deleted = true;
             } else {
@@ -811,7 +807,7 @@ Verdict inspect_command(std::string_view command, const Where& where) {
 namespace {
 
 // -a/--all, a pathspec, -o/--only, -i/--include and --pathspec-from-file commit working-tree
-// content, not only the index: those are `all` (git diff HEAD, a superset of what is committed).
+// content, not only the index: those are `all` (the index and the working tree are both scanned).
 CommitScope scope_of(const GitCall& g) {
     // Long options whose value is the next word when it is not attached with '='.
     static constexpr std::array<std::string_view, 11> kLongValue{"--author",

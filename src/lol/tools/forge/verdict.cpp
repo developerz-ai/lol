@@ -100,10 +100,12 @@ CheckState check_run_state(std::string_view status, std::string_view conclusion)
     if (conclusion == "SUCCESS" || conclusion == "NEUTRAL") {
         return CheckState::success;
     }
-    if (conclusion == "SKIPPED" || conclusion == "STALE") {
+    if (conclusion == "SKIPPED") {
         return CheckState::skipped;
     }
-    return CheckState::failure; // FAILURE, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STARTUP_FAILURE
+    // FAILURE, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STARTUP_FAILURE, and STALE: GitHub marks a
+    // check STALE when it never completed in time, so it never passed and must block green.
+    return CheckState::failure;
 }
 
 CheckState status_context_state(std::string_view state) {

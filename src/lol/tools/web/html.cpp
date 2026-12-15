@@ -351,7 +351,11 @@ private:
             if (at == std::string_view::npos) {
                 return html_.size();
             }
-            if (ieq_prefix(html_, at + 2, tag)) {
+            // `</script>` closes it; `</scripture>` inside a string does not: the name must end.
+            const auto after = at + 2 + tag.size();
+            if (ieq_prefix(html_, at + 2, tag) &&
+                (after >= html_.size() ||
+                 std::isalnum(static_cast<unsigned char>(html_[after])) == 0)) {
                 return at;
             }
             at += 2;
@@ -434,8 +438,34 @@ std::vector<std::string_view> tokens(std::string_view s) {
     return out;
 }
 
+// The longest run of backticks in s: a code delimiter must be longer.
+std::size_t backtick_run(std::string_view s) {
+    std::size_t best = 0;
+    std::size_t run = 0;
+    for (const char c : s) {
+        run = c == '`' ? run + 1 : 0;
+        best = std::max(best, run);
+    }
+    return best;
+}
+
+// A <header> inside <article> or <main> is that content's own header (its headline, byline,
+// lede), not the site banner.
+bool content_header(const Node& n) {
+    if (n.tag != "header") {
+        return false;
+    }
+    for (const Node* at = n.parent; at != nullptr; at = at->parent) {
+        if (at->tag == "article" || at->tag == "main") {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool boilerplate(const Node& n) {
-    if (in(n.tag, kDrop) || n.has_attr("hidden") || n.attr("aria-hidden") == "true") {
+    if ((in(n.tag, kDrop) && !content_header(n)) || n.has_attr("hidden") ||
+        n.attr("aria-hidden") == "true") {
         return true;
     }
     const auto role = n.attr("role");
@@ -671,7 +701,11 @@ private:
         if (n.tag == "code" || n.tag == "kbd" || n.tag == "samp" || n.tag == "tt") {
             std::string raw;
             raw_text(n, raw);
-            return std::format("`{}`", collapse(raw));
+            // A delimiter longer than any backtick run inside, padded when the code touches one.
+            const auto code = collapse(raw);
+            const std::string ticks(backtick_run(code) + 1, '`');
+            const auto pad = code.starts_with('`') || code.ends_with('`') ? " " : "";
+            return std::format("{}{}{}{}{}", ticks, pad, code, pad, ticks);
         }
         return inner;
     }
@@ -746,6 +780,13 @@ private:
                     escaped += ch;
                 }
                 cells.push_back(std::move(escaped));
+                // colspan=N fills N columns, so the cells after it stay under their headers.
+                std::size_t span = 1;
+                const auto cs = td->attr("colspan");
+                (void)std::from_chars(cs.data(), cs.data() + cs.size(), span);
+                for (std::size_t k = 1; k < std::clamp(span, 1UZ, kMaxTableColumns); ++k) {
+                    cells.emplace_back();
+                }
             }
             if (!cells.empty()) {
                 if (cells.size() > kMaxTableColumns) {
@@ -821,8 +862,10 @@ private:
             while (!raw.empty() && raw.front() == '\n') {
                 raw.erase(0, 1);
             }
+            // A fence longer than any backtick run in the sample, so ``` inside cannot close it.
+            const std::string fence(std::max(3UZ, backtick_run(raw) + 1), '`');
             return raw.empty() ? std::string()
-                               : std::format("```{}\n{}\n```", code_language(n), raw);
+                               : std::format("{}{}\n{}\n{}", fence, code_language(n), raw, fence);
         }
         if (t == "blockquote") {
             const auto inner = blocks(n);
@@ -862,12 +905,27 @@ private:
     std::string base_;
 };
 
+// At most one blank line between blocks, but never inside a fenced code block: a sample's blank
+// lines are part of its value (a triple-quoted string, a heredoc).
 std::string squeeze_blank_lines(std::string_view s) {
     std::string out;
     int newlines = 0;
-    for (const char c : s) {
+    std::size_t fence = 0; // the open fence's length, 0 outside code
+    bool line_start = true;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (line_start && c == '`') {
+            const auto eol = s.find('\n', i);
+            const auto line = s.substr(i, eol == std::string_view::npos ? s.npos : eol - i);
+            const auto ticks = line.find_first_not_of('`');
+            const auto run = ticks == std::string_view::npos ? line.size() : ticks;
+            if (run >= 3 && (fence == 0 || (run >= fence && ticks == std::string_view::npos))) {
+                fence = fence == 0 ? run : 0;
+            }
+        }
+        line_start = c == '\n';
         if (c == '\n') {
-            if (++newlines > 2) {
+            if (++newlines > 2 && fence == 0) {
                 continue;
             }
         } else {
@@ -1066,15 +1124,34 @@ std::optional<std::string> meta_refresh(std::string_view html) {
         if (lower(m->attr("http-equiv")) != "refresh") {
             continue;
         }
+        // `delay[;|,] [url=]target` (HTML § 4.2.5.3): the delay and its separator first, then
+        // an optional `url=`; never a search for "url" that could land inside the target.
         const auto content = m->attr("content");
-        const auto low = lower(content);
-        const auto at = low.find("url");
-        if (at == std::string::npos) {
-            continue;
-        }
-        auto rest = std::string_view(content).substr(at + 3);
-        while (!rest.empty() && (is_space(rest.front()) || rest.front() == '=')) {
+        auto rest = std::string_view(content);
+        while (!rest.empty() && (is_space(rest.front()) ||
+                                 std::isdigit(static_cast<unsigned char>(rest.front())) != 0 ||
+                                 rest.front() == '.')) {
             rest.remove_prefix(1);
+        }
+        if (rest.empty() || (rest.front() != ';' && rest.front() != ',')) {
+            continue; // a bare delay reloads the same page
+        }
+        rest.remove_prefix(1);
+        while (!rest.empty() && is_space(rest.front())) {
+            rest.remove_prefix(1);
+        }
+        if (rest.size() >= 3 && lower(rest.substr(0, 3)) == "url") {
+            auto after = rest.substr(3);
+            while (!after.empty() && is_space(after.front())) {
+                after.remove_prefix(1);
+            }
+            if (!after.empty() && after.front() == '=') {
+                after.remove_prefix(1);
+                while (!after.empty() && is_space(after.front())) {
+                    after.remove_prefix(1);
+                }
+                rest = after;
+            }
         }
         if (!rest.empty() && (rest.front() == '\'' || rest.front() == '"')) {
             const char q = rest.front();

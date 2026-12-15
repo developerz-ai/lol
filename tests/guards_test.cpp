@@ -55,9 +55,19 @@ TEST_CASE("guards: the redirect names the branch given with -b", "[guards]") {
     CHECK(message(v).ends_with("git worktree add /r/.claude/worktrees/repo-x -b feat/x"));
 }
 
+TEST_CASE("guards: the redirect adds no -b, so an existing branch is checked out as asked",
+          "[guards]") {
+    // git names the branch after the destination's basename, which the redirect keeps; a -b
+    // would make git refuse an existing, unchecked-out branch
+    CHECK(message(inspect_command("git worktree add ../topic topic", repo_where()))
+              .ends_with("git worktree add /r/.claude/worktrees/topic topic"));
+    CHECK(message(inspect_command("git worktree add ../topic", repo_where()))
+              .ends_with("git worktree add /r/.claude/worktrees/topic"));
+}
+
 TEST_CASE("guards: the redirect keeps the start point and flags", "[guards]") {
     const auto v = inspect_command("git worktree add ../topic main", repo_where());
-    CHECK(message(v).ends_with("git worktree add /r/.claude/worktrees/topic main -b topic"));
+    CHECK(message(v).ends_with("git worktree add /r/.claude/worktrees/topic main"));
     const auto w =
         inspect_command("git worktree add --detach '../my wt' v1.2 --reason x", repo_where());
     CHECK(message(w).ends_with("git worktree add '/r/.claude/worktrees/my wt' --detach v1.2 "
@@ -66,8 +76,7 @@ TEST_CASE("guards: the redirect keeps the start point and flags", "[guards]") {
 
 TEST_CASE("guards: the redirect keeps -C and quotes every word for the shell", "[guards]") {
     const auto v = inspect_command("git -C sub worktree add ../topic main", repo_where());
-    CHECK(message(v).ends_with(
-        "git -C /r/sub worktree add /r/.claude/worktrees/topic main -b topic"));
+    CHECK(message(v).ends_with("git -C /r/sub worktree add /r/.claude/worktrees/topic main"));
     // an apostrophe in the destination cannot break out of the quoting
     const auto q = inspect_command(R"(git worktree add "../it's" -b x)", repo_where());
     CHECK(message(q).ends_with(R"(git worktree add '/r/.claude/worktrees/it'\''s' -b x)"));
@@ -511,4 +520,18 @@ TEST_CASE("guards: a worktree's excludes go to the common git dir", "[guards]") 
     put(root, "w/.git", "gitdir: " + (root.path() / "main/.git/worktrees/w").string() + "\n");
     REQUIRE(ensure_git_excludes(root.path() / "w"));
     CHECK(slurp(root, "main/.git/info/exclude") == "tmp/lol/\n.claude/worktrees/\n");
+}
+
+TEST_CASE("guards: a staged .env under a directory with a space is found", "[guards]") {
+    // git ends an unquoted path that holds a space with a tab on the ---/+++ lines
+    const std::string diff = "diff --git a/my app/.env b/my app/.env\n"
+                             "new file mode 100644\n"
+                             "--- /dev/null\n"
+                             "+++ b/my app/.env\t\n"
+                             "@@ -0,0 +1 @@\n"
+                             "+DB_PASSWORD=hunter2\n";
+    const auto hits = scan_diff(diff);
+    REQUIRE(hits.size() == 1);
+    CHECK(hits.front().file == "my app/.env");
+    CHECK_FALSE(allowed(check_commit_diff(diff)));
 }

@@ -308,3 +308,50 @@ TEST_CASE("edit: keeps the file mode", "[tools][edit]") {
     REQUIRE(::stat(p.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0750);
 }
+
+TEST_CASE("edit: an overlapping second match on a looser rung is ambiguous, nothing written",
+          "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "x \nx \nx \n");
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "x\nx\n", "y\ny\n"));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "overlapping places (lines 1, 2)"));
+    CHECK(slurp(h.dir, "a.txt") == "x \nx \nx \n");
+}
+
+TEST_CASE("edit: a unique loose match still edits", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "x \ny \nz \n");
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "x\ny\n", "a\nb\n"));
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "a\nb\nz \n");
+}
+
+TEST_CASE("edit: the size budget counts the bytes really removed and added in a CRLF file",
+          "[tools][edit]") {
+    ToolHarness h;
+    const std::string big(3UZ * 1024 * 1024, 'a');
+    const auto p = put(h.dir, "a.txt", "head\r\n" + big + "\r\ntail\r\n");
+    read_it(h, p);
+    const std::string other(3UZ * 1024 * 1024, 'b');
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, big, other));
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "head\r\n" + other + "\r\ntail\r\n");
+}
+
+TEST_CASE("edit: `alias/../file` edits the file the kernel names, through the symlink",
+          "[tools][edit]") {
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / "real" / "sub");
+    (void)put(h.dir, "real/file", "same text\n");
+    (void)put(h.dir, "file", "same text\n"); // what a lexical `alias/..` names
+    std::filesystem::create_directory_symlink(h.dir / "real" / "sub", h.dir / "alias");
+    const auto via = h.dir / "alias" / ".." / "file";
+    read_it(h, via);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(via, "same", "new"));
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "real/file") == "new text\n");
+    CHECK(slurp(h.dir, "file") == "same text\n");
+}

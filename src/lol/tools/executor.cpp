@@ -23,6 +23,13 @@ bool StepBudget::take(std::size_t n) noexcept {
     return false;
 }
 
+std::size_t StepBudget::take_up_to(std::size_t n) noexcept {
+    auto left = left_.load();
+    while (!left_.compare_exchange_weak(left, left - std::min(n, left))) {
+    }
+    return std::min(n, left);
+}
+
 std::expected<std::filesystem::path, std::string>
 spill_text(const std::filesystem::path& dir, std::string_view id, std::string_view text) {
     std::error_code ec;
@@ -116,10 +123,12 @@ LocalExecutor::call(std::string_view name, const boost::json::value& args, Ctx& 
         if (!pointer) {
             pointer = bound(r, ctx, left);
         }
-        if (!pointer && r.content.size() > left) {
-            r.content.resize(left);
+        // Cut to what was actually reserved: a parallel call may have taken bytes since `left`
+        // was read. A pointer stays whole (a fixed short line, the only way to the output).
+        const auto granted = ctx.step->take_up_to(r.content.size());
+        if (!pointer && r.content.size() > granted) {
+            r.content.resize(granted);
         }
-        (void)ctx.step->take(std::min(r.content.size(), ctx.step->left()));
     }
     r.content += ctx.agent.reminders->drain_block();
     co_return r;

@@ -127,6 +127,28 @@ TEST_CASE("a huge line is cut in RAM and kept whole on disk", "[tools][output]")
     CHECK(slurp(dir, "x.log").size() == 10'001);
 }
 
+TEST_CASE("a changing carriage-return progress line is new output; a repeated one is not",
+          "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    CHECK(c.feed("downloading 10%\r"));
+    CHECK(c.feed("downloading 20%\r"));
+    CHECK_FALSE(c.feed("downloading 20%\r")); // the same redraw again: still silence
+    CHECK(c.feed("downloading 30%\r"));
+}
+
+TEST_CASE("start_spill writes what was held so far, and the rest follows", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "promoted.log");
+    c.feed("one\ntwo\n");
+    CHECK_FALSE(c.spilled()); // small output: no log yet
+    c.start_spill();
+    REQUIRE(c.spilled());
+    c.feed("three\n");
+    c.finish();
+    CHECK(slurp(dir, "promoted.log") == "one\ntwo\nthree\n");
+}
+
 TEST_CASE("always_spill logs from the first byte", "[tools][output]") {
     lol::test::TempDir dir;
     OutputCapture c(dir / "bg.log", OutputCapture::Limits{.always_spill = true});

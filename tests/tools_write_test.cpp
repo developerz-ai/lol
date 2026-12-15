@@ -107,14 +107,37 @@ TEST_CASE("write: through a symlink edits the target and keeps the link", "[tool
     CHECK(slurp(h.dir, "real.txt") == "new\n");
 }
 
-TEST_CASE("write: a hard-linked file is rewritten in place", "[tools][write]") {
+TEST_CASE("write: a hard-linked file is refused, every link unchanged", "[tools][write]") {
     ToolHarness h;
     put(h.dir, "one.txt", "old\n");
     std::filesystem::create_hard_link(h.dir / "one.txt", h.dir / "two.txt");
     read_it(h, "one.txt");
-    REQUIRE_FALSE(write(h, "one.txt", "new\n").is_error);
-    CHECK(slurp(h.dir, "two.txt") == "new\n");
-    CHECK(std::filesystem::hard_link_count(h.dir / "one.txt") == 2);
+    const auto r = write(h, "one.txt", "new\n");
+    CHECK(r.is_error);
+    CHECK(r.content.find("has 2 hard links") != std::string::npos);
+    CHECK(r.content.find("cp -p") != std::string::npos);
+    CHECK(slurp(h.dir, "one.txt") == "old\n");
+    CHECK(slurp(h.dir, "two.txt") == "old\n");
+}
+
+TEST_CASE("write: `missing/..` in a symlink target is refused, never collapsed", "[tools][write]") {
+    ToolHarness h;
+    put(h.dir, "existing.txt", "keep\n");
+    std::filesystem::create_symlink("missing/../existing.txt", h.dir / "link.txt");
+    const auto r = write(h, "link.txt", "clobber\n");
+    CHECK(r.is_error);
+    CHECK(r.content.find("does not exist") != std::string::npos);
+    CHECK(slurp(h.dir, "existing.txt") == "keep\n");
+}
+
+TEST_CASE("write: through a link into a missing directory creates that directory",
+          "[tools][write]") {
+    ToolHarness h;
+    std::filesystem::create_symlink("newdir/file.txt", h.dir / "link.txt");
+    const auto r = write(h, "link.txt", "made\n");
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "newdir/file.txt") == "made\n");
+    CHECK(std::filesystem::is_symlink(h.dir / "link.txt"));
 }
 
 TEST_CASE("write: a scratch file at the repo root is redirected to tmp/lol", "[tools][write]") {

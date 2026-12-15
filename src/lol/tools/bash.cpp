@@ -131,24 +131,24 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     if (inside && inside->exit_code != 0) {
         co_return std::nullopt; // not a repository: `git commit` fails on its own
     }
-    // The candidate exactly, since nothing else runs in the call: the index against HEAD (the
-    // empty tree on an unborn branch); for -a and pathspecs, the working tree against HEAD, which
-    // is what those commits take (a staged secret since replaced in the tree is not committed).
-    std::vector<std::string> argv{"git", "diff", "--no-color", "--no-ext-diff"};
-    if (plan.scope == guards::CommitScope::staged) {
-        argv.emplace_back("--cached");
-    } else {
-        auto head =
-            co_await read_diff({"git", "rev-parse", "--verify", "--quiet", "HEAD"}, plan, ctx, env);
-        // unborn (or HEAD unreadable): against the empty tree, a superset of the candidate
-        argv.emplace_back(head ? std::string("HEAD")
-                               : std::string("4b825dc642cb6eb9a060e54bf8d69288fbee4904"));
+    // Every byte the commit can take, since nothing else runs in the call. The index against HEAD
+    // (an unborn branch: against nothing); for -a, --include, --only and pathspecs also the
+    // working tree against the index: together, everything that differs from HEAD in either, a
+    // superset of the candidate.
+    std::vector<std::vector<std::string>> diffs{
+        {"git", "diff", "--no-color", "--no-ext-diff", "--cached"}};
+    if (plan.scope == guards::CommitScope::all) {
+        diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff"});
     }
-    auto candidate = co_await read_diff(std::move(argv), plan, ctx, env);
-    if (!candidate) {
-        co_return std::move(candidate.error());
+    std::string candidate;
+    for (auto& argv : diffs) {
+        auto diff = co_await read_diff(std::move(argv), plan, ctx, env);
+        if (!diff) {
+            co_return std::move(diff.error());
+        }
+        candidate += *diff;
     }
-    const auto verdict = guards::check_commit_diff(*candidate);
+    const auto verdict = guards::check_commit_diff(candidate);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return r->message;
     }

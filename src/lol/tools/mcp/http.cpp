@@ -44,26 +44,19 @@ bool iequals(std::string_view a, std::string_view b) {
     });
 }
 
-// scheme://host[:port]/path of a URL: no userinfo, query or fragment, where an expanded ${TOKEN}
-// may sit. Every diagnostic names the endpoint by this, never by the configured URL.
-std::string endpoint_label(std::string_view url) {
-    auto cut = url.find_first_of("?#");
-    std::string_view base = url.substr(0, cut);
-    const auto scheme = base.find("://");
+// The server as diagnostics name it: its configured name and the URL's origin
+// (scheme://host[:port]). Never the path, query, fragment or userinfo: a token may sit in any of
+// them (`https://host/mcp/<token>/sse`, `?key=`, `user:pw@`).
+std::string endpoint_label(const ServerConfig& c) {
+    const std::string_view url = c.url;
+    const auto scheme = url.find("://");
     const auto host_at = scheme == std::string_view::npos ? 0 : scheme + 3;
-    const auto path_at = base.find('/', host_at);
-    const auto authority =
-        base.substr(host_at, path_at == std::string_view::npos ? base.npos : path_at - host_at);
-    std::string out(base.substr(0, host_at));
+    const auto end = url.find_first_of("/?#", host_at);
+    auto authority = url.substr(host_at, end == std::string_view::npos ? url.npos : end - host_at);
     if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
-        out.append(authority.substr(at + 1));
-    } else {
-        out.append(authority);
+        authority.remove_prefix(at + 1);
     }
-    if (path_at != std::string_view::npos) {
-        out.append(base.substr(path_at));
-    }
-    return out;
+    return std::format("{} ({}{})", c.name, url.substr(0, host_at), authority);
 }
 
 // Every configured value that may carry a credential: header values (and the token after a
@@ -96,6 +89,14 @@ std::vector<std::string> secrets_of(const ServerConfig& c) {
             if (const auto colon = info.find(':'); colon != std::string_view::npos) {
                 keep(info.substr(colon + 1));
             }
+        }
+    }
+    // The URL itself and its path: a transport error may quote the URL, and a token may be a path
+    // segment.
+    keep(url);
+    if (const auto scheme = url.find("://"); scheme != std::string_view::npos) {
+        if (const auto path = url.find('/', scheme + 3); path != std::string_view::npos) {
+            keep(url.substr(path));
         }
     }
     if (const auto q = url.find('?'); q != std::string_view::npos) {
@@ -131,7 +132,7 @@ public:
     HttpTransport(web::Http& http, ServerConfig config)
         : http_(http)
         , config_(std::move(config))
-        , label_(endpoint_label(config_.url))
+        , label_(endpoint_label(config_))
         , secrets_(secrets_of(config_)) {}
 
     boost::asio::awaitable<std::expected<json::value, RpcError>>
@@ -206,8 +207,10 @@ public:
                 on_notification_(in->method, in->params);
             } else if (in->kind == Incoming::Kind::response && id_of(in->id) == id) {
                 if (in->error) {
+                    // The server's own text is never forwarded: it may echo a credential that no
+                    // redaction can recognise (a short token, a derived value). Code and method.
                     auto error = *in->error;
-                    error.message = redact(std::move(error.message)); // a server may echo a token
+                    error.message = method;
                     answer = std::unexpected(std::move(error));
                 } else {
                     answer = std::move(in->result);

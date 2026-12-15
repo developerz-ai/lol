@@ -7,6 +7,7 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -65,7 +66,7 @@ std::string_view utf8_suffix(std::string_view s, std::size_t n) {
 std::string one_line(std::string_view text) {
     auto line = text.substr(0, text.find('\n'));
     if (line.size() > kOneLine) {
-        return std::string(line.substr(0, kOneLine)) + "…";
+        return std::string(utf8_prefix(line, kOneLine)) + "…";
     }
     return std::string(line);
 }
@@ -152,6 +153,55 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     using Pending = std::vector<std::pair<std::string, std::uint64_t>>;
 
+    // A server that never connected and has no cached tools advertises nothing, so no call can
+    // retry it: the cold retries (cold_tries, cold_backoff) run on their own timer instead. Caller
+    // holds mu, right after mark_down.
+    void schedule_cold_retry(const Server& s) {
+        if (s.ever_connected || !s.tools.empty() || s.retry_at == Clock::time_point::max()) {
+            return;
+        }
+        // Posted, never spawned here: co_spawn on the strand we run on starts the coroutine
+        // inline, and it would take mu, which the caller holds.
+        asio::post(strand,
+                   [self = shared_from_this(), name = s.config.name, gen = s.gen, at = s.retry_at] {
+                       asio::co_spawn(
+                           self->strand, cold_retry(self, name, gen, at), asio::detached);
+                   });
+    }
+
+    static asio::awaitable<void> cold_retry(std::shared_ptr<Impl> self,
+                                            std::string name,
+                                            std::uint64_t gen,
+                                            Clock::time_point at) {
+        asio::steady_timer timer(self->strand, at);
+        {
+            // Registered as a waiter: shutdown, a reload and a connect wake it (cancel the timer).
+            const std::scoped_lock lock(self->mu);
+            const auto it = self->servers.find(name);
+            if (self->stopped || it == self->servers.end() || it->second.gen != gen) {
+                co_return;
+            }
+            it->second.waiters.push_back(&timer);
+        }
+        (void)co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+        Pending pending;
+        {
+            const std::scoped_lock lock(self->mu);
+            const auto it = self->servers.find(name);
+            if (it != self->servers.end()) {
+                std::erase(it->second.waiters, &timer);
+            }
+            // Woken early (shut down, replaced, removed, connected, or retried by a call whose
+            // failure scheduled its own retry): nothing to do.
+            if (self->stopped || it == self->servers.end() || it->second.gen != gen ||
+                it->second.state != State::down || it->second.connecting || Clock::now() < at) {
+                co_return;
+            }
+            self->begin_connect(it->second, pending);
+        }
+        self->spawn(pending);
+    }
+
     // Marks a connect attempt (caller holds mu); spawn() starts it after the lock is released, so
     // the connect coroutine never runs while mu is held.
     void begin_connect(Server& s, Pending& out) {
@@ -211,6 +261,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 it != self->servers.end() && it->second.gen == gen) {
                 it->second.connecting = false;
                 self->mark_down(it->second, transport.error());
+                self->schedule_cold_retry(it->second);
                 self->wake(it->second);
             }
             co_return;
@@ -255,6 +306,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 } else {
                     auto& t = client->transport();
                     self->mark_down(s, t.alive() ? describe(hs.error()) : t.diagnostics());
+                    self->schedule_cold_retry(s);
                 }
                 self->wake(s);
             }

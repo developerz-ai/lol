@@ -96,6 +96,9 @@ public:
         const auto slash = rel.rfind('/');
         const auto base = slash == std::string_view::npos ? rel : rel.substr(slash + 1);
         auto hit = [&](const std::string& g) {
+            if (g.starts_with('/')) {
+                return wildmatch(std::string_view(g).substr(1), rel); // anchored at the root
+            }
             return wildmatch(g, g.find('/') == std::string::npos ? base : rel);
         };
         if (std::ranges::any_of(negatives_, hit)) {
@@ -165,6 +168,7 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     }
     GrepFindings out;
     out.context = q.context > 0;
+    out.context_lines = q.context;
     std::size_t unreadable = 0;
     std::size_t skipped_big = 0;
     bool too_complex = false;
@@ -290,8 +294,12 @@ std::string render_grep(GrepFindings findings, std::size_t max) {
             break;
         }
         std::uint64_t prev = 0;
+        std::uint64_t last_kept = 0;
         for (const auto& line : f.lines) {
-            if (shown >= max) {
+            // Past the cap: no more matches, but the context after the last kept one stays.
+            if (shown >= max &&
+                (line.match || last_kept == 0 ||
+                 line.number > last_kept + static_cast<std::uint64_t>(findings.context_lines))) {
                 break;
             }
             if (findings.context && prev != 0 && line.number > prev + 1) {
@@ -304,7 +312,10 @@ std::string render_grep(GrepFindings findings, std::size_t max) {
                                line.match ? ':' : '-',
                                line.text);
             prev = line.number;
-            shown += line.match ? 1 : 0;
+            if (line.match) {
+                ++shown;
+                last_kept = line.number;
+            }
         }
     }
     if (total == 0) {
@@ -395,8 +406,14 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         co_return std::unexpected(
             std::format("grep: {}; narrow the path or the pattern", run.error()));
     }
+    if (positive_glob && run->truncated) {
+        // The glob filters rg's output after the fact, so other files may have filled the cap:
+        // the in-process search applies the glob before it reads a file.
+        co_return search::grep_fallback(q);
+    }
     auto findings = search::parse_rg_json(run->out);
     findings.context = q.context > 0;
+    findings.context_lines = q.context;
     if (positive_glob) {
         const search::GlobFilter keep(q.glob);
         std::error_code kind_ec;

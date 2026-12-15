@@ -1,5 +1,7 @@
 #include "lol/tools/tool.hpp"
 
+#include "lol/tools/fs.hpp"
+
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -41,7 +43,15 @@ std::filesystem::path Ctx::resolve(std::string_view path) const {
     if (p.is_relative()) {
         p = cwd / p;
     }
-    return p.lexically_normal();
+    // Directories resolve the kernel's way (a symlink before a later `..`), so `alias/../file`
+    // names the file read, edit and write all reach; the last name stays as given (a symlink there
+    // is followed by the write itself). Never lexically: that would pick a different file.
+    const auto name = p.filename();
+    const bool dir_like = name.empty() || name == "." || name == "..";
+    if (auto dir = resolve_dirs(dir_like ? p : p.parent_path())) {
+        return dir_like ? *dir : *dir / name;
+    }
+    return p; // `missing/..`: left as given, so the filesystem call fails as the kernel would
 }
 
 std::expected<void, std::string> Registry::add(Tool tool) {
@@ -243,7 +253,10 @@ json::value coerce(json::value v, const json::object& schema) {
                 return false;
             }
         } else if (type == "array" || type == "object") {
-            if (auto parsed = parse_json(s); parsed) {
+            // Only JSON of that shape replaces the string: "2026" stays a string (and an array
+            // of strings wraps it below), never the number 2026.
+            if (auto parsed = parse_json(s);
+                parsed && (type == "array" ? parsed->is_array() : parsed->is_object())) {
                 v = std::move(*parsed);
             }
         }

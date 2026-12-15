@@ -1,6 +1,6 @@
 // write (contracts § 3): create or replace a whole file, atomically (temp → fsync → rename,
-// keeping mode, through symlinks, in place for hard links). Refuses omission placeholders, pasted
-// read prefixes, overwriting a file this agent never read or that changed since, .git/ and
+// keeping mode, through symlinks; a hard-linked file is refused). Refuses omission placeholders,
+// pasted read prefixes, overwriting a file this agent never read or that changed since, .git/ and
 // lockfiles. A scratch-looking file at the repo root goes to tmp/lol/ (hygiene guard).
 
 #include "lol/guards/guards.hpp"
@@ -33,6 +33,11 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     }
     if (auto refused = edit::refuse_path(path)) {
         co_return fail(std::move(*refused));
+    }
+    // Where the bytes land (through a symlink chain): its parent is the one to create.
+    const auto target = write_target(path);
+    if (!target) {
+        co_return fail(target.error());
     }
     if (ctx.may_write) {
         for (const auto& target : edit::write_targets(path)) {
@@ -88,9 +93,9 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
             content.insert(0, "\xEF\xBB\xBF"); // the model never reproduces an invisible BOM
         }
     }
-    std::filesystem::create_directories(path.parent_path(), ec);
+    std::filesystem::create_directories(target->parent_path(), ec);
     if (ec) {
-        co_return fail(std::format("{}: {}", path.parent_path().string(), ec.message()));
+        co_return fail(std::format("{}: {}", target->parent_path().string(), ec.message()));
     }
     if (auto w = write_atomic(path, content); !w) {
         co_return fail(w.error());

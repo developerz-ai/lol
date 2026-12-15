@@ -40,23 +40,6 @@ write_all(int fd, std::string_view content, const std::filesystem::path& p) {
     return {};
 }
 
-std::expected<void, std::string>
-pwrite_all(int fd, std::string_view content, const std::filesystem::path& p) {
-    off_t at = 0;
-    while (!content.empty()) {
-        const auto n = ::pwrite(fd, content.data(), content.size(), at);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return std::unexpected(sys_error(p, "write"));
-        }
-        content.remove_prefix(static_cast<std::size_t>(n));
-        at += n;
-    }
-    return {};
-}
-
 // A file from an open fd with bounded read(2) calls, stopping once it holds more than `max_bytes`
 // (nullopt): the limit holds for a file that grows after its size was checked. A file truncated
 // while it is read ends the copy early instead of faulting (an mmap of it would SIGBUS).
@@ -80,55 +63,6 @@ read_fd(int fd, const std::filesystem::path& p, std::size_t max_bytes) {
         }
         out.append(buf.data(), static_cast<std::size_t>(n));
     }
-}
-
-// Rewrites a hard-linked inode in place (renaming would detach this name from the other links)
-// without ever losing the old bytes: the space is reserved before the first byte changes, and a
-// failed write puts the original back.
-std::expected<void, std::string> rewrite_in_place(const std::filesystem::path& target,
-                                                  std::string_view content) {
-    const UniqueFd fd(::open(target.c_str(), O_RDWR | O_CLOEXEC));
-    if (!fd) {
-        return std::unexpected(sys_error(target, "open"));
-    }
-    auto read = read_fd(fd.get(), target, kMaxReadBytes);
-    if (!read) {
-        return std::unexpected(read.error());
-    }
-    const std::optional<std::string>& within_cap = *read;
-    if (!within_cap) {
-        return std::unexpected(std::format(
-            "{} is over {} bytes; the file is unchanged", target.string(), kMaxReadBytes));
-    }
-    const auto& original = *within_cap;
-    if (!content.empty()) {
-        if (const int rc = ::posix_fallocate(fd.get(), 0, static_cast<off_t>(content.size()));
-            rc != 0) {
-            return std::unexpected(std::format("{}: reserving {} bytes failed: {}; the file is "
-                                               "unchanged",
-                                               target.string(),
-                                               content.size(),
-                                               std::generic_category().message(rc)));
-        }
-    }
-    auto written = pwrite_all(fd.get(), content, target);
-    if (written && ::ftruncate(fd.get(), static_cast<off_t>(content.size())) != 0) {
-        written = std::unexpected(sys_error(target, "truncate"));
-    }
-    if (!written) {
-        const bool restored = pwrite_all(fd.get(), original, target) &&
-                              ::ftruncate(fd.get(), static_cast<off_t>(original.size())) == 0 &&
-                              ::fsync(fd.get()) == 0;
-        return std::unexpected(std::format("{}; {}",
-                                           written.error(),
-                                           restored ? "the original content was put back"
-                                                    : "restoring the original content also "
-                                                      "failed: the file may be damaged"));
-    }
-    if (::fsync(fd.get()) != 0) {
-        return std::unexpected(sys_error(target, "fsync"));
-    }
-    return {};
 }
 
 // Makes a rename durable: the new directory entry survives a crash only once the directory
@@ -220,6 +154,39 @@ std::expected<std::string, std::string> read_file(const std::filesystem::path& p
     return std::move(*within_cap);
 }
 
+std::expected<std::filesystem::path, std::string> resolve_dirs(const std::filesystem::path& p) {
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(p, ec);
+    if (ec) {
+        return std::unexpected(std::format("{}: {}", p.string(), ec.message()));
+    }
+    std::filesystem::path at = abs.root_path();
+    std::filesystem::path missing; // the first component that does not exist, once one doesn't
+    for (const auto& c : abs.relative_path()) {
+        if (c.empty() || c == ".") {
+            continue;
+        }
+        if (c == "..") {
+            if (!missing.empty()) {
+                // The kernel fails here too: `..` of a directory that is not there.
+                return std::unexpected(std::format(
+                    "cannot resolve {}: {} does not exist", p.string(), missing.string()));
+            }
+            at = at.parent_path(); // `at` is canonical: its parent is the real one
+            continue;
+        }
+        at /= c;
+        if (missing.empty()) {
+            if (auto real = std::filesystem::canonical(at, ec); !ec) {
+                at = std::move(real); // a symlink resolves before any later `..`
+            } else {
+                missing = at;
+            }
+        }
+    }
+    return at;
+}
+
 std::expected<std::filesystem::path, std::string> write_target(const std::filesystem::path& p) {
     constexpr int kMaxHops = 40; // the kernel's own ELOOP limit
     std::error_code ec;
@@ -230,15 +197,13 @@ std::expected<std::filesystem::path, std::string> write_target(const std::filesy
     for (int hop = 0; hop < kMaxHops; ++hop) {
         const auto name = at.filename();
         if (name.empty() || name == "." || name == "..") {
-            return std::filesystem::weakly_canonical(at, ec); // a directory, not a file to write
+            return resolve_dirs(at); // a directory, not a file to write
         }
-        // The directory part through realpath: symlinks resolve before `..` is applied, in the
-        // kernel's order, so `alias/../file` with alias → real/sub names real/file.
-        auto dir = std::filesystem::weakly_canonical(at.parent_path(), ec);
-        if (ec) {
-            return std::unexpected(std::format("{}: {}", p.string(), ec.message()));
+        const auto dir = resolve_dirs(at.parent_path());
+        if (!dir) {
+            return std::unexpected(dir.error());
         }
-        auto candidate = dir / name;
+        auto candidate = *dir / name;
         if (!std::filesystem::is_symlink(candidate, ec)) {
             return candidate;
         }
@@ -247,7 +212,7 @@ std::expected<std::filesystem::path, std::string> write_target(const std::filesy
             return std::unexpected(
                 std::format("{}: cannot resolve symlink: {}", p.string(), ec.message()));
         }
-        at = next.is_absolute() ? next : dir / next;
+        at = next.is_absolute() ? next : *dir / next;
     }
     return std::unexpected(std::format("{}: too many levels of symbolic links", p.string()));
 }
@@ -265,7 +230,20 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
         return std::unexpected(sys_error(target, "stat"));
     }
     if (exists && st.st_nlink > 1) {
-        return rewrite_in_place(target, content);
+        // A rename would detach this name from the other links, and rewriting the shared inode in
+        // place loses the old bytes of every link if lol dies mid-write. Neither is what was asked.
+        return std::unexpected(std::format(
+            "{} has {} hard links; lol does not rewrite a shared inode (renaming would split it "
+            "from the other links, and a write cut short would damage all of them). To change only "
+            "this name, give it its own copy first: `cp -p {} {}.lol-own && mv {}.lol-own {}`, "
+            "then "
+            "write again; the file is unchanged",
+            target.string(),
+            st.st_nlink,
+            target.string(),
+            target.string(),
+            target.string(),
+            target.string()));
     }
     const auto tmp = target.parent_path() / temp_name(target);
     const mode_t mode = exists ? (st.st_mode & 07777) : 0666;

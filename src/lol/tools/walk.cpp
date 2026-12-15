@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <format>
 #include <optional>
 #include <ranges>
@@ -24,6 +25,31 @@ constexpr std::size_t kMaxIgnoreFile = 5UZ * 1024 * 1024;
 constexpr std::string_view kGlobMeta = "*?[{\\";
 constexpr std::size_t kMaxBraceAlternatives = 1024;
 
+// A POSIX named class (`[:digit:]`, inside a bracket expression) holds `c`; nullopt for a name
+// git does not know.
+std::optional<bool> named_class(std::string_view name, char c) {
+    using Test = bool (*)(int);
+    static constexpr std::array<std::pair<std::string_view, Test>, 12> kClasses{{
+        {"alnum", [](int u) { return std::isalnum(u) != 0; }},
+        {"alpha", [](int u) { return std::isalpha(u) != 0; }},
+        {"blank", [](int u) { return u == ' ' || u == '\t'; }},
+        {"cntrl", [](int u) { return std::iscntrl(u) != 0; }},
+        {"digit", [](int u) { return std::isdigit(u) != 0; }},
+        {"graph", [](int u) { return std::isgraph(u) != 0; }},
+        {"lower", [](int u) { return std::islower(u) != 0; }},
+        {"print", [](int u) { return std::isprint(u) != 0; }},
+        {"punct", [](int u) { return std::ispunct(u) != 0; }},
+        {"space", [](int u) { return std::isspace(u) != 0; }},
+        {"upper", [](int u) { return std::isupper(u) != 0; }},
+        {"xdigit", [](int u) { return std::isxdigit(u) != 0; }},
+    }};
+    const auto it = std::ranges::find(kClasses, name, &std::pair<std::string_view, Test>::first);
+    if (it == kClasses.end()) {
+        return std::nullopt;
+    }
+    return it->second(static_cast<unsigned char>(c));
+}
+
 // p[i] == '['. On a well-formed class: sets `hit` and moves i past ']'. A '[' without a closing
 // ']' is a literal and returns false.
 bool match_class(std::string_view p, std::size_t& i, char c, bool& hit) {
@@ -37,6 +63,15 @@ bool match_class(std::string_view p, std::size_t& i, char c, bool& hit) {
     bool first = true;
     while (j < p.size() && (p[j] != ']' || first)) {
         first = false;
+        if (p.substr(j).starts_with("[:")) {
+            if (const auto end = p.find(":]", j + 2); end != std::string_view::npos) {
+                if (const auto in = named_class(p.substr(j + 2, end - j - 2), c)) {
+                    found = found || *in;
+                    j = end + 2;
+                    continue;
+                }
+            }
+        }
         char lo = p[j];
         if (lo == '\\' && j + 1 < p.size()) {
             lo = p[++j];
@@ -243,6 +278,15 @@ private:
             repo = opt_.root;
         } else if (!chain.empty()) {
             repo = chain.back();
+        } else if (!opt_.ignore_base.empty() && opt_.root != opt_.ignore_base &&
+                   !opt_.root.lexically_relative(opt_.ignore_base).string().starts_with("..")) {
+            for (auto d = opt_.root.parent_path();; d = d.parent_path()) {
+                chain.push_back(d);
+                if (d == opt_.ignore_base || d == d.root_path()) {
+                    break;
+                }
+            }
+            repo = opt_.ignore_base;
         }
         if (repo.empty()) {
             return;

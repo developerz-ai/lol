@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <csignal>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -183,20 +184,38 @@ TEST_CASE("a child dies when its parent is SIGKILLed (pdeathsig)", "[tools][proc
         auto c = Child::spawn(io.get_executor(), sh("sleep 30"));
         const pid_t pid = c ? (*c)->pid() : -1;
         // the parent fails the test if the pid never arrives; nothing to do with a short write
-        if (::write(fds[1], &pid, sizeof pid) != static_cast<ssize_t>(sizeof pid)) {
-            ::_exit(1);
+        if (::write(fds[1], &pid, sizeof pid) != static_cast<ssize_t>(sizeof pid) || pid < 0) {
+            ::_exit(1); // a failed spawn: exit, never pause with nothing to wait for
         }
         ::pause();
         ::_exit(0);
     }
+
+    // The middle process is killed and reaped on every exit, a failed REQUIRE below included.
+    struct Reaper {
+        pid_t pid;
+
+        explicit Reaper(pid_t p) : pid(p) {}
+
+        Reaper(const Reaper&) = delete;
+        Reaper& operator=(const Reaper&) = delete;
+        Reaper(Reaper&&) = delete;
+        Reaper& operator=(Reaper&&) = delete;
+
+        ~Reaper() {
+            ::kill(pid, SIGKILL);
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+        }
+    };
+
+    std::optional<Reaper> reaper(std::in_place, middle);
     ::close(fds[1]);
     pid_t grandchild = -1;
     REQUIRE(::read(fds[0], &grandchild, sizeof grandchild) == sizeof grandchild);
     ::close(fds[0]);
     REQUIRE(grandchild > 0);
-    ::kill(middle, SIGKILL);
-    int status = 0;
-    ::waitpid(middle, &status, 0);
+    reaper.reset(); // SIGKILL the middle and reap it: pdeathsig must take the grandchild along
     CHECK(gone(grandchild));
 }
 

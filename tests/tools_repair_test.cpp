@@ -110,6 +110,15 @@ TEST_CASE("args are coerced to the schema", "[tools][repair]") {
           R"({"queries":["just one"]})");
 }
 
+TEST_CASE("a string that parses as a scalar stays a string for an array of strings",
+          "[tools][repair]") {
+    const auto r = registry();
+    CHECK(json::serialize(args_of(r, "web_search", R"({"queries":"2026"})")) ==
+          R"({"queries":["2026"]})");
+    CHECK(json::serialize(args_of(r, "web_search", R"({"queries":"true"})")) ==
+          R"({"queries":["true"]})");
+}
+
 TEST_CASE("an integer no int64 holds is an argument error, never a conversion", "[tools][repair]") {
     const auto r = registry();
     for (const auto* args : {R"({"path":"a","offset":1e30})",
@@ -335,4 +344,12 @@ TEST_CASE("StepBudget::take is all or nothing", "[tools][executor]") {
     CHECK_FALSE(b.take(50));
     CHECK(b.take(40));
     CHECK_FALSE(b.take(1));
+}
+
+TEST_CASE("StepBudget::take_up_to grants each byte once", "[tools][executor]") {
+    StepBudget b(100);
+    CHECK(b.take_up_to(60) == 60);
+    CHECK(b.take_up_to(60) == 40); // only what is left
+    CHECK(b.take_up_to(60) == 0);  // a parallel second caller gets nothing, not the same 40
+    CHECK(b.left() == 0);
 }

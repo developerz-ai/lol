@@ -72,6 +72,10 @@ public:
     // never races the supervisor reaping the child.
     void kill_sync(std::string reason) noexcept;
 
+    // Starts the full log (on the job's strand) when the job was not logging yet: a job adopted
+    // as a background task promises its log path.
+    void keep_log();
+
     // Callbacks run on the job's strand once it settles (registered before or after).
     void on_settled(std::function<void(const Job&)> fn);
 

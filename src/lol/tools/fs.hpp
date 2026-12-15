@@ -63,6 +63,12 @@ read_file_upto(const std::filesystem::path& p, std::size_t max_bytes);
 [[nodiscard]] std::expected<std::string, std::string>
 read_file(const std::filesystem::path& p, std::size_t max_bytes = kMaxReadBytes);
 
+// `p` made absolute with every component resolved as the kernel does: symlinks through realpath
+// before a later `..` applies. Components past the first one that does not exist are kept as given
+// (a path about to be created); a `..` after such a component is an error, as it is for the kernel.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+resolve_dirs(const std::filesystem::path& p);
+
 // Where a write to `p` lands, resolved as the kernel does: every directory component through
 // realpath (symlinks before `..`), then a symlink chain on the last component followed to its final
 // name, even when that does not exist yet (a dangling link is written through). The ownership and
@@ -72,8 +78,7 @@ write_target(const std::filesystem::path& p);
 
 // temp file in the same dir (O_EXCL|O_CLOEXEC) → mode of the old file → write → fsync → rename →
 // fsync the directory. A symlink chain is written through to its final target (created when the
-// link dangles); a file with hard links is rewritten in place, its space reserved first and its old
-// bytes put back if the write fails.
+// link dangles); a file with more than one hard link is refused, unchanged.
 [[nodiscard]] std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
                                                             std::string_view content);
 

@@ -116,6 +116,32 @@ TEST_CASE("markdown covers headings, lists, code, quotes, tables and links", "[t
           "[f](https://cdn.example/f)");
     CHECK(md("<dl><dt>term</dt><dd>def</dd></dl>") == "**term**\ndef");
     CHECK(md("<p hidden>no</p><p style=\"display: none\">no</p><p>yes</p>") == "yes");
+    // a code delimiter outlasts the backticks inside; a sample keeps its blank lines
+    CHECK(md("<p><code>a`b</code></p>") == "``a`b``");
+    CHECK(md("<pre>```\nx\n```</pre>") == "````\n```\nx\n```\n````");
+    CHECK(md("<pre>s = \"\"\"a\n\n\n\nb\"\"\"</pre>") == "```\ns = \"\"\"a\n\n\n\nb\"\"\"\n```");
+    // colspan keeps the cells after it under their own headers
+    CHECK(md("<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td colspan=2>Group</td>"
+             "<td>9</td></tr></table>") == "| A | B | C |\n| --- | --- | --- |\n| Group |  | 9 |");
+}
+
+TEST_CASE("an article's own header is content; the site header is chrome", "[tools][web][html]") {
+    const auto page = extract("<body><header><p>Site banner menu</p></header><article><header>"
+                              "<h1>The headline</h1><p>The opening paragraph of the story.</p>"
+                              "</header><p>The body of the story continues here.</p></article>"
+                              "</body>",
+                              "https://a.example/");
+    CHECK(page.markdown.find("The headline") != std::string::npos);
+    CHECK(page.markdown.find("The opening paragraph") != std::string::npos);
+    CHECK(page.markdown.find("Site banner") == std::string::npos);
+}
+
+TEST_CASE("a script's raw text ends only at its own end tag", "[tools][web][html]") {
+    const auto md = extract("<script>var s = \"</scripture> more code();\";</script><p>visible</p>",
+                            "https://a.example/",
+                            false)
+                        .markdown;
+    CHECK(md == "visible");
 }
 
 TEST_CASE("meta refresh targets are found", "[tools][web][html]") {
@@ -124,6 +150,8 @@ TEST_CASE("meta refresh targets are found", "[tools][web][html]") {
     CHECK(meta_refresh("<meta http-equiv=refresh content=\"5;url=https://b.example/\">") ==
           "https://b.example/");
     CHECK_FALSE(meta_refresh("<meta http-equiv=\"refresh\" content=\"30\">"));
+    // a target without `url=` whose path holds "url" is kept whole
+    CHECK(meta_refresh("<meta http-equiv=\"refresh\" content=\"0; /url-guide\">") == "/url-guide");
     CHECK_FALSE(meta_refresh("<p>no meta</p>"));
 }
 

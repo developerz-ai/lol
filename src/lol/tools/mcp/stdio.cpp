@@ -66,13 +66,22 @@ std::string last_lines(std::string_view text, std::size_t n) {
     return std::string(text.substr(pos, end - pos));
 }
 
+// A configured value shorter than this is not redacted (it would hit common words).
+constexpr std::size_t kMinSecret = 4;
+constexpr std::string_view kRedacted = "[redacted]";
+
 class StdioTransport final : public Transport, public std::enable_shared_from_this<StdioTransport> {
 public:
     StdioTransport(asio::any_io_executor ex,
                    std::unique_ptr<Child> child,
                    std::string name,
-                   StdioOptions options)
-        : ex_(std::move(ex)), child_(std::move(child)), name_(std::move(name)), options_(options) {
+                   StdioOptions options,
+                   std::vector<std::string> secrets)
+        : ex_(std::move(ex))
+        , child_(std::move(child))
+        , name_(std::move(name))
+        , options_(options)
+        , secrets_(std::move(secrets)) {
         child_->set_grace(options_.kill_grace);
     }
 
@@ -108,6 +117,11 @@ public:
         }
         const auto cs = co_await asio::this_coro::cancellation_state;
         const bool cancelled = cs.cancelled() != asio::cancellation_type::none;
+        if (cancelled) {
+            // The cleanup below must run to the end: a cancelled state would throw at its first
+            // co_await and leave a server that stopped reading alive. Reported as cancelled after.
+            co_await asio::this_coro::reset_cancellation_state();
+        }
         switch (withdraw(id)) {
         case Withdrawn::unsent:
             break; // the server never saw it: nothing to cancel, and it will never be sent
@@ -150,6 +164,12 @@ public:
             co_return;
         }
         closed_ = true;
+        // Dead for new requests at once: the writer would drop them on the closed pipe and they
+        // would wait out their whole deadline.
+        alive_ = false;
+        if (dead_reason_.empty()) {
+            dead_reason_ = "closed";
+        }
         auto self = shared_from_this();
         fail_all("closed");
         boost::system::error_code
@@ -179,7 +199,18 @@ public:
         if (const auto tail = last_lines(stderr_tail_, 5); !tail.empty()) {
             out += "; stderr: " + tail;
         }
-        return out;
+        return redact(std::move(out)); // a server may print its configured credential
+    }
+
+    // Every configured env value (the server's credentials) replaced in text lol shows.
+    [[nodiscard]] std::string redact(std::string text) const {
+        for (const auto& secret : secrets_) {
+            for (auto at = text.find(secret); at != std::string::npos;
+                 at = text.find(secret, at + kRedacted.size())) {
+                text.replace(at, secret.size(), kRedacted);
+            }
+        }
+        return text;
     }
 
 private:
@@ -346,7 +377,9 @@ private:
                 return; // late answer to a request that timed out
             }
             if (in->error) {
-                it->second->result = std::unexpected(*in->error);
+                auto error = *in->error;
+                error.message = redact(std::move(error.message));
+                it->second->result = std::unexpected(std::move(error));
             } else {
                 it->second->result = std::move(in->result);
             }
@@ -391,6 +424,7 @@ private:
     std::unique_ptr<Child> child_;
     std::string name_;
     StdioOptions options_;
+    std::vector<std::string> secrets_; // longest first
     LineFramer framer_;
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;
@@ -476,7 +510,15 @@ start_stdio(const asio::any_io_executor& executor,
     if (!child) {
         return std::unexpected(child.error());
     }
-    auto t = std::make_shared<StdioTransport>(executor, std::move(*child), config.name, options);
+    std::vector<std::string> secrets;
+    for (const auto& [k, v] : config.env) {
+        if (v.size() >= kMinSecret) {
+            secrets.push_back(v);
+        }
+    }
+    std::ranges::sort(secrets, [](const auto& a, const auto& b) { return a.size() > b.size(); });
+    auto t = std::make_shared<StdioTransport>(
+        executor, std::move(*child), config.name, options, std::move(secrets));
     t->begin();
     return std::shared_ptr<Transport>(std::make_shared<StdioHandle>(std::move(t)));
 }

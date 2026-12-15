@@ -102,10 +102,26 @@ void pretty(const json::value& v, std::string& out, int depth) {
     }
 }
 
+// Does the document hold a number that is not an exact integer? Re-serializing one rewrites it
+// (1.10 → 1.1E0, an id past 2^64 loses digits), so such a body is shown as sent.
+bool has_double(const json::value& v) {
+    if (v.is_double()) {
+        return true;
+    }
+    if (v.is_object()) {
+        return std::ranges::any_of(v.get_object(),
+                                   [](const auto& kv) { return has_double(kv.value()); });
+    }
+    if (v.is_array()) {
+        return std::ranges::any_of(v.get_array(), [](const auto& x) { return has_double(x); });
+    }
+    return false;
+}
+
 std::optional<std::string> pretty_json(std::string_view body) {
     boost::system::error_code ec;
     const auto v = json::parse(body, ec);
-    if (ec) {
+    if (ec || has_double(v)) {
         return std::nullopt;
     }
     std::string out;
@@ -313,14 +329,27 @@ bool looks_blocked(int status, std::string_view content_type, std::string_view b
         "access denied",
         "please turn javascript on",
     };
+    // On a 200 only a challenge shell's own wording counts: "captcha" or "access denied" in a
+    // short page is as likely its content (release notes, docs).
+    static constexpr std::array<std::string_view, 6> kShellMarkers{
+        "cf-chl",
+        "just a moment",
+        "enable javascript",
+        "javascript is required",
+        "checking your browser",
+        "please turn javascript on",
+    };
     const auto low = lower(body.substr(0, 64UZ * 1024));
-    const bool marker = std::ranges::any_of(
-        kMarkers, [&low](std::string_view m) { return low.find(m) != std::string::npos; });
+    const auto any_of = [&low](const auto& markers) {
+        return std::ranges::any_of(
+            markers, [&low](std::string_view m) { return low.find(m) != std::string::npos; });
+    };
     if (status == 403 || status == 429 || status == 503) {
-        return marker;
+        return any_of(kMarkers);
     }
     // A 200 that is only a "turn on JavaScript" shell: an HTML page, never JSON or text.
-    return status < 300 && body.size() < kTinyBody && marker && looks_html(content_type, body);
+    return status < 300 && body.size() < kTinyBody && any_of(kShellMarkers) &&
+           looks_html(content_type, body);
 }
 
 std::shared_ptr<Semaphore> FetchState::host_slots(const std::string& host) {

@@ -29,6 +29,9 @@ public:
 
     // Reserves n bytes; false (nothing reserved) when they do not fit.
     [[nodiscard]] bool take(std::size_t n) noexcept;
+    // Reserves min(n, what is left) in one step and returns it: two parallel calls can never
+    // both be granted the same remaining bytes.
+    [[nodiscard]] std::size_t take_up_to(std::size_t n) noexcept;
 
     [[nodiscard]] std::size_t left() const noexcept { return left_.load(); }
 

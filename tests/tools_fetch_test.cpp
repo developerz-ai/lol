@@ -6,6 +6,8 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
@@ -16,6 +18,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -178,6 +181,30 @@ TEST_CASE("the semaphore holds its bound on a multi-threaded executor without a 
     CHECK(sem.available() == 2);
 }
 
+TEST_CASE("a waiter cancelled before it parks leaves the queue and leaks no slot",
+          "[tools][web][fetch][concurrency]") {
+    boost::asio::io_context io;
+    tools::web::Semaphore sem(1);
+    std::optional<tools::web::Semaphore::Permit> held;
+    lol::test::run(io, [](tools::web::Semaphore& s, auto& out) -> boost::asio::awaitable<void> {
+        out.emplace(co_await s.take());
+    }(sem, held));
+    REQUIRE(sem.available() == 0);
+    boost::asio::cancellation_signal cancel;
+    bool threw = false;
+    boost::asio::co_spawn(
+        io,
+        sem.acquire(),
+        boost::asio::bind_cancellation_slot(
+            cancel.slot(), [&threw](const std::exception_ptr& e) { threw = e != nullptr; }));
+    cancel.emit(boost::asio::cancellation_type::terminal); // before it ever runs
+    io.restart();
+    io.run();
+    CHECK(threw);
+    held.reset(); // the only holder gives its slot back: nobody is left waiting for it
+    CHECK(sem.available() == 1);
+}
+
 TEST_CASE("errors are not cached", "[tools][web][fetch]") {
     Fixture f;
     f.http.routes["https://a.example/"].error = "timeout";
@@ -274,6 +301,26 @@ TEST_CASE("a JSON or text 200 that mentions a captcha is content, not a challeng
     const auto r = f.fetch(args);
     CHECK_FALSE(r.is_error);
     CHECK(r.content.ends_with(R"({"captcha":false})"));
+}
+
+TEST_CASE("a short HTML 200 that mentions a captcha is content, not a challenge",
+          "[tools][web][fetch]") {
+    CHECK_FALSE(tools::web::looks_blocked(
+        200, "text/html", "<html><body><h1>v2.3</h1><p>Added CAPTCHA support.</p></body></html>"));
+    CHECK_FALSE(tools::web::looks_blocked(200, "text/html", "<p>Access denied errors fixed.</p>"));
+}
+
+TEST_CASE("JSON with a non-integer number is shown as sent, never re-serialized",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://api.example/n",
+              test::response(200,
+                             R"({"price":1.10,"id":18446744073709551617})",
+                             {{"Content-Type", "application/json"}}));
+    const auto r = f.fetch(urls({"https://api.example/n"}));
+    CHECK(r.content.find("1.10") != std::string::npos);
+    CHECK(r.content.find("18446744073709551617") != std::string::npos);
+    CHECK(r.content.find("E0") == std::string::npos);
 }
 
 TEST_CASE("challenge pages are reported as blocked", "[tools][web][fetch]") {

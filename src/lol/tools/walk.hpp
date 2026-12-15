@@ -67,6 +67,9 @@ struct WalkOptions {
     // enclosing .gitignore ignores it (or a directory between it and the repo), as a walk from
     // the top would.
     bool root_may_be_ignored = false;
+    // Outside a repo: the directory the caller searched from (a glob's base). Ignore files from it
+    // down to the root apply, so `gen/*.ts` hides what `**/*.ts` from the base hides.
+    std::filesystem::path ignore_base{};
 };
 
 struct WalkEntry {
@@ -115,7 +118,8 @@ struct GrepFindings {
     std::vector<FileHits> files;
     std::vector<std::string> notes; // partial results, unreadable paths: said, never dropped
     std::size_t omitted = 0;        // matches counted past GrepQuery::max, their text not kept
-    bool context = false; // context lines were asked for: gaps get a `--` line, as rg prints them
+    bool context = false;  // context lines were asked for: gaps get a `--` line, as rg prints them
+    int context_lines = 0; // how many: kept after the last match shown when max cuts the rest
 };
 
 // The Boost.Regex engine over walk(); used when rg is not on PATH (and by tests directly).

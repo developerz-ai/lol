@@ -286,6 +286,10 @@ std::string TaskTable::next_id() {
     return std::format("bg_{}", ++seq_);
 }
 
+void Job::keep_log() {
+    asio::post(strand_, [self = shared_from_this()] { self->output_.start_spill(); });
+}
+
 std::expected<void, std::string> TaskTable::adopt(std::string id,
                                                   std::shared_ptr<Job> job,
                                                   std::string description,
@@ -316,6 +320,7 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
         }
         tasks_.emplace(id, Entry{.job = job, .description = description});
     }
+    job->keep_log(); // before the reminder below names the log
     job->on_settled([id, description, notify](const Job& j) {
         const auto& r = j.result();
         std::string text = std::format("task {}{} exited={} ({} ms)",

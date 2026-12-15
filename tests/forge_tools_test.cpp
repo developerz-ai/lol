@@ -1,6 +1,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/common.hpp"
+#include "lol/tools/forge/gh.hpp"
 #include "lol/tools/forge/reply.hpp"
 #include "lol/tools/forge/threads.hpp"
 
@@ -13,8 +14,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -677,4 +681,25 @@ TEST_CASE("pr_create without a url in gh's output is an error", "[tools][forge]"
     const auto r = f.h.call(forge::pr_create_tool(), {{"title", "t"}, {"body", "b"}});
     CHECK(r.is_error);
     CHECK(has(r.content, "no PR url"));
+}
+
+TEST_CASE("gh output past the capture cap is an error, never a prefix passed off as whole",
+          "[tools][forge][slow]") {
+    lol::test::TempDir dir;
+    const auto bin = dir.path() / "bin";
+    std::filesystem::create_directories(bin);
+    {
+        std::ofstream gh(bin / "gh");
+        gh << "#!/bin/sh\nhead -c 34000000 /dev/zero\n"; // past the 32 MiB cap
+    }
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    const char* path_env = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no threads yet
+    const std::string old_path = path_env != nullptr ? path_env : "";
+    ::setenv("PATH", (bin.string() + ":" + old_path).c_str(), 1); // NOLINT(concurrency-mt-unsafe)
+    boost::asio::io_context io;
+    forge::ProcessGhRunner gh(dir.path() / "scratch");
+    const auto r = lol::test::run(io, gh.run({"api", "x"}, {}, dir.path()));
+    ::setenv("PATH", old_path.c_str(), 1); // NOLINT(concurrency-mt-unsafe)
+    REQUIRE_FALSE(r);
+    CHECK(has(r.error(), "was cut"));
 }

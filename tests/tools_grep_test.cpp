@@ -261,3 +261,24 @@ TEST_CASE("grep: `--` separates context groups only when context was asked for",
     CHECK(search::render_grep(*found, 200) ==
           "f.txt-1-x\nf.txt:2:hit\nf.txt-3-x\n--\nf.txt-7-x\nf.txt:8:hit\nf.txt-9-x");
 }
+
+TEST_CASE("grep: a root-anchored glob matches the path from the search root", "[tools][grep]") {
+    const TempDir t;
+    fixture(t);
+    auto q = query(t, "needle");
+    q.glob = "/src/*.cpp";
+    const auto found = search::grep_fallback(q);
+    REQUIRE(found.has_value());
+    CHECK(search::render_grep(*found, 200) == "src/a.cpp:2:  // needle one");
+}
+
+TEST_CASE("grep: max keeps the context after the last match it shows", "[tools][grep]") {
+    const TempDir t;
+    (void)put(t, "f.txt", "x\nhit\nafter\nx\nx\nx\nhit\nx\n");
+    auto q = query(t, "hit");
+    q.context = 1;
+    const auto found = search::grep_fallback(q);
+    REQUIRE(found.has_value());
+    CHECK(search::render_grep(*found, 1) ==
+          "f.txt-1-x\nf.txt:2:hit\nf.txt-3-after\n1 more matches; narrow the pattern or raise max");
+}

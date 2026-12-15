@@ -76,7 +76,8 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
             search::WalkOptions{.root = root,
                                 .skip = {ctx.scratch_dir},
                                 .gitignore = true,
-                                .root_may_be_ignored = !split.prefix.empty()},
+                                .root_may_be_ignored = !split.prefix.empty(),
+                                .ignore_base = base},
             [&](const search::WalkEntry& e) {
                 if (search::wildmatch(split.rest, e.rel)) {
                     std::error_code mec;

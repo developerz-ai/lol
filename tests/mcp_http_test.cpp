@@ -107,9 +107,69 @@ TEST_CASE("mcp http: a credential echoed by the server never reaches a diagnosti
             lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
         REQUIRE_FALSE(hs);
         const auto said = describe(hs.error()) + client.transport().diagnostics();
-        CHECK(said.find("is not allowed") != std::string::npos);
+        CHECK(said.find("server error -32000") != std::string::npos);
+        CHECK(said.find("initialize") != std::string::npos);
+        CHECK(said.find("is not allowed") == std::string::npos); // remote text never forwarded
         CHECK(said.find(kToken) == std::string::npos);
     }
+}
+
+TEST_CASE("mcp http: a token in the URL path never reaches an error or diagnostic",
+          "[tools][mcp]") {
+    auto c = http_config();
+    c.url = "https://example.com/mcp/pathtok-9a8b7c/sse";
+    SECTION("HTTP 500") {
+        boost::asio::io_context io;
+        FakeHttp http;
+        http.replies.push_back(FakeHttp::status(500, "boom"));
+        Client client(start_http(http, c));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        REQUIRE_FALSE(hs);
+        const auto said = describe(hs.error()) + client.transport().diagnostics();
+        CHECK(said.find("HTTP 500") != std::string::npos);
+        CHECK(said.find("remote (https://example.com)") != std::string::npos);
+        CHECK(said.find("pathtok-9a8b7c") == std::string::npos);
+    }
+    SECTION("a transport error quoting the URL") {
+        boost::asio::io_context io;
+        FakeHttp http;
+        http.replies.push_back([](const lol::tools::web::HttpRequest& req)
+                                   -> std::expected<lol::tools::web::HttpResponse, std::string> {
+            return std::unexpected("connect " + req.url + " failed");
+        });
+        Client client(start_http(http, c));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        REQUIRE_FALSE(hs);
+        const auto said = describe(hs.error()) + client.transport().diagnostics();
+        CHECK(said.find("pathtok-9a8b7c") == std::string::npos);
+    }
+}
+
+TEST_CASE("mcp http: a short token echoed in a JSON-RPC error is not forwarded", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back([](const lol::tools::web::HttpRequest& req)
+                               -> std::expected<lol::tools::web::HttpResponse, std::string> {
+        const auto sent = boost::json::parse(req.body);
+        lol::tools::web::HttpResponse r;
+        r.status = 200;
+        r.headers = {{"Content-Type", "application/json"}};
+        r.body = boost::json::serialize(
+            boost::json::object{{"jsonrpc", "2.0"},
+                                {"id", sent.at("id")},
+                                {"error", {{"code", -32001}, {"message", "bad token xyz"}}}});
+        return r;
+    });
+    auto c = http_config();
+    c.headers = {{"Authorization", "Bearer xyz"}}; // too short to redact by value
+    Client client(start_http(http, c));
+    const auto hs = lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+    REQUIRE_FALSE(hs);
+    const auto said = describe(hs.error()) + client.transport().diagnostics();
+    CHECK(said.find("server error -32001") != std::string::npos);
+    CHECK(said.find("xyz") == std::string::npos);
 }
 
 TEST_CASE("mcp http: an HTTP error surfaces with its status, never its body", "[tools][mcp]") {
@@ -239,6 +299,22 @@ TEST_CASE("mcp http: a malformed tools/list page fails the handshake, never a pa
     }
 }
 
+TEST_CASE("mcp http: an initialize result without a protocolVersion ends the handshake",
+          "[tools][mcp]") {
+    boost::asio::io_context io;
+    for (const auto* result : {"null", R"({"capabilities":{},"serverInfo":{"name":"r"}})"}) {
+        CAPTURE(result);
+        FakeHttp http;
+        http.replies.push_back(FakeHttp::json_result(json::parse(result)));
+        Client client(start_http(http, http_config()));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        REQUIRE_FALSE(hs);
+        CHECK(describe(hs.error()).find("no protocolVersion") != std::string::npos);
+        CHECK(http.requests.size() == 1); // no notifications/initialized
+    }
+}
+
 TEST_CASE("mcp http: an unsupported protocol version ends the handshake; a supported one is sent",
           "[tools][mcp]") {
     boost::asio::io_context io;
@@ -279,10 +355,61 @@ TEST_CASE("mcp http: diagnostics name the endpoint without query, userinfo or fr
     const auto hs = lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
     REQUIRE_FALSE(hs);
     const auto said = describe(hs.error()) + client.transport().diagnostics();
-    CHECK(said.find("https://example.com/mcp") != std::string::npos);
+    CHECK(said.find("remote (https://example.com)") != std::string::npos);
+    CHECK(said.find("/mcp") == std::string::npos);
     CHECK(said.find("s3cr3t") == std::string::npos);
     CHECK(said.find("pw@") == std::string::npos);
     CHECK(said.find("frag") == std::string::npos);
+}
+
+TEST_CASE("mcp manager: a deferred one-line description never splits a UTF-8 character",
+          "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::json_result(init_result()));
+    http.replies.push_back(FakeHttp::status(202));
+    const auto desc = std::string(119, 'a') + "\xC3\xA9 and more";
+    http.replies.push_back(FakeHttp::json_result(json::object{
+        {"tools",
+         json::array{json::object{
+             {"name", "t"}, {"description", desc}, {"inputSchema", json::object{}}}}}}));
+    ManagerOptions o;
+    o.connect_deadline = std::chrono::seconds(5);
+    o.defer_threshold = 0; // every tool deferred to one line
+    Manager m(h.io.get_executor(), o, nullptr, &http);
+    m.start({http_config()});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    lol::tools::Registry reg;
+    m.sync(reg);
+    const auto* tool = reg.find("mcp__remote__t");
+    REQUIRE(tool != nullptr);
+    CHECK(tool->description == std::string(119, 'a') + "…");
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a server down at start with no cached tools retries on its own",
+          "[tools][mcp][concurrency]") {
+    lol::test::ToolHarness h;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::status(503, "starting")); // first handshake fails
+    http.replies.push_back(FakeHttp::json_result(init_result()));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("t")));
+    ManagerOptions o;
+    o.connect_deadline = std::chrono::seconds(5);
+    o.cold_backoff = std::chrono::milliseconds(50);
+    Manager m(h.io.get_executor(), o, nullptr, &http);
+    m.start({http_config()});
+    // No tool is advertised while it is down, so no call could retry it: the timer must.
+    CHECK(lol::test::run_until(
+        h.io,
+        [&m] {
+            return std::ranges::any_of(m.status(), [](const std::string& l) {
+                return l.find("remote: 1 tools") != std::string::npos;
+            });
+        },
+        std::chrono::seconds(3)));
+    lol::test::run(h.io, m.shutdown());
 }
 
 TEST_CASE("mcp http: a notification past its deadline is not sent", "[tools][mcp]") {

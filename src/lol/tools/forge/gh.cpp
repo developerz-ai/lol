@@ -130,11 +130,19 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
         args.emplace_back("--input");
         args.push_back(body->path().string());
     }
+    const auto label = describe(args);
     SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment({}), .hooks = hooks_};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
     if (!r) {
         co_return std::unexpected(r.error());
+    }
+    if (r->truncated) {
+        // A prefix passed off as the whole (a job log, a JSON page) misleads: say it was cut.
+        co_return std::unexpected(
+            std::format("{}: output passed {} MiB and was cut; open it with gh directly",
+                        label,
+                        kMaxOut >> 20));
     }
     co_return GhOutput{
         .exit_code = r->exit_code, .out = std::move(r->out), .err = std::move(r->err)};

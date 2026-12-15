@@ -81,6 +81,16 @@ void OutputCapture::finish() {
     flush_spill();
 }
 
+void OutputCapture::start_spill() {
+    if (spill_ || binary_) {
+        return; // already logging (everything is in it), or binary (nothing to log)
+    }
+    // Opening the log writes every line held so far; a failure is kept in spill_error_ and
+    // reported by render().
+    overflow_to_disk();
+    flush_spill();
+}
+
 void OutputCapture::sanitize(std::string_view raw) {
     for (const char ch : raw) {
         const auto c = static_cast<unsigned char>(ch);
@@ -116,6 +126,11 @@ void OutputCapture::sanitize(std::string_view raw) {
             continue;
         }
         if (c == '\r') {
+            // A finished redraw (a progress bar): a changed one is progress to the silence
+            // detector, the same one again is not.
+            if (!pending_cr_ && !line_.empty() && novel(line_)) {
+                saw_novel_ = true;
+            }
             pending_cr_ = true;
             continue;
         }

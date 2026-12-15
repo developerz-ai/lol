@@ -14,6 +14,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/posix/stream_descriptor.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/process/v2/default_launcher.hpp>
@@ -517,10 +518,10 @@ asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
     }
 }
 
-} // namespace
-
+// The body of run_command, on one strand: its readers, deadline and cleanup never run in parallel,
+// on a multithreaded executor too.
 asio::awaitable<std::expected<CommandOutput, std::string>>
-run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline) {
+run_on_strand(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline) {
     spec.separate_stderr = true;
     auto ex = co_await asio::this_coro::executor;
     auto spawned = Child::spawn(ex, spec);
@@ -548,7 +549,10 @@ run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadl
         return std::format(
             "{}: killed after {} ms (deadline)", spec.argv.front(), deadline.count());
     };
-    if (guard.child->killed_by_us()) {
+    // The deadline also closes the pipes when the child already exited but something outside its
+    // group still holds stdout: the output is cut then, whatever the exit code says.
+    if (guard.child->killed_by_us() ||
+        std::chrono::steady_clock::now() >= guard.deadline->expiry()) {
         co_return std::unexpected(timed_out());
     }
     result.exit_code = co_await guard.child->wait();
@@ -564,6 +568,16 @@ run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadl
     const std::string_view text = err->text;
     result.err = std::string(text.substr(text.size() - std::min(text.size(), kErrTail)));
     co_return result;
+}
+
+} // namespace
+
+asio::awaitable<std::expected<CommandOutput, std::string>>
+run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline) {
+    auto ex = co_await asio::this_coro::executor;
+    co_return co_await asio::co_spawn(asio::make_strand(ex),
+                                      run_on_strand(std::move(spec), max_out, deadline),
+                                      asio::use_awaitable);
 }
 
 namespace {

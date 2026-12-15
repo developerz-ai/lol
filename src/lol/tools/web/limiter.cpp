@@ -7,6 +7,7 @@
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
+#include <tuple>
 
 namespace lol::tools::web {
 
@@ -25,7 +26,14 @@ asio::awaitable<void> Semaphore::acquire() {
         waiters_.push_back(waiter);
     }
     // Completes when release() sends the wake, or with an error when this coroutine is cancelled.
-    const auto [ec] = co_await waiter->wake->async_receive(asio::as_tuple(asio::use_awaitable));
+    // A cancellation already pending throws at the co_await itself: caught, so the waiter is
+    // still taken out of the queue (or its granted slot given back) below.
+    boost::system::error_code ec;
+    try {
+        std::tie(ec) = co_await waiter->wake->async_receive(asio::as_tuple(asio::use_awaitable));
+    } catch (const boost::system::system_error& e) {
+        ec = e.code();
+    }
     bool granted = false;
     {
         const std::scoped_lock lock(mutex_);

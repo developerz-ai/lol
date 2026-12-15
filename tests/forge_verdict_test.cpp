@@ -250,3 +250,14 @@ TEST_CASE("facts and render from a recorded status response", "[tools][forge][ve
     CHECK(text.find("unresolved threads: 1") != std::string::npos);
     CHECK(text.find("https://github.com/acme/widget/pull/12") != std::string::npos);
 }
+
+TEST_CASE("a STALE check run never passed: it blocks green, SKIPPED does not",
+          "[tools][forge][verdict]") {
+    const auto run = [](const char* conclusion) {
+        return check_from_json(boost::json::parse(std::string(R"({"__typename":"CheckRun",)") +
+                                                  R"("name":"ci","status":"COMPLETED",)" +
+                                                  R"("conclusion":")" + conclusion + R"("})"));
+    };
+    CHECK(run("STALE").state == CheckState::failure);
+    CHECK(run("SKIPPED").state == CheckState::skipped);
+}

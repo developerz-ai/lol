@@ -48,6 +48,9 @@ TEST_CASE("mcp jsonrpc: a message without jsonrpc 2.0 or with a non-integer erro
     CHECK_FALSE(
         classify(json::parse(R"({"jsonrpc":"2.0","id":4,"error":{"code":1.5,"message":"x"}})")));
     CHECK_FALSE(classify(json::parse(R"({"jsonrpc":"2.0","id":4,"error":{"message":"x"}})")));
+    // both result and error: malformed, never a success that hides the error
+    CHECK_FALSE(classify(
+        json::parse(R"({"jsonrpc":"2.0","id":5,"result":{},"error":{"code":-1,"message":"x"}})")));
 }
 
 TEST_CASE("mcp jsonrpc: classify tells responses, errors, notifications and requests apart",

@@ -116,15 +116,32 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
         }
         // The matcher skips past each exact hit, so `ana` in `banana` reports one span; a second
         // occurrence overlapping it still makes `old` ambiguous.
-        if (match->spans.size() == 1 && !s.all && match->rung == edit::Rung::exact) {
+        // The same holds on a looser rung: search again just past the first hit, at any rung no
+        // looser than the one that matched.
+        if (match->spans.size() == 1 && !s.all) {
             const auto first = match->spans.front().begin;
-            if (const auto again = text.find(old, first + 1); again != std::string_view::npos) {
+            std::optional<std::size_t> again;
+            if (match->rung == edit::Rung::exact) {
+                if (const auto at = text.find(old, first + 1); at != std::string_view::npos) {
+                    again = at;
+                }
+            } else {
+                // whole-line rungs match from a line start: the next one after the first hit
+                const auto nl = text.find('\n', first);
+                const auto from = match->rung == edit::Rung::typographic ? first + 1
+                                  : nl == std::string_view::npos         ? text.size()
+                                                                         : nl + 1;
+                if (auto m = edit::find(text.substr(from), old); m && m->rung <= match->rung) {
+                    again = from + m->spans.front().begin;
+                }
+            }
+            if (again) {
                 return std::unexpected(std::format(
                     "edit {}: old matches overlapping places (lines {}, {}); add surrounding "
                     "lines to make it unique",
                     n,
                     edit::line_of(text, first),
-                    edit::line_of(text, again)));
+                    edit::line_of(text, *again)));
             }
         }
         if (never_read && (match->rung != edit::Rung::exact || match->spans.size() > 1)) {
@@ -210,10 +227,11 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
     }
 
     const bool crlf = norm.conventions().crlf;
+    // Exact: the raw bytes each span removes and the bytes its encoded replacement adds.
     std::size_t projected = raw->size();
     for (const auto& p : *planned) {
-        projected += p.replacement->size() * (crlf ? 2 : 1);
-        projected -= std::min(projected, p.span.end - p.span.begin);
+        projected -= norm.raw_offset(p.span.end) - norm.raw_offset(p.span.begin);
+        projected += edit::with_endings(*p.replacement, crlf).size();
     }
     if (projected > kMaxEditableBytes) {
         co_return fail(std::format("{}: the edit would make the file about {} bytes; edit refuses "

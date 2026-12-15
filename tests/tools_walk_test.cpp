@@ -244,3 +244,11 @@ TEST_CASE("display_path is cwd-relative inside the cwd, absolute outside", "[too
     CHECK(display_path("/r/src/a.cpp", "/r") == "src/a.cpp");
     CHECK(display_path("/other/a.cpp", "/r") == "/other/a.cpp");
 }
+
+TEST_CASE("wildmatch: POSIX named classes inside a bracket expression", "[tools][walk]") {
+    CHECK(wildmatch("[[:digit:]]-local.txt", "1-local.txt"));
+    CHECK_FALSE(wildmatch("[[:digit:]]-local.txt", "a-local.txt"));
+    CHECK(wildmatch("[[:alpha:]_]x", "_x"));
+    CHECK(wildmatch("[![:space:]]", "a"));
+    CHECK_FALSE(wildmatch("[![:space:]]", " "));
+}

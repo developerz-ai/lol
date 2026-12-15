@@ -368,7 +368,29 @@ TEST_CASE("a commit after a `cd` to a missing directory is refused, not run wher
     CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
 }
 
-TEST_CASE("`git commit -a` scans the working tree it commits, not a superseded index",
+TEST_CASE("`git commit --include` with a credential staged in another file is refused",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo safe > a.txt && echo b > b.txt && git add ."))
+            .is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
+    // the key is staged in a.txt, then gone from its working copy; b.txt is the named path
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd(std::string("echo 'K=sk-or-v1-") +
+                             "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > a.txt && git add a.txt && "
+                             "echo safe > a.txt && echo b2 > b.txt"))
+                      .is_error);
+    const auto r = h.call(bash_tool(), cmd("git " + id + " commit -q --include b.txt -m x"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("a.txt") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git show HEAD:a.txt")).content.find("sk-or") ==
+          std::string::npos); // nothing was committed
+}
+
+TEST_CASE("`git commit -a` refuses a credential still in the index; re-staging the fix clears it",
           "[tools][bash]") {
     lol::test::ToolHarness h;
     const std::string id = "-c user.name=t -c user.email=t@example.com";
@@ -380,6 +402,9 @@ TEST_CASE("`git commit -a` scans the working tree it commits, not a superseded i
                              "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > c.txt && git add c.txt && "
                              "echo fixed > c.txt"))
                       .is_error);
+    // the index and the working tree are both scanned: the staged key counts
+    CHECK(h.call(bash_tool(), cmd("git " + id + " commit -qam fix")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git add c.txt")).is_error);
     const auto r = h.call(bash_tool(), cmd("git " + id + " commit -qam fix"));
     INFO(r.content);
     CHECK_FALSE(r.is_error);

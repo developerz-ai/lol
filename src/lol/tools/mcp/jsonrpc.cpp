@@ -94,6 +94,10 @@ std::optional<Incoming> classify(const json::value& v) {
     }
     in.kind = Incoming::Kind::response;
     in.id = *id;
+    // Exactly one of result and error (JSON-RPC 2.0 § 5): both is malformed, never a success.
+    if (o.contains("result") && o.contains("error")) {
+        return std::nullopt;
+    }
     if (const auto* r = o.if_contains("result")) {
         in.result = *r;
         return in;

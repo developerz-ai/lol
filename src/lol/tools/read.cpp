@@ -172,10 +172,15 @@ std::string numbered(std::string_view text, std::int64_t offset, std::int64_t li
                 content.remove_suffix(1);
             }
             if (content.size() > kMaxLineChars) {
+                // Back to a character boundary: never half a UTF-8 sequence in the output.
+                auto cut = kMaxLineChars;
+                while (cut > 0 && (static_cast<unsigned char>(content[cut]) & 0xC0U) == 0x80U) {
+                    --cut;
+                }
                 out += std::format("{}: {} … [line cut at {} of {} chars]\n",
                                    line,
-                                   content.substr(0, kMaxLineChars),
-                                   kMaxLineChars,
+                                   content.substr(0, cut),
+                                   cut,
                                    content.size());
             } else {
                 out += std::format("{}: {}\n", line, content);

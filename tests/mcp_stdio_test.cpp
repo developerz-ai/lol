@@ -12,6 +12,8 @@
 
 #include <charconv>
 #include <csignal>
+#include <expected>
+#include <optional>
 #include <sstream>
 
 using namespace lol::tools::mcp;
@@ -253,4 +255,83 @@ TEST_CASE("mcp stdio: a server that dies is reported with its stderr tail",
     CHECK(s.transport->diagnostics().find("stderr is alive") != std::string::npos);
     run(io, s.transport->close());
     CHECK(lol::tools::zombie_children().empty());
+}
+
+TEST_CASE("mcp stdio: after close a new request fails at once, not at its deadline",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake"));
+    REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
+    run(io, s.transport->close());
+    CHECK_FALSE(s.transport->alive());
+    const auto t0 = Clock::now();
+    const auto r = run(io, s.transport->request("tools/list", nullptr, Clock::now() + 10s));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().kind == RpcError::Kind::transport);
+    CHECK(Clock::now() - t0 < 1s);
+}
+
+TEST_CASE("mcp stdio: a configured credential printed on stderr is redacted in diagnostics",
+          "[tools][mcp]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io,
+                   fake_stdio("fake",
+                              {{"SERVICE_TOKEN", "svc-s3cr3t-5150"},
+                               {"FAKE_MCP_STDERR_ENV", "SERVICE_TOKEN"}}));
+    const auto hs = run(io, s.client->handshake(Clock::now() + 10s));
+    REQUIRE_FALSE(hs);
+    REQUIRE(lol::test::run_until(
+        io, [&s] { return s.transport->diagnostics().find("bad key") != std::string::npos; }));
+    const auto said = s.transport->diagnostics() + describe(hs.error());
+    CHECK(said.find("svc-s3cr3t-5150") == std::string::npos);
+    CHECK(said.find("[redacted]") != std::string::npos);
+    run(io, s.transport->close());
+}
+
+TEST_CASE("mcp stdio: cancelling a call whose write is blocked still kills the server",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake"));
+    REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
+    const auto who = run(io, s.client->call("whoami", {}, Clock::now() + 10s));
+    REQUIRE(who);
+    std::istringstream ids(text_of(*who));
+    pid_t pid = 0;
+    pid_t pgid = 0;
+    ids >> pid >> pgid;
+    REQUIRE(pgid > 0);
+    // The server stops reading stdin; an 8 MiB argument then fills the pipe and blocks the write.
+    boost::asio::co_spawn(io,
+                          s.client->call("stall", {}, Clock::now() + 30s),
+                          [](const std::exception_ptr&, std::expected<json::value, RpcError>) {});
+    boost::asio::cancellation_signal cancel;
+    std::optional<std::expected<json::value, RpcError>> out;
+    boost::asio::co_spawn(
+        io,
+        s.client->call(
+            "echo", json::object{{"text", std::string(8UZ << 20, 'x')}}, Clock::now() + 30s),
+        boost::asio::bind_cancellation_slot(
+            cancel.slot(), [&out](std::exception_ptr e, std::expected<json::value, RpcError> r) {
+                REQUIRE_FALSE(e);
+                out = std::move(r);
+            }));
+    io.restart();
+    io.run_for(300ms);
+    cancel.emit(boost::asio::cancellation_type::terminal);
+    REQUIRE(lol::test::run_until(io, [&out] { return out.has_value(); }));
+    const auto got = lol::test::must(std::move(out));
+    REQUIRE_FALSE(got);
+    CHECK(got.error().kind == RpcError::Kind::cancelled);
+    CHECK_FALSE(s.transport->alive());
+    CHECK(lol::test::run_until(io, [pgid] { return gone(pgid); }, 5s));
+    run(io, s.transport->close());
 }

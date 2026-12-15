@@ -9,6 +9,7 @@ FAKE_MCP_BAD_TOOL   "1": also list a tool with a non-object inputSchema (dropped
 FAKE_MCP_CYCLE      "1": always answer tools/list with the same nextCursor (pagination cycle)
 FAKE_MCP_IGNORE_EOF "1": keep running after stdin closes (forces the kill ladder)
 FAKE_MCP_NOTES      a path: every notification received is appended to it, one JSON line each
+FAKE_MCP_STDERR_ENV a variable name: print its value to stderr and exit 1 before answering anything
 """
 import json
 import os
@@ -97,6 +98,9 @@ def call(name, args):
     if name == "spawn_child":
         children.append(subprocess.Popen(["sleep", "300"]))
         return {"content": [{"type": "text", "text": str(children[-1].pid)}]}
+    if name == "stall":
+        time.sleep(300)  # stops reading stdin: lol's writes to it block
+        return {"content": [{"type": "text", "text": "woke"}]}
     if name == "whoami":
         return {"content": [{"type": "text", "text": "%d %d" % (os.getpid(), os.getpgid(0))}]}
     return None
@@ -106,6 +110,10 @@ def main():
     print("fake-mcp: starting (a banner on stdout, as real servers do)", flush=True)
     sys.stderr.write("fake-mcp: stderr is alive\n")
     sys.stderr.flush()
+    if os.environ.get("FAKE_MCP_STDERR_ENV"):
+        sys.stderr.write("fake-mcp: bad key %s\n" % os.environ[os.environ["FAKE_MCP_STDERR_ENV"]])
+        sys.stderr.flush()
+        sys.exit(1)
     for line in sys.stdin:
         line = line.strip()
         if not line or silent:

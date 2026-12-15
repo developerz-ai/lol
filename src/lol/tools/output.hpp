@@ -41,6 +41,9 @@ public:
     bool feed(std::string_view raw);
     // Flushes the partial last line (call once the child's output ended).
     void finish();
+    // Opens the log now and writes every line held so far: a job moved to the background
+    // announces its log path, which must then exist and hold the whole output.
+    void start_spill();
 
     // Model-visible text: everything when it fits, else head + "… N lines elided; full output:
     // <path>" + tail.
