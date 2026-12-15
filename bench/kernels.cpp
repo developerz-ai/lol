@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -310,6 +311,34 @@ std::expected<std::map<std::string, Budget>, std::string> read_budgets(const std
     return out;
 }
 
+// Appends `text` to the file at `path`. False, with the reason on stderr, unless every byte was
+// written and the file closed cleanly: a full disk shows up at the write or only at the close.
+bool append(const std::string& path, std::string_view text) {
+    const auto fail = [&](int err) {
+        std::println(stderr,
+                     "lol_bench_kernels: cannot write the summary to {}: {}",
+                     path,
+                     std::strerror(err));
+        return false;
+    };
+
+    struct Close {
+        void operator()(std::FILE* f) const noexcept { (void)std::fclose(f); } // error path only
+    };
+
+    std::unique_ptr<std::FILE, Close> file(std::fopen(path.c_str(), "ae"));
+    if (!file) {
+        return fail(errno);
+    }
+    if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size()) {
+        return fail(errno); // the destructor still closes it
+    }
+    if (std::fclose(file.release()) != 0) {
+        return fail(errno);
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -435,14 +464,8 @@ int main(int argc, char** argv) {
         }
         table += std::format("| {} | {:.2f}x | {:.2f}x | {} |\n", name, got, min, verdict);
     }
-    if (!summary.empty()) {
-        if (std::FILE* out = std::fopen(summary.c_str(), "ae"); out != nullptr) {
-            std::fputs(table.c_str(), out);
-            std::fclose(out);
-        } else {
-            std::println(stderr, "lol_bench_kernels: cannot append to {}", summary);
-            return 1;
-        }
+    if (!summary.empty() && !append(summary, table)) {
+        return 1;
     }
     std::println(stderr, "lol_bench_kernels: {} failure(s), {} warning(s)", failures, warnings);
     return failures == 0 ? 0 : 1;

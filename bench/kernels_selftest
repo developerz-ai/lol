@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Proves lol_bench_kernels' --summary: the verdict table is appended to the file, and a failed
+# append (a full disk, at the write or only at the close) exits 1 with the reason, never a silent
+# pass. Run by ctest (bench_kernels_summary); fast: 1 MiB inputs, one round, a floor nothing misses.
+#
+#   bench/kernels_selftest <lol_bench_kernels> <kernels.json> <scratch dir>
+set -uo pipefail
+bench=${1:?binary} budgets=${2:?kernels.json} scratch=${3:?scratch dir}
+fail() { echo "bench/kernels_selftest: FAIL: $*" >&2; exit 1; }
+# Runs the bench with its summary at $1; prints its stderr, returns its status.
+run() {
+  local status=0
+  "$bench" --check "$budgets" --floor 0.001 --mib 1 --rounds 1 --summary "$1" \
+    >/dev/null 2>"$scratch/stderr" || status=$?
+  cat "$scratch/stderr"
+  return "$status"
+}
+
+mkdir -p "$scratch"
+trap 'rm -rf "$scratch"' EXIT
+summary=$scratch/summary.md
+rm -f "$summary"
+out=$(run "$summary") || fail "a writable summary failed: $out"
+grep -q '^| case | speedup | budget | verdict |$' "$summary" || fail "no verdict table in $summary"
+rm -f "$summary"
+
+if [[ -w /dev/full ]]; then
+  out=$(run /dev/full); status=$?
+  [[ $status -eq 1 ]] || fail "a full disk exited $status, want 1"
+  [[ $out == *"cannot write the summary to /dev/full"* ]] || fail "no reason given: $out"
+fi
+out=$(run "$scratch/missing-dir/summary.md"); status=$?
+[[ $status -eq 1 ]] || fail "an unopenable summary exited $status, want 1"
+[[ $out == *"cannot write the summary to"* ]] || fail "no reason given: $out"
+echo "bench/kernels_selftest: ok"
