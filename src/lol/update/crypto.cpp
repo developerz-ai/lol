@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <span>
 
 namespace lol::update {
 
@@ -36,9 +37,9 @@ std::expected<std::string, Error> sha256_hex(std::string_view data) {
     static constexpr std::string_view kHex = "0123456789abcdef";
     std::string out;
     out.reserve(std::size_t{size} * 2U);
-    for (unsigned int i = 0; i < size; ++i) {
-        out += kHex[digest[i] >> 4U];
-        out += kHex[digest[i] & 0xfU];
+    for (const unsigned char byte : std::span{digest}.first(size)) {
+        out += kHex[byte >> 4U];
+        out += kHex[byte & 0xfU];
     }
     return out;
 }

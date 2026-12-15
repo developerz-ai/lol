@@ -53,21 +53,23 @@ TEST_CASE("semver parses tags and build metadata", "[update]") {
 
 TEST_CASE("semver precedence follows semver 2.0.0", "[update]") {
     // The spec's own example chain.
-    constexpr std::array<std::string_view, 11> chain{"1.0.0-alpha",
-                                                     "1.0.0-alpha.1",
-                                                     "1.0.0-alpha.beta",
-                                                     "1.0.0-beta",
-                                                     "1.0.0-beta.2",
-                                                     "1.0.0-beta.11",
-                                                     "1.0.0-rc.1",
-                                                     "1.0.0",
-                                                     "1.0.1",
-                                                     "1.1.0",
-                                                     "2.0.0"};
-    for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
-        INFO(chain[i] << " < " << chain[i + 1]);
-        CHECK(less(chain[i], chain[i + 1]));
-        CHECK(!less(chain[i + 1], chain[i]));
+    constexpr std::array<std::string_view, 11> kChain{"1.0.0-alpha",
+                                                      "1.0.0-alpha.1",
+                                                      "1.0.0-alpha.beta",
+                                                      "1.0.0-beta",
+                                                      "1.0.0-beta.2",
+                                                      "1.0.0-beta.11",
+                                                      "1.0.0-rc.1",
+                                                      "1.0.0",
+                                                      "1.0.1",
+                                                      "1.1.0",
+                                                      "2.0.0"};
+    for (std::size_t i = 0; i + 1 < kChain.size(); ++i) {
+        const auto lower = kChain.at(i);
+        const auto upper = kChain.at(i + 1);
+        INFO(lower << " < " << upper);
+        CHECK(less(lower, upper));
+        CHECK(!less(upper, lower));
     }
     CHECK(std::is_eq(compare(must_parse("v1.2.3"), must_parse("1.2.3+build"))));
     CHECK(less("0.1.0-dev", "0.1.0"));

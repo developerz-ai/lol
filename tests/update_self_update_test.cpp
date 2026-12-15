@@ -105,7 +105,7 @@ TEST_CASE("update refuses a corrupt download that matches its checksum", "[updat
     release.publish(http, f.signer, [&](auto& assets) {
         const auto bad = test::gzip(release.binary, crc32(release.binary) ^ 1U);
         assets[asset] = bad;
-        std::string sums = std::format("{}  {}\n", FakeRelease::sha256(bad), asset);
+        const std::string sums = std::format("{}  {}\n", FakeRelease::sha256(bad), asset);
         assets["SHA256SUMS"] = sums;
         assets["SHA256SUMS.sig"] = f.signer.sign(sums);
     });

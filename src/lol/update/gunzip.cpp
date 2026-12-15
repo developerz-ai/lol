@@ -70,7 +70,7 @@ constexpr std::array<std::uint32_t, 256> kCrcTable = [] {
         for (int k = 0; k < 8; ++k) {
             c = (c & 1U) != 0 ? 0xedb88320U ^ (c >> 1U) : c >> 1U;
         }
-        table[n] = c;
+        table.at(n) = c;
     }
     return table;
 }();
@@ -80,7 +80,7 @@ constexpr std::array<std::uint32_t, 256> kCrcTable = [] {
 std::uint32_t crc32(std::string_view data) {
     std::uint32_t c = 0xffffffffU;
     for (const char ch : data) {
-        c = kCrcTable[(c ^ static_cast<unsigned char>(ch)) & 0xffU] ^ (c >> 8U);
+        c = kCrcTable.at((c ^ static_cast<unsigned char>(ch)) & 0xffU) ^ (c >> 8U);
     }
     return c ^ 0xffffffffU;
 }

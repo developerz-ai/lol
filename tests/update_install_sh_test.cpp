@@ -73,6 +73,7 @@ int spawn(std::vector<std::string> argv,
     }
     const auto pointers = [](std::vector<std::string>& strings) {
         std::vector<char*> out;
+        out.reserve(strings.size() + 1);
         for (auto& s : strings) {
             out.push_back(s.data());
         }
@@ -154,7 +155,7 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
     if (!have("curl") || !have("openssl")) {
         SKIP("needs curl and openssl");
     }
-    Fixture f;
+    const Fixture f;
     SECTION("sums edited after signing") {
         test::write_file(
             f.assets / "SHA256SUMS", test::read_file(f.assets / "SHA256SUMS") + "\n", 0644);
@@ -186,7 +187,7 @@ TEST_CASE("install.sh installs a signed release and puts it on PATH once", "[upd
     if (!have("curl") || !have("openssl")) {
         SKIP("needs curl and openssl");
     }
-    Fixture f;
+    const Fixture f;
     REQUIRE(f.run() == 0);
     INFO(f.output());
     CHECK(f.output().find("signature ok") != std::string::npos);

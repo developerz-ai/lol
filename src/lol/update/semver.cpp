@@ -91,7 +91,7 @@ std::optional<SemVer> parse_semver(std::string_view text) {
         if (!number) {
             return std::nullopt;
         }
-        *fields[n++] = *number;
+        *fields.at(n++) = *number;
     }
     if (n != 3) {
         return std::nullopt;

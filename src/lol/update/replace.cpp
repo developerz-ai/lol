@@ -179,14 +179,14 @@ std::optional<std::string_view> package_manager_of(const fs::path& exe) {
     };
 
     static constexpr std::array kPrefixes = {
-        Prefix{"/nix/store/", "nix"},
-        Prefix{"/snap/", "snap"},
-        Prefix{"/opt/homebrew/", "Homebrew"},
-        Prefix{"/usr/local/Cellar/", "Homebrew"},
-        Prefix{"/usr/bin/", "your distro's package manager"},
-        Prefix{"/usr/sbin/", "your distro's package manager"},
-        Prefix{"/bin/", "your distro's package manager"},
-        Prefix{"/sbin/", "your distro's package manager"},
+        Prefix{.path = "/nix/store/", .manager = "nix"},
+        Prefix{.path = "/snap/", .manager = "snap"},
+        Prefix{.path = "/opt/homebrew/", .manager = "Homebrew"},
+        Prefix{.path = "/usr/local/Cellar/", .manager = "Homebrew"},
+        Prefix{.path = "/usr/bin/", .manager = "your distro's package manager"},
+        Prefix{.path = "/usr/sbin/", .manager = "your distro's package manager"},
+        Prefix{.path = "/bin/", .manager = "your distro's package manager"},
+        Prefix{.path = "/sbin/", .manager = "your distro's package manager"},
     };
     const std::string text = exe.string();
     for (const auto& prefix : kPrefixes) {
