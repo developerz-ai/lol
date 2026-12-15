@@ -12,7 +12,6 @@
 #include "support/agent_fakes.hpp"
 #include <sys/stat.h>
 
-#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
@@ -821,14 +820,16 @@ asio::awaitable<CallOutcome> cancel_while_queued(std::shared_ptr<Hive> hive,
     auto tool = hive->task_tool();
     // Whether the cancelled call returns its report or throws operation_aborted, the queued
     // agent must not have run.
-    auto [thrown, out] = co_await asio::co_spawn(
-        ex,
-        tool.run(call("b", "task", {{"prompt", "second"}}), CallContext{"main", {}}),
-        asio::bind_cancellation_slot(esc.slot(), asio::as_tuple(asio::use_awaitable)));
-    hive->cancel_all(); // let the first one end, so shutdown returns
-    if (thrown) {
+    CallOutcome out;
+    try {
+        out = co_await asio::co_spawn(
+            ex,
+            tool.run(call("b", "task", {{"prompt", "second"}}), CallContext{"main", {}}),
+            asio::bind_cancellation_slot(esc.slot(), asio::use_awaitable));
+    } catch (const boost::system::system_error&) {
         out.result = lol::provider::ToolResult{"b", "cancelled before it started", true};
     }
+    hive->cancel_all(); // let the first one end, so shutdown returns
     co_return out;
 }
 

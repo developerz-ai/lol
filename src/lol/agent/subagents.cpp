@@ -123,9 +123,9 @@ std::uint64_t entry_hash(const fs::path& path) {
         if (!in) {
             return fnv1a("unreadable");
         }
-        std::array<char, 64 * 1024> buf{};
+        std::array<char, std::size_t{64} * 1024> buf{};
         auto h = fnv1a("file:");
-        while (in.read(buf.data(), buf.size()) || in.gcount() > 0) {
+        while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) || in.gcount() > 0) {
             h = fnv1a(std::string_view(buf.data(), static_cast<std::size_t>(in.gcount())), h);
         }
         return in.bad() ? fnv1a("unreadable") : h;
