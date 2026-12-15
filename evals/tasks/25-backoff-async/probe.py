@@ -82,20 +82,32 @@ def non_blocking():
     #   the whole wait lets the spinner turn at least once before the retry resumes;
     # - time.sleep is replaced by a recorder: a wait that sleeps the thread is blocking even if
     #   it yields afterwards.
+    import threading
     import time
 
     thread_sleeps = []
     real_time_sleep = time.sleep
     turns = [0]
     at_failure, at_retry, calls = [], [], []
+    failed_at, retried_at = [], []  # loop.time(): the wait must last the configured interval
+
+    def recording_sleep(seconds):
+        # Only the event loop's thread is watched: a worker thread (run_in_executor) may sleep.
+        if threading.current_thread() is threading.main_thread():
+            thread_sleeps.append(seconds)
+        else:
+            real_time_sleep(seconds)
 
     @backoff.on_exception(backoff.constant, ValueError, max_tries=3, jitter=None, interval=0.3)
     async def flaky():
+        now = asyncio.get_event_loop().time()
         if calls:
             at_retry.append(turns[0])
+            retried_at.append(now)
         calls.append(1)
         if len(calls) < 3:
             at_failure.append(turns[0])
+            failed_at.append(now)
             raise ValueError("again")
         return "ok"
 
@@ -112,7 +124,7 @@ def non_blocking():
         finally:
             spinner.cancel()
 
-    time.sleep = thread_sleeps.append
+    time.sleep = recording_sleep
     try:
         result = asyncio.run(main())
     finally:
@@ -123,6 +135,9 @@ def non_blocking():
           f"a backoff wait slept the thread (time.sleep{thread_sleeps}) and blocked the event loop")
     for n, (before, after) in enumerate(zip(at_failure, at_retry), 1):
         check(after > before, f"backoff wait {n} blocked the event loop: no other coroutine ran during it")
+    for n, (start, end) in enumerate(zip(failed_at, retried_at), 1):
+        # A lower bound only (waiting longer is fine), with slack for clock granularity.
+        check(end - start >= 0.25, f"backoff wait {n} lasted {end - start:.3f} s, not the 0.3 s interval")
 
 
 if __name__ == "__main__":
