@@ -431,7 +431,9 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
     if (r.content.size() > cap) {
         const auto size = r.content.size();
         const auto shape = outline(r.content);
-        const auto preview = r.content.substr(0, char_start(r.content, kPreview));
+        // The preview leaves most of the cap to the handle line and the paging hint.
+        const auto preview =
+            r.content.substr(0, char_start(r.content, std::min(kPreview, cap / 4)));
         const auto handle = g->manager.keep(std::move(r.content));
         r.content = std::format("result kept as {} ({} bytes): {}\npreview:\n{}\n…\npage it: "
                                 "mcp_fetch_result {{handle: \"{}\"}} with chunk, or path / where / "

@@ -248,8 +248,8 @@ TEST_CASE("mcp manager: a reload never makes a new server wait for old servers t
     put(h.dir, ".mcp.json", mcp_json(stdio_entry("c")));
     const auto t0 = std::chrono::steady_clock::now();
     REQUIRE(m.reload_if_changed(watch, env));
-    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "c: 8 tools"); }));
-    // Serial closes would hold c back for both exit windows (3 s+); it waits for neither.
+    // c dials on its first use, which must not queue behind a's and b's exit windows (3 s+).
+    CHECK(lol::test::run(h.io, m.call("c", "echo", json::object{{"text", "hi"}})));
     CHECK(std::chrono::steady_clock::now() - t0 < 1400ms);
     lol::test::run(h.io, m.shutdown());
 }

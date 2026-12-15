@@ -498,7 +498,7 @@ TEST_CASE("mcp manager: an image over the result cap is omitted and said so", "[
     lol::test::run(h.io, m.shutdown());
 }
 
-TEST_CASE("mcp manager: text, image and notices share one result budget", "[tools][mcp]") {
+TEST_CASE("mcp_call: text, image and notices share one result budget", "[tools][mcp]") {
     const auto run_with = [](json::array content) {
         lol::test::ToolHarness h;
         FakeHttp http;
@@ -514,11 +514,7 @@ TEST_CASE("mcp manager: text, image and notices share one result budget", "[tool
         Manager m(h.io.get_executor(), o, nullptr, &http);
         m.start({http_config()});
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-        lol::tools::Registry reg;
-        m.sync(reg);
-        const auto* tool = reg.find("mcp__remote__shot");
-        REQUIRE(tool != nullptr);
-        auto r = h.call(*tool, json::object{});
+        auto r = h.call(call_tool(m), json::object{{"server", "remote"}, {"tool", "shot"}});
         lol::test::run(h.io, m.shutdown());
         return r;
     };
@@ -534,7 +530,7 @@ TEST_CASE("mcp manager: text, image and notices share one result budget", "[tool
     SECTION("a long text with its spill notice stays within the cap") {
         const auto r = run_with(
             json::array{json::object{{"type", "text"}, {"text", std::string(50'000, 'x')}}});
-        CHECK(r.content.find("full result:") != std::string::npos);
+        CHECK(r.content.find("result kept as") != std::string::npos);
         CHECK(r.content.size() <= 1024);
     }
 }
