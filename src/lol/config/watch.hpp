@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lol::config {
@@ -41,6 +42,33 @@ private:
     Clock::time_point first_;
     Clock::time_point last_;
 };
+
+// Collects a burst until it settles (see Debounce), starting at its first event. `ready(timeout)`
+// waits up to `timeout` for another event (std::expected<bool, Error>), `collect()` reads what is
+// pending (std::expected<void, Error>), `now()` is the clock. FileWatcher::wait runs it on inotify
+// and steady_clock; tests run it on scripted events and a fake clock.
+template <class Ready, class Collect, class Now>
+[[nodiscard]] std::expected<void, Error>
+settle(std::chrono::milliseconds quiet, Ready ready, Collect collect, Now now) {
+    Debounce burst{quiet, now()};
+    while (true) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(burst.report_at() - now());
+        if (left <= std::chrono::milliseconds{0}) {
+            return {};
+        }
+        auto got = ready(left);
+        if (!got) {
+            return std::unexpected(std::move(got.error()));
+        }
+        if (!*got) {
+            return {}; // quiet until the report time
+        }
+        if (auto read = collect(); !read) {
+            return std::unexpected(std::move(read.error()));
+        }
+        burst.event(now());
+    }
+}
 
 // Watches files (config.toml, .mcp.json, ~/.lol/mcp.json) for edits, debounced: a burst of writes
 // (an editor's save, `lol init`) is reported once. Linux inotify on the parent directory, so

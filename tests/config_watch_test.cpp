@@ -5,10 +5,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <vector>
 
 using namespace std::chrono_literals;
 using lol::config::Debounce;
@@ -101,6 +104,64 @@ TEST_CASE("watch: events inside the quiet period fold into one report", "[config
     CHECK(burst.report_at() == t0 + 129ms);
     burst.event(t0 + 10ms); // late delivery of an older event never pulls it earlier
     CHECK(burst.report_at() == t0 + 129ms);
+}
+
+namespace {
+
+// Scripted events on a fake clock, for settle(): ready() jumps the clock to the next event when
+// it falls inside the timeout, else to the timeout; collect() takes every event due.
+struct Script {
+    std::vector<Debounce::Clock::time_point> events; // ascending
+    Debounce::Clock::time_point now{};
+    int collects = 0;
+
+    std::expected<void, lol::config::Error> run(std::chrono::milliseconds quiet) {
+        return lol::config::settle(
+            quiet,
+            [this](std::chrono::milliseconds timeout) -> std::expected<bool, lol::config::Error> {
+                if (!events.empty() && events.front() <= now + timeout) {
+                    now = std::max(now, events.front());
+                    return true;
+                }
+                now += timeout;
+                return false;
+            },
+            [this]() -> std::expected<void, lol::config::Error> {
+                ++collects;
+                std::erase_if(events, [&](auto at) { return at <= now; });
+                return {};
+            },
+            [this] { return now; });
+    }
+};
+
+} // namespace
+
+TEST_CASE("watch: a write inside the quiet period moves the report", "[config][watch]") {
+    const Debounce::Clock::time_point t0{};
+    Script script{.events = {t0 + 40ms}, .now = t0, .collects = 0};
+    REQUIRE(script.run(50ms).has_value());
+    CHECK(script.collects == 1);
+    CHECK(script.now == t0 + 90ms); // a full quiet period after the second write
+}
+
+TEST_CASE("watch: a write after the quiet period is left for the next report", "[config][watch]") {
+    const Debounce::Clock::time_point t0{};
+    Script script{.events = {t0 + 60ms}, .now = t0, .collects = 0};
+    REQUIRE(script.run(50ms).has_value());
+    CHECK(script.collects == 0);
+    CHECK(script.now == t0 + 50ms);
+    CHECK(script.events.size() == 1);
+}
+
+TEST_CASE("watch: settle reports a never-quiet file after 20 periods", "[config][watch]") {
+    const Debounce::Clock::time_point t0{};
+    Script script{.events = {}, .now = t0, .collects = 0};
+    for (auto at = t0 + 10ms; at < t0 + 5s; at += 10ms) {
+        script.events.push_back(at);
+    }
+    REQUIRE(script.run(50ms).has_value());
+    CHECK(script.now == t0 + Debounce::kMaxPeriods * 50ms);
 }
 
 TEST_CASE("watch: a file that never stops changing is reported after 20 periods",
@@ -315,6 +376,51 @@ TEST_CASE("watch: a missing directory before .. in a link target is watched", "[
     const auto edited = watcher->wait(kEvent);
     REQUIRE(edited.has_value());
     CHECK(*edited == std::vector<std::filesystem::path>{deep});
+}
+
+TEST_CASE("watch: a link to a missing directory before .. in a link target is watched",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    write(dir.path() / "real.toml", "[a]\n");
+    std::filesystem::create_directory_symlink(dir.path() / "missing", dir.path() / "alias");
+    const auto config = dir.path() / "config.toml";
+    std::filesystem::create_symlink("alias/../real.toml", config); // alias → missing
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::create_directory(dir.path() / "missing"); // alone makes it readable
+    const auto created = watcher->wait(kEvent);
+    REQUIRE(created.has_value());
+    CHECK(*created == std::vector<std::filesystem::path>{config});
+}
+
+TEST_CASE("watch: a directory on the way to a link target moved away and recreated",
+          "[config][watch]") {
+    const lol::test::TempDir dir;
+    const auto inner = dir.path() / "outer" / "inner";
+    std::filesystem::create_directories(inner);
+    write(inner / "config.toml", "[a]\n");
+    const auto config = dir.path() / "config.toml";
+    std::filesystem::create_symlink(inner / "config.toml", config);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::rename(dir.path() / "outer", dir.path() / "old");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+    std::filesystem::create_directories(inner);
+    write(inner / "config.toml", "[b]\n");
+    REQUIRE(watcher->wait(kEvent).value() == std::vector<std::filesystem::path>{config});
+
+    write(inner / "config.toml", "[c]\n"); // the new tree is watched
+    const auto edited = watcher->wait(kEvent);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{config});
+    write(dir.path() / "old" / "inner" / "config.toml", "[d]\n"); // the moved one is not
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
 }
 
 TEST_CASE("watch: a directory link in the watched path replaced by a real directory",

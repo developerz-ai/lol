@@ -78,6 +78,30 @@ FileWatcher::watch(const fs::path& dir, const std::string& name, const fs::path&
     if (wd < 0) {
         return std::unexpected(io_error(std::format("cannot watch {}", dir.string()), errno));
     }
+    // The path may lead to a new directory now (the old one moved away or replaced): that
+    // subscription no longer belongs to the old one.
+    for (auto it = dirs_.begin(); it != dirs_.end();) {
+        auto& [other_wd, other] = *it;
+        const auto stale = other.names.find(name);
+        if (other_wd == wd || !other.aliases.contains(dir) || stale == other.names.end()) {
+            ++it;
+            continue;
+        }
+        stale->second.erase(report_as);
+        if (stale->second.empty()) {
+            other.names.erase(stale);
+        }
+        if (other.names.empty()) {
+            ::inotify_rm_watch(fd_, other_wd);
+            it = dirs_.erase(it);
+            continue;
+        }
+        other.aliases.erase(dir); // it is no longer reached by this path
+        if (other.path == dir && !other.aliases.empty()) {
+            other.path = *other.aliases.begin();
+        }
+        ++it;
+    }
     auto& entry = dirs_[wd]; // the kernel returns the same wd for the same directory
     if (entry.path.empty()) {
         entry.path = dir; // re-armed by this path if it goes away
@@ -137,6 +161,10 @@ private:
                 if (!followed || blocked_) {
                     return followed;
                 }
+                if (!fs::is_directory(*followed, ec)) {
+                    blocked_ = true; // a link to a missing directory blocks the walk too
+                    return followed;
+                }
                 next = std::move(*followed);
             } else if (i + 1 < parts.size() && !fs::is_directory(next, ec)) {
                 blocked_ = true; // the walk cannot pass a missing directory
@@ -182,6 +210,21 @@ std::vector<fs::path> link_chain(const fs::path& file) {
     std::ranges::for_each(resolver.crossed(), add);
     if (end) {
         add(*end);
+    }
+    // Directories on the way to a hop, below what the file's own directory shares with it: a
+    // watch follows an inode, so `outer` moved away and recreated would leave `outer/inner`
+    // watched at the old one. Watching each entry in its parent reports that, and the refresh
+    // re-binds the hop by path.
+    const auto& home = file.parent_path();
+    const auto shared = [&](const fs::path& dir) {
+        const auto [d, h] = std::ranges::mismatch(dir, home);
+        return d == dir.end(); // `dir` is `home` or one of its ancestors
+    };
+    for (const auto& hop : std::vector<fs::path>{hops}) {
+        for (auto dir = hop.parent_path(); !shared(dir) && dir.has_relative_path();
+             dir = dir.parent_path()) {
+            add(dir);
+        }
     }
     return hops;
 }
@@ -408,26 +451,20 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
         }
     }
     // Keep collecting until the burst settles; every poll waits exactly until its report time.
-    Debounce burst{debounce_, std::chrono::steady_clock::now()};
-    while (true) {
-        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
-            burst.report_at() - std::chrono::steady_clock::now());
-        if (left <= std::chrono::milliseconds{0}) {
-            break;
-        }
-        auto ready = readable(left);
-        if (!ready) {
-            return std::unexpected(std::move(ready.error()));
-        }
-        if (!*ready) {
-            break;
-        }
-        if (auto read = drain(changed); !read) {
-            return std::unexpected(std::move(read.error()));
-        }
-        rearm(changed);
-        refresh_links(changed);
-        burst.event(std::chrono::steady_clock::now());
+    auto settled = settle(
+        debounce_,
+        [this](std::chrono::milliseconds left) { return readable(left); },
+        [&]() -> std::expected<void, Error> {
+            if (auto read = drain(changed); !read) {
+                return read;
+            }
+            rearm(changed);
+            refresh_links(changed);
+            return {};
+        },
+        [] { return std::chrono::steady_clock::now(); });
+    if (!settled) {
+        return std::unexpected(std::move(settled.error()));
     }
     return std::vector<fs::path>{changed.begin(), changed.end()};
 }
