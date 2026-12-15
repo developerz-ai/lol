@@ -1,0 +1,141 @@
+#include "lol/store/schema.hpp"
+
+#include <SQLiteCpp/Database.h>
+
+#include <array>
+
+namespace lol::store::detail {
+
+namespace {
+
+// v1: docs/idea/07-storage.md § lol.db schema, plus usage_daily (retention keeps /usage totals),
+// messages.snapshot_tree (/undo, contracts § 12), messages.complete (a crash leaves a partial
+// streamed message the resume can see), the FIFO heavy_queue and the procs registry
+// (docs/idea/16-systems-tricks.md: pgids recorded so the next start reaps leftovers).
+void v1(SQLite::Database& db) {
+    db.exec(R"sql(
+CREATE TABLE sessions (
+    id            INTEGER PRIMARY KEY,
+    parent_id     INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
+    cwd           TEXT    NOT NULL,
+    repo_root     TEXT    NOT NULL DEFAULT '',
+    branch        TEXT    NOT NULL DEFAULT '',
+    scope         TEXT    NOT NULL,              -- retention key: repo_root, else cwd
+    title         TEXT    NOT NULL DEFAULT '',
+    models_json   TEXT    NOT NULL DEFAULT '[]',
+    model         TEXT    NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    status        TEXT    NOT NULL DEFAULT 'active',
+    message_count INTEGER NOT NULL DEFAULT 0,    -- counter caches, updated in the insert txn
+    tokens_in     INTEGER NOT NULL DEFAULT 0,
+    tokens_out    INTEGER NOT NULL DEFAULT 0,
+    tokens_cached INTEGER NOT NULL DEFAULT 0,
+    tokens_subs   INTEGER NOT NULL DEFAULT 0,    -- every descendant's in + out + cached
+    cost_usd      REAL                           -- own + descendants; NULL = no known price
+);
+CREATE INDEX sessions_by_scope ON sessions(scope, updated_at) WHERE parent_id IS NULL;
+CREATE INDEX sessions_by_parent ON sessions(parent_id);
+
+CREATE TABLE messages (
+    id            INTEGER PRIMARY KEY,
+    session_id    INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq           INTEGER NOT NULL,
+    role          TEXT    NOT NULL,
+    content_json  TEXT    NOT NULL,
+    model         TEXT    NOT NULL DEFAULT '',
+    tokens_in     INTEGER NOT NULL DEFAULT 0,
+    tokens_out    INTEGER NOT NULL DEFAULT 0,
+    tokens_cached INTEGER NOT NULL DEFAULT 0,
+    snapshot_tree TEXT,
+    complete      INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL,
+    UNIQUE (session_id, seq)
+);
+
+CREATE TABLE usage (
+    id            INTEGER PRIMARY KEY,
+    session_id    INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    profile       TEXT    NOT NULL,
+    provider      TEXT    NOT NULL,
+    model         TEXT    NOT NULL,
+    tokens_in     INTEGER NOT NULL,
+    tokens_out    INTEGER NOT NULL,
+    tokens_cached INTEGER NOT NULL,
+    cost_usd      REAL,
+    at            INTEGER NOT NULL
+);
+CREATE INDEX usage_by_session ON usage(session_id);
+CREATE INDEX usage_by_at ON usage(at);
+
+CREATE TABLE usage_daily (
+    day           TEXT    NOT NULL,
+    profile       TEXT    NOT NULL,
+    provider      TEXT    NOT NULL,
+    model         TEXT    NOT NULL,
+    tokens_in     INTEGER NOT NULL,
+    tokens_out    INTEGER NOT NULL,
+    tokens_cached INTEGER NOT NULL,
+    cost_usd      REAL,
+    PRIMARY KEY (day, profile, provider, model)
+) WITHOUT ROWID;
+
+CREATE TABLE catalog (
+    profile       TEXT    NOT NULL,
+    provider      TEXT    NOT NULL,
+    model_id      TEXT    NOT NULL,
+    context       INTEGER NOT NULL,
+    price_in      REAL,                          -- USD per million tokens; NULL = unknown
+    price_out     REAL,
+    fetched_at    INTEGER NOT NULL,
+    PRIMARY KEY (profile, provider, model_id)
+) WITHOUT ROWID;
+
+CREATE TABLE kv (
+    key           TEXT PRIMARY KEY,
+    value         TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE heavy_slots (
+    id            INTEGER PRIMARY KEY,
+    pid           INTEGER NOT NULL,
+    pid_start     INTEGER NOT NULL,
+    host          TEXT    NOT NULL,
+    repo          TEXT    NOT NULL,
+    cmd           TEXT    NOT NULL,
+    started_at    INTEGER NOT NULL
+);
+
+CREATE TABLE heavy_queue (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT, -- FIFO order: ids never reused
+    pid           INTEGER NOT NULL,
+    pid_start     INTEGER NOT NULL,
+    host          TEXT    NOT NULL,
+    repo          TEXT    NOT NULL,
+    cmd           TEXT    NOT NULL,
+    requested_at  INTEGER NOT NULL
+);
+
+CREATE TABLE procs (
+    id            INTEGER PRIMARY KEY,
+    owner_pid     INTEGER NOT NULL,
+    owner_start   INTEGER NOT NULL,
+    host          TEXT    NOT NULL,
+    pgid          INTEGER NOT NULL,
+    pid           INTEGER NOT NULL,
+    pid_start     INTEGER NOT NULL,
+    cmd           TEXT    NOT NULL,
+    started_at    INTEGER NOT NULL
+);
+)sql");
+}
+
+constexpr std::array<Migration, 1> kMigrations{&v1};
+
+} // namespace
+
+std::span<const Migration> migrations() {
+    return kMigrations;
+}
+
+} // namespace lol::store::detail

@@ -1,0 +1,234 @@
+#include "lol/store/heavy.hpp"
+
+#include "lol/store/sql.hpp"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <format>
+#include <tuple>
+#include <utility>
+
+namespace lol::store::heavy {
+
+using detail::guard;
+
+int slots_for(unsigned cores, std::uint64_t ram_bytes) {
+    constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    const std::uint64_t ram_gb = ram_bytes / kGiB;
+    const auto by_cores = static_cast<std::int64_t>(cores / 4);
+    const auto by_ram = ram_gb > 4 ? static_cast<std::int64_t>((ram_gb - 4) / 8) : 0;
+    return static_cast<int>(std::max<std::int64_t>(1, std::min(by_cores, by_ram)));
+}
+
+int machine_slots() {
+    const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    if (cores <= 0 || pages <= 0 || page_size <= 0) {
+        return 1;
+    }
+    return slots_for(static_cast<unsigned>(cores),
+                     static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page_size));
+}
+
+namespace {
+
+// Runs inside the caller's transaction. Only this host's rows: a home shared over NFS must not
+// let one machine sweep another's live pids.
+int sweep_in_txn(Db& db, const std::string& host) {
+    int swept = 0;
+    for (const std::string_view table : {"heavy_slots", "heavy_queue"}) {
+        std::vector<std::int64_t> dead;
+        {
+            auto q = db.stmt(table == "heavy_slots"
+                                 ? "SELECT id, pid, pid_start FROM heavy_slots WHERE host = ?"
+                                 : "SELECT id, pid, pid_start FROM heavy_queue WHERE host = ?");
+            q->bind(1, host);
+            while (q->executeStep()) {
+                const ProcessId owner{.pid = static_cast<pid_t>(q->getColumn(1).getInt64()),
+                                      .start =
+                                          static_cast<std::uint64_t>(q->getColumn(2).getInt64())};
+                if (!alive(owner)) {
+                    dead.push_back(q->getColumn(0).getInt64());
+                }
+            }
+        }
+        for (const std::int64_t id : dead) {
+            auto del = db.stmt(table == "heavy_slots" ? "DELETE FROM heavy_slots WHERE id = ?"
+                                                      : "DELETE FROM heavy_queue WHERE id = ?");
+            del->bind(1, id);
+            swept += del->exec();
+        }
+    }
+    return swept;
+}
+
+} // namespace
+
+Slot::Slot(Db& db, std::int64_t id) : db_(&db), id_(id) {
+}
+
+Slot::Slot(Slot&& other) noexcept : db_(std::exchange(other.db_, nullptr)), id_(other.id_) {
+}
+
+Slot::~Slot() {
+    if (db_ == nullptr) {
+        return;
+    }
+    // If this delete fails (the DB is locked past busy_timeout), the row names this pid and the
+    // next sweep after exit frees it: the ledger stays correct, only later.
+    std::ignore = guard([&] {
+        auto q = db_->stmt("DELETE FROM heavy_slots WHERE id = ?");
+        q->bind(1, id_);
+        q->exec();
+    });
+}
+
+Ticket::Ticket(Db& db, std::int64_t id, int slots, Request request)
+    : db_(&db), id_(id), slots_(slots), request_(std::move(request)) {
+}
+
+Ticket::Ticket(Ticket&& other) noexcept
+    : db_(std::exchange(other.db_, nullptr))
+    , id_(std::exchange(other.id_, 0))
+    , slots_(other.slots_)
+    , request_(std::move(other.request_)) {
+}
+
+Ticket::~Ticket() {
+    if (db_ == nullptr || id_ == 0) {
+        return;
+    }
+    // Same backstop as Slot: a row left behind names a dead pid once this process exits.
+    std::ignore = guard([&] {
+        auto q = db_->stmt("DELETE FROM heavy_queue WHERE id = ?");
+        q->bind(1, id_);
+        q->exec();
+    });
+}
+
+Result<Ticket> Ticket::enqueue(Db& db, const Request& request, int slots, TimePoint now) {
+    const ProcessId me = self();
+    auto id = guard([&] {
+        auto q = db.stmt("INSERT INTO heavy_queue (pid, pid_start, host, repo, cmd, requested_at)"
+                         " VALUES (?, ?, ?, ?, ?, ?)");
+        q->bind(1, static_cast<std::int64_t>(me.pid));
+        q->bind(2, static_cast<std::int64_t>(me.start));
+        q->bind(3, hostname());
+        q->bind(4, request.repo);
+        q->bind(5, request.cmd);
+        q->bind(6, to_ms(now));
+        q->exec();
+        return db.raw().getLastInsertRowid();
+    });
+    if (!id) {
+        return std::unexpected(id.error());
+    }
+    return Ticket(db, *id, std::max(1, slots), request);
+}
+
+Result<std::optional<Slot>> Ticket::try_take(TimePoint now) {
+    if (db_ == nullptr || id_ == 0) {
+        return fail(Code::invalid, "heavy ticket already used");
+    }
+    auto txn = Txn::begin(*db_); // BEGIN IMMEDIATE: one process decides at a time
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    const std::string host = hostname();
+    auto taken = guard([&]() -> Result<std::optional<std::int64_t>> {
+        sweep_in_txn(*db_, host);
+        auto count = db_->stmt("SELECT (SELECT COUNT(*) FROM heavy_slots WHERE host = ?1),"
+                               " (SELECT COUNT(*) FROM heavy_queue WHERE host = ?1 AND id < ?2),"
+                               " (SELECT COUNT(*) FROM heavy_queue WHERE id = ?2)");
+        count->bind(1, host);
+        count->bind(2, id_);
+        count->executeStep();
+        const auto running = count->getColumn(0).getInt64();
+        const auto queued_ahead = count->getColumn(1).getInt64();
+        if (count->getColumn(2).getInt64() == 0) {
+            return fail(Code::not_found, std::format("heavy ticket {} left the queue", id_));
+        }
+        if (running + queued_ahead >= slots_) {
+            return std::nullopt;
+        }
+        auto leave = db_->stmt("DELETE FROM heavy_queue WHERE id = ?");
+        leave->bind(1, id_);
+        leave->exec();
+        const ProcessId me = self();
+        auto hold = db_->stmt("INSERT INTO heavy_slots (pid, pid_start, host, repo, cmd,"
+                              " started_at) VALUES (?, ?, ?, ?, ?, ?)");
+        hold->bind(1, static_cast<std::int64_t>(me.pid));
+        hold->bind(2, static_cast<std::int64_t>(me.start));
+        hold->bind(3, host);
+        hold->bind(4, request_.repo);
+        hold->bind(5, request_.cmd);
+        hold->bind(6, to_ms(now));
+        hold->exec();
+        return db_->raw().getLastInsertRowid();
+    });
+    if (!taken) {
+        return std::unexpected(taken.error());
+    }
+    if (auto committed = txn->commit(); !committed) {
+        return std::unexpected(committed.error());
+    }
+    const std::optional<std::int64_t> slot_id = *taken;
+    if (!slot_id.has_value()) {
+        return std::nullopt;
+    }
+    id_ = 0;
+    return Slot(*db_, *slot_id);
+}
+
+Result<int> Ticket::ahead() {
+    if (db_ == nullptr || id_ == 0) {
+        return fail(Code::invalid, "heavy ticket already used");
+    }
+    return guard([&] {
+        auto q = db_->stmt("SELECT COUNT(*) FROM heavy_queue WHERE host = ? AND id < ?");
+        q->bind(1, hostname());
+        q->bind(2, id_);
+        q->executeStep();
+        return q->getColumn(0).getInt();
+    });
+}
+
+Result<int> sweep(Db& db) {
+    auto txn = Txn::begin(db);
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    auto swept = guard([&] { return sweep_in_txn(db, hostname()); });
+    if (!swept) {
+        return swept;
+    }
+    if (auto committed = txn->commit(); !committed) {
+        return std::unexpected(committed.error());
+    }
+    return swept;
+}
+
+Result<std::vector<Holder>> holders(Db& db) {
+    return guard([&] {
+        auto q = db.stmt("SELECT id, pid, pid_start, repo, cmd, started_at FROM heavy_slots"
+                         " WHERE host = ? ORDER BY id");
+        q->bind(1, hostname());
+        std::vector<Holder> out;
+        while (q->executeStep()) {
+            out.push_back(Holder{
+                .id = q->getColumn(0).getInt64(),
+                .process =
+                    ProcessId{.pid = static_cast<pid_t>(q->getColumn(1).getInt64()),
+                              .start = static_cast<std::uint64_t>(q->getColumn(2).getInt64())},
+                .repo = q->getColumn(3).getString(),
+                .cmd = q->getColumn(4).getString(),
+                .started_at = from_ms(q->getColumn(5).getInt64()),
+            });
+        }
+        return out;
+    });
+}
+
+} // namespace lol::store::heavy
