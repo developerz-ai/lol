@@ -10,8 +10,10 @@ Evidence from the run (final message, commands run with exit codes, diff stat, P
 {{evidence}}
 
 Rules:
+- Judge the whole goal, not "something changed". Users ask for big outcomes in one line; delivering one slice of it is `not_met`, with the rest as gaps.
+- The done-when list was inferred by the agent. If it covers only part of the goal (the easy slice, one module of many), that is a gap: name the missing part. The agent's stated assumptions stand unless the evidence contradicts them; never demand the user confirm one.
 - An item is met only when the evidence contains a tool result from this run that proves it. Claims ("should work", "tests pass" without the command) prove nothing.
-- An item the run explicitly deferred with a concrete reason that is outside the agent's power (spending money, a missing credential it searched for) counts as resolved-deferred.
+- An item the run explicitly deferred with a concrete reason outside the agent's power (spending money, a missing credential it searched for) counts as resolved-deferred. "Later", "a follow-up PR" or "out of time" is not such a reason.
 - A question to the user in the final message is not a valid stop: it is a gap ("decide it yourself").
 - Be strict and brief.
 
