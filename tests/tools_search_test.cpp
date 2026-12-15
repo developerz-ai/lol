@@ -114,7 +114,7 @@ TEST_CASE("duckduckgo backs off on a rate limit, then says what to configure",
           "[tools][web][search]") {
     test::ToolHarness h;
     test::ScriptedHttp http;
-    http.on("https://html.duckduckgo.com/html/?q=ring%20buffer",
+    http.on("https://html.duckduckgo.com/html/?q=ring+buffer",
             test::response(202, "<div class=\"anomaly-modal\"></div>"));
     auto ddg = make_search_backend({.backend = "duckduckgo", .backoff = 1ms}, http);
     REQUIRE(ddg);
@@ -128,7 +128,7 @@ TEST_CASE("duckduckgo backs off on a rate limit, then says what to configure",
 TEST_CASE("duckduckgo recovers when the rate limit lifts", "[tools][web][search]") {
     test::ToolHarness h;
     test::ScriptedHttp http;
-    const auto url = "https://html.duckduckgo.com/html/?q=ring%20buffer";
+    const auto url = "https://html.duckduckgo.com/html/?q=ring+buffer";
     http.on(url, test::response(202, ""));
     http.on(url, test::response(200, test::web_fixture("ddg.html")));
     auto ddg = make_search_backend({.backend = "duckduckgo", .backoff = 1ms}, http);
