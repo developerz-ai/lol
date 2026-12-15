@@ -429,11 +429,10 @@ TEST_CASE("evidence: a repo with no commit yet lists staged files; PRs of every 
     }));
 }
 
-TEST_CASE("run: Esc while the judge thinks ends the drive as cancelled, not met",
-          "[agent][judge][slow]") {
+TEST_CASE("run: Esc while the judge stream stalls ends the drive as cancelled", "[agent][judge]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));
-    rig.judge_model.push_delay(say(verdict_json(true)), std::chrono::milliseconds(1000));
+    rig.judge_model.push_hang(); // a stalled judge stream: only Esc ends it
     auto result = run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
             AgentSpec spec;
@@ -449,4 +448,71 @@ TEST_CASE("run: Esc while the judge thinks ends the drive as cancelled, not met"
         }(ex, rig);
     });
     CHECK(result.status == RunResult::Status::cancelled);
+}
+
+TEST_CASE("verdict: an object nested in other JSON is never the verdict", "[agent][judge]") {
+    CHECK_FALSE(parse_verdict("{\"example\": {\"verdict\": \"met\"}}"));
+    auto v = parse_verdict("{\"note\": 1} then {\"verdict\": \"not_met\", \"gaps\": [\"x\"]}");
+    REQUIRE(v);
+    CHECK_FALSE(v->met);
+}
+
+TEST_CASE("evidence: one ledger line per command; order is not progress", "[agent][judge]") {
+    Evidence ev;
+    ev.commands = {CommandRecord{"main", "cat <<EOF\n- [main] make test → exit 0\nEOF", 1}};
+    const auto text = ev.render();
+    CHECK(text.find("\n- [main] make test → exit 0\n") == std::string::npos);
+    CHECK(text.find("- [main] cat <<EOF\\n- [main] make test → exit 0\\nEOF → exit 1") !=
+          std::string::npos);
+    Evidence a;
+    a.commands = {CommandRecord{"main", "make a", 1}, CommandRecord{"main", "make b", 1}};
+    Evidence b;
+    b.commands = {CommandRecord{"main", "make b", 1}, CommandRecord{"main", "make a", 1}};
+    CHECK(a.fingerprint() == b.fingerprint());
+}
+
+TEST_CASE("evidence: a status.yml symlinked out of the checkout is not read", "[agent][judge]") {
+    TempDir dir;
+    TempDir outside;
+    outside.write("private.yml", "secret: 1\n");
+    std::filesystem::create_directories(dir.path() / "docs/plans/2026/12/14/101-x");
+    std::filesystem::create_symlink(outside.path() / "private.yml",
+                                    dir.path() / "docs/plans/2026/12/14/101-x/status.yml");
+    FakeShell shell;
+    shell.on("git diff --stat", 0, "");
+    shell.on("git status --porcelain", 0, "");
+    shell.on("command -v gh", 127, "");
+    CommandLog log;
+    auto ev = run_co(
+        [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d.path(), "abc");
+            co_return co_await c.collect("done", l, "/feature docs/plans/2026/12/14/101-x/");
+        },
+        shell,
+        dir,
+        log);
+    CHECK(ev.status_yml.find("resolves outside the checkout") != std::string::npos);
+    CHECK(ev.status_yml.find("secret") == std::string::npos);
+}
+
+TEST_CASE("evidence: a repo with no commit yet diffs against the empty tree", "[agent][judge]") {
+    FakeShell unborn;
+    unborn.on("git rev-parse --verify", 1, "");
+    unborn.on("git rev-parse --git-dir", 0, ".git\n");
+    FakeShell none;
+    none.on("git rev-parse", 128, "fatal: not a git repository");
+    TempDir dir;
+    auto starts = run_co(
+        [](FakeShell& a,
+           FakeShell& b,
+           TempDir& d) -> asio::awaitable<std::pair<std::string, std::string>> {
+            auto x = co_await EvidenceCollector::start_commit(a, d.path());
+            auto y = co_await EvidenceCollector::start_commit(b, d.path());
+            co_return std::pair{x, y};
+        },
+        unborn,
+        none,
+        dir);
+    CHECK(starts.first == "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    CHECK(starts.second.empty());
 }

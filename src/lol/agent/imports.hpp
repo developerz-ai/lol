@@ -71,10 +71,12 @@ private:
     struct Loaded;
     void load_dir(const std::filesystem::path& dir, std::vector<Loaded>& out);
     // `root`: the tree `file` was found for (the repo, or home for user files); a file that
-    // resolves outside it is listed, never read.
+    // resolves outside it is listed, never read. `scope`: the dir whose scan found it (the repo
+    // root for `.claude/CLAUDE.md`), which decides its budget priority.
     void load_file(const std::filesystem::path& file,
                    std::string_view ecosystem,
                    const std::filesystem::path& root,
+                   const std::filesystem::path& scope,
                    std::vector<Loaded>& out);
     static std::string dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen);
 
@@ -85,7 +87,6 @@ private:
     std::vector<bool> scoped_shown_;
     std::set<std::filesystem::path> scanned_dirs_;
     std::set<std::filesystem::path> seen_paths_; // canonical paths already loaded
-    std::set<std::uint64_t> seen_files_;         // content hashes already loaded
     std::set<std::uint64_t> seen_paragraphs_;
 };
 

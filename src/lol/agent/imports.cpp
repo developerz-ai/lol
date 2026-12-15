@@ -396,6 +396,7 @@ std::string InstructionSet::dedup_paragraphs(std::string_view body, std::set<std
 void InstructionSet::load_file(const fs::path& file,
                                std::string_view ecosystem,
                                const fs::path& root,
+                               const fs::path& scope,
                                std::vector<Loaded>& out) {
     auto canon = canonical_or_self(file);
     if (!seen_paths_.insert(canon).second) {
@@ -406,7 +407,7 @@ void InstructionSet::load_file(const fs::path& file,
         return;
     }
     if (size_of(file) > kMaxInlineFile) {
-        out.push_back(Loaded{file.string(), std::string(ecosystem), {}, file.parent_path(), true});
+        out.push_back(Loaded{file.string(), std::string(ecosystem), {}, scope, true});
         return;
     }
     auto text = read_text(file);
@@ -414,11 +415,9 @@ void InstructionSet::load_file(const fs::path& file,
         listed_.push_back(Listed{file.string(), text.error()});
         return;
     }
-    if (!seen_files_.insert(fnv1a(*text)).second) {
-        return;
-    }
-    out.push_back(
-        Loaded{file.string(), std::string(ecosystem), std::move(*text), file.parent_path()});
+    // Identical copies (a home AGENTS.md mirrored in the repo) are all kept here: which one is
+    // inlined is decided against the budget, and the paragraph dedup drops the later copies.
+    out.push_back(Loaded{file.string(), std::string(ecosystem), std::move(*text), scope});
 }
 
 void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
@@ -430,22 +429,22 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
         switch (src.shape) {
         case Shape::file:
             if (is_file(p)) {
-                load_file(p, src.ecosystem, roots_.git_root, out);
+                load_file(p, src.ecosystem, roots_.git_root, dir, out);
             }
             break;
         case Shape::file_or_dir:
             if (is_file(p)) {
-                load_file(p, src.ecosystem, roots_.git_root, out);
+                load_file(p, src.ecosystem, roots_.git_root, dir, out);
             } else {
                 for (const auto& f : files_in(p, src.suffix, false)) {
-                    load_file(f, src.ecosystem, roots_.git_root, out);
+                    load_file(f, src.ecosystem, roots_.git_root, dir, out);
                 }
             }
             break;
         case Shape::dir_files:
             for (const auto& f : files_in(p, src.suffix, false)) {
                 if (src.rules == Rules::plain) {
-                    load_file(f, src.ecosystem, roots_.git_root, out);
+                    load_file(f, src.ecosystem, roots_.git_root, dir, out);
                     continue;
                 }
                 if (!seen_paths_.insert(canonical_or_self(f)).second) {
@@ -501,7 +500,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                 }
                 for (const auto& rel : aider_read_list(*text)) {
                     if (is_file(dir / rel)) {
-                        load_file(dir / rel, src.ecosystem, roots_.git_root, out);
+                        load_file(dir / rel, src.ecosystem, roots_.git_root, dir, out);
                     }
                 }
             }
@@ -526,7 +525,7 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                         continue;
                     }
                     for (const auto& f : expand_glob(dir, std::string_view(item.get_string()))) {
-                        load_file(f, src.ecosystem, roots_.git_root, out);
+                        load_file(f, src.ecosystem, roots_.git_root, dir, out);
                     }
                 }
             }
@@ -543,7 +542,7 @@ InstructionSet InstructionSet::discover(const Roots& roots) {
         for (const auto& src : kUserInstructions) {
             auto p = roots.home / src.path;
             if (is_file(p)) {
-                set.load_file(p, src.ecosystem, roots.home, loaded);
+                set.load_file(p, src.ecosystem, roots.home, roots.home, loaded);
             }
         }
     }
@@ -707,8 +706,11 @@ load_command(const fs::path& base, const fs::path& file, CommandDef::Syntax synt
     return def;
 }
 
+// `trust`: the tree the files must resolve inside (the repo for project files, home for user
+// ones); a command file linked from outside it is a problem, never a prompt body.
 template <typename Sources>
 void collect_commands(const fs::path& root,
+                      const fs::path& trust,
                       const Sources& sources,
                       bool project,
                       CommandCatalog& cat) {
@@ -716,6 +718,10 @@ void collect_commands(const fs::path& root,
         auto base = root / src.dir;
         auto suffix = src.syntax == CommandDef::Syntax::gemini_toml ? ".toml" : ".md";
         for (const auto& f : files_in(base, suffix, src.recursive)) {
+            if (auto why = unloadable(f, trust)) {
+                cat.problems.push_back(Listed{f.string(), std::move(*why)});
+                continue;
+            }
             auto def = load_command(base, f, src.syntax, project);
             if (!def) {
                 cat.problems.push_back(Listed{f.string(), def.error()});
@@ -742,10 +748,10 @@ std::vector<fs::path> project_dirs(const Roots& roots) {
 CommandCatalog discover_commands(const Roots& roots) {
     CommandCatalog cat;
     for (const auto& dir : project_dirs(roots)) {
-        collect_commands(dir, kProjectCommands, true, cat);
+        collect_commands(dir, roots.git_root, kProjectCommands, true, cat);
     }
     if (!roots.home.empty()) {
-        collect_commands(roots.home, kUserCommands, false, cat);
+        collect_commands(roots.home, roots.home, kUserCommands, false, cat);
     }
     return cat;
 }
@@ -760,8 +766,12 @@ const RoleDef* RoleCatalog::find(std::string_view name) const {
 RoleCatalog discover_roles(const Roots& roots) {
     RoleCatalog cat;
     auto& roles = cat.roles;
-    auto collect = [&](const fs::path& base) {
+    auto collect = [&](const fs::path& base, const fs::path& trust) {
         for (const auto& f : files_in(base, ".md", false)) {
+            if (auto why = unloadable(f, trust)) {
+                cat.problems.push_back(Listed{f.string(), std::move(*why)});
+                continue;
+            }
             auto text = read_text(f);
             if (!text) {
                 cat.problems.push_back(Listed{f.string(), text.error()});
@@ -783,12 +793,12 @@ RoleCatalog discover_roles(const Roots& roots) {
     };
     for (const auto& dir : project_dirs(roots)) {
         for (auto d : kRoleDirs) {
-            collect(dir / d);
+            collect(dir / d, roots.git_root);
         }
     }
     if (!roots.home.empty()) {
         for (auto d : kUserRoleDirs) {
-            collect(roots.home / d);
+            collect(roots.home / d, roots.home);
         }
     }
     return cat;
@@ -809,7 +819,7 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
             skills.push_back(std::move(s));
         }
     };
-    auto from_dir = [&](const fs::path& base) {
+    auto from_dir = [&](const fs::path& base, const fs::path& trust) {
         if (!is_dir(base)) {
             return;
         }
@@ -823,6 +833,10 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
         for (const auto& d : dirs) {
             auto file = d / "SKILL.md";
             if (!is_file(file)) {
+                continue;
+            }
+            if (auto why = unloadable(file, trust)) {
+                cat.problems.push_back(Listed{file.string(), std::move(*why)});
                 continue;
             }
             auto text = read_text(file);
@@ -839,12 +853,12 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
     };
     for (const auto& dir : project_dirs(roots)) {
         for (auto d : kSkillDirs) {
-            from_dir(dir / d);
+            from_dir(dir / d, roots.git_root);
         }
     }
     if (!roots.home.empty()) {
         for (auto d : kUserSkillDirs) {
-            from_dir(roots.home / d);
+            from_dir(roots.home / d, roots.home);
         }
     }
     for (const auto& e : builtins.under("skills/")) {
@@ -938,13 +952,19 @@ std::expected<std::vector<McpServer>, std::string> parse_mcp(std::string_view te
                     }
                 }
             }
-            if (const auto* env = (*t)["env"].as_table()) {
-                for (const auto& [k, v] : *env) {
-                    if (auto str = v.value<std::string>()) {
-                        s.env.emplace_back(std::string(k.str()), *str);
+            auto pairs = [](const toml::table* table) {
+                std::vector<std::pair<std::string, std::string>> kv;
+                if (table != nullptr) {
+                    for (const auto& [k, v] : *table) {
+                        if (auto str = v.value<std::string>()) {
+                            kv.emplace_back(std::string(k.str()), *str);
+                        }
                     }
                 }
-            }
+                return kv;
+            };
+            s.env = pairs((*t)["env"].as_table());
+            s.headers = pairs((*t)["http_headers"].as_table());
             out.push_back(std::move(s));
         }
         return out;

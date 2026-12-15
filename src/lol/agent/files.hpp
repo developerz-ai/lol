@@ -24,7 +24,8 @@ struct FileHead {
                                                              std::size_t limit);
 
 // Creates parent dirs, writes to a fresh temp file beside `path` (created exclusively, so a
-// planted name or symlink is never followed), renames over it. A replaced file keeps its mode.
+// planted name or symlink is never followed), renames over it. A replaced file keeps its mode;
+// a new one gets 0666 minus the umask (so a umask of 077 keeps spills private).
 [[nodiscard]] std::expected<void, std::string> write_text(const std::filesystem::path& path,
                                                           std::string_view content);
 

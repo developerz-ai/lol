@@ -6,9 +6,10 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cstdlib>
+#include <cstdint>
 #include <format>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -131,16 +132,27 @@ std::expected<void, std::string> write_text(const std::filesystem::path& path,
         return std::unexpected(
             std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
     }
-    // mkostemp creates the name with O_CREAT|O_EXCL (mode 0600): nothing planted at it is reused.
-    std::string pattern = path.string() + ".tmp.XXXXXX";
-    Fd fd{::mkostemp(pattern.data(), O_CLOEXEC)};
+    // A random sibling name created with O_CREAT|O_EXCL|O_NOFOLLOW: nothing planted at it is
+    // reused or followed. Mode 0666 lets the umask decide a new file's permissions.
+    std::string name;
+    int raw = -1;
+    std::random_device rng;
+    for (int attempt = 0; attempt < 16 && raw < 0; ++attempt) {
+        const auto tag = (std::uint64_t{rng()} << 32U) | std::uint64_t{rng()};
+        name = std::format("{}.tmp.{:016x}", path.string(), tag);
+        raw = ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0666);
+        if (raw < 0 && errno != EEXIST) {
+            break;
+        }
+    }
+    Fd fd{raw};
     if (fd.get() < 0) {
         return std::unexpected(os_error("cannot create a temp file for", path));
     }
-    TempPath tmp{pattern};
-    struct stat old{};
-    const mode_t mode = ::stat(path.c_str(), &old) == 0 ? (old.st_mode & 07777) : 0644;
-    if (::fchmod(fd.get(), mode) != 0) {
+    TempPath tmp{name};
+    // A replaced file keeps its mode; a new one keeps what the umask gave it.
+    if (struct stat old{};
+        ::stat(path.c_str(), &old) == 0 && ::fchmod(fd.get(), old.st_mode & 07777) != 0) {
         return std::unexpected(os_error("cannot set the mode of", tmp.path()));
     }
     if (!write_all(fd.get(), content)) {

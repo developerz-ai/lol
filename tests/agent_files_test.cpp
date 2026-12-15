@@ -86,3 +86,22 @@ TEST_CASE("read_head: a missing file is an error; a big one is read only up to t
     REQUIRE(whole);
     CHECK(whole->text.size() == 1000);
 }
+
+TEST_CASE("write_text: a new file honours the umask; a replaced one keeps its mode",
+          "[agent][files]") {
+    TempDir d;
+    const auto old_mask = ::umask(077); // tests run one per process: nothing else races it
+    auto fresh = write_text(d.path() / "tmp/lol/out/spill.txt", "private");
+    auto kept = d.path() / "shared.txt";
+    d.write("shared.txt", "v1");
+    REQUIRE(::chmod(kept.c_str(), 0644) == 0);
+    auto replaced = write_text(kept, "v2");
+    static_cast<void>(::umask(old_mask));
+    REQUIRE(fresh);
+    REQUIRE(replaced);
+    struct stat st{};
+    REQUIRE(::stat((d.path() / "tmp/lol/out/spill.txt").c_str(), &st) == 0);
+    CHECK((st.st_mode & 07777) == 0600);
+    REQUIRE(::stat(kept.c_str(), &st) == 0);
+    CHECK((st.st_mode & 07777) == 0644);
+}

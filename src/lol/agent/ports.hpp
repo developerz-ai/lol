@@ -54,6 +54,10 @@ public:
     [[nodiscard]] virtual bool parallel_safe(std::string_view name) const = 0;
     virtual boost::asio::awaitable<CallOutcome> call(const provider::ToolCall& call,
                                                      const CallContext& ctx) = 0;
+
+    // A new incoming user or judge message: per-turn tool state (the MCP gateway's repeat and
+    // pagination guards, tools::AgentState::turn) starts over. Production adapters bump it.
+    virtual void begin_turn() {}
 };
 
 struct ShellResult {

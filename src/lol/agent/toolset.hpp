@@ -33,6 +33,9 @@ public:
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
     [[nodiscard]] bool parallel_safe(std::string_view name) const override;
+
+    void begin_turn() override { base_.begin_turn(); }
+
     boost::asio::awaitable<CallOutcome> call(const provider::ToolCall& call,
                                              const CallContext& ctx) override;
 

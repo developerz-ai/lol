@@ -94,8 +94,15 @@ private:
                                                        std::string parent);
     boost::asio::awaitable<std::expected<std::shared_ptr<Member>, std::string>>
     spawn(const boost::json::object& args);
-    boost::asio::awaitable<std::string> run_member(std::shared_ptr<Member> member,
-                                                   std::string brief);
+
+    // The report, and whether the agent completed its turn (a refusal to start, a failure or a
+    // cancellation is a tool error to the caller).
+    struct Report {
+        std::string text;
+        bool ok = false;
+    };
+
+    boost::asio::awaitable<Report> run_member(std::shared_ptr<Member> member, std::string brief);
     // Dirty or untracked paths (git status) → content hash (0 = gone or unreadable).
     boost::asio::awaitable<std::map<std::string, std::uint64_t, std::less<>>> tree_state();
     // A name no member holds; the caller holds mu_ and inserts the member under the same lock.

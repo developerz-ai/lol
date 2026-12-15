@@ -272,3 +272,27 @@ TEST_CASE("agent: /compact without a compact model says so", "[agent][compact]")
     REQUIRE_FALSE(r);
     CHECK(r.error() == "no compact model configured: cannot summarise");
 }
+
+TEST_CASE("summary: a last message larger than the compact budget is cut, not sent whole",
+          "[agent][compact]") {
+    FakeProvider p;
+    p.push(say("summary"));
+    std::vector<Message> h{user_message(std::string(100'000, 'v'))}; // ~25k tokens
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+            Compactor c(model, "cheap", "SUMMARISE", 8'000);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    auto req = p.requests().at(0);
+    std::size_t bytes = 0;
+    for (const auto& m : req.messages) {
+        bytes += wire_bytes(m);
+    }
+    CHECK(bytes / 4 <= 8'000);
+    CHECK(text_of(req.messages.back()).find("SUMMARISE") != std::string::npos);
+    CHECK(all_text(req.messages).find("cut to fit the compact model") != std::string::npos);
+}

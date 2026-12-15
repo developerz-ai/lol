@@ -156,8 +156,14 @@ void Agent::clear_cancel() {
 }
 
 void Agent::cancel() {
-    cancelled_ = true;
-    asio::post(strand_, [sig = signal()] { sig->emit(asio::cancellation_type::terminal); });
+    std::shared_ptr<asio::cancellation_signal> sig;
+    {
+        // One lock with clear_cancel: the flag and the signal it fires always belong together.
+        std::scoped_lock lock(cancel_mu_);
+        cancelled_ = true;
+        sig = cancel_signal_;
+    }
+    asio::post(strand_, [sig] { sig->emit(asio::cancellation_type::terminal); });
     for (const auto& listener : cancel_listeners_) {
         listener();
     }
@@ -328,36 +334,34 @@ void Agent::after_call(const provider::ToolCall& call,
             }
         }
     }
-    if (outcome.malformed) {
-        if (++malformed_streak_ >= kMalformedSwitch && model_index_ + 1 < spec_.models.size()) {
-            ++model_index_;
-            malformed_streak_ = 0;
-            reminders.push_back(std::format(
-                "<lol-reminder>{} malformed tool calls in a row: switched to {}</lol-reminder>",
-                kMalformedSwitch,
-                model()));
-        }
-    } else {
-        malformed_streak_ = 0;
-    }
+    malformed_streak_ = outcome.malformed ? malformed_streak_ + 1 : 0;
 }
 
 void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes) {
+    // Everything the model sees inline counts, notices included: each result still to come keeps
+    // room for its notice, so the step never passes the cap whatever is spilled.
     std::size_t shown = 0;
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
         auto& r = outcomes[i].result;
-        if (shown + r.content.size() <= kStepOutputBudget) {
+        const auto later = (outcomes.size() - i - 1) * kSpillNoticeMax;
+        if (shown + r.content.size() + later <= kStepOutputBudget) {
             shown += r.content.size();
             continue;
         }
-        auto path = services_.scratch_dir / "out" /
-                    std::format("{}-{}.txt", safe_name(spec_.name), safe_name(r.call_id));
+        // A fresh name per spill: a path already in history keeps pointing at its own output.
+        auto path =
+            services_.scratch_dir / "out" /
+            std::format("{}-{}-{}.txt", safe_name(spec_.name), safe_name(r.call_id), ++spills_);
         if (auto saved = write_text(path, r.content); saved) {
             // The head stays inline (bounded), so a single oversized result still says something.
-            const auto head = std::string_view(r.content).substr(0, kSpillPreview);
-            r.content = std::format("{}\n[… output saved: {} ({} lines, {} bytes) — page it with "
+            const auto room = kStepOutputBudget - std::min(kStepOutputBudget, shown + later);
+            const auto head_len =
+                std::min(kSpillPreview, room > kSpillNoticeMax ? room - kSpillNoticeMax : 0);
+            const auto head = std::string_view(r.content).substr(0, head_len);
+            r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes) — page it with "
                                     "read/grep]",
                                     head,
+                                    head.empty() ? "" : "\n",
                                     path.string(),
                                     line_count(r.content),
                                     r.content.size());
@@ -391,7 +395,11 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
 #endif
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     started_ = true;
+    if (cancelled_) {
+        co_return TurnEnd{TurnEnd::Status::cancelled, {}}; // the text is not kept for later
+    }
     if (!user_text.empty()) {
+        services_.tools.begin_turn();
         // After an Esc mid-stream the last message is the unanswered user turn: extend it.
         if (!history_.empty() && history_.back().role == provider::Role::user) {
             history_.back().parts.emplace_back(provider::Text{"\n\n" + user_text});
@@ -407,8 +415,28 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
             co_return TurnEnd{TurnEnd::Status::failed,
                               std::format("stopped: --max-turns {} reached", spec_.max_turns)};
         }
-        if (auto compacted = co_await maybe_compact(false); !compacted) {
-            co_return TurnEnd{TurnEnd::Status::failed, compacted.error()};
+        {
+            // Bound to Esc like the stream, and checked again: compaction may be what Esc hit.
+            const auto sig = signal();
+            std::optional<std::expected<void, std::string>> compacted;
+            std::string internal_error;
+            try {
+                compacted = co_await asio::co_spawn(
+                    strand_,
+                    maybe_compact(false),
+                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+            } catch (const std::exception& e) {
+                internal_error = e.what();
+            }
+            if (cancelled_) {
+                co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+            }
+            if (!compacted) {
+                co_return TurnEnd{TurnEnd::Status::failed, "compaction threw: " + internal_error};
+            }
+            if (!*compacted) {
+                co_return TurnEnd{TurnEnd::Status::failed, compacted->error()};
+            }
         }
 
         const auto defs = services_.tools.defs();
@@ -472,6 +500,12 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
             continue;
         }
         truncated_streak_ = 0;
+        if (calls.empty() && history_.back().stop == provider::StopReason::error) {
+            auto said = provider::text_of(history_.back());
+            co_return TurnEnd{TurnEnd::Status::failed,
+                              "the provider ended the reply with an error" +
+                                  (said.empty() ? std::string{} : ": " + said)};
+        }
         if (calls.empty()) {
             auto mail = collect_mail();
             if (mail.empty()) {
@@ -505,6 +539,15 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
                 }
                 after_call(calls[i], outcomes[i], reminders);
             }
+        }
+        // At most one switch per reply: the streak belongs to the model that wrote this batch.
+        if (malformed_streak_ >= kMalformedSwitch && model_index_ + 1 < spec_.models.size()) {
+            ++model_index_;
+            malformed_streak_ = 0;
+            reminders.push_back(std::format(
+                "<lol-reminder>{} malformed tool calls in a row: switched to {}</lol-reminder>",
+                kMalformedSwitch,
+                model()));
         }
         apply_output_budget(outcomes);
         auto mail = collect_mail();

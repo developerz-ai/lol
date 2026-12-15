@@ -32,6 +32,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -72,6 +73,16 @@ inline bool ledger_has(std::string_view prompt, std::string_view entry) {
     auto section = prompt.substr(from);
     section = section.substr(0, section.find("\nDiff vs")); // keeps the last entry's newline
     return section.find(std::format("\n- {}\n", entry)) != std::string_view::npos;
+}
+
+// `git status --porcelain -z` output: each field NUL-terminated.
+inline std::string porcelain_z(std::initializer_list<std::string_view> fields) {
+    std::string out;
+    for (auto f : fields) {
+        out += f;
+        out += '\0';
+    }
+    return out;
 }
 
 inline Message calls(std::vector<provider::ToolCall> cs, std::string text = {}) {
@@ -292,6 +303,10 @@ public:
         co_return CallOutcome{std::move(r)};
     }
 
+    void begin_turn() override { ++turns_; }
+
+    int turns() const { return turns_; }
+
     int max_in_flight() const { return max_in_flight_; }
 
     std::vector<std::string> log() const {
@@ -309,6 +324,7 @@ private:
     std::map<std::string, Entry, std::less<>> tools_;
     std::atomic<int> in_flight_{0};
     std::atomic<int> max_in_flight_{0};
+    std::atomic<int> turns_{0};
     mutable std::mutex mu_;
     std::vector<std::string> log_;
 };

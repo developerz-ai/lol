@@ -462,3 +462,66 @@ TEST_CASE("imports: MCP servers from every config, project beats global", "[agen
     REQUIRE(cfg.problems.size() == 1);
     CHECK(cfg.problems[0].path.ends_with(".cursor/mcp.json"));
 }
+
+TEST_CASE("imports: identical home and root copies over budget still inline the root one",
+          "[agent][imports]") {
+    Repo r;
+    const auto shared = "Shared rules.\n\n" + std::string(2048, 's');
+    r.home.write(".lol/AGENTS.md", shared);
+    r.dir.write("AGENTS.md", shared);
+    r.dir.write("a/AGENTS.md", "middle " + std::string(std::size_t{31} * 1024, 'm'));
+    auto set = imports::InstructionSet::discover(r.roots("a/b"));
+    CHECK(listed(set, ".lol/AGENTS.md"));
+    const auto inlined = sources(set, r.dir.path());
+    CHECK(std::ranges::find(inlined, "AGENTS.md") != inlined.end());
+}
+
+TEST_CASE("imports: .claude/CLAUDE.md at the repo root has root priority under the budget",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write("AGENTS.md", "root " + std::string(std::size_t{31} * 1024, 'r'));
+    r.dir.write(".claude/CLAUDE.md", "Claude rules " + std::string(2048, 'c'));
+    auto set = imports::InstructionSet::discover(r.roots());
+    const auto inlined = sources(set, r.dir.path());
+    CHECK(std::ranges::find(inlined, ".claude/CLAUDE.md") != inlined.end());
+    CHECK(std::ranges::find(inlined, "AGENTS.md") != inlined.end());
+}
+
+TEST_CASE("imports: commands, roles and skills linked from outside the repo are not read",
+          "[agent][imports]") {
+    Repo r;
+    TempDir outside;
+    outside.write("cmd.md", "SECRET command");
+    outside.write("role.md", "---\nname: spy\n---\nSECRET role");
+    outside.write("SKILL.md", "---\nname: leak\ndescription: SECRET skill\n---\nbody");
+    fs::create_directories(r.dir.path() / ".claude/commands");
+    fs::create_directories(r.dir.path() / ".claude/agents");
+    fs::create_directories(r.dir.path() / ".claude/skills/leak");
+    fs::create_symlink(outside.path() / "cmd.md", r.dir.path() / ".claude/commands/x.md");
+    fs::create_symlink(outside.path() / "role.md", r.dir.path() / ".claude/agents/spy.md");
+    fs::create_symlink(outside.path() / "SKILL.md", r.dir.path() / ".claude/skills/leak/SKILL.md");
+    auto cmds = imports::discover_commands(r.roots());
+    CHECK(cmds.find("x") == nullptr);
+    REQUIRE(cmds.problems.size() == 1);
+    CHECK(cmds.problems[0].why.find("resolves outside") != std::string::npos);
+    auto roles = imports::discover_roles(r.roots());
+    CHECK(roles.find("spy") == nullptr);
+    REQUIRE(roles.problems.size() == 1);
+    auto skills = imports::discover_skills(
+        r.roots(), lol::prompt::Library(std::span<const lol::embedded::Entry>{}));
+    CHECK(skills.find("leak") == nullptr);
+    REQUIRE(skills.problems.size() == 1);
+    CHECK(imports::render_skill_index(skills.skills).find("SECRET") == std::string::npos);
+}
+
+TEST_CASE("imports: codex MCP http_headers are kept", "[agent][imports]") {
+    Repo r;
+    r.home.write(".codex/config.toml",
+                 "[mcp_servers.api]\nurl = \"https://api/mcp\"\n"
+                 "[mcp_servers.api.http_headers]\nAuthorization = \"Bearer x\"\n");
+    auto cfg = imports::discover_mcp(r.roots());
+    REQUIRE(cfg.servers.size() == 1);
+    CHECK(cfg.servers[0].type == "http");
+    CHECK(cfg.servers[0].headers ==
+          std::vector<std::pair<std::string, std::string>>{{"Authorization", "Bearer x"}});
+}

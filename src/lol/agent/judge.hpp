@@ -69,7 +69,7 @@ public:
     EvidenceCollector(Shell& shell, std::filesystem::path cwd, std::string start_commit)
         : shell_(shell), cwd_(std::move(cwd)), start_commit_(std::move(start_commit)) {}
 
-    // `git rev-parse HEAD` at run start; empty outside a repo or before the first commit.
+    // HEAD at run start; git's empty tree in a repo with no commit yet; empty outside a repo.
     [[nodiscard]] static boost::asio::awaitable<std::string>
     start_commit(Shell& shell, std::filesystem::path cwd);
 

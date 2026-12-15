@@ -10,6 +10,7 @@
 #include "lol/agent/subagents.hpp"
 
 #include "support/agent_fakes.hpp"
+#include <sys/stat.h>
 
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
@@ -449,9 +450,10 @@ TEST_CASE("task: files a command changed outside the set are reported", "[agent]
     Hive_ h;
     h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
         if (req.messages.size() == 1) {
-            h.shell.on("git status --porcelain",
-                       0,
-                       " M src/net/a.cpp\n?? gen/out.txt\n R old -> src/ui/moved.cpp\n");
+            h.shell.on(
+                "git status --porcelain",
+                0,
+                porcelain_z({" M src/net/a.cpp", "?? gen/out.txt", "R  src/ui/moved.cpp", "old"}));
             return calls({call("b", "bash", {{"command", "make gen"}})});
         }
         return say("generated");
@@ -464,7 +466,7 @@ TEST_CASE("task: files a command changed outside the set are reported", "[agent]
     });
     CHECK(out.find("lol: files changed outside worker:src/net's set while it ran (by a command, or "
                    "by another agent): "
-                   "gen/out.txt, src/ui/moved.cpp") != std::string::npos);
+                   "gen/out.txt, old, src/ui/moved.cpp") != std::string::npos);
 }
 
 TEST_CASE("hive: cancel_all stops a running member", "[agent][subagents][concurrency]") {
@@ -600,7 +602,7 @@ TEST_CASE("task: a read-only agent whose command rewrites a dirty file is report
           "[agent][subagents]") {
     Hive_ h;
     h.dir.write("a.txt", "before\n");
-    h.shell.on("git status --porcelain", 0, " M a.txt\n"); // dirty before and after
+    h.shell.on("git status --porcelain", 0, porcelain_z({" M a.txt"})); // dirty before and after
     h.tools.add("bash", [&](const auto& c, const auto&) {
         h.dir.write("a.txt", "rewritten\n");
         return ok(c, "exit=0 (1 ms)");
@@ -673,4 +675,60 @@ TEST_CASE("task: an agent cancelled while it waits for a slot never starts",
     for (const auto& r : h.provider.requests()) {
         CHECK(task_of(r) != "second"); // the queued agent made no model request
     }
+}
+
+namespace {
+
+// A first task on lib/**; once its report released the claim, another agent takes the set; then
+// a follow-up to the first.
+asio::awaitable<std::vector<CallOutcome>> follow_up_after_steal(std::shared_ptr<Hive> hive,
+                                                                Ownership& ownership) {
+    std::vector<CallOutcome> v;
+    v.push_back(
+        co_await task(hive, {{"prompt", "first"}, {"files_owned", boost::json::array{"lib/**"}}}));
+    if (!ownership.claim("worker:other", {"lib/**"})) {
+        co_return v;
+    }
+    v.push_back(co_await task(hive, {{"prompt", "more"}, {"id", "worker:lib"}}, "b"));
+    co_return v;
+}
+
+} // namespace
+
+TEST_CASE("task: a follow-up that cannot reclaim its files is a tool error", "[agent][subagents]") {
+    Hive_ h;
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("done")); });
+    auto outs = with_hive(h, [&h](std::shared_ptr<Hive> hive) {
+        return follow_up_after_steal(std::move(hive), h.ownership);
+    });
+    REQUIRE(outs.size() == 2);
+    CHECK_FALSE(outs[0].result.is_error);
+    CHECK(outs[1].result.is_error);
+    CHECK(outs[1].result.content.starts_with("agent worker:lib could not start: "));
+}
+
+TEST_CASE("task: the audit reads raw pathnames and never opens what a symlink points at",
+          "[agent][subagents]") {
+    Hive_ h;
+    h.dir.write("a\tb.txt", "before\n");
+    REQUIRE(::mkfifo((h.dir.path() / "pipe").c_str(), 0600) == 0);
+    std::filesystem::create_symlink(h.dir.path() / "pipe", h.dir.path() / "link");
+    h.shell.on("git status --porcelain", 0, porcelain_z({" M a\tb.txt", "?? link"}));
+    h.tools.add("bash", [&](const auto& c, const auto&) {
+        h.dir.write("a\tb.txt", "after\n");
+        return ok(c, "exit=0 (1 ms)");
+    });
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("b", "bash", {{"command", "touch it"}})});
+        }
+        return say("done");
+    });
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive,
+                                {{"prompt", "x"}, {"files_owned", boost::json::array{"src/**"}}});
+    });
+    CHECK(out.result.content.find("files changed outside worker:src's set") != std::string::npos);
+    CHECK(out.result.content.find("a\tb.txt") != std::string::npos);
+    CHECK(out.result.content.find("link") == std::string::npos); // unchanged: not reported
 }

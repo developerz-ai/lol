@@ -2,6 +2,7 @@
 
 #include "lol/agent/history.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <format>
 #include <map>
@@ -35,37 +36,64 @@ std::int64_t bytes_tokens(std::span<const provider::Message> messages) {
     return bytes_to_tokens(bytes);
 }
 
-// The newest part of `msgs` that fits `budget` tokens, starting at a boundary, with a note in
-// front saying what was left out. `msgs` already ends with the compact prompt.
+// Cuts a message's text and tool output to about `budget` tokens, keeping each part's head.
+void cut_to(provider::Message& m, std::int64_t budget) {
+    auto left = static_cast<std::size_t>(std::max<std::int64_t>(budget, 0)) * 4;
+    auto cut = [&left](std::string& text) {
+        if (text.size() > left) {
+            text.resize(left);
+            text += "\n[… cut to fit the compact model's input]";
+        }
+        left -= std::min(left, text.size());
+    };
+    for (auto& part : m.parts) {
+        if (auto* t = std::get_if<provider::Text>(&part)) {
+            cut(t->text);
+        } else if (auto* r = std::get_if<provider::ToolResult>(&part)) {
+            cut(r->content);
+        }
+    }
+}
+
+// The newest part of `msgs` (history only, no compact prompt) that fits `budget` tokens, starting
+// at a boundary, with a note in front saying what was left out. When not even the last message
+// fits, it is cut down rather than sent whole.
 std::vector<provider::Message> fit_input(std::vector<provider::Message> msgs, std::int64_t budget) {
-    if (budget <= 0 || bytes_tokens(msgs) <= budget) {
+    if (budget <= 0 || msgs.empty() || bytes_tokens(msgs) <= budget) {
         return msgs;
     }
-    std::size_t start = msgs.size() - 1; // the compact prompt alone, at worst
+    constexpr std::int64_t kNoteTokens = 64;
+    const auto room = std::max<std::int64_t>(budget - kNoteTokens, 0);
+    std::optional<std::size_t> start;
     std::int64_t used = 0;
     for (std::size_t i = msgs.size(); i-- > 0;) {
         used += bytes_to_tokens(wire_bytes(msgs[i]));
-        if (used > budget) {
+        if (used > room) {
             break;
         }
         if (tail_boundary(msgs[i])) {
             start = i;
         }
     }
+    if (!start) {
+        start = msgs.size() - 1;
+        cut_to(msgs.back(), room);
+    }
     std::vector<provider::Message> out;
     out.push_back(user_message(std::format(
         "[{} earlier messages are left out: they do not fit the compact model's input. Summarise "
         "what follows; the goal and done-when are pinned separately.]",
-        start)));
-    if (msgs[start].role == provider::Role::user) {
+        *start)));
+    auto first = *start;
+    if (msgs[first].role == provider::Role::user) {
         // Two user turns in a row are not allowed everywhere: fold the note into the first.
         out.back().parts.insert(out.back().parts.end(),
-                                std::make_move_iterator(msgs[start].parts.begin()),
-                                std::make_move_iterator(msgs[start].parts.end()));
-        ++start;
+                                std::make_move_iterator(msgs[first].parts.begin()),
+                                std::make_move_iterator(msgs[first].parts.end()));
+        ++first;
     }
     out.insert(out.end(),
-               std::make_move_iterator(msgs.begin() + static_cast<std::ptrdiff_t>(start)),
+               std::make_move_iterator(msgs.begin() + static_cast<std::ptrdiff_t>(first)),
                std::make_move_iterator(msgs.end()));
     return out;
 }
@@ -210,8 +238,11 @@ std::size_t verbatim_tail_start(std::span<const provider::Message> history, std:
 boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
     std::vector<provider::Message>& history, std::string_view system, const Pins& pins) {
     auto tail = verbatim_tail_start(history);
-    // The summary request: the full history (cached prefix) + the compact prompt last.
-    std::vector<provider::Message> request_msgs = history;
+    // The summary request: the history (the cached prefix; past the compact model's input, the
+    // newest part that fits next to the prompt and system text), then the compact prompt last.
+    const auto reserved = bytes_to_tokens(prompt_.size() + system.size()) + 16;
+    auto request_msgs = fit_input(
+        history, input_budget_ <= 0 ? 0 : std::max<std::int64_t>(input_budget_ - reserved, 1));
     if (!request_msgs.empty() && request_msgs.back().role == provider::Role::user) {
         request_msgs.back().parts.emplace_back(provider::Text{"\n\n" + prompt_});
     } else {
@@ -220,7 +251,7 @@ boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
     provider::Request req;
     req.model = model_;
     req.system = std::string(system);
-    req.messages = fit_input(std::move(request_msgs), input_budget_);
+    req.messages = std::move(request_msgs);
     provider::NullSink sink; // the summary goes into the history: nobody watches it type
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {

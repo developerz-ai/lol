@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <format>
 #include <set>
 #if defined(__GNUC__) && !defined(__clang__)
@@ -30,6 +31,7 @@
 namespace lol::agent {
 
 namespace asio = boost::asio;
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -101,6 +103,29 @@ std::string format_duration(std::chrono::steady_clock::duration d) {
 
 } // namespace
 
+namespace {
+
+// What a path holds, for the post-run audit: a regular file's content, a symlink's target text
+// (never followed: it may point at a pipe), another kind by its type; 0 = gone.
+std::uint64_t entry_hash(const fs::path& path) {
+    std::error_code ec;
+    const auto st = fs::symlink_status(path, ec);
+    if (ec || !fs::exists(st)) {
+        return 0;
+    }
+    if (fs::is_symlink(st)) {
+        auto target = fs::read_symlink(path, ec);
+        return fnv1a("link:" + (ec ? std::string{} : target.string()));
+    }
+    if (fs::is_regular_file(st)) {
+        auto text = read_text(path);
+        return text ? fnv1a(*text) : fnv1a("unreadable");
+    }
+    return fnv1a(std::format("type:{}", static_cast<int>(st.type())));
+}
+
+} // namespace
+
 struct Hive::Member {
     std::string name;
     std::string role;
@@ -110,6 +135,7 @@ struct Hive::Member {
     std::unique_ptr<Agent> agent;
     std::shared_ptr<Mailbox> inbox;
     bool busy = false;
+    bool cancel_requested = false; // Esc before the agent existed: honoured once it does
 };
 
 std::shared_ptr<Hive> Hive::create(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup) {
@@ -132,8 +158,13 @@ std::size_t Hive::running() const {
 void Hive::cancel_all() {
     std::scoped_lock lock(mu_);
     for (const auto& [name, m] : members_) {
-        if (m->busy && m->agent) { // busy includes queued for a slot and mid-spawn
+        if (!m->busy) { // busy includes queued for a slot and mid-spawn
+            continue;
+        }
+        if (m->agent) {
             m->agent->cancel();
+        } else {
+            m->cancel_requested = true;
         }
     }
 }
@@ -217,10 +248,10 @@ asio::awaitable<void> Hive::run_background(std::shared_ptr<Hive> self,
                                            std::string brief,
                                            std::string parent) {
     auto report = co_await self->run_member(member, std::move(brief));
-    auto sent = self->deps_.post.send(member->name, parent, "finished:\n" + report);
+    auto sent = self->deps_.post.send(member->name, parent, "finished:\n" + report.text);
     if (!sent) {
         // The parent left (its run ended): the report still reaches the session log.
-        self->deps_.observer.on_mail(member->name, parent, "undelivered: " + report);
+        self->deps_.observer.on_mail(member->name, parent, "undelivered: " + report.text);
     }
     co_await self->done_.async_send(boost::system::error_code{},
                                     asio::as_tuple(asio::use_awaitable));
@@ -251,23 +282,30 @@ std::string Hive::unique_name_locked(std::string_view role, const std::vector<st
 
 asio::awaitable<std::map<std::string, std::uint64_t, std::less<>>> Hive::tree_state() {
     std::map<std::string, std::uint64_t, std::less<>> out;
-    auto r = co_await deps_.shell.run("git status --porcelain --untracked-files=all", deps_.cwd);
+    // -z: raw pathnames (no quoting of tabs or non-ASCII), NUL-terminated; a rename or copy is
+    // `XY to\0from\0`, and both sides count.
+    auto r = co_await deps_.shell.run("git status --porcelain -z --untracked-files=all", deps_.cwd);
     if (!r || r->exit_code != 0) {
         co_return out;
     }
     std::string_view rest = r->output;
+    auto next = [&rest] {
+        auto field = rest.substr(0, rest.find('\0'));
+        rest.remove_prefix(std::min(rest.size(), field.size() + 1));
+        return field;
+    };
     while (!rest.empty()) {
-        auto line = rest.substr(0, rest.find('\n'));
-        rest.remove_prefix(std::min(rest.size(), line.size() + 1));
-        if (line.size() < 4) {
+        const auto record = next();
+        if (record.size() < 4) {
             continue;
         }
-        auto path = line.substr(3);
-        if (auto arrow = path.find(" -> "); arrow != std::string_view::npos) {
-            path = path.substr(arrow + 4);
+        std::vector<std::string_view> paths{record.substr(3)};
+        if (record[0] == 'R' || record[0] == 'C') {
+            paths.push_back(next());
         }
-        auto text = read_text(deps_.cwd / path);
-        out.emplace(path, text ? fnv1a(*text) : 0);
+        for (auto path : paths) {
+            out.emplace(path, entry_hash(deps_.cwd / path));
+        }
     }
     co_return out;
 }
@@ -384,6 +422,9 @@ Hive::spawn(const boost::json::object& args) {
     {
         std::scoped_lock lock(mu_);
         member->agent = std::move(agent);
+        if (member->cancel_requested) {
+            member->agent->cancel(); // Esc arrived while it was being built: it never starts
+        }
     }
     co_return member;
 }
@@ -391,7 +432,7 @@ Hive::spawn(const boost::json::object& args) {
 #pragma GCC diagnostic pop
 #endif
 
-asio::awaitable<std::string> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
+asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
     co_await gate_.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
 
     struct Slot {
@@ -420,7 +461,8 @@ asio::awaitable<std::string> Hive::run_member(std::shared_ptr<Member> member, st
             std::scoped_lock lock(mu_);
             member->busy = false;
             --running_;
-            co_return std::format("agent {} could not start: {}", member->name, claimed.error());
+            co_return Report{
+                std::format("agent {} could not start: {}", member->name, claimed.error()), false};
         }
     }
     deps_.post.attach(member->name, member->inbox);
@@ -489,11 +531,12 @@ asio::awaitable<std::string> Hive::run_member(std::shared_ptr<Member> member, st
         member->busy = false;
         --running_;
     }
-    co_return std::format("agent {} · {} tok · {}\n{}",
-                          member->name,
-                          tokens,
-                          format_duration(std::chrono::steady_clock::now() - t0),
-                          body);
+    co_return Report{std::format("agent {} · {} tok · {}\n{}",
+                                 member->name,
+                                 tokens,
+                                 format_duration(std::chrono::steady_clock::now() - t0),
+                                 body),
+                     finished && finished->status == TurnEnd::Status::end_turn};
 }
 
 asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
@@ -526,7 +569,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                                         id));
         }
         member = it->second;
-        member->busy = true;           // taken under the lookup lock: a second follow-up is refused
+        member->busy = true; // taken under the lookup lock: a second follow-up is refused
+        member->cancel_requested = false;
         member->agent->clear_cancel(); // a new turn for an agent Esc stopped earlier
         brief = prompt; // it keeps its context; the follow-up is just the next user turn
     } else {
@@ -568,8 +612,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     }
 
     if (!background) {
-        co_return CallOutcome{
-            provider::ToolResult{call.id, co_await run_member(member, std::move(brief))}};
+        auto report = co_await run_member(member, std::move(brief));
+        co_return CallOutcome{provider::ToolResult{call.id, std::move(report.text), !report.ok}};
     }
     {
         std::scoped_lock lock(mu_);

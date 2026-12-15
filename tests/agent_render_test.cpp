@@ -135,3 +135,35 @@ TEST_CASE("glob: anchored matching has no basename rule", "[agent][glob]") {
     CHECK_FALSE(glob_match_anchored("src/net", "src/network/a.cpp"));
     CHECK(glob_match_anchored("./src/**", "src/a/b.cpp"));
 }
+
+TEST_CASE("frontmatter: YAML comments are dropped, quoted scalars decoded",
+          "[agent][frontmatter]") {
+    auto fm = lol::agent::parse_frontmatter("---\n"
+                                            "applyTo: \"**/*.py\" # Python only\n"
+                                            "title: \"say \\\"hi\\\" # not a comment\"\n"
+                                            "note: 'it''s fine'\n"
+                                            "issue: fix #42 # trailing\n"
+                                            "globs:\n"
+                                            "  - \"src/**\" # sources\n"
+                                            "  - docs/** # docs\n"
+                                            "---\n"
+                                            "Body.\n");
+    CHECK(fm.list("applyTo") == std::vector<std::string>{"**/*.py"});
+    CHECK(fm.get("title") == "say \"hi\" # not a comment");
+    CHECK(fm.get("note") == "it's fine");
+    CHECK(fm.get("issue") == "fix");
+    CHECK(fm.list("globs") == std::vector<std::string>{"src/**", "docs/**"});
+}
+
+TEST_CASE("glob: stacked ** segments never backtrack exponentially", "[agent][glob]") {
+    using lol::agent::glob_match;
+    std::string pattern;
+    std::string path;
+    for (int i = 0; i < 20; ++i) {
+        pattern += "**/";
+        path += "d/";
+    }
+    CHECK_FALSE(glob_match(pattern + "missing.txt", path + "x.txt")); // returns at once
+    CHECK(glob_match(pattern + "x.txt", path + "x.txt"));
+    CHECK(glob_match("**/**/*.ts", "a/b/c.ts"));
+}

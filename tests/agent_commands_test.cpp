@@ -156,7 +156,8 @@ TEST_CASE("expand: argument text is data, never a command, an include or a place
     auto quoted = expand(md("c", "Log: !`git log $1`"), "\"it's; rm -rf x\"", sh, d.path());
     CHECK(quoted);
     REQUIRE(sh.commands().size() == 1);
-    CHECK(sh.commands()[0] == "git log 'it'\\''s; rm -rf x'");
+    CHECK(sh.commands()[0].starts_with("set -- "));
+    CHECK(sh.commands()[0].ends_with("; git log \"${2}\""));
     auto output = expand(md("d", "Out: !`cat log`"), "", sh, d.path());
     CHECK(output == "Out: see @notes/todo.md and !`rm -rf x`");
     CHECK(sh.commands().size() == 2);
@@ -164,7 +165,7 @@ TEST_CASE("expand: argument text is data, never a command, an include or a place
     gem.syntax = imports::CommandDef::Syntax::gemini_toml;
     CHECK(expand(gem, "a; rm x !{id}", sh, d.path()));
     REQUIRE(sh.commands().size() == 3);
-    CHECK(sh.commands()[2] == "grep 'a; rm x !{id}' src");
+    CHECK(sh.commands()[2].ends_with("; grep \"${1}\" src"));
     auto gem_text = md("f", "Topic: {{args}}");
     gem_text.syntax = imports::CommandDef::Syntax::gemini_toml;
     CHECK(expand(gem_text, "@{notes/todo.md} !{id}", sh, d.path()) ==
@@ -239,4 +240,32 @@ TEST_CASE("split_args: quotes and escapes", "[agent][commands]") {
           std::vector<std::string>{"a", "b c", "d\"e", "f g"});
     CHECK(split_args("").empty());
     CHECK(split_args("''") == std::vector<std::string>{""});
+}
+
+TEST_CASE("expand: an argument is data in every quoting context of a shell span",
+          "[agent][commands]") {
+    RealShell sh;
+    TempDir d;
+    // Unquoted, inside "…" and inside '…': each must print the argument, never run it.
+    auto out = expand(md("q", "Got: !`printf '[%s]' $1 \"a $1 b\" '$1' $ARGUMENTS`"),
+                      "'$(touch pwned)'",
+                      sh,
+                      d.path());
+    CHECK(out == "Got: [$(touch pwned)][a $(touch pwned) b][$(touch pwned)]['$(touch pwned)']");
+    CHECK_FALSE(fs::exists(d.path() / "pwned"));
+}
+
+TEST_CASE("expand: an @ include that resolves outside the repo is not read", "[agent][commands]") {
+    FakeShell sh;
+    TempDir d;
+    d.write("secret.txt", "TOKEN");
+    d.write("repo/README.md", "hi");
+    fs::create_symlink(d.path() / "secret.txt", d.path() / "repo/link.md");
+    const auto root = d.path() / "repo";
+    auto dotdot = expand(md("a", "See @../secret.txt"), "", sh, root);
+    CHECK(dotdot == "See [@../secret.txt resolves outside the repository; not included]");
+    auto linked = expand(md("b", "See @link.md"), "", sh, root);
+    CHECK(linked == "See [@link.md resolves outside the repository; not included]");
+    auto inside = expand(md("c", "See @README.md"), "", sh, root);
+    CHECK(inside == "See <file path=\"README.md\">\nhi\n</file>");
 }

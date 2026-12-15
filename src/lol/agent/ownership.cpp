@@ -39,6 +39,29 @@ bool overlaps(std::string_view a, std::string_view b) {
            glob_match_anchored(b, pa);
 }
 
+std::string normalize_claim(std::string_view glob) {
+    while (glob.starts_with("./")) {
+        glob.remove_prefix(2);
+    }
+    std::string out;
+    for (std::size_t i = 0; i < glob.size(); ++i) {
+        // `a//b` and `a/./b` → `a/b`
+        if (glob[i] == '/' && !out.empty() && out.back() == '/') {
+            continue;
+        }
+        if (glob[i] == '.' && !out.empty() && out.back() == '/' &&
+            (i + 1 == glob.size() || glob[i + 1] == '/')) {
+            ++i;
+            continue;
+        }
+        out += glob[i];
+    }
+    while (out.size() > 1 && out.back() == '/') {
+        out.pop_back();
+    }
+    return out;
+}
+
 } // namespace
 
 std::string Ownership::relative(const std::filesystem::path& path) const {
@@ -48,6 +71,10 @@ std::string Ownership::relative(const std::filesystem::path& path) const {
 
 std::expected<void, std::string> Ownership::claim(std::string agent,
                                                   std::vector<std::string> globs) {
+    // One spelling per set: `./src/`, `src/` and `src` are compared and stored as `src`.
+    for (auto& g : globs) {
+        g = normalize_claim(g);
+    }
     std::scoped_lock lock(mu_);
     for (const auto& [holder, held] : claims_) {
         if (holder == agent) {

@@ -11,12 +11,49 @@
 #include <charconv>
 #include <cstddef>
 #include <format>
+#include <set>
 
 namespace lol::agent {
 
 namespace fs = std::filesystem;
 
 namespace {
+
+// git's empty tree: the diff baseline of a repo that had no commit when the run started.
+constexpr std::string_view kEmptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+// A recorded command on one ledger line: line breaks and tabs shown escaped.
+std::string one_line(std::string_view command) {
+    std::string out;
+    out.reserve(command.size());
+    for (const char c : command) {
+        if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// Is `path` (resolved, symlinks followed) inside `root`?
+bool inside(const fs::path& root, const fs::path& path) {
+    std::error_code ec;
+    auto r = fs::canonical(root, ec);
+    if (ec) {
+        return false;
+    }
+    auto p = fs::canonical(path, ec);
+    if (ec) {
+        return false;
+    }
+    auto rel = p.lexically_relative(r);
+    return !rel.empty() && *rel.begin() != "..";
+}
 
 std::string_view trim(std::string_view s) {
     auto b = s.find_first_not_of(" \t\r\n");
@@ -57,16 +94,17 @@ bool is_verdict_object(const boost::json::value& v) {
 } // namespace
 
 std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
-    // Prose around the JSON may hold braces of its own: try each `{` as the start of one complete
-    // JSON value and take the first that is a verdict object.
+    // Prose around the JSON may hold braces of its own. A `{` that starts one complete JSON value
+    // is consumed as a unit (an object nested in it is never a verdict); one that does not is
+    // prose. The first top-level verdict object wins.
     std::optional<boost::json::value> found;
     bool any_json = false;
-    for (auto open = text.find('{'); open != std::string_view::npos && !found;
-         open = text.find('{', open + 1)) {
+    for (auto open = text.find('{'); open != std::string_view::npos && !found;) {
         boost::json::stream_parser p;
         boost::system::error_code ec;
-        p.write_some(text.data() + open, text.size() - open, ec);
+        const auto used = p.write_some(text.data() + open, text.size() - open, ec);
         if (ec || !p.done()) {
+            open = text.find('{', open + 1);
             continue;
         }
         auto value = p.release();
@@ -74,6 +112,7 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         if (is_verdict_object(value)) {
             found = std::move(value);
         }
+        open = text.find('{', open + used);
     }
     if (!found) {
         if (!any_json) {
@@ -144,7 +183,8 @@ std::string Evidence::render() const {
         out += "(none: no command was run in this session)\n";
     }
     for (const auto& c : commands) {
-        out += std::format("- [{}] {} → exit {}\n", c.agent, c.command, c.exit_code);
+        // One line per record: a multi-line command (a heredoc) cannot fake a row of its own.
+        out += std::format("- [{}] {} → exit {}\n", c.agent, one_line(c.command), c.exit_code);
     }
     out += "\nDiff vs the run's start commit:\n";
     out += diff_stat.empty() ? "(no changes)\n" : diff_stat + "\n";
@@ -159,8 +199,14 @@ std::uint64_t Evidence::fingerprint() const {
     auto h = fnv1a(diff_stat);
     h = fnv1a(pr_states, h);
     h = fnv1a(status_yml, h);
+    // The set of outcomes, not their order: re-running the same failing checks in turn is no
+    // new evidence.
+    std::set<std::string> outcomes;
     for (const auto& c : commands) {
-        h = fnv1a(std::format("{}\x1f{}\x1f{}", c.agent, c.command, c.exit_code), h);
+        outcomes.insert(std::format("{}\x1f{}\x1f{}", c.agent, c.command, c.exit_code));
+    }
+    for (const auto& o : outcomes) {
+        h = fnv1a(o, h);
     }
     return h;
 }
@@ -193,11 +239,14 @@ std::optional<fs::path> plan_status_in(std::string_view goal, const fs::path& cw
 }
 
 boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell, fs::path cwd) {
-    auto r = co_await shell.run("git rev-parse HEAD", std::move(cwd));
-    if (!r || r->exit_code != 0) {
-        co_return std::string{};
+    auto r = co_await shell.run("git rev-parse --verify -q HEAD", cwd);
+    if (r && r->exit_code == 0) {
+        co_return std::string(trim(r->output));
     }
-    co_return std::string(trim(r->output));
+    // No HEAD yet: inside a repo the baseline is the empty tree, so commits made during the run
+    // still show as changes; outside one there is no baseline.
+    auto repo = co_await shell.run("git rev-parse --git-dir", std::move(cwd));
+    co_return repo && repo->exit_code == 0 ? std::string(kEmptyTree) : std::string{};
 }
 
 // GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
@@ -256,8 +305,14 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     }
 
     if (auto status = plan_status_in(goal, cwd_)) {
-        auto text = read_text(*status);
-        ev.status_yml = text ? *text : "unavailable: " + text.error();
+        // Read only what lives in the checkout: a symlink out of it is not evidence.
+        if (!inside(cwd_, *status)) {
+            ev.status_yml = std::format("unavailable: {} resolves outside the checkout",
+                                        status->lexically_relative(cwd_).generic_string());
+        } else {
+            auto text = read_text(*status);
+            ev.status_yml = text ? *text : "unavailable: " + text.error();
+        }
     }
     co_return ev;
 }

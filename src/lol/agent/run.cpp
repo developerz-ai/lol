@@ -1,5 +1,9 @@
 #include "lol/agent/run.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 
 #include <array>
@@ -96,6 +100,26 @@ std::vector<std::string_view> missing_report_sections(std::string_view report) {
     return missing;
 }
 
+namespace {
+
+// Runs work done on the agent's behalf (evidence, the judge) bound to its Esc. An exception is
+// Esc when the agent says so; otherwise it is a failure, returned with its message.
+template <typename T>
+boost::asio::awaitable<std::expected<T, std::string>>
+on_behalf(std::shared_ptr<boost::asio::cancellation_signal> sig, boost::asio::awaitable<T> op) {
+    auto ex = co_await boost::asio::this_coro::executor;
+    try {
+        co_return co_await boost::asio::co_spawn(
+            ex,
+            std::move(op),
+            boost::asio::bind_cancellation_slot(sig->slot(), boost::asio::use_awaitable));
+    } catch (const std::exception& e) {
+        co_return std::unexpected(std::string(e.what()));
+    }
+}
+
+} // namespace
+
 boost::asio::awaitable<RunResult>
 drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& observer) {
     RunResult result;
@@ -137,16 +161,29 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
 
         auto pins = goal.pins();
-        // Esc during evidence or judging ends the drive: a verdict that lands after it is dropped.
-        auto evidence = co_await judging->evidence.collect(end.text, judging->commands, pins.goal);
+        // Esc during evidence or judging aborts them and ends the drive; a late verdict is dropped.
+        auto collected = co_await on_behalf(
+            agent.signal(), judging->evidence.collect(end.text, judging->commands, pins.goal));
         if (agent.cancelled()) {
             result.status = RunResult::Status::cancelled;
             co_return result;
         }
-        auto verdict = co_await judging->judge.judge(pins.goal, pins.done_when, evidence);
-        if (!verdict && !agent.cancelled()) {
+        if (!collected) {
+            result.status = RunResult::Status::failed;
+            result.report = end.text + "\n\nlol: collecting evidence failed: " + collected.error();
+            co_return result;
+        }
+        const auto& evidence = *collected;
+        std::expected<Verdict, std::string> verdict = std::unexpected(std::string{});
+        for (int attempt = 0; attempt < 2 && !verdict && !agent.cancelled(); ++attempt) {
             // One retry: a judge that answered prose instead of JSON usually complies next time.
-            verdict = co_await judging->judge.judge(pins.goal, pins.done_when, evidence);
+            auto judged = co_await on_behalf(
+                agent.signal(), judging->judge.judge(pins.goal, pins.done_when, evidence));
+            if (judged) {
+                verdict = std::move(*judged);
+            } else {
+                verdict = std::unexpected(judged.error());
+            }
         }
         if (agent.cancelled()) {
             result.status = RunResult::Status::cancelled;

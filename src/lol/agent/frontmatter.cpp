@@ -15,12 +15,48 @@ std::string_view trim(std::string_view s) {
     return s.substr(b, s.find_last_not_of(ws) - b + 1);
 }
 
+// A YAML scalar's value: quotes removed and decoded (`\"`, `\\`, `\n`, `\t` in double quotes;
+// `''` in single quotes); a plain scalar as written.
 std::string unquote(std::string_view s) {
     s = trim(s);
-    if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front()) {
-        s = s.substr(1, s.size() - 2);
+    if (s.size() < 2 || (s.front() != '"' && s.front() != '\'') || s.back() != s.front()) {
+        return std::string(s);
     }
-    return std::string(s);
+    const char q = s.front();
+    s = s.substr(1, s.size() - 2);
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (q == '"' && s[i] == '\\' && i + 1 < s.size()) {
+            const char e = s[++i];
+            out += e == 'n' ? '\n' : e == 't' ? '\t' : e;
+        } else if (q == '\'' && s[i] == '\'' && i + 1 < s.size() && s[i + 1] == '\'') {
+            out += '\'';
+            ++i;
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+
+// The value without a trailing YAML comment: `#` at the start or after a space, outside quotes.
+std::string_view strip_comment(std::string_view s) {
+    char quote = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (quote != 0) {
+            if (c == '\\' && quote == '"') {
+                ++i; // an escaped character, never the closing quote
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '#' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t')) {
+            return trim(s.substr(0, i));
+        }
+    }
+    return trim(s);
 }
 
 // Splits at commas outside quotes and `{…}` groups: `"a,b", c` → {a,b ; c} and
@@ -60,7 +96,7 @@ std::vector<std::string> split_commas(std::string_view raw) {
 // `[a, "b", c]` → {a, b, c}, listed; anything else is one scalar (descriptions keep their
 // commas).
 Frontmatter::Field field_of(std::string key, std::string_view raw) {
-    raw = trim(raw);
+    raw = strip_comment(raw);
     if (raw.empty()) {
         return {std::move(key), {}, false};
     }
@@ -134,7 +170,7 @@ Frontmatter parse_frontmatter(std::string_view text) {
             continue;
         }
         if (t.starts_with("- ") && !fields.empty()) {
-            fields.back().values.push_back(unquote(t.substr(2)));
+            fields.back().values.push_back(unquote(strip_comment(t.substr(2))));
             fields.back().listed = true;
             continue;
         }

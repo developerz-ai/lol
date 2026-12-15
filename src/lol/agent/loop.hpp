@@ -57,9 +57,10 @@ struct Services {
 };
 
 inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
-inline constexpr std::size_t kSpillPreview = 2048; // inline head of a spilled result
-inline constexpr int kLoopNote = 3;                // the 3rd identical call gets a reminder
-inline constexpr int kLoopRefuse = 8;              // the 8th is refused
+inline constexpr std::size_t kSpillPreview = 2048;  // inline head of a spilled result
+inline constexpr std::size_t kSpillNoticeMax = 512; // room kept for one spill notice
+inline constexpr int kLoopNote = 3;                 // the 3rd identical call gets a reminder
+inline constexpr int kLoopRefuse = 8;               // the 8th is refused
 inline constexpr int kMalformedSwitch = 3;
 inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut at max_tokens
 
@@ -100,6 +101,11 @@ public:
     void clear_cancel();
 
     [[nodiscard]] bool cancelled() const { return cancelled_; }
+
+    // The signal Esc fires for the current turn: bind work done on this agent's behalf outside
+    // run() (evidence, the judge) to it. Shared with the handler cancel() posts, which may run
+    // after this agent is gone; clear_cancel swaps in a fresh one so a late emit hits nothing.
+    [[nodiscard]] std::shared_ptr<boost::asio::cancellation_signal> signal() const;
 
     // Also called on `cancel` (the hive stops the agents this one is waiting on). Register
     // before the agent runs.
@@ -145,12 +151,10 @@ private:
     std::size_t model_index_ = 0;
     int malformed_streak_ = 0;
     std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
-    // The current run's signal (cancel_mu_). Shared with the handler cancel() posts, which may run
-    // after this agent is gone; clear_cancel swaps in a fresh one so a late emit hits nothing.
-    [[nodiscard]] std::shared_ptr<boost::asio::cancellation_signal> signal() const;
     mutable std::mutex cancel_mu_;
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
+    std::size_t spills_ = 0;   // spill files written: part of each name, so names never collide
     int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive
     int truncated_streak_ = 0; // text replies cut at max_tokens in a row
     std::atomic<bool> cancelled_{false};

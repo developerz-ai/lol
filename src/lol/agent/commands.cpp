@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <system_error>
 #include <vector>
 
@@ -49,6 +50,12 @@ file_block(const fs::path& root, std::string_view rel, std::size_t& budget) {
     std::error_code ec;
     if (!fs::is_regular_file(p, ec)) {
         return std::unexpected(std::format("@{}: no such file", rel));
+    }
+    // Checked where it is read: `@/etc/…`, `@../…` or a symlink out of the repo is not included.
+    auto real = fs::canonical(p, ec);
+    auto inside = ec ? fs::path{} : real.lexically_relative(fs::canonical(root, ec));
+    if (ec || inside.empty() || *inside.begin() == "..") {
+        return std::format("[@{} resolves outside the repository; not included]", rel);
     }
     auto head = read_head(p, std::min(kIncludeCap, budget));
     if (!head) {
@@ -178,18 +185,44 @@ struct Segment {
     std::string value; // text: placeholders filled · shell: the command · file: the path
 };
 
+// Where a placeholder sits: prompt text, or inside a shell span outside quotes, in double
+// quotes or in single quotes.
+enum class Where : std::uint8_t { text, shell, shell_double, shell_single };
+
 // The arguments a template refers to, and whether it referred to any.
 class Args {
 public:
     explicit Args(std::string_view all) : all_(all), parts_(split_args(all)) {}
 
-    // `$ARGUMENTS` / `{{args}}` (index 0 = all) or `$1`..`$9`; `quoted` inside a shell span.
-    std::string get(std::size_t index, bool quoted) {
+    // `$ARGUMENTS` / `{{args}}` (index 0 = all) or `$1`..`$9`. In text, the value. In a shell span,
+    // never the value: a reference to positional parameter index+1, which the span's
+    // `set -- …` prefix binds, so argument text is data in every quoting context.
+    std::string get(std::size_t index, Where where) {
         used_ = true;
-        std::string v = index == 0                  ? std::string(all_)
-                        : index - 1 < parts_.size() ? parts_[index - 1]
-                                                    : std::string{};
-        return quoted ? shell_quote(v) : v;
+        if (where == Where::text) {
+            return index == 0                  ? std::string(all_)
+                   : index - 1 < parts_.size() ? parts_[index - 1]
+                                               : std::string{};
+        }
+        const auto ref = std::format("${{{}}}", index + 1);
+        switch (where) {
+        case Where::shell_double:
+            return ref; // expanded once inside "…", never re-parsed
+        case Where::shell_single:
+            return std::format("'\"{}\"'", ref); // leave the '…', expand quoted, reopen it
+        default:
+            return std::format("\"{}\"", ref);
+        }
+    }
+
+    // `set -- 'all' 'arg1' … 'arg9'; `: the values a shell span's references read.
+    [[nodiscard]] std::string positional_prefix() const {
+        std::string out = "set -- " + shell_quote(all_);
+        for (std::size_t i = 0; i < 9; ++i) {
+            out += ' ';
+            out += shell_quote(i < parts_.size() ? std::string_view(parts_[i]) : "");
+        }
+        return out + "; ";
     }
 
     [[nodiscard]] bool used() const { return used_; }
@@ -201,24 +234,47 @@ private:
 };
 
 // Fills placeholders in one left-to-right pass over template text (never over a substitution).
-std::string fill(std::string_view text, Args& args, bool gemini, bool quoted) {
+// In a shell span (`shell`) it tracks the quoting the template is in, so each reference fits
+// its context; `used` says whether any placeholder was filled.
+std::string fill(std::string_view text, Args& args, bool gemini, bool shell, bool& used) {
     std::string out;
+    Where where = shell ? Where::shell : Where::text;
     std::size_t i = 0;
     while (i < text.size()) {
+        std::optional<std::size_t> index;
+        std::size_t width = 0;
         if (gemini && text.substr(i).starts_with("{{args}}")) {
-            out += args.get(0, quoted);
-            i += 8;
+            index = 0;
+            width = 8;
         } else if (!gemini && text.substr(i).starts_with("$ARGUMENTS")) {
-            out += args.get(0, quoted);
-            i += 10;
+            index = 0;
+            width = 10;
         } else if (!gemini && text[i] == '$' && i + 1 < text.size() && text[i + 1] >= '1' &&
                    text[i + 1] <= '9') {
-            out += args.get(static_cast<std::size_t>(text[i + 1] - '0'), quoted);
-            i += 2;
-        } else {
-            out += text[i];
-            ++i;
+            index = static_cast<std::size_t>(text[i + 1] - '0');
+            width = 2;
         }
+        if (index) {
+            out += args.get(*index, where);
+            used = true;
+            i += width;
+            continue;
+        }
+        const char c = text[i];
+        if (shell) {
+            if (c == '\\' && where != Where::shell_single && i + 1 < text.size()) {
+                out += text.substr(i, 2); // an escaped character changes no quoting
+                i += 2;
+                continue;
+            }
+            if (c == '\'' && where != Where::shell_double) {
+                where = where == Where::shell_single ? Where::shell : Where::shell_single;
+            } else if (c == '"' && where != Where::shell_single) {
+                where = where == Where::shell_double ? Where::shell : Where::shell_double;
+            }
+        }
+        out += c;
+        ++i;
     }
     return out;
 }
@@ -247,7 +303,8 @@ parse_template(std::string_view tmpl, Args& args, bool gemini, const fs::path& r
     std::string literal;
     auto flush = [&] {
         if (!literal.empty()) {
-            out.push_back({Segment::Kind::text, fill(literal, args, gemini, false)});
+            bool used = false;
+            out.push_back({Segment::Kind::text, fill(literal, args, gemini, false, used)});
             literal.clear();
         }
     };
@@ -259,8 +316,9 @@ parse_template(std::string_view tmpl, Args& args, bool gemini, const fs::path& r
             auto end = gemini ? closing_brace(tmpl, i + 2) : tmpl.find(shell_close, i + 2);
             if (end != std::string_view::npos) {
                 flush();
-                out.push_back({Segment::Kind::shell,
-                               fill(tmpl.substr(i + 2, end - i - 2), args, gemini, true)});
+                bool used = false;
+                auto cmd = fill(tmpl.substr(i + 2, end - i - 2), args, gemini, true, used);
+                out.push_back({Segment::Kind::shell, used ? args.positional_prefix() + cmd : cmd});
                 i = end + 1;
                 continue;
             }
