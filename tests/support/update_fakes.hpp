@@ -56,9 +56,14 @@ private:
     std::filesystem::path dir_;
 };
 
+// The whole file; throws (failing the test) when it cannot be read.
 inline std::string read_file(const std::filesystem::path& path) {
+    std::string out(std::filesystem::file_size(path), '\0');
     std::ifstream in(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    if (!in.read(out.data(), static_cast<std::streamsize>(out.size()))) {
+        throw std::runtime_error("cannot read " + path.string());
+    }
+    return out;
 }
 
 inline void
