@@ -156,8 +156,8 @@ TEST_CASE("cancelling a wait and dropping the child leaves nothing",
     bool aborted = false;
     asio::co_spawn(
         io,
-        [](std::shared_ptr<Child> c) -> asio::awaitable<int> {
-            co_return co_await c->wait();
+        [](std::shared_ptr<Child> waited) -> asio::awaitable<int> {
+            co_return co_await waited->wait();
         }(child),
         asio::bind_cancellation_slot(cancel.slot(),
                                      [&](std::exception_ptr e, int) { aborted = e != nullptr; }));
