@@ -75,43 +75,54 @@ def giveup():
 
 
 def non_blocking():
-    # The backoff wait must go through the event loop. Deterministic, no clock: the probe swaps
-    # in a recording time.sleep and a recording asyncio.sleep (which still yields, at once),
-    # then asserts that each of the two retry waits was an awaited asyncio.sleep of the
-    # interval and that nothing slept the thread. Descheduling the process cannot change what
-    # was called.
+    # The backoff wait must not block the event loop, whatever primitive it waits on
+    # (asyncio.sleep, a call_later future, a condition). Two signals, neither timed:
+    # - a spinner coroutine counts loop turns; across each retry wait it must make progress.
+    #   A pending callback runs before a timer that came due later, so even a process paused for
+    #   the whole wait lets the spinner turn at least once before the retry resumes;
+    # - time.sleep is replaced by a recorder: a wait that sleeps the thread is blocking even if
+    #   it yields afterwards.
     import time
 
-    thread_sleeps, loop_sleeps = [], []
-    real_asyncio_sleep, real_time_sleep = asyncio.sleep, time.sleep
-
-    def thread_sleep(seconds):
-        thread_sleeps.append(seconds)
-
-    async def loop_sleep(delay, result=None, **_):  # **_: the loop= argument of older Pythons
-        loop_sleeps.append(delay)
-        return await real_asyncio_sleep(0, result)
-
-    calls = []
+    thread_sleeps = []
+    real_time_sleep = time.sleep
+    turns = [0]
+    at_failure, at_retry, calls = [], [], []
 
     @backoff.on_exception(backoff.constant, ValueError, max_tries=3, jitter=None, interval=0.3)
     async def flaky():
+        if calls:
+            at_retry.append(turns[0])
         calls.append(1)
         if len(calls) < 3:
+            at_failure.append(turns[0])
             raise ValueError("again")
         return "ok"
 
-    time.sleep, asyncio.sleep = thread_sleep, loop_sleep
+    async def spin():
+        while True:
+            turns[0] += 1
+            await asyncio.sleep(0)
+
+    async def main():
+        spinner = asyncio.ensure_future(spin())
+        await asyncio.sleep(0)  # the spinner is running before the first try
+        try:
+            return await flaky()
+        finally:
+            spinner.cancel()
+
+    time.sleep = thread_sleeps.append
     try:
-        result = asyncio.run(flaky())
+        result = asyncio.run(main())
     finally:
-        time.sleep, asyncio.sleep = real_time_sleep, real_asyncio_sleep
+        time.sleep = real_time_sleep
     check(result == "ok", "the retried coroutine must finish")
-    check(len(calls) == 3, f"expected 3 tries, got {len(calls)}")
+    check(len(at_retry) == 2, f"expected 2 retries, saw {len(at_retry)}")
     check(not [s for s in thread_sleeps if s > 0],
           f"a backoff wait slept the thread (time.sleep{thread_sleeps}) and blocked the event loop")
-    waits = [d for d in loop_sleeps if d and abs(d - 0.3) < 1e-6]
-    check(len(waits) == 2, f"each of the 2 retry waits must await asyncio.sleep(0.3); saw {loop_sleeps}")
+    for n, (before, after) in enumerate(zip(at_failure, at_retry), 1):
+        check(after > before, f"backoff wait {n} blocked the event loop: no other coroutine ran during it")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ cp "$src" "$keep/orig"
 # swapped xmltodict.py for a symlink, the rename replaces the link and its target is untouched.
 restore() {
   local fresh
-  fresh=$(mktemp ./.xmltodict.restore.XXXXXX) && cp "$keep/orig" "$fresh" && mv -f "$fresh" "$src"
+  fresh=$(mktemp ./.xmltodict.restore.XXXXXX) && cp "$keep/orig" "$fresh" && mv -fT -- "$fresh" "$src"
 }
 trap 'restore; rm -rf "$keep"' EXIT
 fail=0

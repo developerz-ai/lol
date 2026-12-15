@@ -525,14 +525,15 @@ def changed_since(work: Path, base: str) -> set[str]:
     return found
 
 
-def added_lines(work: Path, base: str, path: str) -> str:
-    """Every line added to `path` in any of the three views. --text: a NUL byte must not turn
-    the diff into "Binary files differ" and hide what was added."""
+def added_lines(work: Path, base: str, path: str, views=CHANGE_VIEWS) -> str:
+    """Every line added to `path` in the given views. --text: a NUL byte must not turn the diff
+    into "Binary files differ"; split on newline only, so a form feed or other separator
+    inside a line never cuts its "+" prefix off the rest."""
     out = []
-    for view in CHANGE_VIEWS:
+    for view in views:
         diff = tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
                         "-U0", base, *view, "--", path)
-        out += [line for line in diff.splitlines() if line.startswith("+")]
+        out += [line for line in diff.split("\n") if line.startswith("+")]
     return "\n".join(out)
 
 
@@ -580,10 +581,15 @@ def junk(work: Path, base: str, before: Baseline) -> list[str]:
              if JUNK_PATH.search(p) or (KEY_PATH.search(p) and not TEST_FIXTURE.search(p))]
     found += [f"tracked but ignored: {redact(p)}"
               for p in sorted(ignored_but_tracked(work) - before.ignored_tracked)]
-    scanned = sorted(new)
+    # Secrets: the committed and staged views are always the agent's (setup commits and stages
+    # nothing), whatever the working tree shows now; the working view of a setup artifact left
+    # exactly as setup made it is exempt.
+    committed_or_staged = (("HEAD",), ("--cached",))
     secret = False
-    for path in (p for p in scanned if p not in new_files):
-        secret = secret or leaks(path, added_lines(work, base, path))
+    for path in sorted(changed_since(work, base)):
+        views = committed_or_staged if before.untouched(work, path) else CHANGE_VIEWS
+        secret = secret or leaks(path, added_lines(work, base, path, views))
+    scanned = sorted(new)
     for path in (p for p in scanned if p in new_files):
         full = work / path
         try:

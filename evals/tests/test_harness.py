@@ -620,6 +620,32 @@ class TestHarness(unittest.TestCase):
             (work / "calc.py").write_bytes(FIXED.encode() + b"\0" + f"KEY = '{self.TOKEN}'\n".encode())
         self.assertIn("a secret in the added lines", self.junk_after(make))
 
+    def test_a_token_after_a_form_feed_is_found(self):
+        def make(work):
+            (work / "calc.py").write_text(FIXED + f"x = 1\f KEY = '{self.TOKEN}'\n")
+        self.assertIn("a secret in the added lines", self.junk_after(make))
+
+    def test_a_staged_secret_in_a_setup_edited_file_restored_on_disk_is_found(self):
+        task = self.lazy_task()
+        work = self.ws.checkout(task, "setupstaged")
+        (work / "calc.py").write_text(FIXED)  # setup's edit
+        before = harness.baseline(work, task.base)
+        st = (work / "calc.py").stat()
+        (work / "calc.py").write_text(FIXED + f"KEY = '{self.TOKEN}'\n")
+        git(work, "add", "calc.py")
+        (work / "calc.py").write_text(FIXED)  # back to setup's content and mtime on disk
+        os.utime(work / "calc.py", ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertTrue(before.untouched(work, "calc.py"))
+        self.assertIn("a secret in the added lines", harness.junk(work, task.base, before))
+
+    def test_a_committed_secret_shadowed_by_an_untracked_clean_copy_is_found(self):
+        def make(work):
+            (work / "calc.py").write_text(FIXED + f"KEY = '{self.TOKEN}'\n")
+            git(work, "commit", "-qam", "secret")
+            git(work, "rm", "-q", "--cached", "calc.py")
+            (work / "calc.py").write_text(FIXED)
+        self.assertIn("a secret in the added lines", self.junk_after(make))
+
     def test_a_token_in_a_test_file_is_still_a_secret(self):
         def make(work):
             (work / "tests").mkdir()
