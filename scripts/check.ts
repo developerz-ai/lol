@@ -48,11 +48,12 @@ port changed or was deleted.
 
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/ or scripts/ changed, and for C++: the debug build, clang-tidy on the touched
-.cpp files and those including a touched header, and the tests of the touched modules (ctest label
-<module> = the Catch2 tag). Passing exits 79.
+.cpp files and those including a touched header, and the tests of every module those files belong to
+(ctest label <module> = the Catch2 tag); a prompts/ or skills/ change builds and runs every fast
+test (they are compiled in). Passing exits 79.
 
 Output: one summary line with each step's time; on failure the error lines and the log path.
-Full logs in tmp/lol/check/ (LOL_VERBOSE=1 streams them; CI always does).
+Full logs in tmp/lol/check/last/ (one dir per run; LOL_VERBOSE=1 streams them; CI always does).
 
 Exit codes: 0 the full gate (or the stages selected) passes · 79 the scoped gate passed, CI
 grades the rest · 75 a precondition is missing (a tool, vcpkg, a compiler): refused to grade ·
@@ -144,12 +145,12 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     throw usage(`${SCRIPT}: bad LOL_TIDY_SHARD=${shardText} (want k/n with 1 <= k <= n)`);
   const has = (s: Stage): boolean => stages.includes(s);
   const cxxStages = has('asan') || has('tidy') || has('tsan');
-  let cxx = '';
+  let cxx = { cxx: '', cc: '' };
   if (has('tidy')) await llvmTool(c.run, SCRIPT, 'clang-tidy'); // refuse before any build
   if (cxxStages) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
-    cxx = (await needCxx(c.run, SCRIPT, c.env)).cxx;
+    cxx = await needCxx(c.run, SCRIPT, c.env);
     await c.steps.markCcache();
   }
   if (has('public-tree')) {
@@ -227,10 +228,12 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
   }
   if (rel.some(isTooling)) await scriptsStage(c);
   let linted = 0;
-  if (cpp.length > 0 || modules.length > 0) {
+  // Prompts and skills are compiled in (generated/lol/embedded.hpp): any test may read them.
+  const embedded = rel.some((p) => /^(prompts|skills)\//.test(p));
+  if (cpp.length > 0 || modules.length > 0 || embedded) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
-    const { cxx } = await needCxx(c.run, SCRIPT, c.env);
+    const cxx = await needCxx(c.run, SCRIPT, c.env);
     await c.steps.markCcache();
     await configure(c.steps, c.root, 'debug', cxx);
     await build(c.steps, c.root, 'debug');
@@ -239,25 +242,34 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
       throw refuse(
         `${SCRIPT}: no build/debug/compile_commands.json, so nothing can be linted: reconfigure the debug preset`,
       );
-    const lint = includers(cpp, await c.git.sources()).filter(
-      (f) => f !== 'src/boost_impl.cpp' && built.has(f),
+    const reached = includers(cpp, await c.git.sources()).filter(
+      (f) => f !== 'src/boost_impl.cpp' && f.endsWith('.cpp'),
     );
+    // A translation unit the debug build should compile but does not list is a broken compile
+    // database, not "nothing to lint". Only the sanitizer canaries are absent by design.
+    const absent = reached.filter((f) => !built.has(f) && !f.startsWith('tests/canary/'));
+    if (absent.length > 0)
+      throw refuse(
+        `${SCRIPT}: build/debug/compile_commands.json lacks ${absent.join(' ')}: reconfigure (cmake --preset debug --fresh)`,
+      );
+    const lint = reached.filter((f) => built.has(f));
     linted = lint.length;
     if (lint.length > 0) await runTidy(c, 'debug', lint);
-    if (modules.length > 0) {
-      await c.steps.step(
-        'tests',
-        ['ctest', '--preset', 'debug', '-L', `^(${modules.join('|')})$`, '--no-tests=ignore'],
-        {
-          cwd: c.root,
-          heavy: true,
-        },
-      );
+    // Test every module a linted translation unit belongs to, not only the touched files' own.
+    for (const m of lint.flatMap((f) => moduleOf(f) ?? []))
+      if (!modules.includes(m)) modules.push(m);
+    modules.sort();
+    if (modules.length > 0 || embedded) {
+      const select = embedded ? ['-LE', 'slow|e2e'] : ['-L', `^(${modules.join('|')})$`];
+      await c.steps.step('tests', ['ctest', '--preset', 'debug', ...select, '--no-tests=ignore'], {
+        cwd: c.root,
+        heavy: true,
+      });
     }
   }
   await c.steps.summary(
     'scoped gate passed',
-    `${cpp.length} C++ file(s), ${linted} linted, modules: ${modules.join('|') || 'none'}; CI grades the rest`,
+    `${cpp.length} C++ file(s), ${linted} linted, modules: ${embedded ? 'all (prompts/skills changed)' : modules.join('|') || 'none'}; CI grades the rest`,
   );
   return EXIT.scoped;
 }

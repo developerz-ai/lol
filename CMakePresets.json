@@ -18,7 +18,7 @@
       "name": "debug",
       "displayName": "Debug: fast iteration, mold (else lld), split DWARF",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOL_USE_MOLD": "ON", "LOL_SPLIT_DWARF": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOL_USE_MOLD": "ON", "LOL_SPLIT_DWARF": "ON", "LOL_PCH": "OFF" }
     },
     {
       "name": "release",

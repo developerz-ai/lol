@@ -10,6 +10,8 @@ export interface FakeReply {
   readonly stdout?: string;
   readonly stderr?: string;
   readonly timedOut?: boolean;
+  /** Like a command that never started (127 from run): no log file is written. */
+  readonly noLog?: boolean;
 }
 
 export type Handler = (argv: readonly string[], options: RunOptions) => FakeReply | undefined;
@@ -30,14 +32,15 @@ export function fakeRunner(handler: Handler): FakeRunner {
     };
     const stdout = reply.stdout ?? '';
     const stderr = reply.stderr ?? '';
+    const logged = options.logFile !== undefined && reply.noLog !== true;
     const result: RunResult = {
       code: reply.code ?? 0,
-      stdout: options.logFile === undefined ? stdout : '',
-      stderr: options.logFile === undefined ? stderr : '',
+      stdout: logged ? '' : stdout,
+      stderr: logged ? '' : stderr,
       timedOut: reply.timedOut ?? false,
       ms: 0,
     };
-    if (options.logFile !== undefined) {
+    if (logged && options.logFile !== undefined) {
       mkdirSync(dirname(options.logFile), { recursive: true });
       writeFileSync(options.logFile, stdout + stderr);
     }
@@ -48,3 +51,9 @@ export function fakeRunner(handler: Handler): FakeRunner {
 
 /** argv as one string, for matching in handlers. */
 export const line = (argv: readonly string[]): string => argv.join(' ');
+
+/** What `gh api --paginate .../reviews --jq '... | @json'` prints for these reviews. */
+export const reviewLines = (
+  reviews: readonly { user: { login: string } | null; body: string }[],
+): string =>
+  reviews.map((r) => JSON.stringify({ login: r.user?.login ?? '', body: r.body })).join('\n');

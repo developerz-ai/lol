@@ -23,15 +23,17 @@ const real = (path: string): string => {
 /**
  * Configure build/<preset> when it has no build files (or always), and from scratch (--fresh)
  * when it was configured with another compiler than `cxx`: CMake would otherwise keep the old one
- * silently, and bin/ci gcc-14 would grade with whatever came first.
+ * silently, and bin/ci gcc-14 would grade with whatever came first. CC and CXX are the pair the
+ * probe picked.
  */
 export async function configure(
   steps: Steps,
   root: string,
   preset: string,
-  cxx: string,
+  compiler: { readonly cxx: string; readonly cc: string },
   always = false,
 ): Promise<void> {
+  const { cxx, cc } = compiler;
   const have = cachedCompiler(root, preset);
   const want = Bun.which(cxx) ?? cxx;
   const fresh = have !== undefined && real(have) !== real(want);
@@ -39,10 +41,8 @@ export async function configure(
   await steps.step(
     `${preset} configure`,
     ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
-    {
-      cwd: root,
-      heavy: true,
-    },
+    // The probed pair, exported: with CXX unset CMake would pick the system default instead.
+    { cwd: root, env: { CXX: cxx, CC: cc }, heavy: true },
   );
 }
 

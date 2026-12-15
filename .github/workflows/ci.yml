@@ -136,7 +136,7 @@ jobs:
                   $1 == "cache_size_kibibyte" { size = $2 }
                   END { t = hit + miss; printf "- ccache: %d hits, %d misses (%d%% hit), %d MiB\n", hit, miss, t ? 100 * hit / t : 0, size / 1024 }'
             fi
-            for log in tmp/lol/check/*tests.log; do
+            for log in tmp/lol/check/last/*tests.log; do
               [[ -f $log ]] || continue
               echo "- $(basename "$log" .log | sed 's/^[0-9]*-//'): $(grep -oE '[0-9]+% tests passed.*' "$log" | tail -n 1)"
             done

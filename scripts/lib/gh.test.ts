@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { ScriptExit } from './exit';
-import { fakeRunner, line } from './fake-runner';
+import { fakeRunner, line, reviewLines } from './fake-runner';
 import { actionsJob, Gh } from './gh';
 
 describe('Gh', () => {
@@ -36,7 +36,7 @@ describe('Gh', () => {
       { user: { login: 'developerz-ai[bot]' }, body: 'new <!-- dz-reviewed-head: b -->' },
       { user: null, body: 'ghost' },
     ];
-    const gh = new Gh(fakeRunner(() => ({ stdout: JSON.stringify(reviews) })).run);
+    const gh = new Gh(fakeRunner(() => ({ stdout: reviewLines(reviews) })).run);
     expect(
       await gh.latestReviewBody(7, 'developerz-ai[bot]', (b) => b.includes('dz-reviewed-head')),
     ).toContain('new');

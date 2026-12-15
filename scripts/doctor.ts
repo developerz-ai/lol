@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync, statfsSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
-import { EXIT, main } from './lib/exit';
+import { EXIT, main, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { pickCxx, vcpkgRoot } from './lib/toolchain';
 
@@ -167,10 +167,32 @@ interface PrHead {
   readonly head: string;
 }
 
+/** Regenerable output a worktree may hold; anything else untracked or ignored is someone's work. */
+const REGENERABLE = /^(build|tmp|node_modules|\.cache)\//;
+
+/** Untracked, ignored or modified files outside build output: removing the worktree loses them. */
+async function localFiles(run: Runner, tree: string): Promise<string[]> {
+  const status = await run(
+    ['git', 'status', '--porcelain', '--ignored', '--untracked-files=all', '-z'],
+    {
+      cwd: tree,
+    },
+  );
+  if (status.code !== 0) return ['(git status failed)'];
+  return status.stdout
+    .split('\0')
+    .filter((entry) => entry !== '')
+    .map((entry) => entry.slice(3))
+    .filter((path) => !REGENERABLE.test(path));
+}
+
 async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Promise<void> {
   r.lines.push('worktrees');
-  if (!(await git.ok(['fetch', '--quiet', 'origin'])))
-    note(r, 'git fetch origin failed: merged/gone checks use the last fetch');
+  // origin/main is evidence only when this run fetched it: a stale one (offline, or main since
+  // force-pushed) never authorizes deleting anything.
+  const fresh = await git.ok(['fetch', '--quiet', '--prune', 'origin']);
+  if (!fresh)
+    note(r, 'git fetch origin failed: nothing is judged merged or deleted on its evidence');
   const main = await git.commonRoot();
   const missing = (
     await run(['git', 'worktree', 'prune', '--dry-run'], { cwd: git.cwd })
@@ -192,7 +214,7 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
         '--limit',
         '300',
         '--json',
-        'headRefName,state,headRefOid',
+        'headRefName,state,headRefOid,isCrossRepository',
       ],
       { cwd: git.cwd },
     );
@@ -201,7 +223,10 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
         headRefName: string;
         state: string;
         headRefOid: string;
+        isCrossRepository: boolean;
       }[]) {
+        // A fork's PR can share a branch name with ours: it says nothing about our branch.
+        if (p.isCrossRepository) continue;
         if (!prs.has(p.headRefName)) prs.set(p.headRefName, { state: p.state, head: p.headRefOid });
       }
     }
@@ -236,21 +261,24 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
         : (await run(['git', 'config', `branch.${branch}.merge`], { cwd: git.cwd })).stdout.trim();
     const pushed = branch !== undefined && merge === `refs/heads/${branch}`;
     const pr = branch === undefined ? undefined : prs.get(branch);
+    const tip =
+      branch === undefined
+        ? (await run(['git', 'rev-parse', 'HEAD'], { cwd: tree.path })).stdout.trim()
+        : (await git.out(['rev-parse', `refs/heads/${branch}`])).trim();
+    const onMain = fresh && (await git.ok(['merge-base', '--is-ancestor', tip, 'origin/main']));
     if (branch === undefined) {
       // A detached HEAD with commits of its own is work in progress; one on origin/main is spent.
-      const head = (await run(['git', 'rev-parse', 'HEAD'], { cwd: tree.path })).stdout.trim();
-      if (await git.ok(['merge-base', '--is-ancestor', head, 'origin/main']))
-        why = 'a detached HEAD already on origin/main';
-    } else if (pr !== undefined && (pr.state === 'MERGED' || pr.state === 'CLOSED'))
+      if (onMain) why = 'a detached HEAD already on origin/main';
+    } else if (
+      pr !== undefined &&
+      (pr.state === 'MERGED' || pr.state === 'CLOSED') &&
+      pr.head === tip
+    )
+      // Only when the PR's head is this branch's tip: commits made after it are not covered.
       why = `${branch}'s PR is ${pr.state.toLowerCase()}`;
     else if (pushed && remote !== undefined && !remote.has(branch))
       why = `${branch} was pushed and is gone from origin`;
-    else if (
-      pushed &&
-      (await git.ok(['merge-base', '--is-ancestor', `refs/heads/${branch}`, 'origin/main']))
-    ) {
-      why = `${branch} is merged into origin/main`;
-    }
+    else if (pushed && onMain) why = `${branch} is merged into origin/main`;
     if (why === undefined) {
       ok(r, `${rel} (${size}) on ${branch ?? 'a detached HEAD with its own commits'}: in flight`);
       continue;
@@ -260,10 +288,11 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       fix(r, `${rel} (${size}): ${why}: bin/doctor --prune`);
       continue;
     }
-    if ((await run(['git', 'status', '--porcelain'], { cwd: tree.path })).stdout.trim() !== '') {
+    const local = await localFiles(run, tree.path);
+    if (local.length > 0) {
       fix(
         r,
-        `${rel} (${size}): ${why}, but it has uncommitted changes: kept; commit or discard them first`,
+        `${rel} (${size}): ${why}, but it holds files git would lose (${local.slice(0, 3).join(', ')}${local.length > 3 ? ', …' : ''}): kept; commit, move or discard them first`,
       );
       continue;
     }
@@ -272,14 +301,10 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       note(r, `removed ${rel} (${why})`);
       continue;
     }
-    const tip = (await git.out(['rev-parse', `refs/heads/${branch}`])).trim();
-    // Only what is live decides: the exact head GitHub merged, or freshly fetched origin/main. A
-    // stale origin/<branch> ref is not evidence: the next prune removes it.
-    const keptElsewhere =
-      (pr?.state === 'MERGED' && tip === pr.head) ||
-      (await git.ok(['merge-base', '--is-ancestor', tip, 'origin/main']));
-    if (keptElsewhere) {
-      await git.out(['branch', '-D', branch]);
+    // Only what is live decides: the exact head GitHub merged, or freshly fetched origin/main.
+    const keptElsewhere = (pr?.state === 'MERGED' && tip === pr.head) || onMain;
+    // update-ref with the old value: deleted only if nobody moved the branch since it was checked.
+    if (keptElsewhere && (await git.ok(['update-ref', '-d', `refs/heads/${branch}`, tip]))) {
       note(r, `removed ${rel} and its branch (${why})`);
     } else {
       note(
@@ -323,6 +348,10 @@ if (import.meta.main) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
     }
+    if (args.positional.length > 0)
+      throw usage(
+        `bin/doctor: unexpected ${args.positional.join(' ')} (it takes no arguments; see -h)`,
+      );
     const report = await doctor(run, join(import.meta.dir, '..'), flagBool(args, 'prune'));
     process.stdout.write(`${report.lines.join('\n')}\n`);
     if (report.fixes > 0) {

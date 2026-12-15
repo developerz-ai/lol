@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, usage } from './lib/exit';
-import { parseWords, RULES, scanTree, type TreeEntry } from './lib/public-tree';
+import { parseWords, RULES, scanEntry, scanTree, type TreeEntry } from './lib/public-tree';
 
 const HELP = `bin/check-public-tree [--self-test]
 
@@ -101,8 +101,11 @@ export function selfTest(): string[] {
   return fails;
 }
 
-/** The tracked files under root, read: regular files by content, symlinks by target string. */
-async function readTree(root: string, runner: Runner): Promise<TreeEntry[]> {
+/**
+ * The tracked files under root, one at a time: regular files by content, symlinks by target
+ * string. Each is scanned and dropped before the next is read, so memory is one file, not the tree.
+ */
+async function* eachEntry(root: string, runner: Runner): AsyncGenerator<TreeEntry> {
   const top = await runner(['git', 'rev-parse', '--show-toplevel'], { cwd: root });
   if (top.code !== 0 || top.stdout.trim() !== root) {
     throw red("check-public-tree: git answers for another repository's tree");
@@ -110,7 +113,6 @@ async function readTree(root: string, runner: Runner): Promise<TreeEntry[]> {
   const listed = await runner(['git', 'ls-files', '-z'], { cwd: root });
   if (listed.code !== 0)
     throw red(`check-public-tree: git ls-files failed: ${listed.stderr.trim()}`);
-  const entries: TreeEntry[] = [];
   for (const path of listed.stdout.split('\0')) {
     if (path === '') continue;
     const full = join(root, path);
@@ -125,36 +127,44 @@ async function readTree(root: string, runner: Runner): Promise<TreeEntry[]> {
     }
     // A symlink publishes its target string, whatever it points at: scan the string.
     if (stat.isSymbolicLink()) {
-      entries.push({ path, content: `${readlinkSync(full)}\n`, isSymlink: true });
+      yield { path, content: `${readlinkSync(full)}\n`, isSymlink: true };
       continue;
     }
     if (!stat.isFile()) continue;
+    let content: Buffer;
     try {
-      entries.push({ path, content: readFileSync(full) });
+      content = readFileSync(full);
     } catch {
       throw red(`check-public-tree: ${path} is unreadable, so it cannot be scanned`);
     }
+    yield { path, content };
   }
-  return entries;
 }
 
 async function check(root: string, runner: Runner): Promise<number> {
-  const entries = await readTree(root, runner);
-  if (!entries.some((e) => e.path === SELF && e.isSymlink !== true)) {
+  const words = parseWords(process.env['PUBLIC_TREE_PRIVATE_WORDS']);
+  let files = 0;
+  let links = 0;
+  let sawSelf = false;
+  const findings: string[] = [];
+  for await (const entry of eachEntry(root, runner)) {
+    if (entry.isSymlink === true) links += 1;
+    else files += 1;
+    if (entry.path === SELF && entry.isSymlink !== true) sawSelf = true;
+    findings.push(...scanEntry(entry, words));
+  }
+  if (!sawSelf) {
     throw red('check-public-tree: the scan does not see this file, so its root is wrong');
   }
-  const words = parseWords(process.env['PUBLIC_TREE_PRIVATE_WORDS']);
-  const links = entries.filter((e) => e.isSymlink === true).length;
   const wordsNote =
     words.length > 0
       ? `${words.length} private words`
       : 'no private words (PUBLIC_TREE_PRIVATE_WORDS unset)';
   process.stderr.write(
-    `check-public-tree: scanned ${entries.length - links} tracked files and ${links} symlink targets, ${wordsNote}\n`,
+    `check-public-tree: scanned ${files} tracked files and ${links} symlink targets, ${wordsNote}\n`,
   );
-  const findings = scanTree(entries, words);
   if (findings.length === 0) return EXIT.ok;
-  process.stderr.write(`${findings.join('\n')}\n`);
+  process.stderr.write(`${findings.sort().join('\n')}\n`);
   throw red(`check-public-tree: ${findings.length} finding(s); rule per file, value withheld`);
 }
 

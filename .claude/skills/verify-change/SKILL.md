@@ -8,9 +8,9 @@ description: "Use before every commit or PR in lol: prove the change with the re
 | Step | Command | Notes |
 |---|---|---|
 | setup | `bin/setup`, then `bin/doctor` | toolchain and bun check, vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`, `bun install`. Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
-| inner loop | `bin/test --changed` or `bin/test -R <name>` | the touched modules only; a ccache shared by every worktree, mold. One summary line; the log is in `tmp/lol/test/` |
+| inner loop | `bin/test --changed` or `bin/test -R <name>` | the touched modules only; a ccache shared by every worktree, mold. One summary line; the logs are in `tmp/lol/test/last/` |
 | run | `bin/dev <args>` | debug build + run: `bin/dev -v`, `bin/dev -p "…"` |
-| scoped gate | `bin/check <paths>` | your files, the files including a header you touched, and their modules' tests; the `scripts` stage for `bin/` and `scripts/`. 79 = pass |
+| scoped gate | `bin/check <paths>` | your files, the `.cpp` files including a header you touched, and the tests of every module those files belong to (a header in A included from B runs A's and B's); every fast test for a `prompts/` or `skills/` path; the `scripts` stage for `bin/` and `scripts/`. 79 = pass |
 | gate | `bin/check` | public tree, format, scripts, ASan+UBSan+LSan `-Werror` build and every test, clang-tidy, TSan concurrency tests. CI runs exactly this, split in legs |
 | one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml` |
 | together | `bin/integrate <branches>` | when your PR depends on another open one: merges them on `origin/main` and builds after each merge |
@@ -48,7 +48,7 @@ Each agent runs the inner loop on its own paths. `bin/check` is the whole-repo g
 
 ## Rules
 1. Write the failing test first; a green that never went red proves nothing.
-2. Run the gate once; its logs stay in `tmp/lol/check/`. Read the log rather than re-running to filter.
+2. Run the gate once; its logs stay in `tmp/lol/check/last/`. Read the log rather than re-running to filter.
 3. Red → fix the root cause. Never loosen a warning, a tidy check or a test.
 4. Exercise the real path too: `bin/dev` with a real input and the recorded-provider fixtures. Report what you saw.
 5. Stop everything you started. `git status` is clean apart from your change.

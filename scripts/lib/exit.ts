@@ -31,10 +31,19 @@ export const usage = (message: string): ScriptExit => new ScriptExit(EXIT.usage,
 export const red = (message: string): ScriptExit => new ScriptExit(EXIT.red, message);
 
 /**
+ * Aborted on SIGINT or SIGTERM. Every command run() starts listens to it, so its whole process
+ * group is killed, then the script's finally blocks clean up and main exits 130.
+ */
+export const shutdown = new AbortController();
+
+/**
  * Run a script body and exit with its code. A ScriptExit prints its message; anything else is a
  * bug in the script: its stack goes to stderr and the exit is 1, never a silent 0.
  */
 export async function main(body: () => Promise<number>): Promise<never> {
+  const stop = (): void => shutdown.abort();
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
   let code: number;
   try {
     code = await body();
@@ -48,6 +57,10 @@ export async function main(body: () => Promise<number>): Promise<never> {
       );
       code = EXIT.red;
     }
+  }
+  if (shutdown.signal.aborted) {
+    process.stderr.write('interrupted\n');
+    code = 130;
   }
   process.exit(code);
 }

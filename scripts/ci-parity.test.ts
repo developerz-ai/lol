@@ -63,10 +63,12 @@ describe('the legs', () => {
       for (const stage of STAGES)
         expect(skipped.includes(stage) ? others : [stage]).toContain(stage);
     }
+    // k/n on every tidy leg, n = the number of tidy legs, each k once: no TU is left unlinted.
     const tidy = legs.filter((l) => l.args.join(' ') === '--only tidy');
-    const n = Number(tidy[0]?.shard.split('/')[1]);
-    expect(tidy.map((l) => Number(l.shard.split('/')[0])).sort()).toEqual(
-      Array.from({ length: n }, (_, i) => i + 1),
+    expect(tidy.length).toBeGreaterThan(0);
+    for (const leg of tidy) expect(Number(leg.shard.split('/')[1])).toBe(tidy.length);
+    expect(tidy.map((l) => Number(l.shard.split('/')[0])).sort((a, b) => a - b)).toEqual(
+      Array.from({ length: tidy.length }, (_, i) => i + 1),
     );
   });
 });

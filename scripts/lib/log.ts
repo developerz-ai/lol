@@ -3,7 +3,16 @@
 // digest of what broke, and the script ends with one summary line. In GitHub Actions each step
 // is a folded group and a row of the job summary.
 
-import { appendFileSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from 'node:fs';
 import { join, relative } from 'node:path';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit } from './exit';
@@ -68,21 +77,43 @@ export class Digest {
   }
 }
 
-/** The digest of a log file, streamed line by line. */
-export async function digestFile(path: string): Promise<string[]> {
-  const digest = new Digest();
+/** Each line of a file, streamed: a huge log is never held whole. */
+export async function eachLine(path: string, fn: (line: string) => void): Promise<void> {
   const decoder = new TextDecoder();
   let rest = '';
   for await (const chunk of Bun.file(path).stream()) {
-    const text = rest + decoder.decode(chunk, { stream: true });
-    const lines = text.split('\n');
+    const lines = (rest + decoder.decode(chunk, { stream: true })).split('\n');
     rest = lines.pop() ?? '';
-    for (const line of lines) digest.push(line);
+    for (const line of lines) fn(line);
   }
   rest += decoder.decode();
-  if (rest !== '') digest.push(rest);
+  if (rest !== '') fn(rest);
+}
+
+/** The digest of a log file, streamed line by line. */
+export async function digestFile(path: string): Promise<string[]> {
+  const digest = new Digest();
+  await eachLine(path, (line) => digest.push(line));
   return digest.lines();
 }
+
+/** A ctest log's totals line and its failed tests, read line by line. */
+export async function ctestResult(path: string): Promise<{ passed: string; failed: string[] }> {
+  let passed = '';
+  let inFailed = false;
+  const failed: string[] = [];
+  await eachLine(path, (line) => {
+    const total = /\d+% tests passed.*/.exec(line);
+    if (total !== null) passed = total[0];
+    if (line.startsWith('The following tests FAILED:')) inFailed = true;
+    else if (inFailed && /^\s+\d+ - /.test(line)) failed.push(line.trim());
+    else if (inFailed && line.trim() !== '') inFailed = false;
+  });
+  return { passed, failed };
+}
+
+/** Run logs older than this are pruned when a new run of the same script starts. */
+const KEEP_RUNS_MS = 24 * 3600 * 1000;
 
 /** ccache's counters, from `ccache --print-stats`. */
 export function parseCcacheStats(text: string): { hits: number; misses: number } {
@@ -100,7 +131,7 @@ export function parseCcacheStats(text: string): { hits: number; misses: number }
 export interface StepsOptions {
   /** bin/<name>: names the log dir and prefixes every message. */
   readonly script: string;
-  /** The repo root; logs go under <root>/tmp/lol/<name>/. */
+  /** The repo root; logs go under <root>/tmp/lol/<name>/<run>/, with <name>/last pointing at it. */
   readonly root: string;
   readonly run: Runner;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -127,13 +158,32 @@ export class Steps {
   constructor(private readonly options: StepsOptions) {
     this.name = options.script.replace(/^bin\//, '');
     this.env = options.env ?? process.env;
-    // LOL_LOGS: a caller that deletes this checkout afterwards (bin/integrate) keeps the logs.
-    this.logs = this.env['LOL_LOGS'] ?? join(options.root, 'tmp', 'lol', this.name);
     this.write = options.write ?? ((text) => process.stderr.write(text));
-    mkdirSync(this.logs, { recursive: true });
-    for (const file of readdirSync(this.logs)) {
-      if (file.endsWith('.log')) rmSync(join(this.logs, file), { force: true });
+    // LOL_LOGS: a caller that deletes this checkout afterwards (bin/integrate) keeps the logs.
+    const given = this.env['LOL_LOGS'];
+    if (given !== undefined && given !== '') {
+      this.logs = given;
+      mkdirSync(this.logs, { recursive: true });
+      return;
     }
+    // One directory per run: two runs in one checkout never truncate each other's logs.
+    const base = join(options.root, 'tmp', 'lol', this.name);
+    mkdirSync(base, { recursive: true });
+    const now = Date.now();
+    for (const entry of readdirSync(base, { withFileTypes: true })) {
+      const path = join(base, entry.name);
+      if (entry.isDirectory() && now - statSync(path).mtimeMs > KEEP_RUNS_MS)
+        rmSync(path, { recursive: true, force: true });
+      else if (entry.isFile() && entry.name.endsWith('.log')) rmSync(path, { force: true }); // pre-run-dir layout
+    }
+    const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
+    this.logs = join(base, `${stamp}-${process.pid}-${crypto.randomUUID().slice(0, 4)}`);
+    mkdirSync(this.logs, { recursive: true });
+    // <name>/last: the newest run, swapped in atomically.
+    const link = join(base, `last.${process.pid}`);
+    rmSync(link, { force: true });
+    symlinkSync(relative(base, this.logs), link);
+    renameSync(link, join(base, 'last'));
   }
 
   private get ci(): boolean {
@@ -173,7 +223,9 @@ export class Steps {
     this.summaryRow(name, result.code, secs);
     const where = relative(this.options.root, log);
     if (result.code !== 0) {
-      for (const line of await digestFile(log)) this.write(`  ${line}\n`);
+      // A command that never started (127) has no log: its stderr says why.
+      const digest = existsSync(log) ? await digestFile(log) : result.stderr.trim().split('\n');
+      for (const line of digest) this.write(`  ${line}\n`);
       if (result.code === EXIT.refused) {
         throw new ScriptExit(
           EXIT.refused,

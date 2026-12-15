@@ -42,3 +42,9 @@ describe('parseDuration', () => {
     expect(parseDuration('1h')).toBe(3_600_000);
   });
 });
+
+test('a value flag given without its value is a usage error, never "absent"', () => {
+  expect(() => flagString(parseArgs(['--only']), 'only')).toThrow('--only needs a value');
+  expect(() => flagString(parseArgs(['--only=']), 'only')).toThrow('--only needs a value');
+  expect(flagString(parseArgs([]), 'only')).toBeUndefined();
+});

@@ -122,22 +122,23 @@ function textRules(text: string, words: readonly string[]): string[] {
 }
 
 /** Every finding as `path: rule`, sorted and unique. */
+/** One entry's findings (`path: rule`). The scanner holds one file at a time, never the tree. */
+export function scanEntry(entry: TreeEntry, words: readonly string[]): string[] {
+  const rules: string[] = [];
+  if (vendoredPathRe.test(entry.path)) rules.push(RULES.vendored);
+  if (binaryPathRe.test(entry.path)) rules.push(RULES.binary);
+  const bytes =
+    typeof entry.content === 'string' ? new TextEncoder().encode(entry.content) : entry.content;
+  // grep -I: a NUL byte makes a file binary. A link target is a string, never binary.
+  const binary = entry.isSymlink !== true && bytes.includes(0);
+  if (!binary) rules.push(...textRules(utf8.decode(bytes), words));
+  // grep -a: a binary fixture can carry a credential too. latin1 keeps every byte as one char.
+  const raw = latin1.decode(bytes);
+  if (keyRe.test(raw)) rules.push(RULES.key);
+  if (tokenRe.test(raw)) rules.push(RULES.token);
+  return [...new Set(rules)].map((rule) => `${entry.path}: ${rule}`);
+}
+
 export function scanTree(entries: readonly TreeEntry[], words: readonly string[]): string[] {
-  const findings = new Set<string>();
-  for (const entry of entries) {
-    const rules: string[] = [];
-    if (vendoredPathRe.test(entry.path)) rules.push(RULES.vendored);
-    if (binaryPathRe.test(entry.path)) rules.push(RULES.binary);
-    const bytes =
-      typeof entry.content === 'string' ? new TextEncoder().encode(entry.content) : entry.content;
-    // grep -I: a NUL byte makes a file binary. A link target is a string, never binary.
-    const binary = entry.isSymlink !== true && bytes.includes(0);
-    if (!binary) rules.push(...textRules(utf8.decode(bytes), words));
-    // grep -a: a binary fixture can carry a credential too. latin1 keeps every byte as one char.
-    const raw = latin1.decode(bytes);
-    if (keyRe.test(raw)) rules.push(RULES.key);
-    if (tokenRe.test(raw)) rules.push(RULES.token);
-    for (const rule of rules) findings.add(`${entry.path}: ${rule}`);
-  }
-  return [...findings].sort();
+  return [...new Set(entries.flatMap((e) => scanEntry(e, words)))].sort();
 }

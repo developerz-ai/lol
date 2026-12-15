@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { fakeRunner, line } from './lib/fake-runner';
+import type { ScriptExit } from './lib/exit';
+import { fakeRunner, line, reviewLines } from './lib/fake-runner';
 import { Gh } from './lib/gh';
 import { type Deps, type Listen, requiredChecks, waitPr } from './pr-wait';
 
@@ -50,7 +51,7 @@ function deps(w: World, listen?: Listen): { deps: Deps; out: string[]; listens: 
         code: w.checks.some((c) => c.bucket === 'pending') ? 8 : 0,
         stdout: JSON.stringify(w.checks),
       };
-    if (cmd.startsWith('gh api repos/')) return { stdout: JSON.stringify(w.reviews) };
+    if (cmd.startsWith('gh api --paginate repos/')) return { stdout: reviewLines(w.reviews) };
     if (cmd.startsWith('gh repo view')) return { stdout: 'o/r\n' };
     if (cmd.startsWith('gh api graphql'))
       return { stdout: w.threads.map((t) => JSON.stringify({ ...t })).join('\n') };
@@ -168,20 +169,69 @@ describe('waitPr: green', () => {
   test('pending, then an event lands the green state: one listen, no poll', async () => {
     const w = world({ checks: [{ name: 'check', bucket: 'pending', link: '' }] });
     let listens = 0;
+    let fire: (code: number) => void = () => undefined;
+    let settled = false;
     const listen: Listen = () => {
       listens += 1;
-      return {
-        attached: Promise.resolve(),
-        done: (async () => {
-          w.checks = world().checks;
-          return 0;
-        })(),
-        stop: () => undefined,
-      };
+      // The event arrives only when the test fires it: green must wait for it.
+      const done = new Promise<number>((resolve) => {
+        fire = resolve;
+      });
+      return { attached: Promise.resolve(), done, stop: () => fire(0) };
     };
     const d = deps(w, listen);
-    expect(await waitPr(d.deps, 7, 600_000)).toBe(0);
+    const result = waitPr(d.deps, 7, 600_000).then((code) => {
+      settled = true;
+      return code;
+    });
+    await Bun.sleep(20);
+    expect(settled).toBe(false);
     expect(listens).toBe(1);
+    w.checks = world().checks;
+    fire(0);
+    expect(await result).toBe(0);
+    expect(listens).toBe(1);
+  });
+});
+
+describe('waitPr: bounded and consistent', () => {
+  test('a gh call that hangs past the budget ends with 2, not a hang', async () => {
+    const hung = fakeRunner((_argv, o) =>
+      o.timeoutMs !== undefined ? { timedOut: true, code: 124 } : {},
+    );
+    const d = deps(world());
+    const gh = new Gh(hung.run, process.cwd(), () => 1000);
+    const error = (await waitPr({ ...d.deps, gh }, 7, 1000).catch((e: unknown) => e)) as ScriptExit;
+    expect(error.code).toBe(2);
+    expect(error.message).toContain('timed out');
+  });
+
+  test("a push between the reads never pairs one head with another head's review", async () => {
+    let views = 0;
+    const moving = fakeRunner((argv) => {
+      const cmd = line(argv);
+      if (cmd.startsWith('gh pr view')) {
+        views += 1;
+        return {
+          stdout: JSON.stringify({
+            number: 7,
+            url: 'u',
+            headRefOid: String(views).repeat(40),
+            headRefName: 'feat/x',
+            state: 'OPEN',
+            mergeable: 'MERGEABLE',
+          }),
+        };
+      }
+      if (cmd.startsWith('gh pr checks')) return { stdout: JSON.stringify(world().checks) };
+      if (cmd.startsWith('gh api --paginate repos/'))
+        return { stdout: reviewLines(world().reviews) };
+      if (cmd.startsWith('gh repo view')) return { stdout: 'o/r\n' };
+      if (cmd.startsWith('gh api graphql')) return { stdout: '' };
+      return undefined;
+    });
+    const d = deps(world());
+    expect(await waitPr({ ...d.deps, gh: new Gh(moving.run) }, 7, 0)).toBe(2);
   });
 });
 

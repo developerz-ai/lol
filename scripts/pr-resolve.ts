@@ -1,5 +1,5 @@
-// bin/pr-resolve <pr> [--list]: resolve every unresolved review thread that already has a reply
-// (one GraphQL resolveReviewThread each); --list only shows the unresolved ones. A small bootstrap
+// bin/pr-resolve <pr> [--list]: resolve every unresolved review thread whose newest comment is
+// your reply (one GraphQL resolveReviewThread each); --list only shows the unresolved ones. A small bootstrap
 // helper: once v0.1.0 ships, lol's pr_threads / pr_reply tools replace it.
 
 import { join } from 'node:path';
@@ -10,8 +10,9 @@ import { Gh } from './lib/gh';
 
 export const HELP = `Usage: bin/pr-resolve <pr> [--list]
 
-Resolves every unresolved review thread on the PR that has a reply after its first comment: answer
-a finding (fixed, or why not) first, then run this. A thread nobody answered stays open.
+Resolves every unresolved review thread on the PR whose newest comment is yours (the gh login):
+answer a finding (fixed, or why not) first, then run this. A thread nobody answered, or where the
+reviewer wrote after your reply, stays open.
   --list   only print the unresolved threads: id, path:line, replies
 
 Exit codes: 0 no unresolved thread left · 1 some are still open (unanswered) or a call failed ·
@@ -30,10 +31,12 @@ export async function resolvePr(
     write(`bin/pr-resolve: ${open.length} unresolved thread(s) on #${pr}\n`);
     return open.length === 0 ? EXIT.ok : EXIT.red;
   }
+  // Answered = the last word is ours: a reviewer's follow-up reopens the question.
+  const me = await gh.viewer();
   let resolved = 0;
   const waiting: string[] = [];
   for (const t of open) {
-    if (t.comments < 2) {
+    if (t.comments < 2 || t.lastAuthor !== me) {
       waiting.push(where(t));
       continue;
     }
@@ -41,7 +44,7 @@ export async function resolvePr(
     resolved += 1;
     write(`resolved ${where(t)}\n`);
   }
-  for (const w of waiting) write(`open, no reply yet: ${w}\n`);
+  for (const w of waiting) write(`open, not answered by ${me}: ${w}\n`);
   write(`bin/pr-resolve: resolved ${resolved}, ${waiting.length} still open on #${pr}\n`);
   return waiting.length === 0 ? EXIT.ok : EXIT.red;
 }

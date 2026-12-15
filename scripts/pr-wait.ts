@@ -5,14 +5,15 @@
 // It sleeps on GitHub's event stream (`gh event listen`: check suites, reviews, pushes, state)
 // and re-reads the PR after each event, so many waiting agents cost nothing between events.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
 import { isDzReview, parseDzReview } from './lib/dz';
-import { run } from './lib/exec';
+import { type Runner, run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
 import { actionsJob, type FailedJob, Gh } from './lib/gh';
-import { Digest } from './lib/log';
+import { Digest, eachLine } from './lib/log';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
 
 export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>]     dur: 90s, 30m, 1h or seconds (default 30m)
@@ -39,6 +40,20 @@ const LISTEN_CAP_S = 300;
 export function requiredChecks(yaml: string): string[] {
   const block = /^\s*required_checks:\s*\n((?:\s+-\s.*\n?)+)/m.exec(yaml)?.[1] ?? '';
   return [...block.matchAll(/^\s+-\s+"?([^"\n]+?)"?\s*$/gm)].map((m) => m[1] ?? '');
+}
+
+/**
+ * .dz/maintainer/maintainer.yml as on origin's default branch, or undefined when it has none. A
+ * PR branch that deletes the file must not switch its own review requirement off.
+ */
+export async function basePolicy(runner: Runner, root: string): Promise<string | undefined> {
+  for (const ref of ['origin/HEAD', 'origin/main']) {
+    const shown = await runner(['git', 'show', `${ref}:.dz/maintainer/maintainer.yml`], {
+      cwd: root,
+    });
+    if (shown.code === 0) return shown.stdout;
+  }
+  return undefined;
 }
 
 export interface Listening {
@@ -83,11 +98,11 @@ export interface Deps {
   readonly sleep: (ms: number) => Promise<void>;
   readonly write: (text: string) => void;
   readonly required: readonly string[];
-  /** developerz.ai reviews this repo (.dz/maintainer/ exists): a green needs its review of the head. */
+  /** developerz.ai reviews this repo (its policy is on the base branch): green needs its review of the head. */
   readonly requireDz: boolean;
 }
 
-async function facts(deps: Deps, pr: number, waitedMs: number): Promise<PrFacts> {
+async function facts(deps: Deps, pr: number, waitedMs: number, tries = 3): Promise<PrFacts> {
   const view = await deps.gh.prView(pr);
   const checks = await deps.gh.checks(pr);
   const runs = new Set(
@@ -97,6 +112,22 @@ async function facts(deps: Deps, pr: number, waitedMs: number): Promise<PrFacts>
   for (const id of runs) failedJobs.push(...(await deps.gh.failedJobs(id)));
   const dzBody = await deps.gh.latestReviewBody(pr, DZ_LOGIN, isDzReview);
   const threads = await deps.gh.threads(pr);
+  // A push while reading would pair one head's checks with another's review: read again.
+  const after = await deps.gh.prView(pr);
+  if (after.head !== view.head) {
+    if (tries > 1) return facts(deps, pr, waitedMs, tries - 1);
+    return {
+      pr: after,
+      checks: [],
+      failedJobs: [],
+      required: deps.required,
+      requireDz: true,
+      dzBody: undefined,
+      dz: undefined,
+      unresolvedThreads: 0,
+      waitedMs,
+    };
+  }
   return {
     pr: view,
     checks,
@@ -136,9 +167,16 @@ async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): P
   if (status.verdict === 'failing') {
     for (const job of f.failedJobs.filter((j) => j.steps > 0)) {
       const digest = new Digest();
-      for (const l of (await deps.gh.failedLog(job.run, job.job)).split('\n')) {
-        // gh prefixes "job<TAB>step<TAB>timestamp ": the message is what follows.
-        digest.push(l.replace(/^[^\t]*\t[^\t]*\t/, '').replace(/^\d{4}-[\d-]+T[\d:.]+Z ?/, ''));
+      const dir = mkdtempSync(join(tmpdir(), 'lol-pr-wait-'));
+      try {
+        const file = join(dir, 'job.log');
+        await deps.gh.failedLog(job.run, job.job, file);
+        await eachLine(file, (l) =>
+          // gh prefixes "job<TAB>step<TAB>timestamp ": the message is what follows.
+          digest.push(l.replace(/^[^\t]*\t[^\t]*\t/, '').replace(/^\d{4}-[\d-]+T[\d:.]+Z ?/, '')),
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
       const lines = digest.lines().filter((l) => !l.includes('Process completed with exit code'));
       if (lines.length === 0) continue;
@@ -213,27 +251,21 @@ if (import.meta.main) {
     if (budget === undefined)
       throw usage(`bin/pr-wait: bad --timeout ${timeout} (e.g. 90s, 30m, 1h)`);
     const root = join(import.meta.dir, '..');
+    // The review policy comes from the trusted base branch, never from the checkout under review.
+    const policy = await basePolicy(run, root);
     const env = process.env['LOL_REQUIRED_CHECKS'];
-    let required: string[];
-    if (env !== undefined) required = env.split(',').filter((s) => s !== '');
-    else {
-      try {
-        required = requiredChecks(
-          readFileSync(join(root, '.dz/maintainer/maintainer.yml'), 'utf8'),
-        );
-      } catch {
-        required = [];
-      }
-    }
+    const required =
+      env === undefined ? requiredChecks(policy ?? '') : env.split(',').filter((x) => x !== '');
+    const started = Date.now();
     return waitPr(
       {
-        gh: new Gh(run, root),
+        gh: new Gh(run, root, () => budget + 60_000 - (Date.now() - started)),
         listen: ghListen,
         now: () => Date.now(),
         sleep: (ms) => Bun.sleep(ms),
         write: (t) => process.stdout.write(t),
         required,
-        requireDz: existsSync(join(root, '.dz/maintainer')),
+        requireDz: policy !== undefined,
       },
       pr,
       budget,

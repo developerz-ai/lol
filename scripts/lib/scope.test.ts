@@ -15,6 +15,10 @@ describe('tidyScope', () => {
     expect(tidyScope({ scope: 'changed', changed: [], deleted: ['.clang-tidy'], sources })).toEqual(
       all,
     );
+    // A nested config changes its directory's rules: every file again (there is no per-dir scope).
+    expect(
+      tidyScope({ scope: 'changed', changed: ['src/lol/net/.clang-tidy'], deleted: [], sources }),
+    ).toEqual(all);
     expect(
       tidyScope({ scope: 'changed', changed: ['vcpkg-configuration.json'], deleted: [], sources }),
     ).toEqual(all);

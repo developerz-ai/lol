@@ -1,16 +1,23 @@
-// Child processes. Every command a script runs starts here, so streaming, logs and timeouts work
-// the same everywhere, and tests swap the Runner for a fake.
+// Child processes. Every command a script runs starts here, so streaming, logs, timeouts and
+// cancellation work the same everywhere, and tests swap the Runner for a fake.
 
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { shutdown } from './exit';
 
 export interface RunOptions {
   readonly cwd?: string;
   /** Added to (or, with a value of undefined, removed from) the inherited environment. */
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly input?: string;
-  /** Killed (SIGTERM, then SIGKILL 5 s later) past this; the result has timedOut and code 124. */
+  /**
+   * The command's whole process group is killed (SIGTERM, then SIGKILL 5 s later) past this; the
+   * result has timedOut and code 124.
+   */
   readonly timeoutMs?: number;
+  /** Aborting kills the process group the same way; the result has code 130. A SIGINT or
+   * SIGTERM to the script (exit.ts shutdown) does the same for every running command. */
+  readonly signal?: AbortSignal;
   /** stdout and stderr, interleaved as they arrive, are written here instead of kept in memory. */
   readonly logFile?: string;
   /** With logFile: also stream the output to this process's stderr (CI, LOL_VERBOSE). */
@@ -28,6 +35,9 @@ export interface RunResult {
 
 export type Runner = (argv: readonly string[], options?: RunOptions) => Promise<RunResult>;
 
+/** After the kill, a grandchild still holding the pipes is given this long before we stop reading. */
+const DRAIN_MS = 10_000;
+
 function environment(extra: RunOptions['env']): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
@@ -41,72 +51,128 @@ function environment(extra: RunOptions['env']): Record<string, string> {
 async function pump(
   stream: ReadableStream<Uint8Array>,
   sink: (chunk: Uint8Array) => void,
+  stop: Promise<void>,
 ): Promise<void> {
-  for await (const chunk of stream) sink(chunk);
+  const reader = stream.getReader();
+  const stopped = stop.then(() => 'stop' as const);
+  try {
+    for (;;) {
+      const next = await Promise.race([reader.read(), stopped]);
+      if (next === 'stop' || next.done) return;
+      sink(next.value);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
 }
 
 export const run: Runner = async (argv, options = {}) => {
   const started = performance.now();
   const [command] = argv;
   if (command === undefined) throw new Error('run: empty argv');
-  if (
-    Bun.which(command, { PATH: environment(options.env)['PATH'] ?? '' }) === null &&
-    !command.includes('/')
-  ) {
+  const env = environment(options.env);
+  if (Bun.which(command, { PATH: env['PATH'] ?? '' }) === null && !command.includes('/')) {
     return { code: 127, stdout: '', stderr: `${command}: not found\n`, timedOut: false, ms: 0 };
+  }
+  // The log opens before the spawn: a log that cannot be written never leaves a command running.
+  let fd: number | undefined;
+  if (options.logFile !== undefined) {
+    mkdirSync(dirname(options.logFile), { recursive: true });
+    fd = openSync(options.logFile, 'w');
   }
   const proc = Bun.spawn([...argv], {
     cwd: options.cwd ?? process.cwd(),
-    env: environment(options.env),
+    env,
     stdin: options.input === undefined ? 'ignore' : new TextEncoder().encode(options.input),
     stdout: 'pipe',
     stderr: 'pipe',
+    // Its own process group, so a kill reaches the grandchildren that hold the pipes too.
+    detached: true,
   });
+  const group = (sig: NodeJS.Signals): void => {
+    try {
+      process.kill(-proc.pid, sig);
+    } catch {
+      proc.kill(sig); // the group is already gone
+    }
+  };
   let timedOut = false;
+  let aborted = false;
   let killer: ReturnType<typeof setTimeout> | undefined;
+  let release: () => void = () => undefined;
+  const stopReading = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let drain: ReturnType<typeof setTimeout> | undefined;
+  const kill = (): void => {
+    if (killer !== undefined) return;
+    group('SIGTERM');
+    killer = setTimeout(() => group('SIGKILL'), 5000);
+    drain = setTimeout(release, 5000 + DRAIN_MS);
+  };
   const timer =
     options.timeoutMs === undefined
       ? undefined
       : setTimeout(() => {
           timedOut = true;
-          proc.kill('SIGTERM');
-          killer = setTimeout(() => proc.kill('SIGKILL'), 5000);
+          kill();
         }, options.timeoutMs);
+  const onAbort = (): void => {
+    aborted = true;
+    kill();
+  };
+  const signals = [shutdown.signal, ...(options.signal === undefined ? [] : [options.signal])];
+  for (const signal of signals) {
+    if (signal.aborted) onAbort();
+    signal.addEventListener('abort', onAbort);
+  }
 
   let stdout = '';
   let stderr = '';
-  if (options.logFile !== undefined) {
-    const file = options.logFile;
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, '');
-    const sink = (chunk: Uint8Array): void => {
-      appendFileSync(file, chunk);
-      if (options.tee === true) process.stderr.write(chunk);
+  try {
+    if (fd !== undefined) {
+      const out = fd;
+      const sink = (chunk: Uint8Array): void => {
+        writeSync(out, chunk);
+        if (options.tee === true) process.stderr.write(chunk);
+      };
+      await Promise.all([
+        pump(proc.stdout, sink, stopReading),
+        pump(proc.stderr, sink, stopReading),
+      ]);
+    } else {
+      // One decoder per stream: a multi-byte character can straddle two chunks.
+      const outDecoder = new TextDecoder();
+      const errDecoder = new TextDecoder();
+      const out: string[] = [];
+      const err: string[] = [];
+      await Promise.all([
+        pump(proc.stdout, (c) => out.push(outDecoder.decode(c, { stream: true })), stopReading),
+        pump(proc.stderr, (c) => err.push(errDecoder.decode(c, { stream: true })), stopReading),
+      ]);
+      stdout = out.join('') + outDecoder.decode();
+      stderr = err.join('') + errDecoder.decode();
+    }
+    const exited = await proc.exited;
+    return {
+      code: timedOut ? 124 : aborted ? 130 : exited,
+      stdout,
+      stderr,
+      timedOut,
+      ms: Math.round(performance.now() - started),
     };
-    await Promise.all([pump(proc.stdout, sink), pump(proc.stderr, sink)]);
-  } else {
-    // One decoder per stream: a multi-byte character can straddle two chunks.
-    const outDecoder = new TextDecoder();
-    const errDecoder = new TextDecoder();
-    const out: string[] = [];
-    const err: string[] = [];
-    await Promise.all([
-      pump(proc.stdout, (c) => out.push(outDecoder.decode(c, { stream: true }))),
-      pump(proc.stderr, (c) => err.push(errDecoder.decode(c, { stream: true }))),
-    ]);
-    stdout = out.join('') + outDecoder.decode();
-    stderr = err.join('') + errDecoder.decode();
+  } catch (error) {
+    // A failed log write (a full disk): the command must not outlive its owner.
+    kill();
+    await proc.exited;
+    throw error;
+  } finally {
+    for (const signal of signals) signal.removeEventListener('abort', onAbort);
+    if (timer !== undefined) clearTimeout(timer);
+    if (killer !== undefined) clearTimeout(killer);
+    if (drain !== undefined) clearTimeout(drain);
+    if (fd !== undefined) closeSync(fd);
   }
-  const exited = await proc.exited;
-  if (timer !== undefined) clearTimeout(timer);
-  if (killer !== undefined) clearTimeout(killer);
-  return {
-    code: timedOut ? 124 : exited,
-    stdout,
-    stderr,
-    timedOut,
-    ms: Math.round(performance.now() - started),
-  };
 };
 
 /** True when the tool is on PATH. */

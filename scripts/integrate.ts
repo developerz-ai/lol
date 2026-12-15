@@ -5,10 +5,10 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
-import { EXIT, main, red } from './lib/exit';
+import { EXIT, main, red, shutdown } from './lib/exit';
 import { Git } from './lib/git';
 import { heavyWrap } from './lib/heavy';
-import { Digest } from './lib/log';
+import { ctestResult, digestFile } from './lib/log';
 
 export const HELP = `Usage: bin/integrate [<branch>|<PR number>...]
   (none)      every open PR from this repository's own branches, oldest first; a fork's PR runs
@@ -22,7 +22,7 @@ origin/main) it builds main, then merges each target in order and rebuilds after
   compile error  the merge that broke the build is named with every failing file and diagnostic,
                  and backed out, so the targets after it are still graded
 then runs bin/test on everything that merged. The worktree and branch are removed on any exit.
-Builds queue through heavy on a shared box. Full logs: tmp/lol/integrate/.
+Builds queue through heavy on a shared box. Full logs: tmp/lol/integrate/<run>/.
 
 Env:  LOL_INTEGRATE_BUILD  build command, run with bash in the worktree after each merge
       LOL_INTEGRATE_TEST   test command at the end (default: bin/test)
@@ -84,15 +84,10 @@ export async function openPrs(runner: Runner, root: string): Promise<string[]> {
     .map(String);
 }
 
-async function digest(path: string): Promise<string[]> {
-  const d = new Digest();
-  for (const l of (await Bun.file(path).text()).split('\n')) d.push(l);
-  return d.lines();
-}
-
 export async function integrate(o: IntegrateOptions): Promise<number> {
-  const logs = join(o.root, 'tmp', 'lol', 'integrate');
-  rmSync(logs, { recursive: true, force: true });
+  // Per run: a second integration from this checkout never touches this run's logs.
+  const rel = join('tmp', 'lol', 'integrate', o.id);
+  const logs = join(o.root, rel);
   mkdirSync(logs, { recursive: true });
   const tree = join(o.root, '.claude', 'worktrees', `integrate-${o.id}`);
   const branch = `integrate-${o.id}`;
@@ -104,7 +99,13 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
       cwd: tree,
       env: { ...env, LOL_LOGS: join(logs, 'test-run') },
       logFile: join(logs, log),
+      ...(o.signal === undefined ? {} : { signal: o.signal }),
     });
+  const interrupted = (): boolean => {
+    if (o.signal?.aborted !== true) return false;
+    o.write('bin/integrate: interrupted; cleaning up\n');
+    return true;
+  };
 
   await main.out(['fetch', '--quiet', 'origin', 'main']);
   await main.out(['worktree', 'add', '--quiet', '-b', branch, tree, 'origin/main']);
@@ -113,19 +114,18 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
       (argv, opts = {}) => o.run(argv, { ...opts, env: { ...env, ...opts.env } }),
       tree,
     );
-    if ((await sh(o.build, 'main.log')).code !== 0) {
+    const base = await sh(o.build, 'main.log');
+    if (interrupted()) return 130;
+    if (base.code !== 0) {
       o.write('bin/integrate: origin/main itself does not build; fix that first:\n');
-      for (const l of await digest(join(logs, 'main.log'))) o.write(`  ${l}\n`);
+      for (const l of await digestFile(join(logs, 'main.log'))) o.write(`  ${l}\n`);
       return EXIT.red;
     }
     const report: string[] = [];
     let merged = 0;
     let failed = false;
     for (const target of o.targets) {
-      if (o.signal?.aborted === true) {
-        o.write('bin/integrate: interrupted; cleaning up\n');
-        return 130;
-      }
+      if (interrupted()) return 130;
       const number = /^#?(\d+)$/.exec(target)?.[1];
       const label = number === undefined ? target : `#${number}`;
       const ref = number === undefined ? target : `pull/${number}/head`;
@@ -156,11 +156,11 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
         failed = true;
         continue;
       }
-      if ((await sh(o.build, `${slug}.log`)).code !== 0) {
-        report.push(
-          `${label}: COMPILE ERROR once merged (backed out; log tmp/lol/integrate/${slug}.log)`,
-        );
-        for (const l of await digest(join(logs, `${slug}.log`))) report.push(`    ${l}`);
+      const built = await sh(o.build, `${slug}.log`);
+      if (interrupted()) return 130;
+      if (built.code !== 0) {
+        report.push(`${label}: COMPILE ERROR once merged (backed out; log ${rel}/${slug}.log)`);
+        for (const l of await digestFile(join(logs, `${slug}.log`))) report.push(`    ${l}`);
         await git.out(['reset', '--quiet', '--hard', before]);
         failed = true;
         continue;
@@ -171,21 +171,16 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
     let tests = 'no target merged, so no tests ran';
     if (merged > 0) {
       const result = await sh(o.test, 'test.log');
-      const text = await Bun.file(join(logs, 'test.log')).text();
+      // A kill during the tests is never a green verdict, whatever the tests said.
+      if (interrupted()) return 130;
+      const { passed, failed: list } = await ctestResult(join(logs, 'test.log'));
       if (result.code === 0) {
-        const passed = /\d+% tests passed.*/.exec(text)?.[0] ?? '';
         tests = `tests pass on all ${merged} merged target(s): ${passed}`;
       } else {
         failed = true;
-        const list =
-          text
-            .split('The following tests FAILED:')[1]
-            ?.split('\n')
-            .filter((l) => /^\s+\d+ - /.test(l)) ?? [];
-        const why =
-          list.length > 0 ? list.map((l) => l.trim()) : await digest(join(logs, 'test.log'));
+        const why = list.length > 0 ? list : await digestFile(join(logs, 'test.log'));
         tests = [
-          `TESTS FAIL on the ${merged} merged target(s) (logs tmp/lol/integrate/test.log and test-run/):`,
+          `TESTS FAIL on the ${merged} merged target(s) (logs ${rel}/test.log and test-run/):`,
           ...why.map((l) => `    ${l}`),
         ].join('\n');
       }
@@ -222,10 +217,6 @@ if (import.meta.main) {
       process.stdout.write('bin/integrate: no open pull requests, nothing to integrate\n');
       return EXIT.ok;
     }
-    // Ctrl-C or kill: stop merging; the worktree and branch still go (integrate's finally).
-    const abort = new AbortController();
-    process.on('SIGINT', () => abort.abort());
-    process.on('SIGTERM', () => abort.abort());
     const code = await integrate({
       root,
       targets,
@@ -236,7 +227,8 @@ if (import.meta.main) {
       write: (t) => process.stdout.write(t),
       // Unique per run: a reused pid never names a worktree a killed run left behind.
       id: `${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
-      signal: abort.signal,
+      // Ctrl-C or kill: the running command dies, nothing more merges, the finally cleans up.
+      signal: shutdown.signal,
     });
     return code;
   });

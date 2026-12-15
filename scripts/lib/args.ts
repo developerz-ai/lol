@@ -40,9 +40,11 @@ export function parseArgs(argv: readonly string[], booleans: readonly string[] =
   return { positional, flags };
 }
 
+/** The flag's value; undefined when absent. Present without a value (`--only` last) is exit 64. */
 export function flagString(args: Args, name: string): string | undefined {
   const value = args.flags.get(name);
-  return typeof value === 'string' ? value : undefined;
+  if (value === true || value === '') throw usage(`--${name} needs a value`);
+  return value;
 }
 
 export function flagBool(args: Args, name: string): boolean {

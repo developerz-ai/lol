@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { ScriptExit } from './exit';
 import { fakeRunner, line } from './fake-runner';
-import { Digest, digestFile, parseCcacheStats, Steps } from './log';
+import { ctestResult, Digest, digestFile, parseCcacheStats, Steps } from './log';
 
 const digest = (text: string): string[] => {
   const d = new Digest();
@@ -104,11 +104,24 @@ describe('Steps', () => {
     expect(error).toBeInstanceOf(ScriptExit);
     expect((error as ScriptExit).code).toBe(1);
     expect((error as ScriptExit).message).toContain(
-      'bin/t: compile is red after 0s · log tmp/lol/t/01-compile.log',
+      `bin/t: compile is red after 0s · log ${relative(root, s.logs)}/01-compile.log`,
     );
     expect(out.join('')).toContain('src/x.cpp:3:7: error: boom');
     expect(out.join('')).not.toContain('noise');
-    expect(readFileSync(join(root, 'tmp/lol/t/01-compile.log'), 'utf8')).toContain('noise');
+    expect(readFileSync(join(root, 'tmp/lol/t/last/01-compile.log'), 'utf8')).toContain('noise');
+  });
+
+  test('each run logs to its own dir, so a second run never truncates the first', () => {
+    const a = steps(() => ({})).steps;
+    const b = steps(() => ({})).steps;
+    expect(a.logs).not.toBe(b.logs);
+    expect(a.logs.startsWith(join(root, 'tmp/lol/t/'))).toBe(true);
+  });
+
+  test('a command that never started has no log: its stderr is the digest', async () => {
+    const { steps: s } = steps(() => ({ code: 127, stderr: 'ninja: not found\n', noLog: true }));
+    await s.step('build', ['ninja']).catch(() => undefined);
+    expect(out.join('')).toContain('ninja: not found');
   });
 
   test('a step that exits 75 passes 75 through', async () => {
@@ -146,8 +159,20 @@ describe('Steps', () => {
     stats = 'direct_cache_hit\t13\ncache_miss\t6\n';
     const got = await s.summary('green', '262 tests');
     expect(got).toMatch(
-      /^bin\/t: green in \d+s \(build 0s, tidy: nothing in scope\) · 262 tests · ccache 3\/4 hit \(75%\) · logs tmp\/lol\/t\/$/,
+      /^bin\/t: green in \d+s \(build 0s, tidy: nothing in scope\) · 262 tests · ccache 3\/4 hit \(75%\) · logs tmp\/lol\/t\/[0-9TZ]+-\d+-[0-9a-f]+\/$/,
     );
+  });
+
+  test('ctestResult reads the totals and the failed tests line by line', async () => {
+    const file = join(root, 'ctest.log');
+    writeFileSync(
+      file,
+      '90% tests passed, 1 tests failed out of 10\n\nThe following tests FAILED:\n\t  7 - store: opens (Failed)\nErrors while running CTest\n',
+    );
+    expect(await ctestResult(file)).toEqual({
+      passed: '90% tests passed, 1 tests failed out of 10',
+      failed: ['7 - store: opens (Failed)'],
+    });
   });
 
   test('digestFile streams a log from disk', async () => {

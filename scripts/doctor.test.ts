@@ -53,7 +53,7 @@ beforeAll(async () => {
   await git(scratch, 'init', '-q', '-b', 'main', repo);
   for (const f of ['vcpkg.json', 'CMakePresets.json'])
     copyFileSync(join(import.meta.dir, '..', f), join(repo, f));
-  writeFileSync(join(repo, '.gitignore'), '/.claude/worktrees/\n/build/\n/tmp/\n');
+  writeFileSync(join(repo, '.gitignore'), '/.claude/worktrees/\n/build/\n/tmp/\n.env\n');
   await git(repo, 'add', '-A');
   await git(repo, 'commit', '-qm', 'base');
   await git(repo, 'remote', 'add', 'origin', origin);
@@ -68,6 +68,10 @@ beforeAll(async () => {
   await tree('dirty', true); // gone from origin, with uncommitted work
   await git(repo, 'push', '-q', 'origin', '--delete', 'dirty');
   writeFileSync(join(repo, '.claude/worktrees/dirty/wip.txt'), 'wip');
+  await tree('secrets', true); // gone from origin, clean, but holds an ignored local .env
+  await git(repo, 'push', '-q', 'origin', '--delete', 'secrets');
+  writeFileSync(join(repo, '.claude/worktrees/secrets/.env'), 'KEY=local');
+  mkdirSync(join(repo, '.claude/worktrees/secrets/build/x'), { recursive: true });
   mkdirSync(join(repo, 'build/oops'), { recursive: true });
   // A detached worktree with a commit only its HEAD holds: work in progress, never stale.
   const detached = join(repo, '.claude/worktrees/detached');
@@ -122,11 +126,16 @@ describe('doctor: findings', () => {
 
 describe('doctor --prune', () => {
   test('keeps a dirty worktree, and a branch whose commits are nowhere else', async () => {
-    expect(pruned).toContain('has uncommitted changes: kept');
+    expect(pruned).toContain('wip.txt): kept');
     expect(existsSync(join(repo, '.claude/worktrees/dirty'))).toBe(true);
     expect(pruned).toContain('kept branch gone');
     const branches = await run(['git', 'branch', '--list', 'gone', 'landed'], { cwd: repo });
     expect(branches.stdout.trim()).toBe('gone');
+  });
+
+  test('an ignored local file (a .env) keeps the worktree; build output does not', () => {
+    expect(pruned).toContain('(.env): kept');
+    expect(existsSync(join(repo, '.claude/worktrees/secrets/.env'))).toBe(true);
   });
 
   test('a detached worktree with its own commit is kept', () => {

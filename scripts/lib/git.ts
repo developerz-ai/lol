@@ -51,6 +51,13 @@ export class Git {
     return (await this.out(args)).split('\n').filter((l) => l !== '');
   }
 
+  /** Paths from a git command run with -z: exact bytes, never quoted or escaped. */
+  async paths(args: readonly string[]): Promise<string[]> {
+    return (await this.out([...args.slice(0, 1), '-z', ...args.slice(1)]))
+      .split('\0')
+      .filter((l) => l !== '');
+  }
+
   /**
    * The commit a branch is compared with: the PR's base in a GitHub pull_request run (the checkout
    * is the merge commit, its first parent is the base), else the merge base with origin/main.
@@ -71,19 +78,19 @@ export class Git {
   /** Changed against base, committed or not, plus untracked; deletions left out. */
   async changedFiles(base: string): Promise<string[]> {
     // --no-renames: a move is a deletion plus an addition, so the old path is never lost.
-    const changed = await this.lines([
+    const changed = await this.paths([
       'diff',
       '--no-renames',
       '--name-only',
       '--diff-filter=d',
       base,
     ]);
-    const untracked = await this.lines(['ls-files', '--others', '--exclude-standard']);
+    const untracked = await this.paths(['ls-files', '--others', '--exclude-standard']);
     return [...new Set([...changed, ...untracked])].sort();
   }
 
   async deletedFiles(base: string): Promise<string[]> {
-    return this.lines(['diff', '--no-renames', '--name-only', '--diff-filter=D', base]);
+    return this.paths(['diff', '--no-renames', '--name-only', '--diff-filter=D', base]);
   }
 
   async worktrees(): Promise<Worktree[]> {
@@ -100,7 +107,7 @@ export class Git {
 
   /** src/ and tests/ C++ files (tracked and new) with their text, for the include graph. */
   async sources(): Promise<Map<string, string>> {
-    const files = await this.lines([
+    const files = await this.paths([
       'ls-files',
       '--cached',
       '--others',

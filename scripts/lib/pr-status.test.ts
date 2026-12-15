@@ -27,6 +27,11 @@ const facts = (over: Partial<PrFacts> = {}): PrFacts => {
 const verdict = (over: Partial<PrFacts> = {}): string => prStatus(facts(over)).verdict;
 
 describe('prStatus: everything that is not green', () => {
+  test('"Changes requested" on this head blocks, even with clean counts', () => {
+    const body = dzBody(head).replace('Commented.', 'Changes requested.');
+    expect(verdict({ dzBody: body })).toBe('threads');
+  });
+
   test('closed or conflicting is unmergeable', () => {
     expect(verdict({ pr: { ...facts().pr, state: 'CLOSED' } })).toBe('unmergeable');
     expect(verdict({ pr: { ...facts().pr, mergeable: 'CONFLICTING' } })).toBe('unmergeable');

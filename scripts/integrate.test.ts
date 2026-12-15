@@ -33,6 +33,8 @@ const branch = async (name: string, file: string, content: string): Promise<void
 
 const BUILD = 'if grep -l BROKEN ./*.txt; then echo "c.txt:1:1: error: planted"; exit 1; fi';
 const PASS = 'echo "100% tests passed, 0 tests failed out of 3"';
+// The tests see exactly what merged: a backed-out target's files must be gone.
+const CLEAN = `if [ -e c.txt ]; then echo "c.txt leaked"; exit 1; fi; ${PASS}`;
 const options = (targets: string[], test = PASS): IntegrateOptions => ({
   root: repo,
   targets,
@@ -61,23 +63,39 @@ beforeAll(async () => {
   await branch('c1', 'a.txt', 'one');
   await branch('c2', 'a.txt', 'two');
   await branch('broken', 'c.txt', 'BROKEN');
+  await branch('late', 'd.txt', 'fine');
 }, 60_000);
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 describe('integrate: failures first', () => {
   test('a conflict, a breaking merge and an unknown branch, each named; no leftovers', async () => {
     out = [];
-    expect(await integrate(options(['ok', 'c1', 'c2', 'broken', 'missing']))).toBe(1);
+    expect(await integrate(options(['ok', 'c1', 'c2', 'broken', 'late', 'missing'], CLEAN))).toBe(
+      1,
+    );
     const text = out.join('');
     expect(text).toContain('ok: merged and built');
     expect(text).toContain('c1: merged and built');
     expect(text).toContain('c2: CONFLICT in a.txt');
     expect(text).toContain('broken: COMPILE ERROR once merged');
     expect(text).toContain('c.txt:1:1: error: planted');
+    // Backed out to the pre-merge commit: the next target builds on ok + c1, not on broken.
+    expect(text).toContain('late: merged and built');
     expect(text).toContain('missing: not found on origin');
-    expect(text).toContain('tests pass on all 2 merged target(s)');
+    expect(text).toContain('tests pass on all 3 merged target(s)');
     expect(await leftovers()).toBe('1');
-    expect(readFileSync(join(repo, 'tmp/lol/integrate/broken.log'), 'utf8')).toContain('planted');
+    expect(readFileSync(join(repo, 'tmp/lol/integrate/test/broken.log'), 'utf8')).toContain(
+      'planted',
+    );
+  }, 60_000);
+
+  test('an interrupt is never green: 130, and the worktree still goes', async () => {
+    out = [];
+    const controller = new AbortController();
+    controller.abort();
+    expect(await integrate({ ...options(['ok']), signal: controller.signal })).toBe(130);
+    expect(out.join('')).toContain('interrupted');
+    expect(await leftovers()).toBe('1');
   }, 60_000);
 
   test('failing tests are red and named', async () => {

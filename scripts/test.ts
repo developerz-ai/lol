@@ -6,7 +6,7 @@ import { build, configure } from './lib/cmake';
 import { run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
 import { Git } from './lib/git';
-import { Steps } from './lib/log';
+import { ctestResult, Steps } from './lib/log';
 import { testScope } from './lib/scope';
 import { needCxx, needTools, needVcpkg } from './lib/toolchain';
 
@@ -18,7 +18,7 @@ export const HELP = `Usage: bin/test [--changed] [ctest args]
   ctest args   passed through, e.g. bin/test -R embed · bin/test -L concurrency
 
 Output: one summary line with each step's time and the ccache hit rate; on failure the error lines.
-Full logs in tmp/lol/test/ (LOL_VERBOSE=1 streams them).
+Full logs in tmp/lol/test/last/ (one dir per run; LOL_VERBOSE=1 streams them).
 
 Exit codes: 0 pass · 75 a tool, vcpkg or a C++23 compiler is missing · other: build or test failure`;
 
@@ -36,7 +36,7 @@ if (import.meta.main) {
     const root = join(import.meta.dir, '..');
     needTools(SCRIPT, ['cmake', 'ninja', 'git']);
     needVcpkg(SCRIPT);
-    const { cxx } = await needCxx(run, SCRIPT);
+    const cxx = await needCxx(run, SCRIPT);
     const steps = new Steps({ script: SCRIPT, root, run });
     await steps.markCcache();
     await configure(steps, root, 'debug', cxx);
@@ -67,8 +67,8 @@ if (import.meta.main) {
       cwd: root,
       heavy: true,
     });
-    const log = await Bun.file(steps.logFor('tests') ?? '').text();
-    await steps.summary('green', /\d+% tests passed.*/.exec(log)?.[0]);
+    const { passed } = await ctestResult(steps.logFor('tests') ?? '');
+    await steps.summary('green', passed);
     return EXIT.ok;
   });
 }

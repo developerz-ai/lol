@@ -5,7 +5,7 @@ import { includers, isTooling, moduleOf } from './includes';
 
 /** A change here reaches every translation unit's checks or flags: tidy everything. */
 const GLOBAL_TIDY_INPUTS =
-  /^(\.clang-tidy|CMakeLists\.txt|CMakePresets\.json|vcpkg\.json|vcpkg-configuration\.json|cmake\/|vcpkg-ports\/)/;
+  /(^|\/)\.clang-tidy$|^(CMakeLists\.txt|CMakePresets\.json|vcpkg\.json|vcpkg-configuration\.json|cmake\/|vcpkg-ports\/)/;
 
 /** Prose and repo metadata: no test can see it. */
 const INERT = /^(docs\/|\.claude\/|\.dz\/|\.github\/)|^[^/]*\.md$/;
