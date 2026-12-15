@@ -356,7 +356,7 @@ asio::awaitable<std::vector<std::string>> Hive::committed_between(const TreeStat
 
 // GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
 // coroutine's ramp under -O2 and then reports the frame's own operator delete as a mismatch. It
-// is the pair Asio declares; the false positive is scoped to this one function, as in
+// is the pair Asio declares; the false positive is scoped to spawn and run_member, as in
 // src/lol/provider/fuel.cpp.
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
@@ -472,9 +472,6 @@ Hive::spawn(const boost::json::object& args) {
     }
     co_return member;
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
     co_await gate_.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
@@ -590,6 +587,9 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                                  body),
                      finished && finished->status == TurnEnd::Status::end_turn};
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
     auto prompt = arg_string(call.args, "prompt");

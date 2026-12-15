@@ -1,3 +1,11 @@
+// GCC's -Wnull-dereference runs after inlining and, under -O2 -fsanitize=thread, flags the
+// strand comparison Asio reaches through any_executor::equal_ex (a pointer Asio has already
+// checked); the same false positive src/lol/net silences. Suppression covers only the headers
+// first included here: this file's own code keeps the warning.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnull-dereference"
+#endif
 #include "lol/agent/run.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -8,6 +16,9 @@
 
 #include <array>
 #include <format>
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace lol::agent {
 
