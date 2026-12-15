@@ -1,3 +1,4 @@
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/usage.hpp"
 
@@ -145,6 +146,36 @@ TEST_CASE("retention: create reports the pruned ids, subagents included", "[stor
     f.clock.advance(std::chrono::seconds(1));
     const auto fifth = sessions::create(f.db, in_repo("/r"), f.clock.at()).value();
     CHECK(fifth.pruned == std::vector<std::int64_t>{first, sub});
+}
+
+TEST_CASE("retention: sessions held by live windows survive four newer sessions", "[store]") {
+    Fixture f;
+    const auto locks = f.dir.path() / "locks";
+    const sessions::IsLive live = [&](std::int64_t id) { return SessionLock::held(locks, id); };
+    // Two windows, each idle in a long tool call, hold the two oldest sessions.
+    const auto first = sessions::create(f.db, in_repo("/r"), f.clock.at(), live).value().id;
+    auto first_lock = SessionLock::acquire(locks, first).value();
+    f.clock.advance(std::chrono::seconds(1));
+    const auto second = sessions::create(f.db, in_repo("/r"), f.clock.at(), live).value().id;
+    auto second_lock = SessionLock::acquire(locks, second).value();
+    std::vector<std::int64_t> newer;
+    for (int i = 0; i < 4; ++i) {
+        f.clock.advance(std::chrono::seconds(1));
+        const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at(), live).value();
+        CHECK(made.pruned.empty());
+        newer.push_back(made.id);
+    }
+    CHECK(sessions::get(f.db, first));
+    CHECK(sessions::get(f.db, second));
+
+    // The first window exits: the next session prunes it, the second window keeps its own.
+    {
+        const auto released = std::move(first_lock);
+    }
+    f.clock.advance(std::chrono::seconds(1));
+    const auto after = sessions::create(f.db, in_repo("/r"), f.clock.at(), live).value();
+    CHECK(after.pruned == std::vector<std::int64_t>{newer[0], first}); // newest first
+    CHECK(sessions::get(f.db, second));
 }
 
 TEST_CASE("counter caches equal SUM() over rows after 1k random inserts, with subagent rollup",

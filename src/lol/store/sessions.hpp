@@ -6,6 +6,7 @@
 #include "lol/store/usage.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -87,9 +88,15 @@ struct StoredMessage {
 
 namespace lol::store::sessions {
 
+// Whether a session is open in a live lol right now (SessionLock::held); retention never
+// deletes one. Empty = nothing is live.
+using IsLive = std::function<bool(std::int64_t session_id)>;
+
 // Creates a session. A top-level one also enforces retention on its scope in the same
-// transaction: the 5th session prunes the oldest (rolling its usage up into usage_daily first).
-[[nodiscard]] Result<Created> create(Db& db, const NewSession& session, TimePoint now);
+// transaction: the 5th session prunes the oldest (rolling its usage up into usage_daily first),
+// skipping sessions `live` reports as held by another window.
+[[nodiscard]] Result<Created>
+create(Db& db, const NewSession& session, TimePoint now, const IsLive& live = {});
 
 [[nodiscard]] Result<Session> get(Db& db, std::int64_t id);
 
@@ -113,9 +120,10 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 [[nodiscard]] Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
-// Keeps the newest `keep` top-level sessions of a scope; returns every deleted id.
+// Keeps the newest `keep` top-level sessions of a scope, and any `live` one; returns every
+// deleted id.
 [[nodiscard]] Result<std::vector<std::int64_t>>
-prune(Db& db, std::string_view scope, int keep = kSessionsKept);
+prune(Db& db, std::string_view scope, int keep = kSessionsKept, const IsLive& live = {});
 
 // Deletes a session with its subagents, messages and usage (usage rolled up first); returns
 // every deleted id.

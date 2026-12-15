@@ -75,3 +75,16 @@ TEST_CASE("session lock: a holder killed with -9 leaves a file but no lock",
     CHECK(std::filesystem::exists(dir.path() / "locks" / "9.lock"));
     CHECK(SessionLock::acquire(dir.path() / "locks", 9));
 }
+
+TEST_CASE("session lock: held sees a live holder and nothing else", "[store]") {
+    const TempDir dir;
+    CHECK_FALSE(SessionLock::held(dir.path() / "locks", 7)); // no locks dir, no file
+    {
+        auto lock = SessionLock::acquire(dir.path() / "locks", 7).value();
+        CHECK(SessionLock::held(dir.path() / "locks", 7));
+        CHECK_FALSE(SessionLock::held(dir.path() / "locks", 8));
+        CHECK(SessionLock::held(dir.path() / "locks", 7)); // probing takes nothing
+    }
+    CHECK_FALSE(SessionLock::held(dir.path() / "locks", 7));
+    CHECK(SessionLock::acquire(dir.path() / "locks", 7)); // the probe left it free
+}

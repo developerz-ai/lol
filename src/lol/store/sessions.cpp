@@ -92,7 +92,8 @@ Result<std::vector<std::int64_t>> remove_in_txn(Db& db, std::int64_t id) {
     return ids;
 }
 
-Result<std::vector<std::int64_t>> prune_in_txn(Db& db, std::string_view scope, int keep) {
+Result<std::vector<std::int64_t>>
+prune_in_txn(Db& db, std::string_view scope, int keep, const IsLive& live) {
     auto victims = guard([&] {
         auto q = db.stmt("SELECT id FROM sessions WHERE scope = ? AND parent_id IS NULL"
                          " ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?");
@@ -109,6 +110,9 @@ Result<std::vector<std::int64_t>> prune_in_txn(Db& db, std::string_view scope, i
     }
     std::vector<std::int64_t> pruned;
     for (const std::int64_t id : *victims) {
+        if (live && live(id)) {
+            continue; // open in another window: deleting it would lose its work
+        }
         auto removed = remove_in_txn(db, id);
         if (!removed) {
             return removed;
@@ -140,7 +144,7 @@ Result<void> update_column(Db& db, std::string_view sql, std::int64_t id, std::s
 
 namespace lol::store::sessions {
 
-Result<Created> create(Db& db, const NewSession& session, TimePoint now) {
+Result<Created> create(Db& db, const NewSession& session, TimePoint now, const IsLive& live) {
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
@@ -172,7 +176,7 @@ Result<Created> create(Db& db, const NewSession& session, TimePoint now) {
     }
     Created created{.id = *id, .pruned = {}};
     if (!session.parent_id) {
-        auto pruned = prune_in_txn(db, scope, kSessionsKept);
+        auto pruned = prune_in_txn(db, scope, kSessionsKept, live);
         if (!pruned) {
             return std::unexpected(pruned.error());
         }
@@ -265,12 +269,13 @@ set_model(Db& db, std::int64_t id, std::string_view model, std::string_view mode
     return txn->commit();
 }
 
-Result<std::vector<std::int64_t>> prune(Db& db, std::string_view scope, int keep) {
+Result<std::vector<std::int64_t>>
+prune(Db& db, std::string_view scope, int keep, const IsLive& live) {
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
     }
-    auto pruned = prune_in_txn(db, scope, keep);
+    auto pruned = prune_in_txn(db, scope, keep, live);
     if (!pruned) {
         return pruned;
     }
