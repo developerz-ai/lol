@@ -585,8 +585,9 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at) {
     const bool inline_body = has("--body") || has("-b");
     // `-` is a file only as a here-document the shell leaves alone: any other standard input
     // (`<<<`, `<`, a pipe) is text lol never sees.
-    const bool from_stdin = std::ranges::any_of(
-        rest, [](const std::string& a) { return a == "-" || a == "-F-" || a == "--body-file=-"; });
+    const bool from_stdin = std::ranges::any_of(rest, [](const std::string& a) {
+        return a == "-" || a == "-F-" || a == "-F=-" || a == "--body-file=-";
+    });
     const bool from_file = (has("--body-file") || has("-F")) &&
                            (!from_stdin || (!parsed.heredocs.empty() && !parsed.heredoc_expands));
     const bool unseen_body = from_stdin && !from_file;

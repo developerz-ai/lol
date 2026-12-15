@@ -828,7 +828,14 @@ std::expected<std::string, std::string> Manager::keep(const std::filesystem::pat
     while (!text.empty()) {
         const auto n = ::pwrite(fd, text.data(), text.size(), static_cast<off_t>(at));
         if (n < 0 && errno != EINTR) {
-            return failed(errno);
+            const int err = errno;
+            // Give back what was written (a full disk), unless a later result already follows it.
+            const std::scoped_lock lock(impl_->mu);
+            if (impl_->spool_end == entry.offset + entry.size &&
+                ::ftruncate(fd, static_cast<off_t>(entry.offset)) == 0) {
+                impl_->spool_end = entry.offset;
+            }
+            return failed(err);
         }
         const auto wrote = n < 0 ? 0 : static_cast<std::size_t>(n);
         at += wrote;

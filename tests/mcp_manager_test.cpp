@@ -4,6 +4,7 @@
 
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
+#include <sys/resource.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -11,6 +12,7 @@
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <csignal>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -202,6 +204,30 @@ TEST_CASE("mcp manager: handles keep results for the session", "[tools][mcp]") {
     CHECK(m.handles() == std::vector<std::string>{"r1", "r2"});
 }
 
+TEST_CASE("mcp manager: a result that does not fit on disk leaves nothing behind", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    const auto dir = h.dir / "mcp";
+    // A file size limit stands in for a full disk: the write stops part way, then fails.
+    struct sigaction ign{};
+    struct sigaction old_action{};
+    ign.sa_handler = SIG_IGN;
+    REQUIRE(::sigaction(SIGXFSZ, &ign, &old_action) == 0);
+    rlimit old_limit{};
+    REQUIRE(::getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    auto small = old_limit;
+    small.rlim_cur = 100;
+    REQUIRE(::setrlimit(RLIMIT_FSIZE, &small) == 0);
+    const auto too_big = m.keep(dir, std::string(200, 'x'));
+    const auto fits = m.keep(dir, "after");
+    const bool restored = ::setrlimit(RLIMIT_FSIZE, &old_limit) == 0 &&
+                          ::sigaction(SIGXFSZ, &old_action, nullptr) == 0;
+    REQUIRE(restored);
+    CHECK_FALSE(too_big);
+    CHECK(fits == "r1"); // the space of the failed one was given back
+    CHECK(m.read_kept("r1", 0, 99) == "after");
+}
+
 TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while connected",
           "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {
@@ -299,16 +325,20 @@ TEST_CASE("mcp manager: a config replaced while it waits for the old server neve
         SKIP("python3 not installed");
     }
     lol::test::ToolHarness h;
-    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    std::vector<pid_t> spawned;
+    auto o = fast_options();
+    o.stdio.hooks.on_spawn = [&spawned](pid_t p, std::string_view) {
+        spawned.push_back(p);
+        return std::uint64_t{1};
+    };
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
     m.start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    std::istringstream ids(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
-    pid_t pid = 0;
-    ids >> pid;
-    REQUIRE(pid > 0);
+    REQUIRE(listed_one(h, m, "fake").state == "ready");
+    REQUIRE(spawned.size() == 1);
+    const auto pid = spawned.front();
 
-    const auto notes = h.dir / "second.jsonl";
-    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_NOTES", notes.string()}})});
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_EXTRA", "2"}})});
     boost::asio::co_spawn(h.io, m.list({}), boost::asio::detached); // dials the second: it waits
     REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "connecting"); }));
     REQUIRE_FALSE(lol::tools::group_members(pid).empty());
@@ -317,7 +347,7 @@ TEST_CASE("mcp manager: a config replaced while it waits for the old server neve
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(has_tool(listed_one(h, m, "fake"), "t0"));
     CHECK(lol::tools::group_members(pid).empty());
-    CHECK_FALSE(std::filesystem::exists(notes));
+    CHECK(spawned.size() == 2); // the first and the third: the second never ran
     lol::test::run(h.io, m.shutdown());
 }
 

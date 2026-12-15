@@ -557,6 +557,7 @@ TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write
                               std::string(R"x(gh pr edit 3 -b"x")x"),
                               std::string(R"x(gh pr review 3 --comment -F - <<< "at $HOME")x"),
                               std::string("gh pr comment 3 --body-file - < notes.txt"),
+                              std::string("gh pr comment 3 -F=- < notes.txt"),
                               std::string("gh issue create --title t -F - <<EOF\n$(pwd)\nEOF"),
                               std::string(R"x(gh issue edit 3 --body "x")x"),
                               std::string(R"x(gh issue create --body-file b --title "$(pwd)")x"),
