@@ -575,6 +575,7 @@ void ClientCore::release(std::unique_ptr<Connection> conn) {
 
 namespace {
 
+using detail::Endpoints;
 using detail::Lookup;
 
 // The blocking lookup a lookup thread runs: the configured resolver, else getaddrinfo.
