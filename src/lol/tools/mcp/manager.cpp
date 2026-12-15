@@ -1,6 +1,10 @@
 #include "lol/tools/mcp/manager.hpp"
 
+#include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/http.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -13,10 +17,14 @@
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cstdlib>
 #include <format>
 #include <map>
 #include <mutex>
 #include <set>
+#include <system_error>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -50,6 +58,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         Clock::time_point retry_at{};
         std::uint64_t gen = 0;
         std::vector<asio::steady_timer*> waiters; // calls waiting for this connect
+        // Set when this entry replaced a running server: expires once that one has closed. The
+        // dial waits for it, since both may need the same port or lock file.
+        std::shared_ptr<asio::steady_timer> predecessor_closed;
         bool refreshing = false;
         bool refresh_pending = false;
     };
@@ -65,7 +76,16 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     mutable std::mutex mu; // guards everything below; status() and keep() run on other threads
     std::map<std::string, Server, std::less<>> servers; // by config name
     std::vector<std::string> load_errors;
-    std::vector<std::string> kept; // handle rN = kept[N-1]
+    // Every id handed out this session, by config name: an id never moves to another server.
+    std::map<std::string, std::string, std::less<>> ids;
+
+    struct Kept {
+        UniqueFd file;
+        std::size_t size = 0;
+    };
+
+    std::vector<Kept> kept;                               // handle rN = kept[N-1]
+    const Kept* find_kept(std::string_view handle) const; // caller holds mu
     std::vector<ServerConfig> desired;
     bool reconciling = false;
     bool dirty = false;
@@ -146,6 +166,16 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     static asio::awaitable<void>
     connect(std::shared_ptr<Impl> self, std::string name, std::uint64_t gen) {
+        std::shared_ptr<asio::steady_timer> gate;
+        {
+            const std::scoped_lock lock(self->mu);
+            if (const auto it = self->servers.find(name); it != self->servers.end()) {
+                gate = it->second.predecessor_closed;
+            }
+        }
+        if (gate) {
+            (void)co_await gate->async_wait(asio::as_tuple(asio::use_awaitable));
+        }
         ServerConfig config;
         {
             const std::scoped_lock lock(self->mu);
@@ -270,15 +300,24 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     // ---- ids -----------------------------------------------------------------------------------
 
-    // Slugs in config-name order; a slug two names share gets _2, _3… (caller holds mu).
+    // Slugs in config-name order; a slug two names share gets _2, _3… (caller holds mu). A name
+    // keeps its id for the session, and a removed server's id is not given to another.
     void assign_ids() {
         std::set<std::string, std::less<>> taken;
+        for (const auto& [name, id] : ids) {
+            taken.insert(id);
+        }
         for (auto& [name, s] : servers) {
+            if (const auto known = ids.find(name); known != ids.end()) {
+                s.id = known->second;
+                continue;
+            }
             auto id = slug(name);
             for (int n = 2; taken.contains(id); ++n) {
                 id = std::format("{}_{}", slug(name), n);
             }
             taken.insert(id);
+            ids.emplace(name, id);
             s.id = std::move(id);
         }
     }
@@ -294,10 +333,22 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     // ---- reconcile -----------------------------------------------------------------------------
 
+    struct Closing {
+        std::shared_ptr<Client> client;
+        std::shared_ptr<asio::steady_timer> closed; // null: nothing replaces it
+    };
+
+    static asio::awaitable<void> close_old(Closing c) {
+        co_await c.client->transport().close();
+        if (c.closed) {
+            c.closed->expires_at(asio::steady_timer::time_point::min()); // wakes a waiting dial
+        }
+    }
+
     static asio::awaitable<void> reconcile_loop(std::shared_ptr<Impl> self) {
         for (;;) {
             std::vector<ServerConfig> want;
-            std::vector<std::shared_ptr<Client>> to_close;
+            std::vector<Closing> to_close;
             {
                 const std::scoped_lock lock(self->mu);
                 if (self->stopped) {
@@ -314,13 +365,14 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         continue;
                     }
                     if (it->second.client) {
-                        to_close.push_back(it->second.client);
+                        to_close.push_back({.client = it->second.client, .closed = nullptr});
                     }
                     self->wake(it->second);
                     it = self->servers.erase(it);
                 }
                 for (auto& c : want) {
                     const auto fp = fingerprint(c);
+                    std::shared_ptr<asio::steady_timer> gate;
                     if (auto it = self->servers.find(c.name); it != self->servers.end()) {
                         auto& s = it->second;
                         if (s.fp == fp) {
@@ -334,8 +386,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                             }
                             continue;
                         }
+                        gate = s.predecessor_closed; // never dialled: its wait is still ours
                         if (s.client) {
-                            to_close.push_back(s.client);
+                            gate = std::make_shared<asio::steady_timer>(
+                                self->strand, asio::steady_timer::time_point::max());
+                            to_close.push_back({.client = s.client, .closed = gate});
                         }
                         self->wake(s);
                         self->servers.erase(it);
@@ -344,6 +399,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     s.config = c;
                     s.fp = fp;
                     s.hash = config_hash(c);
+                    s.predecessor_closed = std::move(gate);
                     if (self->cache != nullptr) {
                         if (auto cached = self->cache->get(s.hash)) {
                             if (auto tools = deserialize_tools(*cached)) {
@@ -361,15 +417,14 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 }
                 self->assign_ids();
             }
-            // Old servers close side by side (a slow one doesn't hold up the rest); a replacement
-            // dials on its first use, after them.
+            // Old servers close side by side: a slow one holds up only the dial that replaces it.
             if (!to_close.empty()) {
                 using Op = decltype(asio::co_spawn(
-                    self->strand, to_close.front()->transport().close(), asio::deferred));
+                    self->strand, close_old(to_close.front()), asio::deferred));
                 std::vector<Op> ops;
                 for (auto& c : to_close) {
                     ops.push_back(
-                        asio::co_spawn(self->strand, c->transport().close(), asio::deferred));
+                        asio::co_spawn(self->strand, close_old(std::move(c)), asio::deferred));
                 }
                 auto [order, errors] =
                     co_await asio::experimental::make_parallel_group(std::move(ops))
@@ -491,8 +546,40 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         co_return out;
     }
 
+    static asio::awaitable<Found>
+    do_find(std::shared_ptr<Impl> self, std::string id, std::string tool) {
+        std::string name;
+        Pending pending;
+        {
+            const std::scoped_lock lock(self->mu);
+            if (auto* s = self->by_id(id); s != nullptr) {
+                name = s->config.name;
+                if (!self->stopped) {
+                    (void)self->want_connect(*s, pending);
+                }
+            }
+        }
+        self->spawn(pending);
+        co_await self->wait_connect(name);
+        const std::scoped_lock lock(self->mu);
+        const auto it = self->servers.find(name);
+        if (it == self->servers.end()) {
+            co_return Found{.state = "no longer configured"};
+        }
+        const auto& tools = it->second.tools;
+        Found out{.state = state_of(it->second), .any_tools = !tools.empty()};
+        if (const auto t = std::ranges::find(tools, tool, &ToolDef::name); t != tools.end()) {
+            out.def = *t;
+        }
+        co_return out;
+    }
+
     static asio::awaitable<std::expected<json::value, std::string>>
-    do_call(std::shared_ptr<Impl> self, std::string id, std::string tool, json::object args) {
+    do_call(std::shared_ptr<Impl> self,
+            std::string id,
+            std::string tool,
+            json::object args,
+            Tier tier) {
         std::string name;
         Pending pending;
         bool wait = false;
@@ -522,6 +609,13 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             if (it->second.state != State::ready || !it->second.client) {
                 co_return std::unexpected(
                     std::format("mcp server {} is {}", id, state_of(it->second)));
+            }
+            if (tier == Tier::read_only &&
+                std::ranges::none_of(it->second.tools, [&tool](const ToolDef& t) {
+                    return t.name == tool && t.read_only;
+                })) {
+                co_return std::unexpected(
+                    std::format("not sent: `{}` is no longer marked read-only", tool));
             }
             client = it->second.client;
         }
@@ -660,36 +754,90 @@ asio::awaitable<std::vector<Manager::Listed>> Manager::list(std::vector<std::str
         impl_->strand, Impl::do_list(impl_, std::move(ids)), asio::use_awaitable);
 }
 
+asio::awaitable<Manager::Found> Manager::find(std::string id, std::string tool) {
+    co_return co_await asio::co_spawn(
+        impl_->strand, Impl::do_find(impl_, std::move(id), std::move(tool)), asio::use_awaitable);
+}
+
 asio::awaitable<std::expected<json::value, std::string>>
-Manager::call(std::string id, std::string tool, json::object args) {
+Manager::call(std::string id, std::string tool, json::object args, Tier tier) {
     co_return co_await asio::co_spawn(
         impl_->strand,
-        Impl::do_call(impl_, std::move(id), std::move(tool), std::move(args)),
+        Impl::do_call(impl_, std::move(id), std::move(tool), std::move(args), tier),
         asio::use_awaitable);
 }
 
-std::string Manager::keep(std::string text) {
+std::expected<std::string, std::string> Manager::keep(const std::filesystem::path& dir,
+                                                      std::string_view text) {
+    const auto failed = [&dir](int err) {
+        return std::unexpected(
+            std::format("{}: {}", dir.string(), std::generic_category().message(err)));
+    };
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return failed(ec.value());
+    }
+    auto name = (dir / "mcp-XXXXXX").string();
+    UniqueFd file(::mkostemp(name.data(), O_CLOEXEC));
+    if (!file) {
+        return failed(errno);
+    }
+    if (::unlink(name.c_str()) != 0) { // the descriptor alone holds it: nothing to clean up
+        return failed(errno);
+    }
+    const auto size = text.size();
+    while (!text.empty()) {
+        const auto n = ::write(file.get(), text.data(), text.size());
+        if (n < 0 && errno != EINTR) {
+            return failed(errno);
+        }
+        text.remove_prefix(n < 0 ? 0 : static_cast<std::size_t>(n));
+    }
     const std::scoped_lock lock(impl_->mu);
-    impl_->kept.push_back(std::move(text));
+    impl_->kept.push_back({.file = std::move(file), .size = size});
     return std::format("r{}", impl_->kept.size());
 }
 
-std::optional<std::string> Manager::kept(std::string_view handle) const {
-    const std::scoped_lock lock(impl_->mu);
-    if (handle.size() < 2 || handle.front() != 'r') {
-        return std::nullopt;
+const Manager::Impl::Kept* Manager::Impl::find_kept(std::string_view handle) const {
+    if (!handle.starts_with('r')) {
+        return nullptr;
     }
     std::size_t n = 0;
-    for (const char c : handle.substr(1)) {
-        if (c < '0' || c > '9' || n > impl_->kept.size()) {
-            return std::nullopt;
+    const auto* end = handle.data() + handle.size();
+    const auto parsed = std::from_chars(handle.data() + 1, end, n);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || n == 0 || n > kept.size()) {
+        return nullptr;
+    }
+    return &kept[n - 1];
+}
+
+std::optional<std::size_t> Manager::kept_size(std::string_view handle) const {
+    const std::scoped_lock lock(impl_->mu);
+    const auto* k = impl_->find_kept(handle);
+    return k == nullptr ? std::nullopt : std::optional(k->size);
+}
+
+std::expected<std::string, std::string>
+Manager::read_kept(std::string_view handle, std::size_t offset, std::size_t length) const {
+    const std::scoped_lock lock(impl_->mu);
+    const auto* k = impl_->find_kept(handle);
+    if (k == nullptr) {
+        return std::unexpected(std::format("no handle `{}`", handle));
+    }
+    offset = std::min(offset, k->size);
+    std::string out(std::min(length, k->size - offset), '\0');
+    std::size_t got = 0;
+    while (got < out.size()) {
+        const auto n = ::pread(
+            k->file.get(), out.data() + got, out.size() - got, static_cast<off_t>(offset + got));
+        if (n == 0 || (n < 0 && errno != EINTR)) {
+            return std::unexpected(std::format(
+                "{}: {}", handle, n == 0 ? "cut short" : std::generic_category().message(errno)));
         }
-        n = n * 10 + static_cast<std::size_t>(c - '0');
+        got += n < 0 ? 0 : static_cast<std::size_t>(n);
     }
-    if (n == 0 || n > impl_->kept.size()) {
-        return std::nullopt;
-    }
-    return impl_->kept[n - 1];
+    return out;
 }
 
 std::vector<std::string> Manager::handles() const {

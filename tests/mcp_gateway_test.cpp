@@ -7,10 +7,14 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
+#include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <filesystem>
+#include <format>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -202,7 +206,7 @@ TEST_CASE("mcp gateway: a large result is kept under a handle and paged",
     auto page = g.call("mcp_fetch_result", {{"handle", "r1"}, {"chunk", 2}});
     CHECK(page.content.starts_with("r1 · chunk 2 of 2\nxxx"));
     CHECK(g.call("mcp_fetch_result", {{"handle", "r1"}, {"chunk", 3}}).content ==
-          "chunk 3: r1 has 2 chunks of 50 KB (1–2)");
+          "chunk 3: r1 has 2 chunks of 48 KB (1–2)");
     CHECK(has(g.call("mcp_fetch_result", {{"handle", "r1"}, {"path", "a"}}).content,
               "r1 is text, not JSON"));
 
@@ -224,6 +228,59 @@ TEST_CASE("mcp gateway: a large result is kept under a handle and paged",
     CHECK(page.content == "path: no key `nope` at `7`; keys: id, kind, name");
     missing = g.call("mcp_fetch_result", {{"handle", "r9"}});
     CHECK(missing.content == "no handle `r9`; handles this session: r1, r2");
+}
+
+TEST_CASE("mcp gateway: a page stays under the executor's cap and holds whole elements only",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    Gate g({fake_stdio("fake", {{"FAKE_MCP_ROWS", "1"}})});
+    REQUIRE(has(g.call("mcp_call", {{"server", "fake"}, {"tool", "big"}}).content, "r1"));
+    REQUIRE(
+        has(g.call("mcp_call", {{"server", "fake"}, {"tool", "rows"}, {"args", {{"count", 2000}}}})
+                .content,
+            "r2"));
+    // The executor saves anything over its cap to a file: a page must stay under it.
+    CHECK(g.call("mcp_fetch_result", {{"handle", "r1"}}).content.size() <= kResultCapBytes);
+
+    std::int64_t next = 0;
+    int pages = 0;
+    while (next < 2000) {
+        const auto page = g.call("mcp_fetch_result", {{"handle", "r2"}, {"offset", next}});
+        REQUIRE_FALSE(page.is_error);
+        REQUIRE(page.content.size() <= kResultCapBytes);
+        const auto open = page.content.find("\n[");
+        const auto close = page.content.find("]", open);
+        const auto rows = json::parse(page.content.substr(open + 1, close - open));
+        REQUIRE_FALSE(rows.as_array().empty());
+        CHECK(rows.as_array().front().at("id").as_int64() == next);
+        next += std::ssize(rows.as_array()); // no element is skipped or repeated
+        CHECK(has(page.content, std::format("next: offset {}", next)) == (next < 2000));
+        ++pages;
+    }
+    CHECK(pages > 1);
+
+    REQUIRE(has(
+        g.call("mcp_call",
+               {{"server", "fake"}, {"tool", "rows"}, {"args", {{"count", 1}, {"pad", 60'000}}}})
+            .content,
+        "r3"));
+    const auto wide = g.call("mcp_fetch_result", {{"handle", "r3"}, {"limit", 1}});
+    CHECK(wide.is_error);
+    CHECK(has(wide.content, "element 0 alone is over 48 KB"));
+}
+
+TEST_CASE("mcp gateway: a server's own tool named like a lol tool is found and run",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    Gate g({fake_stdio("server-id", {{"FAKE_MCP_TOOL", "read"}})});
+    const json::object read{{"server", "server_id"}, {"tool", "read"}};
+    CHECK(g.call("mcp_call", read).content == "[mcp server_id · read]\n{}");
+    CHECK(has(g.call("mcp_describe_tools", {{"tools", json::array{read}}}).content,
+              "## server_id · read\nNamed by the test."));
 }
 
 TEST_CASE("mcp gateway: repeated calls and pages are warned, then refused, per turn",

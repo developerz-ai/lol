@@ -6,6 +6,9 @@
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
+#include "support/tools_fakes.hpp"
+#include "support/tools_mcp_fakes.hpp"
+
 #include <boost/asio/io_context.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -214,10 +217,18 @@ TEST_CASE("tool_surface: the read-only tier carries no write tool", "[tools][sur
 TEST_CASE("tool_surface: the MCP gateway's definitions never depend on the manager",
           "[tools][surface]") {
     boost::asio::io_context io;
-    mcp::ManagerOptions with_servers;
-    with_servers.cwd = std::filesystem::temp_directory_path();
+    // One server is configured and its tool list is known (from the cache: nothing is dialled).
+    lol::test::FakeCache cache;
+    mcp::ServerConfig server;
+    server.name = "fake";
+    server.command = "not-run";
+    cache.put(mcp::config_hash(server),
+              R"([{"name":"t","description":"d","inputSchema":{"type":"object"}}])");
     mcp::Manager empty(io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr);
-    mcp::Manager other(io.get_executor(), with_servers, nullptr, nullptr);
+    mcp::Manager other(io.get_executor(), mcp::ManagerOptions{}, &cache, nullptr);
+    other.start({server});
+    REQUIRE(lol::test::run_until(io, [&other] { return other.settled(); }));
+    REQUIRE(other.status() == std::vector<std::string>{"fake: not connected (1 cached tools)"});
     Registry a;
     Registry b;
     for (auto& t : mcp::gateway_tools(empty, Tier::main)) {

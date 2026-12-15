@@ -80,13 +80,13 @@ std::string slug(std::string_view name) {
 
 std::expected<std::string, std::string> resolve_server(std::string_view input,
                                                        std::span<const ServerRef> servers) {
-    if (auto bad = check_server_name(input); !bad) {
-        return std::unexpected(bad.error());
-    }
-    for (const auto& s : servers) {
+    for (const auto& s : servers) { // first: a real id may look like a placeholder (`server_id`)
         if (s.id == input) {
             return s.id;
         }
+    }
+    if (auto bad = check_server_name(input); !bad) {
+        return std::unexpected(bad.error());
     }
     const auto as_slug = slug(input);
     for (const auto& s : servers) {

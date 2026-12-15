@@ -189,10 +189,11 @@ if(LOL_BUILD_TESTS)
     # ...and Clang refuses one at compile time with lol's own flags.
     add_executable(lol_canary_mismatch_static EXCLUDE_FROM_ALL tests/canary/mismatch_static.cpp)
     target_link_libraries(lol_canary_mismatch_static PRIVATE lol_options)
+    target_compile_options(lol_canary_mismatch_static PRIVATE -Werror) # also with LOL_WERROR=OFF
     add_test(NAME canary_mismatch_refused_by_clang
       COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target lol_canary_mismatch_static)
     set_tests_properties(canary_mismatch_refused_by_clang PROPERTIES LABELS canary
-      PASS_REGULAR_EXPRESSION "Wmismatched-new-delete")
+      PASS_REGULAR_EXPRESSION "error: .*Wmismatched-new-delete")
   endif()
   if(LOL_SANITIZE MATCHES "undefined")
     add_executable(lol_canary_ub tests/canary/ub.cpp)

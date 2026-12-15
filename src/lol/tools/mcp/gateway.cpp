@@ -31,7 +31,10 @@ namespace json = boost::json;
 namespace {
 
 constexpr std::size_t kPreview = 2UZ * 1024;
-constexpr std::size_t kChunk = 50UZ * 1024;
+constexpr std::size_t kOutline = 1024;
+// One page of a kept result. Under the executor's 50 KB result cap with room for the header and
+// notes: a page over that cap would be saved to a file instead of shown.
+constexpr std::size_t kChunk = 48UZ * 1024;
 constexpr std::size_t kOneLine = 120;
 constexpr std::int64_t kDefaultLimit = 200;
 constexpr int kCallWarn = 3;    // the same call a 3rd time in one turn: a warning
@@ -190,6 +193,12 @@ std::string not_found(std::string_view tool, std::string_view server) {
                        split_hint(tool));
 }
 
+// Why `tool` is not on `server`: a lol tool or a placeholder has its own repair.
+std::string missing(std::string_view tool, std::string_view server) {
+    const auto name = check_tool_name(tool);
+    return name ? not_found(tool, server) : name.error();
+}
+
 // What a kept result looks like, so the agent can pick a projection without reading it all.
 std::string outline(std::string_view text) {
     boost::system::error_code ec;
@@ -319,10 +328,6 @@ asio::awaitable<ToolResult> run_describe(std::shared_ptr<Gateway> g, Args args) 
         const auto tool = o != nullptr ? text_arg(*o, "tool") : std::nullopt;
         if (!server || !tool) {
             w.error = "each entry needs server and tool, copied from mcp_list_tools";
-        } else if (auto bad = check_tool_name(*tool); !bad) {
-            w.server = *server;
-            w.tool = *tool;
-            w.error = bad.error();
         } else if (auto id = resolve_server(*server, refs); !id) {
             w.server = *server;
             w.tool = *tool;
@@ -360,7 +365,7 @@ asio::awaitable<ToolResult> run_describe(std::shared_ptr<Gateway> g, Args args) 
             }
             w.error = l != listed.end() && l->state != "ready" && l->tools.empty()
                           ? std::format("server `{}` is {}", w.server, l->state)
-                          : not_found(w.tool, w.server);
+                          : missing(w.tool, w.server);
         }
         ++failed;
         out += std::format("## {} · {}\nerror: {}\n\n", w.server, w.tool, w.error);
@@ -379,9 +384,6 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
     if (!server || !tool) {
         co_return fail("mcp_call needs server and tool, copied from mcp_list_tools");
     }
-    if (auto bad = check_tool_name(*tool); !bad) {
-        co_return fail(bad.error());
-    }
     auto id = resolve_server(*server, g->manager.servers());
     if (!id) {
         co_return fail(id.error());
@@ -393,20 +395,13 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
         }
         call_args = a->as_object();
     }
-    const auto listed = co_await g->manager.list({*id});
-    const ToolDef* def = nullptr;
-    if (!listed.empty()) {
-        const auto t = std::ranges::find(listed.front().tools, *tool, &ToolDef::name);
-        if (t != listed.front().tools.end()) {
-            def = &*t;
-        } else if (listed.front().tools.empty() && listed.front().state != "ready") {
-            co_return fail(std::format("server `{}` is {}", *id, listed.front().state));
-        }
+    const auto found = co_await g->manager.find(*id, *tool);
+    if (!found.def) {
+        co_return fail(!found.any_tools && found.state != "ready"
+                           ? std::format("server `{}` is {}", *id, found.state)
+                           : missing(*tool, *id));
     }
-    if (def == nullptr) {
-        co_return fail(not_found(*tool, *id));
-    }
-    const bool read_only = def->read_only;
+    const bool read_only = found.def->read_only;
     if (g->tier == Tier::read_only && !read_only) {
         co_return fail(std::format("`{}` on `{}` is not marked read-only (readOnlyHint), and this "
                                    "agent may only read: report it to the main agent to run",
@@ -425,46 +420,56 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
                         seen - 1));
     }
     const auto label = std::format("[mcp {} · {}]", *id, *tool);
-    auto raw = co_await g->manager.call(*id, *tool, std::move(call_args));
+    auto raw = co_await g->manager.call(*id, *tool, std::move(call_args), g->tier);
     if (!raw) {
         co_return fail(std::format("{} {}", label, raw.error()));
     }
     auto r = convert_result(*raw);
     const auto cap = g->manager.result_cap();
     std::string notes;
-    if (r.content.size() > cap) {
+    if (seen >= kCallWarn) {
+        notes += std::format("\nnote: this exact call ran {} times this turn; the {}th is refused",
+                             seen,
+                             kCallRefuse);
+    }
+    const auto around = label.size() + 1 + notes.size(); // what the result is wrapped in
+    if (around + r.content.size() > cap) {
         const auto size = r.content.size();
-        const auto shape = outline(r.content);
+        const auto full = outline(r.content);
+        const auto shape = full.substr(0, char_start(full, std::min(kOutline, cap / 4)));
         // The preview leaves most of the cap to the handle line and the paging hint.
         const auto preview =
             r.content.substr(0, char_start(r.content, std::min(kPreview, cap / 4)));
-        const auto handle = g->manager.keep(std::move(r.content));
+        const auto handle = g->manager.keep(ctx.scratch_dir / "mcp", r.content);
+        if (!handle) {
+            co_return fail(std::format("{} the result ({} bytes) is too large to show and could "
+                                       "not be kept: {}{}",
+                                       label,
+                                       size,
+                                       handle.error(),
+                                       read_only ? "" : "; the call already ran"));
+        }
         r.content = std::format("result kept as {} ({} bytes): {}\npreview:\n{}\n…\npage it: "
                                 "mcp_fetch_result {{handle: \"{}\"}} with chunk, or path / where / "
                                 "fields / offset / limit for JSON{}",
-                                handle,
+                                *handle,
                                 size,
                                 shape,
                                 preview,
-                                handle,
+                                *handle,
                                 read_only ? ""
                                           : "; this already ran: do not call it again to "
                                             "see the rest");
     }
     // One cap for the whole result: an image that does not fit beside the (kept) text is dropped,
     // since it cannot be cut or paged, and the result says so.
-    if (r.image && r.content.size() + r.image->base64.size() > cap) {
+    if (r.image && around + r.content.size() + r.image->base64.size() > cap) {
         notes += std::format("\n[image omitted: {} ({} bytes base64): text and image together are "
                              "over the {}-byte cap]",
                              r.image->media_type,
                              r.image->base64.size(),
                              cap);
         r.image.reset();
-    }
-    if (seen >= kCallWarn) {
-        notes += std::format("\nnote: this exact call ran {} times this turn; the {}th is refused",
-                             seen,
-                             kCallRefuse);
     }
     r.content = std::format("{}\n{}{}", label, r.content, notes);
     co_return r;
@@ -536,8 +541,8 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
     if (!handle) {
         co_return fail("handle: copy it from the mcp_call result (r1, r2, …)");
     }
-    const auto text = g->manager.kept(*handle);
-    if (!text) {
+    const auto size = g->manager.kept_size(*handle);
+    if (!size) {
         const auto all = g->manager.handles();
         std::string names;
         for (const auto& h : all) {
@@ -565,22 +570,36 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
     const bool project = args.contains("path") || args.contains("where") ||
                          args.contains("fields") || args.contains("offset") ||
                          args.contains("limit");
-    const std::string_view all(*text);
-    const auto chunks = std::max<std::size_t>(1, (all.size() + kChunk - 1) / kChunk);
+    const auto chunks = std::max<std::size_t>(1, (*size + kChunk - 1) / kChunk);
     if (!project) {
         const auto chunk = int_arg(args, "chunk").value_or(1);
         if (chunk < 1 || static_cast<std::size_t>(chunk) > chunks) {
             co_return fail(std::format(
-                "chunk {}: {} has {} chunks of 50 KB (1–{})", chunk, *handle, chunks, chunks));
+                "chunk {}: {} has {} chunks of 48 KB (1–{})", chunk, *handle, chunks, chunks));
         }
         const auto c = static_cast<std::size_t>(chunk);
-        const auto from = char_start(all, (c - 1) * kChunk);
-        const auto to = c == chunks ? all.size() : char_start(all, c * kChunk);
-        co_return ok(std::format(
-            "{} · chunk {} of {}\n{}{}", *handle, c, chunks, all.substr(from, to - from), note));
+        // A little more on both sides, so a page starts and ends on a whole UTF-8 character.
+        const auto start = (c - 1) * kChunk;
+        const auto base = start - std::min<std::size_t>(start, 3);
+        const auto text = g->manager.read_kept(*handle, base, kChunk + 4);
+        if (!text) {
+            co_return fail(text.error());
+        }
+        const auto from = char_start(*text, start - base);
+        const auto to = char_start(*text, start - base + kChunk);
+        co_return ok(std::format("{} · chunk {} of {}\n{}{}",
+                                 *handle,
+                                 c,
+                                 chunks,
+                                 std::string_view(*text).substr(from, to - from),
+                                 note));
     }
     boost::system::error_code ec;
-    auto v = json::parse(all, ec);
+    const auto all = g->manager.read_kept(*handle, 0, *size);
+    if (!all) {
+        co_return fail(all.error());
+    }
+    auto v = json::parse(*all, ec);
     if (ec) {
         co_return fail(std::format("{} is text, not JSON: page it with chunk (1–{}) instead of "
                                    "path/where/fields/offset/limit",
@@ -635,19 +654,41 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
         auto& arr = v.as_array();
         const auto total = arr.size();
         const auto from = std::min(static_cast<std::size_t>(offset), total);
-        const auto to = limit ? std::min(total, from + static_cast<std::size_t>(*limit)) : total;
-        json::array page(arr.begin() + static_cast<std::ptrdiff_t>(from),
-                         arr.begin() + static_cast<std::ptrdiff_t>(to));
-        header += std::format(" · elements {}–{} of {}", total == 0 ? 0 : from, to, total);
-        v = std::move(page);
-    } else if (args.contains("offset") || args.contains("limit")) {
+        const auto count =
+            limit ? std::min(total - from, static_cast<std::size_t>(*limit)) : total - from;
+        // Whole elements only, as many as fit, so the page is valid JSON and the range it names is
+        // the range it holds.
+        std::string page = "[";
+        auto to = from;
+        for (; to < from + count; ++to) {
+            const auto element = json::serialize(arr[to]);
+            if (page.size() + element.size() + 2 > kChunk) {
+                break;
+            }
+            page += page.size() > 1 ? "," : "";
+            page += element;
+        }
+        page += "]";
+        if (to == from && count > 0) {
+            co_return fail(std::format("element {} alone is over 48 KB: keep only some of its keys "
+                                       "with fields, or skip it with offset {}",
+                                       from,
+                                       from + 1));
+        }
+        const auto more = to < from + count
+                              ? std::format("\n… page full at 48 KB; next: offset {}", to)
+                              : std::string();
+        co_return ok(std::format(
+            "{} · elements {}–{} of {}\n{}{}{}", header, from, to, total, page, more, note));
+    }
+    if (args.contains("offset") || args.contains("limit")) {
         co_return fail(std::format("offset/limit page an array; this is a JSON {}",
                                    json::to_string(v.kind())));
     }
     auto out = json::serialize(v);
     if (out.size() > kChunk) {
         out.resize(char_start(out, kChunk));
-        out += "\n… cut at 50 KB: narrow it with offset/limit, where or fields";
+        out += "\n… cut at 48 KB: narrow it with path or fields";
     }
     co_return ok(std::format("{}\n{}{}", header, out, note));
 }

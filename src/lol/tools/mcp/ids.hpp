@@ -24,9 +24,9 @@ struct ServerRef {
 [[nodiscard]] std::expected<std::string, std::string>
 resolve_server(std::string_view input, std::span<const ServerRef> servers);
 
-// A `tool` argument that cannot be a server's tool name: a placeholder or one of lol's own tools.
-// The error says what to do instead. (`server.tool` is legal in MCP; it is hinted only when no
-// such tool exists: split_hint.)
+// Why a `tool` argument the server does not list is wrong: a placeholder, or one of lol's own
+// tools. The error says what to do instead. Asked only after the lookup misses, since a server may
+// really offer a tool named `read` (and `server.tool` is legal in MCP: split_hint).
 [[nodiscard]] std::expected<void, std::string> check_tool_name(std::string_view tool);
 
 // For a tool name that was not found: when it looks like `<server>.<tool>` or `<server>__<tool>`,

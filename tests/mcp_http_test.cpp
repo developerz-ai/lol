@@ -503,6 +503,20 @@ TEST_CASE("mcp_call: text, image and notices share one result budget", "[tools][
         CHECK(r.content.find("[image omitted: image/png (800 bytes base64)") != std::string::npos);
         CHECK(r.content.size() <= 1024);
     }
+    SECTION("text and image that fill the cap exactly leave no room for the label") {
+        const auto r = run_with(json::array{
+            json::object{{"type", "text"}, {"text", std::string(624, 't')}},
+            json::object{
+                {"type", "image"}, {"data", std::string(400, 'A')}, {"mimeType", "image/png"}}});
+        CHECK_FALSE(r.image);
+        CHECK(r.content.size() <= 1024);
+    }
+    SECTION("a result that is one huge key keeps its outline short") {
+        const auto r = run_with(json::array{
+            json::object{{"type", "text"}, {"text", "{\"" + std::string(60'000, 'k') + "\": 1}"}}});
+        CHECK(r.content.find("result kept as") != std::string::npos);
+        CHECK(r.content.size() <= 1024);
+    }
     SECTION("a long text with its spill notice stays within the cap") {
         const auto r = run_with(
             json::array{json::object{{"type", "text"}, {"text", std::string(50'000, 'x')}}});

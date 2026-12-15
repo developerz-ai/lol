@@ -12,6 +12,7 @@
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/ids.hpp"
 #include "lol/tools/mcp/stdio.hpp"
+#include "lol/tools/tool.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -98,14 +99,29 @@ public:
     // starts at once, then each is awaited (the connect deadline bounds it).
     [[nodiscard]] boost::asio::awaitable<std::vector<Listed>> list(std::vector<std::string> ids);
 
-    // tools/call on server `id` (connected first when needed). Never retried: a call that may have
-    // taken effect is not repeated by lol. The raw result, or why there is none.
-    [[nodiscard]] boost::asio::awaitable<std::expected<boost::json::value, std::string>>
-    call(std::string id, std::string tool, boost::json::object args);
+    struct Found {
+        std::string state;            // as Listed::state
+        bool any_tools = false;       // the server's list is not empty
+        std::optional<ToolDef> def{}; // the tool asked for, when it is listed
+    };
 
-    // Results kept for the session (handles r1, r2, …): keep() stores one and names it.
-    [[nodiscard]] std::string keep(std::string text);
-    [[nodiscard]] std::optional<std::string> kept(std::string_view handle) const;
+    // One tool of server `id`, dialled first when it is not connected.
+    [[nodiscard]] boost::asio::awaitable<Found> find(std::string id, std::string tool);
+
+    // tools/call on server `id` (connected first when needed). Never retried: a call that may have
+    // taken effect is not repeated by lol. The raw result, or why there is none. For
+    // Tier::read_only the tool must be marked read-only in the list as it is when the call is sent.
+    [[nodiscard]] boost::asio::awaitable<std::expected<boost::json::value, std::string>>
+    call(std::string id, std::string tool, boost::json::object args, Tier tier = Tier::main);
+
+    // Results kept for the session (handles r1, r2, …): keep() writes one to an unnamed file on
+    // `dir`'s disk, gone with the Manager, and names it. kept_size is nullopt for no such handle;
+    // read_kept returns at most `length` bytes from `offset`.
+    [[nodiscard]] std::expected<std::string, std::string> keep(const std::filesystem::path& dir,
+                                                               std::string_view text);
+    [[nodiscard]] std::optional<std::size_t> kept_size(std::string_view handle) const;
+    [[nodiscard]] std::expected<std::string, std::string>
+    read_kept(std::string_view handle, std::size_t offset, std::size_t length) const;
     [[nodiscard]] std::vector<std::string> handles() const;
     [[nodiscard]] std::size_t result_cap() const;
     // No connect, refresh or reconcile in flight (tests and shutdown).

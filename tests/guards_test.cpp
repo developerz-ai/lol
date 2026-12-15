@@ -552,6 +552,9 @@ TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write
     const auto cmd = GENERATE(std::string(R"x(gh pr create --title t --body "out: $(bin/check)")x"),
                               std::string(R"x(gh pr edit 3 --body "x")x"),
                               std::string(R"x(gh pr edit 3 --title "at $(pwd)")x"),
+                              std::string(R"x(gh pr edit 3 --title "at $HOME")x"),
+                              std::string(R"x(gh issue edit 3 --body "x")x"),
+                              std::string(R"x(gh issue create --body-file b --title "$(pwd)")x"),
                               std::string(R"x(gh pr comment 3 --body "x")x"),
                               std::string(R"x(gh pr review 3 --comment -b "x")x"),
                               std::string(R"x(gh issue create --title t --body "$(cat log)")x"),
@@ -579,6 +582,7 @@ TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
                               std::string("gh pr edit 3 --body-file tmp/lol/pr.md"),
                               std::string("gh pr comment 3 --body-file tmp/lol/c.md"),
                               std::string("gh pr review 3 --approve"),
+                              std::string(R"x(gh pr edit "$PR" --add-label bug)x"),
                               std::string("gh pr list --state open"),
                               std::string("gh run view 7 --log-failed"),
                               std::string("gh issue create --title t --body-file tmp/lol/issue.md"),
@@ -621,6 +625,7 @@ TEST_CASE("guards: a commit message with a substitution or a home path is refuse
     CHECK(home.refusal.contains("home directory"));
     CHECK(commit_plan("git commit -m 'fix: plain words'", dir.path()).refusal.empty());
     CHECK(commit_plan(R"x(git commit -am "${HOME}")x", dir.path()).refusal.contains("shell sub"));
+    CHECK(commit_plan(R"x(git commit -m "in $HOME")x", dir.path()).refusal.contains("shell sub"));
 }
 
 TEST_CASE("guards: a commit message file is scanned like an inline message", "[guards]") {
@@ -630,12 +635,33 @@ TEST_CASE("guards: a commit message file is scanned like an inline message", "[g
     CHECK(commit_plan("git commit -F bad.txt", dir.path()).refusal.contains("line 3"));
     CHECK(commit_plan("git commit --file=bad.txt", dir.path()).refusal.contains("line 3"));
     CHECK(commit_plan("git commit -F good.txt", dir.path()).refusal.empty());
+    CHECK(commit_plan("git commit -F " + (dir / "good.txt").string(), "/r").refusal.empty());
+    // A file lol cannot read as the shell would name it is refused, never skipped.
+    CHECK(commit_plan("git commit -F missing.txt", dir.path()).refusal.contains("cannot check"));
+    CHECK(commit_plan("git commit -F \"$MSG\"", dir.path()).refusal.contains("cannot check"));
+    const lol::test::ScopedEnv home({{"HOME", dir.path().c_str()}});
+    CHECK(commit_plan("git commit -F ~/bad.txt", "/r").refusal.contains("line 3"));
+}
+
+TEST_CASE("guards: a commit message from a here-document is checked", "[guards]") {
+    CHECK(commit_plan("git commit -F - <<'EOF'\nfix: `x` and $(y)\nEOF\n", "/r").refusal.empty());
+    CHECK(commit_plan("git commit -F - <<EOF\nfix: $(pwd)\nEOF\n", "/r")
+              .refusal.contains("shell substitution"));
+    CHECK(commit_plan("git commit -F - <<'EOF'\nsee " + home_path() + "\nEOF\n", "/r")
+              .refusal.contains("home directory"));
+}
+
+TEST_CASE("guards: a path refusal never repeats the line it found", "[guards]") {
+    const auto r = scan_public_text("hush " + home_path()).value_or("");
+    CHECK(r.contains("line 1"));
+    CHECK_FALSE(r.contains("hush"));
 }
 
 TEST_CASE("guards: literal code in a commit message and a path argument are fine", "[guards]") {
     const auto cmd = GENERATE(std::string("git commit -m 'fix: `foo` reads ${HOME} and $(pwd)'"),
                               std::string(R"x(git commit -m "fix: \`foo\` reads \${HOME}")x"),
-                              "git commit -F " + home_path() + "/repo/tmp/lol/msg.txt",
+                              std::string("git commit -m 'fix: x' -- \"$FILE\""),
+                              std::string("git commit -m 'costs $5'"),
                               "git commit -m 'fix: x' -- " + home_path() + "/repo/a.cpp");
     CAPTURE(cmd);
     CHECK(commit_plan(cmd, "/r").refusal.empty());

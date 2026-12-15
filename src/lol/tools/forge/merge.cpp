@@ -61,11 +61,12 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     auto view = co_await run_json(*gh, std::move(view_argv), ctx.cwd);
     if (!view) {
         co_return ok(std::format("gh accepted the merge of PR #{} at head {} via {}, but its state "
-                                 "could not be read back ({}): check with pr {{}}",
+                                 "could not be read back ({}): check with pr {{pr: {}}}",
                                  *pr,
                                  sha,
                                  method,
-                                 view.error()));
+                                 view.error(),
+                                 *pr));
     }
     const auto merge_sha = str_at(*view, {"mergeCommit", "oid"});
     const auto state = str_at(*view, {"state"});

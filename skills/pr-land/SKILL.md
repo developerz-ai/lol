@@ -2,7 +2,7 @@
 name: pr-land
 description: Get a PR, or every PR of a big task, from open to merged. Use for "merge it", "land the PRs", a PR URL, red CI, review threads.
 ---
-1. `pr {}` → verdict (the current branch's PR; pass `pr` for another). Pending → `pr {action:"wait"}` (background; you are woken on the verdict). Never poll: it burns turns and wakes nothing sooner.
+1. `pr {}` → verdict (the current branch's PR; pass `pr` for another, and then pass the same `pr` to every call below, the merge included: without it each call means the current branch's PR, so you would wait on one PR and merge another). Pending → `pr {action:"wait"}` (background; you are woken on the verdict). Never poll: it burns turns and wakes nothing sooner.
 2. `failing` → `pr {action:"logs"}`, fix the cause on the branch, push, `pr {action:"wait"}` again.
 3. Behind base: merge the base branch in. Never force-push or rebase a shared branch: it rewrites commits others hold.
 4. `threads` → `pr {action:"threads"}`; check each claim against the code; fix it or answer with evidence (file:line or commit); answer them all in one `pr_write {action:"reply"}` batch (resolve on: a thread you answered but left open still blocks the merge). Bot reviews: same, one batch.
