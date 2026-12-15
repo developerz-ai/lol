@@ -52,9 +52,8 @@ asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
                                   "--delete-branch",
                                   "--match-head-commit",
                                   sha};
-    if (admin) {
-        argv.emplace_back("--admin");
-    }
+    // Never gh's --admin: the verdict already refuses what GitHub blocks, so it could only merge
+    // past a required check that turned red after the status was read.
     auto merged = co_await run_text(*gh, std::move(argv), ctx.cwd);
     if (!merged) {
         auto now_status = co_await fetch_status(*gh, *pr, ctx.cwd);
@@ -126,7 +125,7 @@ constexpr std::string_view kSchema = R"json({
         },
         "admin": {
             "type": "boolean",
-            "description": "bypass branch rules (only when allowed)"
+            "description": "merge without a missing bot review (only when the user asked)"
         }
     }
 })json";
@@ -137,10 +136,9 @@ Tool pr_merge_tool() {
         .description =
             "Merge a PR (default: the current branch's): checks its status now and merges only "
             "that green head, then deletes the branch. Returns the merge sha, or "
-            "the refusal with the current verdict so you know what to fix. admin:true only "
-            "when the repo's instructions or the user allow it. A missing bot review (verdict "
-            "stalled) it waives only when the user explicitly asked to merge without that review; "
-            "never a red check or an open finding.",
+            "the refusal with the current verdict so you know what to fix. admin:true waives "
+            "a missing bot review (verdict stalled), only when the user explicitly asked to merge "
+            "this PR without it; never a red check, an open finding or a rule of the forge.",
         .schema = schema(kSchema),
         .run = run_pr_merge,
     };

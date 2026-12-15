@@ -420,6 +420,16 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     if (f.number == 0 || f.head_sha.empty()) {
         return std::unexpected(std::string("the response has no PR number or head sha"));
     }
+    // A review counts as soon as it is there, even before the bot's check registers on the head.
+    if (const auto* reviews = at(pr, {"latestReviews", "nodes"});
+        reviews != nullptr && reviews->is_array()) {
+        for (const auto& r : reviews->as_array()) {
+            if (str_at(r, {"author", "__typename"}) == "Bot" &&
+                str_at(r, {"commit", "oid"}) == f.head_sha) {
+                f.bots_on_head.push_back(str_at(r, {"author", "login"}));
+            }
+        }
+    }
     for (auto& r : bot_reviews(pr)) {
         const bool head = r.oid == f.head_sha;
         f.reviewers.push_back(Reviewer{.login = std::move(r.login),
@@ -433,11 +443,17 @@ void expect_usual_reviewers(PrFacts& facts, const json::value& merged) {
     if (!merged.is_array()) {
         return;
     }
-    const auto& prs = merged.as_array();
+    std::vector<std::pair<std::string, const json::value*>> prs; // ISO times sort as text
+    for (const auto& pr : merged.as_array()) {
+        prs.emplace_back(str_at(pr, {"mergedAt"}), &pr);
+    }
+    std::ranges::stable_sort(
+        prs, std::ranges::greater{}, &std::pair<std::string, const json::value*>::first);
+    prs.resize(std::min(prs.size(), kHistory));
     std::map<std::string, std::size_t> reviewed;
-    for (const auto& pr : prs) {
-        for (const auto& r : bot_reviews(pr)) {
-            if (r.oid == str_at(pr, {"headRefOid"})) {
+    for (const auto& [merged_at, pr] : prs) {
+        for (const auto& r : bot_reviews(*pr)) {
+            if (r.oid == str_at(*pr, {"headRefOid"})) {
                 ++reviewed[r.login];
             }
         }
@@ -448,7 +464,7 @@ void expect_usual_reviewers(PrFacts& facts, const json::value& merged) {
             facts.reviewers.push_back(Reviewer{
                 .login = login,
                 .evidence = std::format("it reviewed {} of the last {} merged PRs", n, prs.size()),
-                .reviewed_head = false});
+                .reviewed_head = std::ranges::contains(facts.bots_on_head, login)});
         }
     }
 }

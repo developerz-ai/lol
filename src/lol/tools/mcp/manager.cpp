@@ -504,7 +504,32 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     static asio::awaitable<void> close_then_connect(std::shared_ptr<Impl> self, Retired r) {
         co_await close_retired(self, r.client);
-        self->spawn(r.successor);
+        if (!r.successor.empty() && self->still_wanted(r.successor.front())) {
+            self->spawn(r.successor);
+        }
+    }
+
+    // False when a newer config, not read yet, drops or changes this server: its command must not
+    // start any more. The server is then down, not connecting, so that the reload which reads the
+    // newest config starts it should that config bring it back.
+    bool still_wanted(const Pending::value_type& successor) {
+        const std::scoped_lock lock(mu);
+        const auto it = servers.find(successor.first);
+        if (it == servers.end() || it->second.gen != successor.second) {
+            return false;
+        }
+        auto& s = it->second;
+        if (std::ranges::any_of(desired, [&s](const ServerConfig& c) {
+                return c.name == s.config.name && fingerprint(c) == s.fp;
+            })) {
+            return true;
+        }
+        s.connecting = false;
+        s.state = State::down;
+        s.reason = "replaced by a newer config";
+        s.retry_at = Clock::time_point::max();
+        wake(s);
+        return false;
     }
 
     static asio::awaitable<void> shutdown_all(std::shared_ptr<Impl> self) {

@@ -6,6 +6,7 @@
 #include <boost/json/value.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -72,6 +73,7 @@ struct PrFacts {
     std::vector<Check> checks;
     int unresolved_threads = 0;
     std::vector<Reviewer> reviewers;
+    std::vector<std::string> bots_on_head; // every bot whose latest review is of this head
 };
 
 struct Decision {
@@ -83,6 +85,7 @@ struct Decision {
 
 inline constexpr auto kNoChecksStall = std::chrono::minutes(15);
 inline constexpr auto kNoReviewStall = std::chrono::minutes(15); // after the last check finished
+inline constexpr std::size_t kHistory = 5;
 inline constexpr auto kPendingStall = std::chrono::hours(2);
 
 [[nodiscard]] Decision decide(const PrFacts& facts, TimePoint now);
@@ -94,8 +97,9 @@ inline constexpr auto kPendingStall = std::chrono::hours(2);
 // a response without a pullRequest is an error.
 [[nodiscard]] std::expected<PrFacts, std::string> facts_from_json(const boost::json::value& pr);
 
-// Adds the review bots that reviewed the merged head of more than half of the repo's recent merged
-// PRs (`merged`: their nodes): on a new PR that history is the only sign one is still to come.
+// Adds the review bots that reviewed the merged head of more than half of the kHistory PRs merged
+// last (`merged`: their nodes, any order): on a new PR that history is the only sign one is still
+// to come.
 void expect_usual_reviewers(PrFacts& facts, const boost::json::value& merged);
 
 // One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.

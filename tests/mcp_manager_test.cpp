@@ -319,8 +319,12 @@ bool group_gone(pid_t pgid) {
 }
 
 // A server that outlives its stdin: closing it takes the whole exit window, then the kill ladder.
-ServerConfig stubborn(std::string_view revision) {
-    return fake_stdio("s", {{"FAKE_MCP_IGNORE_EOF", "1"}, {"REVISION", std::string(revision)}});
+// It offers 8 tools plus `extra`.
+ServerConfig stubborn(std::string_view revision, std::string extra = "0") {
+    return fake_stdio("s",
+                      {{"FAKE_MCP_IGNORE_EOF", "1"},
+                       {"FAKE_MCP_EXTRA", std::move(extra)},
+                       {"REVISION", std::string(revision)}});
 }
 
 } // namespace
@@ -344,10 +348,60 @@ TEST_CASE("mcp manager: a third config waits for the first server to be gone too
     h.io.restart();
     h.io.run_for(100ms);
     REQUIRE_FALSE(group_gone(first));
-    m.reconcile({stubborn("3")}); // replaces the waiting second
+    m.reconcile({stubborn("3", "1")}); // replaces the waiting second
     REQUIRE(lol::test::run_until(h.io, [&spawned] { return spawned.pids.size() >= 2; }));
     CHECK(group_gone(first)); // nothing else may start while it lives
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    CHECK(has_line(m.status(), "s: 9 tools")); // the third's list
+    CHECK(spawned.pids.size() == 2);           // the second was out of date before it could start
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a replacement removed while it waits never starts",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Spawned spawned;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 1000ms, .kill_grace = 300ms, .hooks = {}};
+    spawned.watch(o);
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    m.start({stubborn("1")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "s: 8 tools"); }));
+    m.reconcile({stubborn("2")});
+    h.io.restart();
+    h.io.run_for(100ms);
+    m.reconcile({});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    CHECK(spawned.pids.size() == 1);
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a replacement dropped while it waits and then restored does start",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 1000ms, .kill_grace = 300ms, .hooks = {}};
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    const auto quick = [](std::string extra) {
+        return fake_stdio("q", {{"FAKE_MCP_EXTRA", std::move(extra)}});
+    };
+    m.start({quick("0"), stubborn("1")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    m.reconcile({quick("1"), stubborn("2")}); // the stubborn one keeps this reload open
+    h.io.restart();
+    h.io.run_for(1ms);
+    m.reconcile({stubborn("2")}); // the quick one's turn comes while it is out of the config
+    h.io.restart();
+    h.io.run_for(400ms);
+    m.reconcile({quick("1"), stubborn("2")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    CHECK(has_line(m.status(), "q: 9 tools"));
     CHECK(has_line(m.status(), "s: 8 tools"));
     lol::test::run(h.io, m.shutdown());
 }

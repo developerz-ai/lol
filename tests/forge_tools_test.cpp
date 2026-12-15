@@ -424,7 +424,7 @@ TEST_CASE("pr_merge reports the forge's refusal with the current verdict", "[too
     CHECK(r.is_error);
     CHECK(has(r.content, "head branch was modified"));
     CHECK(has(r.content, "verdict: failing"));
-    CHECK(f.gh.count("--admin") == 1);
+    CHECK(f.gh.count("--admin") == 0); // GitHub's own rules still guard the merge itself
 }
 
 TEST_CASE("pr_threads pages with cursors, dedups by id, hides resolved", "[tools][forge]") {
@@ -734,6 +734,7 @@ public:
 };
 
 constexpr std::string_view kOldHead = "0123456789abcdef0123456789abcdef01234567";
+constexpr std::string_view kHead = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 
 // A review bot's latest review: of commit `oid`, where its app ran `runs` checks of its own.
 boost::json::object
@@ -857,6 +858,31 @@ TEST_CASE("a head its review bot has not reviewed yet is not green", "[tools][fo
     }
 }
 
+TEST_CASE("a bot's review of the head counts before its check registers there", "[tools][forge]") {
+    const boost::json::array reviewed{bot_review(kOldHead)};
+    const auto s =
+        status_of({.here = {bot_review(kHead, 0)}, .merged = {reviewed, reviewed}, .check = {}});
+    CHECK(has(s, "verdict: green"));
+}
+
+TEST_CASE("the review history is the five PRs merged last, whatever their order",
+          "[tools][forge]") {
+    const boost::json::array reviewed{bot_review(kOldHead)};
+    ReviewCase c{.here = {}, .merged = {}, .check = {}};
+    c.merged.assign(5, {}); // merged long ago, commented on today: listed first
+    c.merged.insert(c.merged.end(), 5, reviewed);
+    auto v = boost::json::parse(c.json());
+    auto& prs = v.at("data").at("repository").at("recent").at("nodes").as_array();
+    for (std::size_t i = 0; i < prs.size(); ++i) {
+        prs[i].as_object()["mergedAt"] = std::format("2026-12-{:02}T10:00:00Z", i + 1);
+    }
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+    const auto s = f.h.call(forge::pr_status_tool(), {{"pr", 12}}).content;
+    CHECK(has(s, "verdict: pending"));
+    CHECK(has(s, "5 of the last 5 merged PRs"));
+}
+
 TEST_CASE("pr_merge refuses a head its review bot has not reviewed", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"},
@@ -895,6 +921,8 @@ lol::tools::ToolResult admin_merge(const std::string& status, std::string_view n
     f.gh.state().now = [t = lol::test::must(forge::parse_time(now))] { return t; };
     auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}, {"admin", true}});
     CHECK(r.is_error == (f.gh.count("pr merge") == 0));
+    // a required check that turns red after the status was read must still stop the merge
+    CHECK(f.gh.count("--admin") == 0);
     return r;
 }
 

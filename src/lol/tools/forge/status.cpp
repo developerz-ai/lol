@@ -29,19 +29,22 @@ constexpr std::string_view kContextFields = R"(
       }
       ... on StatusContext { context state createdAt })";
 
-// The latest review of each reviewer, with the apps that ran checks on the commit it reviewed.
+// The latest review of each reviewer, with the apps that ran checks on the commit it reviewed
+// (every workflow run is a suite of its own, so a commit easily has dozens).
 constexpr std::string_view kReviewsFragment = R"(
 fragment reviews on PullRequest {
-  latestReviews(first: 20) { nodes {
+  latestReviews(first: 50) { nodes {
     author { __typename login }
-    commit { oid checkSuites(first: 20) { nodes { app { slug } checkRuns { totalCount } } } }
+    commit { oid checkSuites(first: 100) { nodes { app { slug } checkRuns { totalCount } } } }
   } }
 })";
 
 // The repo's recent merged PRs: which review bot usually takes part (verdict.hpp, Reviewer).
+// GitHub cannot order by merge time, but a merge is an update: the PRs merged last are among the
+// ones updated last, and expect_usual_reviewers picks them out.
 constexpr std::string_view kRecentMerged =
-    "recent: pullRequests(states: MERGED, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) "
-    "{ nodes { headRefOid ...reviews } }";
+    "recent: pullRequests(states: MERGED, first: 10, orderBy: {field: UPDATED_AT, direction: "
+    "DESC}) { nodes { mergedAt headRefOid ...reviews } }";
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
 

@@ -9,6 +9,7 @@
 #include <charconv>
 #include <format>
 #include <unordered_map>
+#include <utility>
 
 namespace lol::tools::web {
 
@@ -63,8 +64,8 @@ constexpr std::array<std::string_view, 14> kVoid{"area",
                                                  "wbr"};
 
 // Content kept as text (title, textarea) or dropped (script, style …) without parsing tags inside.
-constexpr std::array<std::string_view, 7> kRaw{
-    "script", "style", "title", "textarea", "xmp", "noscript", "template"};
+constexpr std::array<std::string_view, 6> kRaw{
+    "script", "style", "title", "textarea", "xmp", "noscript"};
 
 constexpr std::array<std::string_view, 41> kBlock{
     "address", "article", "aside", "blockquote", "body",     "center",     "dd",
@@ -154,16 +155,20 @@ public:
 
     std::unique_ptr<Node> run() {
         while (pos_ < html_.size()) {
-            if (html_[pos_] == '<') {
-                tag();
-            } else {
-                text();
-            }
+            next();
         }
         return std::move(root_);
     }
 
 private:
+    void next() {
+        if (html_[pos_] == '<') {
+            tag();
+        } else {
+            text();
+        }
+    }
+
     Node* top() { return stack_.back(); }
 
     void add_text(std::string s) {
@@ -338,10 +343,29 @@ private:
             }
             return;
         }
+        if (tag == "template") {
+            skip_template();
+            return;
+        }
         if (self_closing || in(tag, kVoid) || stack_.size() >= kMaxDepth) {
             return;
         }
         stack_.push_back(raw);
+    }
+
+    // A template is inert: its content is parsed like any other, so that only real tags nest or
+    // end it, into a tree of its own that is dropped.
+    void skip_template() {
+        if (templates_++ > 0) {
+            return; // nested: the loop below is already running
+        }
+        Node inert;
+        auto outer = std::exchange(stack_, {&inert});
+        while (pos_ < html_.size() && templates_ > 0) {
+            next();
+        }
+        templates_ = 0;
+        stack_ = std::move(outer);
     }
 
     // `</script>` closes it; `</scripture>` inside a string does not: the name must end.
@@ -352,19 +376,10 @@ private:
                 std::isalnum(static_cast<unsigned char>(html_[after])) == 0);
     }
 
-    // Raw text ends at the first end tag of its name, except that templates nest.
     [[nodiscard]] std::size_t find_close(std::string_view tag) const {
-        const bool nests = tag == "template";
-        std::size_t depth = 1;
-        for (auto at = html_.find('<', pos_); at != std::string_view::npos;
-             at = html_.find('<', at + 1)) {
-            const bool end = at + 1 < html_.size() && html_[at + 1] == '/';
-            if (!names_tag(at + (end ? 2 : 1), tag)) {
-                continue;
-            }
-            if (!end) {
-                depth += nests ? 1 : 0;
-            } else if (--depth == 0) {
+        for (auto at = html_.find("</", pos_); at != std::string_view::npos;
+             at = html_.find("</", at + 2)) {
+            if (names_tag(at + 2, tag)) {
                 return at;
             }
         }
@@ -372,6 +387,10 @@ private:
     }
 
     void close(std::string_view tag) {
+        if (tag == "template") {
+            templates_ -= templates_ > 0 ? 1 : 0;
+            return;
+        }
         for (auto i = stack_.size(); i-- > 1;) {
             if (stack_[i]->tag == tag) {
                 stack_.resize(i);
@@ -384,6 +403,7 @@ private:
     std::size_t pos_ = 0;
     std::unique_ptr<Node> root_;
     std::vector<Node*> stack_;
+    std::size_t templates_ = 0; // open templates around pos_
 };
 
 void collect(const Node& n, std::string_view tag, std::vector<const Node*>& out) {
@@ -541,6 +561,20 @@ std::size_t link_length(const Node& n) {
     return total;
 }
 
+// The text of n without the parts `dropped` names.
+std::string kept_text(const Node& n, bool (*dropped)(const Node&)) {
+    if (n.is_text()) {
+        return n.text;
+    }
+    std::string out = n.tag == "br" ? "\n" : "";
+    for (const auto& c : n.children) {
+        if (!dropped(*c)) {
+            out += kept_text(*c, dropped);
+        }
+    }
+    return out;
+}
+
 // Readability-style: paragraphs vote for their parent (full) and grandparent (half).
 const Node* densest(const Node& root) {
     // Insertion order breaks ties; the index keeps each vote O(1) on pages with many containers.
@@ -556,8 +590,11 @@ const Node* densest(const Node& root) {
     };
     for (const auto* tag : {"p", "pre", "td", "li"}) {
         for (const auto* p : find_all(root, tag)) {
-            const auto text = text_of(*p);
-            if (text.size() < 25 || p->parent == nullptr || pruned(*p)) {
+            if (p->parent == nullptr || pruned(*p)) {
+                continue;
+            }
+            const auto text = collapse(kept_text(*p, boilerplate));
+            if (text.size() < 25) {
                 continue;
             }
             const double s = 1.0 + static_cast<double>(std::ranges::count(text, ',')) +
@@ -603,16 +640,7 @@ const Node* first_or_largest(const Node& root, std::string_view tag) {
 
 // The text of a code sample as shown: no copy button, no hidden line-number gutter.
 std::string code_text(const Node& n) {
-    if (n.is_text()) {
-        return n.text;
-    }
-    std::string out = n.tag == "br" ? "\n" : "";
-    for (const auto& c : n.children) {
-        if (!unseen(*c)) {
-            out += code_text(*c);
-        }
-    }
-    return out;
+    return kept_text(n, unseen);
 }
 
 class Markdown {
@@ -784,7 +812,8 @@ private:
         for (const auto& c : n.children) {
             if (c->tag == "tr") {
                 trs.push_back(c.get());
-            } else if (c->tag == "thead" || c->tag == "tbody" || c->tag == "tfoot") {
+            } else if ((c->tag == "thead" || c->tag == "tbody" || c->tag == "tfoot") &&
+                       !unseen(*c)) {
                 for (const auto& r : c->children) {
                     if (r->tag == "tr") {
                         trs.push_back(r.get());
