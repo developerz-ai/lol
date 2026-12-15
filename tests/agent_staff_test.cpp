@@ -153,3 +153,39 @@ TEST_CASE("staff: a persisted change never carries a command-scoped override wit
     CHECK(b.board.current().worker == std::vector<std::string>{"opus"});
     CHECK(b.board.current().judge == "z-ai/kimi");
 }
+
+TEST_CASE("staff: a command-scoped main change says the main agent did not switch",
+          "[agent][staff]") {
+    Board b;
+    auto r = b.board.apply(boost::json::object{{"roles", {{"main", "kimi"}}}});
+    REQUIRE(r);
+    CHECK(r->contains("staff (command): main opus"));
+    CHECK(r->contains("NOT switched while this command runs: the main agent stays on opus"));
+    CHECK(r->contains("/model <ref>"));
+    CHECK(b.board.current().main == "opus");
+
+    auto only = b.board.apply(boost::json::object{{"only", "kimi"}});
+    REQUIRE(only);
+    CHECK(only->contains("this command's judge stays on glm, the compactor stays on air"));
+    CHECK(b.board.current().worker == std::vector<std::string>{"z-ai/kimi"});
+    CHECK(b.board.base().main == "opus");
+}
+
+TEST_CASE("staff: a session-scoped main change says it starts with the next message",
+          "[agent][staff]") {
+    Board b;
+    auto r =
+        b.board.apply(boost::json::object{{"roles", {{"main", "kimi"}}}, {"scope", "session"}});
+    REQUIRE(r);
+    CHECK(r->contains("the main agent stays on opus. Tell the user: the change applies from"));
+    CHECK(b.board.base().main == "z-ai/kimi");
+
+    b.board.begin_command(b.board.base()); // the next command took it over
+    auto again = b.board.apply(boost::json::object{{"roles", {{"explore", "kimi"}}}});
+    REQUIRE(again);
+    CHECK_FALSE(again->contains("NOT switched"));
+    auto saved =
+        b.board.apply(boost::json::object{{"roles", {{"explore", "glm"}}}, {"scope", "persist"}});
+    REQUIRE(saved);
+    CHECK(saved->contains("Saved for later sessions: the main model only"));
+}

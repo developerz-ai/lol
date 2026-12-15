@@ -2,6 +2,7 @@
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -154,4 +155,53 @@ TEST_CASE("e2e: /model <name> takes a fuzzy or exact ref and refuses an unknown 
     const auto exit = lol->wait(10s);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
+}
+
+TEST_CASE("e2e: set_models for the main agent says it waits, then the next message runs on it",
+          "[e2e]") {
+    ScriptedModel model{"claude-e2e-one"};
+    model.also_lists("claude-e2e-two");
+    model.main({
+        {Call{"t0",
+              "set_models",
+              R"({"roles":{"main":"env.anthropic/claude-e2e-two"},"scope":"session"})"}},
+        {report("first answer")},
+        {report("second answer")},
+    });
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2));
+    const bool first = enter(*lol, "ORCHESTRATE with claude-e2e-two", "judge: met");
+    INFO(lol->out());
+    REQUIRE(first);
+    CHECK(ran_on(**provider, 0, "ORCHESTRATE", "claude-e2e-one"));
+    const auto sent = sent_tool_result((*provider)->requests(), "t0");
+    REQUIRE(sent.has_value());
+    const auto answer = sent.value_or(SentToolResult{.request = 0, .is_error = true, .text = {}});
+    CHECK_FALSE(answer.is_error);
+    CHECK(answer.text.contains("the main agent stays on env.anthropic/claude-e2e-one"));
+    CHECK(answer.text.contains("the change applies from their next message"));
+
+    const auto before = (*provider)->requests().size();
+    const bool second = enter(*lol, "NEXT-MESSAGE go on", "second answer");
+    INFO(lol->out());
+    REQUIRE(second);
+    CHECK(ran_on(**provider, before, "NEXT-MESSAGE", "claude-e2e-two"));
+    REQUIRE(lol->write("/exit\r"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+
+    // Session scope: a later lol starts on its own default again.
+    const auto from = (*provider)->requests().size();
+    const auto later = world.run(repo->root(), {"-p", "LATER-RUN say hello"});
+    REQUIRE(later.has_value());
+    CHECK(ran_on(**provider, from, "LATER-RUN", "claude-e2e-one"));
 }

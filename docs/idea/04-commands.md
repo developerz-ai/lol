@@ -92,11 +92,13 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 - **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr_status`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed.
 - A finished session resumes as a plain conversation with all its context.
 
-## `/model [ref]` — pick once, lol staffs the rest
+## `/model [ref]` — pick once, every role follows
 `/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
 
-**You pick the main model; lol picks the subagents' models** from what your profiles serve, unless your words say otherwise (§ Dynamic below):
-| Role | Auto pick |
+**Today every role (main, worker, explore, compact, judge, review) runs on the model you picked**, so the cost is predictable; your words change roles (§ Dynamic below).
+
+**Planned, not built: auto staff.** lol will pick the subagents' models from what your profile serves, under a price limit, so a judge never surprises you with the bill:
+| Role | Planned auto pick |
 |---|---|
 | `main` | your `/model` choice |
 | `worker` | the main model (best quality for code that ships) |
@@ -110,15 +112,17 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 How words map to roles:
 | You say | Main (orchestrator) | Workers / subagents | Judge, explore |
 |---|---|---|---|
-| "using X" / "with X" | **stays your default** | X | auto (unchanged) |
+| "using X" / "with X" | **stays your default** | X | unchanged |
 | "just X" / "only X" | X | X | X |
 | "X orchestrates" / "main X" / "X plans" | X | unchanged | unchanged |
 | "X for explore" / "X judges" | unchanged | unchanged | that role = X |
 The orchestrator is the one model you chose with `/model`; a plain "using X" never silently swaps it.
 
-Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then they persist like `/model`). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_models`).
+**When a change takes hold.** Subagents started after it use it at once. The main agent, the command's judge and the compactor cannot switch while a command runs: a session or persisted change moves them from your next message, a command-scoped one never does, and `set_models` answers with what did not switch and names `/model`.
 
-Worked example: one router, two upstreams behind it.
+Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then the main model persists like `/model`; the other roles last until lol exits). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_models`).
+
+Worked example, **as planned with auto staff** (one router, two upstreams behind it). Today `/model opus` puts every role on opus, "just opus" leaves the main agent, judge and compactor on the session's model, and the last line lasts until lol exits:
 ```
 $ lol
 /model opus                       → work/mar/claude-opus-5-5 (persisted)

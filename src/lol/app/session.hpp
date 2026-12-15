@@ -186,7 +186,10 @@ private:
     };
 
     [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff);
-    void take(Crew crew);
+    // Moves the session to `staff`: the next run uses it. Waits for the old hive to end.
+    void install(Crew crew, agent::Staff staff);
+    // Before a run: what set_models changed for the session since the last one.
+    [[nodiscard]] std::expected<void, Error> adopt_staff();
     [[nodiscard]] std::expected<void, Error> open_record();
     // The session `-c` / `-r` names here.
     [[nodiscard]] std::expected<std::int64_t, Error> choose_resumed();

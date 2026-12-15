@@ -774,7 +774,10 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (!crew) {
         return std::unexpected(std::move(crew.error()));
     }
-    take(std::move(*crew));
+    hive_ = std::move(crew->hive);
+    compactor_ = std::move(crew->compactor);
+    judge_ = std::move(crew->judge);
+    system_ = std::move(crew->system);
     return {};
 }
 
@@ -844,11 +847,45 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff)
                 .hive = std::move(hive)};
 }
 
-void Session::take(Crew crew) {
+void Session::install(Crew crew, agent::Staff staff) {
+    block_on([](agent::Hive& old) -> asio::awaitable<void> { co_await old.shutdown(); }(*hive_));
     hive_ = std::move(crew.hive); // first: the old one points at the old compactor
     compactor_ = std::move(crew.compactor);
     judge_ = std::move(crew.judge);
     system_ = std::move(crew.system);
+    staff_ = std::move(staff);
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        main_model_ = staff_.main;
+    }
+    const std::scoped_lock lock(db_mutex_);
+    if (auto ok = store::sessions::set_model(*db_, session_id_, staff_.main, "[]"); !ok) {
+        log::warn("session model: {}", ok.error().message);
+    }
+}
+
+std::expected<void, Error> Session::adopt_staff() {
+    auto wanted = staff_board_->base();
+    if (wanted == staff_) {
+        return {};
+    }
+    if (hive_->running() > 0) {
+        fanout_.on_mail("lol",
+                        "user",
+                        std::format("background agents still run: the main agent stays on {} for "
+                                    "this message",
+                                    staff_.main));
+        return {};
+    }
+    if (auto ok = check_price(wanted.main); !ok) {
+        return ok;
+    }
+    auto crew = crew_for(wanted);
+    if (!crew) {
+        return std::unexpected(scrubbed(std::move(crew.error())));
+    }
+    install(std::move(*crew), std::move(wanted));
+    return {};
 }
 
 std::expected<std::string, Error> Session::match_model(std::string_view text,
@@ -857,7 +894,7 @@ std::expected<std::string, Error> Session::match_model(std::string_view text,
     const auto ref = split_ref(text);
     const auto named = [&](const auto& p) { return ref && p.name == ref->provider; };
     const auto listed = std::ranges::find_if(listing.providers, named);
-    if (std::ranges::any_of(providers_, named) &&
+    if (ref && std::ranges::any_of(providers_, named) &&
         (listed == listing.providers.end() || listed->models.empty())) {
         return ref->str();
     }
@@ -890,17 +927,7 @@ std::expected<void, Error> Session::switch_model(const std::string& ref) {
     if (auto ok = staff_board_->apply({{"only", ref}, {"scope", "persist"}}); !ok) {
         return std::unexpected(Error{.exit = Exit::stopped, .message = ok.error(), .fix = {}});
     }
-    block_on([](agent::Hive& old) -> asio::awaitable<void> { co_await old.shutdown(); }(*hive_));
-    take(std::move(*crew));
-    staff_ = std::move(staff);
-    {
-        const std::scoped_lock lock(agent_mutex_);
-        main_model_ = ref;
-    }
-    const std::scoped_lock lock(db_mutex_);
-    if (auto ok = store::sessions::set_model(*db_, session_id_, ref, "[]"); !ok) {
-        log::warn("session model: {}", ok.error().message);
-    }
+    install(std::move(*crew), std::move(staff));
     return {};
 }
 
@@ -1036,6 +1063,12 @@ Outcome Session::run_line(const std::string& line) {
                        .report = "stopped: --max-cost reached earlier in this session"};
     }
     title_session(line);
+    if (auto ok = adopt_staff(); !ok) {
+        const auto& e = ok.error();
+        return Outcome{.exit = Exit::stopped,
+                       .report = e.message + (e.fix.empty() ? "" : " (fix: " + e.fix + ")")};
+    }
+    staff_board_->begin_command(staff_);
     auto invocation = agent::parse_input(line, project_->commands);
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_).string();
