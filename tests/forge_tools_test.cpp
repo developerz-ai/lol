@@ -723,6 +723,25 @@ TEST_CASE("pr_write create opens a ready PR unless draft is asked", "[tools][for
     CHECK(f.gh.count("--draft") == 1);
 }
 
+TEST_CASE("pr_write refuses a body with a local home path before posting", "[tools][forge]") {
+    ForgeHarness f;
+    const auto body = std::string("bin/check said:\n/ho") + "me/alice/lol/tmp/lol/check/log";
+    const auto r = f.h.call(forge::pr_write_tool(),
+                            {{"action", "create"}, {"title", "feat: x"}, {"body", body}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "not posted"));
+    CHECK(has(r.content, "line 3"));
+    CHECK(f.gh.count("pr create") == 0);
+    const auto reply = f.h.call(
+        forge::pr_write_tool(),
+        {{"action", "reply"},
+         {"replies",
+          boost::json::array{boost::json::object{{"thread_id", "PRRT_1"}, {"body", body}}}}});
+    CHECK(reply.is_error);
+    CHECK(has(reply.content, "not posted (reply to PRRT_1)"));
+    CHECK(f.gh.count("addPullRequestReviewThreadReply") == 0);
+}
+
 TEST_CASE("pr_write create without a url in gh's output is an error", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on({"pr", "create"}, {.exit_code = 0, .out = "something unexpected", .err = {}});

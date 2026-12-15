@@ -1,5 +1,6 @@
 // pr_write create (contracts § 3b): opens a PR ready for review; a draft only when asked.
 
+#include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/fs.hpp"
@@ -65,6 +66,11 @@ std::int64_t number_of(std::string_view url) {
 
 asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
+    // Nothing is posted until title and body pass the public-text scan: a PR is public forever.
+    if (auto bad =
+            guards::scan_public_text(opt_str(args, "title") + "\n" + opt_str(args, "body"))) {
+        co_return fail(std::format("not posted (title is line 1, the body follows): {}", *bad));
+    }
     const auto dir = ctx.scratch_dir / "gh";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

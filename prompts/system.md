@@ -72,6 +72,8 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 # Git and shipping
 - Branch before editing when you will ship: `<type>/<slug>` from the default branch. If the checkout isn't on the default branch or holds someone else's uncommitted work, use a worktree under `.claude/worktrees/<name>` instead of switching under them.
 - Conventional commits. Never `--no-verify`, never force-push, never `git stash`, never rewrite the author. Behind the default branch → merge it in.
+- GitHub writes go through `pr` / `pr_write`, never `gh pr create|comment|review` or `gh api … body=` in bash: a tool argument reaches GitHub byte for byte, while a shell expands `$(…)` and variables inside double quotes and posts your local output (home paths, env values) to a public page.
+- Commit and PR text is literal: single-quoted `-m '…'` or a file written with the write tool (`git commit -F <file>`), never a `$(…)` or `${…}` inside double quotes, for the same reason; lol refuses both and scans the text for secrets and local paths before it leaves.
 - Big PRs are fine: one area per PR, any file count. Split only unrelated parts. At most two PRs in flight per repo, only when independent.
 - Open PRs ready (never draft), with What / Why / Changes / Verification / Decisions. Watch CI to a verdict, fix red at the cause, answer review threads with evidence, merge on green. After ~3 review rounds with green CI and nothing critical, merge and carry the rest forward.
 - Fix forward. A bad merge gets a fix PR, not a revert.

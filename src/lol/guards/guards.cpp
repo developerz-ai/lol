@@ -11,6 +11,8 @@
 #include <charconv>
 #include <format>
 #include <map>
+#include <ranges>
+#include <span>
 #include <system_error>
 #include <utility>
 
@@ -486,6 +488,60 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
     return std::nullopt;
 }
 
+// GitHub text written through a shell: `gh pr create --body "…$(…)…"` expands substitutions and
+// variables inside double quotes, so command output (local paths, env values) lands in a public
+// PR. pr_write takes the text as a tool argument, which no shell ever sees, and scans it first.
+std::optional<Redirect> check_gh(const Words& w) {
+    const auto i = command_index(w);
+    if (i + 2 >= w.size() || basename(w[i]) != "gh") {
+        return std::nullopt;
+    }
+    const std::string_view noun = w[i + 1];
+    const std::string_view verb = w[i + 2];
+    const auto rest = std::span(w).subspan(i + 3);
+    const auto has = [&rest](std::string_view flag) {
+        return std::ranges::any_of(rest, [flag](const std::string& a) {
+            return a == flag || a.starts_with(std::string(flag) + "=");
+        });
+    };
+    if (noun == "pr" && (verb == "create" || verb == "edit")) {
+        return Redirect{std::format(
+            "not run: `gh pr {}` puts shell-expanded text into a public PR. Use pr_write "
+            "{{action: \"create\", title, body}}: the text is a tool argument no shell touches, "
+            "and lol checks it for secrets and local paths before posting.",
+            verb)};
+    }
+    if (noun == "pr" && (verb == "comment" || verb == "review")) {
+        return Redirect{std::format(
+            "not run: `gh pr {}` puts shell-expanded text into a public PR. Answer review threads "
+            "with pr_write {{action: \"reply\", replies: [{{thread_id, body}}]}}: no shell touches "
+            "the text, and lol checks it before posting.",
+            verb)};
+    }
+    if (noun == "issue" && (verb == "create" || verb == "comment") && !has("--body-file") &&
+        !has("-F")) {
+        return Redirect{std::format(
+            "not run: `gh issue {}` with inline text expands `$(…)`, backticks and variables into "
+            "a public issue. Write the text with the write tool (under tmp/lol/), then run `gh "
+            "issue {} … --body-file <that file>`.",
+            verb,
+            verb)};
+    }
+    if (noun == "api") {
+        for (std::size_t k = i + 2; k + 1 < w.size(); ++k) {
+            const std::string_view f = w[k];
+            if ((f == "-f" || f == "-F" || f == "--field" || f == "--raw-field") &&
+                w[k + 1].starts_with("body=")) {
+                return Redirect{std::string(
+                    "not run: `gh api … -f body=` posts shell-expanded text to GitHub. Reply to a "
+                    "review thread with pr_write {action: \"reply\", replies: [{thread_id, "
+                    "body}]}; open a PR with pr_write {action: \"create\"}.")};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 Verdict inspect_one(std::string_view command, const Where& where, int depth) {
     const auto commands = simple_commands(command);
     for (const auto& w : commands) {
@@ -497,6 +553,9 @@ Verdict inspect_one(std::string_view command, const Where& where, int depth) {
                     return v;
                 }
             }
+        }
+        if (auto r = check_gh(w)) {
+            return *r;
         }
         const auto g = git_call(w, where.cwd);
         if (!g) {
@@ -1048,6 +1107,25 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     }
     plan.scope = scope_of(*g);
     plan.dir = g->dir;
+    // The message is public text: a substitution in it pastes command output (local paths, env
+    // values) into the history, and lol only sees the literal words before the shell runs.
+    std::string words;
+    for (const auto& a : g->args) {
+        words += a;
+        words += ' ';
+    }
+    if (words.contains("$(") || words.contains('`') || words.contains("${")) {
+        plan.refusal = std::string(
+            "not run: this commit has a shell substitution (`$(…)`, backticks or `${…}`), which "
+            "pastes command output into a public commit message. Write the message literally in "
+            "single quotes (`git commit -m '…'`), or write it to a file with the write tool and "
+            "run `git commit -F <file>`.");
+        return plan;
+    }
+    if (auto bad = scan_public_text(words)) {
+        plan.refusal = std::format("not run: the commit message is public text; {}", *bad);
+        return plan;
+    }
     if (before.empty() && after.empty()) {
         return plan;
     }
@@ -1128,6 +1206,50 @@ Verdict check_commit_diff(std::string_view unified_diff) {
     msg += "fix: move the value to an env var or secret store, `git restore --staged <file>`, add "
            "files that must never be committed (like .env) to .gitignore, then commit again.";
     return Redirect{std::move(msg)};
+}
+
+std::optional<std::string> scan_public_text(std::string_view text) {
+    // A home dir with a real user name; CI and doc placeholders (/home/runner, /home/user) pass.
+    static const boost::regex home_re(R"((?:^|[^A-Za-z0-9_.-])/(?:home|Users)/([A-Za-z0-9_.-]+))");
+    static const boost::regex scratch_re(R"(/tmp/claude-[0-9]+/)");
+    static constexpr std::array<std::string_view, 5> kPlaceholder{
+        "runner", "user", "app", "you", "me"};
+    std::size_t n = 0;
+    for (const auto line : std::views::split(text, '\n')) {
+        ++n;
+        const std::string_view l(line.begin(), line.end());
+        const char* b = l.data();
+        const char* e = b + l.size();
+        for (const auto& sh : shapes()) {
+            boost::cmatch m;
+            for (const char* from = b; boost::regex_search(from, e, m, sh.re); from = m[0].second) {
+                const std::string_view match(m[0].first, static_cast<std::size_t>(m[0].length()));
+                if (!sh.needs_mixed_body || random_looking(match.substr(sh.prefix_len))) {
+                    return std::format("refused: line {} holds a secret ({}); remove it and send "
+                                       "again",
+                                       n,
+                                       sh.kind);
+                }
+            }
+        }
+        boost::cmatch m;
+        for (const char* from = b; boost::regex_search(from, e, m, home_re); from = m[0].second) {
+            if (std::ranges::find(kPlaceholder, std::string_view(m[1].first, m[1].second)) ==
+                kPlaceholder.end()) {
+                return std::format("refused: line {} names a local home directory: `{}`. Use a "
+                                   "repo-relative path, or drop the local output, and send again",
+                                   n,
+                                   l);
+            }
+        }
+        if (boost::regex_search(b, e, m, scratch_re)) {
+            return std::format("refused: line {} names a local scratch path: `{}`. Drop it and "
+                               "send again",
+                               n,
+                               l);
+        }
+    }
+    return std::nullopt;
 }
 
 std::optional<WriteRedirect> redirect_write(const std::filesystem::path& target,

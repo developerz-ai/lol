@@ -3,6 +3,7 @@
 
 #include "lol/tools/forge/reply.hpp"
 
+#include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/services.hpp"
@@ -142,6 +143,12 @@ asio::awaitable<ToolResult> pr_reply_action(const Args& args, Ctx& ctx) {
     }
     if (replies.empty()) {
         co_return fail("replies is empty");
+    }
+    // Nothing is posted until every body passes the public-text scan: replies are public forever.
+    for (const auto& r : replies) {
+        if (auto bad = guards::scan_public_text(r.body)) {
+            co_return fail(std::format("not posted (reply to {}): {}", r.thread_id, *bad));
+        }
     }
     if (replies.size() > kMaxReplies) {
         co_return fail(std::format("at most {} replies per call", kMaxReplies));
