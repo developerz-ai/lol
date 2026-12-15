@@ -111,7 +111,8 @@ Tool web_tool() {
     auto state = std::make_shared<web::FetchState>();
     Tool tool{
         .name = "web",
-        .description = "Read the web: fetch pages (urls) or search (queries). Read-only.",
+        .description = "Read the web, instead of curl in bash: fetch pages (urls) or search "
+                       "(queries). Read-only.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {

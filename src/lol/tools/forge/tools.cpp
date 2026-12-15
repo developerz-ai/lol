@@ -181,8 +181,9 @@ asio::awaitable<ToolResult> run_pr_write(const Args& args, Ctx& ctx) {
 Tool pr_tool() {
     return Tool{
         .name = "pr",
-        .description = "Read a GitHub PR: status (verdict, checks, threads), review threads, "
-                       "failed CI logs, or wait for checks in the background (never poll).",
+        .description = "Read a GitHub PR, instead of gh in bash. `pr {}`: this branch's PR "
+                       "status (is CI green, can it merge, open threads). threads: what reviewers "
+                       "said. logs: why CI failed. wait: until checks finish (never poll).",
         .schema = schema(kPrSchema),
         .run = run_pr,
     };
@@ -191,8 +192,9 @@ Tool pr_tool() {
 Tool pr_write_tool() {
     return Tool{
         .name = "pr_write",
-        .description = "Change a GitHub PR: create it, reply to (and resolve) review threads, or "
-                       "merge it once its fresh status is green.",
+        .description = "Change a GitHub PR, instead of gh in bash (bash refuses gh writes): "
+                       "create it, reply to (and resolve) review threads, or merge it once its "
+                       "fresh status is green.",
         .schema = schema(kPrWriteSchema),
         .run = run_pr_write,
     };
