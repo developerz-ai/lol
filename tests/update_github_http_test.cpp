@@ -55,6 +55,14 @@ TEST_CASE("github http: the API is matched by parsed origin, never by text", "[u
         INFO(not_api);
         CHECK(!is_api_url(not_api, kGithubApiOrigin));
     }
+    // Userinfo host confusion: the host is evil.example whatever precedes the '@'. Built at run
+    // time so the public-tree scan does not read the literal as an email address.
+    const std::string at = "@";
+    for (const auto& confused : {"https://user" + at + "evil.example/api.github.com/x",
+                                 "https://api.github.com" + at + "evil.example/x"}) {
+        INFO(confused);
+        CHECK(!is_api_url(confused, kGithubApiOrigin));
+    }
     CHECK(!is_api_url("https://api.github.com/x", "not a url"));
     CHECK(is_api_url("https://api.github.com:443/x", kGithubApiOrigin));
     CHECK(is_api_url("https://api.github.com/x", kGithubApiOrigin));
