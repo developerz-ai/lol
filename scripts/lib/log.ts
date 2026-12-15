@@ -14,7 +14,7 @@ const MAX_HITS = 60;
 const TAIL = 15;
 
 const DIAGNOSTIC =
-  /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception)|undefined reference|Sanitizer|runtime error:/;
+  /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
 const CTEST_FAILED = /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted)\)$/;
 const SCRIPT_REFUSAL = /^[a-z/_.-]+: .*(is red|refused|missing|no [a-z_/.]+ at )/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI colour codes are what it strips

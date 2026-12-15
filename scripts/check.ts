@@ -134,7 +134,7 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   let cxx = '';
   if (cxxStages) {
     needTools(SCRIPT, ['cmake', 'ninja', ...(has('tidy') ? ['clang-tidy'] : [])]);
-    needVcpkg(SCRIPT, c.env);
+    needVcpkg(SCRIPT);
     cxx = (await needCxx(c.run, SCRIPT, c.env)).cxx;
     await c.steps.markCcache();
   }
@@ -219,7 +219,7 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
   let linted = 0;
   if (cpp.length > 0 || modules.length > 0) {
     needTools(SCRIPT, ['cmake', 'ninja', 'clang-tidy']);
-    needVcpkg(SCRIPT, c.env);
+    needVcpkg(SCRIPT);
     const { cxx } = await needCxx(c.run, SCRIPT, c.env);
     await c.steps.markCcache();
     await configure(c.steps, c.root, 'debug', cxx);

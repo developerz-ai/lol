@@ -1,9 +1,9 @@
-# Bun config for the dev scripts (scripts/). https://bun.sh/docs/runtime/bunfig
+# Bun config for this repo's dev scripts (scripts/) and site (site/). https://bun.sh/docs/runtime/bunfig
 
 [install]
 exact = true
 
 [test]
-root = "scripts"
-# Sealed network: a script test talks to fakes (gh, git repos in a temp dir), never the internet.
+# Sealed network: tests talk to fakes (gh, git repos in a temp dir, fixtures), never the internet.
+# Run a suite by path: `bun test scripts`, `bun test site`.
 preload = ["./scripts/test-setup.ts"]

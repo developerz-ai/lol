@@ -79,13 +79,17 @@ export const vcpkgRoot = (
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string => env['VCPKG_ROOT'] ?? join(env['HOME'] ?? '', '.cache', 'lol-vcpkg');
 
-/** Refuse (exit 75) when vcpkg is not bootstrapped. */
+/**
+ * Refuse (exit 75) when vcpkg is not bootstrapped; otherwise export VCPKG_ROOT for every child: the
+ * presets read the toolchain file from it, and an unset one points CMake at /scripts/....
+ */
 export function needVcpkg(
   script: string,
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: Record<string, string | undefined> = process.env,
 ): string {
   const root = vcpkgRoot(env);
   if (!existsSync(join(root, 'vcpkg')))
     throw refuse(`${script}: no vcpkg at ${root}: run bin/setup`);
+  env['VCPKG_ROOT'] = root;
   return root;
 }

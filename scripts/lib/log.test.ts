@@ -50,6 +50,16 @@ describe('Digest', () => {
     expect(got).toContain('121 - lib_test (Failed)');
   });
 
+  test('CMake and ninja errors are diagnostics', () => {
+    const got = digest(
+      '-- noise\nCMake Error: CMake was unable to find a build program\nninja: error: loading build.ninja',
+    );
+    expect(got).toEqual([
+      'CMake Error: CMake was unable to find a build program',
+      'ninja: error: loading build.ninja',
+    ]);
+  });
+
   test('without a recognised line, the tail; colour codes stripped', () => {
     const lines = Array.from({ length: 30 }, (_, i) => `\x1b[1mline ${i}\x1b[0m`);
     const got = digest(lines.join('\n'));
