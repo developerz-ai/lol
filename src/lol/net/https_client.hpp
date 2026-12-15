@@ -1,0 +1,148 @@
+#pragma once
+
+#include "lol/net/error.hpp"
+#include "lol/net/proxy.hpp"
+
+#include <boost/asio/awaitable.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::net {
+
+enum class Method { get, head, post, put, patch, delete_ };
+
+struct Header {
+    std::string name{};
+    std::string value{};
+};
+
+struct Request {
+    Method method = Method::get;
+    std::string url;
+    std::vector<Header> headers{}; // replace same-named defaults (User-Agent, Host)
+    std::string body{};
+    // No bytes for this long = Code::timeout. Reset on every read, so a long
+    // generation is fine and a silently dead stream is not.
+    std::chrono::milliseconds idle_timeout{std::chrono::seconds{120}};
+    bool follow_redirects = true;
+};
+
+// Case-insensitive header lookup; the first match.
+[[nodiscard]] std::optional<std::string_view> find_header(std::span<const Header> headers,
+                                                          std::string_view name);
+
+struct Response {
+    unsigned status = 0;
+    std::vector<Header> headers{};
+    std::string body{};
+    std::string url{}; // the final URL, after redirects
+
+    [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const {
+        return find_header(headers, name);
+    }
+};
+
+struct ClientOptions {
+    ProxyConfig proxy{};      // default: direct; the app passes ProxyConfig::from_env(std::getenv)
+    std::string ca_file{};    // [network] ca_file; empty = probe (find_ca_bundle)
+    std::string user_agent{}; // empty = "lol/<version>"
+    std::size_t max_idle_per_host = 8;
+    std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{90}};
+    std::chrono::milliseconds dns_ttl{std::chrono::seconds{60}};
+    std::chrono::milliseconds connect_timeout{std::chrono::seconds{30}};
+    std::chrono::milliseconds happy_eyeballs_delay{250};
+    std::size_t max_body = std::size_t{64} << 20U; // request() only; streams are unbounded
+    unsigned max_redirects = 5;
+};
+
+// Counters since construction, for tests, `bench/` and the debug log.
+struct ClientStats {
+    std::uint64_t dns_lookups = 0;
+    std::uint64_t dns_hits = 0;
+    std::uint64_t connects = 0;
+    std::uint64_t reused = 0;
+    std::uint64_t tls_handshakes = 0;
+    std::uint64_t tls_resumed = 0;
+};
+
+class HttpsClient;
+
+namespace detail {
+struct ClientCore;
+} // namespace detail
+
+// An open response whose body is read chunk by chunk. Owns its connection:
+// on destruction a fully read keep-alive response goes back to the pool,
+// anything else (error, cancellation, unread body) closes the socket.
+class Stream {
+public:
+    Stream(Stream&&) noexcept;
+    Stream& operator=(Stream&&) noexcept;
+    Stream(const Stream&) = delete;
+    Stream& operator=(const Stream&) = delete;
+    ~Stream();
+
+    [[nodiscard]] unsigned status() const noexcept;
+    [[nodiscard]] const std::vector<Header>& headers() const noexcept;
+    [[nodiscard]] const std::string& url() const noexcept;
+    [[nodiscard]] std::optional<std::uint64_t> content_length() const noexcept;
+
+    // The next body bytes, an empty span at the end of the body. The span points
+    // into the connection's fixed 64 KB buffer and is valid until the next read().
+    // Honours the awaiting coroutine's cancellation slot (terminal cancellation
+    // closes the socket at once: the provider sees the disconnect).
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::span<const char>, Error>> read();
+
+private:
+    friend class HttpsClient;
+    friend struct detail::ClientCore;
+    struct Impl;
+    explicit Stream(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
+// HTTP/1.1 client on Beast + Asio coroutines: keep-alive pool per (scheme, host,
+// port, proxy), TLS session resumption, happy eyeballs, a DNS cache, idle read
+// timeouts, HTTPS_PROXY via CONNECT, redirects. Spec: docs/idea/16-systems-tricks.md
+// § Sockets and HTTP. Safe to share across strands and threads. Sockets bind to
+// the awaiting coroutine's executor, so the client and every Stream must be
+// destroyed before that executor's io_context.
+class HttpsClient {
+public:
+    explicit HttpsClient(ClientOptions options = {});
+    HttpsClient(const HttpsClient&) = delete;
+    HttpsClient& operator=(const HttpsClient&) = delete;
+    HttpsClient(HttpsClient&&) noexcept = default;
+    HttpsClient& operator=(HttpsClient&&) noexcept = default;
+    ~HttpsClient();
+
+    // Send and read the whole body (capped at max_body).
+    [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>> request(Request request);
+
+    // Send and return once the response head arrived; the body is pulled with read().
+    // Redirects are followed before the head is returned.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Stream, Error>> open(Request request);
+
+    // Convenience over open(): a 2xx body goes to `on_chunk` as it arrives (return
+    // false to stop and close); any other status's body is collected (≤ 1 MiB) into
+    // Response::body so the caller can read the provider's error.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>>
+    stream(Request request, std::function<bool(std::span<const char>)> on_chunk);
+
+    [[nodiscard]] ClientStats stats() const;
+
+private:
+    std::shared_ptr<detail::ClientCore> impl_;
+};
+
+} // namespace lol::net
