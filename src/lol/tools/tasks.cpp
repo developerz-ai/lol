@@ -193,11 +193,10 @@ void Job::on_settled(std::function<void(const Job&)> fn) {
 }
 
 asio::awaitable<bool> Job::wait_for(milliseconds limit) {
-    auto self = shared_from_this();
     co_return co_await asio::co_spawn(
         strand_,
-        [](std::shared_ptr<Job> self, milliseconds limit) -> asio::awaitable<bool> {
-            const auto deadline = steady_clock::now() + limit;
+        [](std::shared_ptr<Job> self, milliseconds window) -> asio::awaitable<bool> {
+            const auto deadline = steady_clock::now() + window;
             while (!self->settled_) {
                 const auto now = steady_clock::now();
                 if (now >= deadline) {
@@ -213,7 +212,7 @@ asio::awaitable<bool> Job::wait_for(milliseconds limit) {
                 }
             }
             co_return true;
-        }(self, limit),
+        }(shared_from_this(), limit),
         asio::use_awaitable);
 }
 
