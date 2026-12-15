@@ -14,21 +14,21 @@
 // reference implements the same contract; tests prove every target equal to it.
 namespace lol::simd {
 
-inline constexpr std::size_t npos = std::string_view::npos;
+inline constexpr std::size_t kNpos = std::string_view::npos;
 inline constexpr std::size_t kMaxFilteredNeedle = 64;
 
-// Index of the first `c` in `s`, or npos.
+// Index of the first `c` in `s`, or kNpos.
 [[nodiscard]] std::size_t find_byte(std::string_view s, char c) noexcept;
 
-// Index of the first byte of `s` equal to `a` or `b`, or npos.
+// Index of the first byte of `s` equal to `a` or `b`, or kNpos.
 [[nodiscard]] std::size_t find_either(std::string_view s, char a, char b) noexcept;
 
 // Index of the first byte of `s` that is not printable ASCII (below 0x20, 0x7F, or 0x80 and
-// above: controls, escapes and every UTF-8 lead or continuation byte), or npos. A run before it
+// above: controls, escapes and every UTF-8 lead or continuation byte), or kNpos. A run before it
 // is plain text: one column per byte, safe to copy to a terminal as is.
 [[nodiscard]] std::size_t find_non_text(std::string_view s) noexcept;
 
-// Index of the first occurrence of `needle` in `haystack`, or npos. An empty needle is at 0.
+// Index of the first occurrence of `needle` in `haystack`, or kNpos. An empty needle is at 0.
 // Linear time: needles up to kMaxFilteredNeedle bytes use the SIMD first/last-byte filter (at most
 // that many bytes compared per position); longer ones use libc's two-way memmem.
 [[nodiscard]] std::size_t find_literal(std::string_view haystack, std::string_view needle) noexcept;
@@ -45,7 +45,7 @@ public:
     // Empty patterns are ignored. A one-byte pattern matches any following byte.
     explicit MultiLiteral(const std::vector<std::string>& patterns);
 
-    // The first candidate position at or after `from`, or npos.
+    // The first candidate position at or after `from`, or kNpos.
     [[nodiscard]] std::size_t find(std::string_view text, std::size_t from = 0) const noexcept;
 
     // The tables, laid out for the kernels: lo/hi nibble of byte 0, then lo/hi nibble of byte 1.

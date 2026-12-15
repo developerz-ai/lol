@@ -68,7 +68,7 @@ std::expected<std::optional<SseEvent>, Error> SseParser::next() {
         const auto rest = in_.substr(pos_);
         const auto found = simd::find_either(rest, '\n', '\r');
         const auto segment = rest.substr(0, found);
-        if (found == simd::npos) {
+        if (found == simd::kNpos) {
             if (over_limit(line_.size() + segment.size())) {
                 return std::unexpected(too_large(max_event_));
             }

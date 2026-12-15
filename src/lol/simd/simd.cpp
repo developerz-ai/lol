@@ -48,37 +48,62 @@ detail::scalar_find_pairs(const std::uint8_t* p, std::size_t n, const MultiLiter
             return i;
         }
     }
-    return npos;
+    return kNpos;
 }
 
-std::size_t find_byte(std::string_view s, char c) noexcept {
-    if (scalar()) {
-        const auto it = std::ranges::find(s, c);
-        return it == s.end() ? npos : static_cast<std::size_t>(it - s.begin());
+namespace {
+
+// The kernels below look at the first kHead bytes one by one before they dispatch: a hit that
+// close (escape-dense UI text, short SSE lines) costs less than the dispatch and the vector setup
+// (bench: strip_ansi ran at 0.8x the scalar reference without it).
+constexpr std::size_t kHead = 16;
+
+// Index of the first byte of `s` matching `hit`, `vec` scanning the rest after kHead bytes.
+template <class Hit, class Vec>
+std::size_t find_first(std::string_view s, Hit hit, Vec vec) noexcept {
+    const auto head = scalar() ? s.size() : std::min(s.size(), kHead);
+    for (std::size_t i = 0; i < head; ++i) {
+        if (hit(s[i])) {
+            return i;
+        }
     }
-    return detail::vec_find_byte(bytes(s), s.size(), static_cast<std::uint8_t>(c));
+    if (head == s.size()) {
+        return kNpos;
+    }
+    const auto at = vec(bytes(s) + head, s.size() - head);
+    return at == kNpos ? kNpos : head + at;
+}
+
+} // namespace
+
+std::size_t find_byte(std::string_view s, char c) noexcept {
+    return find_first(
+        s,
+        [c](char x) { return x == c; },
+        [c](const std::uint8_t* p, std::size_t n) {
+            return detail::vec_find_byte(p, n, static_cast<std::uint8_t>(c));
+        });
 }
 
 std::size_t find_either(std::string_view s, char a, char b) noexcept {
-    if (scalar()) {
-        const auto it = std::ranges::find_if(s, [&](char x) { return x == a || x == b; });
-        return it == s.end() ? npos : static_cast<std::size_t>(it - s.begin());
-    }
-    return detail::vec_find_either(
-        bytes(s), s.size(), static_cast<std::uint8_t>(a), static_cast<std::uint8_t>(b));
+    return find_first(
+        s,
+        [a, b](char x) { return x == a || x == b; },
+        [a, b](const std::uint8_t* p, std::size_t n) {
+            return detail::vec_find_either(
+                p, n, static_cast<std::uint8_t>(a), static_cast<std::uint8_t>(b));
+        });
 }
 
 std::size_t find_non_text(std::string_view s) noexcept {
-    if (scalar()) {
-        const auto it = std::ranges::find_if(s, non_text);
-        return it == s.end() ? npos : static_cast<std::size_t>(it - s.begin());
-    }
-    return detail::vec_find_non_text(bytes(s), s.size());
+    return find_first(s, non_text, [](const std::uint8_t* p, std::size_t n) {
+        return detail::vec_find_non_text(p, n);
+    });
 }
 
 std::size_t find_literal(std::string_view haystack, std::string_view needle) noexcept {
     if (needle.size() > haystack.size()) {
-        return npos;
+        return kNpos;
     }
     if (needle.empty()) {
         return 0;
@@ -93,14 +118,14 @@ std::size_t find_literal(std::string_view haystack, std::string_view needle) noe
                 return i;
             }
         }
-        return npos;
+        return kNpos;
     }
     if (needle.size() > kMaxFilteredNeedle) {
         // A long needle could make the filter verify most of it at every position (all-'a' text,
         // a needle of 'a's ending in 'b'): two-way memmem stays linear.
         const void* at = ::memmem(haystack.data(), haystack.size(), needle.data(), needle.size());
         return at == nullptr
-                   ? npos
+                   ? kNpos
                    : static_cast<std::size_t>(static_cast<const char*>(at) - haystack.data());
     }
     return detail::vec_find_literal(bytes(haystack), haystack.size(), bytes(needle), needle.size());
@@ -146,16 +171,16 @@ MultiLiteral::MultiLiteral(const std::vector<std::string>& patterns) {
 
 std::size_t MultiLiteral::find(std::string_view text, std::size_t from) const noexcept {
     if (empty_ || from >= text.size()) {
-        return npos;
+        return kNpos;
     }
     const auto* p = bytes(text);
     const std::size_t last = text.size() - 1;
     const auto at = scalar() ? detail::scalar_find_pairs(p + from, text.size() - from, masks_)
                              : detail::vec_find_pairs(p + from, text.size() - from, masks_);
-    if (at != npos) {
+    if (at != kNpos) {
         return from + at;
     }
-    return head_bits(masks_, p[last]) != 0 ? last : npos;
+    return head_bits(masks_, p[last]) != 0 ? last : kNpos;
 }
 
 namespace {

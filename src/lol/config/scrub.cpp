@@ -210,7 +210,7 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
             // At the root no match is under way, and one can only start where the prefilter
             // says a pattern may (exact: every pattern start is a candidate).
             i = starts_.find(text, i);
-            if (i == simd::npos) {
+            if (i == simd::kNpos) {
                 break;
             }
         }

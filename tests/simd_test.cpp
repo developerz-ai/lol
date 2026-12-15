@@ -30,14 +30,14 @@ std::string random_text(std::mt19937& rng, std::size_t n, std::string_view alpha
 
 std::size_t naive_find(std::string_view s, std::string_view needle) {
     if (needle.size() > s.size()) {
-        return simd::npos;
+        return simd::kNpos;
     }
     for (std::size_t i = 0; i + needle.size() <= s.size(); ++i) {
         if (std::memcmp(s.data() + i, needle.data(), needle.size()) == 0) {
             return i;
         }
     }
-    return simd::npos;
+    return simd::kNpos;
 }
 
 std::size_t naive_non_text(std::string_view s) {
@@ -47,7 +47,7 @@ std::size_t naive_non_text(std::string_view s) {
             return i;
         }
     }
-    return simd::npos;
+    return simd::kNpos;
 }
 
 // Every start of every pattern, the oracle MultiLiteral must never skip.
@@ -98,23 +98,23 @@ TEST_CASE("simd: empty input and edges", "[simd]") {
     for (const auto& name : simd::implementations()) {
         INFO(name);
         const ScopedImplementation use(name);
-        CHECK(simd::find_byte("", 'a') == simd::npos);
-        CHECK(simd::find_either("", 'a', 'b') == simd::npos);
-        CHECK(simd::find_non_text("") == simd::npos);
+        CHECK(simd::find_byte("", 'a') == simd::kNpos);
+        CHECK(simd::find_either("", 'a', 'b') == simd::kNpos);
+        CHECK(simd::find_non_text("") == simd::kNpos);
         CHECK(simd::find_literal("", "") == 0);
         CHECK(simd::find_literal("abc", "") == 0);
-        CHECK(simd::find_literal("ab", "abc") == simd::npos);
+        CHECK(simd::find_literal("ab", "abc") == simd::kNpos);
         CHECK(simd::find_literal("abc", "abc") == 0);
         CHECK(simd::find_literal("xabc", "c") == 3);
-        CHECK(simd::find_non_text("plain text ~") == simd::npos);
+        CHECK(simd::find_non_text("plain text ~") == simd::kNpos);
         CHECK(simd::find_non_text("tab\there") == 3);
         CHECK(simd::find_non_text("del\x7f") == 3);
         CHECK(simd::find_non_text("\xc3\xa9") == 0);
         const simd::MultiLiteral none;
-        CHECK(none.find("anything") == simd::npos);
+        CHECK(none.find("anything") == simd::kNpos);
         const simd::MultiLiteral ml({"sk-", "ghp_"});
-        CHECK(ml.find("") == simd::npos);
-        CHECK(ml.find("xx", 5) == simd::npos);
+        CHECK(ml.find("") == simd::kNpos);
+        CHECK(ml.find("xx", 5) == simd::kNpos);
         CHECK(ml.find("a sk-1") == 2);
         CHECK(ml.find("trailing s") == 9); // a start cut by the end is a candidate
     }
@@ -142,7 +142,7 @@ TEST_CASE("simd: kernels equal the naive oracle on random input, every alignment
             }
             // Walking the candidates visits every true start (no false negatives).
             std::vector<std::size_t> visited;
-            for (auto at = ml.find(s); at != simd::npos; at = ml.find(s, at + 1)) {
+            for (auto at = ml.find(s); at != simd::kNpos; at = ml.find(s, at + 1)) {
                 visited.push_back(at);
             }
             for (const auto start : starts(s, patterns)) {
@@ -192,7 +192,7 @@ std::vector<std::size_t> stream_matches(const simd::MultiLiteral& ml,
         // Starts below `settled` are decided now; later ones wait for more bytes.
         const std::size_t settled =
             final ? pending.size() : (pending.size() >= longest ? pending.size() - longest + 1 : 0);
-        for (auto at = ml.find(pending); at != simd::npos && at < settled;
+        for (auto at = ml.find(pending); at != simd::kNpos && at < settled;
              at = ml.find(pending, at + 1)) {
             const auto rest = std::string_view(pending).substr(at);
             if (std::ranges::any_of(patterns,
@@ -256,7 +256,7 @@ TEST_CASE("simd: long needles stay linear and correct", "[simd]") {
         for (const auto& name : simd::implementations()) {
             INFO(name << " k " << k);
             const ScopedImplementation use(name);
-            REQUIRE(simd::find_literal(hay, needle) == simd::npos);
+            REQUIRE(simd::find_literal(hay, needle) == simd::kNpos);
             REQUIRE(simd::find_literal(hit, needle) == hit.size() - k);
         }
     }
@@ -279,7 +279,7 @@ TEST_CASE("simd: every one of many distinct fingerprints is a candidate (buckets
             INFO(p);
             const std::string text = std::string(70, '.') + p + std::string(70, '.');
             std::vector<std::size_t> visited;
-            for (auto at = ml.find(text); at != simd::npos; at = ml.find(text, at + 1)) {
+            for (auto at = ml.find(text); at != simd::kNpos; at = ml.find(text, at + 1)) {
                 visited.push_back(at);
             }
             REQUIRE(std::ranges::binary_search(visited, std::size_t{70}));

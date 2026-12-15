@@ -179,7 +179,7 @@ std::vector<Case> cases(std::size_t mib) {
                    }});
     out.push_back({"multi_literal", text->size(), [text, secrets] {
                        std::size_t hits = 0;
-                       for (auto at = secrets->find(*text); at != simd::npos;
+                       for (auto at = secrets->find(*text); at != simd::kNpos;
                             at = secrets->find(*text, at + 1)) {
                            ++hits;
                        }

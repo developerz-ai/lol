@@ -152,7 +152,7 @@ std::size_t plain_run(std::string_view s, std::size_t i) noexcept {
     }
     const auto rest = s.substr(i + 1);
     const auto end = simd::find_non_text(rest);
-    return 1 + (end == simd::npos ? rest.size() : end);
+    return 1 + (end == simd::kNpos ? rest.size() : end);
 }
 
 // Bytes of the longest prefix of plain `s` that fits in `max` columns, and its width.
@@ -360,7 +360,7 @@ std::string strip_ansi(std::string_view s) {
     std::size_t i = 0;
     while (i < s.size()) {
         const auto esc = simd::find_byte(s.substr(i), '\x1b');
-        if (esc == simd::npos) {
+        if (esc == simd::kNpos) {
             out.append(s.substr(i));
             break;
         }
