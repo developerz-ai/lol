@@ -378,8 +378,9 @@ TEST_CASE("router: a dialect-prefixed model id is priced from the plain listing"
     // OpenRouter's own /models pricing, authoritative for OpenRouter.
     w.transport.push(response(
         200,
-        R"({"data":[{"id":"openai/gpt-test","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})"));
-    w.transport.push(response(200, "{}")); // models.dev
+        R"({"data":[{"id":"openai/gpt-test","pricing":{"prompt":"0.000001","completion":"0.000002",)"
+        R"("input_cache_read":"0.0000001"}}]})")); // the fixture's usage has cached tokens
+    w.transport.push(response(200, "{}"));         // models.dev
     REQUIRE(run(catalog.models(endpoint("zai"))).has_value());
     w.transport.push_fixture("zai/text.sse");
     auto router = w.router({{&w.first, "anthropic/openai/gpt-test"}}, &catalog);
