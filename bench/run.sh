@@ -7,7 +7,8 @@
 #     --fast    fewer samples (bin/check)
 #     --record  write the results to bench/baseline.json instead of comparing; commit it in a PR
 #               that explains the delta
-#     --lol     measure this binary instead of building the release preset
+#     --lol     measure this binary instead of building the release preset (and skip the kernel
+#               budgets, which grade this tree's code)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source bench/lib.sh
@@ -24,7 +25,12 @@ while (($#)); do
 done
 
 build_harness
-[[ -n $lol ]] || lol=$(build_release_lol)
+if [[ -z $lol ]]; then
+  # The kernels are this tree's code, not the --lol binary's: graded only when building the tree.
+  kernels=$(build_release_target lol_bench_kernels)
+  "$kernels" --check bench/kernels.json
+  lol=$(build_release_lol)
+fi
 [[ -x $lol ]] || { echo "bench: $lol is not an executable" >&2; exit 2; }
 
 # Size is the shipped size: the release workflow strips, so measure a stripped copy.

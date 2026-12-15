@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/simd/simd.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -80,6 +82,8 @@ private:
 
     std::vector<Node> nodes_;
     std::vector<Pattern> patterns_;
+    // Where a pattern may start (16 § SIMD): the automaton skips straight there from its root.
+    simd::MultiLiteral starts_;
     std::size_t longest_ = 0;
 };
 

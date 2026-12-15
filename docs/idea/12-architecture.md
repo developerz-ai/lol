@@ -16,6 +16,7 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | markdown | **md4c** → own ANSI renderer | streaming-friendly SAX; no full-screen TUI |
 | subprocess | **Boost.Process v2** | async pipes, own process group, tree kill |
 | config | **toml++** | good errors with positions |
+| SIMD | **Google Highway** (runtime dispatch, own CPU detection) | one static musl binary runs SSE2…AVX-512 / NEON…SVE at the CPU's width; musl has no ifunc, so `target_clones` is out ([16 § SIMD](16-systems-tricks.md#simd-byte-scanning)) |
 | search | `rg --json` when on PATH, else Boost.Regex + fs walk | rg is unbeatable; Regex guards catastrophic patterns |
 | logging | **spdlog** async to `~/.lol/logs/` | never stdout in the REPL |
 | allocator | **mimalloc** static (Linux) | musl malloc is slow under string/JSON churn |
@@ -36,9 +37,10 @@ src/lol/tools/            executor.hpp (Local only; the seam for a parked remote
 src/lol/guards/           hygiene guards (09)
 src/lol/ui/               repl (isocline), status line, agent panel, markdown renderer
 src/lol/update/           lol update
+src/lol/simd/             byte-scanning kernels (Highway): find byte/either/non-text/literal, multi-literal prefilter
 prompts/ skills/          embedded at build time (cmake → generated .cpp of string_views)
 ```
-Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config`. Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
+Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config` → `simd` (a leaf: any module may use it, it uses none). Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
 
 ## Concurrency
 Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent; subagents = parallel coroutines (`experimental::parallel_group`), not threads. Ctrl-C/Esc → one `cancellation_signal` per turn propagates into HTTP reads and child processes. Blocking work (SQLite, regex over big trees) on a separate 2-thread pool. The line editor owns the main thread.

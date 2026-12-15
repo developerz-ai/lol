@@ -62,24 +62,29 @@ using Edge = std::pair<unsigned char, std::uint32_t>;
 } // namespace
 
 Scrubber::Scrubber(std::span<const std::string> secrets) {
+    std::vector<std::string> texts; // every pattern's text, for the start prefilter
     nodes_.emplace_back();
     for (const auto& secret : secrets) {
         if (secret.size() >= kMinSecretLength) {
+            texts.push_back(secret);
             add(secret,
                 Pattern{
                     .length = secret.size(), .kind = Kind::literal, .min_tail = 0, .mixed = false});
         }
     }
     for (const auto& shape : kShapes) {
+        texts.emplace_back(shape.prefix);
         add(shape.prefix,
             Pattern{.length = shape.prefix.size(),
                     .kind = Kind::shape,
                     .min_tail = shape.min_tail,
                     .mixed = shape.mixed});
     }
+    texts.emplace_back(kPemBegin);
     add(kPemBegin,
         Pattern{.length = kPemBegin.size(), .kind = Kind::pem, .min_tail = 0, .mixed = false});
     link();
+    starts_ = simd::MultiLiteral(texts);
 }
 
 void Scrubber::add(std::string_view text, Pattern pattern) {
@@ -201,6 +206,14 @@ Scrubber::Found Scrubber::find(std::string_view text, char before) const {
 
     std::uint32_t node = 0;
     for (std::size_t i = 0; i < text.size(); ++i) {
+        if (node == 0) {
+            // At the root no match is under way, and one can only start where the prefilter
+            // says a pattern may (exact: every pattern start is a candidate).
+            i = starts_.find(text, i);
+            if (i == simd::npos) {
+                break;
+            }
+        }
         node = step(node, static_cast<unsigned char>(text[i]));
         const auto& state = nodes_.at(node);
         if (state.longest_literal > 0) {

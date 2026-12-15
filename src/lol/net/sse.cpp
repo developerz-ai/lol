@@ -1,6 +1,7 @@
 #include "lol/net/sse.hpp"
 
-#include <algorithm>
+#include "lol/simd/simd.hpp"
+
 #include <format>
 
 namespace lol::net {
@@ -64,11 +65,10 @@ std::expected<std::optional<SseEvent>, Error> SseParser::next() {
                 continue;
             }
         }
-        const char* begin = in_.data() + pos_;
-        const char* end = in_.data() + in_.size();
-        const char* eol = std::find_if(begin, end, [](char c) { return c == '\n' || c == '\r'; });
-        const auto segment = std::string_view(begin, static_cast<std::size_t>(eol - begin));
-        if (eol == end) {
+        const auto rest = in_.substr(pos_);
+        const auto found = simd::find_either(rest, '\n', '\r');
+        const auto segment = rest.substr(0, found);
+        if (found == simd::npos) {
             if (over_limit(line_.size() + segment.size())) {
                 return std::unexpected(too_large(max_event_));
             }
@@ -76,8 +76,8 @@ std::expected<std::optional<SseEvent>, Error> SseParser::next() {
             pos_ = in_.size();
             break;
         }
-        pos_ = static_cast<std::size_t>(eol - in_.data()) + 1;
-        if (*eol == '\r') {
+        pos_ += found + 1;
+        if (rest[found] == '\r') {
             if (pos_ < in_.size()) {
                 if (in_[pos_] == '\n') {
                     ++pos_;

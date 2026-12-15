@@ -1,4 +1,7 @@
 #include "lol/net/sse.hpp"
+#include "lol/simd/simd.hpp"
+
+#include "support/simd_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -12,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -336,5 +340,37 @@ TEST_CASE("sse: random bytes at random splits parse like one chunk", "[net][sse]
         }
         INFO("round " << round);
         CHECK(parse_pieces(pieces) == parse_pieces({input}));
+    }
+}
+
+TEST_CASE("sse: every SIMD implementation parses like the scalar reference", "[net][sse]") {
+    // Long lines, so the line scan runs whole vectors and not only its tail.
+    std::mt19937 rng(20261215);
+    constexpr std::string_view kText = "data:event:id: xyz{}\"0abcdefghijklmnop";
+    constexpr std::string_view kEol = "\r\n\n";
+    std::vector<std::string> inputs;
+    for (int round = 0; round < 40; ++round) {
+        std::string input(rng() % 3000, '\0');
+        for (auto& c : input) {
+            c = (rng() % 40 == 0) ? kEol[rng() % kEol.size()] : kText[rng() % kText.size()];
+        }
+        inputs.push_back(std::move(input));
+    }
+    std::vector<std::vector<Ev>> want;
+    {
+        const lol::test::ScopedImplementation scalar("scalar");
+        for (const auto& input : inputs) {
+            want.push_back(parse_pieces({input}));
+        }
+    }
+    for (const auto& name : lol::simd::implementations()) {
+        INFO(name);
+        const lol::test::ScopedImplementation use(name);
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            const std::string_view input = inputs[i];
+            const auto cut = input.size() / 3;
+            CHECK(parse_pieces({input}) == want[i]);
+            CHECK(parse_pieces({input.substr(0, cut), input.substr(cut)}) == want[i]);
+        }
     }
 }

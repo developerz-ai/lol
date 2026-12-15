@@ -18,6 +18,37 @@ How lol stays small and fast. Each trick: what · why. Budgets they serve: [12 �
 | **Lazy everything**: OpenSSL, SQLite, catalog, MCP, skills index built on first use | `lol -v` and `lol -h` touch none of it |
 | **ASan + LSan in `bin/check`; `bench/` tracks RSS** | leaks and regressions fail the gate, not a user's box |
 
+## SIMD byte scanning
+Every byte a provider streams, a tool prints or the UI draws is scanned at least once (SSE line ends, escapes and controls, secret prefixes, grep literals). Those scans run as SIMD kernels in `src/lol/simd/`.
+
+| Choice | Why |
+|---|---|
+| **Google Highway** (vcpkg `highway`) for the kernels, `HWY_DYNAMIC_DISPATCH` over every target it compiles: SSE2 → SSSE3 → SSE4 → AVX2 → AVX-512 on x86_64, NEON → SVE/SVE2 on aarch64 | release binaries are fully static musl; musl has no ifunc, so GCC `target_clones`/function multi-versioning cannot dispatch. Highway detects the CPU itself (cpuid, `getauxval`) and keeps a table of function pointers: one binary, the CPU's full width, SSE2/NEON as the floor |
+| **A scalar reference for every kernel**, same contract, selectable at run time (`simd::use_implementation("scalar")`) | the oracle: tests run every kernel on every target this CPU has *and* scalar on random input (lengths 0–4096, every alignment, hits at the first and last byte, patterns split across chunks) and require equal answers, under ASan + UBSan. The bench measures every target against it |
+| Kernels only where `bench/` shows a hot path; plain `std` elsewhere | each kernel is code compiled ~6 times; one that saves nothing measurable is not worth that |
+| Not used: `memchr`/`memmem` as the kernel | glibc's are vectorised but musl's are word-at-a-time (SWAR) and two-way, and the release is musl; one Highway kernel is fast on both |
+| Not used: simdutf, simdjson | no hot path validates or transcodes UTF-8 in bulk (the UI decodes per code point because it needs each width, Boost.JSON checks strings as it parses); a second JSON parser needs a profile that shows Boost.JSON hot first |
+
+| Kernel | Used by | How |
+|---|---|---|
+| `find_either(s, a, b)` | SSE parser: next `\n` or `\r` (`net/sse`) | two compares per vector, OR, first set lane; 4 vectors per step |
+| `find_non_text(s)` | UI `sanitize`, `width` (`ui/text`) | first byte outside printable ASCII (`< 0x20`, `0x7F`, `≥ 0x80`): the run before it is copied in bulk and is one column a byte |
+| `find_byte(s, c)` | UI `strip_ansi` (next ESC) | one compare per vector |
+| `find_literal(h, n)` | grep fallback literal prefilter, guards' diff scans (wired when tools lands) | Muła's generic SIMD search: compare the needle's first and last byte at every window, `memcmp` only where both match. Needles over 64 bytes go to libc's two-way `memmem`, so the worst case stays linear |
+| `MultiLiteral` | key scrubber prefilter (`config/scrub`, wired when config lands) | Teddy-style: the first two bytes of every pattern in 8 buckets, matched with four nibble table lookups (`pshufb`/`tbl`) per vector; a candidate is verified by the Aho–Corasick automaton, so the automaton only runs near a possible key. A start in the last byte of a chunk is a candidate, so a stream that holds back its tail never misses a split key. SSE2 has no byte shuffle (Highway emulates it at a quarter of scalar speed), so that target runs the scalar pair scan and the `multi_literal` budget does not apply to it (`except` in `bench/kernels.json`) |
+
+Budgets (`bench/kernels.json`, checked in CI and by `bench/run.sh` through `lol_bench_kernels --check`): the default implementation must beat the scalar reference by a minimum ratio per case, set at about half the smallest speedup measured on two CI CPUs. A ratio, not GB/s: it holds on any CPU and under load, where an absolute number would be noise.
+
+| Case (4 MiB input) | Budget | Measured (Xeon AVX-512 / Zen 4) |
+|---|---|---|
+| `find_byte`, `find_either`, `find_non_text` | ≥ 4× | 7–48×, 28–100 GB/s (glibc's AVX2 `memchr`: the same) |
+| `find_literal` | ≥ 2.5× | 4–10×, ~9.5 GB/s (`string_view::find`: 2.5–2.7 GB/s) |
+| `multi_literal` (11 patterns) | ≥ 8× (not on SSE2) | 19–32×, 26–34 GB/s |
+| `sse_parse` (OpenAI-style deltas) | ≥ 2× | 3.7–4.0×, ~2 → 6.6–8.1 GB/s |
+| `ui_sanitize` (prose) | ≥ 1.8× | 2.8×, 6 GB/s (was 0.5 GB/s decoding every byte) |
+| `ui_width` (one line) | ≥ 4× | 7–16×, 0.17 → 28–80 GB/s |
+| `ui_sanitize_cjk`, `ui_strip_ansi` | none | 1.0–1.1×: per-code-point and per-escape work dominates, already 0.6–1.5 GB/s | Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md)): all kernels on all targets plus Highway's dispatch are ~30 KB of code, and dispatch is resolved on a kernel's first call, never at startup.
+
 ## Sockets and HTTP
 | Trick | Why |
 |---|---|

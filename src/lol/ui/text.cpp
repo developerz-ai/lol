@@ -1,5 +1,7 @@
 #include "lol/ui/text.hpp"
 
+#include "lol/simd/simd.hpp"
+
 #include <algorithm>
 #include <array>
 #include <utility>
@@ -137,6 +139,22 @@ std::size_t escape_len(std::string_view s, std::size_t i) noexcept {
     return 2;
 }
 
+bool plain(char c) noexcept {
+    const auto b = static_cast<unsigned char>(c);
+    return b >= 0x20 && b < 0x7F;
+}
+
+// Length of the printable-ASCII run at `s[i]`. A run right after a multi-byte character is often
+// a byte or two long (CJK, box drawing), so the SIMD scan starts only once a run is under way.
+std::size_t plain_run(std::string_view s, std::size_t i) noexcept {
+    if (i == s.size() || !plain(s[i])) {
+        return 0;
+    }
+    const auto rest = s.substr(i + 1);
+    const auto end = simd::find_non_text(rest);
+    return 1 + (end == simd::npos ? rest.size() : end);
+}
+
 // Bytes of the longest prefix of plain `s` that fits in `max` columns, and its width.
 std::pair<std::size_t, std::size_t> prefix_fitting(std::string_view s, std::size_t max) noexcept {
     std::size_t i = 0;
@@ -177,6 +195,12 @@ std::size_t width(std::string_view s) noexcept {
     std::size_t cols = 0;
     std::size_t i = 0;
     while (i < s.size()) {
+        const auto run = plain_run(s, i); // printable ASCII: one column a byte
+        cols += run;
+        i += run;
+        if (i == s.size()) {
+            break;
+        }
         if (s[i] == '\x1b') {
             i += escape_len(s, i);
             continue;
@@ -335,12 +359,14 @@ std::string strip_ansi(std::string_view s) {
     out.reserve(s.size());
     std::size_t i = 0;
     while (i < s.size()) {
-        if (s[i] == '\x1b') {
-            i += escape_len(s, i);
-            continue;
+        const auto esc = simd::find_byte(s.substr(i), '\x1b');
+        if (esc == simd::npos) {
+            out.append(s.substr(i));
+            break;
         }
-        out += s[i];
-        ++i;
+        out.append(s.substr(i, esc));
+        i += esc;
+        i += escape_len(s, i);
     }
     return out;
 }
@@ -350,6 +376,12 @@ std::string sanitize(std::string_view s) {
     out.reserve(s.size());
     std::size_t i = 0;
     while (i < s.size()) {
+        const auto run = plain_run(s, i); // printable ASCII is copied as is, in bulk
+        out.append(s.substr(i, run));
+        i += run;
+        if (i == s.size()) {
+            break;
+        }
         if (s[i] == '\x1b') {
             i += escape_len(s, i);
             continue;
