@@ -399,7 +399,7 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         co_return TurnEnd{TurnEnd::Status::cancelled, {}}; // the text is not kept for later
     }
     if (!user_text.empty()) {
-        services_.tools.begin_turn();
+        services_.tools.begin_turn(spec_.name);
         // After an Esc mid-stream the last message is the unanswered user turn: extend it.
         if (!history_.empty() && history_.back().role == provider::Role::user) {
             history_.back().parts.emplace_back(provider::Text{"\n\n" + user_text});

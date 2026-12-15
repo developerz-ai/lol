@@ -55,9 +55,10 @@ public:
     virtual boost::asio::awaitable<CallOutcome> call(const provider::ToolCall& call,
                                                      const CallContext& ctx) = 0;
 
-    // A new incoming user or judge message: per-turn tool state (the MCP gateway's repeat and
-    // pagination guards, tools::AgentState::turn) starts over. Production adapters bump it.
-    virtual void begin_turn() {}
+    // A new incoming user or judge message for `agent`: that agent's per-turn tool state (the MCP
+    // gateway's repeat and pagination guards, tools::AgentState::turn) starts over. The toolbox
+    // is shared across a hive, so only the named agent's state moves.
+    virtual void begin_turn(std::string_view /*agent*/) {}
 };
 
 struct ShellResult {

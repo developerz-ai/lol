@@ -303,9 +303,16 @@ public:
         co_return CallOutcome{std::move(r)};
     }
 
-    void begin_turn() override { ++turns_; }
+    void begin_turn(std::string_view agent) override {
+        std::scoped_lock lock(mu_);
+        ++turns_[std::string(agent)];
+    }
 
-    int turns() const { return turns_; }
+    int turns(std::string_view agent) const {
+        std::scoped_lock lock(mu_);
+        auto it = turns_.find(agent);
+        return it == turns_.end() ? 0 : it->second;
+    }
 
     int max_in_flight() const { return max_in_flight_; }
 
@@ -324,7 +331,7 @@ private:
     std::map<std::string, Entry, std::less<>> tools_;
     std::atomic<int> in_flight_{0};
     std::atomic<int> max_in_flight_{0};
-    std::atomic<int> turns_{0};
+    std::map<std::string, int, std::less<>> turns_; // per agent, as the app's toolbox keeps it
     mutable std::mutex mu_;
     std::vector<std::string> log_;
 };

@@ -757,39 +757,48 @@ TEST_CASE("loop: notices count against the step cap; spill names never collide",
     CHECK(paths.size() == 3); // a.b and a_b sanitise alike: the sequence number tells them apart
 }
 
-TEST_CASE("loop: each incoming message starts a tool turn, so per-turn guards reset",
-          "[agent][loop]") {
+TEST_CASE("loop: each incoming message starts its own agent's tool turn", "[agent][loop]") {
     Rig rig;
-    // Like the MCP gateway's repeat guard: the same call twice in one turn is refused.
-    std::set<std::pair<int, std::string>> seen;
-    rig.tools.add("mcp_search", [&](const auto& c, const auto&) {
-        const auto key = std::pair{rig.tools.turns(), boost::json::serialize(c.args)};
-        if (!seen.insert(key).second) {
+    // Like the MCP gateway's repeat guard, kept per agent: the same call twice in one turn of
+    // one agent is refused.
+    std::set<std::tuple<std::string, int, std::string>> seen;
+    std::mutex seen_mu;
+    rig.tools.add("mcp_search", [&](const auto& c, const auto& ctx) {
+        std::scoped_lock lock(seen_mu);
+        const auto agent = std::string(ctx.agent);
+        if (!seen.insert({agent, rig.tools.turns(agent), boost::json::serialize(c.args)}).second) {
             return lol::provider::ToolResult{c.id, "refused: repeated in this turn", true};
         }
         return ok(c, "3 hits");
     });
-    rig.provider.push(calls({call("s1", "mcp_search", {{"q", "retry"}})}));
-    rig.provider.push(say("first"));
-    rig.provider.push(calls({call("s2", "mcp_search", {{"q", "retry"}})}));
-    rig.provider.push(say("second"));
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        // Each turn: one search, then a reply naming the turn.
+        if (req.messages.back().role == lol::provider::Role::user) {
+            return calls({call("s", "mcp_search", {{"q", "retry"}})});
+        }
+        return say("searched");
+    });
     std::vector<Message> history;
     run_async([&](auto ex) {
         return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<void> {
-            Agent agent(ex2, r.spec(), r.services());
-            const auto first = co_await agent.run("search");
-            CHECK(first.text == "first");
-            const auto second = co_await agent.run("search again");
-            CHECK(second.text == "second");
-            h = agent.history();
+            Agent lead(ex2, r.spec("main"), r.services());
+            Agent worker(ex2, r.spec("worker:a"), r.services());
+            const auto a = co_await lead.run("search");
+            const auto b = co_await worker.run("search"); // the worker's turn is its own
+            const auto c = co_await lead.run("search again");
+            CHECK(a.text == "searched");
+            CHECK(b.text == "searched");
+            CHECK(c.text == "searched");
+            h = lead.history();
         }(ex, rig, history);
     });
-    CHECK(rig.tools.turns() == 2);
-    REQUIRE(history.size() >= 7);
-    auto second = results_of(history[6]);
-    REQUIRE(second.size() == 1);
-    CHECK_FALSE(second[0]->is_error);
-    CHECK(second[0]->content == "3 hits");
+    CHECK(rig.tools.turns("main") == 2);
+    CHECK(rig.tools.turns("worker:a") == 1);
+    for (const auto& m : history) {
+        for (const auto* r : results_of(m)) {
+            CHECK_FALSE(r->is_error); // main's second turn reset only main's guard
+        }
+    }
 }
 
 TEST_CASE("ownership: `./src/` and `src` are one claim", "[agent][loop]") {
