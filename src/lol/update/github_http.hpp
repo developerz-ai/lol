@@ -1,0 +1,43 @@
+#pragma once
+
+#include "lol/update/self_update.hpp"
+
+#include <cstddef>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace lol::net {
+struct ClientOptions;
+} // namespace lol::net
+
+namespace lol::update {
+
+inline constexpr std::string_view kGithubApiOrigin = "https://api.github.com";
+
+// update::Http over net::HttpsClient: each get() runs one request on a private io_context.
+// Requests to `api_origin` carry the GitHub API headers and, when set, `token` (GITHUB_TOKEN,
+// for the rate limit). Nothing else gets the token: release assets redirect to a CDN, and
+// net strips every credential-bearing header on a cross-origin redirect.
+class GithubHttp final : public Http {
+public:
+    GithubHttp(const net::ClientOptions& options,
+               std::optional<std::string> token,
+               std::string_view api_origin = kGithubApiOrigin);
+    GithubHttp(const GithubHttp&) = delete;
+    GithubHttp& operator=(const GithubHttp&) = delete;
+    GithubHttp(GithubHttp&&) = delete;
+    GithubHttp& operator=(GithubHttp&&) = delete;
+    ~GithubHttp() override;
+
+    [[nodiscard]] std::expected<std::string, Error> get(const std::string& url,
+                                                        std::size_t max_bytes) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace lol::update
