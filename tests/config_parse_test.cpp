@@ -9,6 +9,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <fstream>
+#include <iterator>
 
 using Catch::Matchers::ContainsSubstring;
 using Catch::Matchers::Equals;
@@ -223,6 +224,8 @@ TEST_CASE("config: save keeps provider order through a reload", "[config]") {
 TEST_CASE("config: save refuses a config that would not load back", "[config]") {
     const lol::test::TempDir home;
     const auto path = home.path() / "config.toml";
+    const std::string existing = "[mar]\nurl = \"https://m.example.com\"\nkey = \"$M\"\n";
+    std::ofstream{path} << existing;
     Config config;
     config.providers = {
         {.name = "work", .profile = "", .url = "https://w.example.com", .key = "$W"},
@@ -231,7 +234,12 @@ TEST_CASE("config: save refuses a config that would not load back", "[config]") 
     const auto saved = lol::config::save(path, config);
     REQUIRE_FALSE(saved.has_value());
     CHECK(saved.error().code == Code::invalid);
-    CHECK_FALSE(std::filesystem::exists(path));
+    // The old file is untouched, and no temp file is left beside it.
+    std::ifstream in{path};
+    const std::string after{std::istreambuf_iterator<char>{in}, {}};
+    CHECK(after == existing);
+    CHECK(std::distance(std::filesystem::directory_iterator{home.path()},
+                        std::filesystem::directory_iterator{}) == 1);
 }
 
 TEST_CASE("config: save into an unwritable place fails and leaves nothing", "[config]") {

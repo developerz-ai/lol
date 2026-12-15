@@ -2,11 +2,20 @@
 #include "lol/config/keys.hpp"
 
 #include "support/config_fakes.hpp"
+#include "support/temp_dir.hpp"
+#include <poll.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -90,25 +99,63 @@ TEST_CASE("keys: a failing command's error never shows the command", "[config][k
     CHECK_THAT(failed.error().fix, !ContainsSubstring("fake-credential-123"));
 }
 
-TEST_CASE("keys: a command that hangs times out and is killed", "[config][keys]") {
+namespace {
+
+// The pid a key command wrote to `file`.
+pid_t read_pid(const std::filesystem::path& file) {
+    std::ifstream in{file};
+    pid_t pid = 0;
+    in >> pid;
+    return pid;
+}
+
+// True once `pid` has exited, waiting at most 2 s on its pidfd; a survivor is killed so the test
+// leaves nothing behind either way.
+bool exits_soon(pid_t pid) {
+    const int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+    if (fd < 0) {
+        return errno == ESRCH; // already gone
+    }
+    pollfd exited{.fd = fd, .events = POLLIN, .revents = 0};
+    const bool gone = ::poll(&exited, 1, 2000) == 1;
+    if (!gone) {
+        ::kill(pid, SIGKILL);
+    }
+    ::close(fd);
+    return gone;
+}
+
+} // namespace
+
+TEST_CASE("keys: a command that hangs times out and its whole group is killed", "[config][keys]") {
+    const lol::test::TempDir dir;
+    const auto pid_file = (dir.path() / "helper.pid").string();
     const auto run = lol::config::shell_runner(std::chrono::milliseconds{300});
     const auto start = std::chrono::steady_clock::now();
-    // Keeps stdout open and never writes.
-    const auto hung = run("sleep 30");
+    // Keeps stdout open and never writes; a helper in the background keeps it open too.
+    const auto hung = run(std::format("sleep 30 & echo $! > '{}'; sleep 30", pid_file));
     REQUIRE_FALSE(hung.has_value());
     CHECK_THAT(hung.error().message, ContainsSubstring("did not finish"));
+    const auto helper = read_pid(pid_file);
+    REQUIRE(helper > 0);
+    CHECK(exits_soon(helper));
     // Closes stdout, then hangs.
     const auto silent = run("exec >/dev/null; sleep 30");
     REQUIRE_FALSE(silent.has_value());
     CHECK_THAT(silent.error().message, ContainsSubstring("did not finish"));
-    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{8});
 }
 
-TEST_CASE("keys: a background helper holding stdout does not block the key", "[config][keys]") {
+TEST_CASE("keys: a background helper neither blocks the key nor outlives it", "[config][keys]") {
+    const lol::test::TempDir dir;
+    const auto pid_file = (dir.path() / "helper.pid").string();
     const auto run = lol::config::shell_runner(std::chrono::seconds{10});
     const auto start = std::chrono::steady_clock::now();
-    CHECK(run("sleep 30 & echo k-2").value() == "k-2\n");
+    CHECK(run(std::format("sleep 30 & echo $! > '{}'; echo k-2", pid_file)).value() == "k-2\n");
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
+    const auto helper = read_pid(pid_file);
+    REQUIRE(helper > 0);
+    CHECK(exits_soon(helper));
 }
 
 TEST_CASE("keys: a failed command is retried by the next resolve", "[config][keys]") {

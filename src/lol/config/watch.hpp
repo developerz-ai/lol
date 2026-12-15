@@ -15,8 +15,9 @@ namespace lol::config {
 // Watches files (config.toml, .mcp.json, ~/.lol/mcp.json) for edits, debounced: a burst of writes
 // (an editor's save, `lol init`) is reported once. Linux inotify on the parent directory, so
 // atomic saves (write temp + rename) and files created later are seen; a symlinked file is also
-// watched at its target and reported under the path given. A watched directory that is deleted
-// or moved away is re-armed by path when it comes back. Owns the inotify fd.
+// watched at its target (followed when re-pointed) and reported under the path given. A watched
+// directory that is deleted or moved away is re-armed by path when it comes back, and its nearest
+// ancestor is watched meanwhile, so fd() wakes an event loop then. Owns the inotify fd.
 class FileWatcher {
 public:
     [[nodiscard]] static std::expected<FileWatcher, Error>
@@ -57,8 +58,14 @@ private:
     // Reads pending events (a bounded number of reads); adds watched files that changed.
     [[nodiscard]] std::expected<void, Error> drain(Changed& changed);
 
-    // Re-arms directories that went away, once they exist again; reports their files.
+    // Re-arms directories that went away, once they exist again; reports their files. While one
+    // is missing, its nearest existing ancestor is watched so fd() wakes when it comes back.
     void rearm(Changed& changed);
+    void watch_ancestor(const std::filesystem::path& dir);
+
+    // Moves a symlink's target watch when the link changed.
+    void refresh_links(const Changed& changed);
+    void unwatch(const std::filesystem::path& file, const std::filesystem::path& report_as);
 
     // Polls the fd; true when readable.
     [[nodiscard]] std::expected<bool, Error> readable(std::chrono::milliseconds timeout) const;
@@ -69,6 +76,8 @@ private:
     std::chrono::milliseconds debounce_;
     std::map<int, Dir> dirs_; // watch descriptor → directory and the names watched in it
     std::vector<Dir> lost_;   // directories deleted or moved away, waiting to come back
+    std::set<int> ancestors_; // watches that only wake fd() while a directory is lost
+    std::map<std::filesystem::path, std::filesystem::path> links_; // symlink → watched target
 };
 
 } // namespace lol::config

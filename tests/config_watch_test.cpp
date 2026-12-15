@@ -1,6 +1,7 @@
 #include "lol/config/watch.hpp"
 
 #include "support/temp_dir.hpp"
+#include <poll.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -72,18 +73,20 @@ TEST_CASE("watch: writes during the debounce are folded into one report",
     const lol::test::TempDir dir;
     const auto config = dir.path() / "config.toml";
     write(config, "[a]\n");
-    auto watcher = FileWatcher::create(100ms);
+    // The debounce (1 s) is 100x the gap between writes, so a writer descheduled for a while
+    // still lands inside one burst.
+    auto watcher = FileWatcher::create(1000ms);
     REQUIRE(watcher.has_value());
     REQUIRE(watcher->add(config).has_value());
 
-    // Keeps writing while wait() runs, each write well inside the debounce period.
+    // Keeps writing while wait() runs.
     std::jthread writer{[&] {
         for (int i = 0; i < 5; ++i) {
             write(config, std::format("[w{}]\n", i));
-            std::this_thread::sleep_for(20ms);
+            std::this_thread::sleep_for(10ms);
         }
     }};
-    const auto changed = watcher->wait(1000ms);
+    const auto changed = watcher->wait(2000ms);
     writer.join();
     REQUIRE(changed.has_value());
     CHECK(*changed == std::vector<std::filesystem::path>{config});
@@ -108,6 +111,62 @@ TEST_CASE("watch: a symlinked file fires when its target is edited", "[config][w
     const auto changed = watcher->wait(500ms);
     REQUIRE(changed.has_value());
     CHECK(*changed == std::vector<std::filesystem::path>{link});
+}
+
+TEST_CASE("watch: a re-pointed symlink is followed to its new target", "[config][watch]") {
+    const lol::test::TempDir dir;
+    std::filesystem::create_directories(dir.path() / "a");
+    std::filesystem::create_directories(dir.path() / "b");
+    const auto old_target = dir.path() / "a" / "config.toml";
+    const auto new_target = dir.path() / "b" / "config.toml";
+    const auto link = dir.path() / "config.toml";
+    write(old_target, "[a]\n");
+    write(new_target, "[b]\n");
+    std::filesystem::create_symlink(old_target, link);
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(link).has_value());
+
+    // Re-point atomically, as `ln -sfn` through a temp link would.
+    std::filesystem::create_symlink(new_target, dir.path() / "config.toml.new");
+    std::filesystem::rename(dir.path() / "config.toml.new", link);
+    const auto repointed = watcher->wait(500ms);
+    REQUIRE(repointed.has_value());
+    CHECK(*repointed == std::vector<std::filesystem::path>{link});
+
+    write(new_target, "[c]\n");
+    const auto edited = watcher->wait(500ms);
+    REQUIRE(edited.has_value());
+    CHECK(*edited == std::vector<std::filesystem::path>{link});
+
+    write(old_target, "[d]\n"); // no longer the config
+    const auto unrelated = watcher->wait(100ms);
+    REQUIRE(unrelated.has_value());
+    CHECK(unrelated->empty());
+}
+
+TEST_CASE("watch: fd() wakes when a removed directory comes back", "[config][watch]") {
+    const lol::test::TempDir dir;
+    const auto lol_dir = dir.path() / "lol";
+    std::filesystem::create_directories(lol_dir);
+    const auto config = lol_dir / "config.toml";
+    auto watcher = FileWatcher::create(20ms);
+    REQUIRE(watcher.has_value());
+    REQUIRE(watcher->add(config).has_value());
+
+    std::filesystem::remove_all(lol_dir);
+    const auto removed = watcher->wait(500ms);
+    REQUIRE(removed.has_value());
+    CHECK(*removed == std::vector<std::filesystem::path>{config});
+
+    // An event loop only polls fd(): recreating the directory must make it readable.
+    std::filesystem::create_directories(lol_dir);
+    pollfd ready{.fd = watcher->fd(), .events = POLLIN, .revents = 0};
+    REQUIRE(::poll(&ready, 1, 500) == 1);
+    write(config, "[b]\n");
+    const auto back = watcher->wait(500ms);
+    REQUIRE(back.has_value());
+    CHECK(*back == std::vector<std::filesystem::path>{config});
 }
 
 TEST_CASE("watch: a directory moved away and recreated is watched again", "[config][watch]") {

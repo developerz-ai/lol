@@ -299,32 +299,51 @@ std::string ScrubStream::drain(bool final) {
     std::string out;
     while (true) {
         if (mode_ == Mode::pem_body) {
-            // Drop the key body; keep only what could be the start of its END line.
+            // Drop the key body; keep only what could be its END line (bounded, so a body that
+            // never closes is never retained).
             const auto end_marker = pending_.find(kPemEnd);
-            const auto close = end_marker == std::string::npos
-                                   ? std::string::npos
-                                   : pending_.find(kPemDashes, end_marker + kPemEnd.size());
-            if (close == std::string::npos) {
-                if (final) {
-                    pending_.clear();
-                } else if (end_marker != std::string::npos) {
-                    pending_.erase(0, end_marker);
-                } else if (pending_.size() >= kPemEnd.size()) {
-                    pending_.erase(0, pending_.size() - (kPemEnd.size() - 1));
-                }
+            if (end_marker == std::string::npos) {
+                const auto keep = final ? 0 : std::min(pending_.size(), kPemEnd.size() - 1);
+                pending_.erase(0, pending_.size() - keep);
                 return out;
             }
-            pending_.erase(0, close + kPemDashes.size());
-            before_ = '-';
-            mode_ = Mode::text;
+            const auto close = pending_.find(kPemDashes, end_marker + kPemEnd.size());
+            if (close != std::string::npos && close - end_marker <= kMaxPemHeader) {
+                pending_.erase(0, close + kPemDashes.size());
+                before_ = '-';
+                mode_ = Mode::text;
+                continue;
+            }
+            if (close == std::string::npos && pending_.size() - end_marker <= kMaxPemHeader &&
+                !final) {
+                pending_.erase(0, end_marker); // the footer may still be arriving
+                return out;
+            }
+            pending_.erase(0, end_marker + kPemEnd.size()); // not a footer: keep looking
             continue;
         }
         if (mode_ == Mode::key_tail) {
-            // The rest of a key shape that outgrew the hold: drop it, not a byte is shown.
-            const auto it = std::ranges::find_if_not(pending_, is_tail);
-            pending_.erase(pending_.begin(), it);
-            if (pending_.empty()) {
-                return out;
+            // The rest of a key shape that outgrew the hold: drop it, not a byte is shown. Stop at
+            // dashes that may open a PEM header, so that header is still recognised.
+            std::size_t at = 0;
+            while (at < pending_.size() && is_tail(pending_[at])) {
+                if (pending_[at] == '-') {
+                    const auto dashes = std::string_view{pending_}.substr(at, kPemDashes.size());
+                    if (dashes == kPemDashes) {
+                        break;
+                    }
+                    if (at + dashes.size() == pending_.size() &&
+                        dashes.find_first_not_of('-') == std::string_view::npos && !final) {
+                        break; // maybe the start of "-----": wait for more
+                    }
+                }
+                ++at;
+            }
+            pending_.erase(0, at);
+            const bool partial_dashes = pending_.size() < kPemDashes.size() &&
+                                        pending_.find_first_not_of('-') == std::string::npos;
+            if (pending_.empty() || (partial_dashes && !final)) {
+                return out; // still in the tail, or waiting to see whether "-----" follows
             }
             mode_ = Mode::text;
             continue;
@@ -355,16 +374,17 @@ std::string ScrubStream::drain(bool final) {
                 break;
             }
         }
-        if (pending_.size() - cut > kMaxHold) {
-            // An unfinished key shape too long to hold: redact what is here, drop its rest.
+        if (pending_.size() - cut > std::max(kMaxHold, hold)) {
             const bool open_tail =
                 found.open && !found.spans.empty() && found.spans.back().end == pending_.size();
-            cut = pending_.size();
-            emit(cut, out);
             if (open_tail) {
+                // An unfinished key shape too long to hold: redact what is here, drop its rest.
+                emit(pending_.size(), out);
                 mode_ = Mode::key_tail;
+                return out;
             }
-            return out;
+            // Never emit the last `hold` bytes: they may begin a configured key.
+            cut = pending_.size() - hold;
         }
         emit(cut, out);
         return out;

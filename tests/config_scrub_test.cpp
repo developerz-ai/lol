@@ -168,6 +168,48 @@ TEST_CASE("scrub: a stream drops a long PEM body without holding it", "[config][
     CHECK(out == "a " + r() + "\nb");
 }
 
+TEST_CASE("scrub: a stream never emits part of a long configured key", "[config][scrub]") {
+    std::string key(std::size_t{70} * 1024, 'k');
+    key += "-end";
+    const std::vector<std::string> secrets{key};
+    const Scrubber scrubber{secrets};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("x " + key.substr(0, std::size_t{66} * 1024));
+    out += stream.push(key.substr(std::size_t{66} * 1024) + " y");
+    out += stream.finish();
+    CHECK(out == "x " + r() + " y");
+}
+
+TEST_CASE("scrub: a PEM header right after an overlong key tail is still caught",
+          "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("sk-" + std::string(std::size_t{70} * 1024, 'a') + "1");
+    out += stream.push("--");
+    out += stream.push("---BEGIN RSA PRIVATE"
+                       " KEY-----\nSECRETBODY\n");
+    out += stream.push("-----END RSA PRIVATE"
+                       " KEY-----\nz");
+    out += stream.finish();
+    CHECK(out.find("SECRETBODY") == std::string::npos);
+    CHECK(out.ends_with("\nz"));
+}
+
+TEST_CASE("scrub: a never-closing PEM footer is not retained", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{}};
+    ScrubStream stream{scrubber};
+    std::string out = stream.push("-----BEGIN RSA PRIVATE"
+                                  " KEY-----\nQQ\n-----END ");
+    const std::string junk(1024, 'Q');
+    for (int i = 0; i < 2048; ++i) { // 2 MiB that never closes the footer
+        out += stream.push(junk);
+    }
+    out += stream.push("\n-----END RSA PRIVATE"
+                       " KEY-----\nafter");
+    out += stream.finish();
+    CHECK(out == r() + "\nafter");
+}
+
 TEST_CASE("scrub: a stream keeps word boundaries across chunks", "[config][scrub]") {
     const Scrubber scrubber{std::vector<std::string>{}};
     ScrubStream stream{scrubber};

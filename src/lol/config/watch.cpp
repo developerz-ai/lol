@@ -57,6 +57,8 @@ FileWatcher& FileWatcher::operator=(FileWatcher&& other) noexcept {
         debounce_ = other.debounce_;
         dirs_ = std::move(other.dirs_);
         lost_ = std::move(other.lost_);
+        ancestors_ = std::move(other.ancestors_);
+        links_ = std::move(other.links_);
     }
     return *this;
 }
@@ -90,10 +92,63 @@ std::expected<void, Error> FileWatcher::add(const fs::path& file) {
     if (fs::is_symlink(absolute, ec)) {
         const auto target = fs::canonical(absolute, ec);
         if (!ec) {
+            links_[absolute] = target;
             return watch(target.parent_path(), target.filename().string(), absolute);
         }
     }
     return {};
+}
+
+void FileWatcher::unwatch(const fs::path& file, const fs::path& report_as) {
+    for (auto it = dirs_.begin(); it != dirs_.end(); ++it) {
+        auto& [wd, dir] = *it;
+        const auto name = dir.names.find(file.filename().string());
+        if (dir.path != file.parent_path() || name == dir.names.end()) {
+            continue;
+        }
+        name->second.erase(report_as);
+        if (name->second.empty()) {
+            dir.names.erase(name);
+        }
+        if (dir.names.empty()) {
+            ::inotify_rm_watch(fd_, wd);
+            dirs_.erase(it);
+        }
+        return;
+    }
+}
+
+void FileWatcher::refresh_links(const Changed& changed) {
+    for (auto& [link, target] : links_) {
+        if (!changed.contains(link)) {
+            continue;
+        }
+        // The link was replaced or re-pointed: follow it to its new target.
+        std::error_code ec;
+        const auto now = fs::canonical(link, ec);
+        if (ec || now == target) {
+            continue;
+        }
+        unwatch(target, link);
+        // A target dir that cannot be watched is retried at the link's next change (its own
+        // directory watch still reports that).
+        target = watch(now.parent_path(), now.filename().string(), link) ? now : fs::path{};
+    }
+}
+
+void FileWatcher::watch_ancestor(const fs::path& dir) {
+    std::error_code ec;
+    auto at = dir.parent_path();
+    while (!at.empty() && !fs::is_directory(at, ec) && at.has_parent_path() &&
+           at.parent_path() != at) {
+        at = at.parent_path();
+    }
+    // IN_MASK_ADD: the ancestor may be a watched directory too; keep its events.
+    const int wd =
+        ::inotify_add_watch(fd_, at.c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR | IN_MASK_ADD);
+    if (wd >= 0 && !dirs_.contains(wd)) {
+        ancestors_.insert(wd);
+    }
 }
 
 void FileWatcher::report_all(const Dir& dir, Changed& changed) {
@@ -106,9 +161,11 @@ void FileWatcher::rearm(Changed& changed) {
     std::erase_if(lost_, [&](Dir& dir) {
         const int wd = ::inotify_add_watch(fd_, dir.path.c_str(), kDirEvents);
         if (wd < 0) {
-            return false; // not back yet
+            watch_ancestor(dir.path); // wake fd() when it, or a parent on the way, comes back
+            return false;
         }
         report_all(dir, changed); // its files may have changed while it was away
+        ancestors_.erase(wd);
         auto& entry = dirs_[wd];
         entry.path = dir.path;
         for (auto& [name, paths] : dir.names) {
@@ -116,6 +173,14 @@ void FileWatcher::rearm(Changed& changed) {
         }
         return true;
     });
+    if (lost_.empty()) {
+        for (const int wd : ancestors_) {
+            if (!dirs_.contains(wd)) {
+                ::inotify_rm_watch(fd_, wd);
+            }
+        }
+        ancestors_.clear();
+    }
 }
 
 std::expected<bool, Error> FileWatcher::readable(std::chrono::milliseconds timeout) const {
@@ -172,6 +237,7 @@ std::expected<void, Error> FileWatcher::drain(Changed& changed) {
                 if ((event.mask & IN_IGNORED) == 0) {
                     ::inotify_rm_watch(fd_, event.wd);
                 }
+                watch_ancestor(dir->second.path);
                 lost_.push_back(std::move(dir->second));
                 dirs_.erase(dir);
                 continue;
@@ -202,6 +268,7 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
                 return std::unexpected(std::move(read.error()));
             }
             rearm(changed);
+            refresh_links(changed);
         }
         if (changed.empty() && std::chrono::steady_clock::now() >= deadline) {
             return std::vector<fs::path>{};
@@ -222,6 +289,7 @@ std::expected<std::vector<fs::path>, Error> FileWatcher::wait(std::chrono::milli
             return std::unexpected(std::move(read.error()));
         }
         rearm(changed);
+        refresh_links(changed);
     }
     return std::vector<fs::path>{changed.begin(), changed.end()};
 }

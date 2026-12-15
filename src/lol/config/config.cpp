@@ -493,6 +493,12 @@ std::expected<void, Error> save(const fs::path& file, const Config& config) {
     // What is written must load back as exactly this config (a provider named like a profile, or
     // a bad name, would not): check before replacing the file.
     const auto text = serialize(config);
+    if (text.size() > kMaxConfigBytes) {
+        return std::unexpected(Error{.code = Code::invalid,
+                                     .message = "not saved: the config would be larger than 1 MiB, "
+                                                "which load refuses",
+                                     .fix = {}});
+    }
     auto reloaded = parse(text, file.string());
     if (!reloaded) {
         return std::unexpected(Error{

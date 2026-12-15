@@ -43,10 +43,19 @@ public:
         }
     }
 
-    // Reaps an exited child without blocking; the raw wait status, or nullopt if it still runs.
-    std::optional<int> try_reap() {
+    // Reaps an exited child without blocking: the raw wait status, nullopt while it still runs,
+    // or the errno (ECHILD when SIGCHLD is ignored and the kernel reaped it: its status is lost).
+    std::expected<std::optional<int>, int> try_reap() {
         int status = 0;
-        const pid_t done = ::waitpid(pid_, &status, WNOHANG);
+        pid_t done = 0;
+        do {
+            done = ::waitpid(pid_, &status, WNOHANG);
+        } while (done < 0 && errno == EINTR);
+        if (done < 0) {
+            const int err = errno;
+            pid_ = -1;
+            return std::unexpected(err);
+        }
         if (done != pid_) {
             return std::nullopt;
         }
@@ -124,12 +133,23 @@ std::expected<std::string, Error> run_shell(std::string_view command,
     Fd write_end{pipe_fds.at(1)};
 
     FileActions actions;
-    ::posix_spawn_file_actions_addopen(actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    ::posix_spawn_file_actions_adddup2(actions.get(), write_end.get(), STDOUT_FILENO);
-    ::posix_spawn_file_actions_addopen(actions.get(), STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     SpawnAttr attr;
-    ::posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
-    ::posix_spawnattr_setpgroup(attr.get(), 0); // its own group, killed as one
+    // Every redirect must be in place before the shell starts: a missing one could send the key
+    // to lol's own stdout.
+    for (const int err : {
+             ::posix_spawn_file_actions_addopen(
+                 actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0),
+             ::posix_spawn_file_actions_adddup2(actions.get(), write_end.get(), STDOUT_FILENO),
+             ::posix_spawn_file_actions_addopen(
+                 actions.get(), STDERR_FILENO, "/dev/null", O_WRONLY, 0),
+             ::posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP),
+             ::posix_spawnattr_setpgroup(attr.get(), 0), // its own group, killed as one
+         }) {
+        if (err != 0) {
+            return std::unexpected(
+                command_error(std::format("could not start: {}", errno_text(err))));
+        }
+    }
 
     std::string script{command};
     std::array<char*, 4> argv{
@@ -153,10 +173,17 @@ std::expected<std::string, Error> run_shell(std::string_view command,
             command_error(std::format("could not be watched: {}", errno_text(errno))));
     }
 
+    const auto timed_out = [&] {
+        return std::unexpected(
+            command_error(std::format("did not finish within {} ms", timeout.count())));
+    };
     std::string output;
     std::array<char, 4096> buffer{};
     std::optional<int> status;
     while (!status) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return timed_out();
+        }
         std::array<pollfd, 2> fds{pollfd{.fd = read_end.get(), .events = POLLIN, .revents = 0},
                                   pollfd{.fd = exited.get(), .events = POLLIN, .revents = 0}};
         const int ready = ::poll(fds.data(), fds.size(), millis_left(deadline));
@@ -168,9 +195,7 @@ std::expected<std::string, Error> run_shell(std::string_view command,
                 command_error(std::format("could not be watched: {}", errno_text(errno))));
         }
         if (ready == 0) {
-            return std::unexpected(command_error(
-                std::format("did not finish within {} s",
-                            std::chrono::duration_cast<std::chrono::seconds>(timeout).count())));
+            return timed_out();
         }
         if (read_end && fds.at(0).revents != 0) {
             const auto n = ::read(read_end.get(), buffer.data(), buffer.size());
@@ -188,7 +213,12 @@ std::expected<std::string, Error> run_shell(std::string_view command,
             }
         }
         if (fds.at(1).revents != 0) {
-            status = child.try_reap();
+            auto reaped = child.try_reap();
+            if (!reaped) {
+                return std::unexpected(command_error(
+                    std::format("exit status was lost: {}", errno_text(reaped.error()))));
+            }
+            status = *reaped;
         }
     }
     // The shell exited; output a helper still writes is not part of the key.
