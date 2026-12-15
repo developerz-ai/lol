@@ -1,3 +1,4 @@
+#include "lol/ui/format.hpp"
 #include "lol/ui/panel.hpp"
 #include "lol/ui/text.hpp"
 
@@ -5,7 +6,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <format>
+#include <random>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -131,27 +134,80 @@ TEST_CASE("ui panel: tool text cannot move the cursor; tabs count as drawn", "[u
     CHECK(queued_rows(V{"a\tb"}, 80, Style{}) == V{" ⧗ queued  a    b"});
 }
 
-TEST_CASE("ui panel: the agent table drops token columns before it truncates", "[ui]") {
-    std::vector<AgentRow> rows(1);
-    rows[0].name = "an-agent-name!";
-    rows[0].model = "provider/a-long-model-id";
-    rows[0].cost_usd = 1.2;
-    for (const std::size_t w : {100UZ, 60UZ, 40UZ, 1UZ}) {
+TEST_CASE("ui panel: the agent table never throws and never overflows, at any width", "[ui]") {
+    // Seeded: a failure replays. Names mix ASCII, accents, CJK (2 columns) and emoji.
+    std::mt19937 rng{20261215};
+    const std::array<std::string_view, 7> parts{"a", "-", "Z", "é", "界", "🙂", "agent"};
+    const auto random_text = [&](std::size_t max_parts) {
+        std::string out;
+        const auto n = std::uniform_int_distribution<std::size_t>{0, max_parts}(rng);
+        for (std::size_t i = 0; i < n; ++i) {
+            out += parts.at(std::uniform_int_distribution<std::size_t>{0, parts.size() - 1}(rng));
+        }
+        return out;
+    };
+    std::uniform_int_distribution<std::uint64_t> tokens{0, 5'000'000'000};
+    for (std::size_t w = 0; w <= 200; ++w) {
+        std::vector<AgentRow> rows(1 + (w % 3));
+        for (auto& r : rows) {
+            r.name = random_text(8);
+            r.model = random_text(12);
+            r.tokens_in = tokens(rng);
+            r.tokens_out = tokens(rng);
+            r.tokens_cached = tokens(rng);
+            if (w % 2 == 0) {
+                r.cost_usd = std::uniform_real_distribution<double>{0, 99}(rng);
+            }
+        }
         INFO("width " << w);
-        for (const auto& l : agent_table(rows, w, Style{.color = true})) {
+        std::vector<std::string> lines;
+        REQUIRE_NOTHROW(lines = agent_table(rows, w, Style{.color = w % 4 == 0}));
+        for (const auto& l : lines) {
             CHECK(text::width(l) <= w);
         }
+        REQUIRE_NOTHROW(lines = panel(rows, kNow, w, Style{}));
+        for (const auto& l : lines) {
+            CHECK(text::width(l) <= w);
+        }
+        if (w >= 16) { // every cell but the model fits whole on a continuation row from here
+            const auto all = test::joined(agent_table(rows, w, Style{}));
+            for (const auto& r : rows) {
+                CHECK(all.find(show::tokens(r.tokens_cached)) != std::string::npos);
+                if (r.cost_usd) {
+                    CHECK(all.find(show::money(*r.cost_usd)) != std::string::npos);
+                }
+            }
+        }
     }
+}
+
+TEST_CASE("ui panel: columns that do not fit move to labelled continuation rows", "[ui]") {
+    std::vector<AgentRow> rows(2);
+    rows[0] = {.name = "an-agent-name!",
+               .elapsed = 27min,
+               .model = "provider/a-long-model-id",
+               .tokens_in = 200'000,
+               .tokens_out = 39'000,
+               .tokens_cached = 150'000,
+               .cost_usd = 1.2};
+    rows[1] = {.name = "ci",
+               .state = AgentState::done,
+               .elapsed = 3min,
+               .model = "glm",
+               .tokens_in = 1'200,
+               .tokens_out = 300};
     const auto at60 = agent_table(rows, 60, Style{});
-    CHECK(at60[0].find("cost") != std::string::npos);
-    CHECK(at60[1].find("$1.20") != std::string::npos);
-    // 18 columns before the numbers: cost (8) and time (7) do not both fit in 30.
-    rows[0].name = "an-agent";
-    rows[0].model = "glm";
-    const auto at30 = agent_table(rows, 30, Style{});
-    CHECK(at30[0].ends_with(" time")); // cost went too; time stays whole
-    CHECK(at30[0].find("cost") == std::string::npos);
-    CHECK(text::width(at30[0]) <= 30);
+    const auto all60 = test::joined(at60);
+    CHECK(all60.find("cached 150k") != std::string::npos);
+    CHECK(all60.find("cost $1.20") != std::string::npos);
+    for (const auto& l : agent_table(rows, 1, Style{.color = true})) {
+        CHECK(text::width(l) <= 1);
+    }
+    std::string golden;
+    for (const std::size_t w : {120UZ, 60UZ, 30UZ}) {
+        golden += std::format("width {}\n{}", w, test::joined(agent_table(rows, w, Style{})));
+    }
+    test::check_golden("agent_table", golden);
 }
 
 TEST_CASE("ui panel: an expanded tool output keeps its blank lines", "[ui]") {
