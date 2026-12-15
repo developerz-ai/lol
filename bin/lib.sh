@@ -3,7 +3,7 @@
 # Exit-code contract: 75 = a precondition is missing (refused to grade), 1 = red.
 
 export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
-lol_script=${0##*/}
+lol_script=bin/${0##*/}
 
 # need <tool>...: exit 75 naming every missing tool.
 need() {
@@ -68,7 +68,7 @@ need_cxx() {
 # failure, the error lines of the log. In GitHub Actions the output streams in a folded group, so
 # `gh run view --log-failed` keeps it. A failure exits 1; a step that exits 75 (a precondition is
 # missing) passes 75 through. `finish` prints the one-line summary.
-lol_logs=${LOL_LOGS:-$PWD/tmp/lol/${lol_script}}
+lol_logs=${LOL_LOGS:-$PWD/tmp/lol/${lol_script#bin/}}
 lol_steps=()
 lol_start=$SECONDS
 lol_step_n=0
