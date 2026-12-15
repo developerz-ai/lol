@@ -26,7 +26,10 @@ print("Requires-Python:", spec)
 if not spec:
     sys.exit("FAIL: no Requires-Python in the built metadata")
 allowed = SpecifierSet(spec)
-py2 = [v for v in ("2.6", "2.7", "2.7.18") if allowed.contains(v)]
+# Every Python 2 release, not a sample: a spec like ">=2.7.1,!=2.7.18" must not slip through.
+releases = [f"2.{minor}" for minor in range(8)] + [
+    f"2.{minor}.{patch}" for minor in range(8) for patch in range(19)]
+py2 = [v for v in releases if allowed.contains(v)]
 if py2:
     sys.exit(f"FAIL: Requires-Python admits Python {', '.join(py2)}")
 if not allowed.contains("3.10"):

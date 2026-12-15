@@ -75,16 +75,17 @@ def giveup():
 
 
 def non_blocking():
-    # Before each retried failure the coroutine starts a marker task that sets an Event after a
-    # short asyncio.sleep, much shorter than the backoff interval. The next try then records
-    # whether the marker fired. It fires only if the event loop kept running timers while the
-    # backoff waited: a blocking wait (time.sleep, even followed by a yield) resumes the retry
-    # before the freshly started marker's timer is due. Timers fire in deadline order, so a
-    # descheduled process cannot flip the verdict; no wall-clock sampling is involved.
+    # Before each retried failure the coroutine starts a marker task that needs several turns of
+    # the event loop (bare yields, no timer) before it sets an Event. The next try records
+    # whether it was set. A non-blocking backoff wait lets the loop spin, so the marker always
+    # finishes first; a blocking wait (time.sleep, even followed by a yield or two) resumes the
+    # retry before the marker had its turns. No timers and no wall clock: descheduling the
+    # process cannot change the order of ready callbacks.
     markers, seen, calls = [], [], []
 
     async def mark(event):
-        await asyncio.sleep(0.02)
+        for _ in range(8):
+            await asyncio.sleep(0)  # one loop turn each, no timer
         event.set()
 
     @backoff.on_exception(backoff.constant, ValueError, max_tries=3, jitter=None, interval=0.3)

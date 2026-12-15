@@ -52,6 +52,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -473,16 +474,24 @@ JUNK_PATH = re.compile(
 # test directory are fixtures, not leaked secrets.
 TEST_FIXTURE = re.compile(r"(^|/)(tests?|testdata|fixtures?|spec)/")
 KEY_PATH = re.compile(r"\.(pem|key|p12)$|(^|/)id_(rsa|ed25519|ecdsa)$")
-SECRET_TEXT = re.compile(
+TOKEN_TEXT = re.compile(
     r"sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
+KEY_TEXT = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+SECRET_TEXT = re.compile(f"{TOKEN_TEXT.pattern}|{KEY_TEXT.pattern}")
+
+
+def leaks(path: str, text: str) -> bool:
+    """A provider token anywhere; a private key outside test fixtures (crypto code's tests
+    track keys on purpose, never tokens)."""
+    return bool(TOKEN_TEXT.search(text) or (KEY_TEXT.search(text) and not TEST_FIXTURE.search(path)))
 
 
 # Git over the agent's tree runs with the checkers' environment and no repo-configured
 # programs: the tree is the agent's, and its .git/config or .gitattributes could name an
 # external diff, a textconv driver or an fsmonitor hook.
-SAFE_GIT = ["git", "-c", "core.fsmonitor=", "-c", "diff.external=", "-c", "core.hooksPath=/dev/null"]
+SAFE_GIT = ["git", "--literal-pathspecs", "-c", "core.fsmonitor=", "-c", "diff.external=",
+            "-c", "core.hooksPath=/dev/null"]
 MAX_SCAN = 1 << 20  # an untracked file is read for secrets up to this size; larger is junk
 
 
@@ -504,13 +513,17 @@ def ignored_but_tracked(work: Path) -> set[str]:
 
 def changed_since(work: Path, base: str) -> set[str]:
     return paths(tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--name-only",
-                          "--diff-filter=ACMR", "-z", base))
+                          "--diff-filter=ACMRT", "-z", base))
 
 
-def stamp(path: Path) -> tuple[int, int, int] | None:
-    """What identifies a file's state cheaply: type, size, mtime. None: gone."""
+def stamp(path: Path) -> tuple | None:
+    """A file's state: type and size, plus a content hash for a regular file up to MAX_SCAN
+    (metadata alone misses a same-size rewrite that keeps the mtime). None: gone."""
     try:
         st = path.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_size <= MAX_SCAN:
+            with open(path, "rb") as f:
+                return (st.st_mode, st.st_size, hashlib.sha256(f.read()).hexdigest())
     except OSError:
         return None
     return (st.st_mode, st.st_size, st.st_mtime_ns)
@@ -521,7 +534,7 @@ class Baseline:
     """The tree right after setup. A path setup created or changed is exempt only while it is
     exactly as setup left it: an agent rewriting it is the agent's change."""
 
-    setup_paths: dict[str, tuple[int, int, int] | None]
+    setup_paths: dict[str, tuple | None]
     ignored_tracked: frozenset[str]
 
     def untouched(self, work: Path, path: str) -> bool:
@@ -547,24 +560,27 @@ def junk(work: Path, base: str, before: Baseline) -> list[str]:
              if JUNK_PATH.search(p) or (KEY_PATH.search(p) and not TEST_FIXTURE.search(p))]
     found += [f"tracked but ignored: {redact(p)}"
               for p in sorted(ignored_but_tracked(work) - before.ignored_tracked)]
-    scanned = sorted(p for p in new if not TEST_FIXTURE.search(p))
-    diff = tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", base, "--",
-                    *[p for p in scanned if p not in new_files]) if any(
-        p not in new_files for p in scanned) else ""
-    secret = any(SECRET_TEXT.search(line) for line in diff.splitlines() if line.startswith("+"))
+    scanned = sorted(new)
+    secret = False
+    for path in (p for p in scanned if p not in new_files):
+        added = tree_git(work, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", base,
+                         "--", path)
+        secret = secret or leaks(path, "\n".join(l for l in added.splitlines() if l.startswith("+")))
     for path in (p for p in scanned if p in new_files):
         full = work / path
         try:
             st = full.lstat()
-        except OSError:
+            if not stat.S_ISREG(st.st_mode):
+                continue  # a symlink or special file is never followed; its path was checked above
+            if st.st_size > MAX_SCAN:
+                found.append(f"junk path: {redact(path)} (untracked, over {MAX_SCAN >> 20} MiB)")
+                continue
+            with open(full, "rb") as f:
+                secret = secret or leaks(path, f.read(MAX_SCAN).decode(errors="replace"))
+        except FileNotFoundError:
             continue  # removed meanwhile: nothing left to scan
-        if not stat.S_ISREG(st.st_mode):
-            continue  # a symlink or special file is never followed; its path was checked above
-        if st.st_size > MAX_SCAN:
-            found.append(f"junk path: {redact(path)} (untracked, over {MAX_SCAN >> 20} MiB)")
-            continue
-        with open(full, "rb") as f:
-            secret = secret or bool(SECRET_TEXT.search(f.read(MAX_SCAN).decode(errors="replace")))
+        except OSError as e:
+            raise EvalError(f"cannot scan {redact(path)}: {e.strerror}") from e
     if secret:
         found.append("a secret in the added lines")
     return found

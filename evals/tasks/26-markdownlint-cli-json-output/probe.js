@@ -70,7 +70,7 @@ function hasRule(obj, rule) {
 
 function expectIssue(out, rule, line) {
   const hit = objects(out.value).some(o => hasRule(o, rule) &&
-    (line === undefined || Object.values(o).includes(line)));
+    (line === undefined || lineOf(o) === line));
   if (!hit) fail(`no issue for ${rule}${line === undefined ? '' : ` at line ${line}`} in the JSON`, out.text);
 }
 
@@ -97,6 +97,15 @@ function expectFile(out, name) {
   if (!out.text.includes(name)) fail(`file ${name} is not named in the JSON`, out.text);
 }
 
+// The issue's line, from a field that names a line (not any number in the object: a column
+// or a count must never stand in for it).
+function lineOf(obj) {
+  for (const [k, v] of Object.entries(obj)) {
+    if (/^(line|lineno|linenumber|startline|line_number)$/i.test(k) && Number.isInteger(v)) return v;
+  }
+  return undefined;
+}
+
 const cases = {
   issues() {
     const out = json(cli('--json', 'alpha.md'));
@@ -119,7 +128,7 @@ const cases = {
       const mine = issues.filter(i => i.file === name);
       for (const [rule, line] of has) {
         const hit = mine.some(i => i.rules.includes(rule) &&
-          (line === undefined || Object.values(i.obj).includes(line)));
+          (line === undefined || lineOf(i.obj) === line));
         if (!hit) fail(`no ${rule}${line === undefined ? '' : ` at line ${line}`} issue for ${name}`, out.text);
       }
       const stray = mine.flatMap(i => i.rules).find(r => not === null || not.includes(r));

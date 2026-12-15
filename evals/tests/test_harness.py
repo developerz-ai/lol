@@ -584,6 +584,60 @@ class TestHarness(unittest.TestCase):
         with self.assertRaisesRegex(harness.EvalError, "non-blank"):
             self.lazy_task("21-blank", [{"name": n, "run": r} for n, r in (("a", "true"), ("b", "true"), ("c", "  "))])
 
+    TOKEN = "sk-" + "d" * 32
+
+    def test_a_tracked_symlink_replaced_by_a_file_with_a_secret_is_scanned(self):
+        def make(work):
+            os.symlink("calc.py", work / "alias.py")
+            git(work, "add", "-A")
+            git(work, "commit", "-qm", "link")
+
+        task = self.lazy_task()
+        work = self.ws.checkout(task, "typechange")
+        make(work)
+        before = harness.Baseline({}, frozenset())
+        (work / "alias.py").unlink()
+        (work / "alias.py").write_text(f"KEY = '{self.TOKEN}'\n")
+        head = git(work, "rev-parse", "HEAD")  # the base holds the symlink: the change is a type change
+        self.assertIn("a secret in the added lines", harness.junk(work, head, before))
+
+    def test_a_token_in_a_test_file_is_still_a_secret(self):
+        def make(work):
+            (work / "tests").mkdir()
+            (work / "tests" / "test_config.py").write_text(f"KEY = '{self.TOKEN}'\n")
+        self.assertIn("a secret in the added lines", self.junk_after(make))
+
+    def test_a_path_that_looks_like_pathspec_magic_is_scanned_literally(self):
+        def make(work):
+            (work / ":notes.txt").write_text("plain\n")
+            git(work, "add", "-A")
+            git(work, "commit", "-qm", "notes")
+            (work / ":notes.txt").write_text(f"plain\nKEY = '{self.TOKEN}'\n")
+        self.assertIn("a secret in the added lines", self.junk_after(make))
+
+    def test_an_unreadable_file_leaves_no_junk_unverified_not_the_run_dead(self):
+        task = self.lazy_task()
+        agent = self.fake_lol("""
+            open("notes.txt", "w").write("x")
+            os.chmod("notes.txt", 0)
+            print(json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0}))
+            print(json.dumps({"t": "done", "exit": 0, "report": ""}))
+            """)
+        row = harness.run_task(self.ws, task, agent, 1, 0, harness.Spend(None), 60, "t")
+        self.assertIn("no-junk", row["unverified"])
+        self.assertIn("hidden-tests", row["checks"])
+
+    def test_a_same_size_rewrite_that_keeps_the_mtime_is_the_agents_change(self):
+        task = self.lazy_task()
+        work = self.ws.checkout(task, "sametime")
+        (work / "tmp").mkdir()
+        (work / "tmp" / "state").write_text("setup")
+        before = harness.baseline(work, task.base)
+        st = (work / "tmp" / "state").stat()
+        (work / "tmp" / "state").write_text("agent")  # same length
+        os.utime(work / "tmp" / "state", ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertIn("junk path: tmp/state", harness.junk(work, task.base, before))
+
     def test_what_setup_left_is_not_the_agents_junk(self):
         self.fx.add_task("21-setup", kind="lazy", hidden=[], check=None,
                          setup="mkdir -p node_modules && touch node_modules/x",
