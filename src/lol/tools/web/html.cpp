@@ -368,12 +368,12 @@ private:
         stack_ = std::move(outer);
     }
 
-    // `</script>` closes it; `</scripture>` inside a string does not: the name must end.
+    // `</script>` closes it; `</scripture>` or `</script-x>` inside a string does not: only a
+    // space, a slash or `>` ends the name.
     [[nodiscard]] bool names_tag(std::size_t at, std::string_view tag) const {
         const auto after = at + tag.size();
-        return ieq_prefix(html_, at, tag) &&
-               (after >= html_.size() ||
-                std::isalnum(static_cast<unsigned char>(html_[after])) == 0);
+        return ieq_prefix(html_, at, tag) && (after >= html_.size() || is_space(html_[after]) ||
+                                              html_[after] == '/' || html_[after] == '>');
     }
 
     [[nodiscard]] std::size_t find_close(std::string_view tag) const {

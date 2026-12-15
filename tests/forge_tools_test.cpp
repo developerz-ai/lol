@@ -883,6 +883,34 @@ TEST_CASE("the review history is the five PRs merged last, whatever their order"
     CHECK(has(s, "5 of the last 5 merged PRs"));
 }
 
+TEST_CASE("older merged PRs touched today do not hide the ones merged last", "[tools][forge]") {
+    const auto pr = [](std::string_view merged_at, const boost::json::array& reviews) {
+        return boost::json::object{{"mergedAt", merged_at},
+                                   {"updatedAt", "2026-12-14T09:00:00Z"},
+                                   {"headRefOid", kOldHead},
+                                   {"latestReviews", {{"nodes", reviews}}}};
+    };
+    boost::json::array touched; // a bot that locks old PRs filled the first page
+    boost::json::array newest;
+    for (int i = 0; i < 10; ++i) {
+        touched.push_back(pr("2026-01-01T10:00:00Z", {}));
+        newest.push_back(pr("2026-12-13T10:00:00Z", {bot_review(kOldHead)}));
+    }
+    const auto page = [](const boost::json::array& prs, bool more) {
+        return boost::json::object{{"pageInfo", {{"hasNextPage", more}, {"endCursor", "PAGE2"}}},
+                                   {"nodes", prs}};
+    };
+    auto first = boost::json::parse(ReviewCase{.here = {}, .merged = {}, .check = {}}.json());
+    first.at("data").at("repository").as_object()["recent"] = page(touched, true);
+    const boost::json::object second{{"data", {{"repository", {{"recent", page(newest, false)}}}}}};
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(first));
+    f.gh.on_json({"api", "graphql", "cursor=PAGE2"}, boost::json::serialize(second));
+    const auto s = f.h.call(forge::pr_status_tool(), {{"pr", 12}}).content;
+    CHECK(has(s, "verdict: pending"));
+    CHECK(has(s, "5 of the last 5 merged PRs"));
+}
+
 TEST_CASE("pr_merge refuses a head its review bot has not reviewed", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"},

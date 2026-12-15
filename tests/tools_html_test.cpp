@@ -196,6 +196,7 @@ TEST_CASE("only real template tags nest", "[tools][web][html]") {
     CHECK(md("<!-- <template> -->") == "real");
     CHECK(md("<i title=\"<template>\">x</i>") == "real");
     CHECK(md("<script>var t = '<template>';</script>") == "real");
+    CHECK(md("<script>var t = '</script-x><template>';</script>") == "real");
     CHECK(md("<!-- </template> --><p>Draft</p>") == "real");
     CHECK(md("</div><p>Draft</p>") == "real");
 }

@@ -8,6 +8,7 @@ FAKE_MCP_DELAY      seconds to sleep before answering initialize
 FAKE_MCP_BAD_TOOL   "1": also list a tool with a non-object inputSchema (dropped by the client)
 FAKE_MCP_CYCLE      "1": always answer tools/list with the same nextCursor (pagination cycle)
 FAKE_MCP_IGNORE_EOF "1": keep running after stdin closes (forces the kill ladder)
+FAKE_MCP_EXIT_DELAY seconds to keep running after stdin closes (default 0)
 FAKE_MCP_NOTES      a path: every notification received is appended to it, one JSON line each
 FAKE_MCP_STDERR_ENV a variable name: print its value to stderr and exit 1 before answering anything
 """
@@ -24,6 +25,7 @@ delay = float(os.environ.get("FAKE_MCP_DELAY", "0"))
 bad_tool = os.environ.get("FAKE_MCP_BAD_TOOL") == "1"
 cycle = os.environ.get("FAKE_MCP_CYCLE") == "1"
 ignore_eof = os.environ.get("FAKE_MCP_IGNORE_EOF") == "1"
+exit_delay = float(os.environ.get("FAKE_MCP_EXIT_DELAY", "0"))
 notes = os.environ.get("FAKE_MCP_NOTES")
 changed = False
 children = []
@@ -144,6 +146,7 @@ def main():
                 send({"jsonrpc": "2.0", "id": mid, "result": result})
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}})
+    time.sleep(exit_delay)
     if ignore_eof:
         while True:
             time.sleep(1)

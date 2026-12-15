@@ -5,7 +5,9 @@
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/services.hpp"
 
+#include <algorithm>
 #include <format>
+#include <functional>
 #include <set>
 #include <string>
 #include <utility>
@@ -40,11 +42,16 @@ fragment reviews on PullRequest {
 })";
 
 // The repo's recent merged PRs: which review bot usually takes part (verdict.hpp, Reviewer).
-// GitHub cannot order by merge time, but a merge is an update: the PRs merged last are among the
-// ones updated last, and expect_usual_reviewers picks them out.
+// GitHub cannot order by merge time, but a merge is an update, so the pages go by last update until
+// no unseen PR can have merged later (recent_merged).
 constexpr std::string_view kRecentMerged =
-    "recent: pullRequests(states: MERGED, first: 10, orderBy: {field: UPDATED_AT, direction: "
-    "DESC}) { nodes { mergedAt headRefOid ...reviews } }";
+    "recent: pullRequests(states: MERGED, first: 10, after: $cursor, orderBy: {field: UPDATED_AT, "
+    "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { mergedAt updatedAt headRefOid "
+    "...reviews } }";
+
+// Past this many pages (a bulk edit touched every old PR) the PRs seen so far are the sample: no
+// verdict at all until those edits age would be worse than a slightly older history.
+constexpr int kMaxRecentPages = 5;
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
 
@@ -123,12 +130,64 @@ page_contexts(GhRunner& gh, PrFacts& facts, const std::filesystem::path& cwd) {
     co_return std::expected<void, std::string>{};
 }
 
+// True when the kHistory PRs merged last are surely among `prs` (by last update, newest first): an
+// unseen one was updated, so merged, no later than the last one here.
+bool holds_last_merged(const json::array& prs) {
+    std::vector<std::string> merged; // ISO times sort as text
+    merged.reserve(prs.size());
+    for (const auto& pr : prs) {
+        merged.push_back(str_at(pr, {"mergedAt"}));
+    }
+    std::ranges::sort(merged, std::ranges::greater{});
+    return merged.size() >= kHistory && merged[kHistory - 1] >= str_at(prs.back(), {"updatedAt"});
+}
+
+// The merged PRs to judge the repo's review habits by; `first` is the page the status query read.
+asio::awaitable<std::expected<json::value, std::string>>
+recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd) {
+    json::array prs;
+    auto recent = std::move(first);
+    for (int page = 1;; ++page) {
+        const auto* nodes = at(recent, {"nodes"});
+        if (nodes == nullptr || !nodes->is_array()) {
+            co_return std::unexpected(std::string("the response has no list of merged PRs"));
+        }
+        prs.insert(prs.end(), nodes->as_array().begin(), nodes->as_array().end());
+        const auto* more = at(recent, {"pageInfo", "hasNextPage"});
+        if (more == nullptr || !more->is_bool() || !more->as_bool() || page == kMaxRecentPages ||
+            holds_last_merged(prs)) {
+            co_return json::value(std::move(prs));
+        }
+        std::vector<std::string> argv{
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "name={repo}",
+            "-f",
+            "cursor=" + str_at(recent, {"pageInfo", "endCursor"}),
+            "-f",
+            std::format("query=query($owner: String!, $name: String!, $cursor: String) {{ "
+                        "repository(owner: $owner, name: $name) {{ {} }} }}{}",
+                        kRecentMerged,
+                        kReviewsFragment)};
+        auto v = co_await run_json(gh, std::move(argv), cwd);
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        const auto* next = at(*v, {"data", "repository", "recent"});
+        recent = next != nullptr ? *next : json::value();
+    }
+}
+
 } // namespace
 
 std::string status_query(bool by_branch) {
     if (by_branch) {
         return std::format(
-            "query($owner: String!, $name: String!, $branch: String!) {{ repository(owner: $owner, "
+            "query($owner: String!, $name: String!, $branch: String!, $cursor: String) {{ "
+            "repository(owner: $owner, "
             "name: $name) {{ pullRequests(headRefName: $branch, first: 1, orderBy: {{field: "
             "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} {} }} }}{}{}",
             kRecentMerged,
@@ -136,7 +195,8 @@ std::string status_query(bool by_branch) {
             status_fragment());
     }
     return std::format(
-        "query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: "
+        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {{ "
+        "repository(owner: "
         "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} {} }} }}{}{}",
         kRecentMerged,
         kReviewsFragment,
@@ -184,7 +244,11 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         co_return std::unexpected(facts.error());
     }
     facts->head_seen = gh.state().first_seen(facts->number, facts->head_sha);
-    if (const auto* merged = at(*v, {"data", "repository", "recent", "nodes"}); merged != nullptr) {
+    if (const auto* first = at(*v, {"data", "repository", "recent"}); first != nullptr) {
+        const auto merged = co_await recent_merged(gh, *first, cwd);
+        if (!merged) {
+            co_return std::unexpected(merged.error());
+        }
         expect_usual_reviewers(*facts, *merged);
     }
     // Over 100 checks: page the rest, so a long check list can still be judged green.
