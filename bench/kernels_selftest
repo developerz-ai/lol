@@ -3,9 +3,10 @@
 # append (a full disk, at the write or only at the close) exits 1 with the reason, never a silent
 # pass. Run by ctest (bench_kernels_summary); fast: 1 MiB inputs, one round, a floor nothing misses.
 #
-#   bench/kernels_selftest <lol_bench_kernels> <kernels.json> <scratch dir>
+#   bench/kernels_selftest <lol_bench_kernels> <kernels.json> <parent dir for a scratch dir>
 set -uo pipefail
-bench=${1:?binary} budgets=${2:?kernels.json} scratch=${3:?scratch dir}
+export LC_ALL=C # strerror's text is asserted below
+bench=${1:?binary} budgets=${2:?kernels.json} parent=${3:?parent dir}
 fail() { echo "bench/kernels_selftest: FAIL: $*" >&2; exit 1; }
 # Runs the bench with its summary at $1; prints its stderr, returns its status.
 run() {
@@ -16,7 +17,9 @@ run() {
   return "$status"
 }
 
-mkdir -p "$scratch"
+mkdir -p "$parent" || fail "cannot create $parent"
+# A fresh directory of our own: the trap never touches anything else under the parent.
+scratch=$(mktemp -d "$parent/selftest.XXXXXX") || fail "cannot create a scratch dir in $parent"
 trap 'rm -rf "$scratch"' EXIT
 summary=$scratch/summary.md
 rm -f "$summary"
@@ -27,9 +30,11 @@ rm -f "$summary"
 if [[ -w /dev/full ]]; then
   out=$(run /dev/full); status=$?
   [[ $status -eq 1 ]] || fail "a full disk exited $status, want 1"
-  [[ $out == *"cannot write the summary to /dev/full"* ]] || fail "no reason given: $out"
+  [[ $out == *"cannot write the summary to /dev/full: No space left on device"* ]] ||
+    fail "the reason is not the full disk: $out"
 fi
 out=$(run "$scratch/missing-dir/summary.md"); status=$?
 [[ $status -eq 1 ]] || fail "an unopenable summary exited $status, want 1"
-[[ $out == *"cannot write the summary to"* ]] || fail "no reason given: $out"
+[[ $out == *"cannot write the summary to $scratch/missing-dir/summary.md: No such file or directory"* ]] ||
+  fail "the reason is not the missing directory: $out"
 echo "bench/kernels_selftest: ok"

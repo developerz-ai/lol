@@ -194,7 +194,7 @@ if(LOL_BUILD_TESTS)
   # The kernel bench's --summary: appended whole, or exit 1 with the reason (bench/kernels_selftest).
   add_test(NAME bench_kernels_summary
     COMMAND ${CMAKE_SOURCE_DIR}/bench/kernels_selftest $<TARGET_FILE:lol_bench_kernels>
-            ${CMAKE_SOURCE_DIR}/bench/kernels.json ${CMAKE_BINARY_DIR}/bench_kernels_selftest)
+            ${CMAKE_SOURCE_DIR}/bench/kernels.json ${CMAKE_BINARY_DIR}/tmp)
   set_tests_properties(bench_kernels_summary PROPERTIES LABELS bench)
 
   # The binary itself, end to end.
