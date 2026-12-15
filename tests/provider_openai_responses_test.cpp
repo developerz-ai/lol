@@ -191,3 +191,47 @@ TEST_CASE("responses decoder: the final arguments complete a partial delta",
           std::vector<std::string>{
               "tool_start:c:glob", "tool_args:c:{", R"(tool_args:c:"pattern":"*"})", "tool_end:c"});
 }
+
+TEST_CASE("responses decoder: a partial delta and an empty done wait for the finished item",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":""})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"glob","arguments":"{\"pattern\":\"*\"}"}})",
+        sink);
+    CHECK(sink.lines ==
+          std::vector<std::string>{
+              "tool_start:c:glob", "tool_args:c:{", R"(tool_args:c:"pattern":"*"})", "tool_end:c"});
+}
+
+TEST_CASE("responses decoder: final arguments that contradict the deltas fail the turn",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"read"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{\"path\":\"a\"}"})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
+}

@@ -183,6 +183,12 @@ TEST_CASE("endpoint: API paths keep the base query; cache identities drop creden
     // cannot be brute-forced back to a short token.
     CHECK(endpoint_identity("https://x.example.test/v1?tenant=a&token=1234") ==
           endpoint_identity("https://x.example.test/v1?tenant=a&token=9876"));
+    // Long non-secret values still separate tenants.
+    CHECK(endpoint_identity("https://x.example.test/v1?tenant=workspace-a") !=
+          endpoint_identity("https://x.example.test/v1?tenant=workspace-b"));
+    // A credential-like name hides its value, whatever its length.
+    CHECK(endpoint_identity("https://x.example.test/v1?client_secret=abc") ==
+          endpoint_identity("https://x.example.test/v1?client_secret=xyz"));
 }
 
 TEST_CASE("redaction: every secret an endpoint carries, short keys as whole tokens",
@@ -204,8 +210,12 @@ TEST_CASE("redaction: every secret an endpoint carries, short keys as whole toke
           "token [redacted] and [redacted], secret [redacted]");
     CHECK(redact(R"({"error":"bad key k\\ey\"0123456"})", encoded) ==
           R"({"error":"bad key [redacted]"})");
+    // Any query value of 4+ characters stays out of diagnostics, whatever it is called.
+    const Endpoint six{
+        .name = "p", .base_url = "https://example.com/v1?client_id=abc123", .key = "k"};
+    CHECK(redact("unknown client abc123", six) == "unknown client [redacted]");
     // Unicode escapes in a JSON body are decoded before matching.
-    CHECK(redact(R"({"error":"key short7k"})", e) == R"({"error":"key [redacted]"})");
+    CHECK(redact(R"({"error":"key \u0073hort7k"})", e) == R"({"error":"key [redacted]"})");
     // Linear in the number of matches.
     std::string many{};
     for (int i = 0; i < 20000; ++i) {

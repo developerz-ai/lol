@@ -163,11 +163,10 @@ public:
                 out.on_event(ToolCallArgsDelta{call->call_id, delta});
             }
         } else if (type == "response.function_call_arguments.done") {
-            // With no arguments anywhere yet, wait: output_item.done may still carry them, and
-            // finish() closes the call otherwise.
+            // Without a final value, wait: output_item.done may still carry it, and finish()
+            // closes the call otherwise.
             if (auto* call = find(json::string_at(*o, "item_id"));
-                call != nullptr && !call->closed &&
-                (!call->streamed.empty() || !json::string_at(*o, "arguments").empty())) {
+                call != nullptr && !call->closed && !json::string_at(*o, "arguments").empty()) {
                 close_with(*call, json::string_at(*o, "arguments"), out);
             }
         } else if (type == "response.output_item.done") {
@@ -210,11 +209,15 @@ private:
         bool closed = false;
     };
 
-    // Ends a call. `arguments`, the final JSON, is authoritative: what the deltas have not
-    // sent yet is sent now. A final value that contradicts the deltas cannot be taken back;
-    // the assembler then rejects the arguments as invalid JSON.
+    // Ends a call. `arguments`, the final JSON, is authoritative: what the deltas have not sent
+    // yet is sent now. A final value that contradicts the deltas cannot be taken back, so the
+    // turn fails as malformed rather than run the tool with the wrong arguments.
     static void close_with(Call& call, std::string_view arguments, EventSink& out) {
-        if (arguments.size() > call.streamed.size() && arguments.starts_with(call.streamed)) {
+        if (arguments.empty()) {
+            // no final value: the deltas are the arguments
+        } else if (!arguments.starts_with(call.streamed)) {
+            detail::malformed("tool call arguments contradict their deltas", out);
+        } else if (arguments.size() > call.streamed.size()) {
             out.on_event(ToolCallArgsDelta{call.call_id, arguments.substr(call.streamed.size())});
         }
         call.streamed.clear();

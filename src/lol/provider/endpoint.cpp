@@ -88,18 +88,17 @@ bool iequals(std::string_view a, std::string_view b) {
         a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
 }
 
-// Query parameters whose value is a credential by name.
+// Query parameters whose value is a credential by name: any name containing one of these
+// ("client_secret", "x-api-key", "auth_token", "signature", …).
 bool secret_name(std::string_view name) {
-    static constexpr std::array<std::string_view, 9> kSecret{"key",
-                                                             "api_key",
-                                                             "apikey",
-                                                             "api-key",
-                                                             "token",
-                                                             "access_token",
-                                                             "secret",
-                                                             "sig",
-                                                             "password"};
-    return std::ranges::any_of(kSecret, [&](std::string_view s) { return iequals(name, s); });
+    static constexpr std::array<std::string_view, 7> kSecret{
+        "key", "token", "secret", "sig", "pass", "auth", "credential"};
+    std::string lowered(name);
+    std::ranges::transform(lowered, lowered.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return std::ranges::any_of(
+        kSecret, [&](std::string_view s) { return lowered.find(s) != std::string::npos; });
 }
 
 // The response headers fuel.cpp reads (retry_after, rate-limit windows), by exact name.
@@ -131,8 +130,9 @@ bool is_decision_header(std::string_view name) {
                                [&](std::string_view known) { return iequals(name, known); });
 }
 
-// A query value this long is treated as a credential whatever its parameter is called.
-constexpr std::size_t kTokenLike = 8;
+// Query values this short ("1", "v2") are not redacted from diagnostics unless named as
+// credentials: replacing every standalone "1" would garble every message.
+constexpr std::size_t kRedactFrom = 4;
 
 // Calls `f(name, value)` for each "name=value" of a query (without the leading '?').
 template <typename F>
@@ -189,13 +189,13 @@ std::string endpoint_identity(std::string_view base_url) {
     std::string out{scheme};
     out += authority;
     out += path;
-    // Only a SHA-256 of the query's non-secret part is kept: it tells tenants apart without
-    // storing them. A credential (named as one, or 8+ characters) adds its name, never its value,
-    // so even a short token cannot be guessed back from the digest.
+    // Only a SHA-256 of the query is kept: it tells tenants apart without storing them. A
+    // credential-named parameter adds its name, never its value, so even a short token cannot be
+    // guessed back from the digest.
     std::string hashed{};
     each_param(query, [&](std::string_view name, std::string_view value) {
         hashed += name;
-        if (!secret_name(percent_decoded(name)) && value.size() < kTokenLike) {
+        if (!secret_name(percent_decoded(name))) {
             hashed += '=';
             hashed += value;
         }
@@ -239,12 +239,12 @@ std::vector<std::string> secrets_of(const Endpoint& endpoint) {
             }
         }
     }
-    // A query value is secret when its name says so, whatever its length, or when it is long
-    // enough to be a token under any other name ("client_secret", "code", …).
+    // Every query value is kept out of diagnostics: one named as a credential at any length,
+    // any other from kRedactFrom characters (a credential may hide under any name).
     if (const auto q = url.find('?'); q != std::string_view::npos) {
         each_param(url.substr(q + 1, url.find('#', q) - q - 1),
                    [&](std::string_view name, std::string_view value) {
-                       if (secret_name(percent_decoded(name)) || value.size() >= kTokenLike) {
+                       if (secret_name(percent_decoded(name)) || value.size() >= kRedactFrom) {
                            add(value);
                        }
                    });
