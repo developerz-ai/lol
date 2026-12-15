@@ -14,7 +14,7 @@ namespace {
 namespace urls = boost::urls;
 
 Error bad_url(std::string_view text, std::string_view why) {
-    return {Code::bad_url, std::format("bad URL '{}': {}", text, why), {}};
+    return make_error(Code::bad_url, std::format("bad URL '{}': {}", text, why));
 }
 
 std::string bracketed(const Url& url) {

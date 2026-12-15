@@ -16,6 +16,9 @@ using EnvLookup = std::function<const char*(const char*)>;
 // HTTPS_PROXY / HTTP_PROXY / NO_PROXY, as curl reads them (upper case wins).
 // Default-constructed = direct connections; the app passes from_env(std::getenv)
 // so tests stay hermetic whatever the box's environment holds.
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct ProxyConfig {
     std::string https{}; // proxy URL for https:// targets (tunnelled with CONNECT)
     std::string http{};  // proxy URL for http:// targets (absolute-form requests)
@@ -23,6 +26,8 @@ struct ProxyConfig {
 
     [[nodiscard]] static ProxyConfig from_env(const EnvLookup& env);
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // The proxy to use for `target`, or nullopt for a direct connection.
 // A configured but unparsable proxy URL is an error, never a silent bypass.

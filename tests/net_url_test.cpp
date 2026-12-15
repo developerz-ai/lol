@@ -51,6 +51,9 @@ TEST_CASE("url: splits scheme, host, port and target", "[net][url]") {
 
 TEST_CASE("url: join_url handles base paths and /v1", "[net][url]") {
     struct Case {
+        Case(std::string_view b, std::string_view p, std::string_view w)
+            : base(b), path(p), want(w) {}
+
         std::string_view base;
         std::string_view path;
         std::string_view want;
@@ -83,6 +86,9 @@ TEST_CASE("url: join_url handles base paths and /v1", "[net][url]") {
 
 TEST_CASE("url: resolve_url follows Location semantics", "[net][url]") {
     struct Case {
+        Case(std::string_view b, std::string_view r, std::string_view w)
+            : base(b), ref(r), want(w) {}
+
         std::string_view base;
         std::string_view ref;
         std::string_view want;

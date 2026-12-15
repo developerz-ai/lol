@@ -19,13 +19,17 @@
 
 namespace lol::net {
 
-enum class Method { get, head, post, put, patch, delete_ };
+enum class Method : std::uint8_t { get, head, post, put, patch, delete_ };
 
 struct Header {
-    std::string name{};
-    std::string value{};
+    std::string name;
+    std::string value;
 };
 
+// The `{}` initializers below look redundant to clang-tidy, but without them GCC's
+// -Wmissing-field-initializers (an error under -Werror) fires on every designated
+// initializer that leaves a field out, which is how these option structs are meant to be used.
+// NOLINTBEGIN(readability-redundant-member-init)
 struct Request {
     Method method = Method::get;
     std::string url;
@@ -64,6 +68,8 @@ struct ClientOptions {
     std::size_t max_body = std::size_t{64} << 20U; // request() only; streams are unbounded
     unsigned max_redirects = 5;
 };
+
+// NOLINTEND(readability-redundant-member-init)
 
 // Counters since construction, for tests, `bench/` and the debug log.
 struct ClientStats {

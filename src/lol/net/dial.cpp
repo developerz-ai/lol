@@ -66,23 +66,23 @@ asio::awaitable<std::expected<void, Error>> run_race(std::vector<tcp::endpoint> 
     const std::size_t total = endpoints.size();
 
     for (;;) {
-        if (race->winner) {
-            out.emplace(std::move(*race->sockets[*race->winner]));
+        if (const std::optional<std::size_t> winner = race->winner) {
+            out.emplace(std::move(*race->sockets[*winner]));
             race->close_losers();
             co_return std::expected<void, Error>{};
         }
         if (race->failed == total) {
-            co_return std::unexpected(Error{Code::connect,
-                                            std::format("connect to {} failed: {}",
-                                                        endpoints.front().address().to_string(),
-                                                        race->last_error.message()),
-                                            {}});
+            co_return std::unexpected(
+                make_error(Code::connect,
+                           std::format("connect to {} failed: {}",
+                                       endpoints.front().address().to_string(),
+                                       race->last_error.message())));
         }
         const auto now = Clock::now();
         if (now >= deadline) {
             race->close_losers();
             co_return std::unexpected(
-                Error{Code::timeout, std::format("connect timed out after {}", timeout), {}});
+                make_error(Code::timeout, std::format("connect timed out after {}", timeout)));
         }
         if (started < total && (now >= next_start || race->failed == started)) {
             race->sockets.push_back(std::make_unique<tcp::socket>(ex));
@@ -95,7 +95,7 @@ asio::awaitable<std::expected<void, Error>> run_race(std::vector<tcp::endpoint> 
         if ((co_await asio::this_coro::cancellation_state).cancelled() !=
             asio::cancellation_type::none) {
             race->close_losers();
-            co_return std::unexpected(Error{Code::cancelled, "connect cancelled", {}});
+            co_return std::unexpected(make_error(Code::cancelled, "connect cancelled"));
         }
     }
 }
@@ -125,7 +125,7 @@ asio::awaitable<std::expected<tcp::socket, Error>> dial(std::vector<tcp::endpoin
                                                         std::chrono::milliseconds delay,
                                                         std::chrono::milliseconds timeout) {
     if (endpoints.empty()) {
-        co_return std::unexpected(Error{Code::resolve, "no addresses to connect to", {}});
+        co_return std::unexpected(make_error(Code::resolve, "no addresses to connect to"));
     }
     auto ex = co_await asio::this_coro::executor;
     std::optional<tcp::socket> socket;
@@ -135,6 +135,9 @@ asio::awaitable<std::expected<tcp::socket, Error>> dial(std::vector<tcp::endpoin
                                 asio::use_awaitable);
     if (!result) {
         co_return std::unexpected(std::move(result.error()));
+    }
+    if (!socket) { // run_race reports success only after filling it
+        co_return std::unexpected(make_error(Code::connect, "connect finished without a socket"));
     }
     co_return std::move(*socket);
 }

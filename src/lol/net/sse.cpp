@@ -10,7 +10,7 @@ namespace {
 constexpr std::string_view kDefaultEvent = "message";
 
 Error too_large(std::size_t limit) {
-    return {Code::too_large, std::format("server-sent event exceeds {} bytes", limit), {}};
+    return make_error(Code::too_large, std::format("server-sent event exceeds {} bytes", limit));
 }
 
 } // namespace

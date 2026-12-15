@@ -115,16 +115,17 @@ std::expected<std::optional<Url>, Error> proxy_for(const ProxyConfig& config, co
     // curl accepts "host:port" without a scheme; so do we.
     auto proxy = parse_url(raw.find("://") == std::string::npos ? "http://" + raw : raw);
     if (!proxy) {
-        return std::unexpected(Error{Code::proxy,
-                                     "bad proxy URL in " +
-                                         std::string(target.tls ? "HTTPS_PROXY" : "HTTP_PROXY") +
-                                         ": " + proxy.error().message,
-                                     "unset it or set it to http://host:port"});
+        return std::unexpected(make_error(
+            Code::proxy,
+            "bad proxy URL in " + std::string(target.tls ? "HTTPS_PROXY" : "HTTP_PROXY") + ": " +
+                proxy.error().message,
+            "unset it or set it to http://host:port"));
     }
     if (proxy->tls) {
-        return std::unexpected(Error{Code::proxy,
-                                     "https:// proxies are not supported",
-                                     "use the proxy's http:// address; the tunnel is still TLS"});
+        return std::unexpected(
+            make_error(Code::proxy,
+                       "https:// proxies are not supported",
+                       "use the proxy's http:// address; the tunnel is still TLS"));
     }
     return std::optional<Url>{std::move(*proxy)};
 }

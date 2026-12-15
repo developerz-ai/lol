@@ -60,12 +60,12 @@ TEST_CASE("proxy: picks the proxy by scheme and honours NO_PROXY", "[net][proxy]
     auto https = lol::net::proxy_for(config, url("https://api.x.com/"));
     REQUIRE(https.has_value());
     REQUIRE(https->has_value());
-    CHECK((*https)->authority() == "corp:3128"); // scheme-less, like curl
+    CHECK(https->value().authority() == "corp:3128"); // scheme-less, like curl
 
     auto http = lol::net::proxy_for(config, url("http://api.x.com/"));
     REQUIRE(http.has_value());
     REQUIRE(http->has_value());
-    CHECK((*http)->authority() == "web:8080");
+    CHECK(http->value().authority() == "web:8080");
 
     auto bypass = lol::net::proxy_for(config, url("https://a.internal.x/"));
     REQUIRE(bypass.has_value());
@@ -78,6 +78,9 @@ TEST_CASE("proxy: picks the proxy by scheme and honours NO_PROXY", "[net][proxy]
 
 TEST_CASE("proxy: NO_PROXY matching", "[net][proxy]") {
     struct Case {
+        Case(const char* n, const char* h, std::uint16_t p, bool m)
+            : no_proxy(n), host(h), port(p), match(m) {}
+
         const char* no_proxy;
         const char* host;
         std::uint16_t port;
@@ -124,31 +127,31 @@ TEST_CASE("ca: probe order for a static OpenSSL", "[net][ca]") {
     }
     SECTION("configured ca_file wins even when missing, so loading fails loudly") {
         files = {"/etc/ssl/certs/ca-certificates.crt"};
-        CHECK(lol::net::find_ca_bundle("/my/ca.pem",
-                                       env_of({{"SSL_CERT_FILE", "/env.pem"}}),
-                                       probe) == CaSource{CaSource::Kind::file, "/my/ca.pem"});
+        CHECK(lol::net::find_ca_bundle(
+                  "/my/ca.pem", env_of({{"SSL_CERT_FILE", "/env.pem"}}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/my/ca.pem"});
     }
     SECTION("SSL_CERT_FILE, then SSL_CERT_DIR, when they exist") {
         files = {"/env.pem", "/etc/ssl/cert.pem"};
         dirs = {"/env.d"};
         CHECK(lol::net::find_ca_bundle(
                   "", env_of({{"SSL_CERT_FILE", "/env.pem"}, {"SSL_CERT_DIR", "/env.d"}}), probe) ==
-              CaSource{CaSource::Kind::file, "/env.pem"});
+              CaSource{.kind = CaSource::Kind::file, .path = "/env.pem"});
         CHECK(lol::net::find_ca_bundle(
                   "",
                   env_of({{"SSL_CERT_FILE", "/gone.pem"}, {"SSL_CERT_DIR", "/env.d"}}),
-                  probe) == CaSource{CaSource::Kind::dir, "/env.d"});
+                  probe) == CaSource{.kind = CaSource::Kind::dir, .path = "/env.d"});
         CHECK(lol::net::find_ca_bundle("", env_of({{"SSL_CERT_DIR", "/gone.d"}}), probe) ==
-              CaSource{CaSource::Kind::file, "/etc/ssl/cert.pem"});
+              CaSource{.kind = CaSource::Kind::file, .path = "/etc/ssl/cert.pem"});
     }
     SECTION("distro bundles in order: Debian before Fedora before Alpine") {
         files = {"/etc/ssl/cert.pem",
                  "/etc/pki/tls/certs/ca-bundle.crt",
                  "/etc/ssl/certs/ca-certificates.crt"};
-        CHECK(lol::net::find_ca_bundle("", env_of({}), probe)->path ==
+        CHECK(lol::net::find_ca_bundle("", env_of({}), probe).value().path ==
               "/etc/ssl/certs/ca-certificates.crt");
         files.erase("/etc/ssl/certs/ca-certificates.crt");
-        CHECK(lol::net::find_ca_bundle("", env_of({}), probe)->path ==
+        CHECK(lol::net::find_ca_bundle("", env_of({}), probe).value().path ==
               "/etc/pki/tls/certs/ca-bundle.crt");
     }
 }

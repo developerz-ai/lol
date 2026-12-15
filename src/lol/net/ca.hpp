@@ -2,6 +2,7 @@
 
 #include "lol/net/proxy.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -9,7 +10,7 @@
 namespace lol::net {
 
 struct CaSource {
-    enum class Kind { file, dir };
+    enum class Kind : std::uint8_t { file, dir };
 
     Kind kind;
     std::string path;

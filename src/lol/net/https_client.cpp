@@ -21,6 +21,7 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/core/stream_traits.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
 #include <boost/beast/http/buffer_body.hpp>
 #include <boost/beast/http/empty_body.hpp>
@@ -40,8 +41,10 @@
 #include <format>
 #include <map>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 namespace lol::net {
 
@@ -93,7 +96,7 @@ http::verb to_verb(Method method) {
 }
 
 std::string base64(std::string_view in) {
-    std::string out(4 * ((in.size() + 2) / 3) + 1, '\0');
+    std::string out((4 * ((in.size() + 2) / 3)) + 1, '\0');
     const int n = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()),
                                   reinterpret_cast<const unsigned char*>(in.data()),
                                   static_cast<int>(in.size()));
@@ -116,21 +119,21 @@ bool is_closed(const boost::system::error_code& ec) {
 
 Error to_error(const boost::system::error_code& ec, std::string_view what, Code fallback) {
     if (ec == beast::error::timeout) {
-        return {Code::timeout, std::format("{}: timed out", what), {}};
+        return make_error(Code::timeout, std::format("{}: timed out", what));
     }
     if (ec == asio::error::operation_aborted) {
-        return {Code::cancelled, std::format("{}: cancelled", what), {}};
+        return make_error(Code::cancelled, std::format("{}: cancelled", what));
     }
     if (is_closed(ec)) {
-        return {Code::closed,
-                std::format("{}: connection closed by peer ({})", what, ec.message()),
-                {}};
+        return make_error(Code::closed,
+                          std::format("{}: connection closed by peer ({})", what, ec.message()));
     }
     if (ec == http::error::body_limit || ec == http::error::header_limit) {
-        return {Code::too_large, std::format("{}: {}", what, ec.message()), {}};
+        return make_error(Code::too_large, std::format("{}: {}", what, ec.message()));
     }
     if (&ec.category() == &http::make_error_code(http::error::bad_version).category()) {
-        return {Code::protocol, std::format("{}: malformed HTTP ({})", what, ec.message()), {}};
+        return make_error(Code::protocol,
+                          std::format("{}: malformed HTTP ({})", what, ec.message()));
     }
     return {fallback, std::format("{}: {}", what, ec.message()), {}};
 }
@@ -157,25 +160,46 @@ void tune_socket(tcp::socket& socket) {
 namespace detail {
 
 struct Connection {
+    // Plain TCP, or TLS over it (heap-held: an SSL stream is not cheaply movable).
+    using Transport = std::variant<beast::tcp_stream, std::unique_ptr<TlsStream>>;
+
+    Connection(std::string pool_key, std::string tls_host, Transport t)
+        : key(std::move(pool_key)), host(std::move(tls_host)), transport(std::move(t)) {}
+
     std::string key;
     std::string host; // for the TLS session cache
-    std::optional<beast::tcp_stream> plain;
-    std::unique_ptr<TlsStream> tls;
+    Transport transport;
     beast::flat_buffer buffer;
     std::unique_ptr<std::array<char, kReadBuffer>> body; // allocated on first body read
-    Clock::time_point idle_since{};
+    Clock::time_point idle_since;
 
-    beast::tcp_stream& tcp() { return tls ? tls->next_layer() : *plain; }
+    // One call site for both stream types: f(stream) must return the same type.
+    template <class F>
+    decltype(auto) with_stream(F&& f) {
+        return std::visit(
+            [&f](auto& t) -> decltype(auto) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(t)>, beast::tcp_stream>) {
+                    return f(t);
+                } else {
+                    return f(*t);
+                }
+            },
+            transport);
+    }
+
+    beast::tcp_stream& tcp() {
+        return with_stream(
+            [](auto& stream) -> beast::tcp_stream& { return beast::get_lowest_layer(stream); });
+    }
+
+    [[nodiscard]] TlsStream* tls() noexcept {
+        auto* held = std::get_if<std::unique_ptr<TlsStream>>(&transport);
+        return held != nullptr ? held->get() : nullptr;
+    }
 
     void close() {
         boost::system::error_code ignored; // the socket is being thrown away
         tcp().socket().close(ignored);
-    }
-
-    // One call site for both stream types: f(stream) must return the same type.
-    template <class F>
-    auto with_stream(F&& f) {
-        return tls ? std::forward<F>(f)(*tls) : std::forward<F>(f)(*plain);
     }
 };
 
@@ -239,7 +263,7 @@ struct ClientCore {
     asio::awaitable<std::expected<std::unique_ptr<Connection>, Error>>
     connect(const Url& url, const std::optional<Url>& proxy, std::string key);
     asio::awaitable<std::expected<void, Error>>
-    tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy);
+    tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy) const;
     asio::awaitable<std::expected<std::unique_ptr<TlsStream>, Error>>
     handshake(beast::tcp_stream stream, const Url& url);
     asio::awaitable<std::expected<Stream, Error>>
@@ -273,11 +297,12 @@ std::expected<ssl::context, Error> make_tls_context(const std::string& ca_file) 
         ctx.add_verify_path(source->path, ec);
     }
     if (ec) {
-        return std::unexpected(Error{Code::tls,
-                                     std::format("cannot load CA certificates from '{}': {}",
-                                                 source ? source->path : "OpenSSL defaults",
-                                                 ec.message()),
-                                     "set SSL_CERT_FILE or [network] ca_file to a PEM CA bundle"});
+        return std::unexpected(
+            make_error(Code::tls,
+                       std::format("cannot load CA certificates from '{}': {}",
+                                   source ? source->path : "OpenSSL defaults",
+                                   ec.message()),
+                       "set SSL_CERT_FILE or [network] ca_file to a PEM CA bundle"));
     }
     return ctx;
 }
@@ -329,12 +354,13 @@ std::unique_ptr<Connection> ClientCore::take_idle(const std::string& key) {
 }
 
 void ClientCore::remember_session(Connection& conn) {
-    if (!conn.tls) {
+    TlsStream* tls = conn.tls();
+    if (tls == nullptr) {
         return;
     }
     // A copy, not SSL_get1_session's shared reference: freeing an SSL without SSL_shutdown
     // (every close here) marks its own session not resumable, which would kill the cached one.
-    SSL_SESSION* live = SSL_get0_session(conn.tls->native_handle());
+    SSL_SESSION* live = SSL_get0_session(tls->native_handle());
     if (live == nullptr || SSL_SESSION_is_resumable(live) == 0) {
         return;
     }
@@ -378,12 +404,13 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
     auto [ec, results] = co_await resolver.async_resolve(host, std::to_string(port), kTuple);
     if ((co_await asio::this_coro::cancellation_state).cancelled() !=
         asio::cancellation_type::none) {
-        co_return std::unexpected(Error{Code::cancelled, "DNS lookup cancelled", {}});
+        co_return std::unexpected(make_error(Code::cancelled, "DNS lookup cancelled"));
     }
     if (ec) {
-        co_return std::unexpected(Error{Code::resolve,
-                                        std::format("cannot resolve '{}': {}", host, ec.message()),
-                                        "check the host in base_url and the box's DNS"});
+        co_return std::unexpected(
+            make_error(Code::resolve,
+                       std::format("cannot resolve '{}': {}", host, ec.message()),
+                       "check the host in base_url and the box's DNS"));
     }
     ++dns_lookups;
     std::vector<tcp::endpoint> endpoints;
@@ -393,13 +420,14 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
     }
     {
         const std::scoped_lock lock(mutex);
-        dns.insert_or_assign(key, DnsEntry{endpoints, Clock::now() + options.dns_ttl});
+        dns.insert_or_assign(
+            key, DnsEntry{.endpoints = endpoints, .expires = Clock::now() + options.dns_ttl});
     }
     co_return endpoints;
 }
 
 asio::awaitable<std::expected<void, Error>>
-ClientCore::tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy) {
+ClientCore::tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy) const {
     http::request<http::empty_body> req{http::verb::connect, url.authority(), 11};
     req.set(http::field::host, url.authority());
     req.set(http::field::user_agent, options.user_agent);
@@ -418,15 +446,15 @@ ClientCore::tunnel(beast::tcp_stream& stream, const Url& url, const Url& proxy) 
     }
     const unsigned status = parser.get().result_int();
     if (status / 100 != 2) {
-        co_return std::unexpected(Error{
+        co_return std::unexpected(make_error(
             Code::proxy,
             std::format(
                 "proxy {} answered {} to CONNECT {}", proxy.authority(), status, url.authority()),
-            status == 407 ? "put credentials in the proxy URL: http://user:pass@host:port" : ""});
+            status == 407 ? "put credentials in the proxy URL: http://user:pass@host:port" : ""));
     }
     if (buffer.size() != 0) {
         co_return std::unexpected(
-            Error{Code::proxy, "proxy sent bytes before the TLS handshake", {}});
+            make_error(Code::proxy, "proxy sent bytes before the TLS handshake"));
     }
     co_return std::expected<void, Error>{};
 }
@@ -458,15 +486,15 @@ ClientCore::handshake(beast::tcp_stream stream, const Url& url) {
     if (ec) {
         if ((co_await asio::this_coro::cancellation_state).cancelled() !=
             asio::cancellation_type::none) {
-            co_return std::unexpected(Error{Code::cancelled, "TLS handshake cancelled", {}});
+            co_return std::unexpected(make_error(Code::cancelled, "TLS handshake cancelled"));
         }
         if (const long verify = SSL_get_verify_result(native); verify != X509_V_OK) {
             co_return std::unexpected(
-                Error{Code::tls,
-                      std::format("TLS certificate of {} rejected: {}",
-                                  url.host,
-                                  X509_verify_cert_error_string(verify)),
-                      "set SSL_CERT_FILE or [network] ca_file to the CA that signed it"});
+                make_error(Code::tls,
+                           std::format("TLS certificate of {} rejected: {}",
+                                       url.host,
+                                       X509_verify_cert_error_string(verify)),
+                           "set SSL_CERT_FILE or [network] ca_file to the CA that signed it"));
         }
         co_return std::unexpected(
             to_error(ec, std::format("TLS handshake with {}", url.host), Code::tls));
@@ -496,9 +524,6 @@ ClientCore::connect(const Url& url, const std::optional<Url>& proxy, std::string
     }
     ++connects;
     tune_socket(*socket);
-    auto conn = std::make_unique<Connection>();
-    conn->key = std::move(key);
-    conn->host = url.host;
     beast::tcp_stream stream(std::move(*socket));
     if (proxy && url.tls) {
         if (auto ok = co_await tunnel(stream, url, *proxy); !ok) {
@@ -510,11 +535,9 @@ ClientCore::connect(const Url& url, const std::optional<Url>& proxy, std::string
         if (!tls) {
             co_return std::unexpected(std::move(tls.error()));
         }
-        conn->tls = std::move(*tls);
-    } else {
-        conn->plain.emplace(std::move(stream));
+        co_return std::make_unique<Connection>(std::move(key), url.host, std::move(*tls));
     }
-    co_return conn;
+    co_return std::make_unique<Connection>(std::move(key), url.host, std::move(stream));
 }
 
 // ---- stream ------------------------------------------------------------------
@@ -551,11 +574,13 @@ struct Stream::Impl {
     std::chrono::milliseconds idle_timeout{};
     std::optional<Error> error; // set once; every later read() returns it
 
-    void fail(Error why) {
+    // Records the failure, closes the socket now (cancellation = close), returns the error.
+    const Error& fail(Error why) {
         error = std::move(why);
         if (conn) {
-            conn->close(); // cancellation = close the socket, now
+            conn->close();
         }
+        return *error;
     }
 };
 
@@ -602,14 +627,14 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
         });
         if ((co_await asio::this_coro::cancellation_state).cancelled() !=
             asio::cancellation_type::none) {
-            s.fail({Code::cancelled, "response read cancelled", {}});
-            co_return std::unexpected(*s.error);
+            co_return std::unexpected(
+                s.fail(make_error(Code::cancelled, "response read cancelled")));
         }
         const std::size_t got = kReadBuffer - body.size;
         if (ec && ec != http::error::need_buffer) {
-            s.fail(to_error(ec, "reading response body", Code::protocol));
+            const Error& failed = s.fail(to_error(ec, "reading response body", Code::protocol));
             if (got == 0) {
-                co_return std::unexpected(*s.error);
+                co_return std::unexpected(failed);
             }
             // Deliver what arrived before the failure; the next read() reports it.
         }
@@ -628,15 +653,16 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
     if (!proxy) {
         co_return std::unexpected(std::move(proxy.error()));
     }
-    const bool absolute_form = proxy->has_value() && !url.tls;
+    const std::optional<Url>& via = *proxy;
+    const bool absolute_form = via.has_value() && !url.tls;
     http::request<http::string_body> req{
         to_verb(request.method),
         absolute_form ? std::format("{}{}", url.origin(), url.target) : url.target,
         11};
     req.set(http::field::host, host_header(url));
     req.set(http::field::user_agent, options.user_agent);
-    if (absolute_form && !(*proxy)->userinfo.empty()) {
-        req.set(http::field::proxy_authorization, "Basic " + base64((*proxy)->userinfo));
+    if (absolute_form && via && !via->userinfo.empty()) {
+        req.set(http::field::proxy_authorization, "Basic " + base64(via->userinfo));
     }
     for (const auto& header : request.headers) {
         req.set(header.name, header.value);
@@ -647,7 +673,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         req.prepare_payload();
     }
 
-    const std::string key = pool_key(url, *proxy);
+    const std::string key = pool_key(url, via);
     // A pooled connection the server closed meanwhile fails before any response
     // byte; that is retried once on a fresh connection.
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -656,7 +682,7 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         if (was_reused) {
             ++reused;
         } else {
-            auto fresh = co_await connect(url, *proxy, key);
+            auto fresh = co_await connect(url, via, key);
             if (!fresh) {
                 co_return std::unexpected(std::move(fresh.error()));
             }
@@ -682,25 +708,25 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         }
         if ((co_await asio::this_coro::cancellation_state).cancelled() !=
             asio::cancellation_type::none) {
-            impl->fail({Code::cancelled, "request cancelled", {}});
-            co_return std::unexpected(*impl->error);
+            co_return std::unexpected(impl->fail(make_error(Code::cancelled, "request cancelled")));
         }
         if (ec) {
-            impl->fail(
+            const Error& failed = impl->fail(
                 to_error(ec,
                          std::format("{} {}", std::string_view(req.method_string()), impl->url),
                          Code::protocol));
             if (was_reused && is_closed(ec) && c.buffer.size() == 0) {
                 continue;
             }
-            co_return std::unexpected(*impl->error);
+            co_return std::unexpected(failed);
         }
         for (const auto& field : impl->parser.get()) {
-            impl->headers.push_back({std::string(field.name_string()), std::string(field.value())});
+            impl->headers.push_back(
+                {.name = std::string(field.name_string()), .value = std::string(field.value())});
         }
         co_return Stream(std::move(impl));
     }
-    co_return std::unexpected(Error{Code::closed, "connection closed before the response", {}});
+    co_return std::unexpected(make_error(Code::closed, "connection closed before the response"));
 }
 
 std::optional<std::string_view> find_header(std::span<const Header> headers,
@@ -750,11 +776,10 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
             co_return stream;
         }
         if (redirects == impl_->options.max_redirects) {
-            co_return std::unexpected(Error{Code::too_many_redirects,
-                                            std::format("more than {} redirects, last to {}",
-                                                        impl_->options.max_redirects,
-                                                        location),
-                                            {}});
+            co_return std::unexpected(make_error(Code::too_many_redirects,
+                                                 std::format("more than {} redirects, last to {}",
+                                                             impl_->options.max_redirects,
+                                                             location)));
         }
         auto next_text = resolve_url(stream->url(), location);
         if (!next_text) {
@@ -766,12 +791,12 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
         }
         const bool cross_origin = next->origin() != url->origin();
         if (cross_origin && original != Method::get) {
-            co_return std::unexpected(
-                Error{Code::redirect_refused,
-                      std::format("refused to follow a redirect of a non-GET request from {} to {}",
-                                  url->origin(),
-                                  next->origin()),
-                      "point base_url at the final address"});
+            co_return std::unexpected(make_error(
+                Code::redirect_refused,
+                std::format("refused to follow a redirect of a non-GET request from {} to {}",
+                            url->origin(),
+                            next->origin()),
+                "point base_url at the final address"));
         }
         // 303, and 301/302 after a POST (what every client does): retry as GET.
         if ((status == 303 && request.method != Method::head) ||
@@ -814,7 +839,7 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
         }
         if (response.body.size() + chunk->size() > limit) {
             co_return std::unexpected(
-                Error{Code::too_large, std::format("response body over {} bytes", limit), {}});
+                make_error(Code::too_large, std::format("response body over {} bytes", limit)));
         }
         response.body.append(chunk->data(), chunk->size());
     }
