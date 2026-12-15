@@ -3,9 +3,11 @@
 #include "support/app_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 
 using namespace lol::app;
@@ -388,23 +390,94 @@ TEST_CASE("app: prune keeps a merged worktree whose ignored files are nowhere el
     CHECK(std::filesystem::exists(data / "local.sqlite"));
 }
 
-TEST_CASE("app: prune keeps a branch that got a commit while its checkout was removed", "[app]") {
-    Landed r;
-    const auto tree = r.worktree("late");
-    const auto real = r.git.runner();
-    // The commit lands between the last check and the removal.
-    const auto racing = [&](std::span<const std::string> argv, const std::filesystem::path& cwd) {
-        if (std::ranges::find(argv, "remove") != argv.end()) {
-            write_file(tree / "LATE", "late\n");
-            r.git.git(tree, {"add", "LATE"});
-            r.git.git(tree, {"commit", "-q", "-m", "late"});
+namespace {
+
+// Runs `then` right before the first git command whose argv holds `word`.
+lol::app::RunCommand before(GitRunner& git, std::string word, std::function<void()> then) {
+    return [real = git.runner(), word = std::move(word), then = std::move(then), done = false](
+               std::span<const std::string> argv, const std::filesystem::path& cwd) mutable {
+        if (!done && std::ranges::find(argv, word) != argv.end()) {
+            done = true;
+            then();
         }
         return real(argv, cwd);
     };
-    const auto pruned = prune_merged_worktrees(r.root, racing);
+}
+
+} // namespace
+
+TEST_CASE("app: prune keeps a worktree that got a commit after the first check", "[app]") {
+    Landed r;
+    const auto tree = r.worktree("late");
+    const auto pruned = prune_merged_worktrees(r.root, before(r.git, "move", [&] {
+                                                   write_file(tree / "LATE", "late\n");
+                                                   r.git.git(tree, {"add", "LATE"});
+                                                   r.git.git(tree, {"commit", "-q", "-m", "late"});
+                                               }));
     REQUIRE(pruned.has_value());
-    CHECK(pruned->warnings.size() == 1);
-    CHECK(r.git.git(r.root, {"log", "-1", "--format=%s", "refs/heads/lol/late"}) == "late\n");
+    CHECK(pruned->removed.empty());
+    CHECK(slurp(tree / "LATE") == "late\n");
+    CHECK(r.git.git(tree, {"log", "-1", "--format=%s"}) == "late\n");
+}
+
+TEST_CASE("app: prune deletes a branch only at the commit it checked, checked out nowhere",
+          "[app]") {
+    Landed r;
+    const auto tree = r.worktree("late");
+    const auto tip = r.git.git(r.root, {"rev-parse", "refs/heads/lol/late"});
+    SECTION("the ref moved") {
+        const auto pruned =
+            prune_merged_worktrees(r.root, before(r.git, "update-ref", [&] {
+                                       r.git.git(r.root, {"branch", "-f", "lol/late", "main~1"});
+                                   }));
+        REQUIRE(pruned.has_value());
+        CHECK(pruned->removed.size() == 1);
+        CHECK(pruned->warnings.size() == 1);
+    }
+    SECTION("another checkout took it") {
+        const auto other = (r.dir.path() / "other").string();
+        // After the removal, the first command is the list that looks for checkouts.
+        int lists = 0;
+        const auto real = r.git.runner();
+        const auto pruned = prune_merged_worktrees(
+            r.root, [&](std::span<const std::string> argv, const std::filesystem::path& cwd) {
+                if (std::ranges::find(argv, "list") != argv.end() && ++lists == 2) {
+                    r.git.git(r.root, {"worktree", "add", "-q", other, "lol/late"});
+                }
+                return real(argv, cwd);
+            });
+        REQUIRE(pruned.has_value());
+        CHECK(pruned->removed.size() == 1);
+        CHECK(r.git.git(r.root, {"rev-parse", "refs/heads/lol/late"}) == tip);
+    }
+    CHECK_FALSE(std::filesystem::exists(tree));
+    CHECK(r.git.git(r.root, {"branch", "--list", "lol/late"}).contains("lol/late"));
+}
+
+TEST_CASE("app: prune never deletes an ignored file saved after its checks", "[app]") {
+    Landed r;
+    write_file(r.root / ".git" / "info" / "exclude", ".env\n");
+    write_file(r.root / ".env", "KEY=1\n");
+    const auto tree = r.worktree("late");
+    REQUIRE(slurp(tree / ".env") == "KEY=1\n"); // the same as in the main checkout
+    const auto save = [&] { write_file(tree / ".env", "KEY=1\nMINE=2\n"); };
+    const std::string when = GENERATE("move", "remove");
+    INFO("saved before git worktree " << when);
+    const auto pruned = prune_merged_worktrees(r.root, before(r.git, when, save));
+    REQUIRE(pruned.has_value());
+    CHECK(slurp(tree / ".env") == "KEY=1\nMINE=2\n");
+}
+
+TEST_CASE("app: a checkout an interrupted prune moved aside comes back", "[app]") {
+    Landed r;
+    const auto tree = r.worktree("half");
+    const auto aside = tree.parent_path() / ".prune-half";
+    r.git.git(r.root, {"worktree", "move", tree.string(), aside.string()});
+    const auto pruned = prune_merged_worktrees(r.root, r.git.runner());
+    REQUIRE(pruned.has_value());
+    CHECK(pruned->warnings.empty());
+    CHECK(std::filesystem::exists(tree / "half"));
+    CHECK_FALSE(std::filesystem::exists(aside));
 }
 
 TEST_CASE("app: a setup line keeps its quoted arguments", "[app]") {

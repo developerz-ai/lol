@@ -86,6 +86,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     }
 
     const auto outcome = (*session)->run_line(prompt);
+    (*session)->stop_agents(); // nothing speaks after the report or the `done` event
     (*session)->finish_background();
     bool delivered = true;
     if (run.json) {

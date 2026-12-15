@@ -1,3 +1,4 @@
+#include "lol/agent/judge.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/redact.hpp"
 
@@ -83,9 +84,42 @@ TEST_CASE("app: no observer sees a key, not even one split across text deltas", 
                    provider::ToolCall{.id = "t", .name = "bash", .args = {{"command", key}}});
     fanout.on_tool_result("main", provider::ToolResult{.call_id = "t", .content = key});
     fanout.on_mail("a", "b", key);
-    fanout.finish_text();
+    fanout.finish_text("main");
+    fanout.finish_text("worker");
     CHECK_FALSE(seen.text.contains(key.substr(0, 10)));
     CHECK(seen.text.contains("say «redacted» twice «redacted» end"));
     CHECK(seen.text.contains("other "));
     CHECK_FALSE(seen.rest.contains(key));
+}
+
+TEST_CASE("app: a key in a tool call id goes, and the result still names its call", "[app]") {
+    const auto secrets = scrubber();
+    const std::string id = "call-" + std::string{kKey};
+    provider::Message asked;
+    asked.role = provider::Role::assistant;
+    asked.parts.emplace_back(provider::ToolCall{.id = id, .name = "bash"});
+    asked.parts.emplace_back(provider::ToolCall{.id = "toolu_1", .name = "bash"});
+    provider::Message answered;
+    answered.role = provider::Role::tool;
+    answered.parts.emplace_back(provider::ToolResult{.call_id = id, .content = "ok"});
+
+    const auto call = std::get<provider::ToolCall>(scrub_message(asked, secrets).parts[0]).id;
+    CHECK_FALSE(call.contains(kKey));
+    CHECK(std::get<provider::ToolResult>(scrub_message(answered, secrets).parts[0]).call_id ==
+          call);
+    CHECK(std::get<provider::ToolCall>(scrub_message(asked, secrets).parts[1]).id == "toolu_1");
+}
+
+TEST_CASE("app: a judge verdict does not let a worker's split key through", "[app]") {
+    const auto secrets = scrubber();
+    const std::string key{kKey};
+    Seen seen;
+    Fanout fanout;
+    fanout.scrub_with(secrets);
+    fanout.add(seen);
+    fanout.on_text("worker", "w " + key.substr(0, 12));
+    fanout.on_judge(agent::Verdict{});
+    fanout.on_text("worker", key.substr(12) + " done");
+    fanout.on_agent("worker", "worker", agent::AgentPhase::done, "m", {});
+    CHECK(seen.text == "w «redacted» done");
 }

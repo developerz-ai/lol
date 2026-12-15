@@ -254,7 +254,7 @@ private:
     // `/model` (the picker) and `/model <ref>`. On the REPL thread between two prompts, so the
     // editor is not reading the keyboard, and no run is using the model.
     void choose_model(const std::string& text) {
-        const auto listing = session_.list_models();
+        const auto listing = session_.list_models(session_.provider_of(text));
         for (const auto& why : listing.failed) {
             out_.say("no model list from " + why);
         }

@@ -69,6 +69,9 @@ public:
     // `send {to, text}` for the participant named `sender`.
     [[nodiscard]] LocalTool send_tool(std::string sender);
 
+    // Members spawned from here on use these; `compactor` must outlive the hive.
+    void use(Compactor& compactor, std::string system);
+
     // Esc on main: every member stops its model stream and tools.
     void cancel_all();
     // Cancels everything still running and waits for background members to finish.

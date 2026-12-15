@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -162,9 +164,7 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
     ScriptedModel model{"claude-e2e-one"};
     model.also_lists("claude-e2e-two");
     model.main({
-        {Call{"t0",
-              "set_models",
-              R"({"roles":{"main":"env.anthropic/claude-e2e-two"},"scope":"session"})"}},
+        {Call{"t0", "set_models", R"({"roles":{"main":"e2e two"},"scope":"session"})"}},
         {report("first answer")},
         {report("second answer")},
     });
@@ -204,4 +204,49 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
     const auto later = world.run(repo->root(), {"-p", "LATER-RUN say hello"});
     REQUIRE(later.has_value());
     CHECK(ran_on(**provider, from, "LATER-RUN", "claude-e2e-one"));
+}
+
+TEST_CASE("e2e: a provider that does not list its models gives no default to a typo", "[e2e]") {
+    const auto model = two_models();
+    // The list works until the session is up, then fails.
+    auto down = std::make_shared<std::atomic<bool>>(false);
+    auto provider = FakeProvider::start([answer = model.responder(), down](const HttpRequest& r) {
+        if (*down && r.target.contains("/models")) {
+            return HttpResponse{
+                .status = 500, .content_type = "application/json", .body = "{}", .event_gap = {}};
+        }
+        return answer(r);
+    });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    *down = true;
+    auto lol = world.start(repo->root(), {"-m", "env.anthropic/claude-e2e-one"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2));
+    const bool refused = enter(*lol, "/model env.anthropic/claude-e2e-tow", "cannot check");
+    INFO(lol->out());
+    CHECK(refused);
+    CHECK_FALSE(lol->out().contains("saved as the default"));
+    REQUIRE(lol->write("/exit\r"));
+    REQUIRE(lol->wait(10s).has_value());
+}
+
+TEST_CASE("e2e: a resumed session goes on with its own model", "[e2e]") {
+    const auto model = two_models();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto first =
+        world.run(repo->root(), {"-m", "env.anthropic/claude-e2e-two", "-p", "FIRST go"});
+    REQUIRE(first.has_value());
+    REQUIRE(first->exit.code == 0);
+    const auto from = (*provider)->requests().size();
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
+    REQUIRE(resumed.has_value());
+    INFO(show(*resumed));
+    CHECK(ran_on(**provider, from, "RESUMED", "claude-e2e-two")); // the default is one
 }

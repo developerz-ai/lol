@@ -26,8 +26,8 @@ public:
     // Before the first event.
     void scrub_with(const config::Scrubber& scrubber) { scrubber_ = &scrubber; }
 
-    // A run ended: text still held back goes out.
-    void finish_text();
+    // `agent`'s reply ended: its text still held back goes out.
+    void finish_text(std::string_view agent);
 
     void on_text(std::string_view agent, std::string_view delta) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
@@ -46,7 +46,6 @@ public:
 private:
     [[nodiscard]] std::string clean(std::string_view text) const;
     void send_text(std::string_view agent, std::string_view text);
-    void flush_text(std::string_view agent);
 
     const config::Scrubber* scrubber_ = nullptr;
     std::vector<agent::Observer*> sinks_;

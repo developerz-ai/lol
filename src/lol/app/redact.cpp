@@ -4,6 +4,7 @@
 #include <boost/json/object.hpp>
 
 #include <format>
+#include <functional>
 #include <utility>
 #include <variant>
 
@@ -45,6 +46,16 @@ json::value scrub_json(const json::value& v, const Scrub& scrub) {
     return v;
 }
 
+namespace {
+
+// A call id that holds a key, replaced by one derived from it: the call and its result, which may
+// be scrubbed in different messages, still match, and providers accept its characters.
+std::string scrub_id(const std::string& id, const Scrub& scrub) {
+    return scrub(id) == id ? id : std::format("redacted-{:016x}", std::hash<std::string>{}(id));
+}
+
+} // namespace
+
 provider::Message scrub_message(provider::Message message, const config::Scrubber& scrubber) {
     const Scrub scrub = [&scrubber](std::string_view s) { return scrubber.scrub(s); };
     std::erase_if(message.parts, [&](const provider::Part& part) {
@@ -55,9 +66,12 @@ provider::Message scrub_message(provider::Message message, const config::Scrubbe
         if (auto* text = std::get_if<provider::Text>(&part)) {
             text->text = scrub(text->text);
         } else if (auto* call = std::get_if<provider::ToolCall>(&part)) {
+            call->id = scrub_id(call->id, scrub);
+            call->name = scrub(call->name);
             call->args = scrub_json(json::value(call->args), scrub).as_object();
             call->raw_args = scrub(call->raw_args);
         } else if (auto* result = std::get_if<provider::ToolResult>(&part)) {
+            result->call_id = scrub_id(result->call_id, scrub);
             result->content = scrub(result->content);
         }
     }

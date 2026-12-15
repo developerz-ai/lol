@@ -22,7 +22,7 @@ void Fanout::send_text(std::string_view agent, std::string_view text) {
     }
 }
 
-void Fanout::flush_text(std::string_view agent) {
+void Fanout::finish_text(std::string_view agent) {
     std::string rest;
     {
         const std::scoped_lock lock(mutex_);
@@ -34,19 +34,6 @@ void Fanout::flush_text(std::string_view agent) {
         held_.erase(it);
     }
     send_text(agent, rest);
-}
-
-void Fanout::finish_text() {
-    std::vector<std::string> open;
-    {
-        const std::scoped_lock lock(mutex_);
-        for (const auto& [agent, text] : held_) {
-            open.push_back(agent);
-        }
-    }
-    for (const auto& agent : open) {
-        flush_text(agent);
-    }
 }
 
 void Fanout::on_text(std::string_view agent, std::string_view delta) {
@@ -67,7 +54,7 @@ void Fanout::on_text(std::string_view agent, std::string_view delta) {
 }
 
 void Fanout::on_tool(std::string_view agent, const provider::ToolCall& call) {
-    flush_text(agent);
+    finish_text(agent);
     auto shown = call;
     if (scrubber_ != nullptr) {
         shown.args = scrub_json(boost::json::value(call.args), [this](std::string_view s) {
@@ -81,7 +68,7 @@ void Fanout::on_tool(std::string_view agent, const provider::ToolCall& call) {
 }
 
 void Fanout::on_tool_result(std::string_view agent, const provider::ToolResult& result) {
-    flush_text(agent);
+    finish_text(agent);
     auto shown = result;
     shown.content = clean(result.content);
     for (auto* s : sinks_) {
@@ -94,6 +81,9 @@ void Fanout::on_agent(std::string_view name,
                       agent::AgentPhase state,
                       std::string_view model,
                       const std::vector<std::string>& files) {
+    if (state == agent::AgentPhase::done) {
+        finish_text(name); // a reply that failed reports no usage
+    }
     for (auto* s : sinks_) {
         s->on_agent(name, role, state, model, files);
     }
@@ -102,14 +92,14 @@ void Fanout::on_agent(std::string_view name,
 void Fanout::on_usage(std::string_view agent,
                       std::string_view model,
                       const provider::Usage& usage) {
-    flush_text(agent); // the reply is complete
+    finish_text(agent); // the reply is complete
     for (auto* s : sinks_) {
         s->on_usage(agent, model, usage);
     }
 }
 
 void Fanout::on_judge(const agent::Verdict& verdict) {
-    finish_text();
+    finish_text("main"); // the judged agent; workers may be mid-reply
     auto shown = verdict;
     for (auto& gap : shown.gaps) {
         gap = clean(gap);

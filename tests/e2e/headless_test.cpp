@@ -282,6 +282,39 @@ TEST_CASE("e2e: the provider key never reaches lol.db, whoever wrote it", "[e2e]
     CHECK_FALSE(stored.contains(key));
 }
 
+TEST_CASE("e2e: the search key is redacted like a provider's, and `done` ends --json", "[e2e]") {
+    const std::string key = "brave-search-key-value";
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "task", R"({"prompt":"SLOW-WORKER wait","background":true})"}},
+        {Call{"t1", "bash", std::format(R"({{"command":"echo MARK-ARG {}"}})", key)}},
+        {Say{"it is " + key +
+             "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.agent("SLOW-WORKER", {{Call{"w0", "bash", R"({"command":"exec tail -f /dev/null"})"}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    std::filesystem::create_directories(r.world.home() / ".lol");
+    const auto config = r.world.home() / ".lol" / "config.toml";
+    std::ofstream(config) << "[search]\nbrave = \"" << key << "\"\n";
+    std::filesystem::permissions(
+        config, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    const auto result = r.world.run(r.repo.root(), {"-p", "--json", "MARK-PROMPT"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    CHECK(result->exit.code == 0);
+    CHECK(result->out.contains("MARK-ARG «redacted»"));
+    CHECK_FALSE(result->out.contains(key));
+    CHECK(result->out.contains(R"("role":"worker")"));
+    const auto last = result->out.substr(result->out.rfind('\n', result->out.size() - 2) + 1);
+    CHECK(last.contains(R"("t":"done")"));
+    std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
+    const std::string stored{std::istreambuf_iterator<char>(in), {}};
+    CHECK_FALSE(stored.contains(key));
+}
+
 TEST_CASE("e2e: --max-cost on a model with no known price refuses to start", "[e2e]") {
     ScriptedModel model{kModel}; // its /models list carries no pricing
     auto r = rig(std::move(model));

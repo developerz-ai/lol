@@ -59,8 +59,12 @@ std::string home_dir() {
 }
 
 // Env var names that hold provider keys: never passed to a tool's child.
-std::vector<std::string> secret_env_names(const std::vector<config::Provider>& providers) {
+std::vector<std::string> secret_env_names(const std::vector<config::Provider>& providers,
+                                          const std::optional<config::Search>& search) {
     std::vector<std::string> names;
+    if (search && search->brave.starts_with('$') && search->brave.size() > 1) {
+        names.emplace_back(search->brave.substr(1));
+    }
     for (const auto& p : providers) {
         if (p.key.starts_with('$') && p.key.size() > 1) {
             names.emplace_back(p.key.substr(1));
@@ -173,11 +177,18 @@ private:
 
 } // namespace
 
-// agent::ModelResolver over the configured providers: a ref is `provider/model` with a known
-// provider; anything else is refused with the providers that exist.
+// agent::ModelResolver over the configured providers: `provider/model` with a known
+// provider as typed, anything else (`glm 5.4`) matched against their catalogs (contracts § 5).
 class Session::Resolver final : public agent::ModelResolver {
 public:
     explicit Resolver(const std::vector<config::Provider>& providers) : providers_(providers) {}
+
+    // What names other than full refs are matched against; ties go to `profile`.
+    void use(std::vector<config::CatalogProvider> catalog, std::string profile) {
+        const std::scoped_lock lock(mutex_);
+        catalog_ = std::move(catalog);
+        profile_ = std::move(profile);
+    }
 
     [[nodiscard]] std::expected<std::string, std::string>
     resolve(std::string_view ref) const override {
@@ -185,12 +196,12 @@ public:
         if (split && known(split->provider)) {
             return std::string{ref};
         }
-        std::string names;
-        for (const auto& p : providers_) {
-            names += names.empty() ? p.name : ", " + p.name;
+        const std::scoped_lock lock(mutex_);
+        auto found = config::resolve(ref, catalog_, profile_);
+        if (!found) {
+            return std::unexpected(found.error().message);
         }
-        return std::unexpected(
-            std::format("{} is not provider/model with a configured provider ({})", ref, names));
+        return found->ref();
     }
 
     [[nodiscard]] bool mentions_model(std::string_view text) const override {
@@ -205,6 +216,9 @@ private:
     }
 
     const std::vector<config::Provider>& providers_;
+    mutable std::mutex mutex_; // agents resolve from their own strands
+    std::vector<config::CatalogProvider> catalog_;
+    std::string profile_;
 };
 
 Session::Session(Launch launch)
@@ -366,6 +380,14 @@ std::expected<void, Error> Session::open_config() {
             log::warn("provider {}: {}", p.name, key.error().message);
         }
     }
+    if (config_.search && config_.search->url.empty() && !config_.search->brave.empty()) {
+        auto key = keys_->resolve(config_.search->brave);
+        if (!key) {
+            return std::unexpected(setup_error(
+                std::format("[search] brave key: {}", key.error().message), key.error().fix));
+        }
+        search_key_ = std::move(*key);
+    }
     const auto secrets = keys_->resolved_values();
     scrubber_ = std::make_unique<config::Scrubber>(secrets);
     if (!guard_error_.empty()) {
@@ -450,20 +472,37 @@ std::expected<void, Error> Session::open_net() {
     return {};
 }
 
+std::string Session::provider_of(std::string_view text) const {
+    const auto ref = split_ref(text);
+    const bool known = ref && std::ranges::any_of(providers_, [&](const auto& p) {
+                           return p.name == ref->provider;
+                       });
+    return known ? ref->provider : std::string{};
+}
+
 // Every provider is asked at once (one request each), so slow ones do not stack; the answers are
 // read back in configured order, which is the selection order.
-ModelListing Session::list_models() {
+ModelListing Session::list_models(std::string_view only) {
     using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
     std::vector<std::future<Listing>> pending;
-    pending.reserve(providers_.size());
+    std::vector<config::Provider> asked;
     for (const auto& p : providers_) {
+        if (only.empty() || p.name == only) {
+            asked.push_back(p);
+        }
+    }
+    pending.reserve(asked.size());
+    for (const auto& p : asked) {
         pending.push_back(asio::co_spawn(io_, hub_->models(p.name), asio::use_future));
     }
     ModelListing out;
-    for (std::size_t i = 0; i < providers_.size(); ++i) {
-        const auto& p = providers_[i];
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        const auto& p = asked[i];
         auto models = pending[i].get();
         if (!models) {
+            if (models.error().status == 404 || models.error().status == 405) {
+                out.without_list.push_back(p.name);
+            }
             out.failed.push_back(scrubber_->scrub(
                 std::format("{}: {}", p.name, provider::describe(models.error()))));
             log::warn("listing {}", out.failed.back());
@@ -562,13 +601,8 @@ std::expected<void, Error> Session::open_tools() {
             search.backend = "searxng";
             search.url = config_.search->url;
         } else if (!config_.search->brave.empty()) {
-            auto key = keys_->resolve(config_.search->brave);
-            if (!key) {
-                return std::unexpected(setup_error(
-                    std::format("[search] brave key: {}", key.error().message), key.error().fix));
-            }
             search.backend = "brave";
-            search.key = std::move(*key);
+            search.key = search_key_;
         }
     }
     auto backend = tools::web::make_search_backend(search, *web_http_);
@@ -583,7 +617,7 @@ std::expected<void, Error> Session::open_tools() {
         .tasks = tasks_,
         .locks = locks_,
         .bash = {},
-        .secret_env = secret_env_names(providers_),
+        .secret_env = secret_env_names(providers_, config_.search),
         .heavy = nullptr,
         .skills = nullptr,
         .snapshots = nullptr,
@@ -754,7 +788,20 @@ std::expected<void, Error> Session::open_record() {
     saved_messages_ = history_.size();
     if (!history_.empty()) {
         saved_last_ = history_.back();
+        saved_last_id_ = stored->back().id;
     }
+    return launch_.run.model.empty() ? resume_model(still->model) : std::expected<void, Error>{};
+}
+
+std::expected<void, Error> Session::resume_model(const std::string& model) {
+    if (provider_of(model).empty() || model == main_model_) {
+        return {}; // its provider is gone from the config: the default goes on
+    }
+    if (auto ok = check_price(model); !ok) {
+        return ok;
+    }
+    main_model_ = model;
+    staff_ = staff_of(model);
     return {};
 }
 
@@ -782,10 +829,36 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (!crew) {
         return std::unexpected(std::move(crew.error()));
     }
-    hive_ = std::move(crew->hive);
-    compactor_ = std::move(crew->compactor);
+    compactors_.push_back(std::move(crew->compactor));
     judge_ = std::move(crew->judge);
     system_ = std::move(crew->system);
+    const auto subagent_md = library_.get("prompts/subagent.md");
+    if (!subagent_md) {
+        return std::unexpected(setup_error("prompts/subagent.md is not embedded"));
+    }
+    hive_ = agent::Hive::create(
+        io_.get_executor(),
+        agent::HiveDeps{.model = *hub_,
+                        .tools = *toolbox_,
+                        .observer = fanout_,
+                        .shell = *shell_,
+                        .post = *post_,
+                        .ownership = *ownership_,
+                        .staff = *staff_board_,
+                        .resolver = *resolver_,
+                        .roles = project_->roles,
+                        .cwd = cwd_,
+                        .scratch_dir = scratch_dir_,
+                        .commands = &commands_,
+                        .compactor = compactors_.back().get()},
+        agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
+                                                    : agent::kDefaultWidth,
+                         .system = system_,
+                         .brief_template = std::string{*subagent_md},
+                         .max_tokens = 32000,
+                         .window = 128'000,
+                         .compact = {},
+                         .instructions = project_->instructions});
     return {};
 }
 
@@ -808,8 +881,7 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff)
     };
     auto judge_md = prompt_of("prompts/judge.md");
     auto compact_md = prompt_of("prompts/compact.md");
-    auto subagent_md = prompt_of("prompts/subagent.md");
-    for (const auto* p : {&judge_md, &compact_md, &subagent_md}) {
+    for (const auto* p : {&judge_md, &compact_md}) {
         if (!*p) {
             return std::unexpected(p->error());
         }
@@ -826,41 +898,15 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff)
     }
     auto compactor = std::make_unique<agent::Compactor>(
         *hub_, staff.compact, std::move(*compact_md), compact_input);
-    auto hive = agent::Hive::create(
-        io_.get_executor(),
-        agent::HiveDeps{.model = *hub_,
-                        .tools = *toolbox_,
-                        .observer = fanout_,
-                        .shell = *shell_,
-                        .post = *post_,
-                        .ownership = *ownership_,
-                        .staff = *staff_board_,
-                        .resolver = *resolver_,
-                        .roles = project_->roles,
-                        .cwd = cwd_,
-                        .scratch_dir = scratch_dir_,
-                        .commands = &commands_,
-                        .compactor = compactor.get()},
-        agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
-                                                    : agent::kDefaultWidth,
-                         .system = *system,
-                         .brief_template = std::move(*subagent_md),
-                         .max_tokens = 32000,
-                         .window = 128'000,
-                         .compact = {},
-                         .instructions = project_->instructions});
-    return Crew{.system = std::move(*system),
-                .judge = std::move(judge),
-                .compactor = std::move(compactor),
-                .hive = std::move(hive)};
+    return Crew{
+        .system = std::move(*system), .judge = std::move(judge), .compactor = std::move(compactor)};
 }
 
 void Session::install(Crew crew, agent::Staff staff) {
-    block_on([](agent::Hive& old) -> asio::awaitable<void> { co_await old.shutdown(); }(*hive_));
-    hive_ = std::move(crew.hive); // first: the old one points at the old compactor
-    compactor_ = std::move(crew.compactor);
+    compactors_.push_back(std::move(crew.compactor));
     judge_ = std::move(crew.judge);
     system_ = std::move(crew.system);
+    hive_->use(*compactors_.back(), system_);
     staff_ = std::move(staff);
     {
         const std::scoped_lock lock(agent_mutex_);
@@ -877,14 +923,6 @@ std::expected<void, Error> Session::adopt_staff() {
     if (wanted == staff_) {
         return {};
     }
-    if (hive_->running() > 0) {
-        fanout_.on_mail("lol",
-                        "user",
-                        std::format("background agents still run: the main agent stays on {} for "
-                                    "this message",
-                                    staff_.main));
-        return {};
-    }
     if (auto ok = check_price(wanted.main); !ok) {
         return ok;
     }
@@ -896,21 +934,79 @@ std::expected<void, Error> Session::adopt_staff() {
     return {};
 }
 
+std::string Session::profile_in_use() const {
+    const auto name = provider_of(model());
+    const auto p = std::ranges::find_if(providers_, [&](const auto& c) { return c.name == name; });
+    return p == providers_.end() ? std::string{} : p->profile;
+}
+
+// `task {model}` and `set_models {only, roles}`: is any ref not a full one?
+bool Session::names_fuzzy_model(const boost::json::object& args) const {
+    const auto fuzzy = [this](const boost::json::value* v) {
+        return v != nullptr && v->is_string() && !v->get_string().empty() &&
+               provider_of(v->get_string()).empty();
+    };
+    if (fuzzy(args.if_contains("model")) || fuzzy(args.if_contains("only"))) {
+        return true;
+    }
+    const auto* roles = args.if_contains("roles");
+    if (roles == nullptr || !roles->is_object()) {
+        return false;
+    }
+    return std::ranges::any_of(roles->get_object(), [&](const auto& role) {
+        const auto* list = role.value().if_array();
+        return list == nullptr
+                   ? fuzzy(&role.value())
+                   : std::ranges::any_of(*list, [&](const auto& ref) { return fuzzy(&ref); });
+    });
+}
+
+agent::LocalTool Session::with_catalog(agent::LocalTool tool) {
+    tool.run = [this, run = std::move(tool.run)](const provider::ToolCall& call,
+                                                 const agent::CallContext& ctx) {
+        return run_with_catalog(*this, run, call, ctx);
+    };
+    return tool;
+}
+
+// A coroutine with its own parameters, not a capturing lambda. Listing waits on futures, so it
+// runs on the blocking pool; it is a cache read after the first time in 24 h.
+asio::awaitable<agent::CallOutcome> Session::run_with_catalog(Session& s,
+                                                              ToolRun run,
+                                                              provider::ToolCall call,
+                                                              agent::CallContext ctx) {
+    if (s.names_fuzzy_model(call.args)) {
+        auto listing = co_await asio::co_spawn(
+            s.blocking_.get_executor(), list_on_pool(s), asio::use_awaitable);
+        s.resolver_->use(std::move(listing.providers), s.profile_in_use());
+    }
+    co_return co_await run(call, ctx);
+}
+
+asio::awaitable<ModelListing> Session::list_on_pool(Session& s) {
+    co_return s.list_models();
+}
+
 std::expected<std::string, Error> Session::match_model(std::string_view text,
                                                        const ModelListing& listing) const {
-    // An endpoint that lists nothing still serves models: a full ref to it is taken as typed.
-    const auto ref = split_ref(text);
-    const auto named = [&](const auto& p) { return ref && p.name == ref->provider; };
-    const auto listed = std::ranges::find_if(listing.providers, named);
-    if (ref && std::ranges::any_of(providers_, named) &&
-        (listed == listing.providers.end() || listed->models.empty())) {
-        return ref->str();
+    const auto provider = provider_of(text);
+    const auto listed =
+        std::ranges::find_if(listing.providers, [&](const auto& p) { return p.name == provider; });
+    if (!provider.empty() && listed == listing.providers.end()) {
+        // An endpoint without a model list still serves models: the ref is taken as typed. One
+        // that failed to answer says nothing about it, and a typo must not become the default.
+        if (std::ranges::contains(listing.without_list, provider)) {
+            return std::string{text};
+        }
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot check {}: {} did not answer", text, provider),
+                  .fix = "try again, or: lol -m <ref> for one run"});
     }
-    const auto current = split_ref(main_model_);
-    const auto in_use = std::ranges::find_if(
-        providers_, [&](const auto& p) { return current && p.name == current->provider; });
-    auto found = config::resolve(
-        text, listing.providers, in_use == providers_.end() ? std::string{} : in_use->profile);
+    if (listed != listing.providers.end() && listed->models.empty()) {
+        return std::string{text};
+    }
+    auto found = config::resolve(text, listing.providers, profile_in_use());
     if (!found) {
         return std::unexpected(setup_error(found.error().message, found.error().fix));
     }
@@ -918,11 +1014,6 @@ std::expected<std::string, Error> Session::match_model(std::string_view text,
 }
 
 std::expected<void, Error> Session::switch_model(const std::string& ref) {
-    if (hive_->running() > 0) {
-        return std::unexpected(Error{.exit = Exit::stopped,
-                                     .message = "background agents are still working",
-                                     .fix = "wait for them, then: /model"});
-    }
     if (auto ok = check_price(ref); !ok) {
         return ok;
     }
@@ -937,6 +1028,10 @@ std::expected<void, Error> Session::switch_model(const std::string& ref) {
     }
     install(std::move(*crew), std::move(staff));
     return {};
+}
+
+void Session::stop_agents() {
+    block_on([](agent::Hive& hive) -> asio::awaitable<void> { co_await hive.shutdown(); }(*hive_));
 }
 
 std::string Session::model() const {
@@ -1063,7 +1158,7 @@ std::optional<std::string> Session::recall() {
 
 std::expected<void, std::string> Session::compact_now() {
     auto done = block_on([](Session& s) -> asio::awaitable<std::expected<void, std::string>> {
-        co_return co_await s.compactor_->summarise(s.history_, s.system_, agent::Pins{});
+        co_return co_await s.compactors_.back()->summarise(s.history_, s.system_, agent::Pins{});
     }(*this));
     if (done) {
         compacted_ = true;
@@ -1100,11 +1195,11 @@ Outcome Session::run_line(const std::string& line) {
     }
 
     agent::Goal goal(prepared->goal);
-    std::vector<agent::LocalTool> local{hive_->task_tool(), hive_->send_tool("main")};
+    std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (prepared->judged) {
         local.push_back(agent::done_when_tool(goal));
     }
-    local.push_back(staff_board_->tool());
+    local.push_back(with_catalog(staff_board_->tool()));
     agent::ToolSet tools(*toolbox_, std::move(local));
     Checkpointing observer(
         fanout_,
@@ -1125,7 +1220,7 @@ Outcome Session::run_line(const std::string& line) {
                                        .scratch_dir = scratch_dir_,
                                        .inbox = inbox_,
                                        .commands = &commands_,
-                                       .compactor = compactor_.get(),
+                                       .compactor = compactors_.back().get(),
                                        .ownership = ownership_.get(),
                                        .pins = &goal.live_pins()});
     if (auto ok = agent.restore(history_); !ok) {
@@ -1157,7 +1252,7 @@ Outcome Session::run_line(const std::string& line) {
         const std::scoped_lock lock(agent_mutex_);
         agent_ = nullptr;
     }
-    fanout_.finish_text();
+    fanout_.finish_text("main");
     history_ = agent.history();
     staff_board_->end_command();
     save_history();
@@ -1258,6 +1353,7 @@ void Session::save_history() {
 void Session::save_messages(const std::vector<provider::Message>& history) {
     const std::scoped_lock lock(db_mutex_);
     const auto now = std::chrono::system_clock::now();
+    auto last_id = saved_last_id_;
     const auto save = [&]() -> store::Result<void> {
         auto txn = store::Txn::begin(*db_);
         if (!txn) {
@@ -1266,7 +1362,19 @@ void Session::save_messages(const std::vector<provider::Message>& history) {
         // A line typed after an Esc joins the unanswered user message, which is already stored.
         const bool extended = saved_messages_ > 0 && saved_messages_ <= history.size() &&
                               !(history[saved_messages_ - 1] == saved_last_);
-        const bool rewrite = compacted_ || extended;
+        const bool rewrite = compacted_;
+        if (extended && !rewrite) {
+            const auto m = scrub_message(history[saved_messages_ - 1], *scrubber_);
+            if (auto ok = store::messages::update(*db_,
+                                                  last_id,
+                                                  boost::json::serialize(provider::to_json(m)),
+                                                  true,
+                                                  tokens_of(m.usage),
+                                                  now);
+                !ok) {
+                return ok;
+            }
+        }
         if (rewrite) {
             if (auto ok = store::messages::clear(*db_, session_id_); !ok) {
                 return ok;
@@ -1287,6 +1395,7 @@ void Session::save_messages(const std::vector<provider::Message>& history) {
             if (!ok) {
                 return std::unexpected(ok.error());
             }
+            last_id = *ok;
         }
         return txn->commit();
     };
@@ -1294,6 +1403,7 @@ void Session::save_messages(const std::vector<provider::Message>& history) {
         log::warn("saving messages: {}", ok.error().message);
         return; // the next save retries from the same place
     }
+    saved_last_id_ = last_id;
     saved_messages_ = history.size();
     saved_last_ = history.empty() ? provider::Message{} : history.back();
     compacted_ = false;

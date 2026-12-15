@@ -83,6 +83,7 @@ struct Outcome {
 struct ModelListing {
     std::vector<config::CatalogProvider> providers; // those that answered, in configured order
     std::vector<std::string> failed;                // `name: why` for the others
+    std::vector<std::string> without_list; // of those, the endpoints that have no model list
 };
 
 // The composition root of one lol session: config, keys, lol.db, the network, the model hub,
@@ -127,7 +128,10 @@ public:
     [[nodiscard]] std::string model() const;
 
     // `/model`, between runs only, on the thread that calls run_line or while it is idle.
-    [[nodiscard]] ModelListing list_models();
+    // `only`: that provider alone, so a slow one nobody named is not waited for.
+    [[nodiscard]] ModelListing list_models(std::string_view only = {});
+    // The provider a full ref names; empty when `text` is no full ref.
+    [[nodiscard]] std::string provider_of(std::string_view text) const;
     // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
     [[nodiscard]] std::expected<std::string, Error> match_model(std::string_view text,
                                                                 const ModelListing& listing) const;
@@ -157,6 +161,9 @@ public:
 
     [[nodiscard]] boost::asio::io_context& io() { return io_; }
 
+    // Ends every background agent and waits for it. No run may start afterwards.
+    void stop_agents();
+
     // Waits for the startup tasks (maintenance, worktree prune) before exit.
     void finish_background();
 
@@ -177,22 +184,32 @@ private:
     // Refuses `model` under --max-cost when its price is unknown.
     [[nodiscard]] std::expected<void, Error> check_price(const std::string& model);
 
-    // What is built for one staff, and rebuilt when /model changes it.
+    // What is built for one staff, and rebuilt when /model or set_models changes it.
     struct Crew {
         std::string system;
         std::unique_ptr<agent::Judge> judge;
         std::unique_ptr<agent::Compactor> compactor;
-        std::shared_ptr<agent::Hive> hive; // uses the compactor: released first
     };
 
     [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff);
-    // Moves the session to `staff`: the next run uses it. Waits for the old hive to end.
+    // Moves the session to `staff`: the next run and the agents it spawns use it. Background
+    // agents already running finish on what they started with.
     void install(Crew crew, agent::Staff staff);
     // Before a run: what set_models changed for the session since the last one.
     [[nodiscard]] std::expected<void, Error> adopt_staff();
     [[nodiscard]] std::expected<void, Error> open_record();
     // The session `-c` / `-r` names here.
     [[nodiscard]] std::expected<std::int64_t, Error> choose_resumed();
+    // A resumed session goes on with its own model, unless -m names one.
+    [[nodiscard]] std::expected<void, Error> resume_model(const std::string& model);
+    // `tool`, with the provider catalogs read first when a model name in its call is fuzzy.
+    [[nodiscard]] agent::LocalTool with_catalog(agent::LocalTool tool);
+    using ToolRun = decltype(agent::LocalTool::run);
+    static boost::asio::awaitable<agent::CallOutcome>
+    run_with_catalog(Session& s, ToolRun run, provider::ToolCall call, agent::CallContext ctx);
+    static boost::asio::awaitable<ModelListing> list_on_pool(Session& s);
+    [[nodiscard]] bool names_fuzzy_model(const boost::json::object& args) const;
+    [[nodiscard]] std::string profile_in_use() const;
     void start_background();
     // The first line typed names the session in the `-r` picker.
     void title_session(std::string_view line);
@@ -226,6 +243,7 @@ private:
     store::Paths paths_{};
     std::unique_ptr<store::Db> db_; // opened in open_store()
     std::optional<store::SessionLock> lock_;
+    std::int64_t saved_last_id_ = 0; // saved_last_'s row
     std::int64_t session_id_ = 0;
     std::size_t saved_messages_ = 0;
     provider::Message saved_last_{}; // the last of them, as it was then
@@ -236,6 +254,7 @@ private:
     std::vector<config::Provider> providers_;
     std::unique_ptr<config::KeyResolver> keys_;
     std::unique_ptr<config::Scrubber> scrubber_;
+    std::string search_key_;
 
     std::unique_ptr<net::HttpsClient> http_client_;
     std::unique_ptr<provider::NetTransport> transport_;
@@ -268,10 +287,11 @@ private:
     std::unique_ptr<agent::StaffBoard> staff_board_;
     std::unique_ptr<agent::PostOffice> post_;
     std::unique_ptr<agent::Ownership> ownership_;
-    std::unique_ptr<agent::Compactor> compactor_;
+    std::vector<std::unique_ptr<agent::Compactor>> compactors_; // the last is in use; a background
+                                                                // agent may hold an earlier one
     std::unique_ptr<agent::Judge> judge_;
     agent::CommandLog commands_;
-    std::shared_ptr<agent::Hive> hive_;
+    std::shared_ptr<agent::Hive> hive_; // set once, in open_agent
     std::string system_;
     std::shared_ptr<agent::Mailbox> inbox_;
     // The conversation so far; each run builds a fresh Agent (its Goal and done_when are per
