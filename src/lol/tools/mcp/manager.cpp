@@ -87,6 +87,15 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     std::vector<Kept> kept;                               // handle rN = kept[N-1]
     const Kept* find_kept(std::string_view handle) const; // caller holds mu
     std::vector<ServerConfig> desired;
+
+    struct Closing {
+        std::shared_ptr<Client> client;
+        std::shared_ptr<asio::steady_timer> closed; // expires once the client has closed
+    };
+
+    // Clients no server entry holds any more (replaced, removed, a failed handshake), until they
+    // have closed: shutdown waits for them and the destructor kills them.
+    std::vector<Closing> retiring;
     bool reconciling = false;
     bool dirty = false;
     bool stopped = false;
@@ -216,6 +225,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
         auto hs = co_await client->handshake(Clock::now() + self->options.connect_deadline);
         bool keep = false;
+        Closing failed;
         {
             const std::scoped_lock lock(self->mu);
             const auto it = self->servers.find(name);
@@ -239,9 +249,15 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 }
                 self->wake(s);
             }
+            if (!keep) {
+                failed = self->retire(client);
+                if (it != self->servers.end() && it->second.gen == gen) {
+                    it->second.predecessor_closed = failed.closed; // a retry waits for it
+                }
+            }
         }
         if (!keep) {
-            co_await client->transport().close();
+            co_await close_old(self, std::move(failed));
         }
     }
 
@@ -333,16 +349,19 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     // ---- reconcile -----------------------------------------------------------------------------
 
-    struct Closing {
-        std::shared_ptr<Client> client;
-        std::shared_ptr<asio::steady_timer> closed; // null: nothing replaces it
-    };
+    // Puts a client on the retiring list (caller holds mu); close_old() must follow.
+    Closing retire(std::shared_ptr<Client> client) {
+        return retiring.emplace_back(Closing{.client = std::move(client),
+                                             .closed = std::make_shared<asio::steady_timer>(
+                                                 strand, asio::steady_timer::time_point::max())});
+    }
 
-    static asio::awaitable<void> close_old(Closing c) {
+    static asio::awaitable<void> close_old(std::shared_ptr<Impl> self, Closing c) {
         co_await c.client->transport().close();
-        if (c.closed) {
-            c.closed->expires_at(asio::steady_timer::time_point::min()); // wakes a waiting dial
-        }
+        // Wakes whoever waits: the dial that replaces it, a shutdown.
+        c.closed->expires_at(asio::steady_timer::time_point::min());
+        const std::scoped_lock lock(self->mu);
+        std::erase_if(self->retiring, [&c](const Closing& r) { return r.closed == c.closed; });
     }
 
     static asio::awaitable<void> reconcile_loop(std::shared_ptr<Impl> self) {
@@ -365,7 +384,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         continue;
                     }
                     if (it->second.client) {
-                        to_close.push_back({.client = it->second.client, .closed = nullptr});
+                        to_close.push_back(self->retire(it->second.client));
                     }
                     self->wake(it->second);
                     it = self->servers.erase(it);
@@ -388,9 +407,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         }
                         gate = s.predecessor_closed; // never dialled: its wait is still ours
                         if (s.client) {
-                            gate = std::make_shared<asio::steady_timer>(
-                                self->strand, asio::steady_timer::time_point::max());
-                            to_close.push_back({.client = s.client, .closed = gate});
+                            to_close.push_back(self->retire(s.client));
+                            gate = to_close.back().closed;
                         }
                         self->wake(s);
                         self->servers.erase(it);
@@ -420,11 +438,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             // Old servers close side by side: a slow one holds up only the dial that replaces it.
             if (!to_close.empty()) {
                 using Op = decltype(asio::co_spawn(
-                    self->strand, close_old(to_close.front()), asio::deferred));
+                    self->strand, close_old(self, to_close.front()), asio::deferred));
                 std::vector<Op> ops;
                 for (auto& c : to_close) {
-                    ops.push_back(
-                        asio::co_spawn(self->strand, close_old(std::move(c)), asio::deferred));
+                    ops.push_back(asio::co_spawn(
+                        self->strand, close_old(self, std::move(c)), asio::deferred));
                 }
                 auto [order, errors] =
                     co_await asio::experimental::make_parallel_group(std::move(ops))
@@ -445,9 +463,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     static asio::awaitable<void> shutdown_all(std::shared_ptr<Impl> self) {
         std::vector<std::shared_ptr<Client>> clients;
+        std::vector<Closing> retiring;
         {
             const std::scoped_lock lock(self->mu);
             self->stopped = true;
+            retiring = self->retiring;
             for (auto& [name, s] : self->servers) {
                 if (s.client) {
                     clients.push_back(s.client);
@@ -460,6 +480,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
         for (auto& c : clients) {
             co_await c->transport().close();
+        }
+        for (auto& c : retiring) { // being closed already
+            (void)co_await c.closed->async_wait(asio::as_tuple(asio::use_awaitable));
         }
     }
 
@@ -666,6 +689,9 @@ Manager::~Manager() {
             }
             s.client.reset();
             impl_->wake(s);
+        }
+        for (const auto& c : impl_->retiring) {
+            clients.push_back(c.client);
         }
     }
     for (auto& c : clients) {

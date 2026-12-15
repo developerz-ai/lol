@@ -5,10 +5,13 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -289,6 +292,94 @@ TEST_CASE("mcp manager: a changed server starts only after its old process has e
     CHECK(has_tool(listed_one(h, m, "fake"), "t0"));
     CHECK(lol::tools::group_members(pid).empty());
     lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a config replaced while it waits for the old server never starts",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    m.start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    std::istringstream ids(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
+    pid_t pid = 0;
+    ids >> pid;
+    REQUIRE(pid > 0);
+
+    const auto notes = h.dir / "second.jsonl";
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_NOTES", notes.string()}})});
+    boost::asio::co_spawn(h.io, m.list({}), boost::asio::detached); // dials the second: it waits
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "connecting"); }));
+    REQUIRE_FALSE(lol::tools::group_members(pid).empty());
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_EXTRA", "1"}})});
+    CHECK(has_line(m.status(), "fake: connecting")); // the third waits its turn as well
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    CHECK(has_tool(listed_one(h, m, "fake"), "t0"));
+    CHECK(lol::tools::group_members(pid).empty());
+    CHECK_FALSE(std::filesystem::exists(notes));
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: shutdown and destruction cover a server a reload is still closing",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    std::optional<Manager> m;
+    m.emplace(h.io.get_executor(), fast_options(), nullptr, nullptr);
+    m->start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m->settled(); }));
+    std::istringstream ids(text_of(lol::test::run(h.io, m->call("fake", "whoami", {}))));
+    pid_t pid = 0;
+    ids >> pid;
+    REQUIRE(pid > 0);
+    m->reconcile({});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m->servers().empty(); }));
+    REQUIRE_FALSE(lol::tools::group_members(pid).empty()); // removed, still closing
+    SECTION("shutdown returns once it is gone") {
+        lol::test::run(h.io, m->shutdown());
+        CHECK(lol::tools::group_members(pid).empty());
+    }
+    SECTION("the destructor kills it, with nothing left to run the executor") {
+        m.reset();
+        CHECK(lol::tools::group_members(pid).empty());
+    }
+}
+
+TEST_CASE("mcp manager: shutdown waits for a server whose handshake just failed",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    pid_t pid = 0;
+    auto o = fast_options();
+    o.connect_deadline = 200ms;
+    o.stdio.hooks.on_spawn = [&pid](pid_t p, std::string_view) {
+        pid = p;
+        return std::uint64_t{1};
+    };
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    m.start({fake_stdio("fake", {{"FAKE_MCP_SILENT", "1"}, {"FAKE_MCP_IGNORE_EOF", "1"}})});
+    boost::asio::co_spawn(h.io, m.list({}), boost::asio::detached);
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "fake: down"); }));
+    REQUIRE(pid > 0);
+    REQUIRE_FALSE(lol::tools::group_members(pid).empty()); // down, still closing
+    lol::test::run(h.io, m.shutdown());
+    CHECK(lol::tools::group_members(pid).empty());
+}
+
+TEST_CASE("mcp manager: two servers on one URL never share a cached list", "[tools][mcp]") {
+    ServerConfig a;
+    a.name = "work";
+    a.kind = Kind::http;
+    a.url = "https://mcp.example.test/mcp";
+    auto b = a;
+    b.name = "home";
+    CHECK(config_hash(a) != config_hash(b));
 }
 
 TEST_CASE("mcp manager: a read-only call is not sent once the tool loses its read-only mark",
