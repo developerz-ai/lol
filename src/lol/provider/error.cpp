@@ -7,8 +7,8 @@
 namespace lol::provider {
 
 std::string_view to_string(ErrorKind kind) {
-    static constexpr std::array<std::string_view, 6> kNames{
-        "transport", "cancelled", "http", "stream", "truncated", "config"};
+    static constexpr std::array<std::string_view, 7> kNames{
+        "transport", "cancelled", "http", "stream", "truncated", "config", "store"};
     return kNames.at(std::to_underlying(kind));
 }
 
@@ -35,6 +35,7 @@ bool is_retryable(const Error& error) {
         }
     case ErrorKind::cancelled:
     case ErrorKind::config:
+    case ErrorKind::store:
         return false;
     }
     return false;
