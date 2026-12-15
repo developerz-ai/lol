@@ -293,8 +293,8 @@ TEST_CASE("router: cancelling a backoff wait returns cancelled, not an exception
     io.run();
     CHECK(std::chrono::steady_clock::now() - start < milliseconds{900}); // the 1 s backoff
     CHECK_FALSE(thrown);
-    REQUIRE(result.has_value());
-    REQUIRE_FALSE(result->has_value());
-    CHECK(result->error().kind == ErrorKind::cancelled);
+    const auto& outcome = must(result);
+    REQUIRE_FALSE(outcome.has_value());
+    CHECK(outcome.error().kind == ErrorKind::cancelled);
     CHECK(transport.requests.size() == 1);
 }

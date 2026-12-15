@@ -61,7 +61,7 @@ inline std::filesystem::path fixture_dir() {
 }
 
 inline std::string read_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
+    const std::ifstream in(path, std::ios::binary);
     if (!in) {
         throw std::runtime_error("missing fixture " + path.string());
     }
