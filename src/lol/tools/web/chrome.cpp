@@ -1,0 +1,47 @@
+#include "lol/tools/web/chrome.hpp"
+
+namespace lol::tools::web {
+
+namespace {
+
+constexpr std::string_view kVersion = "143";
+constexpr std::string_view kUserAgent =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 "
+    "Safari/537.36";
+
+std::string sec_ch_ua() {
+    return std::string(R"("Google Chrome";v=")") + std::string(kVersion) + R"(", "Chromium";v=")" +
+           std::string(kVersion) + R"(", "Not A(Brand";v="24")";
+}
+
+} // namespace
+
+Headers chrome_headers() {
+    return {
+        {"sec-ch-ua", sec_ch_ua()},
+        {"sec-ch-ua-mobile", "?0"},
+        {"sec-ch-ua-platform", "\"Linux\""},
+        {"Upgrade-Insecure-Requests", "1"},
+        {"User-Agent", std::string(kUserAgent)},
+        {"Accept",
+         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,"
+         "*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"},
+        {"Sec-Fetch-Site", "none"},
+        {"Sec-Fetch-Mode", "navigate"},
+        {"Sec-Fetch-User", "?1"},
+        {"Sec-Fetch-Dest", "document"},
+        {"Accept-Encoding", "gzip, deflate, br"},
+        {"Accept-Language", "en-US,en;q=0.9"},
+    };
+}
+
+Headers api_headers() {
+    return {
+        {"User-Agent", std::string(kUserAgent)},
+        {"Accept", "application/json"},
+        {"Accept-Encoding", "gzip, deflate, br"},
+        {"Accept-Language", "en-US,en;q=0.9"},
+    };
+}
+
+} // namespace lol::tools::web

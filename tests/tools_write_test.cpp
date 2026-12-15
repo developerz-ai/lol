@@ -1,0 +1,158 @@
+#include "lol/tools/builtin.hpp"
+
+#include "support/tools_fakes.hpp"
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <boost/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+
+using lol::test::ToolHarness;
+
+namespace {
+
+bool has(const std::string& s, std::string_view part) {
+    return s.find(part) != std::string::npos;
+}
+
+lol::tools::ToolResult write(ToolHarness& h, std::string_view path, std::string_view content) {
+    return h.call(lol::tools::write_tool(), {{"path", path}, {"content", content}});
+}
+
+void read_it(ToolHarness& h, std::string_view path) {
+    REQUIRE_FALSE(h.call(lol::tools::read_tool(), {{"path", path}}).is_error);
+}
+
+} // namespace
+
+TEST_CASE("write: refuses to overwrite a file it never read", "[tools][write]") {
+    ToolHarness h;
+    put(h.dir, "a.txt", "precious\n");
+    const auto r = write(h, "a.txt", "clobber\n");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "read it first"));
+    CHECK(slurp(h.dir, "a.txt") == "precious\n");
+}
+
+TEST_CASE("write: refuses a stale overwrite", "[tools][write]") {
+    ToolHarness h;
+    put(h.dir, "a.txt", "v1\n");
+    read_it(h, "a.txt");
+    put(h.dir, "a.txt", "v2 from the user\n");
+    const auto r = write(h, "a.txt", "v3\n");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "read it again"));
+    CHECK(slurp(h.dir, "a.txt") == "v2 from the user\n");
+}
+
+TEST_CASE("write: refuses omission placeholders", "[tools][write]") {
+    ToolHarness h;
+    const auto r = write(h, "a.cpp", "int main() {\n    // ... rest of code\n}\n");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "line 2 is an omission placeholder"));
+    CHECK_FALSE(std::filesystem::exists(h.dir / "a.cpp"));
+}
+
+TEST_CASE("write: refuses pasted read prefixes", "[tools][write]") {
+    ToolHarness h;
+    const auto r = write(h, "a.txt", "1: one\n2: two\n3: three\n");
+    CHECK(r.is_error);
+    CHECK(has(r.content, "strip the line numbers"));
+}
+
+TEST_CASE("write: refuses .git, lockfiles and huge content", "[tools][write]") {
+    ToolHarness h;
+    CHECK(has(write(h, ".git/config", "x").content, ".git/"));
+    CHECK(has(write(h, "yarn.lock", "x").content, "yarn install"));
+    CHECK(has(write(h, "big.txt", std::string(6UZ * 1024 * 1024, 'a')).content,
+              "refuses files over"));
+}
+
+TEST_CASE("write: creates parent dirs and counts lines", "[tools][write]") {
+    ToolHarness h;
+    const auto r = write(h, "deep/er/new.txt", "a\nb\n");
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "wrote 2 lines"));
+    CHECK(slurp(h.dir, "deep/er/new.txt") == "a\nb\n");
+    // its own write counts as seen: a rewrite needs no read
+    CHECK_FALSE(write(h, "deep/er/new.txt", "c\n").is_error);
+    CHECK(slurp(h.dir, "deep/er/new.txt") == "c\n");
+}
+
+TEST_CASE("write: keeps mode, BOM and CRLF of the old file", "[tools][write]") {
+    ToolHarness h;
+    const auto p = put(h.dir,
+                       "w.bat",
+                       "\xEF\xBB\xBF"
+                       "@echo off\r\n");
+    REQUIRE(::chmod(p.c_str(), 0755) == 0);
+    read_it(h, "w.bat");
+    REQUIRE_FALSE(write(h, "w.bat", "@echo on\nexit\n").is_error);
+    CHECK(slurp(h.dir, "w.bat") == "\xEF\xBB\xBF"
+                                   "@echo on\r\nexit\r\n");
+    struct stat st{};
+    REQUIRE(::stat(p.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0755);
+}
+
+TEST_CASE("write: through a symlink edits the target and keeps the link", "[tools][write]") {
+    ToolHarness h;
+    put(h.dir, "real.txt", "old\n");
+    std::filesystem::create_symlink(h.dir / "real.txt", h.dir / "link.txt");
+    read_it(h, "link.txt");
+    REQUIRE_FALSE(write(h, "link.txt", "new\n").is_error);
+    CHECK(std::filesystem::is_symlink(h.dir / "link.txt"));
+    CHECK(slurp(h.dir, "real.txt") == "new\n");
+}
+
+TEST_CASE("write: a hard-linked file is refused, every link unchanged", "[tools][write]") {
+    ToolHarness h;
+    put(h.dir, "one.txt", "old\n");
+    std::filesystem::create_hard_link(h.dir / "one.txt", h.dir / "two.txt");
+    read_it(h, "one.txt");
+    const auto r = write(h, "one.txt", "new\n");
+    CHECK(r.is_error);
+    CHECK(r.content.find("has 2 hard links") != std::string::npos);
+    CHECK(r.content.find("cp -p") != std::string::npos);
+    CHECK(slurp(h.dir, "one.txt") == "old\n");
+    CHECK(slurp(h.dir, "two.txt") == "old\n");
+}
+
+TEST_CASE("write: `missing/..` in a symlink target is refused, never collapsed", "[tools][write]") {
+    ToolHarness h;
+    put(h.dir, "existing.txt", "keep\n");
+    std::filesystem::create_symlink("missing/../existing.txt", h.dir / "link.txt");
+    const auto r = write(h, "link.txt", "clobber\n");
+    CHECK(r.is_error);
+    CHECK(r.content.find("does not exist") != std::string::npos);
+    CHECK(slurp(h.dir, "existing.txt") == "keep\n");
+}
+
+TEST_CASE("write: through a link into a missing directory creates that directory",
+          "[tools][write]") {
+    ToolHarness h;
+    std::filesystem::create_symlink("newdir/file.txt", h.dir / "link.txt");
+    const auto r = write(h, "link.txt", "made\n");
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "newdir/file.txt") == "made\n");
+    CHECK(std::filesystem::is_symlink(h.dir / "link.txt"));
+}
+
+TEST_CASE("write: a scratch file at the repo root is redirected to tmp/lol", "[tools][write]") {
+    ToolHarness h;
+    h.repo_root = h.dir.path();
+    const auto r = write(h, "debug.log", "trace\n");
+    CHECK_FALSE(r.is_error);
+    CHECK_FALSE(std::filesystem::exists(h.dir / "debug.log"));
+    CHECK(has(r.content, "tmp/lol"));
+}
+
+TEST_CASE("write: no temp files left behind", "[tools][write]") {
+    ToolHarness h;
+    REQUIRE_FALSE(write(h, "a.txt", "x\n").is_error);
+    for (const auto& e : std::filesystem::directory_iterator(h.dir.path())) {
+        CHECK_FALSE(e.path().filename().string().starts_with(".a.txt.lol-"));
+    }
+}

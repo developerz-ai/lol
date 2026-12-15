@@ -1,0 +1,105 @@
+#pragma once
+
+// Pure text matching for the edit tool (16 § Data structures, research coding-agents § 2): the
+// matching ladder, the miss hint and the file-convention helpers. No I/O; table-tested.
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::tools::edit {
+
+// A byte range [begin, end) of the text that was searched. Always a literal slice of it.
+struct Span {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
+// The ladder, loosest last. A looser rung only runs when every stricter one found nothing.
+enum class Rung : std::uint8_t {
+    exact,       // byte for byte
+    typographic, // curly quotes, dashes, NBSP folded to ASCII, one char to one char
+    trailing_ws, // whole lines, trailing whitespace ignored
+    whitespace,  // whole lines, indentation and inner whitespace runs ignored
+};
+
+[[nodiscard]] std::string_view to_string(Rung r) noexcept;
+
+struct Match {
+    Rung rung = Rung::exact;
+    std::vector<Span> spans; // non-overlapping, in order; never empty
+};
+
+// Every non-overlapping occurrence of `old` in `text` on the strictest rung that finds one.
+// nullopt: no rung matched. Fuzzy matches whose span is far larger than `old` are dropped
+// (a loose comparison must never land on a region the model never saw whole).
+[[nodiscard]] std::optional<Match> find(std::string_view text, std::string_view old);
+
+// The model sent XML-escaped text (&lt; &gt; &amp; &quot; &apos; &#39; &#10;); nullopt when
+// there is nothing to unescape.
+[[nodiscard]] std::optional<std::string> xml_unescape(std::string_view s);
+
+// Why an edit missed, phrased as the next move: "already applied" when `new_text` is in the file
+// and `old` is not, else the 12 numbered lines where `old` came closest (line-vote alignment).
+[[nodiscard]] std::string
+miss_hint(std::string_view text, std::string_view old, std::string_view new_text);
+
+// 1-based line number of a byte offset.
+[[nodiscard]] std::size_t line_of(std::string_view text, std::size_t offset);
+
+// "+a −b" line counts of replacing `removed` by `added`.
+[[nodiscard]] std::size_t count_lines(std::string_view s) noexcept;
+
+// The file's conventions, kept across an edit: BOM, dominant line ending.
+struct Conventions {
+    bool bom = false;
+    bool crlf = false;
+};
+
+// Splits raw file bytes into conventions + LF text, and remembers where each removed CR was, so
+// unedited regions are copied back byte for byte.
+class Normalized {
+public:
+    explicit Normalized(std::string_view raw);
+
+    [[nodiscard]] const std::string& text() const noexcept { return text_; }
+
+    [[nodiscard]] Conventions conventions() const noexcept { return conv_; }
+
+    // Offset in the raw bytes of a text offset (a span's begin or end).
+    [[nodiscard]] std::size_t raw_offset(std::size_t text_offset) const;
+
+private:
+    std::string text_;
+    Conventions conv_;
+    std::vector<std::size_t> cr_before_; // text offsets of '\n's that had a CR before them
+};
+
+// The replacement as the file spells line endings.
+[[nodiscard]] std::string with_endings(std::string_view lf_text, bool crlf);
+
+// "npm install" for package-lock.json, …; nullopt when the file is not a lockfile.
+[[nodiscard]] std::optional<std::string_view> lockfile_command(const std::filesystem::path& p);
+
+// Any component is `.git`: git executes what lives there (hooks, config); edit/write refuse.
+[[nodiscard]] bool inside_git_dir(const std::filesystem::path& p);
+
+// The refusal both edit and write give for a path inside .git/ or a lockfile; nullopt = writable.
+[[nodiscard]] std::optional<std::string> refuse_path(const std::filesystem::path& p);
+// The paths a write to `p` touches: `p`, plus where its symlinks lead when that differs. Every
+// one must pass the ownership check (files_owned).
+[[nodiscard]] std::vector<std::filesystem::path> write_targets(const std::filesystem::path& p);
+
+// Lines like `// ... rest of code` or `# ... existing code ...`: an omission the model left in
+// place of real content. Returns the first such line (1-based), or 0.
+[[nodiscard]] std::size_t omission_placeholder(std::string_view content);
+
+// A run of >= 3 lines carrying the read tool's `N: ` prefix (pasted read output). 1-based line of
+// the run's start, or 0.
+[[nodiscard]] std::size_t pasted_read_prefix(std::string_view content);
+
+} // namespace lol::tools::edit

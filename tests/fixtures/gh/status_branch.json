@@ -1,0 +1,58 @@
+{
+  "data": {
+    "repository": {
+      "pullRequests": {
+        "nodes": [
+          {
+            "number": 34,
+            "url": "https://github.com/acme/widget/pull/34",
+            "state": "OPEN",
+            "headRefOid": "feedfacefeedfacefeedfacefeedfacefeedface",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "isDraft": false,
+            "reviewThreads": {
+              "nodes": []
+            },
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "committedDate": "2026-12-14T09:58:00Z",
+                    "statusCheckRollup": {
+                      "contexts": {
+                        "nodes": [
+                          {
+                            "__typename": "CheckRun",
+                            "name": "build",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "startedAt": "2026-12-14T10:00:00Z",
+                            "completedAt": "2026-12-14T10:03:12Z",
+                            "databaseId": 401,
+                            "checkSuite": {
+                              "workflowRun": {
+                                "databaseId": 9001
+                              }
+                            },
+                            "steps": {
+                              "totalCount": 6
+                            },
+                            "annotations": {
+                              "nodes": []
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

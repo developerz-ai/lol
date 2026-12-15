@@ -1,0 +1,478 @@
+#include "lol/tools/tool.hpp"
+
+#include "lol/tools/fs.hpp"
+
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <format>
+#include <print>
+#include <utility>
+
+namespace lol::tools {
+
+boost::json::object schema(std::string_view json_text) {
+    boost::system::error_code ec;
+    auto v = boost::json::parse(json_text, ec);
+    if (ec || !v.is_object()) {
+        std::println(stderr, "lol: bad built-in tool schema: {}", json_text);
+        std::abort();
+    }
+    return std::move(v.get_object());
+}
+
+namespace json = boost::json;
+
+std::filesystem::path Ctx::resolve(std::string_view path) const {
+    std::filesystem::path p(path);
+    // Only `~` and `~/…`: `~notes` is a relative file name (and `~user` is not expanded).
+    if (path == "~" || path.starts_with("~/")) {
+        // lol never calls setenv once its threads run, so this read cannot race a write.
+        // NOLINTNEXTLINE(concurrency-mt-unsafe)
+        if (const char* home = std::getenv("HOME"); home != nullptr) {
+            p = path == "~" ? std::filesystem::path(home)
+                            : std::filesystem::path(home) / std::string(path.substr(2));
+        }
+    }
+    if (p.is_relative()) {
+        p = cwd / p;
+    }
+    // Directories resolve the kernel's way (a symlink before a later `..`), so `alias/../file`
+    // names the file read, edit and write all reach; the last name stays as given (a symlink there
+    // is followed by the write itself). Never lexically: that would pick a different file.
+    const auto name = p.filename();
+    const bool dir_like = name.empty() || name == "." || name == "..";
+    if (auto dir = resolve_dirs(dir_like ? p : p.parent_path())) {
+        return dir_like ? *dir : *dir / name;
+    }
+    return p; // `missing/..`: left as given, so the filesystem call fails as the kernel would
+}
+
+std::expected<void, std::string> Registry::add(Tool tool) {
+    if (find(tool.name) != nullptr) {
+        return std::unexpected(std::format("tool {} is already registered", tool.name));
+    }
+    tools_.push_back(std::move(tool));
+    return {};
+}
+
+void Registry::remove_prefix(std::string_view prefix) {
+    std::erase_if(tools_, [&](const Tool& t) { return t.name.starts_with(prefix); });
+}
+
+const Tool* Registry::find(std::string_view name) const {
+    const auto it = std::ranges::find(tools_, name, &Tool::name);
+    return it == tools_.end() ? nullptr : &*it;
+}
+
+std::vector<std::string> Registry::names() const {
+    std::vector<std::string> out;
+    out.reserve(tools_.size());
+    for (const auto& t : tools_) {
+        out.push_back(t.name);
+    }
+    return out;
+}
+
+json::array Registry::definitions() const {
+    json::array out;
+    out.reserve(tools_.size());
+    for (const auto& t : tools_) {
+        out.push_back(json::object{
+            {"name", t.name}, {"description", t.description}, {"input_schema", t.schema}});
+    }
+    return out;
+}
+
+namespace {
+
+struct Alias {
+    std::string_view from;
+    std::string_view to;
+};
+
+// Names models carry over from other harnesses (contracts § 3).
+constexpr std::array kToolAliases{
+    Alias{"shell", "bash"},
+    Alias{"run_shell_command", "bash"},
+    Alias{"read_file", "read"},
+    Alias{"view", "read"},
+    Alias{"str_replace", "edit"},
+    Alias{"replace", "edit"},
+    Alias{"write_file", "write"},
+};
+
+// Argument names from the same harnesses; applied only when the schema lacks the alias itself.
+constexpr std::array kArgAliases{
+    Alias{"file_path", "path"},
+    Alias{"filePath", "path"},
+    Alias{"old_string", "old"},
+    Alias{"oldString", "old"},
+    Alias{"old_str", "old"},
+    Alias{"new_string", "new"},
+    Alias{"newString", "new"},
+    Alias{"new_str", "new"},
+    Alias{"replace_all", "all"},
+    Alias{"replaceAll", "all"},
+};
+
+std::string fold(std::string_view s, bool drop_separators) {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        if (drop_separators && (c == '_' || c == '-' || c == ' ')) {
+            continue;
+        }
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+std::string available(const Registry& registry) {
+    std::string out;
+    for (const auto& n : registry.names()) {
+        out += out.empty() ? "" : ", ";
+        out += n;
+    }
+    return out;
+}
+
+std::expected<const Tool*, std::string> resolve_name(const Registry& registry,
+                                                     std::string_view name) {
+    if (const auto* t = registry.find(name)) {
+        return t;
+    }
+    for (const auto& a : kToolAliases) {
+        if (fold(a.from, true) == fold(name, true)) {
+            if (const auto* t = registry.find(a.to)) {
+                return t;
+            }
+        }
+    }
+    for (const bool drop : {false, true}) {
+        const Tool* hit = nullptr;
+        int hits = 0;
+        for (const auto& t : registry.all()) {
+            if (fold(t.name, drop) == fold(name, drop)) {
+                hit = &t;
+                ++hits;
+            }
+        }
+        if (hits == 1) {
+            return hit;
+        }
+        if (hits > 1) {
+            return std::unexpected(
+                std::format("tool name {} is ambiguous; available: {}", name, available(registry)));
+        }
+    }
+    return std::unexpected(
+        std::format("unknown tool {}; available: {}", name, available(registry)));
+}
+
+std::string_view type_of(const json::object& schema) {
+    if (const auto* t = schema.if_contains("type"); t != nullptr && t->is_string()) {
+        return t->get_string();
+    }
+    return {};
+}
+
+std::optional<json::value> parse_json(std::string_view text) {
+    boost::system::error_code ec;
+    auto v = json::parse(text, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    return v;
+}
+
+json::value coerce(json::value v, const json::object& schema);
+
+// [INT64_MIN, 2^63): the doubles that convert to int64 without undefined behaviour.
+constexpr double kInt64Min = -9223372036854775808.0;
+constexpr double kInt64End = 9223372036854775808.0;
+
+// A whole number (1e30, inf) that no int64 holds.
+bool whole_out_of_range(double d) {
+    return d == std::trunc(d) && !(d >= kInt64Min && d < kInt64End);
+}
+
+json::object coerce_object(json::object obj, const json::object& schema) {
+    const auto* props = schema.if_contains("properties");
+    if (props == nullptr || !props->is_object()) {
+        return obj;
+    }
+    const auto& p = props->get_object();
+    for (const auto& a : kArgAliases) {
+        if (!p.contains(a.from) && p.contains(a.to) && obj.contains(a.from) &&
+            !obj.contains(a.to)) {
+            // take the value out first: inserting a.to may grow obj and move every element
+            json::value value = std::move(obj[a.from]);
+            obj.erase(a.from);
+            obj[a.to] = std::move(value);
+        }
+    }
+    json::object out;
+    for (auto& [k, v] : obj) {
+        if (v.is_null()) {
+            continue; // null placeholders mean "not given"
+        }
+        const auto* sub = p.if_contains(k);
+        out[k] = (sub != nullptr && sub->is_object()) ? coerce(v, sub->get_object()) : v;
+    }
+    return out;
+}
+
+json::value coerce(json::value v, const json::object& schema) {
+    const auto type = type_of(schema);
+    if (v.is_string()) {
+        const std::string_view s = v.get_string();
+        if (type == "integer") {
+            std::int64_t n = 0;
+            const auto r = std::from_chars(s.data(), s.data() + s.size(), n);
+            if (r.ec == std::errc{} && r.ptr == s.data() + s.size()) {
+                return n;
+            }
+        } else if (type == "number") {
+            double d = 0;
+            const auto r = std::from_chars(s.data(), s.data() + s.size(), d);
+            if (r.ec == std::errc{} && r.ptr == s.data() + s.size()) {
+                return d;
+            }
+        } else if (type == "boolean") {
+            if (s == "true" || s == "True") {
+                return true;
+            }
+            if (s == "false" || s == "False") {
+                return false;
+            }
+        } else if (type == "array" || type == "object") {
+            // Only JSON of that shape replaces the string: "2026" stays a string (and an array
+            // of strings wraps it below), never the number 2026.
+            if (auto parsed = parse_json(s);
+                parsed && (type == "array" ? parsed->is_array() : parsed->is_object())) {
+                v = std::move(*parsed);
+            }
+        }
+    }
+    if (type == "integer" && v.is_double()) {
+        // 20.0 → 20; anything outside int64 or fractional stays a double and fails validation
+        const double d = v.get_double();
+        if (d >= kInt64Min && d < kInt64End && d == std::trunc(d)) {
+            return static_cast<std::int64_t>(d);
+        }
+    }
+    if (type == "array" && !v.is_array() && !v.is_null()) {
+        // A lone item where a list is expected: ["x"], not an error.
+        if (const auto* items = schema.if_contains("items");
+            items != nullptr && items->is_object() && (type_of(items->get_object()) != "array")) {
+            json::array one;
+            one.push_back(coerce(std::move(v), items->get_object()));
+            return one;
+        }
+    }
+    if (v.is_array()) {
+        if (const auto* items = schema.if_contains("items");
+            items != nullptr && items->is_object()) {
+            json::array out;
+            for (auto& e : v.get_array()) {
+                out.push_back(coerce(e, items->get_object()));
+            }
+            return out;
+        }
+    }
+    if (v.is_object() && type == "object") {
+        return coerce_object(std::move(v.get_object()), schema);
+    }
+    return v;
+}
+
+bool matches(const json::value& v, std::string_view type) {
+    if (type == "string") {
+        return v.is_string();
+    }
+    if (type == "integer") {
+        return v.is_int64(); // a uint64 is past INT64_MAX: no tool takes it
+    }
+    if (type == "number") {
+        return v.is_number();
+    }
+    if (type == "boolean") {
+        return v.is_bool();
+    }
+    if (type == "array") {
+        return v.is_array();
+    }
+    if (type == "object") {
+        return v.is_object();
+    }
+    return true;
+}
+
+std::expected<void, std::string>
+check(const json::value& v, const json::value& schema_value, const std::string& where);
+
+std::expected<void, std::string>
+check(const json::value& v, const json::object& schema, const std::string& where) {
+    const auto type = type_of(schema);
+    if (type == "integer" &&
+        (v.is_uint64() || (v.is_double() && whole_out_of_range(v.get_double())))) {
+        return std::unexpected(std::format("{} is out of range (a 64-bit signed integer)", where));
+    }
+    if (!type.empty() && !matches(v, type)) {
+        return std::unexpected(std::format("{} must be {}", where, type));
+    }
+    if (const auto* e = schema.if_contains("enum"); e != nullptr && e->is_array()) {
+        if (std::ranges::find(e->get_array(), v) == e->get_array().end()) {
+            return std::unexpected(std::format("{} must be one of {}", where, json::serialize(*e)));
+        }
+    }
+    if (v.is_array()) {
+        const auto n = static_cast<std::int64_t>(v.get_array().size());
+        if (const auto* m = schema.if_contains("minItems");
+            m != nullptr && n < m->to_number<std::int64_t>()) {
+            return std::unexpected(
+                std::format("{} needs at least {} items", where, m->to_number<std::int64_t>()));
+        }
+        if (const auto* m = schema.if_contains("maxItems");
+            m != nullptr && n > m->to_number<std::int64_t>()) {
+            return std::unexpected(
+                std::format("{} takes at most {} items", where, m->to_number<std::int64_t>()));
+        }
+        if (const auto* items = schema.if_contains("items"); items != nullptr) {
+            std::size_t i = 0;
+            for (const auto& e : v.get_array()) {
+                if (auto r = check(e, *items, std::format("{}[{}]", where, i++)); !r) {
+                    return r;
+                }
+            }
+        }
+    }
+    if (v.is_object() && type == "object") {
+        const auto& obj = v.get_object();
+        const auto* props = schema.if_contains("properties");
+        if (const auto* req = schema.if_contains("required"); req != nullptr && req->is_array()) {
+            for (const auto& r : req->get_array()) {
+                if (r.is_string() && !obj.contains(r.get_string())) {
+                    return std::unexpected(std::format("{}missing required field {}",
+                                                       where.empty() ? "" : where + ": ",
+                                                       std::string_view(r.get_string())));
+                }
+            }
+        }
+        // Undeclared fields: refused (a typo the model can fix) unless the schema opens them up
+        // with additionalProperties, as MCP servers do.
+        // A schema without `properties` declares no field: every field is an extra one, held to
+        // additionalProperties when it is given (JSON Schema allows any field when it is not).
+        const auto* extra = schema.if_contains("additionalProperties");
+        const bool open = extra != nullptr && !(extra->is_bool() && !extra->get_bool());
+        const bool declared = props != nullptr && props->is_object();
+        if (declared || extra != nullptr) {
+            static const json::object kNone;
+            const auto& named = declared ? props->get_object() : kNone;
+            for (const auto& [k, sub] : obj) {
+                const auto* ps = named.if_contains(k);
+                const auto field = where.empty() ? std::string(k)
+                                                 : std::format("{}.{}", where, std::string_view(k));
+                if (ps == nullptr && open) {
+                    if (auto r = check(sub, *extra, field); !r) {
+                        return r;
+                    }
+                    continue;
+                }
+                if (ps == nullptr) {
+                    std::string known;
+                    for (const auto& [pk, unused] : named) {
+                        known += known.empty() ? "" : ", ";
+                        known += pk;
+                    }
+                    return std::unexpected(
+                        known.empty() ? std::format("unknown field {}; it takes no fields", field)
+                                      : std::format("unknown field {}; fields: {}", field, known));
+                }
+                if (auto r = check(sub, *ps, field); !r) {
+                    return r;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+// A subschema may be an object or a boolean (true: anything, false: nothing).
+std::expected<void, std::string>
+check(const json::value& v, const json::value& schema_value, const std::string& where) {
+    if (schema_value.is_object()) {
+        return check(v, schema_value.get_object(), where);
+    }
+    if (schema_value.is_bool() && !schema_value.get_bool()) {
+        return std::unexpected(std::format("{} is not allowed", where));
+    }
+    return {};
+}
+
+} // namespace
+
+std::expected<void, std::string> validate(const json::object& schema, const Args& args) {
+    return check(json::value(args), schema, "");
+}
+
+std::expected<Repaired, std::string>
+repair(const Registry& registry, std::string_view name, const json::value& raw_args) {
+    auto tool = resolve_name(registry, name);
+    if (!tool) {
+        return std::unexpected(tool.error());
+    }
+    const Tool& t = **tool;
+    json::value v = raw_args;
+    if (v.is_string()) {
+        auto parsed = parse_json(v.get_string());
+        if (!parsed) {
+            return std::unexpected(std::format(
+                "{}: arguments are not JSON; schema: {}", t.name, json::serialize(t.schema)));
+        }
+        v = std::move(*parsed);
+    }
+    if (v.is_null()) {
+        v = json::object{};
+    }
+    if (!v.is_object()) {
+        return std::unexpected(std::format(
+            "{}: arguments must be an object; schema: {}", t.name, json::serialize(t.schema)));
+    }
+    auto& raw = v.get_object();
+    // edit called in the single str_replace shape → edits:[{old,new,all}] (item aliases are
+    // mapped by the items schema below)
+    if (t.name == "edit" && !raw.contains("edits")) {
+        json::object e;
+        for (const auto* k : {"old", "new", "all"}) {
+            for (const auto& a : kArgAliases) {
+                if (a.to == k && raw.contains(a.from)) {
+                    e[a.from] = raw[a.from];
+                    raw.erase(a.from);
+                }
+            }
+            if (raw.contains(k)) {
+                e[k] = raw[k];
+                raw.erase(k);
+            }
+        }
+        if (!e.empty()) {
+            raw["edits"] = json::array{std::move(e)};
+        }
+    }
+    auto args = coerce_object(std::move(raw), t.schema);
+    if (auto ok = validate(t.schema, args); !ok) {
+        return std::unexpected(
+            std::format("{}: {}; schema: {}", t.name, ok.error(), json::serialize(t.schema)));
+    }
+    return Repaired{.tool = &t, .args = std::move(args)};
+}
+
+} // namespace lol::tools

@@ -7,6 +7,7 @@ lol asks nothing. The few brakes it has exist to keep **repos** clean, and each 
 |---|---|---|
 | Worktree placement | `git worktree add <path>` outside `<repo>/.claude/worktrees/` | refuse, return the correct command ([06](06-worktrees-and-queues.md)) |
 | No secrets in git | `git commit` whose staged diff matches key patterns (`sk-…`, `mar_live_…`, `ghp_…`, PEM headers, `.env`) | refuse, name the file:line, suggest `.gitignore` |
+| A commit runs alone | `git commit` in a bash call with any other command (only `cd <dir> &&` before it, or `git -C`), so what is scanned is exactly what is committed | refuse, listing the separate calls to run in order |
 | No root clutter | `write` of a scratch-looking file at repo root (`*.log`, `notes*.md`, `test_*.py` one-offs, `out.*`) | write it to `tmp/lol/` instead, tell the model the real path |
 | No `git stash` | any `git stash` | refuse: agents share the checkout; the stash is one global stack |
 | No force-push to default branch | `git push -f` / `--force` to `main`/`master` | refuse |

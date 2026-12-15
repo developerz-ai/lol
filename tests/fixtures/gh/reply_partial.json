@@ -1,0 +1,24 @@
+{
+  "data": {
+    "r0": {
+      "comment": {
+        "url": "https://github.com/acme/widget/pull/12#discussion_r1"
+      }
+    },
+    "s0": {
+      "thread": {
+        "isResolved": true
+      }
+    },
+    "r1": null
+  },
+  "errors": [
+    {
+      "type": "NOT_FOUND",
+      "path": [
+        "r1"
+      ],
+      "message": "Could not resolve to a node with the global id of 'PRRT_bad'"
+    }
+  ]
+}

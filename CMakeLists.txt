@@ -64,6 +64,14 @@ target_compile_definitions(lol_options INTERFACE
 if(LOL_SANITIZE)
   target_compile_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE} -fno-sanitize-recover=all)
   target_link_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE})
+  # GCC + TSan only: two false positives that GCC reports after inlining Boost.Asio into our
+  # coroutine TUs. -Wmismatched-new-delete pairs Asio's recycling awaitable-frame operator new
+  # (aligned_alloc) with its operator delete (GCC bug 109224); -Wnull-dereference fires in
+  # shared_ptr::get inlined from asio::operator==(strand, strand). The GCC ASan build compiles the
+  # same sources at the same -O2 with both warnings as errors, so lol's own code stays covered.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND LOL_SANITIZE MATCHES "thread")
+    target_compile_options(lol_options INTERFACE -Wno-mismatched-new-delete -Wno-null-dereference)
+  endif()
 endif()
 
 include(cmake/speed.cmake) # ccache across worktrees, mold or lld, split DWARF

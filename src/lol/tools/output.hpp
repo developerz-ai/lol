@@ -1,0 +1,110 @@
+#pragma once
+
+// Bounded capture of a child's output (16 § Memory "tool output never fully in RAM"): a head
+// buffer, a tail ring and, from the first overflow on, the whole sanitized stream appended to a log
+// file. Sanitizing happens before any cut: ANSI escapes stripped, `\r` redraws collapsed to their
+// final segment, stray control bytes dropped, binary output detected by git's NUL-in-8-KiB rule.
+
+#include "lol/tools/fs.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::tools {
+
+class OutputCapture {
+public:
+    struct Limits {
+        std::size_t head_bytes = 8UZ * 1024;
+        std::size_t tail_bytes = 50UZ * 1024;
+        std::size_t tail_lines = 2000;
+        std::size_t novelty_window = 256; // a line is "new" if its hash is not among the last N
+        bool always_spill = false;        // log from the first byte (background tasks)
+    };
+
+    explicit OutputCapture(std::filesystem::path spill_path);
+    OutputCapture(std::filesystem::path spill_path, Limits limits);
+    OutputCapture(const OutputCapture&) = delete;
+    OutputCapture& operator=(const OutputCapture&) = delete;
+    OutputCapture(OutputCapture&&) noexcept;
+    OutputCapture& operator=(OutputCapture&&) noexcept;
+    ~OutputCapture();
+
+    // Feeds raw bytes; true when at least one completed line was new (the silence detector's
+    // signal: a loop printing the same line forever is silence).
+    bool feed(std::string_view raw);
+    // Flushes the partial last line (call once the child's output ended).
+    void finish();
+    // Opens the log now and writes every line held so far: a job moved to the background
+    // announces its log path, which must then exist and hold the whole output.
+    void start_spill();
+
+    // Model-visible text: everything when it fits, else head + "… N lines elided; full output:
+    // <path>" + tail.
+    [[nodiscard]] std::string render() const;
+    // The last max_lines lines (≤ max_bytes), for a background task's wake-up reminder.
+    [[nodiscard]] std::string tail_text(std::size_t max_lines, std::size_t max_bytes) const;
+
+    [[nodiscard]] bool truncated() const { return elided_lines_ > 0 || cut_line_; }
+
+    [[nodiscard]] bool binary() const { return binary_; }
+
+    [[nodiscard]] std::uint64_t raw_bytes() const { return raw_bytes_; }
+
+    [[nodiscard]] std::uint64_t lines() const { return line_count_; }
+
+    [[nodiscard]] bool spilled() const { return static_cast<bool>(spill_); }
+
+    [[nodiscard]] const std::filesystem::path& spill_path() const { return spill_path_; }
+
+    // Non-empty when the full log could not be written (reported in render(), never swallowed).
+    [[nodiscard]] const std::string& spill_error() const { return spill_error_; }
+
+private:
+    void sanitize(std::string_view raw);
+    void end_line();
+    void push_line(std::string line, bool to_spill);
+    void spill_partial();
+    void overflow_to_disk();
+    void flush_spill();
+    void write_spill(std::string_view text);
+    [[nodiscard]] bool novel(std::string_view line);
+
+    // Ordered large to small (clang-analyzer optin.performance.Padding).
+    std::filesystem::path spill_path_;
+    Limits limits_;
+    std::string line_; // the line being assembled, carried across chunks
+    // A line longer than kMaxPartialLine: its first chunk (kept in RAM, cut like any long line);
+    // the whole line goes to the spill in pieces, with no newline invented between them.
+    std::string partial_head_;
+    std::vector<std::string> head_;
+    std::deque<std::string> tail_;
+    std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)
+    UniqueFd spill_;
+    std::string spill_buf_; // written out by flush_spill() at the end of feed() and finish()
+    std::string spill_error_;
+    std::size_t head_size_ = 0;
+    std::size_t tail_size_ = 0;
+    std::uint64_t elided_lines_ = 0;
+    std::uint64_t first_elided_line_ = 0; // 1-based line number where the gap starts
+    std::uint64_t raw_bytes_ = 0;
+    std::uint64_t line_count_ = 0;
+
+    // sanitizer state, carried across chunks
+    enum class Esc : std::uint8_t { none, esc, csi, osc, osc_esc };
+    Esc esc_ = Esc::none;
+    bool pending_cr_ = false;
+    bool head_full_ = false;
+    bool cut_line_ = false;
+    bool binary_ = false;
+    bool saw_novel_ = false;
+    bool partial_ = false; // line_ continues a line whose start is already in the spill
+};
+
+} // namespace lol::tools

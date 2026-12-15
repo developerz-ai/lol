@@ -1,0 +1,750 @@
+#include "lol/tools/process.hpp"
+
+#include "lol/tools/fs.hpp"
+
+#include <fcntl.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/posix/stream_descriptor.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/process/v2/default_launcher.hpp>
+#include <boost/process/v2/environment.hpp>
+#include <boost/process/v2/process.hpp>
+#include <boost/process/v2/start_dir.hpp>
+#include <boost/process/v2/stdio.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+
+extern char**
+    environ; // NOLINT(readability-redundant-declaration): POSIX, not in <unistd.h> on all libcs
+
+namespace lol::tools {
+
+namespace bp = boost::process::v2;
+namespace asio = boost::asio;
+
+namespace {
+
+constexpr auto kPoll = std::chrono::milliseconds(50);
+constexpr auto kAfterKill = std::chrono::milliseconds(2000);
+
+// Runs in the forked child before exec: only async-signal-safe calls.
+struct ChildSetup {
+    pid_t parent = 0;
+    int nice = 0;
+    int stdin_fd = -1; // -1: /dev/null
+    int stdout_fd = -1;
+    int stderr_fd = -1;
+    int cwd_fd = -1; // becomes fd 3
+
+    template <typename Launcher>
+    boost::system::error_code on_setup(Launcher& launcher,
+                                       const bp::filesystem::path& /*exe*/,
+                                       const char* const*& /*argv*/) {
+        if (cwd_fd >= 0) {
+            launcher.fd_whitelist.push_back(3);
+        }
+        return {};
+    }
+
+    template <typename Launcher>
+    boost::system::error_code on_exec_setup(Launcher& /*launcher*/,
+                                            const bp::filesystem::path& /*exe*/,
+                                            const char* const*& /*argv*/) {
+        // Own process group: a tree kill is kill(-pgid). Also leaves the parent's job control.
+        if (::setpgid(0, 0) != 0) {
+            return {errno, boost::system::system_category()};
+        }
+        // lol dying (even kill -9) takes the child with it. Re-check the parent after prctl: it
+        // may have died between fork and here.
+        if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+            return {errno, boost::system::system_category()};
+        }
+        if (::getppid() != parent) {
+            ::_exit(127);
+        }
+        if (nice != 0) {
+            (void)::setpriority(PRIO_PROCESS, 0, nice); // best effort: a capped nice still runs
+        }
+        int devnull = -1;
+        if (stdin_fd < 0) {
+            devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (devnull < 0) {
+                return {errno, boost::system::system_category()};
+            }
+        }
+        const std::array<std::pair<int, int>, 4> moves{{
+            {stdin_fd >= 0 ? stdin_fd : devnull, 0},
+            {stdout_fd, 1},
+            {stderr_fd, 2},
+            {cwd_fd, 3},
+        }};
+        for (const auto& [from, to] : moves) {
+            if (from >= 0 && ::dup2(from, to) < 0) {
+                return {errno, boost::system::system_category()};
+            }
+        }
+        return {};
+    }
+};
+
+struct Pipe {
+    UniqueFd read;
+    UniqueFd write;
+};
+
+std::expected<Pipe, std::string> make_pipe() {
+    std::array<int, 2> fds{-1, -1};
+    if (::pipe2(fds.data(), O_CLOEXEC) != 0) {
+        return std::unexpected(std::format("pipe: {}", std::generic_category().message(errno)));
+    }
+    return Pipe{.read = UniqueFd(fds[0]), .write = UniqueFd(fds[1])};
+}
+
+// A live (non-zombie) member: a zombie is dead, and in a container whose PID 1 never reaps
+// orphans it stays forever, so it must not read as a survivor.
+bool group_alive(pid_t pgid) noexcept {
+    if (::kill(-pgid, 0) != 0 && errno != EPERM) {
+        return false;
+    }
+    return !group_members(pgid).empty();
+}
+
+void signal_group(pid_t pid, int sig) noexcept {
+    (void)::kill(-pid, sig); // ESRCH: already gone, which is the goal
+    (void)::kill(pid, sig);  // the leader, in case it had not yet moved into its group
+}
+
+int open_pidfd(pid_t pid) noexcept {
+    return static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+}
+
+} // namespace
+
+std::string_view to_string(KillOutcome k) noexcept {
+    switch (k) {
+    case KillOutcome::gone:
+        return "gone";
+    case KillOutcome::killed:
+        return "killed";
+    case KillOutcome::survived:
+        return "survived";
+    }
+    return "survived";
+}
+
+Child::Child(const asio::any_io_executor& executor, pid_t pid)
+    : executor_(executor), pid_(pid), out_(executor) {
+}
+
+std::expected<std::unique_ptr<Child>, std::string>
+Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
+    if (spec.argv.empty()) {
+        return std::unexpected(std::string("spawn: empty command"));
+    }
+    auto exe = spec.argv.front().find('/') == std::string::npos
+                   ? find_program(spec.argv.front())
+                   : std::filesystem::path(spec.argv.front());
+    if (exe.empty()) {
+        return std::unexpected(std::format("{}: command not found on PATH", spec.argv.front()));
+    }
+    auto out = make_pipe();
+    if (!out) {
+        return std::unexpected(out.error());
+    }
+    std::optional<Pipe> err;
+    std::optional<Pipe> in;
+    std::optional<Pipe> cwd;
+    if (spec.separate_stderr) {
+        auto p = make_pipe();
+        if (!p) {
+            return std::unexpected(p.error());
+        }
+        err = std::move(*p);
+    }
+    if (spec.stdin_pipe) {
+        auto p = make_pipe();
+        if (!p) {
+            return std::unexpected(p.error());
+        }
+        in = std::move(*p);
+    }
+    if (spec.report_cwd) {
+        auto p = make_pipe();
+        if (!p) {
+            return std::unexpected(p.error());
+        }
+        cwd = std::move(*p);
+    }
+    ChildSetup setup{
+        .parent = ::getpid(),
+        .nice = spec.nice,
+        .stdin_fd = in ? in->read.get() : -1,
+        .stdout_fd = out->write.get(),
+        .stderr_fd = err ? err->write.get() : out->write.get(),
+        .cwd_fd = cwd ? cwd->write.get() : -1,
+    };
+    std::vector<std::string> args(spec.argv.begin() + 1, spec.argv.end());
+    boost::system::error_code ec;
+    auto proc = bp::default_process_launcher()(
+        executor,
+        ec,
+        bp::filesystem::path(exe.string()),
+        args,
+        bp::process_start_dir{bp::filesystem::path(spec.cwd.string())},
+        bp::process_environment{spec.env},
+        setup);
+    if (ec) {
+        return std::unexpected(std::format("{}: {}", spec.argv.front(), ec.message()));
+    }
+    const pid_t pid = proc.id();
+    proc.detach(); // Child owns the pid from here: reaping and killing are ours
+    std::unique_ptr<Child> child(new Child(executor, pid));
+    child->out_.assign(out->read.release());
+    if (err) {
+        child->err_.emplace(executor).assign(err->read.release());
+    }
+    if (in) {
+        child->in_.emplace(executor).assign(in->write.release());
+    }
+    if (cwd) {
+        child->cwd_fd_ = cwd->read.release();
+    }
+    if (spec.hooks.on_spawn) {
+        child->token_ = spec.hooks.on_spawn(pid, exe.filename().string());
+        child->on_exit_ = spec.hooks.on_exit;
+    }
+    return child;
+}
+
+Child::~Child() {
+    // unreaped, or the leader exited and stragglers of its group are still alive
+    (void)try_reap();
+    if (!exit_code_ || !group_gone()) {
+        (void)kill_tree_sync(grace_); // a group that survives SIGKILL stays reported as alive
+    }
+    if (cwd_fd_ >= 0) {
+        (void)::close(cwd_fd_);
+    }
+}
+
+void Child::record_status(int status) noexcept {
+    if (WIFEXITED(status)) {
+        exit_code_ = WEXITSTATUS(status);
+        term_signal_ = 0;
+    } else if (WIFSIGNALED(status)) {
+        term_signal_ = WTERMSIG(status);
+        exit_code_ = 128 + term_signal_;
+    } else {
+        exit_code_ = 128;
+    }
+}
+
+bool Child::try_reap() noexcept {
+    if (exit_code_) {
+        return true;
+    }
+    int status = 0;
+    const pid_t r = ::waitpid(pid_, &status, WNOHANG);
+    if (r == pid_) {
+        record_status(status);
+        return true;
+    }
+    if (r < 0 && errno == ECHILD) {
+        exit_code_ = 128; // someone else reaped it; the status is lost, never invented as 0
+        return true;
+    }
+    return false;
+}
+
+bool Child::group_gone() noexcept {
+    if (group_done_) {
+        return true;
+    }
+    if (group_alive(pid_)) {
+        return false;
+    }
+    // No live member left: the leader is a zombie (or already reaped), so reaping it is immediate.
+    // Bounded anyway, since this also runs in the destructor.
+    for (int i = 0; i < 100 && !try_reap(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    group_done_ = exit_code_.has_value();
+    if (exit_code_ && token_) {
+        const auto token = *token_;
+        token_.reset();
+        if (on_exit_) {
+            on_exit_(token);
+        }
+    }
+    return true;
+}
+
+asio::awaitable<int> Child::wait() {
+    if (exit_code_) {
+        (void)group_gone();
+        co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
+    }
+    const int pidfd = open_pidfd(pid_);
+    if (pidfd >= 0) {
+        asio::posix::stream_descriptor d(executor_, pidfd);
+        auto [ec] = co_await d.async_wait(asio::posix::stream_descriptor::wait_read,
+                                          asio::as_tuple(asio::use_awaitable));
+        if (ec) {
+            throw boost::system::system_error(ec); // cancelled: the owner's destructor kills
+        }
+    } else {
+        asio::steady_timer t(executor_);
+        while (!try_reap()) {
+            t.expires_after(kPoll);
+            co_await t.async_wait(asio::use_awaitable);
+        }
+        (void)group_gone();
+        co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
+    }
+    while (!try_reap()) {
+        std::this_thread::yield();
+    }
+    (void)group_gone();
+    co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
+}
+
+std::optional<std::filesystem::path> Child::reported_cwd() {
+    if (cwd_fd_ < 0) {
+        return std::nullopt;
+    }
+    std::string text;
+    std::array<char, 4096> buf{};
+    const int flags = ::fcntl(cwd_fd_, F_GETFL);
+    (void)::fcntl(
+        cwd_fd_, F_SETFL, flags | O_NONBLOCK); // a holder that never closes cannot hang us
+    for (;;) {
+        const auto n = ::read(cwd_fd_, buf.data(), buf.size());
+        if (n <= 0) {
+            break;
+        }
+        text.append(buf.data(), static_cast<std::size_t>(n));
+    }
+    (void)::close(cwd_fd_);
+    cwd_fd_ = -1;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+    }
+    if (text.empty() || text.front() != '/') {
+        return std::nullopt;
+    }
+    return std::filesystem::path(text);
+}
+
+asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
+    try_reap();
+    if (group_gone()) {
+        co_return KillOutcome::gone;
+    }
+    killed_by_us_ = true;
+    signal_group(pid_, SIGTERM);
+    asio::steady_timer t(executor_);
+    const auto deadline = std::chrono::steady_clock::now() + grace;
+    while (std::chrono::steady_clock::now() < deadline) {
+        t.expires_after(kPoll);
+        co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
+        try_reap();
+        if (group_gone()) {
+            co_return KillOutcome::killed;
+        }
+    }
+    signal_group(pid_, SIGKILL);
+    const auto hard = std::chrono::steady_clock::now() + kAfterKill;
+    while (std::chrono::steady_clock::now() < hard) {
+        try_reap();
+        if (group_gone()) {
+            co_return KillOutcome::killed;
+        }
+        t.expires_after(kPoll / 5);
+        co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+    co_return KillOutcome::survived;
+}
+
+KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
+    try_reap();
+    if (group_gone()) {
+        return KillOutcome::gone;
+    }
+    killed_by_us_ = true;
+    signal_group(pid_, SIGTERM);
+    const auto deadline = std::chrono::steady_clock::now() + grace;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(kPoll / 5);
+        try_reap();
+        if (group_gone()) {
+            return KillOutcome::killed;
+        }
+    }
+    signal_group(pid_, SIGKILL);
+    const auto hard = std::chrono::steady_clock::now() + kAfterKill;
+    while (std::chrono::steady_clock::now() < hard) {
+        try_reap();
+        if (group_gone()) {
+            return KillOutcome::killed;
+        }
+        std::this_thread::sleep_for(kPoll / 5);
+    }
+    return KillOutcome::survived;
+}
+
+KillOutcome Child::signal_tree_sync(std::chrono::milliseconds grace) const noexcept {
+    if (!group_alive(pid_)) {
+        return KillOutcome::gone;
+    }
+    signal_group(pid_, SIGTERM);
+    const auto deadline = std::chrono::steady_clock::now() + grace;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(kPoll / 5);
+        if (!group_alive(pid_)) {
+            return KillOutcome::killed;
+        }
+    }
+    signal_group(pid_, SIGKILL);
+    const auto hard = std::chrono::steady_clock::now() + kAfterKill;
+    while (std::chrono::steady_clock::now() < hard) {
+        if (!group_alive(pid_)) {
+            return KillOutcome::killed;
+        }
+        std::this_thread::sleep_for(kPoll / 5);
+    }
+    return KillOutcome::survived;
+}
+
+namespace {
+
+constexpr std::size_t kErrTail = 8UZ * 1024;
+constexpr std::chrono::milliseconds kErrDrain{500}; // after exit, for stderr to reach EOF
+
+// Kills and reaps on every exit path of run_command (return, deadline, cancellation).
+struct RunGuard {
+    std::shared_ptr<Child> child;
+    std::shared_ptr<asio::steady_timer> deadline;
+
+    RunGuard(std::shared_ptr<Child> c, std::shared_ptr<asio::steady_timer> d)
+        : child(std::move(c)), deadline(std::move(d)) {}
+
+    RunGuard(const RunGuard&) = delete;
+    RunGuard& operator=(const RunGuard&) = delete;
+    RunGuard(RunGuard&&) = delete;
+    RunGuard& operator=(RunGuard&&) = delete;
+
+    ~RunGuard() {
+        deadline->cancel();
+        boost::system::error_code ignored; // closing our read ends; nothing to report
+        child->out().close(ignored);
+        if (auto* e = child->err()) {
+            e->close(ignored);
+        }
+        if (!child->reaped()) {
+            (void)child->kill_tree_sync(std::chrono::milliseconds(500));
+        }
+    }
+};
+
+// The stderr reader of run_command: keeps the last kErrTail bytes; `signal` wakes the joiner.
+struct ErrTail {
+    explicit ErrTail(const asio::any_io_executor& ex) : signal(ex) {}
+
+    std::string text;
+    bool done = false;
+    asio::steady_timer signal;
+};
+
+asio::awaitable<void> drain_tail(std::shared_ptr<Child> child, std::shared_ptr<ErrTail> tail) {
+    std::array<char, 4096> buf{};
+    for (;;) {
+        auto [ec, n] = co_await child->err()->async_read_some(asio::buffer(buf),
+                                                              asio::as_tuple(asio::use_awaitable));
+        tail->text.append(buf.data(), n);
+        if (tail->text.size() > 2 * kErrTail) {
+            tail->text.erase(0, tail->text.size() - kErrTail);
+        }
+        if (ec) {
+            break;
+        }
+    }
+    tail->done = true;
+    tail->signal.cancel();
+}
+
+// Past the deadline: the ladder, then both read ends closed, so a reader blocked on a pipe that a
+// process outside the group still holds returns too. Every coroutine of one run_command runs on
+// the same executor, so closing here does not race the reads.
+asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
+                                    std::shared_ptr<asio::steady_timer> timer) {
+    auto [ec] = co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
+    if (ec) {
+        co_return; // cancelled: the command finished first
+    }
+    auto child = weak.lock();
+    if (!child) {
+        co_return;
+    }
+    if (!child->reaped()) {
+        (void)co_await child->kill_tree(std::chrono::milliseconds(500));
+    }
+    boost::system::error_code ignored; // closing our own read ends to end the reads
+    child->out().close(ignored);
+    if (auto* e = child->err()) {
+        e->close(ignored);
+    }
+}
+
+// The body of run_command, on one strand: its readers, deadline and cleanup never run in parallel,
+// on a multithreaded executor too.
+asio::awaitable<std::expected<CommandOutput, std::string>>
+run_on_strand(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline) {
+    spec.separate_stderr = true;
+    auto ex = co_await asio::this_coro::executor;
+    auto spawned = Child::spawn(ex, spec);
+    if (!spawned) {
+        co_return std::unexpected(spawned.error());
+    }
+    const RunGuard guard(std::shared_ptr<Child>(std::move(*spawned)),
+                         std::make_shared<asio::steady_timer>(ex, deadline));
+    auto err = std::make_shared<ErrTail>(ex);
+    asio::co_spawn(ex, drain_tail(guard.child, err), asio::detached);
+    asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline), asio::detached);
+    CommandOutput result;
+    std::array<char, 16UZ * 1024> buf{};
+    for (;;) {
+        auto [ec, n] = co_await guard.child->out().async_read_some(
+            asio::buffer(buf), asio::as_tuple(asio::use_awaitable));
+        const auto room = max_out - std::min(max_out, result.out.size());
+        result.out.append(buf.data(), std::min(n, room));
+        result.truncated = result.truncated || n > room;
+        if (ec) {
+            break;
+        }
+    }
+    const auto timed_out = [&] {
+        return std::format(
+            "{}: killed after {} ms (deadline)", spec.argv.front(), deadline.count());
+    };
+    // The deadline also closes the pipes when the child already exited but something outside its
+    // group still holds stdout: the output is cut then, whatever the exit code says.
+    if (guard.child->killed_by_us() ||
+        std::chrono::steady_clock::now() >= guard.deadline->expiry()) {
+        co_return std::unexpected(timed_out());
+    }
+    result.exit_code = co_await guard.child->wait();
+    if (guard.child->killed_by_us()) {
+        co_return std::unexpected(timed_out());
+    }
+    // stderr may still hold the diagnostic: join its reader, bounded (a holder outside the group
+    // may keep the pipe open; the deadline closes it then)
+    if (!err->done) {
+        err->signal.expires_after(kErrDrain);
+        (void)co_await err->signal.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+    const std::string_view text = err->text;
+    result.err = std::string(text.substr(text.size() - std::min(text.size(), kErrTail)));
+    co_return result;
+}
+
+} // namespace
+
+asio::awaitable<std::expected<CommandOutput, std::string>>
+run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadline) {
+    auto ex = co_await asio::this_coro::executor;
+    co_return co_await asio::co_spawn(asio::make_strand(ex),
+                                      run_on_strand(std::move(spec), max_out, deadline),
+                                      asio::use_awaitable);
+}
+
+namespace {
+
+// /proc/<pid>/stat: "pid (comm) state ppid pgrp ..."; comm may contain spaces and parens.
+struct Stat {
+    char state = '?';
+    pid_t ppid = 0;
+    pid_t pgrp = 0;
+};
+
+std::optional<Stat> read_stat(pid_t pid) {
+    std::ifstream f(std::format("/proc/{}/stat", pid));
+    std::string line;
+    if (!std::getline(f, line)) {
+        return std::nullopt;
+    }
+    const auto close = line.rfind(')');
+    if (close == std::string::npos || close + 2 >= line.size()) {
+        return std::nullopt;
+    }
+    Stat s;
+    s.state = line[close + 2];
+    std::string_view rest(line);
+    rest.remove_prefix(close + 4);
+    auto next_int = [&rest]() {
+        pid_t v = 0;
+        const auto r = std::from_chars(rest.data(), rest.data() + rest.size(), v);
+        rest.remove_prefix(static_cast<std::size_t>(r.ptr - rest.data()));
+        if (!rest.empty()) {
+            rest.remove_prefix(1);
+        }
+        return v;
+    };
+    s.ppid = next_int();
+    s.pgrp = next_int();
+    return s;
+}
+
+template <typename Pred>
+std::vector<pid_t> scan_proc(Pred pred) {
+    std::vector<pid_t> out;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator("/proc", ec)) {
+        const auto name = e.path().filename().string();
+        pid_t pid = 0;
+        const auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
+        if (r.ec != std::errc{} || r.ptr != name.data() + name.size()) {
+            continue;
+        }
+        if (const auto s = read_stat(pid); s && pred(*s)) {
+            out.push_back(pid);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<pid_t> group_members(pid_t pgid) {
+    // zombies are dead: whoever parents them reaps them (zombie_children() checks ours)
+    return scan_proc([pgid](const Stat& s) { return s.pgrp == pgid && s.state != 'Z'; });
+}
+
+std::vector<pid_t> zombie_children() {
+    const pid_t self = ::getpid();
+    return scan_proc([self](const Stat& s) { return s.ppid == self && s.state == 'Z'; });
+}
+
+namespace {
+
+constexpr std::array<std::string_view, 9> kAlwaysStripped{
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_ASKPASS",
+    "GIT_ASKPASS",
+};
+
+// Applied last, so neither the user's env nor lol's turns prompts, pagers or colour back on.
+constexpr std::array<std::string_view, 22> kForced{
+    "CI=1",
+    "GIT_TERMINAL_PROMPT=0",
+    "GIT_PAGER=cat",
+    "GH_PAGER=cat",
+    "PAGER=cat",
+    "MANPAGER=cat",
+    "LESS=-FRX",
+    "GIT_EDITOR=true",
+    "EDITOR=true",
+    "VISUAL=true",
+    "GCM_INTERACTIVE=never",
+    "GH_PROMPT_DISABLED=1",
+    "DEBIAN_FRONTEND=noninteractive",
+    "NO_COLOR=1",
+    "TERM=dumb",
+    "PIP_NO_INPUT=1",
+    "npm_config_yes=true",
+    "HOMEBREW_NO_AUTO_UPDATE=1",
+    "GIT_CONFIG_COUNT=2",
+    "GIT_CONFIG_KEY_0=core.pager",
+    "GIT_CONFIG_VALUE_0=cat",
+    "LOL_AGENT=1",
+};
+
+std::string_view key_of(std::string_view kv) {
+    return kv.substr(0, kv.find('='));
+}
+
+} // namespace
+
+std::vector<std::string> child_environment(const ChildEnv& spec) {
+    std::vector<std::string> extra_forced{"GIT_CONFIG_KEY_1=core.editor",
+                                          "GIT_CONFIG_VALUE_1=true"};
+    auto stripped = [&](std::string_view key) {
+        return std::ranges::find(kAlwaysStripped, key) != kAlwaysStripped.end() ||
+               std::ranges::find(spec.strip, key) != spec.strip.end() || key.starts_with("LOL_") ||
+               key.starts_with("GIT_CONFIG_");
+    };
+    std::vector<std::string> env;
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+        const std::string_view kv(*e);
+        if (!stripped(key_of(kv))) {
+            env.emplace_back(kv);
+        }
+    }
+    auto set = [&env](std::string_view kv) {
+        const auto key = key_of(kv);
+        std::erase_if(env, [key](const std::string& have) { return key_of(have) == key; });
+        env.emplace_back(kv);
+    };
+    for (const auto kv : kForced) {
+        set(kv);
+    }
+    for (const auto& kv : extra_forced) {
+        set(kv);
+    }
+    for (const auto& kv : spec.set) {
+        set(kv);
+    }
+    return env;
+}
+
+std::filesystem::path find_program(std::string_view name) {
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): read-only after start
+    std::string_view dirs = path != nullptr ? path : "/usr/bin:/bin";
+    while (!dirs.empty()) {
+        const auto colon = dirs.find(':');
+        const auto dir = dirs.substr(0, colon);
+        dirs = colon == std::string_view::npos ? std::string_view{} : dirs.substr(colon + 1);
+        if (dir.empty()) {
+            continue;
+        }
+        auto candidate = std::filesystem::path(dir) / name;
+        if (::access(candidate.c_str(), X_OK) == 0 && !std::filesystem::is_directory(candidate)) {
+            // absolute: a relative PATH entry was checked against lol's cwd, and the child runs
+            // in another one
+            std::error_code ec;
+            auto absolute = std::filesystem::absolute(candidate, ec);
+            return ec ? std::filesystem::path() : absolute;
+        }
+    }
+    return {};
+}
+
+} // namespace lol::tools

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ring buffers in practice &mdash; Example Blog</title>
+  <style>body { font-family: sans-serif; }</style>
+  <script>window.track = function () { return 1; };</script>
+</head>
+<body>
+  <header class="site-header"><a href="/">Example Blog</a></header>
+  <nav><ul><li><a href="/about">About</a></li><li><a href="/archive">Archive</a></li></ul></nav>
+  <div class="cookie-banner">We use cookies. <button>OK</button></div>
+  <article>
+    <h1>Ring buffers in practice</h1>
+    <p>A <strong>ring buffer</strong> keeps the <em>last</em> N items in fixed memory, which is
+       exactly what a build log tail needs. See <a href="/posts/queues">the queues post</a> and
+       <a href="https://example.org/spec#ring">the spec</a>.</p>
+    <h2>Why the tail</h2>
+    <p>Compilers print the error at the end &amp; test runners print the summary last.</p>
+    <ul>
+      <li>Bounded memory</li>
+      <li>O(1) push
+        <ul><li>no realloc</li></ul>
+      </li>
+    </ul>
+    <ol><li>Fill</li><li>Wrap</li></ol>
+    <pre><code class="language-cpp">std::deque&lt;std::string&gt; tail;
+tail.push_back(line);</code></pre>
+    <blockquote><p>Keep the tail, not the head.</p></blockquote>
+    <table>
+      <thead><tr><th>Size</th><th>Cost</th></tr></thead>
+      <tbody><tr><td>50 KB</td><td>cheap</td></tr><tr><td>2 GB | log</td><td>58 KB</td></tr></tbody>
+    </table>
+    <p>Inline <code>push_back</code> and an image: <img src="/img/ring.png" alt="ring diagram"></p>
+    <div class="share-buttons"><a href="https://social.example/share">Share</a></div>
+  </article>
+  <aside><h3>Related</h3><p>Other posts that are not the content.</p></aside>
+  <footer>&copy; 2026 Example Blog</footer>
+</body>
+</html>
