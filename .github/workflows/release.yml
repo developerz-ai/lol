@@ -59,6 +59,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the release
+      actions: write # dispatch the Pages rebuild
       id-token: write # sign the provenance attestation
       attestations: write
     steps:
@@ -94,6 +95,11 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "lol ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag $pre
+      - name: Rebuild the site (changelog)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A release made with github.token fires no `release` workflow event; a dispatch does run.
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   verify:
     needs: publish

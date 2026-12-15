@@ -86,10 +86,21 @@ want=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$
 
 gzip -dc "$tmp/$asset" >"$tmp/lol" || die "$asset does not decompress"
 chmod 0755 "$tmp/lol"
-installed=$("$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
+# A binary that hangs must not hang the installer: bound it when timeout(1) exists.
+if command -v timeout >/dev/null 2>&1; then
+    installed=$(timeout 10 "$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
+else
+    installed=$("$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
+fi
+# A pinned tag must get exactly that version, not an older signed release replayed in its place.
+case $version in
+latest) want_version="lol *" ;;
+*) want_version="lol ${version#v}" ;;
+esac
+# shellcheck disable=SC2254 # want_version is a pattern on purpose ("lol *" for latest)
 case $installed in
-"lol "*) ;;
-*) die "the downloaded binary printed '$installed', not a lol version" ;;
+$want_version) ;;
+*) die "the downloaded binary printed '$installed', want '$want_version'; nothing was installed" ;;
 esac
 
 mkdir -p "$install_dir"

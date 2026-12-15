@@ -174,6 +174,16 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
         CHECK(f.run() == 1);
         CHECK(f.output().find("does not run on this machine") != std::string::npos);
     }
+    SECTION("an older signed release replayed for the pinned tag") {
+        f.publish(test::fake_binary("0.1.0"));
+        CHECK(f.run() == 1);
+        CHECK(f.output().find("want 'lol 0.2.0'") != std::string::npos);
+    }
+    SECTION("binary hangs") {
+        f.publish("#!/bin/sh\nexec sleep 60\n");
+        CHECK(f.run() == 1);
+        CHECK(f.output().find("does not run on this machine") != std::string::npos);
+    }
     SECTION("asset missing") {
         std::filesystem::remove(f.assets / binary_asset_name(kTarget));
         CHECK(f.run() == 1);

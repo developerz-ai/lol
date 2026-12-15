@@ -130,6 +130,9 @@ TEST_CASE("update refuses a binary that fails its smoke test, leaving no temp fi
     SECTION("hangs") {
         release.binary = "#!/bin/sh\nexec sleep 30\n";
     }
+    SECTION("closes stdout, then hangs") {
+        release.binary = "#!/bin/sh\necho 'lol 0.2.0'\nexec >&- 2>&-\nexec sleep 30\n";
+    }
     release.publish(f.http, f.signer);
     auto options = f.options();
     options.smoke_timeout = std::chrono::milliseconds{500};

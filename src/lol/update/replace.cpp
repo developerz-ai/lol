@@ -14,6 +14,7 @@
 #include <cstring>
 #include <format>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace lol::update {
@@ -85,17 +86,24 @@ public:
         }
     }
 
-    // The raw wait status, or the errno of waitpid.
-    [[nodiscard]] std::expected<int, int> wait() {
-        int status = 0;
-        pid_t rc = 0;
-        while ((rc = ::waitpid(pid_, &status, 0)) < 0 && errno == EINTR) {
+    // The raw wait status; ETIMEDOUT when the child is still running at `deadline` (the
+    // destructor then kills it), else the errno of waitpid.
+    [[nodiscard]] std::expected<int, int> wait(std::chrono::steady_clock::time_point deadline) {
+        for (;;) {
+            int status = 0;
+            const pid_t rc = ::waitpid(pid_, &status, WNOHANG);
+            if (rc == pid_) {
+                pid_ = -1;
+                return status;
+            }
+            if (rc < 0 && errno != EINTR) {
+                return std::unexpected(errno);
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return std::unexpected(ETIMEDOUT);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
-        if (rc < 0) {
-            return std::unexpected(errno);
-        }
-        pid_ = -1;
-        return status;
     }
 
 private:
@@ -320,7 +328,11 @@ smoke_test(const fs::path& binary, std::string_view version, std::chrono::millis
         }
         out.append(buf.data(), static_cast<std::size_t>(n));
     }
-    const auto status = child.wait();
+    // stdout closed is not exit: a binary can close it and keep running.
+    const auto status = child.wait(deadline);
+    if (!status && status.error() == ETIMEDOUT) {
+        return std::unexpected(smoke_error(binary, "timed out"));
+    }
     if (!status) {
         return std::unexpected(
             Error{.code = Code::io,
