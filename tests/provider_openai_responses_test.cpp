@@ -235,3 +235,26 @@ TEST_CASE("responses decoder: final arguments that contradict the deltas fail th
         sink);
     CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
 }
+
+TEST_CASE("responses decoder: a finished item contradicting closed arguments fails the turn",
+          "[provider][responses]") {
+    auto decoder = make_decoder(Dialect::openai_responses);
+    RecordingSink sink;
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"c","name":"read"}})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{}"})",
+        sink);
+    decoder->on_event(
+        "",
+        R"({"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"c","name":"read","arguments":"{\"path\":\"a\"}"}})",
+        sink);
+    CHECK(std::ranges::find(sink.lines, "error:0") != sink.lines.end());
+}

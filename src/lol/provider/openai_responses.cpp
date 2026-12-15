@@ -173,9 +173,14 @@ public:
             // Some servers put the arguments only in the finished item.
             if (const auto* item = json::object_at(*o, "item");
                 item != nullptr && json::string_at(*item, "type") == "function_call") {
-                if (auto* call = find(json::string_at(*item, "id"));
-                    call != nullptr && !call->closed) {
-                    close_with(*call, json::string_at(*item, "arguments"), out);
+                if (auto* call = find(json::string_at(*item, "id")); call != nullptr) {
+                    const auto arguments = json::string_at(*item, "arguments");
+                    if (!call->closed) {
+                        close_with(*call, arguments, out);
+                    } else if (!arguments.empty() && arguments != call->streamed) {
+                        // Closed already with other arguments: those may not run.
+                        detail::malformed("tool call arguments contradict the finished item", out);
+                    }
                 }
             }
         } else if (type == "response.completed" || type == "response.incomplete") {
@@ -205,7 +210,7 @@ private:
     struct Call {
         std::string item_id{};
         std::string call_id{};
-        std::string streamed{}; // the argument deltas so far
+        std::string streamed{}; // the argument deltas so far; once closed, the accepted value
         bool closed = false;
     };
 
@@ -220,7 +225,9 @@ private:
         } else if (arguments.size() > call.streamed.size()) {
             out.on_event(ToolCallArgsDelta{call.call_id, arguments.substr(call.streamed.size())});
         }
-        call.streamed.clear();
+        if (!arguments.empty()) {
+            call.streamed = arguments; // the accepted arguments, checked against later events
+        }
         call.closed = true;
         out.on_event(ToolCallEnd{call.call_id});
     }

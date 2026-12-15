@@ -101,6 +101,24 @@ bool secret_name(std::string_view name) {
         kSecret, [&](std::string_view s) { return lowered.find(s) != std::string::npos; });
 }
 
+// Query parameters that scope an endpoint without being secret: their values may enter the
+// cache identity's digest.
+bool scoping_name(std::string_view name) {
+    static constexpr std::array<std::string_view, 12> kScoping{"tenant",
+                                                               "tenant_id",
+                                                               "api-version",
+                                                               "api_version",
+                                                               "version",
+                                                               "region",
+                                                               "project",
+                                                               "project_id",
+                                                               "workspace",
+                                                               "org",
+                                                               "organization",
+                                                               "deployment"};
+    return std::ranges::any_of(kScoping, [&](std::string_view s) { return iequals(name, s); });
+}
+
 // The response headers fuel.cpp reads (retry_after, rate-limit windows), by exact name.
 constexpr std::array<std::string_view, 20> kDecisionHeaders{
     "retry-after",
@@ -189,13 +207,14 @@ std::string endpoint_identity(std::string_view base_url) {
     std::string out{scheme};
     out += authority;
     out += path;
-    // Only a SHA-256 of the query is kept: it tells tenants apart without storing them. A
-    // credential-named parameter adds its name, never its value, so even a short token cannot be
-    // guessed back from the digest.
+    // Only a SHA-256 of the query is kept: it tells tenants apart without storing them. Values
+    // enter the digest only for parameters known to name a tenant or version; any other
+    // parameter (a login code, a credential under an unknown name) adds its name only, so no
+    // small-valued secret can be guessed back from the digest.
     std::string hashed{};
     each_param(query, [&](std::string_view name, std::string_view value) {
         hashed += name;
-        if (!secret_name(percent_decoded(name))) {
+        if (scoping_name(percent_decoded(name))) {
             hashed += '=';
             hashed += value;
         }
