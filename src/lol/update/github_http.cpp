@@ -5,6 +5,7 @@
 #include "lol/update/github_http.hpp"
 
 #include "lol/net/https_client.hpp"
+#include "lol/net/url.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
@@ -14,6 +15,8 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #pragma GCC diagnostic pop
 
@@ -23,8 +26,38 @@ namespace {
 
 namespace asio = boost::asio;
 
-Error status_error(const std::string& url, const net::Response& response, bool api, bool authed) {
-    const bool rate_limited = (response.status == 403 || response.status == 429) &&
+// The URL as errors show it: no userinfo, query or fragment, where signed download URLs keep
+// their credentials.
+std::string shown(std::string_view url) {
+    url = url.substr(0, url.find_first_of("?#"));
+    const auto scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos) {
+        return std::string{url};
+    }
+    const auto authority = scheme_end + 3;
+    const auto at = url.find('@', authority);
+    if (at == std::string_view::npos || at > url.find('/', authority)) {
+        return std::string{url};
+    }
+    return std::format("{}{}", url.substr(0, authority), url.substr(at + 1));
+}
+
+// "https://host:port", the credential boundary; nullopt for what does not parse.
+std::optional<std::string> origin_of(std::string_view url) {
+    auto parsed = net::parse_url(url);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    return parsed->origin();
+}
+
+// `from_api`: the final response (after redirects) came from the API origin, so GitHub API
+// semantics (404 = no release, x-ratelimit-*) apply; a CDN's 404 or 429 is just a status.
+Error status_error(const std::string& url,
+                   const net::Response& response,
+                   bool from_api,
+                   bool authed) {
+    const bool rate_limited = from_api && (response.status == 403 || response.status == 429) &&
                               response.header("x-ratelimit-remaining").value_or("") == "0";
     if (rate_limited) {
         return Error{.code = Code::network,
@@ -32,13 +65,13 @@ Error status_error(const std::string& url, const net::Response& response, bool a
                      .fix = authed ? "wait for the reset, or use another GITHUB_TOKEN"
                                    : "export GITHUB_TOKEN=<token>"};
     }
-    if (response.status == 404 && api) {
+    if (response.status == 404 && from_api) {
         return Error{.code = Code::network,
-                     .message = std::format("no published release found ({})", url),
+                     .message = std::format("no published release found ({})", shown(url)),
                      .fix = {}};
     }
     return Error{.code = Code::network,
-                 .message = std::format("GET {}: HTTP {}", url, response.status),
+                 .message = std::format("GET {}: HTTP {}", shown(url), response.status),
                  .fix = {}};
 }
 
@@ -69,10 +102,14 @@ struct GithubHttp::Impl {
     asio::io_context io;
     net::HttpsClient client;
     std::optional<std::string> token;
-    std::string api_prefix; // "<origin>/"
+    std::optional<std::string> api_origin; // parsed: scheme, host and effective port
 
     Impl(const net::ClientOptions& options, std::optional<std::string> t, std::string_view origin)
-        : client(options), token(std::move(t)), api_prefix(std::format("{}/", origin)) {}
+        : client(options), token(std::move(t)), api_origin(origin_of(origin)) {}
+
+    [[nodiscard]] bool is_api(std::string_view url) const {
+        return api_origin.has_value() && origin_of(url) == api_origin;
+    }
 };
 
 GithubHttp::GithubHttp(const net::ClientOptions& options,
@@ -84,7 +121,7 @@ GithubHttp::GithubHttp(const net::ClientOptions& options,
 GithubHttp::~GithubHttp() = default;
 
 std::expected<std::string, Error> GithubHttp::get(const std::string& url, std::size_t max_bytes) {
-    const bool api = url.starts_with(impl_->api_prefix);
+    const bool api = impl_->is_api(url);
     const std::string token = api ? impl_->token.value_or(std::string{}) : std::string{};
     const bool authed = !token.empty();
     net::Request request{.method = net::Method::get, .url = url};
@@ -116,29 +153,30 @@ std::expected<std::string, Error> GithubHttp::get(const std::string& url, std::s
     impl_->io.run();
     if (thrown) {
         return std::unexpected(Error{.code = Code::network,
-                                     .message = std::format("GET {}: {}", url, what(thrown)),
+                                     .message = std::format("GET {}: {}", shown(url), what(thrown)),
                                      .fix = {}});
     }
     if (!result) {
-        return std::unexpected(Error{.code = Code::network,
-                                     .message = std::format("GET {}: request did not finish", url),
-                                     .fix = {}});
+        return std::unexpected(
+            Error{.code = Code::network,
+                  .message = std::format("GET {}: request did not finish", shown(url)),
+                  .fix = {}});
     }
     if (too_large) {
         return std::unexpected(
             Error{.code = Code::network,
-                  .message = std::format("GET {}: body is over {} bytes", url, max_bytes),
+                  .message = std::format("GET {}: body is over {} bytes", shown(url), max_bytes),
                   .fix = {}});
     }
     auto& response = *result;
     if (!response) {
         return std::unexpected(
             Error{.code = Code::network,
-                  .message = std::format("GET {}: {}", url, response.error().message),
+                  .message = std::format("GET {}: {}", shown(url), response.error().message),
                   .fix = response.error().fix});
     }
     if (response->status != 200) {
-        return std::unexpected(status_error(url, *response, api, authed));
+        return std::unexpected(status_error(url, *response, impl_->is_api(response->url), authed));
     }
     return body;
 }

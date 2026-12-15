@@ -10,6 +10,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <format>
 #include <optional>
 #include <string>
 #pragma GCC diagnostic pop
@@ -18,6 +20,7 @@ namespace {
 
 using lol::test::net::FakeServer;
 using lol::test::net::http_response;
+using lol::test::net::Pause;
 using lol::test::net::Received;
 using lol::test::net::Script;
 using lol::test::net::Send;
@@ -59,19 +62,52 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
         CHECK(r.error().message == "GitHub API rate limit reached");
         CHECK(r.error().fix == "export GITHUB_TOKEN=<token>");
     }
-    SECTION("asset server error") {
+    SECTION("asset server error never shows the signed URL's credentials") {
         const auto cdn = serving(f.ca, http_response(500, "oops"));
         GithubHttp http(f.options, std::nullopt, "https://api.invalid");
-        const auto r = http.get(cdn.url("/lol-linux-x86_64.gz"), kLimit);
+        const auto r =
+            http.get(cdn.url("/lol-linux-x86_64.gz?X-Amz-Signature=s3cr3t#frag"), kLimit);
         REQUIRE(!r.has_value());
-        CHECK(r.error().message.ends_with("HTTP 500"));
+        CHECK(r.error().message ==
+              std::format("GET {}: HTTP 500", cdn.url("/lol-linux-x86_64.gz")));
+        CHECK(!r.error().message.contains("s3cr3t"));
     }
-    SECTION("body over the limit") {
-        const auto cdn = serving(f.ca, http_response(200, std::string(4096, 'x')));
+    SECTION("a CDN's 404 and 429 are plain statuses, not GitHub API meanings") {
+        const auto cdn = serving(f.ca, http_response(429, {}, "x-ratelimit-remaining: 0\r\n"));
+        const auto missing = serving(f.ca, http_response(404));
+        const auto missing_file = missing.url("/file.gz");
+        FakeServer api(
+            [&](const Received&) {
+                return Script{Send{http_response(302, {}, "Location: " + missing_file + "\r\n")}};
+            },
+            &f.ca);
+        GithubHttp http(f.options, std::nullopt, api.url(""));
+        const auto limited = http.get(cdn.url("/file.gz"), kLimit);
+        REQUIRE(!limited.has_value());
+        CHECK(limited.error().message.ends_with("HTTP 429"));
+        const auto redirected = http.get(api.url("/download"), kLimit);
+        REQUIRE(!redirected.has_value());
+        CHECK(redirected.error().message.ends_with("HTTP 404"));
+    }
+    SECTION("body over the limit stops reading at once") {
+        // The head promises 1 MiB; the tail is held back for 5 s. A client that kept reading
+        // after the limit would wait for it.
+        const FakeServer cdn(
+            [](const Received&) {
+                return Script{Send{std::format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                               kLimit,
+                                               std::string(4096, 'x'))},
+                              Pause{std::chrono::seconds{5}},
+                              Send{std::string(kLimit - 4096, 'x')}};
+            },
+            &f.ca);
         GithubHttp http(f.options, std::nullopt, "https://api.invalid");
+        const auto start = std::chrono::steady_clock::now();
         const auto r = http.get(cdn.url("/big"), 1024);
+        const auto took = std::chrono::steady_clock::now() - start;
         REQUIRE(!r.has_value());
         CHECK(r.error().message.contains("over 1024 bytes"));
+        CHECK(took < std::chrono::seconds{3});
     }
     SECTION("nothing listening") {
         std::string url;
@@ -107,6 +143,7 @@ TEST_CASE("github http: the token goes to the API only, never across a redirect"
     REQUIRE(api_seen.size() == 1);
     CHECK(api_seen[0].header("Authorization") == "Bearer t0k");
     CHECK(api_seen[0].header("Accept") == "application/vnd.github+json");
+    CHECK(api_seen[0].header("X-GitHub-Api-Version") == "2022-11-28");
 
     // An API URL that redirects to another origin: net drops the token on the way.
     const auto via_redirect = http.get(api.url("/download"), kLimit);
@@ -121,6 +158,8 @@ TEST_CASE("github http: the token goes to the API only, never across a redirect"
     REQUIRE(cdn_seen.size() == 2);
     for (const auto& seen : cdn_seen) {
         CHECK(!seen.header("Authorization").has_value());
-        CHECK(!seen.header("X-GitHub-Api-Version").has_value());
     }
+    // The direct download carries no GitHub API headers at all.
+    CHECK(!cdn_seen[1].header("X-GitHub-Api-Version").has_value());
+    CHECK(cdn_seen[1].header("Accept") != "application/vnd.github+json");
 }
