@@ -255,14 +255,14 @@ TEST_CASE("HTTP errors from an API name the backend and status", "[tools][web][s
     CHECK(r.error().starts_with("tavily: HTTP 401"));
 }
 
-TEST_CASE("web_search with neither a backend nor HTTP is an error", "[tools][web][search]") {
+TEST_CASE("web search with neither a backend nor HTTP is an error", "[tools][web][search]") {
     test::ToolHarness h;
-    const auto r = h.call(tools::web_search_tool(), queries({"x"}));
+    const auto r = h.call(tools::web_tool(), queries({"x"}));
     CHECK(r.is_error);
     CHECK(r.content.find("no HTTP client") != std::string::npos);
 }
 
-TEST_CASE("web_search dedupes across queries and keeps per-query errors", "[tools][web][search]") {
+TEST_CASE("web search dedupes across queries and keeps per-query errors", "[tools][web][search]") {
     test::ToolHarness h;
     TableBackend backend;
     backend.answers["a"] = {hit("A1", "https://x.example/1", "s1"),
@@ -271,7 +271,7 @@ TEST_CASE("web_search dedupes across queries and keeps per-query errors", "[tool
                             hit("B1", "https://y.example/", "s")};
     backend.answers["c"] = {hit("C dup", "https://x.example/1")};
     h.services.search = &backend;
-    const auto r = h.call(tools::web_search_tool(), queries({"a", "b", "c", "missing"}));
+    const auto r = h.call(tools::web_tool(), queries({"a", "b", "c", "missing"}));
     CHECK_FALSE(r.is_error);
     CHECK(r.content == "## a\n1. A1 · https://x.example/1 · s1\n2. A2 · https://x.example/2/\n\n"
                        "## b\n1. B1 · https://y.example/ · s\n\n"
@@ -280,17 +280,17 @@ TEST_CASE("web_search dedupes across queries and keeps per-query errors", "[tool
     CHECK(backend.calls == 4);
 }
 
-TEST_CASE("web_search fails only when every query failed; max caps results",
+TEST_CASE("web search fails only when every query failed; max caps results",
           "[tools][web][search]") {
     test::ToolHarness h;
     TableBackend backend;
     backend.answers["a"] = {
         hit("1", "https://a/1"), hit("2", "https://a/2"), hit("3", "https://a/3")};
     h.services.search = &backend;
-    CHECK(h.call(tools::web_search_tool(), queries({"nope"})).is_error);
+    CHECK(h.call(tools::web_tool(), queries({"nope"})).is_error);
     auto args = queries({"a"});
     args["max"] = 2;
-    const auto r = h.call(tools::web_search_tool(), args);
+    const auto r = h.call(tools::web_tool(), args);
     CHECK(r.content == "## a\n1. 1 · https://a/1\n2. 2 · https://a/2");
 }
 

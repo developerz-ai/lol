@@ -1,25 +1,30 @@
 #include "lol/tools/mcp/manager.hpp"
 
-#include "lol/tools/executor.hpp"
+#include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/http.hpp"
-#include "lol/tools/mcp/names.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
-#include <boost/asio/post.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cstdlib>
 #include <format>
 #include <map>
 #include <mutex>
 #include <set>
-#include <string>
-#include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -31,54 +36,18 @@ using std::chrono::milliseconds;
 
 namespace {
 
-enum class State : std::uint8_t { connecting, ready, down };
-
-constexpr std::size_t kOneLine = 120;
-constexpr std::size_t kSpillPreview = 2UZ * 1024;
-
-bool utf8_continuation(char c) {
-    return (static_cast<unsigned char>(c) & 0xC0U) == 0x80U;
-}
-
-// At most n bytes from the front, never splitting a UTF-8 sequence.
-std::string_view utf8_prefix(std::string_view s, std::size_t n) {
-    if (n >= s.size()) {
-        return s;
-    }
-    while (n > 0 && utf8_continuation(s[n])) {
-        --n;
-    }
-    return s.substr(0, n);
-}
-
-// At most n bytes from the back, never starting inside a UTF-8 sequence.
-std::string_view utf8_suffix(std::string_view s, std::size_t n) {
-    if (n >= s.size()) {
-        return s;
-    }
-    auto from = s.size() - n;
-    while (from < s.size() && utf8_continuation(s[from])) {
-        ++from;
-    }
-    return s.substr(from);
-}
-
-std::string one_line(std::string_view text) {
-    auto line = text.substr(0, text.find('\n'));
-    if (line.size() > kOneLine) {
-        return std::string(utf8_prefix(line, kOneLine)) + "…";
-    }
-    return std::string(line);
-}
+// idle: configured, never dialled (or retired after a config write); dialled on first use.
+enum class State : std::uint8_t { idle, connecting, ready, down };
 
 } // namespace
 
 struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     struct Server {
         ServerConfig config;
+        std::string id; // the slug the gateway shows and takes
         std::string fp;
         std::string hash;
-        State state = State::connecting;
+        State state = State::idle;
         std::string reason;
         std::shared_ptr<Client> client;
         std::vector<ToolDef> tools;
@@ -89,6 +58,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         Clock::time_point retry_at{};
         std::uint64_t gen = 0;
         std::vector<asio::steady_timer*> waiters; // calls waiting for this connect
+        // Set when this entry replaced a running server: expires once that one has closed. The
+        // dial waits for it, since both may need the same port or lock file.
+        std::shared_ptr<asio::steady_timer> predecessor_closed;
         bool refreshing = false;
         bool refresh_pending = false;
     };
@@ -101,14 +73,32 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     CatalogCache* cache;
     web::Http* http;
 
-    mutable std::mutex
-        mu; // guards servers/names/load_errors for sync() and status() on other threads
-    std::map<std::string, Server, std::less<>> servers;
-    NameTable names;
-    std::map<std::string, ToolRef, std::less<>> deferred_tools;
-    std::set<std::string, std::less<>> schema_shown;
+    mutable std::mutex mu; // guards everything below; status() and keep() run on other threads
+    std::map<std::string, Server, std::less<>> servers; // by config name
     std::vector<std::string> load_errors;
+    // Every id handed out this session, by config name: an id never moves to another server.
+    std::map<std::string, std::string, std::less<>> ids;
+
+    struct Kept {
+        std::size_t offset = 0; // in spool
+        std::size_t size = 0;
+    };
+
+    UniqueFd spool; // opened by the first keep(), then open until the end: one fd for all results
+    std::size_t spool_end = 0;
+
+    std::vector<Kept> kept;                               // handle rN = kept[N-1]
+    const Kept* find_kept(std::string_view handle) const; // caller holds mu
     std::vector<ServerConfig> desired;
+
+    struct Closing {
+        std::shared_ptr<Client> client;
+        std::shared_ptr<asio::steady_timer> closed; // expires once the client has closed
+    };
+
+    // Clients no server entry holds any more (replaced, removed, a failed handshake), until they
+    // have closed: shutdown waits for them and the destructor kills them.
+    std::vector<Closing> retiring;
     bool reconciling = false;
     bool dirty = false;
     bool stopped = false;
@@ -153,55 +143,6 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     using Pending = std::vector<std::pair<std::string, std::uint64_t>>;
 
-    // A server that never connected and has no cached tools advertises nothing, so no call can
-    // retry it: the cold retries (cold_tries, cold_backoff) run on their own timer instead. Caller
-    // holds mu, right after mark_down.
-    void schedule_cold_retry(const Server& s) {
-        if (s.ever_connected || !s.tools.empty() || s.retry_at == Clock::time_point::max()) {
-            return;
-        }
-        // Posted, never spawned here: co_spawn on the strand we run on starts the coroutine
-        // inline, and it would take mu, which the caller holds.
-        asio::post(strand,
-                   [self = shared_from_this(), name = s.config.name, gen = s.gen, at = s.retry_at] {
-                       asio::co_spawn(
-                           self->strand, cold_retry(self, name, gen, at), asio::detached);
-                   });
-    }
-
-    static asio::awaitable<void> cold_retry(std::shared_ptr<Impl> self,
-                                            std::string name,
-                                            std::uint64_t gen,
-                                            Clock::time_point at) {
-        asio::steady_timer timer(self->strand, at);
-        {
-            // Registered as a waiter: shutdown, a reload and a connect wake it (cancel the timer).
-            const std::scoped_lock lock(self->mu);
-            const auto it = self->servers.find(name);
-            if (self->stopped || it == self->servers.end() || it->second.gen != gen) {
-                co_return;
-            }
-            it->second.waiters.push_back(&timer);
-        }
-        (void)co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
-        Pending pending;
-        {
-            const std::scoped_lock lock(self->mu);
-            const auto it = self->servers.find(name);
-            if (it != self->servers.end()) {
-                std::erase(it->second.waiters, &timer);
-            }
-            // Woken early (shut down, replaced, removed, connected, or retried by a call whose
-            // failure scheduled its own retry): nothing to do.
-            if (self->stopped || it == self->servers.end() || it->second.gen != gen ||
-                it->second.state != State::down || it->second.connecting || Clock::now() < at) {
-                co_return;
-            }
-            self->begin_connect(it->second, pending);
-        }
-        self->spawn(pending);
-    }
-
     // Marks a connect attempt (caller holds mu); spawn() starts it after the lock is released, so
     // the connect coroutine never runs while mu is held.
     void begin_connect(Server& s, Pending& out) {
@@ -216,14 +157,6 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
         out.emplace_back(s.config.name, s.gen);
     }
-
-    // A server leaving the config, or the old instance of one being replaced: the replacement's
-    // connect (at most one entry) waits for this close.
-    struct Retired {
-        std::string name;
-        std::shared_ptr<Client> client;
-        Pending successor;
-    };
 
     void spawn(Pending& pending) {
         for (auto& [name, gen] : pending) {
@@ -245,6 +178,16 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
 
     static asio::awaitable<void>
     connect(std::shared_ptr<Impl> self, std::string name, std::uint64_t gen) {
+        std::shared_ptr<asio::steady_timer> gate;
+        {
+            const std::scoped_lock lock(self->mu);
+            if (const auto it = self->servers.find(name); it != self->servers.end()) {
+                gate = it->second.predecessor_closed;
+            }
+        }
+        if (gate) {
+            (void)co_await gate->async_wait(asio::as_tuple(asio::use_awaitable));
+        }
         ServerConfig config;
         {
             const std::scoped_lock lock(self->mu);
@@ -261,7 +204,6 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 it != self->servers.end() && it->second.gen == gen) {
                 it->second.connecting = false;
                 self->mark_down(it->second, transport.error());
-                self->schedule_cold_retry(it->second);
                 self->wake(it->second);
             }
             co_return;
@@ -286,6 +228,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
         auto hs = co_await client->handshake(Clock::now() + self->options.connect_deadline);
         bool keep = false;
+        Closing failed;
         {
             const std::scoped_lock lock(self->mu);
             const auto it = self->servers.find(name);
@@ -306,13 +249,18 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 } else {
                     auto& t = client->transport();
                     self->mark_down(s, t.alive() ? describe(hs.error()) : t.diagnostics());
-                    self->schedule_cold_retry(s);
                 }
                 self->wake(s);
             }
+            if (!keep) {
+                failed = self->retire(client);
+                if (it != self->servers.end() && it->second.gen == gen) {
+                    it->second.predecessor_closed = failed.closed; // a retry waits for it
+                }
+            }
         }
         if (!keep) {
-            co_await client->transport().close();
+            co_await close_old(self, std::move(failed));
         }
     }
 
@@ -356,7 +304,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 co_return;
             }
             if (listed) {
-                // Applied to the registry at the next sync (turn boundary), never mid-turn.
+                // The gateway's next mcp_list_tools / mcp_describe_tools sees the new list.
                 it->second.tools = std::move(listed->tools);
                 if (self->cache != nullptr) {
                     self->cache->put(it->second.hash, serialize_tools(it->second.tools));
@@ -369,13 +317,60 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
     }
 
+    // ---- ids -----------------------------------------------------------------------------------
+
+    // Slugs in config-name order; a slug two names share gets _2, _3… (caller holds mu). A name
+    // keeps its id for the session, and a removed server's id is not given to another.
+    void assign_ids() {
+        std::set<std::string, std::less<>> taken;
+        for (const auto& [name, id] : ids) {
+            taken.insert(id);
+        }
+        for (auto& [name, s] : servers) {
+            if (const auto known = ids.find(name); known != ids.end()) {
+                s.id = known->second;
+                continue;
+            }
+            auto id = slug(name);
+            for (int n = 2; taken.contains(id); ++n) {
+                id = std::format("{}_{}", slug(name), n);
+            }
+            taken.insert(id);
+            ids.emplace(name, id);
+            s.id = std::move(id);
+        }
+    }
+
+    Server* by_id(std::string_view id) {
+        for (auto& [name, s] : servers) {
+            if (s.id == id) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
     // ---- reconcile -----------------------------------------------------------------------------
+
+    // Puts a client on the retiring list (caller holds mu); close_old() must follow.
+    Closing retire(std::shared_ptr<Client> client) {
+        return retiring.emplace_back(Closing{.client = std::move(client),
+                                             .closed = std::make_shared<asio::steady_timer>(
+                                                 strand, asio::steady_timer::time_point::max())});
+    }
+
+    static asio::awaitable<void> close_old(std::shared_ptr<Impl> self, Closing c) {
+        co_await c.client->transport().close();
+        // Wakes whoever waits: the dial that replaces it, a shutdown.
+        c.closed->expires_at(asio::steady_timer::time_point::min());
+        const std::scoped_lock lock(self->mu);
+        std::erase_if(self->retiring, [&c](const Closing& r) { return r.closed == c.closed; });
+    }
 
     static asio::awaitable<void> reconcile_loop(std::shared_ptr<Impl> self) {
         for (;;) {
             std::vector<ServerConfig> want;
-            std::vector<Retired> to_close;
-            Pending pending;
+            std::vector<Closing> to_close;
             {
                 const std::scoped_lock lock(self->mu);
                 if (self->stopped) {
@@ -392,28 +387,31 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         continue;
                     }
                     if (it->second.client) {
-                        to_close.push_back(
-                            {.name = it->first, .client = it->second.client, .successor = {}});
+                        to_close.push_back(self->retire(it->second.client));
                     }
                     self->wake(it->second);
                     it = self->servers.erase(it);
                 }
                 for (auto& c : want) {
                     const auto fp = fingerprint(c);
+                    std::shared_ptr<asio::steady_timer> gate;
                     if (auto it = self->servers.find(c.name); it != self->servers.end()) {
                         auto& s = it->second;
                         if (s.fp == fp) {
-                            // Unchanged: a failed server is retried on every config write.
+                            // Unchanged: a failed server is retried, on next use, after every
+                            // config write.
                             if (s.state == State::down && !s.connecting &&
                                 s.config.skip_reason.empty()) {
                                 s.failures = 0;
-                                self->begin_connect(s, pending);
+                                s.state = State::idle;
+                                s.reason.clear();
                             }
                             continue;
                         }
+                        gate = s.predecessor_closed; // never dialled: its wait is still ours
                         if (s.client) {
-                            to_close.push_back(
-                                {.name = c.name, .client = s.client, .successor = {}});
+                            to_close.push_back(self->retire(s.client));
+                            gate = to_close.back().closed;
                         }
                         self->wake(s);
                         self->servers.erase(it);
@@ -422,6 +420,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     s.config = c;
                     s.fp = fp;
                     s.hash = config_hash(c);
+                    s.predecessor_closed = std::move(gate);
                     if (self->cache != nullptr) {
                         if (auto cached = self->cache->get(s.hash)) {
                             if (auto tools = deserialize_tools(*cached)) {
@@ -435,24 +434,27 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         placed.state = State::down;
                         placed.reason = placed.config.skip_reason;
                         placed.retry_at = Clock::time_point::max();
-                    } else {
-                        self->begin_connect(placed, pending);
                     }
                 }
+                self->assign_ids();
             }
-            // Old servers close side by side. A replacement connects once its own predecessor is
-            // gone (it may need the port or lock that one holds); every other server connects now.
-            for (auto& r : to_close) {
-                if (const auto it = std::ranges::find(pending, r.name, &Pending::value_type::first);
-                    it != pending.end()) {
-                    r.successor.push_back(std::move(*it));
-                    pending.erase(it);
+            // Old servers close side by side: a slow one holds up only the dial that replaces it.
+            if (!to_close.empty()) {
+                using Op = decltype(asio::co_spawn(
+                    self->strand, close_old(self, to_close.front()), asio::deferred));
+                std::vector<Op> ops;
+                for (auto& c : to_close) {
+                    ops.push_back(asio::co_spawn(
+                        self->strand, close_old(self, std::move(c)), asio::deferred));
                 }
-            }
-            self->spawn(pending);
-            for (auto& r : to_close) {
-                asio::co_spawn(
-                    self->strand, close_then_connect(self, std::move(r)), asio::detached);
+                auto [order, errors] =
+                    co_await asio::experimental::make_parallel_group(std::move(ops))
+                        .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+                for (const auto& e : errors) {
+                    if (e) {
+                        std::rethrow_exception(e); // a close never throws; a bug surfaces
+                    }
+                }
             }
             const std::scoped_lock lock(self->mu);
             if (!self->dirty) {
@@ -462,16 +464,13 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
     }
 
-    static asio::awaitable<void> close_then_connect(std::shared_ptr<Impl> self, Retired r) {
-        co_await r.client->transport().close();
-        self->spawn(r.successor);
-    }
-
     static asio::awaitable<void> shutdown_all(std::shared_ptr<Impl> self) {
         std::vector<std::shared_ptr<Client>> clients;
+        std::vector<Closing> retiring;
         {
             const std::scoped_lock lock(self->mu);
             self->stopped = true;
+            retiring = self->retiring;
             for (auto& [name, s] : self->servers) {
                 if (s.client) {
                     clients.push_back(s.client);
@@ -484,6 +483,9 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
         for (auto& c : clients) {
             co_await c->transport().close();
+        }
+        for (auto& c : retiring) { // being closed already
+            (void)co_await c.closed->async_wait(asio::as_tuple(asio::use_awaitable));
         }
     }
 
@@ -506,210 +508,171 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
     }
 
-    ToolResult bound(ToolResult r,
-                     std::size_t serialized,
-                     bool read_only,
-                     const Ctx& ctx,
-                     std::string_view wire) const {
-        const auto cap = options.result_cap;
-        const auto image_bytes = [&r] { return r.image ? r.image->base64.size() : 0UZ; };
-        if (serialized <= cap && r.content.size() + image_bytes() <= cap) {
-            return r;
+    // Starts a dial of `s` when it is idle, or down past its backoff (caller holds mu). true when
+    // a connect is (now) in flight, so the caller should wait for it.
+    bool want_connect(Server& s, Pending& pending) {
+        if (s.connecting) {
+            return true;
         }
-        // One budget for the whole result: text, image and every notice share the cap. An image
-        // that does not fit beside the text is dropped (it cannot be cut or read back in parts),
-        // and the result says so.
-        if (r.image && r.content.size() + image_bytes() > cap) {
-            r.content += std::format("\n[image omitted: {} ({} bytes base64): text and image "
-                                     "together are over the {}-byte result cap]",
-                                     r.image->media_type,
-                                     image_bytes(),
-                                     cap);
-            r.image.reset();
+        const bool idle = s.state == State::idle;
+        const bool retry = s.state == State::down && Clock::now() >= s.retry_at;
+        if (idle || retry || (s.state == State::ready && !s.client)) {
+            begin_connect(s, pending); // one attempt, shared by every concurrent caller
+            return true;
         }
-        if (r.content.size() <= cap) {
-            return r;
-        }
-        const auto id = ctx.call_id.empty() ? std::string(wire) : ctx.call_id;
-        auto saved = spill_text(ctx.scratch_dir / "mcp", id, r.content);
-        const auto hint =
-            read_only
-                ? std::string("narrow the query to get less")
-                : std::string(
-                      "this already ran: do NOT call it again to see the rest; read the file");
-        const std::string_view all(r.content);
-        const auto notice =
-            saved ? std::format("\nfull result: {} ({} bytes); read it with read offset=…; {}",
-                                saved->string(),
-                                all.size(),
-                                hint)
-                  : std::format("\n[result cut at {} bytes; saving it failed: {}; {}]",
-                                cap,
-                                saved.error(),
-                                hint);
-        constexpr std::string_view kGap = "\n…\n";
-        // The preview gets what the notice leaves of the cap, split between head and tail.
-        const auto room =
-            cap > notice.size() + kGap.size() ? cap - notice.size() - kGap.size() : 0UZ;
-        const auto half = std::min(kSpillPreview, room / 2);
-        const auto head = utf8_prefix(all, half);
-        const auto tail =
-            all.size() > head.size() + half ? utf8_suffix(all, half) : std::string_view{};
-        r.content = std::format("{}{}{}{}", head, kGap, tail, notice);
-        return r;
+        return false;
     }
 
-    static asio::awaitable<ToolResult> do_call(std::shared_ptr<Impl> self,
-                                               std::string server,
-                                               std::string tool,
-                                               std::string wire,
-                                               std::string fp,
-                                               json::object args,
-                                               const Ctx& ctx) {
-        {
-            const std::scoped_lock lock(self->mu);
-            if (self->stopped) {
-                co_return fail("mcp is shut down");
-            }
-            // The registry entry was built for one config revision; a same-named replacement may
-            // have different tools, so a call through a stale entry is refused, never forwarded.
-            if (const auto it = self->servers.find(server);
-                it != self->servers.end() && it->second.fp != fp) {
-                co_return fail(std::format("mcp server {} was reconfigured; {} is from the old "
-                                           "config and is refreshed at the next turn",
-                                           server,
-                                           wire));
-            }
-            const auto shown_key = [&]() -> std::string {
-                const auto it = self->servers.find(server);
-                if (it == self->servers.end()) {
-                    return {};
-                }
-                const auto t = std::ranges::find(it->second.tools, tool, &ToolDef::name);
-                return t == it->second.tools.end() ? std::string()
-                                                   : wire + '\0' + json::serialize(t->input_schema);
-            }();
-            if (self->deferred_tools.contains(wire) && !shown_key.empty() &&
-                !self->schema_shown.contains(shown_key)) {
-                // Many servers: the prompt carries names only; the schema comes on first use.
-                const auto it = self->servers.find(server);
-                if (it != self->servers.end()) {
-                    const auto t = std::ranges::find(it->second.tools, tool, &ToolDef::name);
-                    if (t != it->second.tools.end()) {
-                        // keyed by the schema too: a list_changed that alters it shows it again
-                        self->schema_shown.insert(shown_key);
-                        co_return fail(std::format(
-                            "first use of {}: its full input schema is below; call it again with "
-                            "arguments that match it\n{}",
-                            wire,
-                            json::serialize(t->input_schema)));
-                    }
-                }
-            }
+    static std::string state_of(const Server& s) {
+        switch (s.state) {
+        case State::ready:
+            return "ready";
+        case State::connecting:
+            return "connecting";
+        case State::idle:
+            return "not connected";
+        case State::down:
+            break;
         }
-        bool need_wait = false;
+        auto out = "down: " + s.reason;
+        if (s.retry_at != Clock::time_point::max() && Clock::now() < s.retry_at) {
+            const auto left = duration_cast<milliseconds>(s.retry_at - Clock::now());
+            out += std::format("; next reconnect in {} ms", left.count());
+        }
+        return out;
+    }
+
+    static asio::awaitable<std::vector<Listed>> do_list(std::shared_ptr<Impl> self,
+                                                        std::vector<std::string> ids) {
+        std::vector<std::string> names;
         Pending pending;
         {
             const std::scoped_lock lock(self->mu);
-            const auto it = self->servers.find(server);
-            if (it == self->servers.end()) {
-                co_return fail(std::format("mcp server {} is no longer configured", server));
-            }
-            auto& s = it->second;
-            if (s.state != State::ready || !s.client) {
-                if (s.connecting) {
-                    need_wait = true;
-                } else if (s.state == State::down) {
-                    if (Clock::now() < s.retry_at) {
-                        const auto left = duration_cast<milliseconds>(s.retry_at - Clock::now());
-                        co_return fail(std::format(
-                            "mcp server {} is down: {}{}",
-                            server,
-                            s.reason,
-                            s.retry_at == Clock::time_point::max()
-                                ? std::string()
-                                : std::format("; next reconnect in {} ms", left.count())));
-                    }
-                    self->begin_connect(
-                        s, pending); // lazy reconnect: one attempt shared by concurrent calls
-                    need_wait = true;
+            for (auto& [name, s] : self->servers) {
+                if (!ids.empty() && !std::ranges::contains(ids, s.id)) {
+                    continue;
+                }
+                names.push_back(name);
+                if (!self->stopped) {
+                    (void)self->want_connect(s, pending);
                 }
             }
         }
         self->spawn(pending);
-        if (need_wait) {
-            co_await self->wait_connect(server);
+        std::vector<Listed> out;
+        for (const auto& name : names) {
+            co_await self->wait_connect(name);
+            const std::scoped_lock lock(self->mu);
+            if (const auto it = self->servers.find(name); it != self->servers.end()) {
+                out.push_back(Listed{
+                    .id = it->second.id, .state = state_of(it->second), .tools = it->second.tools});
+            }
         }
-        std::shared_ptr<Client> client;
-        bool read_only = false;
+        std::ranges::sort(out, {}, &Listed::id);
+        co_return out;
+    }
+
+    static asio::awaitable<Found>
+    do_find(std::shared_ptr<Impl> self, std::string id, std::string tool) {
+        std::string name;
+        Pending pending;
         {
             const std::scoped_lock lock(self->mu);
-            const auto it = self->servers.find(server);
+            if (auto* s = self->by_id(id); s != nullptr) {
+                name = s->config.name;
+                if (!self->stopped) {
+                    (void)self->want_connect(*s, pending);
+                }
+            }
+        }
+        self->spawn(pending);
+        co_await self->wait_connect(name);
+        const std::scoped_lock lock(self->mu);
+        const auto it = self->servers.find(name);
+        if (it == self->servers.end()) {
+            co_return Found{.state = "no longer configured"};
+        }
+        const auto& tools = it->second.tools;
+        Found out{.state = state_of(it->second), .any_tools = !tools.empty()};
+        if (const auto t = std::ranges::find(tools, tool, &ToolDef::name); t != tools.end()) {
+            out.def = *t;
+        }
+        co_return out;
+    }
+
+    static asio::awaitable<std::expected<json::value, std::string>>
+    do_call(std::shared_ptr<Impl> self,
+            std::string id,
+            std::string tool,
+            json::object args,
+            Tier tier) {
+        std::string name;
+        Pending pending;
+        bool wait = false;
+        {
+            const std::scoped_lock lock(self->mu);
+            if (self->stopped) {
+                co_return std::unexpected(std::string("mcp is shut down"));
+            }
+            auto* s = self->by_id(id);
+            if (s == nullptr) {
+                co_return std::unexpected(std::format("mcp server {} is no longer configured", id));
+            }
+            name = s->config.name;
+            wait = self->want_connect(*s, pending);
+        }
+        self->spawn(pending);
+        if (wait) {
+            co_await self->wait_connect(name);
+        }
+        std::shared_ptr<Client> client;
+        {
+            const std::scoped_lock lock(self->mu);
+            const auto it = self->servers.find(name);
             if (it == self->servers.end()) {
-                co_return fail(std::format("mcp server {} is no longer configured", server));
+                co_return std::unexpected(std::format("mcp server {} is no longer configured", id));
             }
             if (it->second.state != State::ready || !it->second.client) {
-                co_return fail(std::format("mcp server {} is down: {}", server, it->second.reason));
+                co_return std::unexpected(
+                    std::format("mcp server {} is {}", id, state_of(it->second)));
+            }
+            if (tier == Tier::read_only &&
+                std::ranges::none_of(it->second.tools, [&tool](const ToolDef& t) {
+                    return t.name == tool && t.read_only;
+                })) {
+                co_return std::unexpected(
+                    std::format("not sent: `{}` is no longer marked read-only", tool));
             }
             client = it->second.client;
-            if (const auto t = std::ranges::find(it->second.tools, tool, &ToolDef::name);
-                t != it->second.tools.end()) {
-                read_only = t->read_only;
-            }
         }
         // Never retried: a call that may have taken effect is not repeated by lol.
         auto r =
             co_await client->call(tool, std::move(args), Clock::now() + self->options.call_timeout);
-        if (!r) {
-            if (r.error().kind == RpcError::Kind::session_expired) {
-                // Not a failure of the server: the next call opens a fresh session at once. This
-                // call is not replayed (it may have run).
-                const std::scoped_lock lock(self->mu);
-                if (auto it = self->servers.find(server);
-                    it != self->servers.end() && it->second.client == client) {
-                    auto& s = it->second;
-                    s.state = State::down;
-                    s.client.reset();
-                    s.reason = "session expired; a new session opens on the next call";
-                    s.retry_at = Clock::now();
-                }
-            } else if (!client->transport().alive()) {
-                const std::scoped_lock lock(self->mu);
-                if (auto it = self->servers.find(server);
-                    it != self->servers.end() && it->second.client == client) {
-                    self->mark_down(it->second, client->transport().diagnostics());
-                }
-            }
-            co_return fail(std::format("{}: {}", wire, describe(r.error())));
+        if (r) {
+            co_return std::move(*r);
         }
-        const auto serialized = json::serialize(*r).size();
-        co_return self->bound(convert_result(*r), serialized, read_only, ctx, wire);
+        if (r.error().kind == RpcError::Kind::session_expired) {
+            // Not a failure of the server: the next call opens a fresh session at once. This call
+            // is not replayed (it may have run).
+            const std::scoped_lock lock(self->mu);
+            if (auto it = self->servers.find(name);
+                it != self->servers.end() && it->second.client == client) {
+                auto& s = it->second;
+                s.state = State::down;
+                s.client.reset();
+                s.reason = "session expired; a new session opens on the next call";
+                s.retry_at = Clock::now();
+            }
+        } else if (!client->transport().alive()) {
+            const std::scoped_lock lock(self->mu);
+            if (auto it = self->servers.find(name);
+                it != self->servers.end() && it->second.client == client) {
+                self->mark_down(it->second, client->transport().diagnostics());
+            }
+        }
+        co_return std::unexpected(describe(r.error()));
     }
 };
-
-namespace {
-
-// A plain function, not a capturing coroutine lambda: the Tool (and its lambda) may be replaced by
-// the next sync while this call is still running.
-asio::awaitable<ToolResult> call_tool(std::weak_ptr<Manager::Impl> weak,
-                                      std::string server,
-                                      std::string raw,
-                                      std::string wire,
-                                      std::string fp,
-                                      const Args& args,
-                                      Ctx& ctx) {
-    auto self = weak.lock();
-    if (!self) {
-        co_return fail("mcp is shut down");
-    }
-    co_return co_await asio::co_spawn(
-        self->strand,
-        Manager::Impl::do_call(
-            self, std::move(server), std::move(raw), std::move(wire), std::move(fp), args, ctx),
-        asio::use_awaitable);
-}
-
-} // namespace
 
 Manager::Manager(const asio::any_io_executor& executor,
                  ManagerOptions options,
@@ -729,6 +692,9 @@ Manager::~Manager() {
             }
             s.client.reset();
             impl_->wake(s);
+        }
+        for (const auto& c : impl_->retiring) {
+            clients.push_back(c.client);
         }
     }
     for (auto& c : clients) {
@@ -762,39 +728,6 @@ bool Manager::reload_if_changed(ConfigWatch& watch, const EnvLookup& env) {
     return true;
 }
 
-void Manager::sync(Registry& registry) {
-    const std::scoped_lock lock(impl_->mu);
-    registry.remove_prefix("mcp__");
-    // Wire names are kept for the whole session: a retired name stays reserved, so a stale call
-    // can never reach a tool that later took the same name.
-    impl_->deferred_tools.clear();
-    std::size_t total = 0;
-    for (const auto& [name, s] : impl_->servers) {
-        total += s.tools.size();
-    }
-    const bool defer = total > impl_->options.defer_threshold;
-    const std::weak_ptr<Impl> weak = impl_;
-    for (const auto& [server, s] : impl_->servers) {
-        for (const auto& t : s.tools) {
-            const auto wire = impl_->names.assign(server, t.name);
-            Tool tool;
-            tool.name = wire;
-            tool.description = defer ? one_line(t.description) : t.description;
-            tool.schema = defer ? json::object{{"type", "object"}} : t.input_schema;
-            tool.run = [weak, srv = server, raw = t.name, wire, fp = s.fp](const Args& args,
-                                                                           Ctx& ctx) {
-                return call_tool(weak, srv, raw, wire, fp, args, ctx);
-            };
-            if (defer) {
-                impl_->deferred_tools.emplace(wire, ToolRef{.server = server, .tool = t.name});
-            }
-            if (auto added = registry.add(std::move(tool)); !added) {
-                impl_->load_errors.push_back(added.error());
-            }
-        }
-    }
-}
-
 std::vector<std::string> Manager::status() const {
     const std::scoped_lock lock(impl_->mu);
     std::vector<std::string> out;
@@ -808,6 +741,12 @@ std::vector<std::string> Manager::status() const {
                 s.from_cache ? std::format("{}: connecting ({} cached tools)", name, s.tools.size())
                              : std::format("{}: connecting", name));
             break;
+        case State::idle:
+            out.push_back(
+                s.from_cache
+                    ? std::format("{}: not connected ({} cached tools)", name, s.tools.size())
+                    : std::format("{}: not connected", name));
+            break;
         case State::down:
             out.push_back(std::format("{}: down: {}", name, s.reason));
             break;
@@ -819,28 +758,6 @@ std::vector<std::string> Manager::status() const {
     return out;
 }
 
-std::optional<json::object> Manager::full_schema(std::string_view wire_name) const {
-    const std::scoped_lock lock(impl_->mu);
-    const auto ref = impl_->names.lookup(wire_name);
-    if (!ref) {
-        return std::nullopt;
-    }
-    const auto it = impl_->servers.find(ref->server);
-    if (it == impl_->servers.end()) {
-        return std::nullopt;
-    }
-    const auto t = std::ranges::find(it->second.tools, ref->tool, &ToolDef::name);
-    if (t == it->second.tools.end()) {
-        return std::nullopt;
-    }
-    return t->input_schema;
-}
-
-bool Manager::deferred() const {
-    const std::scoped_lock lock(impl_->mu);
-    return !impl_->deferred_tools.empty();
-}
-
 bool Manager::settled() const {
     const std::scoped_lock lock(impl_->mu);
     if (impl_->reconciling) {
@@ -849,6 +766,144 @@ bool Manager::settled() const {
     return std::ranges::none_of(impl_->servers, [](const auto& kv) {
         return kv.second.connecting || kv.second.refreshing;
     });
+}
+
+std::vector<ServerRef> Manager::servers() const {
+    const std::scoped_lock lock(impl_->mu);
+    std::vector<ServerRef> out;
+    for (const auto& [name, s] : impl_->servers) {
+        out.push_back(ServerRef{.id = s.id, .label = name});
+    }
+    std::ranges::sort(out, {}, &ServerRef::id);
+    return out;
+}
+
+asio::awaitable<std::vector<Manager::Listed>> Manager::list(std::vector<std::string> ids) {
+    co_return co_await asio::co_spawn(
+        impl_->strand, Impl::do_list(impl_, std::move(ids)), asio::use_awaitable);
+}
+
+asio::awaitable<Manager::Found> Manager::find(std::string id, std::string tool) {
+    co_return co_await asio::co_spawn(
+        impl_->strand, Impl::do_find(impl_, std::move(id), std::move(tool)), asio::use_awaitable);
+}
+
+asio::awaitable<std::expected<json::value, std::string>>
+Manager::call(std::string id, std::string tool, json::object args, Tier tier) {
+    co_return co_await asio::co_spawn(
+        impl_->strand,
+        Impl::do_call(impl_, std::move(id), std::move(tool), std::move(args), tier),
+        asio::use_awaitable);
+}
+
+std::expected<std::string, std::string> Manager::keep(const std::filesystem::path& dir,
+                                                      std::string_view text) {
+    const auto failed = [&dir](int err) {
+        return std::unexpected(
+            std::format("{}: {}", dir.string(), std::generic_category().message(err)));
+    };
+    Impl::Kept entry{.offset = 0, .size = text.size()};
+    int fd = -1;
+    {
+        const std::scoped_lock lock(impl_->mu);
+        if (!impl_->spool) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            if (ec) {
+                return failed(ec.value());
+            }
+            auto name = (dir / "mcp-XXXXXX").string();
+            UniqueFd file(::mkostemp(name.data(), O_CLOEXEC));
+            // Unlinked at once: the descriptor alone holds it, so there is nothing to clean up.
+            if (!file || ::unlink(name.c_str()) != 0) {
+                return failed(errno);
+            }
+            impl_->spool = std::move(file);
+        }
+        fd = impl_->spool.get();
+        entry.offset = impl_->spool_end; // this range is ours: the write needs no lock
+        impl_->spool_end += text.size();
+    }
+    auto at = entry.offset;
+    while (!text.empty()) {
+        const auto n = ::pwrite(fd, text.data(), text.size(), static_cast<off_t>(at));
+        if (n < 0 && errno != EINTR) {
+            const int err = errno;
+            // Give back what was written (a full disk), unless a later result already follows it.
+            const std::scoped_lock lock(impl_->mu);
+            if (impl_->spool_end == entry.offset + entry.size &&
+                ::ftruncate(fd, static_cast<off_t>(entry.offset)) == 0) {
+                impl_->spool_end = entry.offset;
+            }
+            return failed(err);
+        }
+        const auto wrote = n < 0 ? 0 : static_cast<std::size_t>(n);
+        at += wrote;
+        text.remove_prefix(wrote);
+    }
+    const std::scoped_lock lock(impl_->mu);
+    impl_->kept.push_back(entry);
+    return std::format("r{}", impl_->kept.size());
+}
+
+const Manager::Impl::Kept* Manager::Impl::find_kept(std::string_view handle) const {
+    if (!handle.starts_with('r')) {
+        return nullptr;
+    }
+    std::size_t n = 0;
+    const auto* end = handle.data() + handle.size();
+    const auto parsed = std::from_chars(handle.data() + 1, end, n);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || n == 0 || n > kept.size()) {
+        return nullptr;
+    }
+    return &kept[n - 1];
+}
+
+std::optional<std::size_t> Manager::kept_size(std::string_view handle) const {
+    const std::scoped_lock lock(impl_->mu);
+    const auto* k = impl_->find_kept(handle);
+    return k == nullptr ? std::nullopt : std::optional(k->size);
+}
+
+std::expected<std::string, std::string>
+Manager::read_kept(std::string_view handle, std::size_t offset, std::size_t length) const {
+    Impl::Kept k;
+    int fd = -1;
+    {
+        const std::scoped_lock lock(impl_->mu);
+        const auto* found = impl_->find_kept(handle);
+        if (found == nullptr) {
+            return std::unexpected(std::format("no handle `{}`", handle));
+        }
+        k = *found; // never rewritten, so the read needs no lock
+        fd = impl_->spool.get();
+    }
+    offset = std::min(offset, k.size);
+    std::string out(std::min(length, k.size - offset), '\0');
+    std::size_t got = 0;
+    while (got < out.size()) {
+        const auto n = ::pread(
+            fd, out.data() + got, out.size() - got, static_cast<off_t>(k.offset + offset + got));
+        if (n == 0 || (n < 0 && errno != EINTR)) {
+            return std::unexpected(std::format(
+                "{}: {}", handle, n == 0 ? "cut short" : std::generic_category().message(errno)));
+        }
+        got += n < 0 ? 0 : static_cast<std::size_t>(n);
+    }
+    return out;
+}
+
+std::vector<std::string> Manager::handles() const {
+    const std::scoped_lock lock(impl_->mu);
+    std::vector<std::string> out;
+    for (std::size_t i = 1; i <= impl_->kept.size(); ++i) {
+        out.push_back(std::format("r{}", i));
+    }
+    return out;
+}
+
+std::size_t Manager::result_cap() const {
+    return impl_->options.result_cap;
 }
 
 asio::awaitable<void> Manager::shutdown() {

@@ -19,8 +19,10 @@
 // preset); bench/run.sh and CI run it.
 
 #include "lol/config/scrub.hpp"
+#include "lol/guards/guards.hpp"
 #include "lol/net/sse.hpp"
 #include "lol/simd/simd.hpp"
+#include "lol/tools/output.hpp"
 #include "lol/ui/text.hpp"
 
 #include <boost/json/parse.hpp>
@@ -34,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -46,6 +49,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -172,7 +176,7 @@ std::pair<std::string, std::size_t> sse_stream(std::size_t n, std::mt19937& rng)
 }
 
 std::vector<Case> cases(std::size_t mib) {
-    std::mt19937 rng(42);
+    std::mt19937 rng(42); // NOLINT(bugprone-random-generator-seed): the same input every run
     const std::size_t n = mib << 20U;
     // Kept alive by the lambdas through shared copies.
     const auto text = std::make_shared<std::string>(prose(n, rng));
@@ -237,7 +241,7 @@ std::vector<Case> cases(std::size_t mib) {
                    [sse] {
                        lol::net::SseParser parser;
                        std::size_t bytes = 0;
-                       constexpr std::size_t kChunk = 16 * 1024;
+                       constexpr std::size_t kChunk = 16UZ * 1024;
                        for (std::size_t at = 0; at < sse->size(); at += kChunk) {
                            parser.feed(std::string_view(*sse).substr(at, kChunk));
                            while (true) {
@@ -261,6 +265,35 @@ std::vector<Case> cases(std::size_t mib) {
     out.push_back({"ui_width", flat->size(), [flat] { return lol::ui::text::width(*flat); }});
     out.push_back({"ui_strip_ansi", ansi->size(), [ansi] {
                        return lol::ui::text::strip_ansi(*ansi).size();
+                   }});
+    // A commit's diff with no key in it, every line added: the secret scan's common case. Only
+    // lines holding a key prefix reach the regexes.
+    auto diff = std::make_shared<std::string>("diff --git a/f.md b/f.md\n--- /dev/null\n"
+                                              "+++ b/f.md\n@@ -0,0 +1 @@\n+");
+    for (const char ch : *text) {
+        diff->push_back(ch);
+        if (ch == '\n') {
+            diff->push_back('+');
+        }
+    }
+    out.push_back(
+        {"guards_scan", diff->size(), [diff] { return lol::guards::scan_diff(*diff).size(); }, 0});
+    // A command's output through the bash tool's capture, limits wide enough that nothing
+    // spills to disk: the per-byte sanitizer is what is timed.
+    const auto spill = std::filesystem::temp_directory_path() / "lol-bench-capture.log";
+    out.push_back({"output_capture", text->size(), [text, spill] {
+                       lol::tools::OutputCapture cap(spill,
+                                                     {.head_bytes = text->size() * 2,
+                                                      .tail_bytes = text->size() * 2,
+                                                      .tail_lines = text->size(),
+                                                      .novelty_window = 256,
+                                                      .always_spill = false});
+                       constexpr std::size_t kChunk = 64UZ * 1024;
+                       for (std::size_t at = 0; at < text->size(); at += kChunk) {
+                           (void)cap.feed(std::string_view(*text).substr(at, kChunk));
+                       }
+                       cap.finish();
+                       return cap.lines();
                    }});
     return out;
 }
@@ -318,7 +351,7 @@ bool append(const std::string& path, std::string_view text) {
         std::println(stderr,
                      "lol_bench_kernels: cannot write the summary to {}: {}",
                      path,
-                     std::strerror(err));
+                     std::generic_category().message(err));
         return false;
     };
 

@@ -1,5 +1,5 @@
-// pr_merge (contracts § 3b): checks the PR's status right before every merge and merges only that
-// green head (--match-head-commit), so neither a push nor a regressed check, review or thread
+// pr_write merge (contracts § 3b): checks the PR's status right before every merge and merges only
+// that green head (--match-head-commit), so neither a push nor a regressed check, review or thread
 // between the check and the merge can land; admin or not, the gate is the same.
 
 #include "lol/tools/builtin.hpp"
@@ -15,13 +15,8 @@ namespace lol::tools::forge {
 
 namespace asio = boost::asio;
 
-namespace {
-
-asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
+asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
-    if (gh == nullptr) {
-        co_return no_gh();
-    }
     auto pr = co_await resolve_pr(*gh, opt_int(args, "pr"), ctx.cwd);
     if (!pr) {
         co_return fail(pr.error());
@@ -66,11 +61,12 @@ asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
     auto view = co_await run_json(*gh, std::move(view_argv), ctx.cwd);
     if (!view) {
         co_return ok(std::format("gh accepted the merge of PR #{} at head {} via {}, but its state "
-                                 "could not be read back ({}): check with pr_status",
+                                 "could not be read back ({}): check with pr {{pr: {}}}",
                                  *pr,
                                  sha,
                                  method,
-                                 view.error()));
+                                 view.error(),
+                                 *pr));
     }
     const auto merge_sha = str_at(*view, {"mergeCommit", "oid"});
     const auto state = str_at(*view, {"state"});
@@ -90,44 +86,6 @@ asio::awaitable<ToolResult> run_pr_merge(const Args& args, Ctx& ctx) {
                              sha,
                              method,
                              str_at(*view, {"url"})));
-}
-
-} // namespace
-
-constexpr std::string_view kSchema = R"json({
-    "type": "object",
-    "properties": {
-        "pr": {
-            "type": "integer",
-            "description": "PR number (default: the current branch's PR)"
-        },
-        "method": {
-            "type": "string",
-            "enum": [
-                "squash",
-                "merge",
-                "rebase"
-            ],
-            "description": "default squash"
-        },
-        "admin": {
-            "type": "boolean",
-            "description": "bypass branch rules (only when allowed)"
-        }
-    }
-})json";
-
-Tool pr_merge_tool() {
-    return Tool{
-        .name = "pr_merge",
-        .description =
-            "Merge a PR (default: the current branch's): checks its status now and merges only "
-            "that green head, then deletes the branch. Returns the merge sha, or "
-            "the refusal with the current verdict so you know what to fix. admin:true only "
-            "when the repo's instructions or the user allow it.",
-        .schema = schema(kSchema),
-        .run = run_pr_merge,
-    };
 }
 
 } // namespace lol::tools::forge

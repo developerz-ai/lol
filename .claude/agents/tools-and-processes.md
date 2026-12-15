@@ -1,6 +1,6 @@
 ---
 name: tools-and-processes
-description: "Owns the tool executor, bash/read/edit/write/grep/glob/todo/fetch/skill/mcp tools and the hygiene guards. Use for tool, bash, process, subprocess, zombie, kill, background task, read, edit, grep, glob, mcp, guard, hygiene, output cap."
+description: "Owns the tool executor, bash/read/edit/write/grep/glob/todo/web/skill/pr/mcp-gateway tools and the hygiene guards. Use for tool, bash, process, subprocess, zombie, kill, background task, read, edit, grep, glob, mcp, guard, hygiene, output cap."
 ---
 
 ## Identity

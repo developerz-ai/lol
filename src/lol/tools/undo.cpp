@@ -46,7 +46,8 @@ Tool undo_tool() {
     return Tool{
         .name = "undo",
         .description =
-            "Restore files to how they were before the last step(s) that edited them, from lol's "
+            "Undo your own last edit(s), instead of git checkout in bash: restore files to how "
+            "they were before the last step(s) that edited them, from lol's "
             "private snapshots (the repo's git is untouched). Re-read restored files before "
             "editing.",
         .schema = schema(R"json({

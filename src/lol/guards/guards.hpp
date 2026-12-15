@@ -68,6 +68,11 @@ struct SecretHit {
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
+// Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,
+// a home directory (/home/<user>/, /Users/<user>/) or an agent scratch path refuses it, naming the
+// line and what was found (never a secret's value). Public repos keep what they get forever.
+[[nodiscard]] std::optional<std::string> scan_public_text(std::string_view text);
+
 // write: a scratch-looking file at the repo root goes to tmp/lol/ instead.
 struct WriteRedirect {
     std::filesystem::path path{}; // where it is written instead

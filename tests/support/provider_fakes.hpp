@@ -11,21 +11,9 @@
 #include "lol/provider/events.hpp"
 #include "lol/provider/seams.hpp"
 
-// GCC's -Wnull-dereference runs after inlining and, under -O2 -fsanitize=thread, flags
-// io_context's executor operator== reached through any_executor::equal_ex (a pointer
-// Asio has already checked). Suppression is limited to the text of the Asio headers
-// first included here, the same false positive CMakeLists.txt scopes to boost_impl.cpp;
-// provider and test code keep the warning.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
-#endif
 #include "support/net_fakes.hpp"
 
 #include <boost/asio/io_context.hpp>
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 #include <algorithm>
 #include <chrono>

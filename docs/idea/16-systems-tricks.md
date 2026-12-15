@@ -63,7 +63,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **Stream read timeout = no bytes for 120 s** (reset per chunk), not a total timeout | long generations are fine; a silently dead stream is not |
 | **Pre-warm**: open the connection to the default provider while the user is still typing | first token appears one RTT sooner |
 | **Fixed 64 KB read buffer per connection, SSE parsed in place** (`string_view` lines, partial line kept at buffer start) | zero allocations in the hot path |
-| **gzip off for streams, on for `/models` and `fetch`** | compression adds latency per SSE chunk |
+| **gzip off for streams, on for `/models` and `web` fetches** | compression adds latency per SSE chunk |
 | **`HTTPS_PROXY`/`NO_PROXY` via CONNECT**; CA bundle probe order in [research/cpp-stack.md § 8](../research/cpp-stack.md) | works on corp networks and static OpenSSL |
 | **Cancellation = close the socket** (per-turn `cancellation_signal` bound into reads) | Esc stops token spend immediately; the provider sees the disconnect |
 | **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)` + `MSG_NOSIGNAL`) | a peer closing mid-write is an error code, not a dead process |

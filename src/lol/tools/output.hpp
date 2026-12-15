@@ -48,6 +48,8 @@ public:
     // Model-visible text: everything when it fits, else head + "… N lines elided; full output:
     // <path>" + tail.
     [[nodiscard]] std::string render() const;
+    // Where the whole output is, or why there is no log: binary output is never logged.
+    [[nodiscard]] std::string log_note() const;
     // The last max_lines lines (≤ max_bytes), for a background task's wake-up reminder.
     [[nodiscard]] std::string tail_text(std::size_t max_lines, std::size_t max_bytes) const;
 

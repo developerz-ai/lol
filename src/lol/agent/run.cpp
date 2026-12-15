@@ -1,11 +1,3 @@
-// GCC's -Wnull-dereference runs after inlining and, under -O2 -fsanitize=thread, flags the
-// strand comparison Asio reaches through any_executor::equal_ex (a pointer Asio has already
-// checked); the same false positive src/lol/net silences. Suppression covers only the headers
-// first included here: this file's own code keeps the warning.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wnull-dereference"
-#endif
 #include "lol/agent/run.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -16,9 +8,6 @@
 
 #include <array>
 #include <format>
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 namespace lol::agent {
 
@@ -142,14 +131,6 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
 
 } // namespace
 
-// GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
-// coroutine's ramp under -O2 and then reports the frame's own operator delete as a mismatch. It
-// is the pair Asio declares; the false positive is scoped to this one function, as in
-// src/lol/provider/fuel.cpp.
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
-#endif
 boost::asio::awaitable<RunResult>
 drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& observer) {
     RunResult result;
@@ -243,8 +224,5 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         prompt = std::move(climb.turn);
     }
 }
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 } // namespace lol::agent

@@ -3,7 +3,6 @@
 
 #include "lol/tools/web/fetch.hpp"
 
-#include "lol/tools/builtin.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
@@ -276,10 +275,12 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
     co_return Item{.text = std::format("{}\n\n{}", head, content), .ok = f.status < 400};
 }
 
+} // namespace
+
 asio::awaitable<ToolResult>
 run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
     if (ctx.services.http == nullptr) {
-        co_return fail("fetch: no HTTP client in this session");
+        co_return fail("web: no HTTP client in this session");
     }
     const Request req{.state = std::move(state),
                       .http = ctx.services.http,
@@ -314,8 +315,6 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
     }
     co_return any_ok ? ok(std::move(out)) : fail(std::move(out));
 }
-
-} // namespace
 
 bool looks_blocked(int status, std::string_view content_type, std::string_view body) {
     static constexpr std::array<std::string_view, 9> kMarkers{
@@ -525,31 +524,3 @@ asio::awaitable<std::expected<Fetched, std::string>> FetchState::fetch(Http& htt
 }
 
 } // namespace lol::tools::web
-
-namespace lol::tools {
-
-Tool fetch_tool() {
-    auto state = std::make_shared<web::FetchState>();
-    return Tool{
-        .name = "fetch",
-        .description =
-            "Fetch web pages in parallel (1-20 URLs) like a real browser (Chrome headers, cookies, "
-            "redirects). Per URL: final url, status, title and the main content as markdown "
-            "(JSON pretty-printed); 100 KB each, the full text saved under tmp/lol/web/ with its "
-            "path. raw:true returns the body as is. question: a cheap model keeps only what "
-            "answers it, so the raw page never enters your context. Pages that need a real "
-            "browser are reported as blocked.",
-        .schema = schema(R"json({
-            "type": "object",
-            "properties": {
-                "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "http(s) URLs, fetched in parallel"},
-                "raw": {"type": "boolean", "description": "the body as is, no extraction"},
-                "question": {"type": "string", "description": "keep only what answers this"}
-            },
-            "required": ["urls"]
-        })json"),
-        .run = [state](const Args& args, Ctx& ctx) { return web::run_fetch(state, args, ctx); },
-    };
-}
-
-} // namespace lol::tools
