@@ -36,6 +36,7 @@ Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s
 
 ## 3. Tools — JSON schemas given to the model
 All paths absolute or relative to the session cwd. Every result is text; errors set `is_error`.
+Every tool definition is re-sent on every model step, so the tool block is a standing cost with a budget (§ 3c). The core file tools keep the names models are trained on; everything else is a few parameterized tools split by effect.
 | Tool | Args | Result |
 |---|---|---|
 | `bash` | `{command: string, silence_ms?: int (default 120000), background?: bool, description?: string}` | `exit=<n> (<ms> ms)\n<output tail>`; truncated → last 2000 lines / 50 KB + `full output: <path>`. **No wall-clock kill**: a command killed only after `silence_ms` with no new output; a foreground command still running at 10 min moves to the background (not killed) and returns its `task_id`. Background → checked 1 s for an instant failure, then `task_id`; completion arrives as a reminder ([§ reminders](#3-tools--json-schemas-given-to-the-model)) |
@@ -47,15 +48,14 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `task` | `{role: string, prompt: string, why?: string (what the answer feeds; fills the brief's "Why"), files_owned?: [glob], model?: ref, background?: bool, id?: string (follow-up to a live agent)}` | the subagent's final message, prefixed `agent <name> · <tokens> tok · <dur>` |
 | `todo` | `{items: [{text, status: pending|in_progress|done}]}` (full list replace) | the rendered list |
 | `send` | `{to: "main" \| "<agent name>" \| "all", text: string}` | `delivered at <agent>'s next tool boundary`; inbound mail arrives as `<lol-reminder>✉ from <sender>: …</lol-reminder>` ([05](05-subagents.md) § Mailbox) |
-| `fetch` | `{urls: [string] (1–20), raw?: bool, question?: string}` | per URL: final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path. `question` → a cheap-model pass keeps only what answers it (raw page never enters the main context) |
-| `web_search` | `{queries: [string] (1–10), max?: int (default 8)}` | per query: ranked `title · url · snippet`; then the agent `fetch`es what it needs |
+| `web` | `{action?: fetch\|search, urls?: [string] (1–20), queries?: [string] (1–10), raw?: bool, question?: string, max?: int (default 8)}` — read-only; `action` defaults from what is given (`urls` → fetch, `queries` → search) | fetch: per URL final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path; `question` → a cheap-model pass keeps only what answers it (the raw page never enters the main context). search: per query ranked `title · url · snippet`; then `web {urls}` what it needs ([§ 3a](#3a-web-the-web-tool)) |
 | `skill` | `{name}` | the skill body with `{{scratch_dir}}` filled |
 | `ask` | `{questions: [{q: string, options: [string] (2–4, recommended first), why?: string}]}` (max 4; once, only during `/planx`) | `{answers: [string]}`; unanswered after 60 s, or headless → the recommended options |
 | `done_when` | `{items: [string]}` (`/feature` and `-p` only; call once at the start, may call again to refine) | `recorded N items` |
 | `undo` | `{steps?: int (default 1)}` | files restored |
-| `mcp__<server>__<tool>` | as the server declares | as the server returns |
+| `mcp_list_tools` `mcp_describe_tools` `mcp_call` `mcp_fetch_result` | the MCP gateway ([§ 9](#9-mcp)) | four constant tools, however many servers and tools are connected |
 
-### 3a. Web: `fetch` and `web_search`
+### 3a. Web: the `web` tool
 **Fetch like a real browser, in parallel.**
 - Headers of a current desktop Chrome (User-Agent, `Accept`, `Accept-Language`, `Accept-Encoding: gzip, deflate, br`, `sec-ch-ua*`, `Sec-Fetch-*`, `Upgrade-Insecure-Requests`), header order as Chrome sends it; TLS with Chrome's cipher/ALPN order where OpenSSL allows (a byte-exact Chrome TLS fingerprint is out of reach without BoringSSL; good enough for ordinary sites).
 - Cookie jar per session (set-cookie honoured across redirects and later fetches), redirects followed (max 10), `<meta refresh>` followed once.
@@ -70,22 +70,44 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `searxng` | none | `[search] url = "https://your-searxng/"`, JSON API; best free option when self-hosted |
 | `brave`, `tavily`, `exa`, `jina` | yes | `[search] brave = "$BRAVE_KEY"` (same for `tavily`, `exa`, `jina`); check each vendor's current free tier |
 | `provider` | none extra | use the model provider's own web search when it has one (OpenRouter `:online`, a router's search route) |
-All `queries` run in parallel (max 4 in flight); results deduped by URL across queries.
+All `queries` run in parallel (max 4 in flight); results deduped by URL across queries. `web {}` is an error that says what to pass (`urls` to read pages, `queries` to search).
 
-### 3b. Forge tools (built in, GitHub via `gh`)
-The PR loop is where agents waste the most turns, polling and guessing. These tools do it in one call each. They use `gh`'s existing login: no token, no MCP server to configure. Loaded only when the repo has a GitHub remote and `gh auth status` passes. Shapes after developerz.ai `scripts/pr-watch.ts` and ai-task-master `src/github/review-threads.ts`.
+### 3b. Forge: `pr` and `pr_write` (built in, GitHub via `gh`)
+The PR loop is where agents waste the most turns, polling and guessing. Two tools do it, split by effect so a read-only agent can be given the reads alone. They use `gh`'s existing login: no token, no MCP server to configure. Loaded only when the repo has a GitHub remote and `gh auth status` passes. Shapes after developerz.ai `scripts/pr-watch.ts` and ai-task-master `src/github/review-threads.ts`.
 
 | Tool | Args | Result |
 |---|---|---|
-| `pr_status` | `{pr?: int}` (default: the current branch's PR) | one block: `verdict` (green · pending · failing · **infra** · threads · unmergeable · stalled; `infra` = every failed job recorded zero steps, i.e. never ran: lol re-runs only the failed jobs itself, once, no fix attempt; a GitHub annotation naming a billing/account lock → `blocked: billing` = a money stop) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count · PR url |
-| `pr_wait` | `{pr?: int}` | always background: returns `task_id`; wakes the agent once, with the new `pr_status`, when the verdict leaves `pending`. Stalled = no checks registered for 15 min, or pending > 2 h. The agent never polls |
-| `ci_logs` | `{pr?: int, run?: int, job?: string}` | for each failed job: the error lines (lines matching `error|failed|panic|assert|✗` ± 5 lines context, deduped), then the last 100 lines; full log saved to `tmp/lol/ci/<run>-<job>.log` + path |
-| `pr_threads` | `{pr?: int, all?: bool}` | unresolved review threads (all with `all`): `thread_id`, `path:line`, the diff hunk (≤ 15 lines), every comment (author, body), outdated flag. GraphQL, 100 per page, cursor-checked, deduped by id |
-| `pr_reply` | `{replies: [{thread_id, body, resolve?: bool (default true)}]}` | per reply: posted + resolved / error. Batch: one call answers every thread |
-| `pr_merge` | `{pr?: int, method?: squash\|merge\|rebase (default squash), admin?: bool}` | merges **only the head sha whose `pr_status` was green** (`--match-head-commit`); deletes the branch; returns the merge sha, or the forge's refusal + `verdict` so the agent knows what to fix. never `admin` by default: only when the default branch's CLAUDE.md (not one the PR edits) or the user's ask explicitly allows it, with every required check green and no open critical/major finding, said in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)) |
-| `pr_create` | `{title, body, base?, draft?: false}` | url + number; refuses a draft unless asked (PRs open ready) |
+| `pr` | `{action?: status\|threads\|logs\|wait (default status), pr?: int (default: the current branch's PR), all?: bool, run?: int, job?: string}` | read-only; `pr {}` is the current branch's status; per action below |
+| `pr_write` | `{action: create\|reply\|merge, pr?: int, title?: string, body?: string, base?: string, draft?: bool, replies?: [{thread_id, body, resolve?: bool}], method?: squash\|merge\|rebase, admin?: bool}` | mutating; per action below |
 
-Rules: every call is one `gh api` (REST or GraphQL) batch, never one call per check or comment (no N+1). `gh` prints a non-JSON page → the error names the command and shows an excerpt. GitLab (`glab`) later, same tool names.
+`pr` actions:
+
+| Action | Uses | Result |
+|---|---|---|
+| `status` | `pr?` | one block: `verdict` (green · pending · failing · **infra** · threads · unmergeable · stalled; `infra` = every failed job recorded zero steps, i.e. never ran: lol re-runs only the failed jobs itself, once, no fix attempt; a GitHub annotation naming a billing/account lock → `blocked: billing` = a money stop) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count (every thread, paged past 100) · PR url |
+| `threads` | `pr?`, `all?` | unresolved review threads (all with `all`): `thread_id`, `path:line`, the diff hunk (≤ 15 lines), every comment (author, body), outdated flag. GraphQL, 100 per page, cursor-checked, deduped by id |
+| `logs` | `pr?`, `run?`, `job?` | for each failed job: the error lines (lines matching `error|failed|panic|assert|✗` ± 5 lines context, deduped), then the last 100 lines; full log saved to `tmp/lol/ci/<run>-<job>.log` + path |
+| `wait` | `pr?` | always background: returns `task_id`; wakes the agent once, with the new status, when the verdict leaves `pending`. Stalled = no checks registered for 15 min, or pending > 2 h. The agent never polls |
+
+`pr_write` actions:
+
+| Action | Uses | Result |
+|---|---|---|
+| `create` | `title`, `body`, `base?`, `draft?` (default false) | url + number; refuses a draft unless asked (PRs open ready) |
+| `reply` | `replies` (1–50) | per reply: posted + resolved / error. One mutation answers every thread; `resolve` defaults to true and is confirmed (`isResolved`) |
+| `merge` | `pr?`, `method?` (default squash), `admin?` | re-reads the status right before merging and merges **only when that fresh status is green on its exact head** (`--match-head-commit`), every review thread resolved; deletes the branch; returns the merge sha, or the forge's refusal + `verdict` so the agent knows what to fix. Never `admin` by default: only when the default branch's CLAUDE.md (not one the PR edits) or the user's ask explicitly allows it, with every required check green and no open critical/major finding, said in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)); the tool itself enforces the green head and the resolved threads |
+
+Rules: every call is one `gh api` (REST or GraphQL) batch, never one call per check or comment (no N+1). `gh` prints a non-JSON page → the error names the command and shows an excerpt. A missing argument of an action (`pr_write {action:"create"}` without `title`) is an error naming exactly that argument. GitLab (`glab`) later, same tool names.
+
+### 3c. The tool surface: budget and shape
+Every definition is paid on every step, used or not, so the surface is measured and held to a number ([decision 009](../decisions/009-few-parameterized-tools.md)).
+- **Budget.** The serialized tool block (each tool's `{name, description, input_schema}` as compact JSON, as the registry hands it to the dialect) stays under `kToolBlockBudgetBytes`, and the tool count under `kToolCountBudget` (both in `src/lol/tools/builtin.hpp`, asserted by `tests/tools_surface_test.cpp`). Tokens are reported as bytes / 4, an ESTIMATE: lol talks to many providers and each tokenizes differently; the byte count is exact.
+- **Inventory.** `docs/tool-inventory.md` (name · effect · actions · params · bytes, and the total) is generated from the registry; the surface test fails when the committed file differs and prints how to regenerate it (`LOL_WRITE_INVENTORY=1 ctest -R tool_surface`), so growth shows up in review.
+- **Shape.** One flat object per tool; several actions share a tool through an `action` enum, never a `oneOf`/`anyOf` union (weaker models and some dialects mishandle unions). Split by effect: a tool is all-read or all-write, never both.
+- **`{}`-callable reads.** Every read action works with no arguments (the current branch's PR, the cwd, every MCP server); a first call that needs an invented argument gets invented arguments.
+- **`null` means absent**, at any depth, for every optional argument (weaker models send `null` for "not given"). A `null` at a required argument stays an error.
+- **Prose is a standing cost.** Descriptions say what the tool is for in a line; the detail lives in the validation error, which costs nothing until the call is wrong.
+- **Tiers.** One definition per tool, built with an action allowlist: `main` gets every action, `read_only` (explore and review subagents) gets read tools and read actions only, and the write tools are not registered there. An action outside the allowlist is refused with why and what to do (`merge is not available to a read-only agent: report the PR to main`). Unlisted is never unreachable without an explanation.
 
 **File-state contract** (per agent run, `tools/file_state`): a map `abs path → (content hash, last op)`. `write` over an existing file the agent never read → error "read it first". `edit` when the on-disk hash differs from the last read/write → error "changed on disk since you read it (by: user / another agent / a command); re-read". Paths changed on disk are reported to the model through a reminder (below), not discovered by surprise.
 
@@ -93,7 +115,7 @@ Rules: every call is one `gh api` (REST or GraphQL) batch, never one call per ch
 
 **Reminders channel**: things lol learns between steps (a file changed on disk, a background task finished, a queued user message arrived, an MCP server came online, context is at 75 %) are appended as `<lol-reminder>…</lol-reminder>` to the **next tool result's text** (or to the next user turn when no tool result is pending). Never a new system message, never a rewrite of earlier history: the cached prefix stays byte-stable.
 
-Tool-call repair before validation: names matched by alias, then case-, then separator-insensitive (`read_file`, `ReadFile`, `read-file` → `read`) when unambiguous; an unknown name returns `unknown tool <x>; available: …`. Alias table: (`Bash|shell|run_shell_command→bash`, `Read|read_file|view→read`, `Edit|str_replace|replace→edit`, `Write|write_file→write`); args: stringified JSON → object, `"20"`→20, `"true"`→true, `null` → omitted. Unrepairable → error result with the schema.
+Tool-call repair before validation: names matched by alias, then case-, then separator-insensitive (`read_file`, `ReadFile`, `read-file` → `read`) when unambiguous; an unknown name returns `unknown tool <x>; available: …`. Alias table: (`Bash|shell|run_shell_command→bash`, `Read|read_file|view→read`, `Edit|str_replace|replace→edit`, `Write|write_file→write`); args: stringified JSON → object, `"20"`→20, `"true"`→true, `null` → omitted at any depth for optional fields (§ 3c). Unrepairable → error result with the schema.
 
 ## 4. Done-when and the judge
 - `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → the judge derives the items from the goal inside its own verdict call (no extra round trip).
@@ -125,14 +147,25 @@ From the provider's model list when it publishes prices (OpenRouter `pricing`, r
 Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for the desktop),  Ledger table `heavy_slots`; acquire = `BEGIN IMMEDIATE`, delete rows whose `pid` is dead (`kill(pid, 0)`), insert if count < slots, else wait on a 2 s timer (internal, not a model poll). External `heavy` on PATH → lol prefixes the command with `heavy --label lol` instead and skips its own ledger. Heavy classification: the command matches the repo's gate (from CLAUDE.md "Commands" block) or the built-in pattern (regex: `\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b`).
 
 ## 9. MCP
-- Transports: `stdio` (JSON-RPC 2.0, newline-delimited) and `http` (streamable HTTP). Config: project `.mcp.json`, global `~/.lol/mcp.json`, and other agents' MCP configs ([08](08-prompts-and-skills.md) § MCP servers); format `mcpServers.{name}.{command,args,env}` or `{type:"http",url,headers}`.md)). Tools only in v1.
-- **Never blocks the prompt**: all servers connect in parallel in the background, one 30 s deadline per server for the whole handshake. The last good `tools/list` per server is cached in `lol.db` (keyed by a hash of its config) and used immediately, so the first turn has tools and the prompt prefix stays stable. A server that's down stays listed to the model as `down: <reason>`.
-- **Live, no restart**: config files are re-`stat`ed at each turn boundary; added / removed / changed servers are reconciled (connect / disconnect / reconnect). `notifications/tools/list_changed` → re-fetch. `/mcp add …` writes `.mcp.json` (or `~/.lol/mcp.json` with `--global`) and the next turn picks it up.
+- Transports: `stdio` (JSON-RPC 2.0, newline-delimited) and `http` (streamable HTTP). Config: project `.mcp.json`, global `~/.lol/mcp.json`, and other agents' MCP configs ([08](08-prompts-and-skills.md) § MCP servers); format `mcpServers.{name}.{command,args,env}` or `{type:"http",url,headers}`. Tools only in v1.
+- **A lazy gateway, constant in size.** User MCP servers never add their schemas to the tool block. When at least one server is configured, four tools are registered, the same four for one server with 4 tools or ten servers with 400 (a test pins the bytes):
+
+| Tool | Args | Result |
+|---|---|---|
+| `mcp_list_tools` | `{query?: string, server?: string, limit?: int (default 200)}`; `{}` lists everything | per server: `<server> (<state>, <n> tools)`, then one line per tool: `<tool> — <first sentence> (<required params>)`. A filter that matches nothing names every connected server with its tool count, so it never reads as "nothing connected" |
+| `mcp_describe_tools` | `{tools: [{server, tool}] (1–20)}` | each tool's full input schema and description, loaded only on the turn they are asked for |
+| `mcp_call` | `{server, tool, args?: object}` | the tool's result, its source labelled (`[mcp <server> · <tool>]`); over 50 KB → spilled (below) |
+| `mcp_fetch_result` | `{handle, chunk?: int, path?: string, where?: object, fields?: [string], offset?: int, limit?: int}` | a page or a slice of a spilled result: `path` (dotted, `items.0.name`) selects a subtree, `where` keeps array elements whose fields equal the given values, `fields` keeps those keys per element, `offset`/`limit` page an array; `chunk` pages non-JSON text in 50 KB pieces |
+
+- **One id spelling.** Server ids are slugs `[a-z0-9_]` derived from the config name (lowercased, other characters → `_`); `-` is accepted as `_` on input. Tool names are the server's own, bare: a call addresses a `(server, tool)` pair, never `server__tool`. List output and call input use the same keys and values, so ids are copied verbatim. A server is resolved by exact id, then slug, then config label, then a unique token subset; an ambiguous name is refused with the candidates, never guessed.
+- **Refusals that repair.** A placeholder-looking name (`<tool_name>`, `?`, empty, containing spaces) → "copy a name from mcp_list_tools"; `server.tool` or `server__tool` in `tool` → "put the server in `server` and the tool in `tool`"; a lol tool name (`read`, `bash`, …) → "`read` is a lol tool: call it directly". An unknown tool and a hidden one get the same answer: "no tool `x` on `y`; `mcp_list_tools {server: "y"}` lists them".
+- **Spilled results.** A result over 50 KB (the per-result cap) is kept for the session under a handle (`r1`, `r2`, …) and returned as the handle, an outline (JSON type, keys or array length and element field names, or the line count) and a 2 KB preview; `mcp_fetch_result` pages it on any later turn.
+- **Loop guards, per turn.** The same `mcp_call` (server, tool, args) a 3rd time in one turn gets a warning appended; a 5th is refused. More than 20 `mcp_fetch_result` pages of one handle in one turn get a warning; more than 40 are refused. A turn is one user (or judge) message to the next.
+- **Lazy dial.** Nothing connects at startup: a server is dialled on the first gateway call that needs it, off the prompt path, with a 30 s deadline for the whole handshake; its `tools/list` is cached for the session (single-flight: two agents asking at once share one fetch), and `notifications/tools/list_changed` refreshes it. A server that's down is listed as `down: <reason>`.
+- **Live, no restart**: config files are re-`stat`ed at each turn boundary; added / removed / changed servers are reconciled. `/mcp add …` writes `.mcp.json` (or `~/.lol/mcp.json` with `--global`) and the next turn picks it up.
 - **Reconnect lazily** with backoff (1 s → 10 s) when a call needs a dead server. Handshakes may retry; `tools/call` never auto-retries.
-- Names: `mcp__<server>__<tool>`, only `[A-Za-z0-9_-]`, ≤ 64 chars (sanitised names get a 6-hex hash suffix).
-- Results over 50 KB → saved to `tmp/lol/out/` + pointer, like any tool.
+- MCP output is labelled with its source and passed through as is: no filtering ([decision 002](../decisions/002-yolo-only.md)).
 - stdio servers: own process group, stdin/stdout pipes, stderr drained to the log, killed with the same ladder as `bash`; one server process per (config, cwd), shared by subagents.
-- Many servers: if all MCP tool schemas exceed ~25 tools, only names + one-line descriptions go in the prompt and the full schema is sent the first time a tool is used (one extra round trip, large context saving).
 
 ## 10. Embedding prompts and skills
 CMake `file(GLOB prompts/**/*.md skills/*/SKILL.md)` → `cmake/embed.cmake` generates `build/generated/lol/embedded.cpp` with `constexpr std::string_view` per file + a `std::array<Entry>` index (`{"prompts/system.md", view}`). Placeholders `{{name}}` filled at runtime by `lol::prompt::render(view, map)`; an unknown placeholder is a test failure, not a runtime string.

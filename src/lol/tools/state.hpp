@@ -77,6 +77,8 @@ struct AgentState {
     std::vector<TodoItem> todo{};
     std::vector<std::string> done_when{};
     std::shared_ptr<Reminders> reminders = std::make_shared<Reminders>();
+    // Bumped by the agent loop at each user (or judge) message: per-turn guards key on it.
+    std::uint64_t turn = 0;
 };
 
 // 64-bit FNV-1a: content identity for the stale-read guard and the edit line index.
