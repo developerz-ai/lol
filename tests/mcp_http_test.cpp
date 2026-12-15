@@ -6,7 +6,12 @@
 #include "support/tools_mcp_fakes.hpp"
 
 #include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <expected>
+#include <string>
+#include <string_view>
 
 using namespace lol::tools::mcp;
 using lol::test::FakeHttp;
@@ -40,14 +45,82 @@ std::string method_of(const lol::tools::web::HttpRequest& r) {
 
 } // namespace
 
-TEST_CASE("mcp http: an HTTP error surfaces with the status and an excerpt", "[tools][mcp]") {
+TEST_CASE("mcp http: a credential echoed by the server never reaches a diagnostic",
+          "[tools][mcp]") {
+    constexpr std::string_view kToken = "tok-s3cr3t-4242";
+    const auto secret_config = [] {
+        auto c = http_config();
+        c.url = "https://example.com/mcp?key=qk-s3cr3t-77";
+        c.headers = {{"Authorization", "Bearer tok-s3cr3t-4242"}};
+        return c;
+    };
+    SECTION("an HTTP error whose body echoes the token") {
+        boost::asio::io_context io;
+        FakeHttp http;
+        http.replies.push_back(
+            FakeHttp::status(500, "bad credentials: Bearer tok-s3cr3t-4242 key=qk-s3cr3t-77"));
+        Client client(start_http(http, secret_config()));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        REQUIRE_FALSE(hs);
+        const auto said = describe(hs.error()) + client.transport().diagnostics();
+        CHECK(said.find("HTTP 500") != std::string::npos);
+        CHECK(said.find(kToken) == std::string::npos);
+        CHECK(said.find("qk-s3cr3t-77") == std::string::npos);
+        CHECK(said.find("bad credentials") == std::string::npos); // the body is never shown
+    }
+    SECTION("a transport error whose text carries the URL and token") {
+        boost::asio::io_context io;
+        FakeHttp http;
+        http.replies.push_back([](const lol::tools::web::HttpRequest&)
+                                   -> std::expected<lol::tools::web::HttpResponse, std::string> {
+            return std::unexpected(std::string(
+                "connect https://example.com/mcp?key=qk-s3cr3t-77 with tok-s3cr3t-4242 failed"));
+        });
+        Client client(start_http(http, secret_config()));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        REQUIRE_FALSE(hs);
+        const auto said = describe(hs.error()) + client.transport().diagnostics();
+        CHECK(said.find("[redacted]") != std::string::npos);
+        CHECK(said.find(kToken) == std::string::npos);
+        CHECK(said.find("qk-s3cr3t-77") == std::string::npos);
+    }
+    SECTION("a JSON-RPC error whose message echoes the token") {
+        boost::asio::io_context io;
+        FakeHttp http;
+        http.replies.push_back([](const lol::tools::web::HttpRequest& req)
+                                   -> std::expected<lol::tools::web::HttpResponse, std::string> {
+            const auto sent = boost::json::parse(req.body);
+            lol::tools::web::HttpResponse r;
+            r.status = 200;
+            r.headers = {{"Content-Type", "application/json"}};
+            r.body = boost::json::serialize(boost::json::object{
+                {"jsonrpc", "2.0"},
+                {"id", sent.at("id")},
+                {"error",
+                 {{"code", -32000}, {"message", "token tok-s3cr3t-4242 is not allowed"}}}});
+            return r;
+        });
+        Client client(start_http(http, secret_config()));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        REQUIRE_FALSE(hs);
+        const auto said = describe(hs.error()) + client.transport().diagnostics();
+        CHECK(said.find("is not allowed") != std::string::npos);
+        CHECK(said.find(kToken) == std::string::npos);
+    }
+}
+
+TEST_CASE("mcp http: an HTTP error surfaces with its status, never its body", "[tools][mcp]") {
     boost::asio::io_context io;
     FakeHttp http;
     http.replies.push_back(FakeHttp::status(500, "boom"));
     Client client(start_http(http, http_config()));
     const auto hs = lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
     REQUIRE_FALSE(hs);
-    CHECK(describe(hs.error()).find("HTTP 500: boom") != std::string::npos);
+    CHECK(describe(hs.error()).find("HTTP 500") != std::string::npos);
+    CHECK(describe(hs.error()).find("boom") == std::string::npos);
 }
 
 TEST_CASE("mcp http: handshake over JSON and SSE bodies echoes the session id", "[tools][mcp]") {
@@ -291,6 +364,47 @@ TEST_CASE("mcp manager: an image over the result cap is omitted and said so", "[
     CHECK(r.content.find("a picture") != std::string::npos);
     CHECK(r.content.find("[image omitted: image/png (4096 bytes base64)") != std::string::npos);
     lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: text, image and notices share one result budget", "[tools][mcp]") {
+    const auto run_with = [](json::array content) {
+        lol::test::ToolHarness h;
+        FakeHttp http;
+        http.replies.push_back(FakeHttp::json_result(init_result()));
+        http.replies.push_back(FakeHttp::status(202));
+        http.replies.push_back(FakeHttp::json_result(tools_page("shot")));
+        http.replies.push_back(
+            FakeHttp::json_result(json::object{{"content", std::move(content)}}));
+        ManagerOptions o;
+        o.connect_deadline = std::chrono::seconds(5);
+        o.call_timeout = std::chrono::seconds(5);
+        o.result_cap = 1024;
+        Manager m(h.io.get_executor(), o, nullptr, &http);
+        m.start({http_config()});
+        REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+        lol::tools::Registry reg;
+        m.sync(reg);
+        const auto* tool = reg.find("mcp__remote__shot");
+        REQUIRE(tool != nullptr);
+        auto r = h.call(*tool, json::object{});
+        lol::test::run(h.io, m.shutdown());
+        return r;
+    };
+    SECTION("700 bytes of text and 800 of image do not both fit") {
+        const auto r = run_with(json::array{
+            json::object{{"type", "text"}, {"text", std::string(700, 't')}},
+            json::object{
+                {"type", "image"}, {"data", std::string(800, 'A')}, {"mimeType", "image/png"}}});
+        CHECK_FALSE(r.image);
+        CHECK(r.content.find("[image omitted: image/png (800 bytes base64)") != std::string::npos);
+        CHECK(r.content.size() <= 1024);
+    }
+    SECTION("a long text with its spill notice stays within the cap") {
+        const auto r = run_with(
+            json::array{json::object{{"type", "text"}, {"text", std::string(50'000, 'x')}}});
+        CHECK(r.content.find("full result:") != std::string::npos);
+        CHECK(r.content.size() <= 1024);
+    }
 }
 
 TEST_CASE("mcp http: close sends DELETE for the session", "[tools][mcp]") {

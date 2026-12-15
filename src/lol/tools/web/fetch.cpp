@@ -199,7 +199,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                                 f.body.size(),
                                 f.content_type.empty() ? "unknown type" : f.content_type,
                                 bin ? "saved: " + bin->string() : "saving failed: " + bin.error()),
-            .ok = f.status < 400};
+            .ok = f.status < 400 && bin.has_value()}; // unsaved, the body reached no one
     }
     // raw: the body as is (the final branch); otherwise by what the body is
     if (!req.raw && pdf_body) {
@@ -228,7 +228,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                                     f.body.size(),
                                     bin.error());
         co_return Item{.text = std::format("## {}\nstatus: {}\n{}", f.final_url, f.status, content),
-                       .ok = f.status < 400};
+                       .ok = f.status < 400 && bin.has_value()};
     } else {
         content = f.body;
         ext = "txt";

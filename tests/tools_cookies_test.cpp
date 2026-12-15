@@ -52,6 +52,17 @@ TEST_CASE("Expires and Max-Age past the clock's range are capped at 400 days",
     CHECK(parse_http_date("Fri, 31 Dec 9999 23:59:59 GMT").has_value());
 }
 
+TEST_CASE("an Expires before the clock's range deletes the cookie", "[tools][web][cookies]") {
+    const auto early = parse_http_date("Mon, 01 Jan 1601 00:00:00 GMT");
+    REQUIRE(early);
+    CHECK(early.value_or(now0) < now0);
+    CookieJar jar;
+    jar.store("https://a.example/", {"s=1; Path=/"}, now0);
+    REQUIRE(jar.header_for("https://a.example/", now0) == "s=1");
+    jar.store("https://a.example/", {"s=1; Path=/; Expires=Mon, 01 Jan 1601 00:00:00 GMT"}, now0);
+    CHECK(jar.header_for("https://a.example/", now0).empty());
+}
+
 TEST_CASE("Set-Cookie attributes are parsed", "[tools][web][cookies]") {
     const auto parsed = parse_set_cookie(
         "sid=\"abc\"; Domain=.Example.com; Path=/app; Secure; HttpOnly; Max-Age=60",

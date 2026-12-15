@@ -157,7 +157,10 @@ std::vector<Words> simple_commands(std::string_view text) {
             }
             break;
         case '<':
-            if (auto h = heredoc_at(text, i)) {
+            if (text.substr(i, 3) == "<<<") {
+                end_word(); // a here-string: one operator, its word is data on this line
+                i += 2;
+            } else if (auto h = heredoc_at(text, i)) {
                 end_word();
                 pending.push_back(std::move(*h));
             } else {
@@ -260,6 +263,22 @@ bool under(const std::filesystem::path& p, const std::filesystem::path& dir) {
     return true;
 }
 
+// A word as the shell reads it back: bare when safe, else single-quoted.
+std::string shell_word(std::string_view w) {
+    const bool safe = !w.empty() && std::ranges::all_of(w, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view("_./:=@%+,-").contains(c);
+    });
+    if (safe) {
+        return std::string(w);
+    }
+    std::string out = "'";
+    for (const char c : w) {
+        out += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    }
+    return out + "'";
+}
+
 std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
     if (g.sub != "worktree" || g.args.empty() || g.args.front() != "add" ||
         where.repo_root.empty()) {
@@ -284,22 +303,28 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
     }
     std::filesystem::path p(g.args[*path_at]);
     p = (p.is_absolute() ? p : g.dir / p).lexically_normal();
+    // The repository this runs in (after -C). Another repository's own layout is its business:
+    // lol only knows where this one keeps its worktrees.
+    if (!under(g.dir, where.repo_root)) {
+        return std::nullopt;
+    }
     const auto home = (where.repo_root / ".claude" / "worktrees").lexically_normal();
     if (under(p, home) && p != home) {
         return std::nullopt;
     }
     const auto name = p.filename().empty() ? std::string("work") : p.filename().string();
-    // The same call with only the destination moved: start point, -b/-B and flags are kept.
-    std::string suggestion = "git worktree add";
-    auto append = [&suggestion](std::string_view w) {
-        const bool plain = !w.empty() && std::ranges::all_of(w, [](char c) {
-            return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
-                   std::string_view("-_./=:@+%,").contains(c);
-        });
-        suggestion += plain ? std::format(" {}", w) : std::format(" '{}'", w);
-    };
+    // The same call with only the destination moved: the repository (-C), start point, -b/-B and
+    // flags are kept, every word re-quoted, the destination absolute.
+    std::string suggestion = "git";
+    auto append = [&suggestion](std::string_view w) { suggestion += " " + shell_word(w); };
+    if (g.dir != where.cwd.lexically_normal()) {
+        append("-C");
+        append(g.dir.string());
+    }
+    append("worktree");
+    append("add");
     // The destination first (git takes options after it), then every other word in order.
-    append(".claude/worktrees/" + name);
+    append((home / name).string());
     for (std::size_t i = 1; i < g.args.size(); ++i) {
         if (i != *path_at) {
             append(g.args[i]);
@@ -369,6 +394,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
     }
     bool force_flag = false;
     bool every_branch = false; // --all, --branches, --mirror: local main is pushed too
+    bool mirror = false;
     Words positional;
     for (std::size_t i = 0; i < g.args.size(); ++i) {
         const auto& a = g.args[i];
@@ -380,6 +406,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
             ++i;
         } else if (a == "--all" || a == "--branches" || a == "--mirror") {
             every_branch = true;
+            mirror = mirror || a == "--mirror";
         } else if (a.starts_with("--")) {
             continue;
         } else if (a.starts_with("-") && a.size() > 1) {
@@ -404,8 +431,10 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
         return t == "HEAD" ? current : std::string(t);
     };
     std::vector<std::string> forced_targets;
-    if (force_flag && every_branch) {
-        forced_targets.emplace_back("main"); // git pushes every local branch, the default included
+    if (mirror || (force_flag && every_branch)) {
+        // --mirror force-updates and deletes remote refs by design, -f or not; --all/--branches
+        // with -f push every local branch, the default included
+        forced_targets.emplace_back("main");
     } else if (positional.size() <= 1) {
         if (force_flag) {
             forced_targets.push_back(current);
@@ -437,8 +466,8 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
     static constexpr std::string_view kAdvice =
         "refused: a poll loop burns turns and tokens. Run the long command with background:true; "
         "lol wakes you with a reminder when it exits (no sleep loops, no watch).";
-    bool in_loop = false;
-    bool slept = false;
+    // One entry per open loop: did a sleep run inside it (or as its condition)?
+    std::vector<bool> loops;
     for (const auto& w : commands) {
         const auto i = command_index(w);
         if (i < w.size() && basename(w[i]) == "watch") {
@@ -451,13 +480,15 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
         }
         const auto& word = w[i];
         if (word == "while" || word == "until" || word == "for") {
-            in_loop = true;
             // `while sleep 5; do …`: the condition itself is the sleep
-            slept = slept || (word != "for" && i + 1 < w.size() && basename(w[i + 1]) == "sleep");
-        } else if (in_loop && basename(word) == "sleep") {
-            slept = true;
-        } else if (in_loop && word == "done" && slept) {
-            return Redirect{std::string(kAdvice)};
+            loops.push_back(word != "for" && i + 1 < w.size() && basename(w[i + 1]) == "sleep");
+        } else if (!loops.empty() && basename(word) == "sleep") {
+            loops.back() = true;
+        } else if (!loops.empty() && word == "done") {
+            if (loops.back()) {
+                return Redirect{std::string(kAdvice)};
+            }
+            loops.pop_back();
         }
     }
     return std::nullopt;
@@ -834,29 +865,6 @@ CommitScope scope_of(const GitCall& g) {
     return scope;
 }
 
-// git subcommands that can put new content into the index.
-bool stages(const GitCall& g) {
-    static constexpr std::array<std::string_view, 8> kStaging{
-        "add", "stage", "mv", "apply", "update-index", "read-tree", "checkout", "restore"};
-    return std::ranges::find(kStaging, g.sub) != kStaging.end();
-}
-
-// A word as the shell reads it back: bare when safe, else single-quoted.
-std::string shell_word(std::string_view w) {
-    const bool safe = !w.empty() && std::ranges::all_of(w, [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
-               std::string_view("_./:=@%+,-").contains(c);
-    });
-    if (safe) {
-        return std::string(w);
-    }
-    std::string out = "'";
-    for (const char c : w) {
-        out += c == '\'' ? std::string("'\\''") : std::string(1, c);
-    }
-    return out + "'";
-}
-
 std::string shell_line(const std::vector<Words>& commands) {
     std::string out;
     for (const auto& w : commands) {
@@ -869,6 +877,87 @@ std::string shell_line(const std::vector<Words>& commands) {
         out += line;
     }
     return out;
+}
+
+bool contains_commit(std::string_view text, int depth);
+
+// A `git commit` the simple-command split cannot see as one: run through a shell (`bash -c`),
+// `eval`, or another program (`xargs git commit`, `find … -exec git commit`).
+bool hides_commit(const Words& w, int depth) {
+    const auto i = command_index(w);
+    if (i >= w.size()) {
+        return false;
+    }
+    const auto cmd = basename(w[i]);
+    if (cmd == "bash" || cmd == "sh" || cmd == "zsh") {
+        for (auto k = i + 1; k + 1 < w.size(); ++k) {
+            if (w[k] == "-c") {
+                return contains_commit(w[k + 1], depth + 1);
+            }
+        }
+    }
+    if (cmd == "eval") {
+        std::string joined;
+        for (auto k = i + 1; k < w.size(); ++k) {
+            joined += joined.empty() ? "" : " ";
+            joined += w[k];
+        }
+        return contains_commit(joined, depth + 1);
+    }
+    for (auto k = i + 1; k < w.size(); ++k) {
+        if (basename(w[k]) == "git" &&
+            std::ranges::find(w.begin() + static_cast<std::ptrdiff_t>(k) + 1, w.end(), "commit") !=
+                w.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool contains_commit(std::string_view text, int depth) {
+    if (depth > 3) {
+        return true; // nested this deep: never assumed harmless
+    }
+    return std::ranges::any_of(simple_commands(text), [depth](const Words& w) {
+        const auto g = git_call(w, {});
+        return (g && g->sub == "commit") || hides_commit(w, depth);
+    });
+}
+
+// `cd <dir>` with a directory known before it runs (no `-`, `~`, `$`, globs).
+bool literal_cd(const Words& w) {
+    if (w.size() != 2 || w[0] != "cd") {
+        return false;
+    }
+    const std::string_view d = w[1];
+    return !d.empty() && !d.starts_with('-') && !d.starts_with('~') &&
+           d.find_first_of("$*?[`") == std::string_view::npos;
+}
+
+// Loops, conditionals, pipes, subshells and redirections make a re-quoted split unreliable.
+bool plain_sequence(std::string_view command, const std::vector<Words>& commands) {
+    static constexpr std::array<std::string_view, 16> kKeywords{"for",
+                                                                "while",
+                                                                "until",
+                                                                "if",
+                                                                "then",
+                                                                "else",
+                                                                "elif",
+                                                                "fi",
+                                                                "case",
+                                                                "esac",
+                                                                "do",
+                                                                "done",
+                                                                "{",
+                                                                "}",
+                                                                "select",
+                                                                "function"};
+    if (command.find_first_of("|`(<>") != std::string_view::npos) {
+        return false;
+    }
+    return std::ranges::none_of(commands, [](const Words& w) {
+        return !w.empty() && std::ranges::find(kKeywords, w[0]) != kKeywords.end();
+    });
 }
 
 } // namespace
@@ -889,65 +978,99 @@ CommitScope commit_scope(std::string_view command) {
 }
 
 CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd) {
+    static constexpr std::string_view kWhy =
+        "not run: `git commit` must run alone in its bash call (after `cd <dir> &&` at most), so "
+        "lol can check exactly what it commits for secrets.";
     CommitPlan plan;
-    auto dir = cwd;
-    bool dir_known = true;
-    bool dir_set = false;
-    std::vector<Words> before;
-    std::vector<Words> staging;
-    std::vector<Words> rest;
-    for (const auto& w : simple_commands(command)) {
-        const auto i = command_index(w);
-        if (i < w.size() && basename(w[i]) == "cd") {
-            if (i + 2 == w.size() && !w[i + 1].starts_with("-") && !w[i + 1].contains('$') &&
-                !w[i + 1].starts_with("~")) {
-                const std::filesystem::path d(w[i + 1]);
-                dir = (d.is_absolute() ? d : dir / d).lexically_normal();
-            } else {
-                dir_known = false; // `cd`, `cd -`, `cd $X`: not knowable before it runs
-            }
-        }
-        const auto g = git_call(w, dir);
-        const bool env_git_dir =
-            std::ranges::any_of(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(i), [](auto& a) {
-                return a.starts_with("GIT_DIR=") || a.starts_with("GIT_WORK_TREE=") ||
-                       a.starts_with("GIT_INDEX_FILE=");
-            });
+    const auto commands = simple_commands(command);
+    std::vector<std::size_t> commits;
+    bool hidden = false;
+    for (std::size_t k = 0; k < commands.size(); ++k) {
+        const auto g = git_call(commands[k], {});
         if (g && g->sub == "commit") {
-            const auto scope = scope_of(*g);
-            if (scope == CommitScope::all || plan.scope == CommitScope::none) {
-                plan.scope = scope;
-            }
-            const bool redirected = env_git_dir || std::ranges::any_of(w, [](const auto& a) {
-                                        return a == "--git-dir" || a == "--work-tree" ||
-                                               a.starts_with("--git-dir=") ||
-                                               a.starts_with("--work-tree=");
-                                    });
-            if (redirected) {
-                plan.unknown = "it points git at another repository (--git-dir, --work-tree or "
-                               "GIT_DIR)";
-            } else if (!dir_known) {
-                plan.unknown = "a `cd` before it moves to a directory only known when it runs";
-            } else if (dir_set && g->dir != plan.dir) {
-                plan.unknown = "it commits in more than one repository";
-            }
-            plan.dir = g->dir;
-            dir_set = true;
-            rest.push_back(w);
+            commits.push_back(k);
+        } else if (hides_commit(commands[k], 0)) {
+            hidden = true;
+        }
+    }
+    if (commits.empty() && !hidden) {
+        return plan;
+    }
+    plan.scope = CommitScope::staged;
+    if (hidden) {
+        plan.refusal = std::format(
+            "{} A commit run through another command (`bash -c`, `eval`, `xargs`, `-exec`) "
+            "cannot be checked first: run `git commit …` directly, alone in its own bash call.",
+            kWhy);
+        return plan;
+    }
+    if (commits.size() > 1) {
+        plan.refusal = std::format("{} Run each `git commit` in its own bash call.", kWhy);
+        return plan;
+    }
+    const auto at = commits.front();
+    const auto& commit = commands[at];
+    // Allowed beside it: `cd <literal dir>` before it. Everything else goes to its own call.
+    auto dir = cwd;
+    std::vector<Words> before;
+    std::vector<Words> after;
+    for (std::size_t k = 0; k < commands.size(); ++k) {
+        if (k == at) {
             continue;
         }
-        if (plan.scope == CommitScope::none) {
-            (g && stages(*g) ? staging : before).push_back(w);
-        } else {
-            rest.push_back(w);
+        if (k < at && literal_cd(commands[k]) && before.empty()) {
+            const std::filesystem::path d(commands[k][1]);
+            dir = (d.is_absolute() ? d : dir / d).lexically_normal();
+            continue;
         }
+        (k < at ? before : after).push_back(commands[k]);
     }
-    if (plan.scope != CommitScope::none && !staging.empty()) {
-        auto first = before;
-        first.insert(first.end(), staging.begin(), staging.end());
-        plan.stage_part = shell_line(first);
-        plan.commit_part = shell_line(rest);
+    const auto i = command_index(commit);
+    const bool redirected = std::ranges::any_of(commit.begin(),
+                                                commit.begin() + static_cast<std::ptrdiff_t>(i),
+                                                [](const std::string& a) {
+                                                    return a.starts_with("GIT_DIR=") ||
+                                                           a.starts_with("GIT_WORK_TREE=") ||
+                                                           a.starts_with("GIT_INDEX_FILE=");
+                                                }) ||
+                            std::ranges::any_of(commit, [](const std::string& a) {
+                                return a == "--git-dir" || a == "--work-tree" ||
+                                       a.starts_with("--git-dir=") || a.starts_with("--work-tree=");
+                            });
+    if (redirected) {
+        plan.refusal = std::format(
+            "not run: this commit points git at another repository (--git-dir, --work-tree, "
+            "GIT_DIR or GIT_INDEX_FILE), so lol cannot check it for secrets first. `cd` to that "
+            "repository in one bash call, then run plain `git commit …` alone in the next.");
+        return plan;
     }
+    const auto g = git_call(commit, dir);
+    plan.scope = scope_of(*g);
+    plan.dir = g->dir;
+    if (before.empty() && after.empty()) {
+        return plan;
+    }
+    const auto commit_line = shell_line({commit});
+    if (!plain_sequence(command, commands)) {
+        plan.refusal = std::format(
+            "{} Run the other commands in separate bash calls (the cwd carries over between "
+            "calls), and this alone:\n  {}",
+            kWhy,
+            commit_line);
+        return plan;
+    }
+    std::string steps;
+    int n = 0;
+    auto step = [&](const std::string& line) { steps += std::format("\n  {}. {}", ++n, line); };
+    if (!before.empty()) {
+        step(shell_line(before));
+    }
+    step(commit_line);
+    if (!after.empty()) {
+        step(shell_line(after));
+    }
+    plan.refusal = std::format(
+        "{} Run these as separate bash calls, in order (the cwd carries over):{}", kWhy, steps);
     return plan;
 }
 

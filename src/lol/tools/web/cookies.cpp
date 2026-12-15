@@ -145,9 +145,11 @@ std::optional<Clock::time_point> parse_http_date(std::string_view text) {
     tm.tm_hour = hh;
     tm.tm_min = mm;
     tm.tm_sec = ss;
-    // Year 9999 fits time_t but not the clock's nanosecond count: clamp before converting.
+    // Years 1601 and 9999 fit time_t but not the clock's nanosecond count (about 1677..2262):
+    // clamp both ends before converting, so a deletion date stays in the past.
+    const std::time_t earliest = Clock::to_time_t(Clock::time_point::min()) + 1;
     const std::time_t latest = Clock::to_time_t(Clock::time_point::max());
-    return Clock::from_time_t(std::min(::timegm(&tm), latest));
+    return Clock::from_time_t(std::clamp(::timegm(&tm), earliest, latest));
 }
 
 std::optional<Cookie>

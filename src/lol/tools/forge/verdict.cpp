@@ -121,6 +121,8 @@ std::int64_t int_at(const json::value& v, std::initializer_list<std::string_view
     return p != nullptr && p->is_int64() ? p->as_int64() : 0;
 }
 
+} // namespace
+
 Check check_from_json(const json::value& node) {
     Check c;
     if (str_at(node, {"__typename"}) == "StatusContext") {
@@ -155,8 +157,6 @@ Check check_from_json(const json::value& node) {
     c.run_id = int_at(node, {"checkSuite", "workflowRun", "databaseId"});
     return c;
 }
-
-} // namespace
 
 std::optional<TimePoint> parse_time(std::string_view iso) {
     // YYYY-MM-DDTHH:MM:SS[.fff](Z|+00:00)
@@ -273,10 +273,9 @@ Decision decide(const PrFacts& f, TimePoint now) {
         return {.verdict = Verdict::unmergeable,
                 .reason = "blocked by branch rules (required reviews or checks)"};
     }
-    if (f.checks_incomplete) {
+    if (f.checks_incomplete) { // fetch_status pages every context; a rollup still cut short
         return {.verdict = Verdict::unmergeable,
-                .reason = "more than 100 checks on the head: lol reads the first 100 and never "
-                          "calls such a PR green; check the rest on GitHub"};
+                .reason = "the check list could not be read in full; no verdict from part of it"};
     }
     return {.verdict = Verdict::green,
             .reason = std::format("all {} checks passed; mergeable", f.checks.size())};
@@ -317,6 +316,8 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
             more != nullptr && more->is_bool()) {
             f.checks_incomplete = more->as_bool();
         }
+        f.checks_cursor =
+            str_at(commit, {"commit", "statusCheckRollup", "contexts", "pageInfo", "endCursor"});
         const auto* contexts = at(commit, {"commit", "statusCheckRollup", "contexts", "nodes"});
         if (contexts != nullptr && contexts->is_array()) {
             for (const auto& node : contexts->as_array()) {

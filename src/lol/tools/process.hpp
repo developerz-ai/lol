@@ -94,6 +94,9 @@ public:
     [[nodiscard]] boost::asio::awaitable<KillOutcome> kill_tree(std::chrono::milliseconds grace);
     // Same ladder, blocking (destructors and shutdown).
     KillOutcome kill_tree_sync(std::chrono::milliseconds grace) noexcept;
+    // The same ladder by signals alone: never reaps and writes no state, so it is safe to call from
+    // another thread while the owner's strand may still be running (reaping stays the owner's).
+    [[nodiscard]] KillOutcome signal_tree_sync(std::chrono::milliseconds grace) const noexcept;
 
     void set_grace(std::chrono::milliseconds grace) noexcept { grace_ = grace; }
 

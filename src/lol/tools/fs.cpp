@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <random>
 #include <system_error>
 #include <utility>
@@ -56,9 +57,11 @@ pwrite_all(int fd, std::string_view content, const std::filesystem::path& p) {
     return {};
 }
 
-// Whole file from an open fd with bounded read(2) calls: a file truncated while it is read ends
-// the copy early instead of faulting (an mmap of it would SIGBUS).
-std::expected<std::string, std::string> read_fd(int fd, const std::filesystem::path& p) {
+// A file from an open fd with bounded read(2) calls, stopping once it holds more than `max_bytes`
+// (nullopt): the limit holds for a file that grows after its size was checked. A file truncated
+// while it is read ends the copy early instead of faulting (an mmap of it would SIGBUS).
+std::expected<std::optional<std::string>, std::string>
+read_fd(int fd, const std::filesystem::path& p, std::size_t max_bytes) {
     std::string out;
     std::array<char, 64UZ * 1024> buf{};
     for (;;) {
@@ -72,29 +75,11 @@ std::expected<std::string, std::string> read_fd(int fd, const std::filesystem::p
         if (n == 0) {
             return out;
         }
+        if (static_cast<std::size_t>(n) > max_bytes - out.size()) {
+            return std::nullopt;
+        }
         out.append(buf.data(), static_cast<std::size_t>(n));
     }
-}
-
-// The file a symlink chain finally names, even when it does not exist yet (a dangling link is
-// written through to its target, never replaced). Relative targets resolve against the link's
-// directory; a loop is an error.
-std::expected<std::filesystem::path, std::string> follow_links(const std::filesystem::path& p) {
-    constexpr int kMaxHops = 40; // the kernel's own ELOOP limit
-    std::filesystem::path at = p;
-    for (int hop = 0; hop < kMaxHops; ++hop) {
-        std::error_code ec;
-        if (!std::filesystem::is_symlink(at, ec)) {
-            return at.lexically_normal();
-        }
-        auto next = std::filesystem::read_symlink(at, ec);
-        if (ec) {
-            return std::unexpected(
-                std::format("{}: cannot resolve symlink: {}", p.string(), ec.message()));
-        }
-        at = next.is_absolute() ? next : at.parent_path() / next;
-    }
-    return std::unexpected(std::format("{}: too many levels of symbolic links", p.string()));
 }
 
 // Rewrites a hard-linked inode in place (renaming would detach this name from the other links)
@@ -106,10 +91,15 @@ std::expected<void, std::string> rewrite_in_place(const std::filesystem::path& t
     if (!fd) {
         return std::unexpected(sys_error(target, "open"));
     }
-    auto original = read_fd(fd.get(), target);
-    if (!original) {
-        return std::unexpected(original.error());
+    auto read = read_fd(fd.get(), target, kMaxReadBytes);
+    if (!read) {
+        return std::unexpected(read.error());
     }
+    if (!*read) {
+        return std::unexpected(std::format(
+            "{} is over {} bytes; the file is unchanged", target.string(), kMaxReadBytes));
+    }
+    const auto& original = **read;
     if (!content.empty()) {
         if (const int rc = ::posix_fallocate(fd.get(), 0, static_cast<off_t>(content.size()));
             rc != 0) {
@@ -125,8 +115,8 @@ std::expected<void, std::string> rewrite_in_place(const std::filesystem::path& t
         written = std::unexpected(sys_error(target, "truncate"));
     }
     if (!written) {
-        const bool restored = pwrite_all(fd.get(), *original, target) &&
-                              ::ftruncate(fd.get(), static_cast<off_t>(original->size())) == 0 &&
+        const bool restored = pwrite_all(fd.get(), original, target) &&
+                              ::ftruncate(fd.get(), static_cast<off_t>(original.size())) == 0 &&
                               ::fsync(fd.get()) == 0;
         return std::unexpected(std::format("{}; {}",
                                            written.error(),
@@ -206,17 +196,63 @@ bool looks_binary(std::string_view bytes) noexcept {
     return bytes.substr(0, kBinarySniffBytes).find('\0') != std::string_view::npos;
 }
 
-std::expected<std::string, std::string> read_file(const std::filesystem::path& p) {
+std::expected<std::optional<std::string>, std::string>
+read_file_upto(const std::filesystem::path& p, std::size_t max_bytes) {
     const UniqueFd fd(::open(p.c_str(), O_RDONLY | O_CLOEXEC));
     if (!fd) {
         return std::unexpected(sys_error(p, "open"));
     }
-    return read_fd(fd.get(), p);
+    return read_fd(fd.get(), p, max_bytes);
+}
+
+std::expected<std::string, std::string> read_file(const std::filesystem::path& p,
+                                                  std::size_t max_bytes) {
+    auto r = read_file_upto(p, max_bytes);
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    if (!*r) {
+        return std::unexpected(
+            std::format("{} is over {} bytes (it grew while being read)", p.string(), max_bytes));
+    }
+    return std::move(**r);
+}
+
+std::expected<std::filesystem::path, std::string> write_target(const std::filesystem::path& p) {
+    constexpr int kMaxHops = 40; // the kernel's own ELOOP limit
+    std::error_code ec;
+    std::filesystem::path at = std::filesystem::absolute(p, ec);
+    if (ec) {
+        return std::unexpected(std::format("{}: {}", p.string(), ec.message()));
+    }
+    for (int hop = 0; hop < kMaxHops; ++hop) {
+        const auto name = at.filename();
+        if (name.empty() || name == "." || name == "..") {
+            return std::filesystem::weakly_canonical(at, ec); // a directory, not a file to write
+        }
+        // The directory part through realpath: symlinks resolve before `..` is applied, in the
+        // kernel's order, so `alias/../file` with alias → real/sub names real/file.
+        auto dir = std::filesystem::weakly_canonical(at.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(std::format("{}: {}", p.string(), ec.message()));
+        }
+        auto candidate = dir / name;
+        if (!std::filesystem::is_symlink(candidate, ec)) {
+            return candidate;
+        }
+        auto next = std::filesystem::read_symlink(candidate, ec);
+        if (ec) {
+            return std::unexpected(
+                std::format("{}: cannot resolve symlink: {}", p.string(), ec.message()));
+        }
+        at = next.is_absolute() ? next : dir / next;
+    }
+    return std::unexpected(std::format("{}: too many levels of symbolic links", p.string()));
 }
 
 std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
                                               std::string_view content) {
-    const auto followed = follow_links(p);
+    const auto followed = write_target(p);
     if (!followed) {
         return std::unexpected(followed.error());
     }
@@ -302,8 +338,7 @@ PathLocks::Guard::~Guard() {
     owner_.release(key_);
 }
 
-std::unique_ptr<PathLocks::Guard> PathLocks::lock(const std::filesystem::path& path) {
-    auto key = lock_key(path);
+std::unique_ptr<PathLocks::Guard> PathLocks::lock_one(std::string key) {
     std::shared_ptr<std::mutex> m;
     {
         const std::scoped_lock lock(mutex_);
@@ -315,6 +350,22 @@ std::unique_ptr<PathLocks::Guard> PathLocks::lock(const std::filesystem::path& p
         }
     }
     return std::make_unique<Guard>(*this, std::move(key), std::move(m));
+}
+
+PathLocks::Held PathLocks::lock(const std::filesystem::path& path) {
+    // The name stays one lock across a rename that replaces its inode; the inode joins every hard
+    // link of it. Taken in key order, so two holders of overlapping sets never deadlock.
+    const auto named = write_target(path);
+    std::vector<std::string> keys{"path " + (named ? *named : real_key(path)).string()};
+    if (auto inode = lock_key(path); inode.starts_with("inode ")) {
+        keys.push_back(std::move(inode));
+    }
+    std::ranges::sort(keys);
+    Held held;
+    for (auto& k : keys) {
+        held.guards.push_back(lock_one(std::move(k)));
+    }
+    return held;
 }
 
 void PathLocks::release(const std::string& key) {

@@ -7,12 +7,17 @@
 #include "support/tools_fakes.hpp"
 #include "support/tools_forge_fakes.hpp"
 
+#include <boost/asio/co_spawn.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <exception>
 #include <format>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using lol::test::FakeGhRunner;
 using lol::test::gh_fixture;
@@ -67,6 +72,49 @@ std::string green_with_more_threads() {
     }
     return green_with_threads(std::move(nodes), true);
 }
+
+// status_green.json whose check list continues on a second page.
+std::string green_with_more_checks() {
+    auto v = boost::json::parse(gh_fixture("status_green.json"));
+    auto& contexts = v.at("data")
+                         .at("repository")
+                         .at("pullRequest")
+                         .at("commits")
+                         .at("nodes")
+                         .as_array()
+                         .back()
+                         .at("commit")
+                         .at("statusCheckRollup")
+                         .at("contexts")
+                         .as_object();
+    contexts["pageInfo"] = boost::json::object{{"hasNextPage", true}, {"endCursor", "ctx1"}};
+    return boost::json::serialize(v);
+}
+
+// The second page of check contexts for `oid`: one check named `name` concluded `conclusion`.
+std::string context_page(std::string_view oid, std::string_view conclusion) {
+    const boost::json::object check{{"__typename", "CheckRun"},
+                                    {"name", "late-check"},
+                                    {"status", "COMPLETED"},
+                                    {"conclusion", conclusion},
+                                    {"databaseId", 199},
+                                    {"checkSuite", {{"workflowRun", {{"databaseId", 9002}}}}},
+                                    {"steps", {{"totalCount", 3}}}};
+    const boost::json::object rollup{
+        {"contexts",
+         {{"pageInfo", {{"hasNextPage", false}, {"endCursor", "ctx2"}}},
+          {"nodes", boost::json::array{check}}}}};
+    return boost::json::serialize(boost::json::object{
+        {"data",
+         {{"repository",
+           {{"pullRequest",
+             {{"commits",
+               {{"nodes",
+                 boost::json::array{boost::json::object{
+                     {"commit", {{"oid", oid}, {"statusCheckRollup", rollup}}}}}}}}}}}}}}});
+}
+
+constexpr std::string_view kGreenHead = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
 
 struct ForgeHarness {
     FakeGhRunner gh; // declared first: outlives the harness and its io_context
@@ -154,6 +202,84 @@ TEST_CASE("pr_status re-runs infra failures once per workflow run", "[tools][for
     r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
     CHECK(has(r.content, "already re-run once"));
     CHECK(f.gh.count("run rerun") == 1);
+}
+
+TEST_CASE("two concurrent infra checks restart a run once", "[tools][forge][concurrency]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_infra.json"));
+    f.gh.on({"run", "rerun", "777", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.hold("run rerun 777", std::chrono::milliseconds(200)); // the first restart stays open
+    const auto cwd = f.h.dir.path();
+    const auto s = lol::test::run(f.h.io, forge::fetch_status(f.gh, 12, cwd));
+    REQUIRE(s);
+    std::vector<std::string> notes;
+    for (int i = 0; i < 2; ++i) {
+        boost::asio::co_spawn(f.h.io,
+                              forge::rerun_infra_once(f.gh, *s, cwd),
+                              [&notes](const std::exception_ptr& e, std::string note) {
+                                  REQUIRE_FALSE(e);
+                                  notes.push_back(std::move(note));
+                              });
+    }
+    f.h.io.restart();
+    f.h.io.run();
+    REQUIRE(notes.size() == 2);
+    CHECK(f.gh.count("run rerun 777 --failed") == 1);
+    CHECK(((has(notes[0], "restarted") && has(notes[1], "already re-run once")) ||
+           (has(notes[1], "restarted") && has(notes[0], "already re-run once"))));
+}
+
+TEST_CASE("a failed restart request leaves the run eligible for the next check", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_infra.json"));
+    f.gh.on({"run", "rerun", "777", "--failed"}, {.exit_code = 1, .out = "", .err = "HTTP 502"});
+    f.gh.on({"run", "rerun", "777", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
+    auto r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+    CHECK(has(r.content, "not counted"));
+    r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+    CHECK(has(r.content, "restarted"));
+    CHECK(f.gh.count("run rerun 777 --failed") == 2);
+}
+
+TEST_CASE("the stall clock starts per PR: a second PR on a seen sha is not stalled at once",
+          "[tools][forge]") {
+    FakeGhRunner gh;
+    auto t = *forge::parse_time("2026-12-14T10:00:00Z");
+    gh.state().now = [&t] { return t; };
+    const auto first = gh.state().first_seen(12, "abc");
+    t += std::chrono::minutes(20);
+    CHECK(gh.state().first_seen(12, "abc") == first); // the same PR keeps its clock
+    CHECK(gh.state().first_seen(13, "abc") == t);     // a new PR on the same sha starts now
+}
+
+TEST_CASE("a check on the second page of contexts decides the verdict", "[tools][forge]") {
+    SECTION("a red check past the first 100 is failing, not green") {
+        ForgeHarness f;
+        f.gh.on_json({"cursor=ctx1"}, context_page(kGreenHead, "FAILURE"));
+        f.gh.on_json({"api", "graphql", "number=12"}, green_with_more_checks());
+        const auto r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+        INFO(r.content);
+        CHECK(has(r.content, "verdict: failing"));
+        CHECK(has(r.content, "late-check"));
+    }
+    SECTION("a complete green list past one page is green") {
+        ForgeHarness f;
+        f.gh.on_json({"cursor=ctx1"}, context_page(kGreenHead, "SUCCESS"));
+        f.gh.on_json({"api", "graphql", "number=12"}, green_with_more_checks());
+        const auto r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+        INFO(r.content);
+        CHECK(has(r.content, "verdict: green"));
+        CHECK(has(r.content, "late-check"));
+    }
+    SECTION("a head that moves between pages gives no verdict") {
+        ForgeHarness f;
+        f.gh.on_json({"cursor=ctx1"},
+                     context_page("0000000000000000000000000000000000000000", "SUCCESS"));
+        f.gh.on_json({"api", "graphql", "number=12"}, green_with_more_checks());
+        const auto r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+        CHECK(r.is_error);
+        CHECK(has(r.content, "head moved"));
+    }
 }
 
 TEST_CASE("pr_merge refuses a head that is not green", "[tools][forge]") {
@@ -379,6 +505,24 @@ TEST_CASE("pr_reply reports a resolve that GitHub did not confirm", "[tools][for
     CHECK(has(r.content, "PRRT_1: posted; resolve error: not resolved"));
 }
 
+TEST_CASE("pr_reply: a reply with no comment returned is not posted and not resolved",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"addPullRequestReviewThreadReply"},
+                 R"({"data":{"r0":{"comment":null},"r1":{"comment":{"url":"u"}}}})");
+    f.gh.on_json({"resolveReviewThread"}, R"({"data":{"s1":{"thread":{"isResolved":true}}}})");
+    const auto r = f.h.call(
+        forge::pr_reply_tool(),
+        {{"replies",
+          boost::json::array{boost::json::object{{"thread_id", "PRRT_1"}, {"body", "done"}},
+                             boost::json::object{{"thread_id", "PRRT_2"}, {"body", "ok"}}}}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "1 of 2 replies posted"));
+    CHECK(has(r.content, "PRRT_1: error: reply not posted"));
+    CHECK(has(r.content, "PRRT_2: posted + resolved"));
+    CHECK(f.gh.count("threadId: $t0") == 0);
+}
+
 TEST_CASE("pr_reply reports per-reply errors from a partial response", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"resolveReviewThread"}, R"({"data":{"s0":{"thread":{"isResolved":true}}}})");
@@ -389,10 +533,12 @@ TEST_CASE("pr_reply reports per-reply errors from a partial response", "[tools][
         {{"replies",
           boost::json::array{
               boost::json::object{{"thread_id", "PRRT_1"}, {"body", "done"}},
-              boost::json::object{{"thread_id", "PRRT_bad"}, {"body", "x"}, {"resolve", false}}}}});
+              boost::json::object{{"thread_id", "PRRT_bad"}, {"body", "x"}, {"resolve", true}}}}});
     CHECK(r.is_error);
     CHECK(f.gh.calls.size() == 2); // the replies, then the one resolve for the posted reply
-    CHECK(f.gh.count("threadId: $t1") == 0); // the failed reply's thread is not resolved
+    // the failed reply asked to resolve too: only the posted reply's thread is resolved
+    CHECK(f.gh.count("threadId: $t0") == 1);
+    CHECK(f.gh.count("threadId: $t1") == 0);
     CHECK(has(r.content, "1 of 2 replies posted"));
     CHECK(has(r.content, "PRRT_1: posted + resolved"));
     CHECK(has(r.content, "PRRT_bad: error: Could not resolve"));

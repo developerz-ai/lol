@@ -18,13 +18,8 @@ namespace json = boost::json;
 
 namespace {
 
-constexpr std::string_view kFragment = R"(
-fragment pr on PullRequest {
-  number url state headRefOid mergeable mergeStateStatus reviewDecision isDraft
-  reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
-  commits(last: 1) { nodes { commit {
-    committedDate
-    statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
+// One check context, as both the status query and the context pager read it.
+constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
@@ -32,10 +27,84 @@ fragment pr on PullRequest {
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
-      ... on StatusContext { context state createdAt }
-    } } }
-  } } }
-})";
+      ... on StatusContext { context state createdAt })";
+
+constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
+
+std::string status_fragment() {
+    return std::format(R"(
+fragment pr on PullRequest {{
+  number url state headRefOid mergeable mergeStateStatus reviewDecision isDraft
+  reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
+  commits(last: 1) {{ nodes {{ commit {{
+    committedDate
+    statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{{}
+    }} }} }}
+  }} }} }}
+}})",
+                       kContextFields);
+}
+
+std::string contexts_query() {
+    return std::format(
+        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {{ "
+        "repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ commits(last: "
+        "1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100, after: $cursor) {{ "
+        "pageInfo {{ hasNextPage endCursor }} nodes {{{} }} }} }} }} }} }} }} }} }}",
+        kContextFields);
+}
+
+// The check contexts past the first page, appended to facts.checks; the head must not move
+// between pages (a mixed list would judge two commits as one).
+asio::awaitable<std::expected<void, std::string>>
+page_contexts(GhRunner& gh, PrFacts& facts, const std::filesystem::path& cwd) {
+    std::set<std::string> cursors;
+    for (int page = 0; facts.checks_incomplete; ++page) {
+        if (page == kMaxContextPages || facts.checks_cursor.empty() ||
+            !cursors.insert(facts.checks_cursor).second) {
+            co_return std::unexpected(std::format(
+                "PR #{}: the check list did not page to its end; no verdict from part of it",
+                facts.number));
+        }
+        std::vector<std::string> argv{"api",
+                                      "graphql",
+                                      "-F",
+                                      "owner={owner}",
+                                      "-F",
+                                      "name={repo}",
+                                      "-F",
+                                      std::format("number={}", facts.number),
+                                      "-f",
+                                      "cursor=" + facts.checks_cursor,
+                                      "-f",
+                                      "query=" + contexts_query()};
+        auto v = co_await run_json(gh, std::move(argv), cwd);
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        const auto* commits = at(*v, {"data", "repository", "pullRequest", "commits", "nodes"});
+        if (commits == nullptr || !commits->is_array() || commits->as_array().empty()) {
+            co_return std::unexpected(std::string("the check page has no head commit"));
+        }
+        const auto& commit = commits->as_array().back();
+        if (str_at(commit, {"commit", "oid"}) != facts.head_sha) {
+            co_return std::unexpected(
+                std::string("the head moved while its checks were read; try again"));
+        }
+        const auto* rollup = at(commit, {"commit", "statusCheckRollup", "contexts"});
+        const auto* nodes = rollup != nullptr ? at(*rollup, {"nodes"}) : nullptr;
+        const auto* more = rollup != nullptr ? at(*rollup, {"pageInfo", "hasNextPage"}) : nullptr;
+        if (nodes == nullptr || !nodes->is_array() || more == nullptr || !more->is_bool()) {
+            co_return std::unexpected(std::string("the check page is incomplete"));
+        }
+        for (const auto& node : nodes->as_array()) {
+            facts.checks.push_back(check_from_json(node));
+        }
+        facts.checks_incomplete = more->as_bool();
+        facts.checks_cursor = str_at(*rollup, {"pageInfo", "endCursor"});
+    }
+    co_return std::expected<void, std::string>{};
+}
 
 } // namespace
 
@@ -45,11 +114,11 @@ std::string status_query(bool by_branch) {
             "query($owner: String!, $name: String!, $branch: String!) {{ repository(owner: $owner, "
             "name: $name) {{ pullRequests(headRefName: $branch, first: 1, orderBy: {{field: "
             "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} }} }}{}",
-            kFragment);
+            status_fragment());
     }
     return std::format("query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: "
                        "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} }} }}{}",
-                       kFragment);
+                       status_fragment());
 }
 
 asio::awaitable<std::expected<Status, std::string>>
@@ -92,7 +161,11 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     if (!facts) {
         co_return std::unexpected(facts.error());
     }
-    facts->head_seen = gh.state().first_seen(facts->head_sha);
+    facts->head_seen = gh.state().first_seen(facts->number, facts->head_sha);
+    // Over 100 checks: page the rest, so a long check list can still be judged green.
+    if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
+        co_return std::unexpected(paged.error());
+    }
     // Over 100 threads: the first page alone would undercount and could read as merge-ready.
     if (const auto* more = at(*node, {"reviewThreads", "pageInfo", "hasNextPage"});
         more != nullptr && more->is_bool() && more->as_bool()) {
@@ -114,14 +187,15 @@ rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd
     for (const auto& c : s.facts.checks) {
         if (c.state == CheckState::failure && c.run_id != 0) {
             any = true;
-            if (!gh.state().reran(c.run_id)) {
-                runs.insert(c.run_id);
-            }
+            runs.insert(c.run_id);
         }
     }
     if (!any) {
         co_return "infra: no workflow run to re-run (failed checks are external statuses)";
     }
+    // Claimed before any request, so a pr_wait and a pr_status that both see the failure never
+    // both restart it.
+    std::erase_if(runs, [&gh](std::int64_t run) { return !gh.state().claim_rerun(run); });
     if (runs.empty()) {
         co_return "infra: failed jobs were already re-run once; not a code problem — report it "
                   "(runner, quota or outage)";
@@ -132,9 +206,9 @@ rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd
         std::vector<std::string> argv{"run", "rerun", std::to_string(run), "--failed"};
         auto r = co_await run_text(gh, std::move(argv), cwd);
         if (r) {
-            gh.state().mark_reran(run); // only an accepted restart uses up the one re-run
             note += std::format(" run {} restarted;", run);
         } else {
+            gh.state().release_rerun(run); // only an accepted restart uses up the one re-run
             note += std::format(
                 " run {}: {} (not counted; the next pr_status retries);", run, r.error());
         }

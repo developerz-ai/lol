@@ -66,7 +66,7 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
         if (auto fresh = ctx.agent.files.check_fresh(path); !fresh) {
             co_return fail(fresh.error());
         }
-        auto current = read_file(path);
+        auto current = read_file(path, kMaxReadBytes);
         if (!current) {
             co_return fail(current.error());
         }

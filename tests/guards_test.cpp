@@ -47,21 +47,32 @@ TEST_CASE("guards: a worktree outside .claude/worktrees is redirected", "[guards
     const auto v = inspect_command(cmd, repo_where());
     INFO(cmd);
     REQUIRE_FALSE(allowed(v));
-    CHECK(message(v).find("git worktree add .claude/worktrees/") != std::string::npos);
+    CHECK(message(v).find("git worktree add /r/.claude/worktrees/") != std::string::npos);
 }
 
 TEST_CASE("guards: the redirect names the branch given with -b", "[guards]") {
     const auto v = inspect_command("git worktree add ../repo-x -b feat/x", repo_where());
-    CHECK(message(v).ends_with("git worktree add .claude/worktrees/repo-x -b feat/x"));
+    CHECK(message(v).ends_with("git worktree add /r/.claude/worktrees/repo-x -b feat/x"));
 }
 
 TEST_CASE("guards: the redirect keeps the start point and flags", "[guards]") {
     const auto v = inspect_command("git worktree add ../topic main", repo_where());
-    CHECK(message(v).ends_with("git worktree add .claude/worktrees/topic main -b topic"));
+    CHECK(message(v).ends_with("git worktree add /r/.claude/worktrees/topic main -b topic"));
     const auto w =
         inspect_command("git worktree add --detach '../my wt' v1.2 --reason x", repo_where());
-    CHECK(message(w).ends_with("git worktree add '.claude/worktrees/my wt' --detach v1.2 "
+    CHECK(message(w).ends_with("git worktree add '/r/.claude/worktrees/my wt' --detach v1.2 "
                                "--reason x"));
+}
+
+TEST_CASE("guards: the redirect keeps -C and quotes every word for the shell", "[guards]") {
+    const auto v = inspect_command("git -C sub worktree add ../topic main", repo_where());
+    CHECK(message(v).ends_with(
+        "git -C /r/sub worktree add /r/.claude/worktrees/topic main -b topic"));
+    // an apostrophe in the destination cannot break out of the quoting
+    const auto q = inspect_command(R"(git worktree add "../it's" -b x)", repo_where());
+    CHECK(message(q).ends_with(R"(git worktree add '/r/.claude/worktrees/it'\''s' -b x)"));
+    // another repository (-C outside this one) keeps its own layout
+    CHECK(allowed(inspect_command("git -C /elsewhere worktree add ../x", repo_where())));
 }
 
 TEST_CASE("guards: worktrees under .claude/worktrees are allowed", "[guards]") {
@@ -136,6 +147,13 @@ TEST_CASE("guards: a forced push of every branch is refused from any branch", "[
     CHECK(allowed(inspect_command("git push --all origin", repo.where())));
 }
 
+TEST_CASE("guards: a mirror push is forceful without -f", "[guards]") {
+    const Repo repo("feat/x");
+    const auto v = inspect_command("git push --mirror origin", repo.where());
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).find("force-push to main") != std::string::npos);
+}
+
 TEST_CASE("guards: ordinary and feature-branch pushes are allowed", "[guards]") {
     const Repo repo("main");
     const auto cmd = GENERATE(std::string("git push origin main"),
@@ -158,7 +176,8 @@ TEST_CASE("guards: poll loops get the background advice", "[guards]") {
                  std::string("watch -n 5 kubectl get pods"),
                  std::string("while :\ndo\n  sleep 5\ndone"),
                  std::string("while sleep 5; do make check && break; done"),
-                 std::string("if true; then while true; do sleep 1; done; fi"));
+                 std::string("if true; then while true; do sleep 1; done; fi"),
+                 std::string("for a in 1; do for b in 2; do echo; done; sleep 3; done"));
     INFO(cmd);
     const auto v = inspect_command(cmd, repo_where());
     REQUIRE_FALSE(allowed(v));
@@ -171,7 +190,9 @@ TEST_CASE("guards: loops without sleep, and a lone sleep, are fine", "[guards]")
                               std::string("while read l; do echo $l; done < f"),
                               std::string("echo 'while true; do sleep 1; done'"),
                               std::string("echo for sleep done"),
-                              std::string("printf '%s' while; echo sleep; echo done"));
+                              std::string("printf '%s' while; echo sleep; echo done"),
+                              std::string("for f in a; do echo $f; done; sleep 1; "
+                                          "for g in b; do echo $g; done"));
     INFO(cmd);
     CHECK(allowed(inspect_command(cmd, repo_where())));
 }
@@ -194,6 +215,52 @@ TEST_CASE("guards: commands after a here-document are still checked", "[guards]"
         inspect_command("cat > a.txt <<EOF\nhello\nEOF\ngit stash push -m x", repo_where());
     CHECK_FALSE(allowed(v));
     CHECK(allowed(inspect_command("cat <<<'git stash'", repo_where()))); // a here-string is data
+    // a here-string is one operator, never a here-document: the next line is still a command
+    CHECK_FALSE(allowed(inspect_command("cat <<<word\ngit stash", repo_where())));
+    CHECK(commit_scope("tr a b <<<x\ngit commit -m y") == CommitScope::staged);
+}
+
+// ---- a commit runs alone
+// -------------------------------------------------------------------------
+
+TEST_CASE("guards: a commit with anything else in its call is refused with the split", "[guards]") {
+    const auto add = commit_plan("git add -A && git commit -m 'feat: x'", "/r");
+    CHECK(add.refusal.find("must run alone") != std::string::npos);
+    CHECK(add.refusal.find("1. git add -A") != std::string::npos);
+    CHECK(add.refusal.find("2. git commit -m 'feat: x'") != std::string::npos);
+    const auto edit = commit_plan("touch new.txt; git commit -am x; git push", "/r");
+    CHECK(edit.refusal.find("2. git commit -am x") != std::string::npos);
+    CHECK(edit.refusal.find("3. git push") != std::string::npos);
+    const auto cmd = GENERATE(std::string("tr a b <<<x\ngit commit -m y"),
+                              std::string("(git add a) && git commit -m y"),
+                              std::string("for f in a; do git commit -m $f; done"),
+                              std::string("sed -i s/a/b/ f | git commit -F -"),
+                              std::string("git commit -m a; git commit -m b"),
+                              std::string("bash -c 'git commit -m x'"),
+                              std::string("eval git commit -m x"),
+                              std::string("ls | xargs git commit -m x"),
+                              std::string("cd sub; git add a; git commit -m x"),
+                              std::string("cd $HOME && git commit -m x"),
+                              std::string("GIT_INDEX_FILE=/tmp/i git commit -m x"),
+                              std::string("git --git-dir=/tmp/g commit -m x"));
+    INFO(cmd);
+    const auto plan = commit_plan(cmd, "/r");
+    CHECK(plan.scope != CommitScope::none);
+    CHECK_FALSE(plan.refusal.empty());
+}
+
+TEST_CASE("guards: a commit alone, after cd or with -C, is planned in its directory", "[guards]") {
+    CHECK(commit_plan("ls && git log", "/r").scope == CommitScope::none);
+    const auto plain = commit_plan("git commit -m x", "/r");
+    CHECK(plain.refusal.empty());
+    CHECK(plain.dir == "/r");
+    const auto cd = commit_plan("cd sub && git commit -am x", "/r");
+    CHECK(cd.refusal.empty());
+    CHECK(cd.scope == CommitScope::all);
+    CHECK(cd.dir == "/r/sub");
+    const auto c = commit_plan("git -C ../other commit -m x", "/r/a");
+    CHECK(c.refusal.empty());
+    CHECK(c.dir == "/r/other");
 }
 
 // ---- commits ------------------------------------------------------------------------------------

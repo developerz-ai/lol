@@ -419,15 +419,16 @@ make_search_backend(const SearchConfig& c, Http& http) {
     }
     if (c.backend == "searxng") {
         auto base = boost::urls::parse_uri(c.url);
+        // The configured URL is never echoed: its userinfo or query may hold a credential.
         if (!base) {
-            return std::unexpected(std::format(
-                R"(searxng needs a URL: [search] searxng = "https://your-searxng/" (got "{}"))",
-                c.url));
+            return std::unexpected(std::string(
+                R"(searxng needs a URL: [search] searxng = "https://your-searxng/" (the one set does not parse))"));
         }
         if (base->has_query() || base->has_fragment()) {
-            return std::unexpected(std::format(
-                R"(searxng URL must not carry a query or fragment: [search] searxng = "{}")",
-                c.url));
+            return std::unexpected(
+                std::format("searxng URL must not carry a {}: [search] searxng = "
+                            "\"https://your-searxng/\"",
+                            base->has_query() ? "query" : "fragment"));
         }
         std::string root(base->buffer());
         while (root.ends_with('/')) {

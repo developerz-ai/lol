@@ -345,6 +345,26 @@ TEST_CASE("binary bodies are saved, not shown", "[tools][web][fetch]") {
           std::string::npos);
 }
 
+TEST_CASE("a binary body that cannot be saved is a failed item, raw or not",
+          "[tools][web][fetch]") {
+    Fixture f;
+    test::put(f.h.dir, "tmp/lol/web", "a file where the scratch dir should be");
+    f.http.on("https://a.example/doc.pdf",
+              test::response(200, "%PDF-1.7 body", {{"Content-Type", "application/pdf"}}));
+    f.http.on("https://a.example/x.bin",
+              test::response(200,
+                             std::string("\x01\x00\x02", 3),
+                             {{"Content-Type", "application/octet-stream"}}));
+    auto raw_pdf = urls({"https://a.example/doc.pdf"});
+    raw_pdf["raw"] = true;
+    const auto pdf = f.fetch(raw_pdf);
+    CHECK(pdf.is_error);
+    CHECK(pdf.content.find("saving failed") != std::string::npos);
+    const auto bin = f.fetch(urls({"https://a.example/x.bin"}));
+    CHECK(bin.is_error);
+    CHECK(bin.content.find("saving failed") != std::string::npos);
+}
+
 TEST_CASE("question goes through the summarizer; without an answer the page stays out",
           "[tools][web][fetch]") {
     Fixture f;

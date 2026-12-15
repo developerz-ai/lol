@@ -30,7 +30,6 @@ constexpr std::size_t kMaxListing = 200;
 constexpr std::size_t kMaxSuggestions = 5;
 constexpr std::size_t kMaxImageBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kMaxPdfText = 4UZ * 1024 * 1024;
-constexpr std::size_t kMaxReadBytes = 512UZ * 1024 * 1024; // read loads the whole file
 constexpr milliseconds kPdfDeadline{60'000};
 
 std::string base64(std::string_view in) {
@@ -226,7 +225,7 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
                                    size,
                                    kMaxReadBytes));
     }
-    auto file = read_file(path);
+    auto file = read_file(path, kMaxReadBytes);
     if (!file) {
         co_return fail(file.error());
     }

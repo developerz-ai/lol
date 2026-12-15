@@ -9,9 +9,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::tools {
 
@@ -43,6 +45,7 @@ private:
 
 inline constexpr std::size_t kBinarySniffBytes = 8UZ * 1024;
 inline constexpr std::size_t kMaxEditableBytes = 5UZ * 1024 * 1024;
+inline constexpr std::size_t kMaxReadBytes = 512UZ * 1024 * 1024; // read loads the whole file
 
 // A file name stem made from an id the model or a server chose (a tool call id): kept as is when it
 // is short and only [A-Za-z0-9_-], else "id-<hash>", so it can never name a path outside its dir.
@@ -51,8 +54,21 @@ inline constexpr std::size_t kMaxEditableBytes = 5UZ * 1024 * 1024;
 // git's buffer_is_binary: a NUL in the first 8 KiB.
 [[nodiscard]] bool looks_binary(std::string_view bytes) noexcept;
 
-// Whole file into a string (callers cap the size first).
-[[nodiscard]] std::expected<std::string, std::string> read_file(const std::filesystem::path& p);
+// The whole file, read with plain read(2) and never more than `max_bytes`: nullopt once the file
+// holds more (it may grow after a size check, so the cap holds inside the read loop).
+[[nodiscard]] std::expected<std::optional<std::string>, std::string>
+read_file_upto(const std::filesystem::path& p, std::size_t max_bytes);
+// read_file_upto with "over the cap" as an error that names the cap (by default read's own 512 MiB,
+// so no read is unbounded).
+[[nodiscard]] std::expected<std::string, std::string>
+read_file(const std::filesystem::path& p, std::size_t max_bytes = kMaxReadBytes);
+
+// Where a write to `p` lands, resolved as the kernel does: every directory component through
+// realpath (symlinks before `..`), then a symlink chain on the last component followed to its final
+// name, even when that does not exist yet (a dangling link is written through). The ownership and
+// protected-path checks and the write itself all use this one answer.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+write_target(const std::filesystem::path& p);
 
 // temp file in the same dir (O_EXCL|O_CLOEXEC) → mode of the old file → write → fsync → rename →
 // fsync the directory. A symlink chain is written through to its final target (created when the
@@ -61,9 +77,9 @@ inline constexpr std::size_t kMaxEditableBytes = 5UZ * 1024 * 1024;
 [[nodiscard]] std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
                                                             std::string_view content);
 
-// One mutex per file (lock_key), so parallel edit/write calls to one file — under any of its names
-// — serialise and different files run in parallel. Entries are dropped when the last holder lets
-// go.
+// Parallel edit/write calls to one file serialise and different files run in parallel. A lock
+// holds the file's name (stable across a rename that replaces the inode) and, when it exists, its
+// inode (shared by every hard link). Entries are dropped when the last holder lets go.
 class PathLocks {
 public:
     class Guard {
@@ -82,11 +98,17 @@ public:
         std::unique_lock<std::mutex> lock_;
     };
 
-    [[nodiscard]] std::unique_ptr<Guard> lock(const std::filesystem::path& path);
+    // Every guard of one lock(path), released together.
+    struct Held {
+        std::vector<std::unique_ptr<Guard>> guards;
+    };
+
+    [[nodiscard]] Held lock(const std::filesystem::path& path);
     [[nodiscard]] std::size_t size() const;
 
 private:
     friend class Guard;
+    [[nodiscard]] std::unique_ptr<Guard> lock_one(std::string key);
     void release(const std::string& key);
 
     mutable std::mutex mutex_;

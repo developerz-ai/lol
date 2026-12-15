@@ -355,11 +355,16 @@ check(const json::value& v, const json::object& schema, const std::string& where
         }
         // Undeclared fields: refused (a typo the model can fix) unless the schema opens them up
         // with additionalProperties, as MCP servers do.
+        // A schema without `properties` declares no field: every field is an extra one, held to
+        // additionalProperties when it is given (JSON Schema allows any field when it is not).
         const auto* extra = schema.if_contains("additionalProperties");
         const bool open = extra != nullptr && !(extra->is_bool() && !extra->get_bool());
-        if (props != nullptr && props->is_object()) {
+        const bool declared = props != nullptr && props->is_object();
+        if (declared || extra != nullptr) {
+            static const json::object kNone;
+            const auto& named = declared ? props->get_object() : kNone;
             for (const auto& [k, sub] : obj) {
-                const auto* ps = props->get_object().if_contains(k);
+                const auto* ps = named.if_contains(k);
                 const auto field = where.empty() ? std::string(k)
                                                  : std::format("{}.{}", where, std::string_view(k));
                 if (ps == nullptr && open) {
@@ -370,12 +375,13 @@ check(const json::value& v, const json::object& schema, const std::string& where
                 }
                 if (ps == nullptr) {
                     std::string known;
-                    for (const auto& [pk, unused] : props->get_object()) {
+                    for (const auto& [pk, unused] : named) {
                         known += known.empty() ? "" : ", ";
                         known += pk;
                     }
                     return std::unexpected(
-                        std::format("unknown field {}; fields: {}", field, known));
+                        known.empty() ? std::format("unknown field {}; it takes no fields", field)
+                                      : std::format("unknown field {}; fields: {}", field, known));
                 }
                 if (auto r = check(sub, *ps, field); !r) {
                     return r;

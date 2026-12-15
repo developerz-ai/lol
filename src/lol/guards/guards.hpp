@@ -44,15 +44,14 @@ enum class CommitScope : std::uint8_t {
 };
 [[nodiscard]] CommitScope commit_scope(std::string_view command);
 
-// The commit a command would make, as far as it can be known before it runs.
+// The commit a bash call would make, decided before it runs. A commit must run alone in its call
+// (after `cd <dir>` at most): then nothing else in the call can change what it commits, and the
+// diff scanned before it runs is exactly the candidate. Anything else is refused with the calls to
+// run instead.
 struct CommitPlan {
     CommitScope scope = CommitScope::none;
-    std::filesystem::path dir{}; // the repository it commits in (cwd, after `cd` and `git -C`)
-    std::string unknown{};       // non-empty: why that repository cannot be known beforehand
-    // Non-empty when the same call stages before committing, so the index scanned now is not the
-    // one committed: the two halves, re-quoted, to run as separate calls.
-    std::string stage_part{};
-    std::string commit_part{};
+    std::filesystem::path dir{}; // where it commits: the cwd after `cd <dir>` and `git -C`
+    std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
 };
 
 [[nodiscard]] CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd);

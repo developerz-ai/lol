@@ -178,19 +178,16 @@ void Job::kill_sync(std::string reason) noexcept {
             stop_now(reason);
             return;
         }
-        // Run the ladder on the strand, so it never races the supervisor reaping the child.
-        // Whoever claims first runs it: the strand handler, or this thread when the handler has
-        // not started within kClaimWait (the executor no longer runs, e.g. after io.run()
-        // returned, so nothing else touches the job).
-        auto claimed = std::make_shared<std::atomic<bool>>(false);
+        // The ladder runs on the strand, so it never races the supervisor over the job and the
+        // child. If the strand has not picked it up within kClaimWait (the executor is busy, or
+        // no longer runs), the group is taken down from here by signals alone: that touches no
+        // job or child state, so it cannot race the strand when it resumes. The posted handler
+        // still records the reason and reaps when it runs; ~Child reaps otherwise.
         auto started = std::make_shared<std::promise<void>>();
         auto done = std::make_shared<std::promise<void>>();
         auto on_strand = started->get_future();
         auto finished = done->get_future();
-        asio::post(strand_, [self = shared_from_this(), claimed, started, done, reason] {
-            if (claimed->exchange(true)) {
-                return;
-            }
+        asio::post(strand_, [self = shared_from_this(), started, done, reason] {
             started->set_value();
             self->stop_now(reason);
             done->set_value();
@@ -199,13 +196,10 @@ void Job::kill_sync(std::string reason) noexcept {
             finished.wait();
             return;
         }
-        if (!claimed->exchange(true)) {
-            stop_now(reason);
-            return;
-        }
-        finished.wait(); // the handler claimed it a moment ago
+        (void)child_->signal_tree_sync(spec_.grace);
     } catch (const std::exception&) {
-        stop_now(reason); // posting failed (allocation): nothing else can reach the job now
+        // posting failed (allocation): take the group down without touching strand-owned state
+        (void)child_->signal_tree_sync(spec_.grace);
     }
 }
 

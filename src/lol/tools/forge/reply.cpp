@@ -40,13 +40,10 @@ std::map<std::string, std::string> errors_by_alias(const json::value& response) 
     return out;
 }
 
-bool has_data(const json::value& response, const std::string& alias) {
-    const auto* d = at(response, {"data"});
-    if (d == nullptr || !d->is_object()) {
-        return false;
-    }
-    const auto* v = d->as_object().if_contains(alias);
-    return v != nullptr && !v->is_null();
+// A reply counts as posted only when GitHub returns the new comment's URL: a present alias with a
+// null comment (a partial response) is not a reply.
+bool reply_posted(const json::value& response, const std::string& alias) {
+    return !str_at(response, {"data", alias, "comment", "url"}).empty();
 }
 
 asio::awaitable<ToolResult> run_pr_reply(const Args& args, Ctx& ctx) {
@@ -143,7 +140,7 @@ std::vector<std::size_t> posted_replies(const std::vector<Reply>& replies,
                                         const json::value& replied) {
     std::vector<std::size_t> out;
     for (std::size_t i = 0; i < replies.size(); ++i) {
-        if (has_data(replied, std::format("r{}", i))) {
+        if (reply_posted(replied, std::format("r{}", i))) {
             out.push_back(i);
         }
     }
@@ -164,7 +161,7 @@ std::string render_reply_result(const std::vector<Reply>& replies,
         const auto ra = std::format("r{}", i);
         const auto sa = std::format("s{}", i);
         out += std::format("\n{}: ", r.thread_id);
-        if (!has_data(replied, ra)) {
+        if (!reply_posted(replied, ra)) {
             const auto it = errors.find(ra);
             out += "error: " + (it != errors.end() ? it->second : std::string("reply not posted"));
             continue;

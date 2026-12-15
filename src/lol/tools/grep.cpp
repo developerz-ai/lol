@@ -183,15 +183,16 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
             ++skipped_big;
             return true;
         }
-        auto content = read_file(abs);
-        if (!content) {
+        auto read = read_file_upto(abs, kMaxFileBytes);
+        if (!read) {
             ++unreadable;
             return true;
         }
-        if (content->size() > kMaxFileBytes) {
-            ++skipped_big; // grew between the stat and the read
+        if (!*read) {
+            ++skipped_big; // grew past the cap after the stat: the read stopped there
             return true;
         }
+        const auto& content = *read;
         if (looks_binary(*content)) {
             return true;
         }

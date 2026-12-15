@@ -6,6 +6,11 @@
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/forge/verdict.hpp"
 
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::test {
@@ -68,6 +74,12 @@ public:
 
     std::vector<std::vector<std::string>> calls;
 
+    // A call whose argv contains `needle` is answered only after `delay` on the caller's executor,
+    // so a test can hold one request open while another call runs.
+    void hold(std::string needle, std::chrono::milliseconds delay) {
+        holds_.emplace_back(std::move(needle), delay);
+    }
+
     boost::asio::awaitable<std::expected<Output, std::string>>
     run(std::vector<std::string> args,
         std::string_view /*stdin_data*/,
@@ -79,6 +91,12 @@ public:
         }
         calls.push_back(args);
         joined_.push_back(joined);
+        for (const auto& [needle, delay] : holds_) {
+            if (joined.find(needle) != std::string::npos) {
+                boost::asio::steady_timer t(co_await boost::asio::this_coro::executor, delay);
+                co_await t.async_wait(boost::asio::use_awaitable);
+            }
+        }
         for (auto& r : rules_) {
             bool all = true;
             for (const auto& n : r.needles) {
@@ -105,6 +123,7 @@ private:
 
     std::vector<Rule> rules_;
     std::vector<std::string> joined_;
+    std::vector<std::pair<std::string, std::chrono::milliseconds>> holds_;
 };
 
 } // namespace lol::test

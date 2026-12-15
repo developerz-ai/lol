@@ -227,6 +227,24 @@ TEST_CASE("a SearXNG URL with a query or fragment is refused", "[tools][web][sea
     CHECK(b.error().find("must not carry a query") != std::string::npos);
 }
 
+TEST_CASE("a refused SearXNG URL is never echoed: it may hold a credential",
+          "[tools][web][search]") {
+    test::ScriptedHttp http;
+    const auto query = make_search_backend(
+        {.backend = "searxng", .url = "https://u:pw-s3cr3t@example.com/?token=tk-s3cr3t"}, http);
+    REQUIRE_FALSE(query);
+    CHECK(query.error().find("must not carry a query") != std::string::npos);
+    CHECK(query.error().find("s3cr3t") == std::string::npos);
+    const auto frag = make_search_backend(
+        {.backend = "searxng", .url = "https://u:pw-s3cr3t@example.com/#tk-s3cr3t"}, http);
+    REQUIRE_FALSE(frag);
+    CHECK(frag.error().find("must not carry a fragment") != std::string::npos);
+    CHECK(frag.error().find("s3cr3t") == std::string::npos);
+    const auto bad = make_search_backend({.backend = "searxng", .url = "ht tp://s3cr3t"}, http);
+    REQUIRE_FALSE(bad);
+    CHECK(bad.error().find("s3cr3t") == std::string::npos);
+}
+
 TEST_CASE("HTTP errors from an API name the backend and status", "[tools][web][search]") {
     test::ToolHarness h;
     test::ScriptedHttp http;

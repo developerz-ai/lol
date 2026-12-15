@@ -56,7 +56,8 @@ struct PrFacts {
     std::optional<TimePoint> head_committed;
     std::optional<TimePoint>
         head_seen;                  // when lol first saw this head; the stall clocks run from it
-    bool checks_incomplete = false; // more than the 100 check contexts one page holds
+    bool checks_incomplete = false; // more contexts than the first page held (fetch_status pages)
+    std::string checks_cursor;      // where the next page of contexts starts
     std::vector<Check> checks;
     int unresolved_threads = 0;
 };
@@ -77,6 +78,9 @@ inline constexpr auto kPendingStall = std::chrono::hours(2);
 // The pullRequest object of the status GraphQL query → facts. Missing optional branches are fine;
 // a response without a pullRequest is an error.
 [[nodiscard]] std::expected<PrFacts, std::string> facts_from_json(const boost::json::value& pr);
+
+// One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.
+[[nodiscard]] Check check_from_json(const boost::json::value& node);
 
 // The pr_status block: verdict · head · checks · failed jobs · mergeable · review · threads · url.
 [[nodiscard]] std::string render_status(const PrFacts& facts, const Decision& decision);

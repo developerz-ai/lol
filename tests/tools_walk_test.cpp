@@ -83,6 +83,27 @@ TEST_CASE("expand_braces refuses past its budget instead of materialising it", "
               .size() == 1024);
 }
 
+TEST_CASE("expand_braces refuses thousands of groups by counting, before copying the pattern",
+          "[tools][walk]") {
+    std::string groups;
+    for (int i = 0; i < 5000; ++i) {
+        groups += "{a,b}";
+    }
+    const auto refused = expand_braces(groups);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("more than 1024 brace alternatives") != std::string::npos);
+    std::string nested; // deep nesting counts as over budget instead of recursing without end
+    for (int i = 0; i < 2000; ++i) {
+        nested += "{a,";
+    }
+    nested += "b";
+    for (int i = 0; i < 2000; ++i) {
+        nested += "}";
+    }
+    CHECK_FALSE(expand_braces(nested).has_value());
+    CHECK(expand_braces("{x,y}/{1,2,3}").value_or(std::vector<std::string>{}).size() == 6);
+}
+
 TEST_CASE("expand_braces and split_glob", "[tools][walk]") {
     CHECK(expand_braces("x{y}").value_or(std::vector<std::string>{}) ==
           std::vector<std::string>{"x{y}"});

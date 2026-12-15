@@ -44,20 +44,26 @@ std::size_t count_lines(std::string_view s) {
            (s.empty() || s.back() == '\n' ? 0 : 1);
 }
 
-// Past the cap the whole result goes to a file; the model gets the pointer. When saving fails,
-// the head of the result is kept, cut so that it and the note together fit in `cap`.
-void bound(ToolResult& r, Ctx& ctx, std::size_t cap) {
+// Past the cap the whole result goes to a file and the model gets the pointer (true). When saving
+// fails, the head of the result is kept, cut so that it and the note together fit in `cap` (a note
+// longer than `cap` is itself cut), and false is returned.
+bool bound(ToolResult& r, Ctx& ctx, std::size_t cap) {
     const auto id = ctx.call_id.empty() ? std::string("call") : ctx.call_id;
     auto saved = spill_text(ctx.scratch_dir / "out", id, r.content);
     if (!saved) {
         const auto note = std::format("\n[output cut; saving it failed: {}]", saved.error());
-        const auto keep = cap > note.size() ? cap - note.size() : 0;
-        r.content = std::format("{}{}", std::string_view(r.content).substr(0, keep), note);
-        return;
+        if (note.size() >= cap) {
+            r.content = note.substr(0, cap);
+            return false;
+        }
+        r.content =
+            std::format("{}{}", std::string_view(r.content).substr(0, cap - note.size()), note);
+        return false;
     }
     r.content = std::format("output saved: {} ({} lines) — page it with read/grep",
                             saved->string(),
                             count_lines(r.content));
+    return true;
 }
 
 } // namespace
@@ -99,13 +105,21 @@ LocalExecutor::call(std::string_view name, const boost::json::value& args, Ctx& 
         r = fail(std::format("{} failed: {}", tool_name, e.what()));
     }
     // Spilled once at most: a pointer is never spilled over the output it points to.
-    bool spilled = false;
+    bool pointer = false;
     if (r.content.size() > kResultCapBytes) {
-        bound(r, ctx, kResultCapBytes);
-        spilled = true;
+        pointer = bound(r, ctx, kResultCapBytes);
     }
-    if (ctx.step != nullptr && !ctx.step->take(r.content.size()) && !spilled) {
-        bound(r, ctx, ctx.step->left());
+    // Whatever is returned is reserved against the step: what does not fit is spilled, or, when
+    // the spill fails, cut to what is left of the step (note included).
+    if (ctx.step != nullptr && !ctx.step->take(r.content.size())) {
+        const auto left = ctx.step->left();
+        if (!pointer) {
+            pointer = bound(r, ctx, left);
+        }
+        if (!pointer && r.content.size() > left) {
+            r.content.resize(left);
+        }
+        (void)ctx.step->take(std::min(r.content.size(), ctx.step->left()));
     }
     r.content += ctx.agent.reminders->drain_block();
     co_return r;

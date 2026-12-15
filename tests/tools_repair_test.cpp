@@ -132,12 +132,18 @@ TEST_CASE("undeclared fields: refused, unless the schema opens them with additio
     REQUIRE(r.add(echo("typed", R"({"type":"object","properties":{},
         "additionalProperties":{"type":"integer"}})")));
     REQUIRE(r.add(echo("flags", R"({"type":"object","properties":{"value":true,"never":false}})")));
+    REQUIRE(r.add(echo("bare", R"({"type":"object","additionalProperties":{"type":"integer"}})")));
+    REQUIRE(r.add(echo("closed", R"({"type":"object","additionalProperties":false})")));
     auto strict = repair(r, "strict", json::parse(R"({"q":"x"})"));
     REQUIRE_FALSE(strict);
     CHECK(strict.error().find("unknown field q") != std::string::npos);
     CHECK(repair(r, "open", json::parse(R"({"q":"x","n":1})")));
     CHECK(repair(r, "typed", json::parse(R"({"n":1})")));
     CHECK_FALSE(repair(r, "typed", json::parse(R"({"n":"x"})")));
+    // no `properties` at all: additionalProperties still holds every field
+    CHECK_FALSE(repair(r, "bare", json::parse(R"({"n":"x"})")));
+    CHECK(repair(r, "bare", json::parse(R"({"n":1})")));
+    CHECK_FALSE(repair(r, "closed", json::parse(R"({"n":1})")));
     CHECK(repair(r, "flags", json::parse(R"({"value":{"any":"thing"}})")));
     auto never = repair(r, "flags", json::parse(R"({"never":1})"));
     REQUIRE_FALSE(never);
@@ -160,9 +166,36 @@ TEST_CASE("a step's budget bounds a result whose spill fails, note included", "[
     ctx.step = &step;
     const auto first = lol::test::run(h.io, exec.call("big", json::object{}, ctx));
     const auto second = lol::test::run(h.io, exec.call("big", json::object{}, ctx));
+    const auto third = lol::test::run(h.io, exec.call("big", json::object{}, ctx));
+    CHECK(first.content.size() == 40UZ * 1024);
+    CHECK(second.content.find("saving it failed") != std::string::npos);
+    // the third finds the step spent: it may not reuse what the second already returned
+    CHECK(first.content.size() + second.content.size() + third.content.size() <= kStepCapBytes);
+}
+
+TEST_CASE("a result over the cap whose spill fails is cut to what is left of the step",
+          "[tools][repair]") {
+    lol::test::ToolHarness h;
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "sized",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{"kb":{"type":"integer"}},
+                           "required":["kb"]})"),
+                       .run = [](const Args& a, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(std::string(
+                               static_cast<std::size_t>(a.at("kb").as_int64()) * 1024, 'z'));
+                       }}));
+    put(h.dir, "tmp/lol/out", "a file where the spill dir should be");
+    LocalExecutor exec(r);
+    StepBudget step;
+    auto ctx = h.ctx();
+    ctx.step = &step;
+    const auto first = lol::test::run(h.io, exec.call("sized", json::object{{"kb", 40}}, ctx));
+    const auto second = lol::test::run(h.io, exec.call("sized", json::object{{"kb", 70}}, ctx));
     CHECK(first.content.size() == 40UZ * 1024);
     CHECK(second.content.find("saving it failed") != std::string::npos);
     CHECK(first.content.size() + second.content.size() <= kStepCapBytes);
+    CHECK(step.left() == kStepCapBytes - first.content.size() - second.content.size());
 }
 
 TEST_CASE("a result over the cap with the step budget spent is spilled once, whole",

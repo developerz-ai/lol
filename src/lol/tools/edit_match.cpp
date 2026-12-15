@@ -1,5 +1,7 @@
 #include "lol/tools/edit_match.hpp"
 
+#include "lol/tools/fs.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -495,11 +497,14 @@ std::optional<std::string> refuse_path(const std::filesystem::path& p) {
     if (auto r = refuse_one(p)) {
         return r;
     }
-    // The write goes through symlinks: judge where it lands too (`notes` → .git/config).
-    std::error_code ec;
-    const auto real = std::filesystem::weakly_canonical(p, ec);
-    if (!ec && real != p.lexically_normal()) {
-        if (auto r = refuse_one(real)) {
+    // Judged where the write lands, with the same resolution write_atomic uses: through symlinks,
+    // dangling ones included (`notes` → .git/config, `lock` → missing package-lock.json).
+    const auto target = write_target(p);
+    if (!target) {
+        return target.error();
+    }
+    if (*target != p.lexically_normal()) {
+        if (auto r = refuse_one(*target)) {
             return std::format("{} resolves to {}", p.string(), *r);
         }
     }
@@ -508,10 +513,8 @@ std::optional<std::string> refuse_path(const std::filesystem::path& p) {
 
 std::vector<std::filesystem::path> write_targets(const std::filesystem::path& p) {
     std::vector<std::filesystem::path> out{p};
-    std::error_code ec;
-    auto real = std::filesystem::weakly_canonical(p, ec);
-    if (!ec && real != p.lexically_normal()) {
-        out.push_back(std::move(real));
+    if (auto target = write_target(p); target && *target != p.lexically_normal()) {
+        out.push_back(std::move(*target));
     }
     return out;
 }

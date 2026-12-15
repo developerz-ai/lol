@@ -100,30 +100,24 @@ asio::awaitable<std::expected<std::string, std::string>> read_diff(std::vector<s
     co_return std::move(diff->out);
 }
 
-// The secret scan before a commit runs. Fails closed: a commit whose candidate cannot be read in
-// full, or is only staged by the same call, is refused with the exact way to run it instead.
+// The secret scan before a commit runs. A commit runs alone in its call (guards::commit_plan), so
+// the diff read now is what it commits. Fails closed: a candidate that cannot be read in full is
+// refused.
 asio::awaitable<std::optional<std::string>>
 scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> env) {
     const auto plan = guards::commit_plan(command, ctx.cwd);
     if (plan.scope == guards::CommitScope::none) {
         co_return std::nullopt;
     }
-    if (!plan.unknown.empty()) {
-        co_return std::format(
-            "not run: this commit cannot be checked for secrets first: {}. Run `git commit` from "
-            "the repository's own directory (cd there in a separate call).",
-            plan.unknown);
-    }
-    if (!plan.stage_part.empty()) {
-        co_return std::format(
-            "not run: this call stages and commits at once, so the staged diff cannot be checked "
-            "for secrets first. Run the staging part alone:\n  {}\nthen, in a separate bash "
-            "call:\n  {}",
-            plan.stage_part,
-            plan.commit_part);
+    if (!plan.refusal.empty()) {
+        co_return plan.refusal;
     }
     if (!std::filesystem::is_directory(plan.dir)) {
-        co_return std::nullopt; // git itself reports the missing directory when it runs
+        // a `cd` that fails leaves the shell where it was, and the commit would run there
+        co_return std::format(
+            "not run: {} is not a directory, so the commit could not be checked for secrets "
+            "first. cd to the repository in its own bash call, then run `git commit …` alone.",
+            plan.dir.string());
     }
     env.emplace_back("LC_ALL=C");
     env.emplace_back("GIT_OPTIONAL_LOCKS=0");
@@ -137,21 +131,24 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     if (inside && inside->exit_code != 0) {
         co_return std::nullopt; // not a repository: `git commit` fails on its own
     }
-    // index vs HEAD (the empty tree on an unborn branch), plus tracked worktree changes for -a
-    std::string candidate;
-    std::vector<std::vector<std::string>> diffs{
-        {"git", "diff", "--cached", "--no-color", "--no-ext-diff"}};
-    if (plan.scope == guards::CommitScope::all) {
-        diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff"});
+    // The candidate exactly, since nothing else runs in the call: the index against HEAD (the
+    // empty tree on an unborn branch); for -a and pathspecs, the working tree against HEAD, which
+    // is what those commits take (a staged secret since replaced in the tree is not committed).
+    std::vector<std::string> argv{"git", "diff", "--no-color", "--no-ext-diff"};
+    if (plan.scope == guards::CommitScope::staged) {
+        argv.emplace_back("--cached");
+    } else {
+        auto head =
+            co_await read_diff({"git", "rev-parse", "--verify", "--quiet", "HEAD"}, plan, ctx, env);
+        // unborn (or HEAD unreadable): against the empty tree, a superset of the candidate
+        argv.emplace_back(head ? std::string("HEAD")
+                               : std::string("4b825dc642cb6eb9a060e54bf8d69288fbee4904"));
     }
-    for (auto& argv : diffs) {
-        auto part = co_await read_diff(std::move(argv), plan, ctx, env);
-        if (!part) {
-            co_return std::move(part.error());
-        }
-        candidate += *part;
+    auto candidate = co_await read_diff(std::move(argv), plan, ctx, env);
+    if (!candidate) {
+        co_return std::move(candidate.error());
     }
-    const auto verdict = guards::check_commit_diff(candidate);
+    const auto verdict = guards::check_commit_diff(*candidate);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return r->message;
     }

@@ -15,8 +15,11 @@
 #include <cctype>
 #include <format>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace lol::tools::mcp {
 
@@ -28,7 +31,9 @@ using std::chrono::milliseconds;
 
 namespace {
 
-constexpr std::size_t kExcerpt = 300;
+// A configured value shorter than this is not treated as a secret (it would redact common words).
+constexpr std::size_t kMinSecret = 4;
+constexpr std::string_view kRedacted = "[redacted]";
 // How long the notifications/cancelled for an abandoned request may take.
 constexpr auto kCancelNotice = milliseconds(2'000);
 
@@ -61,6 +66,56 @@ std::string endpoint_label(std::string_view url) {
     return out;
 }
 
+// Every configured value that may carry a credential: header values (and the token after a
+// scheme word like "Bearer"), env values, and the URL's userinfo and query values.
+std::vector<std::string> secrets_of(const ServerConfig& c) {
+    std::vector<std::string> out;
+    const auto keep = [&out](std::string_view v) {
+        if (v.size() >= kMinSecret) {
+            out.emplace_back(v);
+        }
+    };
+    for (const auto& [k, v] : c.headers) {
+        keep(v);
+        if (const auto sp = v.rfind(' '); sp != std::string::npos) {
+            keep(std::string_view(v).substr(sp + 1));
+        }
+    }
+    for (const auto& [k, v] : c.env) {
+        keep(v);
+    }
+    const std::string_view url = c.url;
+    if (const auto scheme = url.find("://"); scheme != std::string_view::npos) {
+        const auto host_at = scheme + 3;
+        const auto end = url.find_first_of("/?#", host_at);
+        const auto authority =
+            url.substr(host_at, end == std::string_view::npos ? url.npos : end - host_at);
+        if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
+            const auto info = authority.substr(0, at);
+            keep(info);
+            if (const auto colon = info.find(':'); colon != std::string_view::npos) {
+                keep(info.substr(colon + 1));
+            }
+        }
+    }
+    if (const auto q = url.find('?'); q != std::string_view::npos) {
+        auto query = url.substr(
+            q + 1,
+            url.find('#', q) == std::string_view::npos ? url.npos : url.find('#', q) - q - 1);
+        while (!query.empty()) {
+            const auto amp = query.find('&');
+            const auto pair = query.substr(0, amp);
+            if (const auto eq = pair.find('='); eq != std::string_view::npos) {
+                keep(pair.substr(eq + 1));
+            }
+            query = amp == std::string_view::npos ? std::string_view{} : query.substr(amp + 1);
+        }
+    }
+    // Longest first, so a token inside a longer header value is covered by the longer match.
+    std::ranges::sort(out, [](const auto& a, const auto& b) { return a.size() > b.size(); });
+    return out;
+}
+
 // Local lookup so this file depends on the web seam's interface only, not its implementation.
 std::string header_of(const web::HttpResponse& r, std::string_view name) {
     for (const auto& [k, v] : r.headers) {
@@ -74,7 +129,10 @@ std::string header_of(const web::HttpResponse& r, std::string_view name) {
 class HttpTransport final : public Transport {
 public:
     HttpTransport(web::Http& http, ServerConfig config)
-        : http_(http), config_(std::move(config)), label_(endpoint_label(config_.url)) {}
+        : http_(http)
+        , config_(std::move(config))
+        , label_(endpoint_label(config_.url))
+        , secrets_(secrets_of(config_)) {}
 
     boost::asio::awaitable<std::expected<json::value, RpcError>>
     request(std::string method, json::value params, Clock::time_point deadline) override {
@@ -128,7 +186,7 @@ public:
             if (ec) {
                 co_return std::unexpected(RpcError{
                     .kind = RpcError::Kind::transport,
-                    .message = std::format("{}: not JSON: {}", label_, excerpt(resp->body))});
+                    .message = std::format("{}: not JSON ({} bytes)", label_, resp->body.size())});
             }
             if (v.is_array()) {
                 for (auto& m : v.get_array()) {
@@ -148,7 +206,9 @@ public:
                 on_notification_(in->method, in->params);
             } else if (in->kind == Incoming::Kind::response && id_of(in->id) == id) {
                 if (in->error) {
-                    answer = std::unexpected(*in->error);
+                    auto error = *in->error;
+                    error.message = redact(std::move(error.message)); // a server may echo a token
+                    answer = std::unexpected(std::move(error));
                 } else {
                     answer = std::move(in->result);
                 }
@@ -157,8 +217,11 @@ public:
         if (!answer) {
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport,
-                         .message = std::format(
-                             "{}: no response for {} in {}", label_, method, excerpt(resp->body))});
+                         .message = std::format("{}: no response for {} in {} message(s), {} bytes",
+                                                label_,
+                                                method,
+                                                messages.size(),
+                                                resp->body.size())});
         }
         co_return std::move(*answer);
     }
@@ -214,8 +277,16 @@ public:
     void use_protocol(std::string version) override { protocol_ = std::move(version); }
 
 private:
-    static std::string excerpt(std::string_view body) {
-        return std::string(body.substr(0, kExcerpt));
+    // Diagnostics never carry a response body; text that may (an underlying HTTP error, a
+    // server's error message) has every configured credential replaced.
+    [[nodiscard]] std::string redact(std::string text) const {
+        for (const auto& secret : secrets_) {
+            for (auto at = text.find(secret); at != std::string::npos;
+                 at = text.find(secret, at + kRedacted.size())) {
+                text.replace(at, secret.size(), kRedacted);
+            }
+        }
+        return text;
     }
 
     [[nodiscard]] web::Headers base_headers() const {
@@ -254,7 +325,7 @@ private:
         }
         auto resp = std::get<0>(std::move(raced));
         if (!resp) {
-            last_error_ = std::format("{}: {}", label_, resp.error());
+            last_error_ = std::format("{}: {}", label_, redact(resp.error()));
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
         }
@@ -264,7 +335,10 @@ private:
                 RpcError{.kind = RpcError::Kind::session_expired, .message = label_});
         }
         if (resp->status >= 400) {
-            last_error_ = std::format("{}: HTTP {}: {}", label_, resp->status, excerpt(resp->body));
+            last_error_ = std::format("{}: HTTP {} ({} bytes of body, not shown)",
+                                      label_,
+                                      resp->status,
+                                      resp->body.size());
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
         }
@@ -274,6 +348,7 @@ private:
     web::Http& http_;
     ServerConfig config_;
     std::string label_;
+    std::vector<std::string> secrets_;
     std::string protocol_{kProtocol};
     std::string session_;
     bool expired_ = false;

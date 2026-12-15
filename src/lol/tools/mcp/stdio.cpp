@@ -12,6 +12,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <format>
@@ -194,20 +195,19 @@ private:
 
     enum class Withdrawn : std::uint8_t { unsent, writing, sent };
 
-    // Takes an expired request back out of the outbox. The front line is the one being written
-    // while writing_ is set; every other queued line has not reached the pipe yet.
+    // Takes an expired request back out of the outbox. The line being written lives in
+    // in_flight_, outside the outbox, so erasing a queued line never moves the buffer
+    // async_write is reading; every line still in the outbox has not reached the pipe yet.
     Withdrawn withdraw(std::int64_t id) {
-        for (std::size_t i = 0; i < outbox_.size(); ++i) {
-            if (outbox_[i].request_id != id) {
-                continue;
-            }
-            if (i == 0 && writing_) {
-                return Withdrawn::writing;
-            }
-            outbox_.erase(outbox_.begin() + static_cast<std::ptrdiff_t>(i));
-            return Withdrawn::unsent;
+        if (in_flight_ && in_flight_->request_id == id) {
+            return Withdrawn::writing;
         }
-        return Withdrawn::sent;
+        const auto it = std::ranges::find(outbox_, id, &Line::request_id);
+        if (it == outbox_.end()) {
+            return Withdrawn::sent;
+        }
+        outbox_.erase(it);
+        return Withdrawn::unsent;
     }
 
     // Waits up to exit_wait for the server to exit by itself, then runs the kill ladder on what is
@@ -250,15 +250,16 @@ private:
                 self->outbox_.clear();
                 break;
             }
+            // Owned here until the write completes: the outbox may change under it meanwhile.
+            self->in_flight_ = std::move(self->outbox_.front());
+            self->outbox_.pop_front();
             auto [ec, n] = co_await asio::async_write(
-                *in, asio::buffer(self->outbox_.front().text), asio::as_tuple(asio::use_awaitable));
+                *in, asio::buffer(self->in_flight_->text), asio::as_tuple(asio::use_awaitable));
+            self->in_flight_.reset();
             if (ec) {
                 self->die(std::format("write to the server failed: {}", ec.message()));
                 self->outbox_.clear();
                 break;
-            }
-            if (!self->outbox_.empty()) {
-                self->outbox_.pop_front();
             }
         }
         self->writing_ = false;
@@ -394,6 +395,7 @@ private:
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;
     std::deque<Line> outbox_;
+    std::optional<Line> in_flight_; // the line async_write is reading now
     bool writing_ = false;
     bool alive_ = true;
     bool closed_ = false;

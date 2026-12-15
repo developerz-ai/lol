@@ -8,6 +8,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <thread>
 
@@ -197,15 +199,74 @@ TEST_CASE("path locks serialise one path and are dropped when unused", "[tools][
     CHECK(locks.size() == 2);
 }
 
-TEST_CASE("two hard links to one file share one lock", "[tools][fs]") {
+TEST_CASE("two hard links to one file share one lock", "[tools][fs][concurrency]") {
     lol::test::TempDir dir;
     const auto target = put(dir, "real.txt", "x");
     std::filesystem::create_hard_link(target, dir / "hard.txt");
     CHECK(lock_key(target) == lock_key(dir / "hard.txt"));
     CHECK(lock_key(target) != lock_key(dir / "other.txt"));
     PathLocks locks;
-    auto g = locks.lock(target);
-    CHECK(locks.size() == 1);
+    std::atomic<bool> second{false};
+    {
+        auto g = locks.lock(target);
+        CHECK(locks.size() == 2); // its name and its inode
+        std::jthread other([&] {
+            auto h = locks.lock(dir / "hard.txt");
+            second = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK_FALSE(second.load()); // the other link waits on the shared inode
+    }
+    CHECK(second.load());
+}
+
+TEST_CASE("a path lock outlives a rename that replaces the file's inode",
+          "[tools][fs][concurrency]") {
+    lol::test::TempDir dir;
+    const auto p = put(dir, "f.txt", "old");
+    PathLocks locks;
+    std::atomic<bool> third{false};
+    {
+        auto first = locks.lock(p);
+        // what an atomic write does: a new inode renamed over the name
+        const auto tmp = put(dir, "f.txt.tmp", "new");
+        std::filesystem::rename(tmp, p);
+        std::jthread other([&] {
+            auto g = locks.lock(p); // the new inode, the same name
+            third = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK_FALSE(third.load());
+    }
+    CHECK(third.load());
+}
+
+TEST_CASE("read_file stops at its cap instead of loading a file that grew", "[tools][fs]") {
+    lol::test::TempDir dir;
+    const auto p = put(dir, "big.log", std::string(100, 'x'));
+    const auto over = read_file_upto(p, 10);
+    REQUIRE(over.has_value());
+    CHECK_FALSE(over->has_value());
+    const auto named = read_file(p, 10);
+    REQUIRE_FALSE(named.has_value());
+    CHECK(named.error().find("over 10 bytes") != std::string::npos);
+    CHECK(read_file(p, 100).value_or("") == std::string(100, 'x'));
+}
+
+TEST_CASE("write_target resolves a symlinked directory before `..`, as the kernel does",
+          "[tools][fs]") {
+    lol::test::TempDir dir;
+    (void)put(dir, "real/file", "REAL");
+    std::filesystem::create_directories(dir / "real" / "sub");
+    (void)put(dir, "file", "OTHER"); // what a lexical `alias/..` would name
+    std::filesystem::create_directory_symlink(dir / "real" / "sub", dir / "alias");
+    std::filesystem::create_symlink("alias/../file", dir / "link");
+    const auto real = std::filesystem::canonical(dir.path() / "real") / "file";
+    CHECK(write_target(dir / "link").value_or(std::filesystem::path()) == real);
+    REQUIRE(write_atomic(dir / "link", "new"));
+    CHECK(slurp(dir, "real/file") == "new"); // the file a read through the link sees
+    CHECK(slurp(dir, "file") == "OTHER");    // never the unrelated neighbour
+    CHECK(std::filesystem::is_symlink(dir / "link"));
 }
 
 TEST_CASE("resolve expands only ~ and ~/, never a name that starts with ~", "[tools][state]") {

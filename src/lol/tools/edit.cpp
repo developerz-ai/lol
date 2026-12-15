@@ -188,7 +188,7 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
                                    size,
                                    kMaxEditableBytes));
     }
-    auto raw = read_file(path);
+    auto raw = read_file(path, kMaxEditableBytes);
     if (!raw) {
         co_return fail(raw.error());
     }

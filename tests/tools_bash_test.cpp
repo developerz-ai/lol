@@ -297,6 +297,27 @@ TEST_CASE("session exit kills every background task", "[tools][bash][concurrency
     CHECK(zombie_children().empty());
 }
 
+TEST_CASE("session exit while the executor is busy takes the group down by signals alone",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(50);
+    auto args = cmd("sleep 30 & sleep 30; wait");
+    args["background"] = true;
+    REQUIRE(h.call(bash_tool(), args).content.starts_with("task bg_1"));
+    lol::test::run_until(h.io, [] { return false; }, milliseconds(100));
+    const auto list = h.tasks.list();
+    REQUIRE(list.size() == 1);
+    const pid_t pgid = list[0].pgid;
+    REQUIRE_FALSE(group_members(pgid).empty());
+    // the only executor thread is busy past kClaimWait while the job's supervisor is live on it
+    asio::post(h.io, [] { std::this_thread::sleep_for(milliseconds(300)); });
+    std::thread runner([&h] { h.io.run_for(milliseconds(1500)); });
+    h.tasks.kill_all();
+    CHECK(group_members(pgid).empty());
+    runner.join();
+    CHECK(lol::test::run_until(h.io, [] { return zombie_children().empty(); }, milliseconds(3000)));
+}
+
 TEST_CASE("cd then exit still carries the cwd to the next call", "[tools][bash]") {
     lol::test::ToolHarness h;
     std::filesystem::create_directories(h.dir / "sub");
@@ -307,17 +328,63 @@ TEST_CASE("cd then exit still carries the cwd to the next call", "[tools][bash]"
     CHECK(h.cwd == h.dir.path());
 }
 
-TEST_CASE("a call that stages and commits is refused with the two calls to run instead",
+TEST_CASE("a commit with anything else in its call is refused with the calls to run instead",
           "[tools][bash]") {
     lol::test::ToolHarness h;
     REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && echo hi > a.txt")).is_error);
     const auto r = h.call(bash_tool(), cmd("git add a.txt && git commit -m 'first one'"));
     INFO(r.content);
     CHECK(r.is_error);
-    CHECK(r.content.find("stages and commits at once") != std::string::npos);
-    CHECK(r.content.find("\n  git add a.txt\n") != std::string::npos);
-    CHECK(r.content.find("\n  git commit -m 'first one'") != std::string::npos);
+    CHECK(r.content.find("must run alone") != std::string::npos);
+    CHECK(r.content.find("\n  1. git add a.txt\n") != std::string::npos);
+    CHECK(r.content.find("\n  2. git commit -m 'first one'") != std::string::npos);
     CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error); // nothing ran
+}
+
+TEST_CASE("a tracked file changed in the same call as `git commit -a` is never committed",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo safe > c.txt && git add c.txt")).is_error);
+    const auto r = h.call(bash_tool(),
+                          cmd(std::string("echo 'K=sk-or-v1-") +
+                              "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > c.txt; git commit -qam x"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("must run alone") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("a commit after a `cd` to a missing directory is refused, not run where it is",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && printf 'A=1\\n' > .env && git add -f .env"))
+            .is_error);
+    const auto r = h.call(bash_tool(), cmd("cd missing; git commit -m update"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("is not a directory") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("`git commit -a` scans the working tree it commits, not a superseded index",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const std::string id = "-c user.name=t -c user.email=t@example.com";
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && echo safe > c.txt && git add c.txt")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git " + id + " commit -qm base")).is_error);
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd(std::string("echo 'K=sk-or-v1-") +
+                             "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > c.txt && git add c.txt && "
+                             "echo fixed > c.txt"))
+                      .is_error);
+    const auto r = h.call(bash_tool(), cmd("git " + id + " commit -qam fix"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(h.call(bash_tool(), cmd("git show HEAD:c.txt")).content.find("fixed") !=
+          std::string::npos);
 }
 
 TEST_CASE("a staged .env on an unborn branch stops `git commit -am`", "[tools][bash]") {

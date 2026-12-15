@@ -24,6 +24,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::tools::forge {
@@ -53,15 +54,17 @@ public:
     ForgeState& operator=(ForgeState&&) = delete;
     ~ForgeState();
 
-    // When this session first saw a head sha (recorded on the first call): the clock for "no
-    // checks registered" and "pending too long", so an old commit pushed now is not stalled at
-    // once.
-    [[nodiscard]] std::chrono::system_clock::time_point first_seen(const std::string& sha);
+    // When this session first saw this head sha on this PR (recorded on the first call): the
+    // clock for "no checks registered" and "pending too long", so an old commit pushed now is not
+    // stalled at once, and a second PR on the same sha starts its own clock.
+    [[nodiscard]] std::chrono::system_clock::time_point first_seen(std::int64_t pr,
+                                                                   const std::string& sha);
 
-    // infra verdict: a workflow run's failed jobs are re-run once, never twice. Only a restart gh
-    // accepted counts; a failed request stays eligible.
-    [[nodiscard]] bool reran(std::int64_t run) const;
-    void mark_reran(std::int64_t run);
+    // infra verdict: a workflow run's failed jobs are re-run once, never twice. claim_rerun
+    // reserves the run before the request (false: already re-run, or another call is re-running
+    // it now); a request gh refused gives the claim back so a later status retries.
+    [[nodiscard]] bool claim_rerun(std::int64_t run);
+    void release_rerun(std::int64_t run);
 
     [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
     [[nodiscard]] std::size_t live_waits() const;
@@ -78,8 +81,8 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::map<std::string, std::chrono::system_clock::time_point> seen_;
-    std::set<std::int64_t> reran_;
+    std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
+    std::set<std::int64_t> reran_; // claimed or done: either way, never requested a second time
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };
 

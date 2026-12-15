@@ -17,6 +17,8 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -32,6 +34,33 @@ enum class State : std::uint8_t { connecting, ready, down };
 
 constexpr std::size_t kOneLine = 120;
 constexpr std::size_t kSpillPreview = 2UZ * 1024;
+
+bool utf8_continuation(char c) {
+    return (static_cast<unsigned char>(c) & 0xC0U) == 0x80U;
+}
+
+// At most n bytes from the front, never splitting a UTF-8 sequence.
+std::string_view utf8_prefix(std::string_view s, std::size_t n) {
+    if (n >= s.size()) {
+        return s;
+    }
+    while (n > 0 && utf8_continuation(s[n])) {
+        --n;
+    }
+    return s.substr(0, n);
+}
+
+// At most n bytes from the back, never starting inside a UTF-8 sequence.
+std::string_view utf8_suffix(std::string_view s, std::size_t n) {
+    if (n >= s.size()) {
+        return s;
+    }
+    auto from = s.size() - n;
+    while (from < s.size() && utf8_continuation(s[from])) {
+        ++from;
+    }
+    return s.substr(from);
+}
 
 std::string one_line(std::string_view text) {
     auto line = text.substr(0, text.find('\n'));
@@ -137,6 +166,14 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         }
         out.emplace_back(s.config.name, s.gen);
     }
+
+    // A server leaving the config, or the old instance of one being replaced: the replacement's
+    // connect (at most one entry) waits for this close.
+    struct Retired {
+        std::string name;
+        std::shared_ptr<Client> client;
+        Pending successor;
+    };
 
     void spawn(Pending& pending) {
         for (auto& [name, gen] : pending) {
@@ -285,7 +322,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     static asio::awaitable<void> reconcile_loop(std::shared_ptr<Impl> self) {
         for (;;) {
             std::vector<ServerConfig> want;
-            std::vector<std::shared_ptr<Client>> to_close;
+            std::vector<Retired> to_close;
             Pending pending;
             {
                 const std::scoped_lock lock(self->mu);
@@ -303,7 +340,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                         continue;
                     }
                     if (it->second.client) {
-                        to_close.push_back(it->second.client);
+                        to_close.push_back({.name = it->first, .client = it->second.client});
                     }
                     self->wake(it->second);
                     it = self->servers.erase(it);
@@ -322,7 +359,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                             continue;
                         }
                         if (s.client) {
-                            to_close.push_back(s.client);
+                            to_close.push_back({.name = c.name, .client = s.client});
                         }
                         self->wake(s);
                         self->servers.erase(it);
@@ -349,17 +386,31 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     }
                 }
             }
-            // Old servers go first: a replacement may need the port or lock its predecessor holds.
-            for (auto& c : to_close) {
-                co_await c->transport().close();
+            // Old servers close side by side. A replacement connects once its own predecessor is
+            // gone (it may need the port or lock that one holds); every other server connects now.
+            for (auto& r : to_close) {
+                if (const auto it = std::ranges::find(pending, r.name, &Pending::value_type::first);
+                    it != pending.end()) {
+                    r.successor.push_back(std::move(*it));
+                    pending.erase(it);
+                }
             }
             self->spawn(pending);
+            for (auto& r : to_close) {
+                asio::co_spawn(
+                    self->strand, close_then_connect(self, std::move(r)), asio::detached);
+            }
             const std::scoped_lock lock(self->mu);
             if (!self->dirty) {
                 self->reconciling = false;
                 co_return;
             }
         }
+    }
+
+    static asio::awaitable<void> close_then_connect(std::shared_ptr<Impl> self, Retired r) {
+        co_await r.client->transport().close();
+        self->spawn(r.successor);
     }
 
     static asio::awaitable<void> shutdown_all(std::shared_ptr<Impl> self) {
@@ -406,20 +457,23 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                      bool read_only,
                      const Ctx& ctx,
                      std::string_view wire) const {
-        if (serialized <= options.result_cap) {
+        const auto cap = options.result_cap;
+        const auto image_bytes = [&r] { return r.image ? r.image->base64.size() : 0UZ; };
+        if (serialized <= cap && r.content.size() + image_bytes() <= cap) {
             return r;
         }
-        // The cap holds for an image too: one that does not fit is dropped, and the result says
-        // so (an image cannot be cut or read back in parts).
-        if (r.image && r.image->base64.size() > options.result_cap) {
-            r.content += std::format("\n[image omitted: {} ({} bytes base64) is over the {}-byte "
-                                     "result cap]",
+        // One budget for the whole result: text, image and every notice share the cap. An image
+        // that does not fit beside the text is dropped (it cannot be cut or read back in parts),
+        // and the result says so.
+        if (r.image && r.content.size() + image_bytes() > cap) {
+            r.content += std::format("\n[image omitted: {} ({} bytes base64): text and image "
+                                     "together are over the {}-byte result cap]",
                                      r.image->media_type,
-                                     r.image->base64.size(),
-                                     options.result_cap);
+                                     image_bytes(),
+                                     cap);
             r.image.reset();
         }
-        if (r.content.size() <= options.result_cap) {
+        if (r.content.size() <= cap) {
             return r;
         }
         const auto id = ctx.call_id.empty() ? std::string(wire) : ctx.call_id;
@@ -429,25 +483,25 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 ? std::string("narrow the query to get less")
                 : std::string(
                       "this already ran: do NOT call it again to see the rest; read the file");
-        if (!saved) {
-            r.content = std::format("{}\n…\n[result cut at {} bytes; saving it failed: {}; {}]",
-                                    std::string_view(r.content).substr(0, kSpillPreview),
-                                    options.result_cap,
-                                    saved.error(),
-                                    hint);
-            return r;
-        }
         const std::string_view all(r.content);
-        const auto head = all.substr(0, kSpillPreview);
-        const auto tail = all.size() > 2 * kSpillPreview ? all.substr(all.size() - kSpillPreview)
-                                                         : std::string_view{};
-        r.content =
-            std::format("{}\n…\n{}\nfull result: {} ({} bytes); read it with read offset=…; {}",
-                        head,
-                        tail,
-                        saved->string(),
-                        all.size(),
-                        hint);
+        const auto notice =
+            saved ? std::format("\nfull result: {} ({} bytes); read it with read offset=…; {}",
+                                saved->string(),
+                                all.size(),
+                                hint)
+                  : std::format("\n[result cut at {} bytes; saving it failed: {}; {}]",
+                                cap,
+                                saved.error(),
+                                hint);
+        constexpr std::string_view kGap = "\n…\n";
+        // The preview gets what the notice leaves of the cap, split between head and tail.
+        const auto room =
+            cap > notice.size() + kGap.size() ? cap - notice.size() - kGap.size() : 0UZ;
+        const auto half = std::min(kSpillPreview, room / 2);
+        const auto head = utf8_prefix(all, half);
+        const auto tail =
+            all.size() > head.size() + half ? utf8_suffix(all, half) : std::string_view{};
+        r.content = std::format("{}{}{}{}", head, kGap, tail, notice);
         return r;
     }
 

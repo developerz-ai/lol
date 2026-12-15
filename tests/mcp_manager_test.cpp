@@ -212,6 +212,34 @@ TEST_CASE("mcp manager: .mcp.json edits add, change and remove servers while con
     lol::test::run(h.io, m.shutdown());
 }
 
+TEST_CASE("mcp manager: a reload never makes a new server wait for old servers to exit",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 1500ms, .kill_grace = 1500ms}; // each old server takes >= 1.5 s
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    const auto file = put(h.dir,
+                          ".mcp.json",
+                          mcp_json(stdio_entry("a", R"({"FAKE_MCP_IGNORE_EOF": "1"})") + "," +
+                                   stdio_entry("b", R"({"FAKE_MCP_IGNORE_EOF": "1"})")));
+    ConfigWatch watch({file});
+    const auto env = process_env();
+    REQUIRE(m.reload_if_changed(watch, env));
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+
+    std::this_thread::sleep_for(5ms);
+    put(h.dir, ".mcp.json", mcp_json(stdio_entry("c")));
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(m.reload_if_changed(watch, env));
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "c: 8 tools"); }));
+    // Serial closes would hold c back for both exit windows (3 s+); it waits for neither.
+    CHECK(std::chrono::steady_clock::now() - t0 < 1400ms);
+    lol::test::run(h.io, m.shutdown());
+}
+
 TEST_CASE("mcp manager: a dead server reconnects lazily on the next call",
           "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {

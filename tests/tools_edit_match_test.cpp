@@ -4,6 +4,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -161,6 +163,15 @@ TEST_CASE("refuse_path: judged where a symlink lands too", "[tools][edit_match]"
     CHECK(must(refuse_path(t / "notes.txt")).find("resolves to") != std::string::npos);
     CHECK(must(refuse_path(t / "sums.txt")).find("go mod tidy") != std::string::npos);
     CHECK_FALSE(refuse_path(t / "plain.txt").has_value());
+}
+
+TEST_CASE("refuse_path: a dangling link to a missing lockfile is refused like the lockfile",
+          "[tools][edit_match]") {
+    const lol::test::TempDir t;
+    std::filesystem::create_symlink("package-lock.json", t / "deps.json"); // target missing
+    CHECK(must(refuse_path(t / "deps.json")).find("npm install") != std::string::npos);
+    const auto targets = write_targets(t / "deps.json");
+    CHECK(std::ranges::find(targets, t.path() / "package-lock.json") != targets.end());
 }
 
 TEST_CASE("omission_placeholder", "[tools][edit_match]") {

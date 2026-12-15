@@ -414,6 +414,29 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
     return KillOutcome::survived;
 }
 
+KillOutcome Child::signal_tree_sync(std::chrono::milliseconds grace) const noexcept {
+    if (!group_alive(pid_)) {
+        return KillOutcome::gone;
+    }
+    signal_group(pid_, SIGTERM);
+    const auto deadline = std::chrono::steady_clock::now() + grace;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(kPoll / 5);
+        if (!group_alive(pid_)) {
+            return KillOutcome::killed;
+        }
+    }
+    signal_group(pid_, SIGKILL);
+    const auto hard = std::chrono::steady_clock::now() + kAfterKill;
+    while (std::chrono::steady_clock::now() < hard) {
+        if (!group_alive(pid_)) {
+            return KillOutcome::killed;
+        }
+        std::this_thread::sleep_for(kPoll / 5);
+    }
+    return KillOutcome::survived;
+}
+
 namespace {
 
 constexpr std::size_t kErrTail = 8UZ * 1024;

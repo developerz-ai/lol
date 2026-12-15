@@ -399,6 +399,67 @@ bool wildmatch(std::string_view pattern, std::string_view path) {
 
 namespace {
 
+std::size_t saturating_mul(std::size_t a, std::size_t b, std::size_t cap) {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    return a > cap / b ? cap : std::min(a * b, cap);
+}
+
+// How many alternatives `pattern` expands to, counted on views without building any, saturating
+// at `cap`. Each comma group multiplies, its alternatives (with their own nested groups) add.
+// Nesting deeper than 32 counts as over the cap (the recursion stays shallow).
+std::size_t count_alternatives(std::string_view pattern, std::size_t cap, int nesting = 0) {
+    constexpr int kMaxNesting = 32;
+    if (nesting > kMaxNesting) {
+        return cap;
+    }
+    std::size_t total = 1;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            ++i;
+            continue;
+        }
+        if (c != '{') {
+            continue;
+        }
+        int depth = 0;
+        std::vector<std::size_t> commas;
+        std::size_t close = std::string_view::npos;
+        for (std::size_t j = i; j < pattern.size(); ++j) {
+            const char d = pattern[j];
+            if (d == '\\') {
+                ++j;
+            } else if (d == '{') {
+                ++depth;
+            } else if (d == ',' && depth == 1) {
+                commas.push_back(j);
+            } else if (d == '}' && --depth == 0) {
+                close = j;
+                break;
+            }
+        }
+        if (close == std::string_view::npos) {
+            break; // an unclosed brace is literal from here on
+        }
+        if (!commas.empty()) {
+            std::size_t sum = 0;
+            std::size_t start = i + 1;
+            commas.push_back(close);
+            for (const auto end : commas) {
+                sum = std::min(
+                    cap,
+                    sum + count_alternatives(pattern.substr(start, end - start), cap, nesting + 1));
+                start = end + 1;
+            }
+            total = saturating_mul(total, sum, cap);
+        }
+        i = close;
+    }
+    return total;
+}
+
 // Appends the alternatives of `pattern` to `out`; false once `out` would pass `limit`.
 bool expand_into(std::string_view pattern, std::vector<std::string>& out, std::size_t limit) {
     std::size_t open = std::string_view::npos;
@@ -449,7 +510,9 @@ bool expand_into(std::string_view pattern, std::vector<std::string>& out, std::s
 
 std::expected<std::vector<std::string>, std::string> expand_braces(std::string_view pattern) {
     std::vector<std::string> out;
-    if (!expand_into(pattern, out, kMaxBraceAlternatives)) {
+    // Counted first: thousands of groups must be refused before any copy of the pattern is made.
+    if (count_alternatives(pattern, kMaxBraceAlternatives + 1) > kMaxBraceAlternatives ||
+        !expand_into(pattern, out, kMaxBraceAlternatives)) {
         return std::unexpected(std::format(
             "pattern `{}` expands to more than {} brace alternatives; split it or use a broader "
             "glob",

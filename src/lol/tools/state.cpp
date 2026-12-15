@@ -65,7 +65,7 @@ std::expected<void, std::string> FileState::check_fresh(const std::filesystem::p
     if (it == entries_.end()) {
         return std::unexpected(std::format("{}: read it first", path.string()));
     }
-    auto now = read_file(path);
+    auto now = read_file(path, kMaxReadBytes);
     if (!now) {
         return std::unexpected(now.error());
     }
