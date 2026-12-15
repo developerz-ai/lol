@@ -114,10 +114,14 @@ TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge
         log.record({"main", std::format("cmd{}", i), i % 2});
     }
     TempDir dir;
-    auto ev = run_async([&](auto) -> asio::awaitable<Evidence> {
-        EvidenceCollector c(shell, dir.path(), "");
-        co_return co_await c.collect("final", log, "goal");
-    });
+    auto ev = run_co(
+        [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d.path(), "");
+            co_return co_await c.collect("final", l, "goal");
+        },
+        shell,
+        dir,
+        log);
     CHECK(ev.diff_stat == "unavailable: spawn failed: no git");
     CHECK(ev.pr_states == "unavailable: exit 1: gh: not logged in");
     REQUIRE(ev.commands.size() == 40);
@@ -134,10 +138,14 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
     shell.on("git status --porcelain", 0, " M a.cpp\n?? new.cpp\n");
     shell.on("command -v gh", 0, "[{\"number\":3,\"state\":\"OPEN\"}]");
     CommandLog log;
-    auto ev = run_async([&](auto) -> asio::awaitable<Evidence> {
-        EvidenceCollector c(shell, dir.path(), "abc");
-        co_return co_await c.collect("done", log, "/feature docs/plans/2026/12/14/101-x/ please");
-    });
+    auto ev = run_co(
+        [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d.path(), "abc");
+            co_return co_await c.collect("done", l, "/feature docs/plans/2026/12/14/101-x/ please");
+        },
+        shell,
+        dir,
+        log);
     CHECK(ev.diff_stat == "a.cpp | 2 +-\n 1 file changed\nnew file new.cpp");
     CHECK(ev.pr_states == "[{\"number\":3,\"state\":\"OPEN\"}]");
     CHECK(ev.status_yml == "percent: 40\n");
@@ -337,17 +345,19 @@ TEST_CASE("run: a judge that fails twice stops the run with the reason", "[agent
 TEST_CASE("run: done_when rejects a malformed list", "[agent][judge]") {
     Goal goal("g");
     auto tool = done_when_tool(goal);
-    auto out = run_async([&](auto) -> asio::awaitable<std::vector<CallOutcome>> {
-        std::vector<CallOutcome> v;
-        v.push_back(
-            co_await tool.run(call("1", "done_when", {{"items", 3}}), CallContext{"main", {}}));
-        v.push_back(co_await tool.run(call("2", "done_when", {{"items", boost::json::array{1}}}),
-                                      CallContext{"main", {}}));
-        v.push_back(
-            co_await tool.run(call("3", "done_when", {{"items", boost::json::array{"a", "b"}}}),
-                              CallContext{"main", {}}));
-        co_return v;
-    });
+    auto out = run_co(
+        [](LocalTool& t) -> asio::awaitable<std::vector<CallOutcome>> {
+            std::vector<CallOutcome> v;
+            v.push_back(
+                co_await t.run(call("1", "done_when", {{"items", 3}}), CallContext{"main", {}}));
+            v.push_back(co_await t.run(call("2", "done_when", {{"items", boost::json::array{1}}}),
+                                       CallContext{"main", {}}));
+            v.push_back(
+                co_await t.run(call("3", "done_when", {{"items", boost::json::array{"a", "b"}}}),
+                               CallContext{"main", {}}));
+            co_return v;
+        },
+        tool);
     CHECK(out[0].result.is_error);
     CHECK(out[1].result.is_error);
     CHECK(out[2].result.content == "recorded 2 items");

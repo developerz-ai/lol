@@ -155,24 +155,21 @@ LocalTool Hive::send_tool(std::string sender) {
     };
     t.parallel_safe = true;
     // Weak: members' tool sets hold this tool and the hive holds the members.
-    t.run = [weak = weak_from_this(), sender = std::move(sender)](
-                const provider::ToolCall& call,
-                const CallContext& /*ctx*/) -> asio::awaitable<CallOutcome> {
+    t.run = [weak = weak_from_this(), sender = std::move(sender)](const provider::ToolCall& call,
+                                                                  const CallContext& /*ctx*/) {
         auto self = weak.lock();
         if (!self) {
-            co_return error(call, "send: the session's agents have shut down");
+            return ready(error(call, "send: the session's agents have shut down"));
         }
         auto to = arg_string(call.args, "to");
         auto text = arg_string(call.args, "text");
         if (to.empty()) {
-            co_return error(
-                call, "send needs {\"to\": \"main\" | \"<agent>\" | \"all\", \"text\": \"…\"}");
+            return ready(error(
+                call, "send needs {\"to\": \"main\" | \"<agent>\" | \"all\", \"text\": \"…\"}"));
         }
         auto sent = self->deps_.post.send(sender, to, text);
-        if (!sent) {
-            co_return error(call, sent.error());
-        }
-        co_return CallOutcome{provider::ToolResult{call.id, *sent}};
+        return ready(sent ? CallOutcome{provider::ToolResult{call.id, *sent}}
+                          : error(call, sent.error()));
     };
     return t;
 }
@@ -187,15 +184,34 @@ LocalTool Hive::task_tool() {
         "those paths. Many task calls in one step run in parallel, up to the width cap.";
     t.def.schema = task_schema();
     t.parallel_safe = true; // agents own disjoint files, so siblings may run side by side
-    t.run = [weak = weak_from_this()](const provider::ToolCall& call,
-                                      const CallContext& ctx) -> asio::awaitable<CallOutcome> {
+    t.run = [weak = weak_from_this()](const provider::ToolCall& call, const CallContext& ctx) {
         auto self = weak.lock();
         if (!self) {
-            co_return error(call, "task: the session's agents have shut down");
+            return ready(error(call, "task: the session's agents have shut down"));
         }
-        co_return co_await self->task(call, ctx);
+        return task_holding(std::move(self), call, ctx);
     };
     return t;
+}
+
+asio::awaitable<CallOutcome> Hive::task_holding(std::shared_ptr<Hive> self,
+                                                const provider::ToolCall& call,
+                                                const CallContext& ctx) {
+    co_return co_await self->task(call, ctx);
+}
+
+asio::awaitable<void> Hive::run_background(std::shared_ptr<Hive> self,
+                                           std::shared_ptr<Member> member,
+                                           std::string brief,
+                                           std::string parent) {
+    auto report = co_await self->run_member(member, std::move(brief));
+    auto sent = self->deps_.post.send(member->name, parent, "finished:\n" + report);
+    if (!sent) {
+        // The parent left (its run ended): the report still reaches the session log.
+        self->deps_.observer.on_mail(member->name, parent, "undelivered: " + report);
+    }
+    co_await self->done_.async_send(boost::system::error_code{},
+                                    asio::as_tuple(asio::use_awaitable));
 }
 
 std::string Hive::unique_name(std::string_view role, const std::vector<std::string>& files) {
@@ -511,20 +527,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         member->busy = true; // no follow-up may slip in before the background run starts
     }
     auto parent = std::string(ctx.agent);
-    asio::co_spawn(
-        member->agent->strand(),
-        [self = shared_from_this(), member, brief = std::move(brief), parent]() mutable
-            -> asio::awaitable<void> {
-            auto report = co_await self->run_member(member, std::move(brief));
-            auto sent = self->deps_.post.send(member->name, parent, "finished:\n" + report);
-            if (!sent) {
-                // The parent left (its run ended): the report still reaches the session log.
-                self->deps_.observer.on_mail(member->name, parent, "undelivered: " + report);
-            }
-            co_await self->done_.async_send(boost::system::error_code{},
-                                            asio::as_tuple(asio::use_awaitable));
-        },
-        asio::detached);
+    asio::co_spawn(member->agent->strand(),
+                   run_background(shared_from_this(), member, std::move(brief), parent),
+                   asio::detached);
     co_return CallOutcome{provider::ToolResult{
         call.id,
         std::format("started agent {} in the background; its report arrives as mail. Follow up "

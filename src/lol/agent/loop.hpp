@@ -55,7 +55,7 @@ struct Services {
     const Pins* pins = nullptr;        // goal + gaps, re-injected after a compaction
 };
 
-inline constexpr std::size_t kStepOutputBudget = 60 * 1024;
+inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
 inline constexpr int kLoopNote = 3;   // the 3rd identical call gets a reminder
 inline constexpr int kLoopRefuse = 8; // the 8th is refused
 inline constexpr int kMalformedSwitch = 3;

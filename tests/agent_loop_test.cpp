@@ -340,7 +340,7 @@ TEST_CASE("loop: an edit in between means repeats are not a loop", "[agent][loop
 
 TEST_CASE("loop: past 60 KB in one step, later results spill to a file", "[agent][loop]") {
     Rig rig;
-    const std::string big(40 * 1024, 'x');
+    const std::string big(std::size_t{40} * 1024, 'x');
     rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
     rig.provider.push(
         calls({call("r1", "read", {{"path", "a"}}), call("r2", "read", {{"path", "b"}})}));
@@ -472,12 +472,14 @@ TEST_CASE("toolset: denied tools are hidden and refused, local tools win", "[age
     auto names = set.defs();
     CHECK(names.size() == 2);
     CHECK(set.parallel_safe("send"));
-    auto out = run_async([&](auto) -> asio::awaitable<std::vector<CallOutcome>> {
-        std::vector<CallOutcome> v;
-        v.push_back(co_await set.call(call("1", "edit", {}), CallContext{"explore", {}}));
-        v.push_back(co_await set.call(call("2", "send", {}), CallContext{"explore", {}}));
-        co_return v;
-    });
+    auto out = run_co(
+        [](ToolSet& s) -> asio::awaitable<std::vector<CallOutcome>> {
+            std::vector<CallOutcome> v;
+            v.push_back(co_await s.call(call("1", "edit", {}), CallContext{"explore", {}}));
+            v.push_back(co_await s.call(call("2", "send", {}), CallContext{"explore", {}}));
+            co_return v;
+        },
+        set);
     CHECK(out[0].result.is_error);
     CHECK(out[0].result.content.starts_with(
         "tool edit is not available to this agent; available: read, send"));

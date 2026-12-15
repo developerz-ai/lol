@@ -257,7 +257,7 @@ TEST_CASE("imports: mixed repo loads every ecosystem, repeated paragraphs once",
 TEST_CASE("imports: over the 32 KB budget, root and nearest stay whole, others listed",
           "[agent][imports]") {
     Repo r;
-    std::string big(13 * 1024, 'r');
+    std::string big(std::size_t{13} * 1024, 'r');
     r.dir.write("AGENTS.md", "root " + big);
     r.dir.write("a/AGENTS.md", "middle " + big);
     r.dir.write("a/b/AGENTS.md", "nearest " + big);

@@ -123,9 +123,7 @@ std::uint64_t call_fingerprint(const provider::ToolCall& call, std::pmr::memory_
 }
 
 Agent::Agent(asio::any_io_executor executor, AgentSpec spec, Services services)
-    : strand_(asio::make_strand(std::move(executor)))
-    , spec_(std::move(spec))
-    , services_(std::move(services)) {
+    : strand_(asio::make_strand(executor)), spec_(std::move(spec)), services_(std::move(services)) {
 }
 
 std::string_view Agent::model() const {

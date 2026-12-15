@@ -39,6 +39,33 @@ Pins Goal::pins() const {
     return pins_;
 }
 
+namespace {
+
+CallOutcome record_done_when(Goal& goal, const provider::ToolCall& call) {
+    const auto* items = call.args.if_contains("items");
+    if (items == nullptr || !items->is_array() || items->get_array().empty()) {
+        return CallOutcome{
+            provider::ToolResult{call.id,
+                                 "done_when needs {\"items\": [\"<checkable item>\", "
+                                 "...]} with at least one item",
+                                 true},
+            true};
+    }
+    std::vector<std::string> list;
+    for (const auto& item : items->get_array()) {
+        if (!item.is_string()) {
+            return CallOutcome{
+                provider::ToolResult{call.id, "done_when items must be strings", true}, true};
+        }
+        list.emplace_back(item.get_string());
+    }
+    auto n = list.size();
+    goal.set_done_when(std::move(list));
+    return CallOutcome{provider::ToolResult{call.id, std::format("recorded {} items", n)}};
+}
+
+} // namespace
+
 LocalTool done_when_tool(Goal& goal) {
     LocalTool tool;
     tool.def.name = "done_when";
@@ -47,28 +74,8 @@ LocalTool done_when_tool(Goal& goal) {
         "test, a URL or a PR state. Call it first; call again to refine. The judge holds you to "
         "this list after every turn.";
     tool.def.schema = items_schema("one checkable item each");
-    tool.run = [&goal](const provider::ToolCall& call,
-                       const CallContext& /*ctx*/) -> boost::asio::awaitable<CallOutcome> {
-        const auto* items = call.args.if_contains("items");
-        if (items == nullptr || !items->is_array() || items->get_array().empty()) {
-            co_return CallOutcome{
-                provider::ToolResult{call.id,
-                                     "done_when needs {\"items\": [\"<checkable item>\", ...]} "
-                                     "with at least one item",
-                                     true},
-                true};
-        }
-        std::vector<std::string> list;
-        for (const auto& item : items->get_array()) {
-            if (!item.is_string()) {
-                co_return CallOutcome{
-                    provider::ToolResult{call.id, "done_when items must be strings", true}, true};
-            }
-            list.emplace_back(item.get_string());
-        }
-        auto n = list.size();
-        goal.set_done_when(std::move(list));
-        co_return CallOutcome{provider::ToolResult{call.id, std::format("recorded {} items", n)}};
+    tool.run = [&goal](const provider::ToolCall& call, const CallContext& /*ctx*/) {
+        return ready(record_done_when(goal, call));
     };
     return tool;
 }

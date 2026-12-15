@@ -29,6 +29,7 @@
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <map>
@@ -36,6 +37,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -452,17 +454,11 @@ public:
     }
 
     std::string read(const fs::path& rel) const {
-        std::unique_ptr<std::FILE, int (*)(std::FILE*)> f(std::fopen((path_ / rel).c_str(), "rb"),
-                                                          std::fclose);
-        std::string out;
-        if (!f) {
-            return out;
-        }
-        std::array<char, 4096> buf{};
-        while (auto n = std::fread(buf.data(), 1, buf.size(), f.get())) {
-            out.append(buf.data(), n);
-        }
-        return out;
+        std::ifstream in(path_ / rel, std::ios::binary);
+        REQUIRE(in);
+        std::ostringstream out;
+        out << in.rdbuf();
+        return std::move(out).str();
     }
 
 private:
@@ -486,6 +482,13 @@ auto run_async(Make make, int threads = 1) {
         t.join();
     }
     return fut.get();
+}
+
+// Runs a capture-free coroutine `fn(args...)`: a capturing coroutine lambda would keep its state
+// in a closure the coroutine frame does not own. The args are the caller's and outlive the run.
+template <typename Fn, typename... Args>
+auto run_co(Fn fn, Args&... args) {
+    return run_async([&](const auto&) { return fn(args...); });
 }
 
 } // namespace lol::agent::test

@@ -25,8 +25,8 @@ struct Roots {
 // Walks up from `cwd` to the nearest dir holding `.git` (a dir, or a file for worktrees).
 [[nodiscard]] Roots find_roots(const std::filesystem::path& cwd, const std::filesystem::path& home);
 
-inline constexpr std::size_t kInstructionBudget = 32 * 1024;
-inline constexpr std::size_t kMaxInlineFile = 512 * 1024;
+inline constexpr std::size_t kInstructionBudget = std::size_t{32} * 1024;
+inline constexpr std::size_t kMaxInlineFile = std::size_t{512} * 1024;
 
 struct Instruction {
     std::string path; // absolute; shown to the model so it can say which rule it followed

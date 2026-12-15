@@ -21,9 +21,15 @@ imports::CommandDef md(std::string name, std::string body) {
 
 std::expected<std::string, std::string>
 expand(const imports::CommandDef& d, std::string_view args, Shell& sh, const fs::path& root) {
-    return run_async([&](auto) -> asio::awaitable<std::expected<std::string, std::string>> {
-        co_return co_await expand_command(d, args, sh, root);
-    });
+    return run_co(
+        [](const imports::CommandDef& def, std::string_view a, Shell& shell, const fs::path& r)
+            -> asio::awaitable<std::expected<std::string, std::string>> {
+            co_return co_await expand_command(def, a, shell, r);
+        },
+        d,
+        args,
+        sh,
+        root);
 }
 
 constexpr std::array kEntries{
@@ -35,9 +41,19 @@ constexpr std::array kEntries{
 std::expected<Prepared, std::string>
 prep(const Invocation& inv, const imports::CommandCatalog& cat, Shell& sh, const fs::path& root) {
     lol::prompt::Library lib(kEntries);
-    return run_async([&](auto) -> asio::awaitable<std::expected<Prepared, std::string>> {
-        co_return co_await prepare(inv, lib, cat, sh, root, "tmp/lol");
-    });
+    return run_co(
+        [](const Invocation& i,
+           const lol::prompt::Library& l,
+           const imports::CommandCatalog& c,
+           Shell& shell,
+           const fs::path& r) -> asio::awaitable<std::expected<Prepared, std::string>> {
+            co_return co_await prepare(i, l, c, shell, r, "tmp/lol");
+        },
+        inv,
+        lib,
+        cat,
+        sh,
+        root);
 }
 
 } // namespace

@@ -121,10 +121,12 @@ TEST_CASE("staff: the set_models tool answers errors as tool errors", "[agent][s
     Board b;
     auto tool = b.board.tool();
     CHECK(tool.def.name == "set_models");
-    auto out = run_async([&](auto) -> asio::awaitable<CallOutcome> {
-        co_return co_await tool.run(call("1", "set_models", {{"only", "nope"}}),
-                                    CallContext{"main", {}});
-    });
+    auto out = run_co(
+        [](LocalTool& t) -> asio::awaitable<CallOutcome> {
+            co_return co_await t.run(call("1", "set_models", {{"only", "nope"}}),
+                                     CallContext{"main", {}});
+        },
+        tool);
     CHECK(out.result.is_error);
     CHECK(b.resolver.mentions_model("using glm for workers"));
 }

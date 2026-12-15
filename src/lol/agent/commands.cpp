@@ -155,21 +155,30 @@ Invocation parse_input(std::string_view line, const imports::CommandCatalog& cat
     return Invocation{K::unknown, name, args};
 }
 
+namespace {
+
+// A command file's `!cmd`: its trimmed output, plus the exit code when it failed.
+boost::asio::awaitable<std::expected<std::string, std::string>>
+shell_span(std::string command_name, Shell& shell, fs::path root, std::string cmd) {
+    auto r = co_await shell.run(cmd, root);
+    if (!r) {
+        co_return std::unexpected(
+            std::format("{}: `{}` could not run: {}", command_name, cmd, r.error()));
+    }
+    auto out = std::string(trim(r->output));
+    if (r->exit_code != 0) {
+        out += std::format("\n(exit {})", r->exit_code);
+    }
+    co_return out;
+}
+
+} // namespace
+
 boost::asio::awaitable<std::expected<std::string, std::string>>
 expand_command(const imports::CommandDef& def, std::string_view args, Shell& shell, fs::path root) {
     std::string text = def.body;
-    auto run = [&](std::string_view cmd)
-        -> boost::asio::awaitable<std::expected<std::string, std::string>> {
-        auto r = co_await shell.run(std::string(cmd), root);
-        if (!r) {
-            co_return std::unexpected(
-                std::format("{}: `{}` could not run: {}", def.name, cmd, r.error()));
-        }
-        auto out = std::string(trim(r->output));
-        if (r->exit_code != 0) {
-            out += std::format("\n(exit {})", r->exit_code);
-        }
-        co_return out;
+    auto run = [&](std::string_view cmd) {
+        return shell_span(def.name, shell, root, std::string(cmd));
     };
 
     if (def.syntax == imports::CommandDef::Syntax::gemini_toml) {
@@ -182,14 +191,9 @@ expand_command(const imports::CommandDef& def, std::string_view args, Shell& she
         if (!shelled) {
             co_return shelled;
         }
-        co_return co_await replace_spans(
-            std::move(*shelled),
-            "@{",
-            '}',
-            [&](std::string_view rel)
-                -> boost::asio::awaitable<std::expected<std::string, std::string>> {
-                co_return file_block(root, trim(rel));
-            });
+        co_return co_await replace_spans(std::move(*shelled), "@{", '}', [&](std::string_view rel) {
+            return ready(file_block(root, trim(rel)));
+        });
     }
 
     // Markdown (Claude Code, opencode, Codex, Cursor, lol).

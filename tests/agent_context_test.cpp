@@ -90,11 +90,18 @@ TEST_CASE("environment: git summary from the shell, or why there is none", "[age
     git.on("git status --porcelain", 0, " M a.cpp\n?? b.cpp\n?? c.cpp\n");
     FakeShell none;
     none.on("git", 128, "fatal: not a git repository");
-    auto envs = run_async([&](auto) -> asio::awaitable<std::pair<Environment, Environment>> {
-        auto a = co_await probe_environment(git, d.path(), "m", "m");
-        auto b = co_await probe_environment(none, d.path(), "m", "m");
-        co_return std::pair{a, b};
-    });
+    const fs::path root = d.path();
+    auto envs = run_co(
+        [](FakeShell& with_git,
+           FakeShell& without,
+           const fs::path& r) -> asio::awaitable<std::pair<Environment, Environment>> {
+            auto a = co_await probe_environment(with_git, r, "m", "m");
+            auto b = co_await probe_environment(without, r, "m", "m");
+            co_return std::pair{a, b};
+        },
+        git,
+        none,
+        root);
     CHECK(envs.first.git == "branch feat/x, 1 changed, 2 untracked");
     CHECK(envs.second.git == "not a git repository");
     CHECK(envs.first.date.size() == 10);

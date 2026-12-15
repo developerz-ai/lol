@@ -372,6 +372,29 @@ TEST_CASE("task: a follow-up keeps the agent's context; a busy agent says so",
     CHECK(first.find("FILES=lib/**") != std::string::npos);
 }
 
+namespace {
+
+// Starts a background explorer and collects main's mail until its report is in (bounded): the
+// hive's shutdown cancels whatever still runs.
+asio::awaitable<std::pair<std::string, std::vector<Mail>>>
+start_and_collect(std::shared_ptr<Hive> hive, std::shared_ptr<Mailbox> main_box) {
+    auto out = (co_await task(
+                    hive, {{"role", "explore"}, {"prompt", "explore auth"}, {"background", true}}))
+                   .result.content;
+    std::vector<Mail> got;
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 1000 && got.size() < 2; ++i) {
+        for (auto& m : main_box->drain()) {
+            got.push_back(std::move(m));
+        }
+        timer.expires_after(10ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    co_return std::pair{std::move(out), std::move(got)};
+}
+
+} // namespace
+
 TEST_CASE("task: background agents report by mail; agents mail each other",
           "[agent][subagents][concurrency]") {
     Hive_ h;
@@ -383,26 +406,9 @@ TEST_CASE("task: background agents report by mail; agents mail each other",
         }
         return say("auth mapped");
     });
-    // Shutdown cancels what still runs, so the body waits for the report (bounded) first.
-    auto [started, mail] = with_hive(
-        h,
-        [main_box](std::shared_ptr<Hive> hive)
-            -> asio::awaitable<std::pair<std::string, std::vector<Mail>>> {
-            auto out =
-                (co_await task(
-                     hive, {{"role", "explore"}, {"prompt", "explore auth"}, {"background", true}}))
-                    .result.content;
-            std::vector<Mail> got;
-            asio::steady_timer timer(co_await asio::this_coro::executor);
-            for (int i = 0; i < 1000 && got.size() < 2; ++i) {
-                for (auto& m : main_box->drain()) {
-                    got.push_back(std::move(m));
-                }
-                timer.expires_after(10ms);
-                co_await timer.async_wait(asio::use_awaitable);
-            }
-            co_return std::pair{std::move(out), std::move(got)};
-        });
+    auto [started, mail] = with_hive(h, [main_box](std::shared_ptr<Hive> hive) {
+        return start_and_collect(std::move(hive), main_box);
+    });
     CHECK(started.starts_with("started agent explore:1 in the background"));
     REQUIRE(mail.size() == 2);
     CHECK(mail[0].from == "explore:1");

@@ -2,12 +2,12 @@
 
 #include <unistd.h>
 
-#include <array>
 #include <cerrno>
 #include <cstdio>
-#include <cstring>
 #include <format>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <system_error>
 
 namespace lol::agent {
@@ -21,25 +21,25 @@ struct FileCloser {
 using File = std::unique_ptr<std::FILE, FileCloser>;
 
 std::string os_error(std::string_view what, const std::filesystem::path& path) {
-    return std::format("{} {}: {}", what, path.string(), std::strerror(errno));
+    return std::format("{} {}: {}",
+                       what,
+                       path.string(),
+                       std::error_code(errno, std::generic_category()).message());
 }
 
 } // namespace
 
 std::expected<std::string, std::string> read_text(const std::filesystem::path& path) {
-    File f{std::fopen(path.c_str(), "rb")};
-    if (!f) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
         return std::unexpected(os_error("cannot open", path));
     }
-    std::string out;
-    std::array<char, 16384> buf{};
-    while (auto n = std::fread(buf.data(), 1, buf.size(), f.get())) {
-        out.append(buf.data(), n);
-    }
-    if (std::ferror(f.get()) != 0) {
+    std::ostringstream out;
+    out << in.rdbuf(); // an empty file sets failbit on `out` only; `in` stays good
+    if (in.bad()) {
         return std::unexpected(os_error("cannot read", path));
     }
-    return out;
+    return std::move(out).str();
 }
 
 std::expected<void, std::string> write_text(const std::filesystem::path& path,

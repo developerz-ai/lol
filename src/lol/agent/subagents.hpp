@@ -83,6 +83,14 @@ private:
 
     boost::asio::awaitable<CallOutcome> task(const provider::ToolCall& call,
                                              const CallContext& ctx);
+    // `self` keeps the hive alive for the whole call: the tools only hold it weakly.
+    static boost::asio::awaitable<CallOutcome> task_holding(std::shared_ptr<Hive> self,
+                                                            const provider::ToolCall& call,
+                                                            const CallContext& ctx);
+    static boost::asio::awaitable<void> run_background(std::shared_ptr<Hive> self,
+                                                       std::shared_ptr<Member> member,
+                                                       std::string brief,
+                                                       std::string parent);
     boost::asio::awaitable<std::expected<std::shared_ptr<Member>, std::string>>
     spawn(const boost::json::object& args);
     boost::asio::awaitable<std::string> run_member(std::shared_ptr<Member> member,

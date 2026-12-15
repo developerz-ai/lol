@@ -26,6 +26,14 @@ public:
     stream(const provider::Request& request, provider::EventSink& sink) = 0;
 };
 
+// An already-computed value as an awaitable: a synchronous body behind a coroutine interface,
+// without a capturing coroutine lambda (whose state would live in a closure the frame does not
+// own).
+template <typename T>
+boost::asio::awaitable<T> ready(T value) {
+    co_return value;
+}
+
 struct CallContext {
     std::string_view agent; // the calling agent's name: "main", "worker:src/net"
     std::filesystem::path cwd;

@@ -92,10 +92,14 @@ TEST_CASE("summary: a failing compact call is an error, history untouched", "[ag
     p.push(FakeProvider::Reply(std::unexpected(fake_error(429, "slow down"))));
     auto h = rounds(3, "z");
     auto before = h.size();
-    auto r = run_async([&](auto) -> asio::awaitable<std::expected<void, std::string>> {
-        Compactor c(p, "cheap", "SUMMARISE");
-        co_return co_await c.summarise(h, "sys", Pins{});
-    });
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+            Compactor c(model, "cheap", "SUMMARISE");
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
     REQUIRE_FALSE(r);
     CHECK(r.error() == "compaction failed: 429 http — slow down");
     CHECK(h.size() == before);
@@ -108,10 +112,16 @@ TEST_CASE("summary: compact prompt last, summary + pins + verbatim tail", "[agen
     h.push_back(user_message("the latest instruction"));
     h.push_back(say("on it"));
     Pins pins{"ship the parser", {"ctest passes"}, {"fix the overflow"}};
-    auto r = run_async([&](auto) -> asio::awaitable<std::expected<void, std::string>> {
-        Compactor c(p, "cheap", "SUMMARISE");
-        co_return co_await c.summarise(h, "sys", pins);
-    });
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history,
+           const Pins& pn) -> asio::awaitable<std::expected<void, std::string>> {
+            Compactor c(model, "cheap", "SUMMARISE");
+            co_return co_await c.summarise(history, "sys", pn);
+        },
+        p,
+        h,
+        pins);
     REQUIRE(r);
     auto req = p.requests().at(0);
     CHECK(req.model == "cheap");

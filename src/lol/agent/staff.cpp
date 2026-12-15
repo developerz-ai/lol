@@ -233,13 +233,10 @@ LocalTool StaffBoard::tool() {
         "command (default) ends with this command; session until exit; persist only when the "
         "user says \"from now on\" or \"always\".";
     t.def.schema = set_models_schema();
-    t.run = [this](const provider::ToolCall& call,
-                   const CallContext& /*ctx*/) -> boost::asio::awaitable<CallOutcome> {
+    t.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         auto r = apply(call.args);
-        if (!r) {
-            co_return CallOutcome{provider::ToolResult{call.id, r.error(), true}};
-        }
-        co_return CallOutcome{provider::ToolResult{call.id, *r}};
+        return ready(r ? CallOutcome{provider::ToolResult{call.id, *r}}
+                       : CallOutcome{provider::ToolResult{call.id, r.error(), true}});
     };
     return t;
 }
