@@ -3,12 +3,14 @@
 # ...) over lol's own sources, one clang-tidy per file in parallel, with a configured preset's
 # compile database.
 #
-# Usage: bin/tidy [--preset <name>] [--all] [file...]
+# Usage: bin/tidy [--preset <name>] [--all] [file...] | bin/tidy --self-test
 #   file...        exactly these files
 #   --all          every src/ and tests/ .cpp (the default on main)
 #   (neither)      the .cpp files changed against the base: the PR's base in CI, the merge base
 #                  with origin/main locally; a changed header widens the run to --all
 #   --preset       compile database to use (default: debug); configure it first
+#   --self-test    prove the third-party filter below keeps our own errors (also run before
+#                  every check): a null dereference planted in a src/ file must stay red
 # Env:   LOL_TIDY=all|changed overrides the scope · LOL_JOBS parallel jobs (default 4)
 #
 # Exit codes: 0 clean · 75 no clang-tidy or compile database · other: findings
@@ -17,6 +19,7 @@ cd "$(dirname "$0")/.."
 source bin/lib.sh
 
 preset=debug
+self_test_only=0
 scope=${LOL_TIDY:-}
 files=()
 explicit=0
@@ -24,12 +27,77 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --preset) preset=${2:?--preset needs a name}; shift 2 ;;
         --all) scope=all; shift ;;
+        --self-test) self_test_only=1; shift ;;
         -*) echo "bin/tidy: unknown option $1" >&2; exit 2 ;;
         *) files+=("$(realpath -m --relative-to=. -- "$1")"); explicit=1; shift ;;
     esac
 done
 
 need clang-tidy git
+
+# Two verified analyzer false positives inside third-party headers are still reported when their
+# path passes through our code (such a note overrides HeaderFilterRegex), and the header can be
+# neither fixed nor NOLINTed from here, so exactly these are dropped with their notes:
+#   boost/asio/   core.CallAndMessage, core.NullDereference: the analyzer does not model C++20
+#                 coroutine promises, so every co_await sees an "uninitialized" frame pointer
+#   catch2/       optin.core.EnumCastOutOfRange: REQUIRE_FALSE ORs ResultDisposition flags
+# Any other finding, in any file, stays.
+# filter <log>: prints the log without those findings; the last line is "<errors> <dropped>".
+filter() {
+    awk -v src="$root/src/" -v tests="$root/tests/" '
+        /^\/[^:]+:[0-9]+:[0-9]+: (warning|error): / {
+            path = substr($0, 1, index($0, ":") - 1)
+            ours = index(path, src) == 1 || index(path, tests) == 1
+            asio = index(path, "/include/boost/asio/") > 0 &&
+                $0 ~ /\[clang-analyzer-core\.(CallAndMessage|NullDereference)[],]/
+            catch2 = index(path, "/include/catch2/") > 0 &&
+                $0 ~ /\[clang-analyzer-optin\.core\.EnumCastOutOfRange[],]/
+            drop = !ours && (asio || catch2)
+            if (drop) dropped++
+            else if ($0 ~ /: error: /) errors++
+        }
+        /^[0-9]+ (warnings?|errors?)( and [0-9]+ errors?)? generated|^Suppressed |^Use -header-filter/ {
+            drop = 0
+        }
+        /^Error while processing / { errors++ }
+        !drop { print }
+        END { print errors + 0, dropped + 0 }
+    ' "$1"
+}
+
+# self_test: the filter keeps our own errors and drops only the listed third-party ones. A null
+# dereference planted in a src/ file must stay an error; an Asio finding in a vendor header alone
+# must be dropped.
+self_test() {
+    local tmp rc=0 errors dropped ok=1
+    tmp=$(mktemp -d)
+    mkdir -p "$tmp/src"
+    printf 'int read_it(int* p) { return *p; }\nint planted() { return read_it(nullptr); }\n' \
+        >"$tmp/src/canary.cpp"
+    clang-tidy --checks='-*,clang-analyzer-core.NullDereference' --warnings-as-errors='clang-analyzer-*' \
+        "$tmp/src/canary.cpp" -- -std=c++23 >"$tmp/planted.log" 2>&1 || rc=$?
+    read -r errors dropped <<<"$(root=$tmp filter "$tmp/planted.log" | tail -n 1)"
+    if [[ $rc -ne 1 || $errors -eq 0 ]]; then
+        echo "bin/tidy self-test: a null dereference planted in src/ was not kept as an error" >&2
+        ok=0
+    fi
+    printf '%s/build/vcpkg_installed/x64-linux/include/boost/asio/impl/awaitable.hpp:179:9: error: Called C++ object pointer is uninitialized [clang-analyzer-core.CallAndMessage,-warnings-as-errors]\n' \
+        "$tmp" >"$tmp/vendor.log"
+    read -r errors dropped <<<"$(root=$tmp filter "$tmp/vendor.log" | tail -n 1)"
+    if [[ $errors -ne 0 || $dropped -ne 1 ]]; then
+        echo "bin/tidy self-test: an Asio analyzer finding in a vendor header was not dropped" >&2
+        ok=0
+    fi
+    rm -rf "$tmp"
+    [[ $ok -eq 1 ]] && echo "bin/tidy self-test: a planted src/ error stays red, the vendor finding is dropped" >&2
+    [[ $ok -eq 1 ]]
+}
+
+if [[ $self_test_only -eq 1 ]]; then
+    self_test
+    exit
+fi
+
 db=build/$preset
 [[ -f $db/compile_commands.json ]] || { echo "bin/tidy: no $db/compile_commands.json: cmake --preset $preset" >&2; exit 75; }
 
@@ -88,6 +156,7 @@ done
 [[ ${#targets[@]} -gt 0 ]] || { echo "bin/tidy: nothing in scope is built by the $preset preset" >&2; exit 0; }
 echo "bin/tidy: ${#targets[@]} file(s), $preset database" >&2
 
+self_test
 # One clang-tidy per file, so each file's exit status is judged against its own output.
 # GCC-only warning flags in a GCC database are unknown to clang: not a finding.
 out=$(mktemp -d)
@@ -96,36 +165,6 @@ for i in "${!targets[@]}"; do printf '%s\0%s\0' "$i" "${targets[$i]}"; done |
     xargs -0 -n 2 -P "${LOL_JOBS:-4}" sh -c \
         'clang-tidy -p "$0" --quiet --extra-arg=-Wno-unknown-warning-option "$3" >"$1/$2.log" 2>&1
          echo $? >"$1/$2.status"' "$db" "$out"
-
-# Two verified analyzer false positives inside third-party headers are still reported when their
-# path passes through our code (such a note overrides HeaderFilterRegex), and the header can be
-# neither fixed nor NOLINTed from here, so exactly these are dropped with their notes:
-#   boost/asio/   core.CallAndMessage, core.NullDereference: the analyzer does not model C++20
-#                 coroutine promises, so every co_await sees an "uninitialized" frame pointer
-#   catch2/       optin.core.EnumCastOutOfRange: REQUIRE_FALSE ORs ResultDisposition flags
-# Any other finding, in any file, stays.
-# filter <log>: prints the log without those findings; the last line is "<errors> <dropped>".
-filter() {
-    awk -v src="$root/src/" -v tests="$root/tests/" '
-        /^\/[^:]+:[0-9]+:[0-9]+: (warning|error): / {
-            path = substr($0, 1, index($0, ":") - 1)
-            ours = index(path, src) == 1 || index(path, tests) == 1
-            asio = index(path, "/include/boost/asio/") > 0 &&
-                $0 ~ /\[clang-analyzer-core\.(CallAndMessage|NullDereference)[],]/
-            catch2 = index(path, "/include/catch2/") > 0 &&
-                $0 ~ /\[clang-analyzer-optin\.core\.EnumCastOutOfRange[],]/
-            drop = !ours && (asio || catch2)
-            if (drop) dropped++
-            else if ($0 ~ /: error: /) errors++
-        }
-        /^[0-9]+ (warnings?|errors?)( and [0-9]+ errors?)? generated|^Suppressed |^Use -header-filter/ {
-            drop = 0
-        }
-        /^Error while processing / { errors++ }
-        !drop { print }
-        END { print errors + 0, dropped + 0 }
-    ' "$1"
-}
 
 status=0
 dropped_total=0
