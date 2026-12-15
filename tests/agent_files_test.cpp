@@ -174,3 +174,21 @@ TEST_CASE("write_text: a replaced private file stays private under a loose umask
     CHECK((st.st_mode & 07777) == 0600);
     CHECK(names_in(d.path()) == std::vector<std::string>{"secret.txt"});
 }
+
+TEST_CASE("entry_fingerprint: a pipe is told by its type, never read; links are not followed",
+          "[agent][files]") {
+    TempDir dir;
+    const auto fifo = dir.path() / "pipe";
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    CHECK(entry_fingerprint(fifo) != 0); // returns at once: no writer is ever needed
+    CHECK(entry_fingerprint(dir.path() / "gone") == 0);
+    std::filesystem::create_symlink("missing", dir.path() / "dangling");
+    std::filesystem::create_symlink("other", dir.path() / "dangling2");
+    CHECK(entry_fingerprint(dir.path() / "dangling") != 0);
+    CHECK(entry_fingerprint(dir.path() / "dangling") !=
+          entry_fingerprint(dir.path() / "dangling2"));
+    dir.write("f.txt", "one");
+    const auto one = entry_fingerprint(dir.path() / "f.txt");
+    dir.write("f.txt", "two");
+    CHECK(entry_fingerprint(dir.path() / "f.txt") != one);
+}

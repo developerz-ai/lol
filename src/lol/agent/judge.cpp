@@ -297,32 +297,43 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         cwd_);
     ev.diff_hash = full && full->exit_code == 0 ? fnv1a(full->output) : 0;
     ev.epoch = log.epoch();
-    auto untracked = co_await shell_.run("git status --porcelain --untracked-files=all", cwd_);
+    // -z: raw root-relative paths (no quoting of non-ASCII); a rename or copy is `XY to\0from\0`.
+    auto untracked = co_await shell_.run("git status --porcelain -z --untracked-files=all", cwd_);
     if (diff && diff->exit_code == 0) {
         ev.diff_stat = std::string(trim(diff->output));
     } else {
         ev.diff_stat = describe(diff);
     }
     if (untracked && untracked->exit_code == 0) {
-        bool any_untracked = false;
+        std::vector<std::string> fresh; // untracked paths, relative to the checkout's root
         std::string_view rest = untracked->output;
         while (!rest.empty()) {
-            auto line = rest.substr(0, rest.find('\n'));
-            rest.remove_prefix(std::min(rest.size(), line.size() + 1));
-            // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
-            if (line.starts_with("?? ") || (start_commit_.empty() && line.starts_with("A"))) {
-                ev.diff_stat += std::format("\nnew file {}", line.substr(3));
+            const auto record = rest.substr(0, rest.find('\0'));
+            rest.remove_prefix(std::min(rest.size(), record.size() + 1));
+            if (record.size() < 4) {
+                continue;
             }
-            any_untracked = any_untracked || line.starts_with("?? ");
+            if (record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C') {
+                rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the source
+            }
+            // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
+            if (record.starts_with("?? ") || (start_commit_.empty() && record.starts_with("A"))) {
+                ev.diff_stat += std::format("\nnew file {}", record.substr(3));
+            }
+            if (record.starts_with("?? ")) {
+                fresh.emplace_back(record.substr(3));
+            }
         }
         ev.diff_stat = std::string(trim(ev.diff_stat));
-        if (any_untracked) {
+        if (!fresh.empty()) {
             // `git diff` leaves untracked files out: their contents join the hash, so editing a
-            // new file is progress too.
-            auto blobs = co_await shell_.run(
-                "git ls-files -o --exclude-standard | git hash-object --stdin-paths", cwd_);
-            if (blobs && blobs->exit_code == 0) {
-                ev.diff_hash = fnv1a(blobs->output, ev.diff_hash);
+            // new file is progress too. Porcelain paths are root-relative wherever lol runs.
+            auto top = co_await shell_.run("git rev-parse --show-toplevel", cwd_);
+            const auto root =
+                top && top->exit_code == 0 ? fs::path(std::string(trim(top->output))) : cwd_;
+            for (const auto& f : fresh) {
+                ev.diff_hash = fnv1a(std::to_string(entry_fingerprint(root / f)), ev.diff_hash);
+                ev.diff_hash = fnv1a(f, ev.diff_hash);
             }
         }
     }

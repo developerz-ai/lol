@@ -146,7 +146,7 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
     dir.write("docs/plans/2026/12/14/101-x/status.yml", "percent: 40\n");
     FakeShell shell;
     shell.on("git diff --stat abc", 0, " a.cpp | 2 +-\n 1 file changed\n");
-    shell.on("git status --porcelain", 0, " M a.cpp\n?? new.cpp\n");
+    shell.on("git status --porcelain", 0, porcelain_z({" M a.cpp", "?? new.cpp"}));
     shell.on("command -v gh", 0, "[{\"number\":3,\"state\":\"OPEN\"}]");
     CommandLog log;
     auto ev = run_co(
@@ -163,28 +163,32 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
     CHECK(ev.render().find("(none: no command was run in this session)") != std::string::npos);
 }
 
-TEST_CASE("evidence: editing an untracked file changes the fingerprint", "[agent][judge]") {
+TEST_CASE("evidence: editing an untracked file anywhere in the checkout changes the fingerprint",
+          "[agent][judge][slow]") {
     TempDir dir;
-    auto collect = [&dir](std::string_view blob) {
-        FakeShell shell;
-        shell.on("git diff --stat abc", 0, "");
-        shell.on("git diff abc", 0, "");
-        shell.on("git status --porcelain", 0, "?? new.cpp\n");
-        shell.on("git ls-files -o", 0, std::string(blob));
-        shell.on("command -v gh", 127, "");
+    RealShell shell;
+    REQUIRE(run_sh(dir.path(),
+                   "git init -q && git -c user.email=t@t -c user.name=t commit -q "
+                   "--allow-empty -m init")
+                .exit_code == 0);
+    dir.write("pkg/a/main.cpp", "int main() {}\n");
+    dir.write("pkg/b/new.cpp", "int one;\n");
+    std::filesystem::create_symlink("missing-target", dir.path() / "pkg/b/dangling");
+    auto collect = [&shell, &dir] {
         CommandLog log;
         return run_co(
-            [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
-                EvidenceCollector c(sh, d.path(), "abc");
+            [](RealShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+                EvidenceCollector c(sh, d.path() / "pkg/a", "");
                 co_return co_await c.collect("done", l, "goal");
             },
             shell,
             dir,
             log);
     };
-    const auto before = collect("1111111111111111111111111111111111111111\n");
-    const auto after = collect("2222222222222222222222222222222222222222\n");
-    CHECK(before.diff_stat == after.diff_stat); // same listing, "new file new.cpp"
+    const auto before = collect();
+    dir.write("pkg/b/new.cpp", "int two;\n"); // a sibling of where lol runs, still untracked
+    const auto after = collect();
+    CHECK(before.diff_stat == after.diff_stat);
     CHECK(before.fingerprint() != after.fingerprint());
 }
 
@@ -436,7 +440,7 @@ TEST_CASE("evidence: a repo with no commit yet lists staged files; PRs of every 
     TempDir dir;
     FakeShell shell;
     shell.on("git diff --stat", 0, "");
-    shell.on("git status --porcelain", 0, "A  src/new.cpp\n?? notes.txt\n");
+    shell.on("git status --porcelain", 0, porcelain_z({"A  src/new.cpp", "?? notes.txt"}));
     shell.on("command -v gh", 0, "[]");
     CommandLog log;
     auto ev = run_co(

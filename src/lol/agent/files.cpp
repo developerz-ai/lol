@@ -324,4 +324,42 @@ std::uint64_t fnv1a(std::string_view data, std::uint64_t seed) {
     return h;
 }
 
+std::uint64_t entry_fingerprint(const std::filesystem::path& path) {
+    Fd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW)};
+    if (fd.get() < 0) {
+        const int err = errno;
+        if (err == ENOENT) {
+            return 0;
+        }
+        std::error_code ec;
+        if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec))) {
+            const auto target = std::filesystem::read_symlink(path, ec);
+            return fnv1a("link:" + (ec ? std::string{} : target.string()));
+        }
+        return fnv1a(std::format("unreadable:{}", err));
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        return fnv1a("unreadable");
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return fnv1a(std::format("type:{}", st.st_mode & S_IFMT));
+    }
+    std::array<char, std::size_t{64} * 1024> buf{};
+    auto h = fnv1a("file:");
+    for (;;) {
+        const auto n = ::read(fd.get(), buf.data(), buf.size());
+        if (n == 0) {
+            return h;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return fnv1a("unreadable");
+        }
+        h = fnv1a(std::string_view(buf.data(), static_cast<std::size_t>(n)), h);
+    }
+}
+
 } // namespace lol::agent

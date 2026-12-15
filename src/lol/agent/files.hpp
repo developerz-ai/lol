@@ -59,4 +59,10 @@ create_private_unique(const std::filesystem::path& root,
 [[nodiscard]] std::uint64_t fnv1a(std::string_view data,
                                   std::uint64_t seed = 14695981039346656037ULL);
 
+// What a path holds, for change detection: a regular file's content, a symlink's target text
+// (never followed), another kind by its type; 0 = gone. The file is opened without following a
+// link or blocking (a pipe swapped in is told by its type, never read), checked and hashed
+// through that one descriptor, in chunks.
+[[nodiscard]] std::uint64_t entry_fingerprint(const std::filesystem::path& path);
+
 } // namespace lol::agent

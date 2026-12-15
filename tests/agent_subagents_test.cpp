@@ -829,6 +829,10 @@ asio::awaitable<CallOutcome> cancel_while_queued(std::shared_ptr<Hive> hive,
     } catch (const boost::system::system_error&) {
         out.result = lol::provider::ToolResult{"b", "cancelled before it started", true};
     }
+    // The first still holds the only slot: a third task must wait, not ask the model.
+    co_await task(hive, {{"prompt", "third"}, {"background", true}}, "c");
+    timer.expires_after(100ms);
+    co_await timer.async_wait(asio::use_awaitable);
     hive->cancel_all(); // let the first one end, so shutdown returns
     co_return out;
 }
@@ -854,7 +858,7 @@ TEST_CASE("task: Esc on a task waiting for a slot never runs it nor frees anothe
     });
     CHECK(out.result.is_error);
     CHECK(out.result.content.ends_with("cancelled before it started"));
-    CHECK(h.provider.requests().size() == 1); // the queued one never asked the model
+    CHECK(h.provider.requests().size() == 1); // neither queued task ever asked the model
 }
 
 TEST_CASE("hive: a background task admitted during shutdown starts cancelled",

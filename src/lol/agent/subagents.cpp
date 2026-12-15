@@ -22,7 +22,6 @@
 #include <array>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <set>
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
@@ -99,38 +98,6 @@ std::string format_duration(std::chrono::steady_clock::duration d) {
         return std::format("{}s", s);
     }
     return std::format("{}m{:02}s", s / 60, s % 60);
-}
-
-} // namespace
-
-namespace {
-
-// What a path holds, for the post-run audit: a regular file's content, a symlink's target text
-// (never followed: it may point at a pipe), another kind by its type; 0 = gone.
-std::uint64_t entry_hash(const fs::path& path) {
-    std::error_code ec;
-    const auto st = fs::symlink_status(path, ec);
-    if (ec || !fs::exists(st)) {
-        return 0;
-    }
-    if (fs::is_symlink(st)) {
-        auto target = fs::read_symlink(path, ec);
-        return fnv1a("link:" + (ec ? std::string{} : target.string()));
-    }
-    if (fs::is_regular_file(st)) {
-        // In chunks: an untracked multi-gigabyte artifact is hashed, never held whole.
-        std::ifstream in(path, std::ios::binary);
-        if (!in) {
-            return fnv1a("unreadable");
-        }
-        std::array<char, std::size_t{64} * 1024> buf{};
-        auto h = fnv1a("file:");
-        while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) || in.gcount() > 0) {
-            h = fnv1a(std::string_view(buf.data(), static_cast<std::size_t>(in.gcount())), h);
-        }
-        return in.bad() ? fnv1a("unreadable") : h;
-    }
-    return fnv1a(std::format("type:{}", static_cast<int>(st.type())));
 }
 
 } // namespace
@@ -343,7 +310,7 @@ asio::awaitable<Hive::TreeState> Hive::tree_state() {
             paths.push_back(fields[++i]);
         }
         for (auto path : paths) {
-            out.files.emplace(path, entry_hash(out.top / path));
+            out.files.emplace(path, entry_fingerprint(out.top / path));
         }
     }
     co_return out;
