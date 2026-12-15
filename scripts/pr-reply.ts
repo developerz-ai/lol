@@ -11,7 +11,8 @@ import { Gh, type ReplyItem } from './lib/gh';
 export const HELP = `Usage: bin/pr-reply <pr> --file <replies.json> [--no-resolve]
 
 replies.json: [{ "thread": "<id>", "body": "<markdown>", "resolve": true }, ...]
-  thread    the thread's GraphQL id (PRRT_…), or the REST id of its first comment (the finding)
+  thread    the thread's GraphQL id (PRRT_…), or the REST id of its first comment (the finding);
+            every id must be a thread of <pr>, each thread once, or nothing is posted
   body      the reply: fixed (how) or why not
   resolve   default true; --no-resolve makes every default false
 
@@ -57,21 +58,34 @@ export async function replyPr(
   write: (text: string) => void,
   sleep?: (ms: number) => Promise<void>,
 ): Promise<number> {
-  // REST comment ids (what review tooling quotes) → thread ids, from one paged listing.
-  const needLookup = entries.some((e) => /^\d+$/.test(e.thread));
-  const byComment = new Map<string, string>();
-  if (needLookup) for (const t of await gh.threads(pr)) byComment.set(String(t.firstComment), t.id);
+  // Every id is checked against this PR's own threads before anything is posted: a thread id
+  // from another PR, an unknown comment id or the same thread twice stops the whole file.
+  const threads = await gh.threads(pr);
+  const ids = new Set(threads.map((t) => t.id));
+  const byComment = new Map(threads.map((t) => [t.firstComment, t.id]));
+  const problems: string[] = [];
+  const seen = new Set<string>();
   const items: ReplyItem[] = [];
-  let failed = 0;
   for (const e of entries) {
-    const thread = /^\d+$/.test(e.thread) ? byComment.get(e.thread) : e.thread;
-    if (thread === undefined) {
-      write(`${e.thread}: error: no review thread starts with comment ${e.thread} on #${pr}\n`);
-      failed += 1;
-      continue;
+    const thread = /^\d+$/.test(e.thread)
+      ? byComment.get(e.thread)
+      : ids.has(e.thread)
+        ? e.thread
+        : undefined;
+    if (thread === undefined)
+      problems.push(`${e.thread}: not a review thread (or its first comment) on #${pr}`);
+    else if (seen.has(thread)) problems.push(`${e.thread}: thread ${thread} appears twice`);
+    else {
+      seen.add(thread);
+      items.push({ thread, body: e.body, resolve: e.resolve });
     }
-    items.push({ thread, body: e.body, resolve: e.resolve });
   }
+  if (problems.length > 0) {
+    for (const p of problems) write(`error: ${p}\n`);
+    write('bin/pr-reply: nothing posted; fix the file\n');
+    return EXIT.red;
+  }
+  let failed = 0;
   for (const r of await gh.replyAll(items, sleep)) {
     const state =
       r.error !== undefined ? `error: ${r.error}` : r.resolved ? 'replied, resolved' : 'replied';

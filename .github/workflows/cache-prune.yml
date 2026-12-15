@@ -24,15 +24,23 @@ jobs:
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
           EVENT: ${{ github.event.workflow_run.event }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           if [[ $EVENT == pull_request ]]; then
-            [[ -n $PR ]] || exit 0 # a fork's PR: GitHub lists none, nothing of ours to prune
+            if [[ -z $PR ]]; then
+              # A fork's run lists no PR: find it by its head (owner:branch at this sha) on GitHub.
+              PR=$(gh api "repos/$REPO/pulls?state=all&head=$HEAD_OWNER:$BRANCH" \
+                --jq "map(select(.head.sha == \"$HEAD_SHA\")) | .[0].number // empty")
+            fi
+            [[ -n $PR ]] || { echo "no PR for $HEAD_OWNER:$BRANCH at $HEAD_SHA"; exit 0; }
             ref="refs/pull/$PR/merge"
           else
             ref="refs/heads/$BRANCH"
           fi
-          gh cache list -R "$REPO" --ref "$ref" --key ccache- --limit 100 --json key,createdAt --jq '
-              map(. + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))}) | group_by(.lineage)[]
-              | sort_by(.createdAt) | reverse | .[1:][] | .key' |
-            while read -r key; do gh cache delete -R "$REPO" "$key"; done
+          # By cache id, never by key: a key can name a version on another ref (main's) too.
+          gh cache list -R "$REPO" --ref "$ref" --key ccache- --limit 100 --json id,key,createdAt,ref --jq '
+              map(select(.ref == "'"$ref"'") | . + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))})
+              | group_by(.lineage)[] | sort_by(.createdAt) | reverse | .[1:][] | .id' |
+            while read -r id; do gh cache delete -R "$REPO" "$id"; done

@@ -207,11 +207,16 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
   // Registrations whose directory is gone (git's own `prunable` mark in the listing).
   const missing = (await git.worktrees()).filter((w) => w.prunable === true);
   if (missing.length > 0) {
+    // Never plain `git worktree prune`: it forgets a detached HEAD that is the only ref to its
+    // commits. --prune keeps each such HEAD as a ref first.
     fix(
       r,
-      `worktrees whose directory is missing: git worktree prune\n${missing.map((w) => `      ${w.path}`).join('\n')}`,
+      `worktrees whose directory is missing: bin/doctor --prune (keeps their unreferenced commits under refs/doctor/ first)\n${missing.map((w) => `      ${w.path}`).join('\n')}`,
     );
-    if (prune) {
+    const unknown = missing.filter((w) => w.head === undefined && w.branch === undefined);
+    if (prune && unknown.length > 0)
+      fix(r, `not pruning: cannot read the HEAD of ${unknown.map((w) => w.path).join(', ')}`);
+    else if (prune) {
       // A registration may hold the only ref to a detached HEAD's commits: keep each such HEAD
       // under refs/doctor/ before git forgets it.
       for (const t of missing) {
@@ -294,9 +299,12 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
       // removal would lose its only ref. Reported, for a human to remove.
       if (onMain) {
         stale += 1;
+        const local = await localFiles(run, tree.path);
         fix(
           r,
-          `${rel} (${size}): a detached HEAD already on origin/main: git worktree remove ${rel}`,
+          local.length > 0
+            ? `${rel} (${size}): a detached HEAD already on origin/main, but it holds files git would lose (${local.slice(0, 3).join(', ')}${local.length > 3 ? ', …' : ''}): move them, then git worktree remove ${rel}`
+            : `${rel} (${size}): a detached HEAD already on origin/main, nothing local: git worktree remove ${rel}`,
         );
       } else ok(r, `${rel} (${size}) on a detached HEAD with its own commits: in flight`);
       continue;

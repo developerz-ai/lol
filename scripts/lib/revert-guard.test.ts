@@ -102,11 +102,18 @@ beforeAll(async () => {
   write('a.txt', 'one\ntwo\nthree\n');
   unlinkSync(join(scratch, 'b.txt'));
   await commit('feat: files from my old checkout');
-  // moved: forked before the bump, renames a.txt after merging main: main's lines move intact.
+  // moved: its own commit first (so its fork point stays before the bump), then main merged in,
+  // then a pure rename: main's lines move intact.
   await git('switch', '-q', '-c', 'moved', 'fork-point');
+  write('keep.txt', 'k\nmoved\n');
+  await commit('feat: before the move');
   await git('merge', '-q', '--no-edit', 'main');
   await git('mv', 'a.txt', 'renamed.txt');
   await commit('refactor: rename a');
+  // moved-lossy: the same, but the rename also drops the line main added.
+  await git('switch', '-q', '-c', 'moved-lossy', 'moved');
+  write('renamed.txt', 'one\ntwo\nthree\n');
+  await commit('refactor: rename a, losing a line');
   // conflict: deletes b.txt's line differently from main: merge-tree conflicts.
   await git('switch', '-q', '-c', 'conflict', 'fork-point');
   write('a.txt', 'one\ntwo\nmy own third line\nthree\n');
@@ -133,8 +140,12 @@ describe('guard', () => {
     expect(await guard(run, scratch, { main: 'main', head: 'own' })).toEqual([]);
   }, 30_000);
 
-  test("a rename carrying main's lines loses nothing", async () => {
+  test("a rename carrying main's lines loses nothing; one dropping a main line is caught", async () => {
     expect(await guard(run, scratch, { main: 'main', head: 'moved' })).toEqual([]);
+    const lossy = await guard(run, scratch, { main: 'main', head: 'moved-lossy' });
+    expect(lossy.map((f) => `${f.file}:${f.line} ${f.subject}`)).toEqual([
+      'a.txt:3 ci: bump the pages action',
+    ]);
   }, 30_000);
 
   test('a conflicted merge is never graded from its provisional tree', async () => {

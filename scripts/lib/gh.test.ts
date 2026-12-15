@@ -87,7 +87,7 @@ describe('Gh', () => {
     ]);
   });
 
-  test('replyAll: one mutation per 20 threads, resolving only what was posted', async () => {
+  test('replyAll: one mutation per 10 threads, resolving only what was posted', async () => {
     const inputs: { query: string; variables: Record<string, string> }[] = [];
     const fake = fakeRunner((_argv, o) => {
       const doc = JSON.parse(o.input ?? '{}') as {
@@ -112,8 +112,8 @@ describe('Gh', () => {
       resolve: i !== 4,
     }));
     const results = await new Gh(fake.run).replyAll(items, async () => undefined);
-    // 21 threads at 10 per mutation: replies in 3 mutations, resolves in 3 more.
-    expect(inputs.length).toBe(6);
+    // 21 replies at 10 per mutation: 3 requests; the 19 to resolve: 2 more.
+    expect(inputs.length).toBe(5);
     expect(inputs[0]?.variables['b0']).toBe('reply "0" with $(no shell) and\nnewlines');
     expect(results[3]).toEqual({
       thread: 'BAD',
@@ -154,6 +154,76 @@ describe('Gh', () => {
     expect(sizes).toEqual([10, 4]);
     expect(results.map((r) => r.thread)).toEqual(items.map((i) => i.thread));
     expect(results.every((r) => r.posted && r.resolved)).toBe(true);
+  });
+
+  test('a rate-limited alias in a partly posted batch is resent alone: no reply posted twice', async () => {
+    const sent: string[][] = [];
+    let first = true;
+    const fake = fakeRunner((_argv, o) => {
+      const doc = JSON.parse(o.input ?? '{}') as {
+        query: string;
+        variables: Record<string, string>;
+      };
+      const threads = Object.keys(doc.variables)
+        .filter((k) => k.startsWith('t'))
+        .map((k) => doc.variables[k] ?? '');
+      const prefix = doc.query.includes('addPullRequestReviewThreadReply') ? 'r' : 's';
+      if (prefix === 'r') sent.push(threads);
+      const data: Record<string, unknown> = {};
+      const errors: { message: string; path: string[] }[] = [];
+      threads.forEach((t, i) => {
+        if (prefix === 'r' && first && t === 'T1')
+          errors.push({ message: 'was submitted too quickly', path: [`r${i}`] });
+        else data[`${prefix}${i}`] = {};
+      });
+      if (prefix === 'r') first = false;
+      return { code: errors.length > 0 ? 1 : 0, stdout: JSON.stringify({ data, errors }) };
+    });
+    const waits: number[] = [];
+    const results = await new Gh(fake.run).replyAll(
+      [
+        { thread: 'T0', body: 'a', resolve: true },
+        { thread: 'T1', body: 'b', resolve: true },
+      ],
+      async (ms) => {
+        waits.push(ms);
+      },
+    );
+    expect(sent).toEqual([['T0', 'T1'], ['T1']]);
+    expect(waits).toEqual([60_000]);
+    expect(results.every((r) => r.posted && r.resolved)).toBe(true);
+  });
+
+  test('one result per input, in order, even for the same thread twice', async () => {
+    const fake = fakeRunner((_argv, o) => {
+      const doc = JSON.parse(o.input ?? '{}') as {
+        query: string;
+        variables: Record<string, string>;
+      };
+      const prefix = doc.query.includes('addPullRequestReviewThreadReply') ? 'r' : 's';
+      const data: Record<string, unknown> = {};
+      const errors: { message: string; path: string[] }[] = [];
+      // The first reply fails, the second (same thread) is posted.
+      if (prefix === 'r') {
+        errors.push({ message: 'body too long', path: ['r0'] });
+        data['r1'] = {};
+      } else data['s0'] = {};
+      return { code: 1, stdout: JSON.stringify({ data, errors }) };
+    });
+    const results = await new Gh(fake.run).replyAll(
+      [
+        { thread: 'T', body: 'a', resolve: true },
+        { thread: 'T', body: 'b', resolve: true },
+      ],
+      async () => undefined,
+    );
+    expect(results[0]).toEqual({
+      thread: 'T',
+      posted: false,
+      resolved: false,
+      error: 'body too long',
+    });
+    expect(results[1]).toEqual({ thread: 'T', posted: true, resolved: true });
   });
 
   test('graphql waits out the secondary rate limit, then succeeds', async () => {

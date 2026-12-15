@@ -23,7 +23,7 @@ export function parseWorktrees(porcelain: string): Worktree[] {
     const path = /^worktree (.+)$/m.exec(block)?.[1];
     if (path === undefined) continue;
     const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
-    const head = /^HEAD ([0-9a-f]{40})$/m.exec(block)?.[1];
+    const head = /^HEAD ([0-9a-f]{40}|[0-9a-f]{64})$/m.exec(block)?.[1]; // SHA-1 or SHA-256
     const prunable = /^prunable\b/m.test(block);
     trees.push({ path, branch, head, prunable });
   }

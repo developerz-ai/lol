@@ -122,10 +122,30 @@ export async function guard(run: Runner, cwd: string, refs: GuardRefs): Promise<
   const subjects = new Map<string, string>();
   for (const [from, to] of files) {
     const paths = from === to ? [from] : [from, to];
-    const diff = await git(['diff', '-U0', '-M', '--no-color', refs.main, merged, '--', ...paths]);
+    // Literal pathspecs: `notes[1].md` names that file, not a glob matching notes1.md.
+    const diff = await git([
+      '--literal-pathspecs',
+      'diff',
+      '-U0',
+      '-M',
+      '--no-color',
+      refs.main,
+      merged,
+      '--',
+      ...paths,
+    ]);
     for (const [first, count] of parseRemovals(diff)) {
       const blame = parseBlame(
-        await git(['blame', '--porcelain', '-L', `${first},+${count}`, refs.main, '--', from]),
+        await git([
+          '--literal-pathspecs',
+          'blame',
+          '--porcelain',
+          '-L',
+          `${first},+${count}`,
+          refs.main,
+          '--',
+          from,
+        ]),
       );
       for (const [line, commit] of [...blame].sort((a, b) => a[0] - b[0])) {
         let after = afterBase.get(commit);

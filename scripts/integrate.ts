@@ -1,7 +1,7 @@
 // bin/integrate [<branch>|<PR number>...]: do these branches build and pass together? Catches
 // cross-slice drift (each PR green alone, red merged) before it lands.
 
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
@@ -111,6 +111,8 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
 
   await main.out(['fetch', '--quiet', 'origin', 'main']);
   await main.out(['worktree', 'add', '--quiet', '-b', branch, tree, 'origin/main']);
+  // Its registration (.git/worktrees/<name>): removed by hand only if `worktree remove` fails.
+  const admin = (await new Git(o.run, tree).out(['rev-parse', '--absolute-git-dir'])).trim();
   try {
     const git = new Git(
       (argv, opts = {}) => o.run(argv, { ...opts, env: { ...env, ...opts.env } }),
@@ -167,6 +169,12 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
         // Anything the rejected merge generated outside the build dir goes too (ninja tracks the
         // build dir's own outputs against the restored sources).
         await git.out(['clean', '-ffdxq', '-e', '/build/']);
+        // Its cache variables too (a preset flag the rejected merge set): the next build
+        // configures from the restored presets, and ccache keeps the objects.
+        for (const preset of existsSync(join(tree, 'build'))
+          ? readdirSync(join(tree, 'build'))
+          : [])
+          rmSync(join(tree, 'build', preset, 'CMakeCache.txt'), { force: true });
         failed = true;
         continue;
       }
@@ -201,9 +209,12 @@ export async function integrate(o: IntegrateOptions): Promise<number> {
     const tidy = (argv: string[]) =>
       o.run(argv, { cwd: o.root, survivesShutdown: true, timeoutMs: 120_000 });
     const failed: string[] = [];
-    if ((await tidy(['git', 'worktree', 'remove', '--force', tree])).code !== 0 && existsSync(tree))
-      rmSync(tree, { recursive: true, force: true });
-    if ((await tidy(['git', 'worktree', 'prune'])).code !== 0) failed.push('git worktree prune');
+    // Only this run's worktree: never a global `git worktree prune`, which would also forget
+    // someone else's missing detached worktree and its commits.
+    if ((await tidy(['git', 'worktree', 'remove', '--force', tree])).code !== 0) {
+      if (existsSync(tree)) rmSync(tree, { recursive: true, force: true });
+      if (admin !== '' && existsSync(admin)) rmSync(admin, { recursive: true, force: true });
+    }
     if ((await tidy(['git', 'branch', '-D', branch])).code !== 0)
       failed.push(`git branch -D ${branch}`);
     if (failed.length > 0)

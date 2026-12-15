@@ -25,7 +25,7 @@ test('the replies file is checked: an array of thread and non-empty body', () =>
   ]);
 });
 
-test('REST comment ids map to threads; an unknown one fails; one batch posts the rest', async () => {
+const world = () => {
   const docs: { query: string; variables: Record<string, string> }[] = [];
   const fake = fakeRunner((argv, o) => {
     const cmd = line(argv);
@@ -39,7 +39,8 @@ test('REST comment ids map to threads; an unknown one fails; one batch posts the
           line: 1,
           comments: 1,
           lastAuthor: 'bot',
-          firstComment: 4925394469,
+          // Past GraphQL's 32-bit Int: carried as a string.
+          firstComment: '4925394469',
         }),
       };
     if (cmd === 'gh api graphql --input -') {
@@ -59,20 +60,33 @@ test('REST comment ids map to threads; an unknown one fails; one batch posts the
     return undefined;
   });
   const out: string[] = [];
-  const code = await replyPr(
-    new Gh(fake.run),
-    23,
-    [
-      { thread: '4925394469', body: 'Fixed: x', resolve: true },
-      { thread: '1', body: 'Fixed: y', resolve: true },
-    ],
-    (t) => out.push(t),
-  );
-  expect(code).toBe(1);
-  expect(out.join('')).toContain('PRRT_a: replied, resolved');
-  expect(out.join('')).toContain('1: error: no review thread starts with comment 1');
-  expect(docs.map((d) => d.variables)).toEqual([
+  return { gh: new Gh(fake.run), docs, out, write: (t: string) => out.push(t) };
+};
+
+test('a REST comment id maps to its thread: one reply mutation, one resolve', async () => {
+  const w = world();
+  expect(
+    await replyPr(w.gh, 23, [{ thread: '4925394469', body: 'Fixed: x', resolve: true }], w.write),
+  ).toBe(0);
+  expect(w.out.join('')).toContain('PRRT_a: replied, resolved');
+  expect(w.docs.map((d) => d.variables)).toEqual([
     { t0: 'PRRT_a', b0: 'Fixed: x' },
     { t0: 'PRRT_a' },
   ]);
+});
+
+test("an unknown id, another PR's thread or a thread twice: nothing is posted, exit 1", async () => {
+  for (const entries of [
+    [{ thread: '1', body: 'x', resolve: true }],
+    [{ thread: 'PRRT_of_pr_24', body: 'x', resolve: true }],
+    [
+      { thread: 'PRRT_a', body: 'x', resolve: true },
+      { thread: '4925394469', body: 'y', resolve: true },
+    ],
+  ]) {
+    const w = world();
+    expect(await replyPr(w.gh, 23, entries, w.write)).toBe(1);
+    expect(w.docs).toEqual([]);
+    expect(w.out.join('')).toContain('nothing posted');
+  }
 });
