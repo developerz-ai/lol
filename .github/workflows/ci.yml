@@ -50,67 +50,139 @@ jobs:
     timeout-minutes: 60 # a cold vcpkg cache builds Boost and OpenSSL; warm runs take minutes
     strategy:
       fail-fast: false
+      # One leg per line, each a flow map: bin/ci reads these lines to run a leg locally, exactly.
+      # The legs together run every stage of bin/check once per compiler, clang-tidy split in four.
       matrix:
         include:
-          - { name: gcc-14, cc: gcc-14, cxx: g++-14 }
-          - { name: clang-19, cc: clang-19, cxx: clang++-19 }
+          - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy" }
+          - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--skip tidy" }
+          - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
+          - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/4 }
+          - { name: tidy-3, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 3/4 }
+          - { name: tidy-4, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 4/4 }
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
+      LOL_TIDY_SHARD: ${{ matrix.shard || '1/1' }}
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
-      CCACHE_MAXSIZE: 500M
+      CCACHE_MAXSIZE: 800M # the asan and tsan objects of one compiler, with room to grow
+      # A tidy leg compiles nothing, so it neither restores nor saves ccache.
+      COMPILES: ${{ !startsWith(matrix.name, 'tidy') }}
     steps:
       - uses: actions/checkout@v7
-        with: { fetch-depth: 2 } # bin/tidy diffs the PR merge commit against its first parent
+        with: { fetch-depth: 2 } # the tidy scope diffs the PR merge commit against its first parent
+      # ccache-<leg>-<vcpkg.json>-<pr N or branch>: one lineage per PR and leg.
+      - name: Cache keys
+        id: keys
+        env:
+          DEPS: ${{ hashFiles('vcpkg.json') }}
+          OWNER: ${{ github.event.pull_request.number && format('pr{0}', github.event.pull_request.number) || github.ref_name }}
+        run: |
+          echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
+          echo "CCACHE_KEY=ccache-${{ matrix.name }}-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
+      # The bin/ scripts are Bun TypeScript (scripts/); bun.lock pins their dev tools.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19
-          for tool in clang-format clang-tidy run-clang-tidy; do sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; done
+          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold shellcheck clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19
+          for tool in clang-format clang-tidy; do sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; done
           # TSan maps fixed shadow ranges; the runner's 32-bit mmap ASLR entropy breaks older runtimes.
           sudo sysctl -q vm.mmap_rnd_bits=28
       # vcpkg's x-gha binary cache provider was removed from vcpkg; the files provider plus
       # actions/cache does the same. restore/save are split so a red build still saves its packages.
+      # Keyed on the compiler (cc), not the leg: the tidy legs share clang-19's packages.
       - name: Restore vcpkg packages
         id: vcpkg-cache
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
-          restore-keys: vcpkg-${{ matrix.name }}-
+          key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
+          restore-keys: vcpkg-${{ matrix.cc }}-
+      # This PR's (or branch's) newest entry first, then main's: a PR may restore its base's caches.
       - name: Restore ccache
+        id: ccache-restore
+        if: env.COMPILES == 'true'
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.name }}-${{ hashFiles('vcpkg.json') }}-${{ github.sha }}
+          key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ matrix.name }}-${{ hashFiles('vcpkg.json') }}-
+            ${{ env.CCACHE_KEY }}-
+            ccache-${{ matrix.name }}-${{ steps.keys.outputs.deps }}-main-
             ccache-${{ matrix.name }}-
       - run: bin/setup
       - run: ccache --zero-stats
-      - run: bin/check
-      - name: ccache stats
+      - name: Job summary header
+        run: printf '### bin/check (%s) %s\n\n| stage | result | time |\n| --- | --- | --- |\n' "${{ matrix.name }}" "${{ matrix.args }}" >> "$GITHUB_STEP_SUMMARY"
+      - run: bin/check ${{ matrix.args }}
+      - name: Job summary
         if: always()
-        run: ccache --show-stats
+        env:
+          VCPKG_HIT: ${{ steps.vcpkg-cache.outputs.cache-hit }}
+          CCACHE_HIT: ${{ steps.ccache-restore.outputs.cache-matched-key }}
+        run: |
+          {
+            echo
+            echo "- vcpkg packages: $([[ $VCPKG_HIT == true ]] && echo 'exact cache hit' || echo 'restored from an older key or built')"
+            if [[ $COMPILES == true ]]; then
+              echo "- ccache restored from: \`${CCACHE_HIT:-nothing (cold)}\`"
+              ccache --print-stats | awk '
+                  $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" { hit += $2 }
+                  $1 == "cache_miss" { miss += $2 }
+                  $1 == "cache_size_kibibyte" { size = $2 }
+                  END { t = hit + miss; printf "- ccache: %d hits, %d misses (%d%% hit), %d MiB\n", hit, miss, t ? 100 * hit / t : 0, size / 1024 }'
+            fi
+            for log in tmp/lol/check/last/*tests.log; do
+              [[ -f $log ]] || continue
+              echo "- $(basename "$log" .log | sed 's/^[0-9]*-//'): $(grep -oE '[0-9]+% tests passed.*' "$log" | tail -n 1)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Save vcpkg packages
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
+          key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
+      # Saved only when this run compiled something new: a rerun or a docs-only change saves nothing.
+      - name: Count ccache misses
+        id: ccache-misses
+        if: always() && env.COMPILES == 'true'
+        run: echo "misses=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')" >> "$GITHUB_OUTPUT"
       - name: Save ccache
-        if: always()
+        if: always() && env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
         uses: actions/cache/save@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.name }}-${{ hashFiles('vcpkg.json') }}-${{ github.sha }}
+          key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
+
+  # A PR must not delete lines main added after it forked (a stale-base squash once reverted two
+  # merged PRs). Docs too, so it runs whatever the path filter says. Full history for blame.
+  revert-guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # the PR body, for a revert-ok override
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bin/revert-guard ${{ github.event.pull_request.number }}
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   # The one required check (.dz/maintainer/maintainer.yml pr.required_checks). It always reports,
   # and grades every job in `needs`: a skipped build passes only when detection said docs only.
   check:
     if: always()
-    needs: [changes, build]
+    needs: [changes, build, revert-guard]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -118,9 +190,11 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.build.result }}
           CODE: ${{ needs.changes.outputs.code }}
+          GUARD: ${{ needs.revert-guard.result }}
         run: |
-          echo "changes=$CHANGES build=$BUILD code=$CODE"
+          echo "changes=$CHANGES build=$BUILD code=$CODE revert-guard=$GUARD"
           [[ $CHANGES == success ]] || exit 1
+          [[ $GUARD == success || ($GUARD == skipped && $GITHUB_EVENT_NAME != pull_request) ]] || exit 1
           [[ $BUILD == success ]] && exit 0
           [[ $BUILD == skipped && $CODE == false ]] && exit 0
           exit 1

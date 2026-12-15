@@ -1,8 +1,9 @@
+# shellcheck shell=bash
 # Shared by the bin/ scripts: source it, never run it.
 # Exit-code contract: 75 = a precondition is missing (refused to grade), 1 = red.
 
 export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
-lol_script=${0##*/}
+lol_script=bin/${0##*/}
 
 # need <tool>...: exit 75 naming every missing tool.
 need() {
@@ -62,7 +63,8 @@ need_cxx() {
 }
 
 # step <name> <command>...: run it; on failure name the step and exit 1, or pass 75 through
-# (the step could not grade: a precondition is missing).
+# (the step could not grade: a precondition is missing). The TypeScript scripts (scripts/lib/log.ts)
+# log and digest their steps; these shell ones (dev, mem) stay plain.
 step() {
     local name=$1 status=0
     shift
@@ -76,29 +78,22 @@ step() {
     fi
 }
 
-# ccache_mark / ccache_report: one line of ccache hits and misses for this run. The cache is
-# shared by every build on the box, so on a busy box the numbers include its neighbours.
-ccache_counts() {
-    ccache --print-stats 2>/dev/null | awk '
-        $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" { hit += $2 }
-        $1 == "cache_miss" { miss += $2 }
-        END { print hit + 0, miss + 0 }'
-}
-
-ccache_mark() {
-    command -v ccache >/dev/null || return 0
-    read -r ccache_hit0 ccache_miss0 < <(ccache_counts)
-}
-
-ccache_report() {
-    command -v ccache >/dev/null || return 0
-    local hit miss
-    read -r hit miss < <(ccache_counts)
-    hit=$((hit - ${ccache_hit0:-0}))
-    miss=$((miss - ${ccache_miss0:-0}))
-    if [[ $((hit + miss)) -gt 0 ]]; then
-        echo "$lol_script: ccache $hit hits, $miss misses ($((100 * hit / (hit + miss)))% hit)" >&2
-    else
-        echo "$lol_script: ccache: nothing compiled" >&2
+# configure <preset>: configure build/<preset> when it has no build files, and from scratch
+# (--fresh) when it was configured with another compiler than $CXX: CMake would otherwise keep the
+# old one silently. (scripts/lib/cmake.ts is the same rule for the TypeScript scripts.)
+configure() {
+    local preset=$1 cache=build/$1/CMakeCache.txt have want fresh=()
+    if [[ -f $cache ]]; then
+        have=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$cache")
+        want=$(command -v "${CXX:-c++}" || true)
+        if [[ -n $have && -n $want && $(realpath -- "$have") != $(realpath -- "$want") ]]; then fresh=(--fresh); fi
     fi
+    if [[ ! -f build/$preset/build.ninja || ${#fresh[@]} -gt 0 ]]; then
+        step "$preset configure" cmake --preset "$preset" --log-level=WARNING "${fresh[@]}"
+    fi
+}
+
+# build <preset>: build, past a failing translation unit (ninja -k 0).
+build() {
+    cmake --build --preset "$1" -- -k 0
 }

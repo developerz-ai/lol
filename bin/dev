@@ -7,6 +7,6 @@ source bin/lib.sh
 need cmake ninja
 need_vcpkg
 need_cxx
-[[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING >&2
-step build cmake --build --preset debug >&2
+configure debug
+step build build debug >&2
 exec build/debug/lol "$@"

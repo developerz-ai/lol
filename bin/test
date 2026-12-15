@@ -1,20 +1,10 @@
 #!/usr/bin/env bash
-# The inner loop: debug build, then the fast tests (labels slow and e2e skipped), plus a ccache line.
-#
-# Usage: bin/test [ctest args]     e.g. bin/test -R embed · bin/test -L concurrency
-#   Any ctest argument is passed through; with none, runs `-LE "slow|e2e"`.
-#
-# Exit codes: 0 pass · 75 a tool or vcpkg is missing · other: build or test failure
+# The inner loop: debug build, then the fast tests (bin/test --changed: the touched modules only).
+# The logic is scripts/test.ts; `bin/test -h` prints its usage and exit codes. A missing bun
+# exits 75 (refused: a precondition is missing).
 set -euo pipefail
-cd "$(dirname "$0")/.."
-source bin/lib.sh
-
-need cmake ninja
-need_vcpkg
-need_cxx
-ccache_mark
-[[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING
-step build cmake --build --preset debug
-ccache_report
-if [[ $# -eq 0 ]]; then set -- -LE 'slow|e2e'; fi
-exec ctest --preset debug "$@"
+if ! command -v bun > /dev/null; then
+    echo 'bin/test: bun not found: curl -fsSL https://bun.sh/install | bash (or run bin/setup)' >&2
+    exit 75
+fi
+exec bun "$(dirname "$0")/../scripts/test.ts" "$@"

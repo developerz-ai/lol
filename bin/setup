@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# One-time setup: check the toolchain and bootstrap vcpkg at the baseline vcpkg.json pins.
+# One-time setup: check the toolchain, bootstrap vcpkg at the baseline vcpkg.json pins, and install
+# the bin/ scripts' pinned dev tools (bun install).
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
 #
 # Exit codes: 0 ready · 75 a tool is missing or too old (the message says which and how to fix it)
 #             · other: vcpkg could not be cloned or bootstrapped
 set -euo pipefail
+case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
 
 vcpkg_root=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
@@ -13,7 +15,7 @@ baseline=$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' vcpkg.json)
 [[ -n $baseline ]] || { echo "bin/setup: vcpkg.json has no builtin-baseline" >&2; exit 75; }
 
 missing=()
-for tool in cmake ninja git curl zip unzip tar pkg-config; do
+for tool in cmake ninja git curl zip unzip tar pkg-config bun; do
   command -v "$tool" >/dev/null || missing+=("$tool")
 done
 
@@ -27,9 +29,18 @@ fi
 
 source bin/lib.sh
 pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
+# The gate grades format and lint with CI's LLVM major (scripts/lib/llvm.ts), never another one.
+llvm=19
+for tool in clang-format clang-tidy; do
+  if ! command -v "$tool-$llvm" >/dev/null &&
+    ! { command -v "$tool" >/dev/null && "$tool" --version | grep -q "version $llvm\."; }; then
+    missing+=("$tool-$llvm (sudo apt-get install -y $tool-$llvm)")
+  fi
+done
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "bin/setup: missing: ${missing[*]}" >&2
   echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2
+  echo "bin/setup: bun (the bin/ scripts' runtime): curl -fsSL https://bun.sh/install | bash" >&2
   exit 75
 fi
 
@@ -46,6 +57,8 @@ if [[ ! -x $vcpkg_root/vcpkg ]]; then
 fi
 
 mkdir -p tmp/lol
+# The bin/ scripts' dev tools (TypeScript, Biome), pinned by bun.lock; nothing is vendored.
+bun install --frozen-lockfile >&2
 for tool in ccache mold; do
   command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
 done
