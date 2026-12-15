@@ -21,7 +21,10 @@ tool_calls_of(const provider::Message& message);
 // Bytes the message puts on the wire, roughly: text, args and results.
 [[nodiscard]] std::size_t wire_bytes(const provider::Message& message);
 
-// First line of `text`, at most `max` bytes.
+// The longest prefix of `text` of at most `max` bytes that does not end inside a UTF-8 character.
+[[nodiscard]] std::string_view utf8_prefix(std::string_view text, std::size_t max);
+
+// First line of `text`, at most `max` bytes, cut on a character boundary.
 [[nodiscard]] std::string_view first_line(std::string_view text, std::size_t max = 160);
 
 // Appends `<lol-reminder>` text to the last tool result of the message (contracts § 3

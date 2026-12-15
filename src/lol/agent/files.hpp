@@ -49,8 +49,9 @@ create_private_unique(const std::filesystem::path& root,
                       std::string_view text);
 
 // Creates parent dirs, writes to a fresh temp file beside `path` (created exclusively, so a
-// planted name or symlink is never followed), renames over it. A replaced file keeps its mode;
-// a new one gets 0666 minus the umask (so a umask of 077 keeps spills private).
+// planted name or symlink is never followed), renames over it. A replaced file keeps its mode,
+// set only after the write (the temp file is 0600 until then); a new one gets 0666 minus the
+// umask.
 [[nodiscard]] std::expected<void, std::string> write_text(const std::filesystem::path& path,
                                                           std::string_view content);
 

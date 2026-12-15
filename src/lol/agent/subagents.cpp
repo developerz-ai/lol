@@ -9,7 +9,6 @@
 #include "lol/agent/subagents.hpp"
 
 #include "lol/agent/files.hpp"
-#include "lol/agent/glob.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/prompt/render.hpp"
 
@@ -23,6 +22,7 @@
 #include <array>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <set>
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
@@ -118,8 +118,17 @@ std::uint64_t entry_hash(const fs::path& path) {
         return fnv1a("link:" + (ec ? std::string{} : target.string()));
     }
     if (fs::is_regular_file(st)) {
-        auto text = read_text(path);
-        return text ? fnv1a(*text) : fnv1a("unreadable");
+        // In chunks: an untracked multi-gigabyte artifact is hashed, never held whole.
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            return fnv1a("unreadable");
+        }
+        std::array<char, 64 * 1024> buf{};
+        auto h = fnv1a("file:");
+        while (in.read(buf.data(), buf.size()) || in.gcount() > 0) {
+            h = fnv1a(std::string_view(buf.data(), static_cast<std::size_t>(in.gcount())), h);
+        }
+        return in.bad() ? fnv1a("unreadable") : h;
     }
     return fnv1a(std::format("type:{}", static_cast<int>(st.type())));
 }
@@ -170,6 +179,10 @@ void Hive::cancel_all() {
 }
 
 asio::awaitable<void> Hive::shutdown() {
+    {
+        std::scoped_lock lock(mu_);
+        closing_ = true; // a background task admitted from here on starts cancelled
+    }
     cancel_all();
     std::size_t pending = 0;
     {
@@ -339,11 +352,22 @@ asio::awaitable<Hive::TreeState> Hive::tree_state() {
 asio::awaitable<std::vector<std::string>> Hive::committed_between(const TreeState& before,
                                                                   const TreeState& after) {
     std::vector<std::string> out;
-    if (before.head.empty() || after.head.empty() || before.head == after.head) {
+    if (after.head.empty() || before.head == after.head) {
         co_return out;
     }
+    auto from = before.head;
+    if (from.empty()) {
+        // The worker made the repo's first commit: everything in it is new. The empty tree's id
+        // depends on the object format, so git names it.
+        auto empty = co_await deps_.shell.run("git hash-object -t tree /dev/null", after.top);
+        if (!empty || empty->exit_code != 0) {
+            co_return out;
+        }
+        from = std::string(trim_line(empty->output));
+    }
+    // --no-renames: a rename out of an unowned path shows both its sides.
     auto r = co_await deps_.shell.run(
-        std::format("git diff --name-only -z {} {}", before.head, after.head), after.top);
+        std::format("git diff --no-renames --name-only -z {} {}", from, after.head), after.top);
     if (r && r->exit_code == 0) {
         for (auto f : nul_fields(r->output)) {
             if (!f.empty()) {
@@ -474,7 +498,17 @@ Hive::spawn(const boost::json::object& args) {
 }
 
 asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
-    co_await gate_.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
+    auto [queued] =
+        co_await gate_.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
+    if (queued) {
+        // Esc while it waited for a slot: it holds none, so it must not give one back.
+        if (!member->files.empty()) {
+            deps_.ownership.release(member->name);
+        }
+        std::scoped_lock lock(mu_);
+        member->busy = false;
+        co_return Report{std::format("agent {} cancelled before it started", member->name), false};
+    }
 
     struct Slot {
         Gate& gate;
@@ -538,10 +572,9 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     // Commits it made count too: a clean tree after a commit hides nothing.
     const auto after = co_await tree_state();
     auto owned = [&](std::string_view p) {
-        // Root-relative from git, compared as the ownership root sees it.
-        const auto rel = deps_.ownership.relative(after.top / std::string(p));
-        return std::ranges::any_of(
-            member->files, [&](const std::string& g) { return glob_match_anchored(g, rel); });
+        // The live claim decides, as it did for each write: aliases resolve the same way.
+        return !member->files.empty() &&
+               deps_.ownership.check_write(member->name, after.top / std::string(p)).has_value();
     };
     std::set<std::string, std::less<>> outside;
     for (const auto& [p, hash] : after.files) {
@@ -671,6 +704,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         std::scoped_lock lock(mu_);
         ++background_started_;
         member->busy = true; // no follow-up may slip in before the background run starts
+        if (closing_) {
+            member->agent->cancel(); // admitted after shutdown's sweep: never left running
+        }
     }
     auto parent = std::string(ctx.agent);
     asio::co_spawn(member->agent->strand(),

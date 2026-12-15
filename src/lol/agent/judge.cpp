@@ -37,20 +37,8 @@ std::string one_line(std::string_view command) {
     return out;
 }
 
-// Is `path` (resolved, symlinks followed) inside `root`?
-bool inside(const fs::path& root, const fs::path& path) {
-    std::error_code ec;
-    auto r = fs::canonical(root, ec);
-    if (ec) {
-        return false;
-    }
-    auto p = fs::canonical(path, ec);
-    if (ec) {
-        return false;
-    }
-    auto rel = p.lexically_relative(r);
-    return !rel.empty() && *rel.begin() != "..";
-}
+// A plan's status.yml is a few hundred bytes; more is shown cut, never loaded whole.
+constexpr std::size_t kStatusYmlMax = std::size_t{64} * 1024;
 
 std::string_view trim(std::string_view s) {
     auto b = s.find_first_not_of(" \t\r\n");
@@ -143,7 +131,6 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
 
 void CommandLog::record(CommandRecord record) {
     std::scoped_lock lock(mu_);
-    record.epoch = epoch_;
     records_.push_back(std::move(record));
 }
 
@@ -317,6 +304,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         ev.diff_stat = describe(diff);
     }
     if (untracked && untracked->exit_code == 0) {
+        bool any_untracked = false;
         std::string_view rest = untracked->output;
         while (!rest.empty()) {
             auto line = rest.substr(0, rest.find('\n'));
@@ -325,8 +313,18 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             if (line.starts_with("?? ") || (start_commit_.empty() && line.starts_with("A"))) {
                 ev.diff_stat += std::format("\nnew file {}", line.substr(3));
             }
+            any_untracked = any_untracked || line.starts_with("?? ");
         }
         ev.diff_stat = std::string(trim(ev.diff_stat));
+        if (any_untracked) {
+            // `git diff` leaves untracked files out: their contents join the hash, so editing a
+            // new file is progress too.
+            auto blobs = co_await shell_.run(
+                "git ls-files -o --exclude-standard | git hash-object --stdin-paths", cwd_);
+            if (blobs && blobs->exit_code == 0) {
+                ev.diff_hash = fnv1a(blobs->output, ev.diff_hash);
+            }
+        }
     }
 
     auto prs = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
@@ -342,13 +340,22 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     }
 
     if (auto status = plan_status_in(goal, cwd_)) {
-        // Read only what lives in the checkout: a symlink out of it is not evidence.
-        if (!inside(cwd_, *status)) {
-            ev.status_yml = std::format("unavailable: {} resolves outside the checkout",
-                                        status->lexically_relative(cwd_).generic_string());
+        // Read only what lives in the checkout, checked and read through one descriptor: a
+        // symlink out of it is not evidence.
+        const auto rel = status->lexically_relative(cwd_);
+        auto head = read_head_inside(cwd_, rel, kStatusYmlMax);
+        if (head) {
+            ev.status_yml = head->size > head->text.size()
+                                ? std::format("{}\n[… cut at {} of {} bytes]",
+                                              head->text,
+                                              head->text.size(),
+                                              head->size)
+                                : std::move(head->text);
+        } else if (head.error().kind == ContainedError::Kind::outside) {
+            ev.status_yml =
+                std::format("unavailable: {} resolves outside the checkout", rel.generic_string());
         } else {
-            auto text = read_text(*status);
-            ev.status_yml = text ? *text : "unavailable: " + text.error();
+            ev.status_yml = "unavailable: " + head.error().message;
         }
     }
     co_return ev;
@@ -387,6 +394,12 @@ boost::asio::awaitable<std::expected<Verdict, std::string>> Judge::judge(
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
         co_return std::unexpected("judge call failed: " + provider::describe(reply.error()));
+    }
+    if (reply->stop == provider::StopReason::max_tokens ||
+        reply->stop == provider::StopReason::error) {
+        // A cut or failed reply is no verdict, whatever object it got as far as writing.
+        co_return std::unexpected(
+            std::format("judge reply ended with {}", provider::to_string(reply->stop)));
     }
     co_return parse_verdict(provider::text_of(*reply));
 }

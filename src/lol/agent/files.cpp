@@ -272,15 +272,22 @@ std::expected<void, std::string> write_text(const std::filesystem::path& path,
         return std::unexpected(
             std::format("cannot create {}: {}", path.parent_path().string(), ec.message()));
     }
+    // A replaced file keeps its mode, applied only after the write: until then the temp file is
+    // 0600, so the new content is never readable more widely than the file it replaces. A new
+    // file is created 0666 minus the umask, which is already its final mode.
+    struct stat old{};
+    const bool replacing = ::stat(path.c_str(), &old) == 0;
+    const ::mode_t create_mode = replacing ? 0600 : 0666;
     // A random sibling name created with O_CREAT|O_EXCL|O_NOFOLLOW: nothing planted at it is
-    // reused or followed. Mode 0666 lets the umask decide a new file's permissions.
+    // reused or followed.
     std::string name;
     int raw = -1;
     std::random_device rng;
     for (int attempt = 0; attempt < 16 && raw < 0; ++attempt) {
         const auto tag = (std::uint64_t{rng()} << 32U) | std::uint64_t{rng()};
         name = std::format("{}.tmp.{:016x}", path.string(), tag);
-        raw = ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0666);
+        raw =
+            ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, create_mode);
         if (raw < 0 && errno != EEXIST) {
             break;
         }
@@ -290,13 +297,11 @@ std::expected<void, std::string> write_text(const std::filesystem::path& path,
         return std::unexpected(os_error("cannot create a temp file for", path));
     }
     TempPath tmp{name};
-    // A replaced file keeps its mode; a new one keeps what the umask gave it.
-    if (struct stat old{};
-        ::stat(path.c_str(), &old) == 0 && ::fchmod(fd.get(), old.st_mode & 07777) != 0) {
-        return std::unexpected(os_error("cannot set the mode of", tmp.path()));
-    }
     if (!write_all(fd.get(), content)) {
         return std::unexpected(os_error("cannot write", tmp.path()));
+    }
+    if (replacing && ::fchmod(fd.get(), old.st_mode & 07777) != 0) {
+        return std::unexpected(os_error("cannot set the mode of", tmp.path()));
     }
     if (!fd.close()) {
         return std::unexpected(os_error("cannot write", tmp.path()));

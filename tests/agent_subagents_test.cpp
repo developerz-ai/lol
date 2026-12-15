@@ -12,6 +12,8 @@
 #include "support/agent_fakes.hpp"
 #include <sys/stat.h>
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -741,7 +743,8 @@ TEST_CASE("task: the audit sees a commit, and a rename flagged in the worktree c
         if (req.messages.size() == 1) {
             // What the run leaves behind: a commit of README.md and an unstaged rename a → dst.
             h.shell.on("git rev-parse --verify", 0, "bbb\n");
-            h.shell.on("git diff --name-only -z aaa bbb", 0, porcelain_z({"README.md"}));
+            h.shell.on(
+                "git diff --no-renames --name-only -z aaa bbb", 0, porcelain_z({"README.md"}));
             h.shell.on("git status --porcelain", 0, porcelain_z({" R dst.txt", "a"}));
             return calls(
                 {call("b", "bash", {{"command", "git commit -am x && git mv a dst.txt"}})});
@@ -754,4 +757,108 @@ TEST_CASE("task: the audit sees a commit, and a rename flagged in the worktree c
     });
     CHECK(out.result.content.find("set while it ran (by a command, or by another agent): "
                                   "README.md, a") != std::string::npos);
+}
+
+TEST_CASE("task: the audit sees the first commit of a new repo, both sides of a rename",
+          "[agent][subagents]") {
+    Hive_ h;
+    h.shell.on("git rev-parse --verify", 1, ""); // unborn: no HEAD yet
+    h.shell.on("git hash-object -t tree", 0, "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n");
+    h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            h.shell.on("git rev-parse --verify", 0, "bbb\n");
+            h.shell.on("git diff --no-renames --name-only -z "
+                       "4b825dc642cb6eb9a060e54bf8d69288fbee4904 bbb",
+                       0,
+                       porcelain_z({"new.txt", "old.txt"}));
+            return calls({call("b", "bash", {{"command", "git add -A && git commit -m x"}})});
+        }
+        return say("done");
+    });
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive,
+                                {{"prompt", "x"}, {"files_owned", boost::json::array{"new.txt"}}});
+    });
+    CHECK(out.result.content.find("set while it ran (by a command, or by another agent): "
+                                  "old.txt") != std::string::npos);
+}
+
+TEST_CASE("task: an edit through a claimed symlinked directory is inside the set",
+          "[agent][subagents]") {
+    Hive_ h;
+    std::filesystem::create_directories(h.dir.path() / "real");
+    std::filesystem::create_directory_symlink(h.dir.path() / "real", h.dir.path() / "alias");
+    h.dir.write("real/a.cpp", "int a;\n");
+    h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            h.shell.on("git status --porcelain", 0, porcelain_z({" M real/a.cpp"}));
+            return calls({call("b", "bash", {{"command", "echo 'int b;' >> alias/a.cpp"}})});
+        }
+        return say("done");
+    });
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(
+            hive, {{"prompt", "x"}, {"files_owned", boost::json::array{"alias/a.cpp"}}});
+    });
+    CHECK(out.result.content.find("set while it ran") == std::string::npos);
+}
+
+namespace {
+
+// Width 1: a foreground task queues behind a hanging background one, then its caller's Esc fires.
+asio::awaitable<CallOutcome> cancel_while_queued(std::shared_ptr<Hive> hive,
+                                                 FakeProvider& provider) {
+    co_await task(hive, {{"prompt", "first"}, {"background", true}}, "a");
+    auto ex = co_await asio::this_coro::executor;
+    asio::steady_timer timer(ex);
+    for (int i = 0; i < 1000 && provider.requests().empty(); ++i) { // first holds the slot
+        timer.expires_after(5ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    asio::cancellation_signal esc;
+    timer.expires_after(50ms);
+    timer.async_wait([&esc](auto) { esc.emit(asio::cancellation_type::terminal); });
+    auto tool = hive->task_tool();
+    // Whether the cancelled call returns its report or throws operation_aborted, the queued
+    // agent must not have run.
+    auto [thrown, out] = co_await asio::co_spawn(
+        ex,
+        tool.run(call("b", "task", {{"prompt", "second"}}), CallContext{"main", {}}),
+        asio::bind_cancellation_slot(esc.slot(), asio::as_tuple(asio::use_awaitable)));
+    hive->cancel_all(); // let the first one end, so shutdown returns
+    if (thrown) {
+        out.result = lol::provider::ToolResult{"b", "cancelled before it started", true};
+    }
+    co_return out;
+}
+
+// Shutdown has begun; a background task admitted after it must start cancelled, or the second
+// shutdown waits on it forever.
+asio::awaitable<bool> admit_after_shutdown(std::shared_ptr<Hive> hive) {
+    co_await hive->shutdown();
+    auto started = co_await task(hive, {{"prompt", "late"}, {"background", true}}, "a");
+    co_return started.result.content.starts_with("started agent");
+}
+
+} // namespace
+
+TEST_CASE("task: Esc on a task waiting for a slot never runs it nor frees another's slot",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.width = 1;
+    h.provider.push_hang();
+    h.provider.push(say("second ran"));
+    auto out = with_hive(h, [&h](std::shared_ptr<Hive> hive) {
+        return cancel_while_queued(std::move(hive), h.provider);
+    });
+    CHECK(out.result.is_error);
+    CHECK(out.result.content.ends_with("cancelled before it started"));
+    CHECK(h.provider.requests().size() == 1); // the queued one never asked the model
+}
+
+TEST_CASE("hive: a background task admitted during shutdown starts cancelled",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.provider.push_hang();
+    CHECK(with_hive(h, admit_after_shutdown)); // returns: the late worker did not hang shutdown
 }

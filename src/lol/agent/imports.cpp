@@ -207,15 +207,35 @@ fs::path canonical_or_self(const fs::path& p) {
     return ec ? p.lexically_normal() : c;
 }
 
-// Why `file` must not be read, or nothing: it resolves (through a symlink or `..`) outside
-// `root`, the tree it was found for. Checked before any read, so a link to a private file never
-// reaches the model's context.
-std::optional<std::string> unloadable(const fs::path& file, const fs::path& root) {
-    auto rel = canonical_or_self(file).lexically_relative(canonical_or_self(root));
-    if (rel.empty() || *rel.begin() == "..") {
-        return std::format("resolves outside {}; not loaded", root.string());
+// A config file (aider, opencode, MCP) is a few KB; anything this big is not one.
+constexpr std::size_t kMaxConfigFile = std::size_t{1024} * 1024;
+
+// Why a file was not loaded: it resolves (through a symlink or `..`) outside `root`, the tree it
+// was found for; it is over the limit; or the OS failed. `too_large` lets a caller list a big
+// instruction file instead of reporting it as a problem.
+struct Unloaded {
+    std::string why;
+    bool too_large = false;
+};
+
+// `file`'s text, read through read_head_inside: containment is checked on the open descriptor
+// and the text read from that same one, so a link to a private file (or one swapped in after the
+// check) never reaches the model's context, and at most `limit` bytes are ever read.
+std::expected<std::string, Unloaded>
+load_inside(const fs::path& file, const fs::path& root, std::size_t limit) {
+    auto head = read_head_inside(root, file, limit);
+    if (!head) {
+        if (head.error().kind == ContainedError::Kind::outside) {
+            return std::unexpected(
+                Unloaded{std::format("resolves outside {}; not loaded", root.string())});
+        }
+        return std::unexpected(Unloaded{std::move(head.error().message)});
     }
-    return std::nullopt;
+    if (head->size > limit) {
+        return std::unexpected(Unloaded{
+            std::format("too large: {} bytes, limit {}; not loaded", head->size, limit), true});
+    }
+    return std::move(head->text);
 }
 
 // Sorted so discovery order never depends on the filesystem's.
@@ -409,20 +429,16 @@ void InstructionSet::load_file(const fs::path& file,
                                std::vector<Loaded>& out) {
     // Containment first: a rejected alias (a home file linking into a checkout) must not mark
     // its target seen, or the target is skipped when its own discovery reaches it.
-    if (auto why = unloadable(file, root)) {
-        listed_.push_back(Listed{file.string(), std::move(*why)});
+    auto text = load_inside(file, root, kMaxInlineFile);
+    if (!text && !text.error().too_large) {
+        listed_.push_back(Listed{file.string(), std::move(text.error().why)});
         return;
     }
     if (!seen_paths_.insert(canonical_or_self(file)).second) {
         return;
     }
-    if (size_of(file) > kMaxInlineFile) {
-        out.push_back(Loaded{file.string(), std::string(ecosystem), {}, scope, true});
-        return;
-    }
-    auto text = read_text(file);
     if (!text) {
-        listed_.push_back(Listed{file.string(), text.error()});
+        out.push_back(Loaded{file.string(), std::string(ecosystem), {}, scope, true});
         return;
     }
     // Identical copies (a home AGENTS.md mirrored in the repo) are all kept here: which one is
@@ -457,21 +473,17 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
                     load_file(f, src.ecosystem, roots_.git_root, dir, out);
                     continue;
                 }
-                if (auto why = unloadable(f, roots_.git_root)) {
-                    listed_.push_back(Listed{f.string(), std::move(*why)});
+                auto text = load_inside(f, roots_.git_root, kMaxInlineFile);
+                if (!text && !text.error().too_large) {
+                    listed_.push_back(Listed{f.string(), std::move(text.error().why)});
                     continue;
                 }
                 if (!seen_paths_.insert(canonical_or_self(f)).second) {
                     continue;
                 }
-                if (auto n = size_of(f); n > kMaxInlineFile) {
-                    listed_.push_back(
-                        Listed{f.string(), std::format("{} KB, too large to inline", n / 1024)});
-                    continue;
-                }
-                auto text = read_text(f);
                 if (!text) {
-                    listed_.push_back(Listed{f.string(), text.error()});
+                    listed_.push_back(Listed{
+                        f.string(), std::format("{} KB, too large to inline", size_of(f) / 1024)});
                     continue;
                 }
                 auto fm = parse_frontmatter(*text);
@@ -503,13 +515,9 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             break;
         case Shape::aider_conf:
             if (is_file(p)) {
-                if (auto why = unloadable(p, roots_.git_root)) {
-                    listed_.push_back(Listed{p.string(), std::move(*why)});
-                    break;
-                }
-                auto text = read_text(p);
+                auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
                 if (!text) {
-                    listed_.push_back(Listed{p.string(), text.error()});
+                    listed_.push_back(Listed{p.string(), std::move(text.error().why)});
                     break;
                 }
                 for (const auto& rel : aider_read_list(*text)) {
@@ -521,14 +529,12 @@ void InstructionSet::load_dir(const fs::path& dir, std::vector<Loaded>& out) {
             break;
         case Shape::opencode_json:
             if (is_file(p)) {
-                if (auto why = unloadable(p, roots_.git_root)) {
-                    listed_.push_back(Listed{p.string(), std::move(*why)});
+                auto text = load_inside(p, roots_.git_root, kMaxConfigFile);
+                if (!text) {
+                    listed_.push_back(Listed{p.string(), std::move(text.error().why)});
                     break;
                 }
-                auto text = read_text(p);
-                auto json = text ? parse_jsonc(*text)
-                                 : std::expected<boost::json::value, std::string>(
-                                       std::unexpected(text.error()));
+                auto json = parse_jsonc(*text);
                 if (!json) {
                     listed_.push_back(Listed{p.string(), "unparseable: " + json.error()});
                     break;
@@ -681,11 +687,14 @@ std::string command_name(const fs::path& base, const fs::path& file) {
     return name;
 }
 
-std::expected<CommandDef, std::string>
-load_command(const fs::path& base, const fs::path& file, CommandDef::Syntax syntax, bool project) {
-    auto text = read_text(file);
+std::expected<CommandDef, std::string> load_command(const fs::path& base,
+                                                    const fs::path& file,
+                                                    const fs::path& trust,
+                                                    CommandDef::Syntax syntax,
+                                                    bool project) {
+    auto text = load_inside(file, trust, kMaxInlineFile);
     if (!text) {
-        return std::unexpected(text.error());
+        return std::unexpected(std::move(text.error().why));
     }
     CommandDef def;
     def.name = command_name(base, file);
@@ -736,11 +745,7 @@ void collect_commands(const fs::path& root,
         auto base = root / src.dir;
         auto suffix = src.syntax == CommandDef::Syntax::gemini_toml ? ".toml" : ".md";
         for (const auto& f : files_in(base, suffix, src.recursive)) {
-            if (auto why = unloadable(f, trust)) {
-                cat.problems.push_back(Listed{f.string(), std::move(*why)});
-                continue;
-            }
-            auto def = load_command(base, f, src.syntax, project);
+            auto def = load_command(base, f, trust, src.syntax, project);
             if (!def) {
                 cat.problems.push_back(Listed{f.string(), def.error()});
                 continue;
@@ -786,13 +791,9 @@ RoleCatalog discover_roles(const Roots& roots) {
     auto& roles = cat.roles;
     auto collect = [&](const fs::path& base, const fs::path& trust) {
         for (const auto& f : files_in(base, ".md", false)) {
-            if (auto why = unloadable(f, trust)) {
-                cat.problems.push_back(Listed{f.string(), std::move(*why)});
-                continue;
-            }
-            auto text = read_text(f);
+            auto text = load_inside(f, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(Listed{f.string(), text.error()});
+                cat.problems.push_back(Listed{f.string(), std::move(text.error().why)});
                 continue;
             }
             auto fm = parse_frontmatter(*text);
@@ -853,13 +854,9 @@ SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins
             if (!is_file(file)) {
                 continue;
             }
-            if (auto why = unloadable(file, trust)) {
-                cat.problems.push_back(Listed{file.string(), std::move(*why)});
-                continue;
-            }
-            auto text = read_text(file);
+            auto text = load_inside(file, trust, kMaxInlineFile);
             if (!text) {
-                cat.problems.push_back(Listed{file.string(), text.error()});
+                cat.problems.push_back(Listed{file.string(), std::move(text.error().why)});
                 continue;
             }
             auto fm = parse_frontmatter(*text);
@@ -1007,6 +1004,11 @@ std::expected<std::vector<McpServer>, std::string> parse_mcp(std::string_view te
         McpServer s;
         s.name = std::string(name);
         if (format == McpFormat::opencode) {
+            // `enabled: false` is how OpenCode turns a server off without deleting it.
+            if (const auto* on = o->if_contains("enabled");
+                on != nullptr && on->is_bool() && !on->get_bool()) {
+                continue;
+            }
             auto type = json_string(o->if_contains("type"));
             if (type == "remote") {
                 s.type = "http";
@@ -1049,16 +1051,13 @@ void collect_mcp(const fs::path& root,
             continue;
         }
         // A config linked in from outside its root is not this project's (or user's) config.
-        if (auto why = unloadable(p, root)) {
-            cfg.problems.push_back(Listed{p.string(), std::move(*why)});
+        auto text = load_inside(p, root, kMaxConfigFile);
+        if (!text) {
+            cfg.problems.push_back(Listed{p.string(), std::move(text.error().why)});
             continue;
         }
         cfg.sources.push_back(p.string());
-        auto text = read_text(p);
-        auto servers =
-            text
-                ? parse_mcp(*text, src.format)
-                : std::expected<std::vector<McpServer>, std::string>(std::unexpected(text.error()));
+        auto servers = parse_mcp(*text, src.format);
         if (!servers) {
             cfg.problems.push_back(Listed{p.string(), "unparseable: " + servers.error()});
             continue;

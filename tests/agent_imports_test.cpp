@@ -569,3 +569,39 @@ TEST_CASE("imports: aider, opencode and MCP configs linked from outside are not 
         return l.why.find("resolves outside") != std::string::npos;
     }));
 }
+
+TEST_CASE("imports: an oversized aider or MCP config is reported, never loaded",
+          "[agent][imports]") {
+    Repo r;
+    // Valid content padded past the 1 MiB config limit: loading it would find the server.
+    const std::string pad(std::size_t{1024} * 1024, ' ');
+    r.dir.write(".mcp.json", R"({"mcpServers": {"huge": {"command": "x"}}})" + pad);
+    r.dir.write("NOTES.md", "Should not load.");
+    r.dir.write(".aider.conf.yml", "read: NOTES.md\n" + pad);
+    auto cfg = imports::discover_mcp(r.roots());
+    CHECK(std::ranges::find(cfg.servers, "huge", &imports::McpServer::name) == cfg.servers.end());
+    CHECK(std::ranges::any_of(cfg.problems, [](const imports::Listed& l) {
+        return l.path.ends_with(".mcp.json") && l.why.find("too large") != std::string::npos;
+    }));
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()).empty());
+    CHECK(std::ranges::any_of(set.listed(), [](const imports::Listed& l) {
+        return l.path.ends_with(".aider.conf.yml") && l.why.find("too large") != std::string::npos;
+    }));
+}
+
+TEST_CASE("imports: an opencode MCP server with enabled: false is not registered",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write("opencode.json",
+                R"({"mcp": {"off": {"type": "local", "command": ["off"], "enabled": false},
+                            "on": {"type": "local", "command": ["on"], "enabled": true},
+                            "plain": {"type": "remote", "url": "https://p"}}})");
+    auto cfg = imports::discover_mcp(r.roots());
+    auto has = [&](std::string_view n) {
+        return std::ranges::find(cfg.servers, n, &imports::McpServer::name) != cfg.servers.end();
+    };
+    CHECK_FALSE(has("off"));
+    CHECK(has("on"));
+    CHECK(has("plain"));
+}

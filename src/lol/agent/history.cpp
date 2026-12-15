@@ -48,9 +48,20 @@ std::size_t wire_bytes(const provider::Message& message) {
     return n;
 }
 
+std::string_view utf8_prefix(std::string_view text, std::size_t max) {
+    if (text.size() <= max) {
+        return text;
+    }
+    auto end = max;
+    // Back off continuation bytes (10xxxxxx): the cut lands before the character they belong to.
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) {
+        --end;
+    }
+    return text.substr(0, end);
+}
+
 std::string_view first_line(std::string_view text, std::size_t max) {
-    auto line = text.substr(0, text.find('\n'));
-    return line.substr(0, max);
+    return utf8_prefix(text.substr(0, text.find('\n')), max);
 }
 
 bool append_to_last_result(provider::Message& message, std::string_view text) {

@@ -158,3 +158,19 @@ TEST_CASE("read_head_inside: missing, outside and non-regular are told apart", "
     REQUIRE_FALSE(pipe);
     CHECK(pipe.error().kind == ContainedError::Kind::missing);
 }
+
+TEST_CASE("write_text: a replaced private file stays private under a loose umask",
+          "[agent][files]") {
+    TempDir d;
+    auto kept = d.path() / "secret.txt";
+    d.write("secret.txt", "v1");
+    REQUIRE(::chmod(kept.c_str(), 0600) == 0);
+    const auto old_mask = ::umask(022); // tests run one per process: nothing else races it
+    auto replaced = write_text(kept, "v2");
+    static_cast<void>(::umask(old_mask));
+    REQUIRE(replaced);
+    struct stat st{};
+    REQUIRE(::stat(kept.c_str(), &st) == 0);
+    CHECK((st.st_mode & 07777) == 0600);
+    CHECK(names_in(d.path()) == std::vector<std::string>{"secret.txt"});
+}

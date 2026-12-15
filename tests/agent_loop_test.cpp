@@ -18,6 +18,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <fstream>
 #include <tuple>
 
 namespace {
@@ -915,4 +916,101 @@ TEST_CASE("ownership: a symlinked directory is the same files as its target", "[
     CHECK_FALSE(own.claim("worker:b", {"alias/a.cpp"}));
     CHECK_FALSE(own.check_write("worker:b", dir.path() / "alias/a.cpp"));
     CHECK(own.check_write("worker:a", dir.path() / "alias/a.cpp"));
+}
+
+TEST_CASE("loop: a new request gets its own max_tokens retries", "[agent][loop]") {
+    Rig rig;
+    auto cut = say("half an ans");
+    cut.stop = lol::provider::StopReason::max_tokens;
+    for (int i = 0; i < 3; ++i) {
+        rig.provider.push(cut); // the first request exhausts its retries
+    }
+    rig.provider.push(cut);
+    rig.provider.push(say("the whole answer"));
+    auto [first, second] = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<std::pair<TurnEnd, TurnEnd>> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto a = co_await agent.run("explain");
+            auto b = co_await agent.run("try again");
+            co_return std::pair{a, b};
+        }(ex, rig);
+    });
+    CHECK(first.status == TurnEnd::Status::failed);
+    CHECK(second.status == TurnEnd::Status::end_turn);
+    CHECK(second.text == "the whole answer");
+}
+
+TEST_CASE("loop: an edit landing while a command runs makes its result stale", "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        rig.commands.note_change(); // another agent's edit, mid-run
+        return ok(c, "exit=0 (5 ms)\npassed");
+    });
+    rig.provider.push(calls({call("b1", "bash", {{"command", "make test"}})}));
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            co_return co_await agent.run("test it");
+        }(ex, rig);
+    });
+    auto cmds = rig.commands.last(1);
+    REQUIRE(cmds.size() == 1);
+    CHECK(cmds[0].epoch < rig.commands.epoch());
+}
+
+TEST_CASE("loop: a spill preview never ends inside a UTF-8 character", "[agent][loop]") {
+    Rig rig;
+    std::string big(kSpillPreview - 1, 'a');
+    while (big.size() < 2 * kStepOutputBudget) {
+        big += "€";
+    }
+    rig.tools.add("read", [&](const auto& c, const auto&) { return ok(c, big); }, true);
+    rig.provider.push(calls({call("r", "read", {{"path", "a"}})}));
+    rig.provider.push(say("ok"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("read");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    auto results = results_of(history[2]);
+    REQUIRE(results.size() == 1);
+    const auto& shown = results[0]->content;
+    CHECK(shown.find("[… output saved: ") != std::string::npos);
+    CHECK(shown.substr(0, kSpillPreview) == std::string(kSpillPreview - 1, 'a') + "\n");
+}
+
+TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][loop]") {
+    Rig rig;
+    std::filesystem::create_directories(rig.dir.path() / "tmp");
+    std::ofstream(rig.dir.path() / "tmp/lol") << "not a directory"; // every spill fails
+    rig.tools.add(
+        "read",
+        [&](const auto& c, const auto&) {
+            const auto path = std::string(c.args.at("path").as_string());
+            return ok(c,
+                      std::string(path == "a" ? 100 * std::size_t{1024} : kStepOutputBudget, 'x'));
+        },
+        true);
+    rig.provider.push(
+        calls({call("r1", "read", {{"path", "a"}}), call("r2", "read", {{"path", "b"}})}));
+    rig.provider.push(say("ok"));
+    std::vector<Message> history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::vector<Message>& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services());
+            auto e = co_await agent.run("read both");
+            h = agent.history();
+            co_return e;
+        }(ex, rig, history);
+    });
+    std::size_t bytes = 0;
+    for (const auto* r : results_of(history[2])) {
+        bytes += r->content.size();
+    }
+    CHECK(bytes <= kStepOutputBudget);
 }

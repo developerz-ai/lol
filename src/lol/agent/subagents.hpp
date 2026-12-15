@@ -128,6 +128,7 @@ private:
     mutable std::mutex mu_;
     std::map<std::string, std::shared_ptr<Member>, std::less<>> members_;
     std::size_t background_started_ = 0;
+    bool closing_ = false; // shutdown began: no new background work runs uncancelled
     std::size_t running_ = 0;
 };
 

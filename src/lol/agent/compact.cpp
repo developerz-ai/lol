@@ -41,7 +41,7 @@ void cut_to(provider::Message& m, std::int64_t budget) {
     auto left = static_cast<std::size_t>(std::max<std::int64_t>(budget, 0)) * 4;
     auto cut = [&left](std::string& text) {
         if (text.size() > left) {
-            text.resize(left);
+            text.resize(utf8_prefix(text, left).size());
             text += "\n[… cut to fit the compact model's input]";
         }
         left -= std::min(left, text.size());

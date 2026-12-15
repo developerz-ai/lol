@@ -253,24 +253,69 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
     CHECK(obs.saw("compact main"));
 }
 
-TEST_CASE("agent: /compact without a compact model says so", "[agent][compact]") {
+TEST_CASE("agent: /compact without a compact model says so and changes nothing",
+          "[agent][compact]") {
     FakeProvider model;
     FakeTools tools;
     RecordingObserver obs;
     TempDir dir;
+    const auto before = rounds(12, "old tool output\nsecond line");
+    std::vector<Message> after;
     auto r = run_async([&](auto ex) {
-        return [](auto ex2, FakeProvider& m, FakeTools& t, RecordingObserver& o, TempDir& d)
-                   -> asio::awaitable<std::expected<void, std::string>> {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d,
+                  const std::vector<Message>& seed,
+                  std::vector<Message>& out) -> asio::awaitable<std::expected<void, std::string>> {
             AgentSpec spec;
             Agent agent(
                 ex2,
                 spec,
                 Services{m, t, o, d.path(), d.path(), nullptr, nullptr, nullptr, nullptr, nullptr});
-            co_return co_await agent.compact_now();
-        }(ex, model, tools, obs, dir);
+            REQUIRE(agent.restore(seed));
+            auto done = co_await agent.compact_now();
+            out = agent.history();
+            co_return done;
+        }(ex, model, tools, obs, dir, before, after);
     });
     REQUIRE_FALSE(r);
     CHECK(r.error() == "no compact model configured: cannot summarise");
+    CHECK(after == before); // no tool output elided by the failed command
+}
+
+TEST_CASE("summary: a cut message never ends inside a UTF-8 character", "[agent][compact]") {
+    FakeProvider p;
+    p.push(say("summary"));
+    // 3-byte characters: a cut at an arbitrary byte would split one.
+    std::string text;
+    while (text.size() < 100'000) {
+        text += "\u20ac";
+    }
+    std::vector<Message> h{user_message(text)};
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+            Compactor c(model, "cheap", "SUMMARISE", 8'001);
+            co_return co_await c.summarise(history, "sys", Pins{});
+        },
+        p,
+        h);
+    REQUIRE(r);
+    const auto sent = p.requests();
+    REQUIRE_FALSE(sent.empty());
+    bool cut = false;
+    for (const auto& m : sent.front().messages) {
+        const auto t = lol::provider::text_of(m);
+        const auto at = t.find("\n[\u2026 cut to fit");
+        if (at != std::string::npos) {
+            cut = true;
+            REQUIRE(at >= 3);
+            CHECK(t.substr(at - 3, 3) == "\u20ac"); // the last character before it is whole
+        }
+    }
+    CHECK(cut);
 }
 
 TEST_CASE("summary: a last message larger than the compact budget is cut, not sent whole",

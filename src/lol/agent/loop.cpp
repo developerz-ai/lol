@@ -190,14 +190,14 @@ asio::awaitable<std::expected<void, std::string>> Agent::maybe_compact(bool forc
     if (!force && (!threshold || before < *threshold)) {
         co_return std::expected<void, std::string>{};
     }
+    if (force && services_.compactor == nullptr) {
+        // Refused before anything changes: a failed /compact leaves the transcript as it was.
+        co_return std::unexpected("no compact model configured: cannot summarise");
+    }
     elide_old_tool_output(history_);
     auto after = estimate_tokens(history_);
     if (force || (threshold && after >= *threshold)) {
-        if (services_.compactor == nullptr) {
-            if (force) {
-                co_return std::unexpected("no compact model configured: cannot summarise");
-            }
-        } else {
+        if (services_.compactor != nullptr) {
             static const Pins no_pins;
             auto done = co_await services_.compactor->summarise(
                 history_, spec_.system, services_.pins != nullptr ? *services_.pins : no_pins);
@@ -242,8 +242,17 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
     if (auto refused = guard(call)) {
         outcome.result = std::move(*refused);
     } else {
+        // The tree a command checks is the one it started on: an edit landing while it runs
+        // (another agent's) makes its result stale, not current.
+        const auto started_epoch = services_.commands != nullptr ? services_.commands->epoch() : 0;
         outcome = co_await services_.tools.call(call, CallContext{spec_.name, services_.cwd});
         outcome.result.call_id = call.id;
+        if (call.name == "bash" && services_.commands != nullptr) {
+            if (auto code = bash_exit_code(outcome.result.content)) {
+                services_.commands->record(
+                    CommandRecord{spec_.name, string_arg(call, "command"), *code, started_epoch});
+            }
+        }
         // A successful state-changing call starts a new situation at once: identical reads or
         // test runs after it, even later in the same reply, are not a loop.
         // Only a file change counts as one: a serial `bash true` changes nothing it can prove.
@@ -321,12 +330,6 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
 void Agent::after_call(const provider::ToolCall& call,
                        const CallOutcome& outcome,
                        std::vector<std::string>& reminders) {
-    if (call.name == "bash" && services_.commands != nullptr) {
-        if (auto code = bash_exit_code(outcome.result.content)) {
-            services_.commands->record(
-                CommandRecord{spec_.name, string_arg(call, "command"), *code, 0});
-        }
-    }
     if (is_edit_tool(call.name) && !outcome.result.is_error && services_.commands != nullptr) {
         services_.commands->note_change(); // earlier test runs checked an older tree
     }
@@ -370,7 +373,7 @@ void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t 
             const auto room = cap - std::min(cap, shown + later);
             const auto head_len =
                 std::min(kSpillPreview, room > kSpillNoticeMax ? room - kSpillNoticeMax : 0);
-            const auto head = std::string_view(r.content).substr(0, head_len);
+            const auto head = utf8_prefix(r.content, head_len);
             r.content = std::format("{}{}[… output saved: {} ({} lines, {} bytes) — page it with "
                                     "read/grep]",
                                     head,
@@ -385,6 +388,7 @@ void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t 
                 "({}); rerun the call on its own",
                 saved.error());
             r.is_error = true;
+            shown += r.content.size();
         }
     }
 }
@@ -420,6 +424,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     }
     if (!user_text.empty()) {
         services_.tools.begin_turn(spec_.name);
+        truncated_streak_ = 0; // a new request gets its own retries
         // After an Esc mid-stream the last message is the unanswered user turn: extend it.
         if (!history_.empty() && history_.back().role == provider::Role::user) {
             history_.back().parts.emplace_back(provider::Text{"\n\n" + user_text});

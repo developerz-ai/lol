@@ -30,7 +30,7 @@ struct CommandRecord {
     std::string agent;
     std::string command;
     int exit_code = 0;
-    std::uint64_t epoch = 0; // the change epoch it ran in (CommandLog stamps it)
+    std::uint64_t epoch = 0; // the change epoch when it started; an edit after it → stale
 };
 
 // Every `bash` call of the run, from every agent, with the exit code its result reported.

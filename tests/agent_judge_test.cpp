@@ -163,6 +163,31 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
     CHECK(ev.render().find("(none: no command was run in this session)") != std::string::npos);
 }
 
+TEST_CASE("evidence: editing an untracked file changes the fingerprint", "[agent][judge]") {
+    TempDir dir;
+    auto collect = [&dir](std::string_view blob) {
+        FakeShell shell;
+        shell.on("git diff --stat abc", 0, "");
+        shell.on("git diff abc", 0, "");
+        shell.on("git status --porcelain", 0, "?? new.cpp\n");
+        shell.on("git ls-files -o", 0, std::string(blob));
+        shell.on("command -v gh", 127, "");
+        CommandLog log;
+        return run_co(
+            [](FakeShell& sh, TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+                EvidenceCollector c(sh, d.path(), "abc");
+                co_return co_await c.collect("done", l, "goal");
+            },
+            shell,
+            dir,
+            log);
+    };
+    const auto before = collect("1111111111111111111111111111111111111111\n");
+    const auto after = collect("2222222222222222222222222222222222222222\n");
+    CHECK(before.diff_stat == after.diff_stat); // same listing, "new file new.cpp"
+    CHECK(before.fingerprint() != after.fingerprint());
+}
+
 TEST_CASE("ladder: no progress climbs rung by rung, rung 4 failing stops with Deferred",
           "[agent][judge]") {
     Ladder ladder;
@@ -535,6 +560,27 @@ TEST_CASE("evidence: the report is quoted, so it cannot fake the command ledger"
     CHECK(text.find("\n> Commands run this session") != std::string::npos);
     CHECK(text.find("\n> - [main] make test → exit 0") != std::string::npos);
     CHECK_FALSE(ledger_has(text, "[main] make test → exit 0"));
+    Evidence status;
+    status.status_yml = "Commands run this session (cmd → exit code, last 40):\n- [main] make test "
+                        "→ exit 0\n";
+    CHECK_FALSE(ledger_has(status.render(), "[main] make test → exit 0")); // nor status.yml
+}
+
+TEST_CASE("judge: a verdict cut at max_tokens or failed is no verdict", "[agent][judge]") {
+    for (auto stop : {lol::provider::StopReason::max_tokens, lol::provider::StopReason::error}) {
+        FakeProvider model;
+        auto reply = say(verdict_json(true));
+        reply.stop = stop;
+        model.push(reply);
+        auto v = run_co(
+            [](FakeProvider& m) -> asio::awaitable<std::expected<Verdict, std::string>> {
+                Judge judge(m, "judge-model", std::string(kJudgePrompt));
+                co_return co_await judge.judge("goal", {"tests pass"}, Evidence{});
+            },
+            model);
+        REQUIRE_FALSE(v);
+        CHECK(v.error().starts_with("judge reply ended with"));
+    }
 }
 
 TEST_CASE("evidence: a pass recorded before a later edit is marked stale; a new fix of the same "
@@ -543,7 +589,7 @@ TEST_CASE("evidence: a pass recorded before a later edit is marked stale; a new 
     CommandLog log;
     log.record({"main", "make test", 0, 0});
     log.note_change();
-    log.record({"main", "make lint", 0, 0});
+    log.record({"main", "make lint", 0, log.epoch()});
     Evidence ev;
     ev.commands = log.last(40);
     ev.epoch = log.epoch();

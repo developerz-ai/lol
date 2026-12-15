@@ -65,13 +65,18 @@ inline Message say(std::string text) {
 // For a strict fake judge: does the evidence's command ledger (not the final message, which may
 // claim anything) hold exactly this entry, e.g. "[main] sh test.sh → exit 0"?
 inline bool ledger_has(std::string_view prompt, std::string_view entry) {
-    constexpr std::string_view kHead = "Commands run this session";
-    auto from = prompt.rfind(kHead); // the real section: the quoted report comes first
+    constexpr std::string_view kHead = "\nCommands run this session";
+    // The quoted report comes before the ledger and its lines start with "> ", so the first
+    // line-start "Diff vs" ends the real ledger; status.yml and the rest come after it.
+    const auto end = prompt.find("\nDiff vs");
+    if (end == std::string_view::npos) {
+        return false;
+    }
+    const auto from = prompt.rfind(kHead, end);
     if (from == std::string_view::npos) {
         return false;
     }
-    auto section = prompt.substr(from);
-    section = section.substr(0, section.find("\nDiff vs")); // keeps the last entry's newline
+    const auto section = prompt.substr(from, end + 1 - from); // keeps the last entry's newline
     return section.find(std::format("\n- {}\n", entry)) != std::string_view::npos;
 }
 
