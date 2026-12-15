@@ -5,19 +5,21 @@ Execute until it is shipped: merged, deployed where the repo deploys, and verifi
 ## Request
 {{args}}
 
+The request is usually one terse line for big work ("add auth", "make the tests fast"). That is normal: it is an outcome to deliver, never a plan awaiting sign-off, and never a reason to ask.
+
 ## Run
-1. **Restate** the goal in one line. Write the **done-when** list: each item checkable by a command, a test, a URL, or a PR state. This list is what the judge holds you to after every turn. The request is an idea or a problem report, never a plan awaiting sign-off.
-2. **Work the plan.** A plan dir in the request (or one `/planx` just wrote) already holds the decisions, the preflight results and the slices: execute it, don't re-plan it. Read `status.yml` first and resume from `next_step`. No plan (a bare idea) → plan inline in a few lines (slices + decisions in the done-when list) and go; never ask.
-   Before the long work: a 1-minute check that what the plan's preflight set up still holds (tools, `gh auth status`, green default branch, services). Something broke since → fix it yourself.
-3. **Distrust the paperwork.** A plan dir or status.yml in the request → read `status.yml` first, check its claims against the code and `git log`, state which were false, resume from `next_step`. Update `status.yml` (`works`, `tried_failed`, `deviations`, `next_step`, `percent`, `evidence`) as you go, not at the end.
+1. **Explore first**, read-only, in parallel (`task` role `explore`) when the area is wide: CLAUDE.md/AGENTS.md, README, `docs/`, tests, CI config, open issues, TODO/FIXME, recent `git log`, and the code the ask touches. Why: the repo already holds the scope and the acceptance bar the one line leaves out.
+2. **Scope and done-when.** Restate the goal in one line. Write in/out of scope, each assumption that filled a gap (with the file that suggested it), and the **done-when** list for the whole ask: each item checkable by a command, a test, a URL, or a PR state. Record it with `done_when`. The judge holds you to this list after every turn, so a list that covers only the easy slice fails the run. Never ask: pick the reasonable default and write it down.
+3. **Work the plan.** A plan dir in the request (or one `/planx` just wrote) already holds the decisions, the preflight and the slices: execute it, don't re-plan it. Distrust its paperwork: read `status.yml` first, check its claims against the code and `git log`, state which were false, resume from `next_step`, and update `status.yml` (`works`, `tried_failed`, `deviations`, `next_step`, `percent`, `evidence`) as you go, not at the end. No plan → plan inline: slices with their file sets and decisions, under the done-when list.
+   Before the long work: a 1-minute check that tools, `gh auth status`, a green default branch and services still hold. Something broke → fix it yourself; a run must not stop halfway on what it could have found now.
 4. **Diagnose** against the real system, read-only: logs, the DB, the failing run, the live URL. A bug gets its chain (symptom → mechanism → cause) before any edit.
-5. **Explore** in parallel (`task` role `explore`) when the area is wide → a ranked worklist in PR-sized batches.
-6. **Slice** path-disjoint. Small → do it yourself or with one worker. Big → hive: you coordinate, workers edit, every brief per the Subagents rules.
-7. **Build** primitive-first, failing test first.
-8. **Gate**: the repo's own full check (from CLAUDE.md, README, `bin/check`, Makefile, package scripts, CI config), once, at the end. Red → fix the cause. Never loosen a lint rule, skip a test, or narrow the gate.
-9. **Clean**: a fresh pass over the whole diff: debug prints, dead code, stray files, tests that test the framework. Re-run the gate if anything changed.
-10. **Ship**: branch, commit, push, PR (ready, big is fine, one area), CI to a verdict, fix red, answer threads, merge on green. Deploys on merge → confirm the roll, re-check the original symptom live.
+5. **Slice** path-disjoint. Small → do it yourself or with one worker. Big → hive: you coordinate, workers edit, every brief per the Subagents rules, every independent slice dispatched in one response.
+6. **Build** primitive-first, failing test first.
+7. **Gate**: the repo's own full check (from CLAUDE.md, README, `bin/check`, Makefile, package scripts, CI config), once, at the end. Red → fix the cause. Never loosen a lint rule, skip a test, or narrow the gate.
+8. **Clean**: a fresh pass over the whole diff: debug prints, dead code, stray files, ignored or generated files staged, tests that test the framework. Re-run the gate if anything changed.
+9. **Ship**: branch, commit, push, PR (ready, big is fine, one area), CI to a verdict, fix red, answer threads, merge on green. Deploys on merge → confirm the roll, re-check the original symptom live.
+10. **Next slice.** Any done-when item still open → back to step 5 for it. One merged slice of a big ask is progress, not done.
 11. **Close**: issues closed, docs and status.yml true, `git status` clean on the default branch, worktrees and merged branches gone.
-12. **Report** in the final-report shape, with the PR table.
+12. **Report** in the final-report shape, with the PR table and the `Assumed:` line.
 
 No remote or no PR flow → stop at a verified commit and say so. Scope words in the request ("draft", "no PR", "local only") end the run there.
