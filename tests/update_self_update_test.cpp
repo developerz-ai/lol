@@ -1,0 +1,251 @@
+#include "lol/update/replace.hpp"
+#include "lol/update/self_update.hpp"
+
+#include "support/update_fakes.hpp"
+#include <unistd.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+using namespace lol::update;
+using test::FakeHttp;
+using test::FakeRelease;
+using test::TempDir;
+using test::TestSigner;
+
+namespace {
+
+constexpr std::string_view kOld = "0.1.0";
+constexpr std::string_view kOldBinary = "#!/bin/sh\necho 'lol 0.1.0'\n"; // fake_binary(kOld)
+
+// An installed lol at <tmp>/bin/lol, updated through the fakes with a test release key.
+struct Fixture {
+    TempDir tmp;
+    std::filesystem::path dir = tmp.path() / "bin";
+    std::filesystem::path exe = dir / "lol";
+    TestSigner signer;
+    FakeHttp http;
+
+    Fixture() {
+        std::filesystem::create_directories(dir);
+        test::write_file(exe, kOldBinary, 0755);
+    }
+
+    [[nodiscard]] Options options() const {
+        return Options{.current_version = kOld,
+                       .exe = exe,
+                       .pre = false,
+                       .target = kTarget,
+                       .public_key = signer.public_key(),
+                       .api = test::kApi,
+                       .smoke_timeout = std::chrono::milliseconds{5000}};
+    }
+
+    [[nodiscard]] Error fails() {
+        auto r = self_update(options(), http);
+        REQUIRE(!r.has_value());
+        return r.error();
+    }
+
+    // The installed binary is untouched and nothing else is in its directory.
+    void untouched() const {
+        CHECK(test::read_file(exe) == kOldBinary);
+        CHECK(test::listing(dir) == std::vector<std::string>{"lol"});
+    }
+};
+
+FakeRelease newer() {
+    return FakeRelease{.version = "0.2.0", .binary = test::fake_binary("0.2.0")};
+}
+
+} // namespace
+
+TEST_CASE("update refuses a release whose SHA256SUMS signature is wrong", "[update]") {
+    Fixture f;
+    SECTION("signed by another key") {
+        newer().publish(f.http, TestSigner{});
+    }
+    SECTION("sums edited after signing") {
+        newer().publish(f.http, f.signer, [](auto& assets) { assets["SHA256SUMS"] += "\n"; });
+    }
+    SECTION("signature missing") {
+        newer().publish(f.http, f.signer, [](auto& assets) { assets.erase("SHA256SUMS.sig"); });
+    }
+    const auto e = f.fails();
+    CHECK((e.code == Code::bad_signature || e.code == Code::no_asset));
+    f.untouched();
+}
+
+TEST_CASE("update refuses an asset whose sha256 is not the signed one", "[update]") {
+    Fixture f;
+    const auto asset = binary_asset_name(kTarget);
+    newer().publish(f.http, f.signer, [&](auto& assets) {
+        const auto evil = test::fake_binary("6.6.6");
+        assets[asset] = test::gzip(evil, crc32(evil));
+    });
+    CHECK(f.fails().code == Code::bad_checksum);
+    f.untouched();
+}
+
+TEST_CASE("update refuses a release without this target's asset", "[update]") {
+    Fixture f;
+    auto release = newer();
+    release.target = "linux-riscv64";
+    release.publish(f.http, f.signer);
+    CHECK(f.fails().code == Code::no_asset);
+    f.untouched();
+}
+
+TEST_CASE("update refuses a corrupt download that matches its checksum", "[update]") {
+    Fixture f;
+    auto release = newer();
+    release.publish(f.http, f.signer);
+    // Re-publish with a gzip whose CRC is wrong but whose SHA-256 is the signed one.
+    FakeHttp http;
+    const auto asset = binary_asset_name(kTarget);
+    release.publish(http, f.signer, [&](auto& assets) {
+        const auto bad = test::gzip(release.binary, crc32(release.binary) ^ 1U);
+        assets[asset] = bad;
+        std::string sums = std::format("{}  {}\n", FakeRelease::sha256(bad), asset);
+        assets["SHA256SUMS"] = sums;
+        assets["SHA256SUMS.sig"] = f.signer.sign(sums);
+    });
+    auto r = self_update(f.options(), http);
+    REQUIRE(!r.has_value());
+    CHECK(r.error().code == Code::corrupt);
+    f.untouched();
+}
+
+TEST_CASE("update refuses a binary that fails its smoke test, leaving no temp file", "[update]") {
+    Fixture f;
+    auto release = newer();
+    SECTION("wrong version") {
+        release.binary = test::fake_binary("0.2.1");
+    }
+    SECTION("exits non-zero") {
+        release.binary = "#!/bin/sh\necho 'lol 0.2.0'\nexit 3\n";
+    }
+    SECTION("not executable on this machine") {
+        release.binary = std::string(64, '\x7f');
+    }
+    SECTION("hangs") {
+        release.binary = "#!/bin/sh\nexec sleep 30\n";
+    }
+    release.publish(f.http, f.signer);
+    auto options = f.options();
+    options.smoke_timeout = std::chrono::milliseconds{500};
+    auto r = self_update(options, f.http);
+    REQUIRE(!r.has_value());
+    CHECK(r.error().code == Code::smoke_failed);
+    f.untouched();
+}
+
+TEST_CASE("update refuses an unwritable directory with the sudo hint", "[update]") {
+    if (::geteuid() == 0) {
+        SKIP("root writes anywhere");
+    }
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    const auto e = [&] {
+        const test::ReadOnlyDir read_only{f.dir};
+        return f.fails();
+    }();
+    CHECK(e.code == Code::not_writable);
+    CHECK(e.fix == "sudo lol update");
+    // Fails before downloading anything big.
+    CHECK(f.http.requests().size() == 1);
+    f.untouched();
+}
+
+TEST_CASE("update refuses a package-managed binary", "[update]") {
+    Fixture f;
+    newer().publish(f.http, f.signer);
+    auto options = f.options();
+    for (const auto* path : {"/usr/bin/lol",
+                             "/nix/store/abc-lol/bin/lol",
+                             "/snap/lol/1/lol",
+                             "/opt/homebrew/bin/lol",
+                             "/var/lib/.linuxbrew/bin/lol"}) {
+        INFO(path);
+        options.exe = path;
+        auto r = self_update(options, f.http);
+        REQUIRE(!r.has_value());
+        CHECK(r.error().code == Code::package_managed);
+    }
+    CHECK(!package_manager_of("/usr/local/bin/lol").has_value());
+    CHECK(!package_manager_of("/srv/me/.local/bin/lol").has_value());
+}
+
+TEST_CASE("update reports network and API failures", "[update]") {
+    Fixture f;
+    SECTION("API down") {
+        f.http.fail(std::format("{}/releases/latest", test::kApi),
+                    Error{.code = Code::network, .message = "HTTP 503", .fix = {}});
+        CHECK(f.fails().code == Code::network);
+    }
+    SECTION("asset download fails") {
+        newer().publish(f.http, f.signer);
+        f.http.fail("https://cdn.test/v0.2.0/" + binary_asset_name(kTarget),
+                    Error{.code = Code::network, .message = "connection reset", .fix = {}});
+        CHECK(f.fails().code == Code::network);
+    }
+    SECTION("this build's version is not semver") {
+        newer().publish(f.http, f.signer);
+        auto options = f.options();
+        options.current_version = "dev";
+        CHECK(self_update(options, f.http).error().code == Code::bad_release);
+    }
+    f.untouched();
+}
+
+TEST_CASE("update says up to date when the latest release is not newer", "[update]") {
+    Fixture f;
+    FakeRelease{.version = std::string{kOld}, .binary = std::string{kOldBinary}}.publish(f.http,
+                                                                                         f.signer);
+    const auto r = self_update(f.options(), f.http);
+    REQUIRE(r.has_value());
+    REQUIRE(std::holds_alternative<UpToDate>(*r));
+    CHECK(describe(*r) == "lol 0.1.0 is up to date\n");
+    CHECK(f.http.requests().size() == 1);
+    f.untouched();
+}
+
+TEST_CASE("update installs a newer release atomically", "[update]") {
+    Fixture f;
+    const auto release = newer();
+    release.publish(f.http, f.signer);
+    // A stage left by a killed update (pid that cannot exist) is swept.
+    test::write_file(f.dir / ".lol.update.2147483646", "junk", 0600);
+
+    const auto r = self_update(f.options(), f.http);
+    REQUIRE(r.has_value());
+    const auto& updated = std::get<Updated>(*r);
+    CHECK(updated.from == "0.1.0");
+    CHECK(updated.to == "0.2.0");
+    CHECK(describe(*r) == "lol 0.1.0 → 0.2.0\n## What's changed\n* feat: faster\n");
+    CHECK(test::read_file(f.exe) == release.binary);
+    CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
+    const auto perms = std::filesystem::status(f.exe).permissions();
+    CHECK((perms & std::filesystem::perms::owner_exec) != std::filesystem::perms::none);
+    REQUIRE(smoke_test(f.exe, "0.2.0", std::chrono::milliseconds{5000}).has_value());
+}
+
+TEST_CASE("update --pre considers pre-releases", "[update]") {
+    Fixture f;
+    const FakeRelease rc{
+        .version = "0.2.0-rc.1", .binary = test::fake_binary("0.2.0-rc.1"), .prerelease = true};
+    rc.publish(f.http, f.signer);
+    // /releases (the list) carries the rc; /releases/latest (stable only) still says 0.1.0.
+    f.http.serve(
+        std::format("{}/releases?per_page=30", test::kApi),
+        "[" + f.http.get(std::format("{}/releases/latest", test::kApi), 1U << 20U).value() + "]");
+    FakeRelease{.version = std::string{kOld}, .binary = std::string{kOldBinary}}.publish(f.http,
+                                                                                         f.signer);
+
+    REQUIRE(std::holds_alternative<UpToDate>(self_update(f.options(), f.http).value()));
+    auto options = f.options();
+    options.pre = true;
+    const auto r = self_update(options, f.http);
+    REQUIRE(r.has_value());
+    CHECK(std::get<Updated>(*r).to == "0.2.0-rc.1");
+    CHECK(test::read_file(f.exe) == rc.binary);
+}

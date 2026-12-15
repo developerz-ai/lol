@@ -1,0 +1,124 @@
+#!/bin/sh
+# Installs lol, the coding agent CLI: curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
+#
+# Downloads the static binary for this machine from GitHub Releases, verifies the Ed25519
+# signature on SHA256SUMS (with OpenSSL 3; else SHA-256 only, and says so) and the binary's
+# SHA-256, then installs it to ~/.local/bin/lol and runs `lol init` when on a terminal.
+#
+# Environment:
+#   LOL_VERSION       tag to install, e.g. v0.1.0 (default: the latest release)
+#   LOL_INSTALL_DIR   where lol goes (default: ~/.local/bin)
+#   LOL_RELEASES_URL  releases base URL (default: https://github.com/developerz-ai/lol/releases)
+set -eu
+
+releases=${LOL_RELEASES_URL:-https://github.com/developerz-ai/lol/releases}
+version=${LOL_VERSION:-latest}
+install_dir=${LOL_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
+
+# The release signing key (src/lol/update/pubkey.hpp holds the same key, raw).
+pubkey='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAlruTZqiTsySDGMDEEJe+Kaj2BYSsi4YO3ptSHvfnD2I=
+-----END PUBLIC KEY-----'
+
+say() { printf 'lol install: %s\n' "$*" >&2; }
+die() {
+    say "$*"
+    exit 1
+}
+
+case $(uname -s) in
+Linux) ;;
+*) die "lol ships for Linux only for now (x86_64, aarch64); macOS comes after v1. Build from source: https://github.com/developerz-ai/lol" ;;
+esac
+case $(uname -m) in
+x86_64 | amd64) target=linux-x86_64 ;;
+aarch64 | arm64) target=linux-aarch64 ;;
+*) die "no lol build for $(uname -m); build from source: https://github.com/developerz-ai/lol" ;;
+esac
+asset="lol-$target.gz"
+
+if [ "$version" = latest ]; then
+    base="$releases/latest/download"
+else
+    base="$releases/download/$version"
+fi
+
+if command -v curl >/dev/null 2>&1; then
+    fetch() { curl -fsSL --proto '=https,file' --retry 3 -o "$2" "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+    fetch() { wget -q -O "$2" "$1"; }
+else
+    die "needs curl or wget"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+else
+    die "needs sha256sum or shasum"
+fi
+command -v gzip >/dev/null 2>&1 || die "needs gzip"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/lol-install.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
+
+say "downloading $asset ($version)"
+fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
+fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: $base/SHA256SUMS"
+fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || die "download failed: $base/SHA256SUMS.sig"
+
+# Signature first: a checksum from the same release only proves the bytes arrived intact.
+if command -v openssl >/dev/null 2>&1 && openssl version 2>/dev/null | grep -q '^OpenSSL [3-9]'; then
+    printf '%s\n' "$pubkey" >"$tmp/pubkey.pem"
+    openssl pkeyutl -verify -pubin -inkey "$tmp/pubkey.pem" -rawin \
+        -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||
+        die "SHA256SUMS is not signed by the lol release key; nothing was installed"
+    say "signature ok"
+else
+    say "OpenSSL 3 not found: checking SHA-256 only (the release signature was not verified)"
+fi
+
+want=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")
+[ -n "$want" ] || die "SHA256SUMS does not list $asset"
+[ "$(sha256 "$tmp/$asset")" = "$want" ] || die "$asset checksum mismatch; nothing was installed"
+
+gzip -dc "$tmp/$asset" >"$tmp/lol" || die "$asset does not decompress"
+chmod 0755 "$tmp/lol"
+installed=$("$tmp/lol" --version) || die "the downloaded binary does not run on this machine"
+case $installed in
+"lol "*) ;;
+*) die "the downloaded binary printed '$installed', not a lol version" ;;
+esac
+
+mkdir -p "$install_dir"
+# Copy next to the target, then rename: atomic, and a running lol keeps its old inode.
+cp "$tmp/lol" "$install_dir/.lol.install.$$"
+mv -f "$install_dir/.lol.install.$$" "$install_dir/lol" || {
+    rm -f "$install_dir/.lol.install.$$"
+    die "cannot write $install_dir/lol"
+}
+say "installed $installed to $install_dir/lol"
+
+case ":$PATH:" in
+*":$install_dir:"*) ;;
+*)
+    case ${SHELL:-} in
+    */zsh) rc="$HOME/.zshrc" line="export PATH=\"$install_dir:\$PATH\"" ;;
+    */bash) rc="$HOME/.bashrc" line="export PATH=\"$install_dir:\$PATH\"" ;;
+    */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$install_dir\"" ;;
+    *) rc="$HOME/.profile" line="export PATH=\"$install_dir:\$PATH\"" ;;
+    esac
+    if ! grep -qsF "$line" "$rc"; then
+        mkdir -p "$(dirname "$rc")"
+        printf '\n%s\n' "$line" >>"$rc"
+        say "added $install_dir to PATH in $rc (open a new shell, or: $line)"
+    fi
+    ;;
+esac
+
+# `curl | sh` keeps stdin on the pipe, so ask the terminal directly.
+if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+    "$install_dir/lol" init </dev/tty || say "lol init did not finish; run it any time: lol init"
+fi
