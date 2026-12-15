@@ -126,7 +126,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(lol->write("/exit\r"));
     const auto exit = lol->wait(10s);
     REQUIRE(exit.has_value());
-    CHECK(exit->code == 0);
+    CHECK(exit.value().code == 0);
 
     std::this_thread::sleep_for(3s);
     reaper.reap_orphans(lol->pid());

@@ -82,7 +82,7 @@ TEST_CASE("e2e: lol -p with no provider says how to set one up and exits 2", "[e
     const auto exit = child->wait(std::chrono::seconds{30});
     REQUIRE(exit.has_value());
     INFO(child->err());
-    CHECK(exit->code == 2);
+    CHECK(exit.value().code == 2);
     CHECK(child->err().find("lol init") != std::string::npos);
 }
 
@@ -127,7 +127,7 @@ TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {
         boost::system::error_code ec;
         auto v = boost::json::parse(line, ec);
         INFO(line);
-        REQUIRE_FALSE(ec);
+        REQUIRE(!ec);
         REQUIRE(v.is_object());
         REQUIRE(v.as_object().contains("t"));
         CHECK(known.contains(std::string{v.as_object().at("t").as_string()}));

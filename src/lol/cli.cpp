@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cmath>
 #include <format>
+#include <memory>
 #include <system_error>
 #include <type_traits>
 
@@ -22,8 +23,9 @@ void append_word(std::string& prompt, std::string_view word) {
 template <class T>
 std::expected<T, ParseError> positive(std::string_view flag, std::string_view text) {
     T out{};
-    const auto* const end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data(), end, out);
+    const char* const begin = std::to_address(text.begin());
+    const char* const end = std::to_address(text.end());
+    const auto [ptr, ec] = std::from_chars(begin, end, out);
     bool ok = ec == std::errc{} && ptr == end && out > T{};
     if constexpr (std::is_floating_point_v<T>) {
         ok = ok && std::isfinite(out);

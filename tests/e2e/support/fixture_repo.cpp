@@ -17,7 +17,7 @@ std::filesystem::path fixtures_dir() {
 }
 
 std::vector<std::string> git_env(const std::filesystem::path& home) {
-    const char* path = std::getenv("PATH");
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
     return {
         std::format("PATH={}", path ? path : "/usr/bin:/bin"),
         std::format("HOME={}", home.string()),

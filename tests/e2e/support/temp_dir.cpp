@@ -12,7 +12,7 @@
 namespace lol::e2e {
 
 TempDir::TempDir(std::string_view prefix) {
-    const char* base = std::getenv("TMPDIR");
+    const char* base = std::getenv("TMPDIR"); // NOLINT(concurrency-mt-unsafe): tests never setenv
     std::string tmpl = std::format("{}/lol-e2e-{}-XXXXXX", base && *base ? base : "/tmp", prefix);
     if (::mkdtemp(tmpl.data()) == nullptr) {
         // Test setup boundary: a test without its temp dir cannot run, so this throws.

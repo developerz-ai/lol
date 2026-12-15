@@ -35,7 +35,7 @@ TEST_CASE("app: worktree names that could escape or confuse git are refused", "[
           "0123456789012345678901234567890123456789012345678901234567890123456789"}) {
         INFO(bad);
         const auto r = check_worktree_name(bad);
-        REQUIRE_FALSE(r.has_value());
+        REQUIRE(!r.has_value());
         CHECK(r.error().exit == Exit::config);
     }
     CHECK(check_worktree_name("feat-1.2_x").has_value());
@@ -64,7 +64,7 @@ TEST_CASE("app: ensure_worktree outside a git repo fails with git's reason", "[a
     TempDir dir;
     GitRunner git{dir.path()};
     const auto r = ensure_worktree(dir.path(), "wt", git.runner());
-    REQUIRE_FALSE(r.has_value());
+    REQUIRE(!r.has_value());
     CHECK(r.error().message.find("git") != std::string::npos);
 }
 
@@ -116,7 +116,7 @@ TEST_CASE("app: a failing setup command is an error with the fix", "[app]") {
     git.git(root, {"add", "CLAUDE.md"});
     git.git(root, {"commit", "-q", "-m", "c"});
     const auto r = ensure_worktree(root, "wt", git.runner());
-    REQUIRE_FALSE(r.has_value());
+    REQUIRE(!r.has_value());
     CHECK(r.error().message.find("bin/setup") != std::string::npos);
     CHECK(r.error().fix.find("bin/setup") != std::string::npos);
 }
@@ -127,7 +127,7 @@ TEST_CASE("app: a dir in the worktree slot that is not a worktree is refused", "
     const auto root = make_repo(git, dir.path(), false);
     std::filesystem::create_directories(root / ".claude" / "worktrees" / "junk");
     const auto r = ensure_worktree(root, "junk", git.runner());
-    REQUIRE_FALSE(r.has_value());
+    REQUIRE(!r.has_value());
     CHECK(r.error().exit == Exit::config);
 }
 

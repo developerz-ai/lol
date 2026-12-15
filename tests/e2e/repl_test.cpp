@@ -30,7 +30,7 @@ TEST_CASE("e2e: the REPL answers a prompt and /exit quits with 0", "[e2e]") {
     REQUIRE(lol->write("/exit\r"));
     const auto exit = lol->wait(10s);
     REQUIRE(exit.has_value());
-    CHECK(exit->code == 0);
+    CHECK(exit.value().code == 0);
 }
 
 TEST_CASE("e2e: Enter while the agent works queues the message for the next tool boundary",
@@ -71,5 +71,5 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     REQUIRE(lol->write("/exit\r"));
     const auto exit = lol->wait(10s);
     REQUIRE(exit.has_value());
-    CHECK(exit->code == 0);
+    CHECK(exit.value().code == 0);
 }

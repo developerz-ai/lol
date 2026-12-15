@@ -76,8 +76,10 @@ int main(int argc, char** argv) {
         }
     }
     std::free(buf); // NOLINT(*-no-malloc): getline's buffer is malloc'd by contract
-    while (linger) {
-        ::pause();
+    if (linger) {
+        for (;;) { // like a server that ignores EOF: only a signal ends it
+            ::pause();
+        }
     }
     return 0;
 }

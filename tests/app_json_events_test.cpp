@@ -24,7 +24,7 @@ struct Sink {
                       }};
 
     [[nodiscard]] boost::json::object last() const {
-        REQUIRE_FALSE(lines.empty());
+        REQUIRE(!lines.empty());
         REQUIRE(lines.back().ends_with('\n'));
         return boost::json::parse(lines.back()).as_object();
     }

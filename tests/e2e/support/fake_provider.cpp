@@ -15,12 +15,13 @@
 #include <cstring>
 #include <format>
 #include <string_view>
+#include <system_error>
 
 namespace lol::e2e {
 
 namespace {
 
-constexpr std::size_t kMaxRequest = 64U * 1024U * 1024U;
+constexpr std::size_t kMaxRequest = std::size_t{64} * 1024 * 1024;
 
 std::string lower(std::string_view s) {
     std::string out(s);
@@ -127,7 +128,7 @@ std::string HttpRequest::header(std::string_view name) const {
 std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Responder responder) {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-        return std::unexpected(std::format("socket: {}", std::strerror(errno)));
+        return std::unexpected(std::format("socket: {}", std::generic_category().message(errno)));
     }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -138,13 +139,14 @@ std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Re
     auto* const sa = reinterpret_cast<sockaddr*>(&addr); // NOLINT(*-reinterpret-cast)
     if (::bind(fd, sa, sizeof addr) != 0 || ::listen(fd, 64) != 0 ||
         ::getsockname(fd, sa, &len) != 0) {
-        const auto err = std::format("bind/listen 127.0.0.1:0: {}", std::strerror(errno));
+        const auto err =
+            std::format("bind/listen 127.0.0.1:0: {}", std::generic_category().message(errno));
         ::close(fd);
         return std::unexpected(err);
     }
     const int wake = ::eventfd(0, EFD_CLOEXEC);
     if (wake < 0) {
-        const auto err = std::format("eventfd: {}", std::strerror(errno));
+        const auto err = std::format("eventfd: {}", std::generic_category().message(errno));
         ::close(fd);
         return std::unexpected(err);
     }

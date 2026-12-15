@@ -12,6 +12,7 @@
 #include <cstring>
 #include <format>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 extern char** environ;
@@ -80,7 +81,7 @@ private:
 };
 
 std::string errno_text(std::string_view what, int err) {
-    return std::format("{}: {}", what, std::strerror(err));
+    return std::format("{}: {}", what, std::generic_category().message(err));
 }
 
 // The child's environment: ours, plus the non-interactive settings (16 § Processes) so git

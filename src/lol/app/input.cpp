@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <system_error>
 
 namespace lol::app {
 
@@ -38,13 +39,14 @@ std::expected<std::string, std::string> read_piped_stdin(std::size_t max_bytes) 
             if (errno == EBADF) {
                 return out; // stdin closed by the caller: no input
             }
-            return std::unexpected(std::format("reading stdin: {}", std::strerror(errno)));
+            return std::unexpected(
+                std::format("reading stdin: {}", std::generic_category().message(errno)));
         }
         out.append(buf.data(), static_cast<std::size_t>(n));
         if (out.size() > max_bytes) {
             return std::unexpected(std::format(
                 "stdin is over {} MB; save it to a file and name the path in the prompt",
-                max_bytes / (1024 * 1024)));
+                max_bytes / (std::size_t{1024} * 1024)));
         }
     }
 }

@@ -12,6 +12,7 @@
 #include <csignal>
 #include <cstring>
 #include <format>
+#include <system_error>
 #include <utility>
 
 extern char** environ;
@@ -23,7 +24,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 std::string errno_text(std::string_view what) {
-    return std::format("{}: {}", what, std::strerror(errno));
+    return std::format("{}: {}", what, std::generic_category().message(errno));
 }
 
 std::vector<char*> c_strings(std::vector<std::string>& strings) {
@@ -133,7 +134,7 @@ std::expected<Child, std::string> Child::spawn(const SpawnOptions& options) {
         }
         sigset_t none;
         ::sigemptyset(&none);
-        ::sigprocmask(SIG_SETMASK, &none, nullptr);
+        ::pthread_sigmask(SIG_SETMASK, &none, nullptr);
         if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
             ::_exit(126);
         }
