@@ -1,28 +1,46 @@
 plan: 101-lol-v1-end-to-end
 title: lol v1 end to end
-status: not_started
+status: in_progress
 created_by: claude
-worked_by: ""
+worked_by: "claude (coordinator + 12 slice agents)"
 owner: developerz-ai
-percent: 0
-current_focus: ""
+percent: 55
+current_focus: "landing config (#16), provider (#19), tools (#18), agent (#21); then app (#14) wires them end to end; then release v0.1.0"
 slices:
-  - { file: 01-build-and-deps.md, status: not_started, percent: 0 }
-  - { file: 02-net.md, status: not_started, percent: 0 }
-  - { file: 03-config.md, status: not_started, percent: 0 }
-  - { file: 04-store.md, status: not_started, percent: 0 }
-  - { file: 05-provider.md, status: not_started, percent: 0 }
-  - { file: 06-tools.md, status: not_started, percent: 0 }
-  - { file: 07-agent.md, status: not_started, percent: 0 }
-  - { file: 08-ui.md, status: not_started, percent: 0 }
-  - { file: 09-app.md, status: not_started, percent: 0 }
-  - { file: 10-update-release.md, status: not_started, percent: 0 }
-  - { file: 11-site.md, status: not_started, percent: 0 }
-  - { file: 12-bench-eval.md, status: not_started, percent: 0 }
-evidence: []
+  - { file: 01-build-and-deps.md, status: done, percent: 100 }
+  - { file: 02-net.md, status: done, percent: 100 }
+  - { file: 03-config.md, status: in_progress, percent: 90 }
+  - { file: 04-store.md, status: done, percent: 100 }
+  - { file: 05-provider.md, status: in_progress, percent: 90 }
+  - { file: 06-tools.md, status: in_progress, percent: 90 }
+  - { file: 07-agent.md, status: in_progress, percent: 85 }
+  - { file: 08-ui.md, status: done, percent: 100 }
+  - { file: 09-app.md, status: in_progress, percent: 70 }
+  - { file: 10-update-release.md, status: in_progress, percent: 60 }
+  - { file: 11-site.md, status: done, percent: 90 }
+  - { file: 12-bench-eval.md, status: in_progress, percent: 50 }
+evidence:
+  - "PR #5 build: vcpkg stack, globbed sources/tests, embedded prompts, Catch2 — CI green GCC 14 + Clang 19"
+  - "PR #10 gate: public-tree scan, ASan/UBSan/LSan, clang-tidy, TSan, sanitizer canaries, scoped gate (79) — warm CI 1–2 min"
+  - "PR #4 site live at https://developerz-ai.github.io/lol/ (install.sh 404 until slice 10)"
+  - "PRs #1/#7 developerz.ai maintainer + reviewer enabled; reviews run on every PR"
+  - "PR #15 store merged: lol.db WAL, migrations, sessions/usage/catalog/kv, heavy queue, snapshots, maintenance; fresh-DB WAL race fixed (12/300 → 0/300)"
+  - "PR #20 update + release merged: static musl release.yml, Ed25519-signed SHA256SUMS, install.sh, lol update core (rc tag not yet pushed)"
+  - "PR #12 bench + eval harness merged (20 precise tasks, dry-run 20/20 discriminating)"
+  - "PR #13 ui merged: REPL, status line, agent panel, streaming markdown, pickers"
+  - "PR #22 prompts merged: the big, vague one-line ask is the designed path; decision 007 admin merge opt-in"
+  - "PR #17 net merged: HTTPS client on Beast coroutines, zero-copy SSE, proxy, CA discovery; cross-origin redirect strips secrets"
+  - "slice 09 integration branch (all open slices merged locally) runs e2e: -p, --json, /feature not_met→met, -w worktrees, REPL, kill -9 zero leftovers"
 works:
   - "M0 skeleton: lol -v/-h, arg parsing, bin/check green (commit 474beee)"
-tried_failed: []
-deviations: []
-next_step: "01-build-and-deps.md — bin/setup bootstraps vcpkg into ~/.cache/lol-vcpkg; then replace CMakeLists.txt with docs/research/cpp-stack.md § 9 and configure the debug preset"
-last_updated: 2026-12-14
+tried_failed:
+  - "PR #20 merged from a stale base and silently reverted #8 (Pages action bumps) and #11 (CLAUDE.md, plan docs); restored by re-applying both"
+deviations:
+  - "isocline is a vcpkg overlay port, not vendored (owner rule: no libs in git)"
+  - "site: dependency-free Bun generator instead of Ultimate static export (decision 006)"
+  - "vcpkg x-gha binary cache removed upstream; CI caches vcpkg archives with actions/cache"
+  - "release assets carry no version in the name, so releases/latest/download/<name> works without an API call (doc 11 updated in #20)"
+  - "net: seeded property test instead of a libFuzzer target; no gzip yet"
+  - "GCC 14 + TSan: Boost.Asio false positives (-Wnull-dereference, -Wmismatched-new-delete) get one central exemption (tools #18), replacing per-file pragmas"
+next_step: "merge #16 config, #19 provider, #18 tools, #21 agent, #25 GithubHttp; then #14 app; v0.1.0-rc.1 release dry run; cut v0.1.0; capped live eval"
+last_updated: 2026-12-15

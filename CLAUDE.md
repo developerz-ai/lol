@@ -2,7 +2,7 @@
 
 The coding agent CLI for busy devs: one C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, never asks.
 
-**Status `As of 2026-12-14`:** design done (`docs/idea/`), M0 skeleton runs (`lol -v`, `lol -h`, arg parsing). Everything else prints "not built yet". Never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-15`:** design done (`docs/idea/`); M1 build stack and the Pages site are on main; the store, net, ui and update modules and the v1 prompts are merged, with config, provider, tools and agent in review (`docs/plans/2026/12/14/101-lol-v1-end-to-end/status.yml`). The binary still only does `lol -v`, `lol -h` and arg parsing until the app slice wires the modules; everything else prints "not built yet". Never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
@@ -40,13 +40,17 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 
 ## Commands
 ```bash
-bin/setup                                  # toolchain check
+bin/setup                                  # toolchain check + vcpkg bootstrap (exit 75 + the fix line when a precondition is missing)
 bin/dev -v                                 # debug build + run with args
-heavy bin/check                            # THE gate: clang-format, ASan+UBSan -Werror build, all tests
-cmake --preset debug && cmake --build --preset debug && ctest --preset debug -R cli   # one test
-clang-format -i <files>                    # format what you touched
+bin/test                                   # inner loop: debug build, ctest without slow|e2e, ccache line
+bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
+heavy bin/check                            # THE gate: public-tree scan, clang-format, ASan+UBSan+LSan -Werror, all tests, clang-tidy, TSan concurrency
+bin/tidy <files>                           # clang-tidy per file, in parallel
+bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
 ```
-Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja. (Clang 18 can't use `std::expected` with newer libstdc++.)
+Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red.
+Tag every Catch2 test case with its module (`[net]`, `[store]`, …) and `[slow]`/`[e2e]`/`[concurrency]` where it applies: the scoped gate and the inner loop select by tag.
+Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja; the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
 
 ## Preventive rules
 - **`bin/check` is the only gate**: CI runs exactly it. No git hooks.

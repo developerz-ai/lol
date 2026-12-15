@@ -13,7 +13,7 @@ Build lol from the M0 skeleton to v1: an autonomous coding agent CLI that runs `
 ## Slices (start order; same number = may run in parallel)
 | # | Slice | Owns (exclusive paths) | Starts after |
 |---|---|---|---|
-| 01 | [build and deps](01-build-and-deps.md) | `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `.github/workflows/ci.yml`, `src/boost_impl.cpp`, `third_party/**`, `.clang-tidy` | — |
+| 01 | [build and deps](01-build-and-deps.md) | `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `.github/workflows/ci.yml`, `src/boost_impl.cpp`, `vcpkg-ports/**`, `vcpkg-configuration.json`, `.clang-tidy`, `tests/support/temp_dir.hpp` | — |
 | 02 | [net](02-net.md) | `src/lol/net/**`, `tests/net_*` | 01 |
 | 02 | [config](03-config.md) | `src/lol/config/**`, `tests/config_*` | 01 |
 | 02 | [store](04-store.md) | `src/lol/store/**`, `tests/store_*` | 01 |
