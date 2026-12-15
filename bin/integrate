@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Do these branches build and pass together? Catches cross-slice drift (each PR green alone, red
+# merged) before it lands. Run it under `heavy`: it builds.
+#
+# Usage: bin/integrate [-h] [<branch>|<PR number>...]
+#   (none)        every open PR, oldest first (gh pr list)
+#   <branch>      a branch on origin, e.g. feat/net
+#   <N>           PR #N's head (refs/pull/N/head, works for forks too)
+#
+# In a throwaway worktree at .claude/worktrees/integrate-<pid> on a throwaway branch from
+# origin/main it builds main, then merges each target in order and rebuilds after each merge:
+#   conflict       the merge is aborted; the conflicting files are listed
+#   compile error  the first merge that breaks the build is blamed, its errors listed, and it is
+#                  backed out so the targets after it are still graded
+# then runs bin/test once on everything that merged and built. The worktree, the branch and the
+# build are removed on any exit (trap). Full logs stay in tmp/lol/integrate/.
+#
+# Env:   LOL_INTEGRATE_BUILD  build command run in the worktree after each merge
+#                             (default: configure the debug preset once, then build it)
+#        LOL_INTEGRATE_TEST   test command for the end (default: bin/test)
+#
+# Exit codes: 0 every target merged, built and passed · 1 a conflict, compile error or test
+#             failure · 75 a tool is missing (git; gh for the default target list)
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+case ${1:-} in -h | --help) usage; exit 0 ;; esac
+
+cd "$(dirname "$0")/.."
+source bin/lib.sh
+need git
+
+targets=("$@")
+if [[ ${#targets[@]} -eq 0 ]]; then
+    need gh
+    mapfile -t targets < <(gh pr list --state open --limit 100 --json number --jq 'sort_by(.number) | .[].number')
+    if [[ ${#targets[@]} -eq 0 ]]; then
+        echo "bin/integrate: no open pull requests, nothing to integrate" >&2
+        exit 0
+    fi
+fi
+
+build_cmd=${LOL_INTEGRATE_BUILD:-'{ [[ -f build/debug/build.ninja ]] || cmake --preset debug --log-level=WARNING; } && cmake --build --preset debug -- -k 0'}
+test_cmd=${LOL_INTEGRATE_TEST:-bin/test}
+root=$PWD
+tree=$root/.claude/worktrees/integrate-$$
+branch=integrate-$$
+logs=$root/tmp/lol/integrate
+rm -rf "$logs"
+mkdir -p "$logs" "$root/.claude/worktrees"
+
+cleanup() {
+    if [[ -d $tree ]]; then git -C "$root" worktree remove --force "$tree" >/dev/null 2>&1 || rm -rf "$tree"; fi
+    git -C "$root" worktree prune
+    git -C "$root" branch -D "$branch" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Merges commit as a fixed identity: the result never leaves this machine.
+export GIT_AUTHOR_NAME=bin-integrate GIT_AUTHOR_EMAIL=noreply@example.com
+export GIT_COMMITTER_NAME=bin-integrate GIT_COMMITTER_EMAIL=noreply@example.com
+
+git -C "$root" fetch --quiet origin main
+git -C "$root" worktree add --quiet -b "$branch" "$tree" origin/main
+cd "$tree"
+
+# errors <log>: the compiler's error lines, deduped, at most 20.
+errors() {
+    grep -E '(error|Error)[: ]|undefined reference|FAILED:' "$1" | sed -E 's#'"$tree"'/##g' | awk '!seen[$0]++' | head -n 20 || true
+}
+
+# build_tree <log name>: run the build command; true when it passes.
+build_tree() { bash -c "$build_cmd" > "$logs/$1.log" 2>&1; }
+
+if ! build_tree main; then
+    echo "bin/integrate: origin/main itself does not build; fix that first:" >&2
+    errors "$logs/main.log" | sed 's/^/  /' >&2
+    exit 1
+fi
+
+report=()
+merged=0
+red=0
+for target in "${targets[@]}"; do
+    if [[ $target =~ ^#?([0-9]+)$ ]]; then
+        label="#${BASH_REMATCH[1]}"
+        ref=pull/${BASH_REMATCH[1]}/head
+    else
+        label=$target
+        ref=$target
+    fi
+    slug=$(tr -c 'A-Za-z0-9._-' '_' <<< "$label" | sed 's/_*$//')
+    if ! git fetch --quiet origin "$ref" 2> "$logs/$slug.fetch.log"; then
+        report+=("$label: not found on origin ($ref)")
+        red=1
+        continue
+    fi
+    sha=$(git rev-parse FETCH_HEAD)
+    if ! git merge --quiet --no-ff --no-edit -m "integrate $label" "$sha" > "$logs/$slug.merge.log" 2>&1; then
+        files=$(git diff --name-only --diff-filter=U | paste -sd ' ' -)
+        git merge --abort
+        report+=("$label: CONFLICT in ${files:-(see $logs/$slug.merge.log)}")
+        red=1
+        continue
+    fi
+    if ! build_tree "$slug"; then
+        report+=("$label: COMPILE ERROR once merged (backed out; full log tmp/lol/integrate/$slug.log)")
+        while IFS= read -r line; do report+=("    $line"); done < <(errors "$logs/$slug.log")
+        git reset --quiet --hard HEAD^
+        red=1
+        continue
+    fi
+    report+=("$label: merged and built (${sha:0:9})")
+    merged=$((merged + 1))
+done
+
+tests="no target merged, so no tests ran"
+if [[ $merged -gt 0 ]]; then
+    if bash -c "$test_cmd" > "$logs/test.log" 2>&1; then
+        tests="tests pass on all $merged merged target(s): $(grep -E 'tests passed' "$logs/test.log" | tail -n 1 || true)"
+    else
+        red=1
+        tests="TESTS FAIL on the $merged merged target(s) (full log tmp/lol/integrate/test.log):"
+        failed=$(sed -n '/The following tests FAILED/,$p' "$logs/test.log" | sed '1d' | grep -E '^[[:space:]]+[0-9]+ - ' || errors "$logs/test.log")
+        tests+=$'\n'$(awk '{ print "    " $0 }' <<< "$failed")
+    fi
+fi
+
+echo "bin/integrate: origin/main + ${#targets[@]} target(s), in order:"
+printf '  %s\n' "${report[@]}"
+echo "  $tests"
+if [[ $red -ne 0 ]]; then
+    echo "bin/integrate: red" >&2
+    exit 1
+fi
+echo "bin/integrate: green"

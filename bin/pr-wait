@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Wait for a pull request's checks and the developerz.ai review, then print one summary. Use it
+# instead of a `until gh pr checks ...; sleep` loop: it sleeps on GitHub's event stream
+# (gh event listen), wakes on a check suite, review, push or close, and re-reads the PR.
+#
+# Usage: bin/pr-wait [-h] <pr> [--timeout <dur>]     dur: 90s, 30m, 1h or seconds (default 30m)
+#
+# Merge-ready means: every check on the head passed or was skipped, and, when developerz.ai
+# reviews the PR, its latest review is of the current head (<!-- dz-reviewed-head: SHA -->) with
+# no critical or major finding. A failed check ends the wait at once (fail fast: the fix is a push).
+#
+# The summary: each check's state; for a failed GitHub Actions job, the deduped error and warning
+# lines of `gh run view --log-failed`; the latest developerz.ai verdict with its finding counts.
+#
+# Exit codes: 0 merge-ready (or merged) · 1 red: a check failed, the review has critical/major
+#             findings, or the PR was closed · 2 timed out · 64 bad usage · 75 gh is missing
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+
+pr=
+timeout=30m
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h | --help) usage; exit 0 ;;
+        --timeout) timeout=${2:?--timeout needs a duration}; shift 2 ;;
+        --timeout=*) timeout=${1#*=}; shift ;;
+        -*) echo "bin/pr-wait: unknown option $1" >&2; exit 64 ;;
+        *) pr=${1#\#}; shift ;;
+    esac
+done
+[[ $pr =~ ^[0-9]+$ ]] || { usage >&2; exit 64; }
+
+cd "$(dirname "$0")/.."
+source bin/lib.sh
+need gh
+
+# seconds <dur>: 90 · 90s · 30m · 1h → seconds.
+seconds() {
+    [[ $1 =~ ^([0-9]+)([smh]?)$ ]] || return 1
+    case ${BASH_REMATCH[2]} in
+        h) echo $((BASH_REMATCH[1] * 3600)) ;;
+        m) echo $((BASH_REMATCH[1] * 60)) ;;
+        *) echo $((BASH_REMATCH[1])) ;;
+    esac
+}
+budget=$(seconds "$timeout") || { echo "bin/pr-wait: bad --timeout $timeout (e.g. 90s, 30m, 1h)" >&2; exit 64; }
+deadline=$((SECONDS + budget))
+dz_login=${LOL_DZ_LOGIN:-developerz-ai}
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/pr-wait.XXXXXXXX")
+listener=
+cleanup() {
+    if [[ -n $listener ]]; then kill "$listener" 2>/dev/null || true; wait "$listener" 2>/dev/null || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# read_state: sets head, url, pr_state, checks (TSV name, bucket, link), dz_* from GitHub.
+read_state() {
+    local view
+    # gh prints usage hints on stderr: shown only when the call fails.
+    if ! view=$(gh pr view "$pr" --json url,headRefOid,headRefName,state --jq '[.url, .headRefOid, .headRefName, .state] | @tsv' 2> "$scratch/gh.err"); then
+        cat "$scratch/gh.err" >&2
+        exit 1
+    fi
+    IFS=$'\t' read -r url head head_ref pr_state <<< "$view"
+    # Exit 8 means pending, 1 failed or no checks yet: the JSON is what counts.
+    checks=$(gh pr checks "$pr" --json name,bucket,link --jq '.[] | [.name, .bucket, .link] | @tsv' 2>/dev/null || true)
+    # The latest developerz.ai review that names the head it reviewed (a PR gets a handful).
+    dz_body=$(gh api "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" \
+        --jq "[.[] | select(.user.login | startswith(\"$dz_login\")) | select(.body | contains(\"dz-reviewed-head:\"))] | last | .body // \"\"" 2>/dev/null || true)
+    dz_head=$(sed -nE 's/.*<!-- dz-reviewed-head: ([0-9a-f]+) -->.*/\1/p' <<< "$dz_body" | head -n 1)
+    dz_verdict=$(sed -nE 's/.*\*\*Verdict: ([^*]*)\*\*.*/\1/p' <<< "$dz_body" | head -n 1)
+    dz_counts=$(grep -oE 'Critical [0-9]+ · Major [0-9]+ · Minor [0-9]+ · Nit [0-9]+' <<< "$dz_body" | head -n 1 || true)
+    dz_critical=$(sed -nE 's/Critical ([0-9]+).*/\1/p' <<< "$dz_counts")
+    dz_major=$(sed -nE 's/.*Major ([0-9]+).*/\1/p' <<< "$dz_counts")
+}
+
+# verdict: ready | red | pending, from the state read last.
+verdict() {
+    case $pr_state in
+        MERGED) echo ready; return ;;
+        CLOSED) echo red; return ;;
+    esac
+    [[ -n $checks ]] || { echo pending; return; } # no check registered on the head yet
+    if cut -f2 <<< "$checks" | grep -qxE 'fail|cancel'; then echo red; return; fi
+    if cut -f2 <<< "$checks" | grep -qx pending; then echo pending; return; fi
+    # developerz.ai reviews this PR when it has a check here or has reviewed it before.
+    if [[ -n $dz_body ]] || cut -f1 <<< "$checks" | grep -qiF developerz.ai; then
+        [[ $dz_head == "$head" ]] || { echo pending; return; }
+        if [[ $((${dz_critical:-0} + ${dz_major:-0})) -gt 0 ]]; then echo red; return; fi
+    fi
+    echo ready
+}
+
+# failed_log <job url>: the deduped error/warning lines of a failed Actions job.
+failed_log() {
+    local run job
+    run=$(sed -nE 's#.*/actions/runs/([0-9]+).*#\1#p' <<< "$1")
+    job=$(sed -nE 's#.*/job/([0-9]+).*#\1#p' <<< "$1")
+    [[ -n $run ]] || return 0
+    gh run view "$run" ${job:+--job "$job"} --log-failed 2>/dev/null |
+        sed -E 's/^[^\t]*\t[^\t]*\t//; s/^[0-9]{4}-[0-9-]+T[0-9:.]+Z ?//; s/\x1b\[[0-9;]*m//g' |
+        grep -E ': (fatal )?error:|: warning:|FAILED|\*\*\*Failed|is red|refused to grade|##\[error\]|undefined reference|Sanitizer|runtime error:|Timeout' |
+        grep -vE 'Process completed with exit code' |
+        sed -E 's/^[[:space:]]+//; s/ \.{3,} */ ... /' |
+        awk '!seen[$0]++' | head -n 40 || true
+}
+
+summary() {
+    local outcome=$1 name bucket link excerpt
+    echo "pr-wait: #$pr ${head_ref:-} at ${head:0:9}: $outcome"
+    if [[ -z $checks ]]; then
+        echo "  (no checks registered on the head)"
+    fi
+    while IFS=$'\t' read -r name bucket link; do
+        [[ -n $name ]] || continue
+        printf '  %-8s %s\n' "$bucket" "$name"
+    done <<< "$checks"
+    if [[ -n $dz_body ]]; then
+        local which="current head"
+        [[ $dz_head == "$head" ]] || which="an older head ${dz_head:0:9}, not the current one"
+        echo "  developerz.ai: ${dz_verdict:-no verdict line} on $which; ${dz_counts:-no finding counts}"
+    else
+        echo "  developerz.ai: no review yet"
+    fi
+    while IFS=$'\t' read -r name bucket link; do
+        [[ $bucket == fail && $link == */actions/runs/* ]] || continue
+        excerpt=$(failed_log "$link")
+        [[ -n $excerpt ]] || continue
+        echo "  failed log, $name ($link):"
+        awk '{ print "    " $0 }' <<< "$excerpt"
+    done <<< "$checks"
+}
+
+# listen <seconds>: start a background listener for anything that changes the verdict; returns once
+# it is attached (or has given up), so the state read after it misses nothing.
+listen() {
+    : > "$scratch/listen.err"
+    gh event listen --resource "$url" --timeout "${1}s" \
+        --event com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.review.submitted.v1,com.github.pull_request.head.changed.v1,com.github.pull_request.state.changed.v1 \
+        > /dev/null 2> "$scratch/listen.err" &
+    listener=$!
+    local i
+    for ((i = 0; i < 100; i++)); do
+        [[ -s $scratch/listen.err ]] && return 0
+        kill -0 "$listener" 2>/dev/null || return 0
+        sleep 0.1
+    done
+}
+
+read_state
+while true; do
+    state=$(verdict)
+    case $state in
+        ready) summary "merge-ready"; exit 0 ;;
+        red) summary "red"; exit 1 ;;
+    esac
+    left=$((deadline - SECONDS))
+    if [[ $left -le 0 ]]; then
+        summary "timed out after $timeout, still pending"
+        exit 2
+    fi
+    # A listen is capped at 5 minutes: an event lost on a reconnect costs at most that.
+    listen $((left < 300 ? left : 300))
+    read_state
+    state=$(verdict)
+    if [[ $state == pending ]]; then
+        status=0
+        wait "$listener" || status=$?
+        listener=
+        # gh without `event listen`, or no event stream: fall back to a slow poll.
+        if [[ $status -ne 0 && $status -ne 8 ]]; then sleep $((left < 30 ? left : 30)); fi
+        read_state
+    else
+        kill "$listener" 2>/dev/null || true
+        wait "$listener" 2>/dev/null || true
+        listener=
+    fi
+done

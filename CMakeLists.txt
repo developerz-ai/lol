@@ -8,8 +8,10 @@ project(lol VERSION 0.1.0 DESCRIPTION "the coding agent CLI for busy devs" LANGU
 # ---- options ----------------------------------------------------------------
 option(LOL_BUILD_TESTS "Build unit tests" ON)
 option(LOL_WERROR "Treat warnings as errors (CI)" OFF)
-option(LOL_USE_MOLD "Link with mold when it is installed (Linux dev builds)" OFF)
+option(LOL_USE_MOLD "Link with mold, else lld, when installed (Linux dev builds)" OFF)
+option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF)
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
+option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; the debug preset)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
 set(LOL_VERSION_STRING "${PROJECT_VERSION}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
 
@@ -22,12 +24,6 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "In-source builds are not allowed; use a preset: cmake --preset debug")
-endif()
-
-# ccache when installed and no launcher was chosen.
-find_program(LOL_CCACHE ccache)
-if(LOL_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
-  set(CMAKE_CXX_COMPILER_LAUNCHER ${LOL_CCACHE})
 endif()
 
 # ---- dependencies (all from the vcpkg manifest) -------------------------------
@@ -67,15 +63,8 @@ if(LOL_SANITIZE)
   target_link_options(lol_options INTERFACE -fsanitize=${LOL_SANITIZE})
 endif()
 
-if(LOL_USE_MOLD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_program(LOL_MOLD mold)
-  if(LOL_MOLD)
-    # CMake >= 3.29 could use CMAKE_LINKER_TYPE=MOLD; this works on 3.28 too.
-    target_link_options(lol_options INTERFACE -fuse-ld=mold)
-  else()
-    message(STATUS "lol: mold not found, linking with the default linker")
-  endif()
-endif()
+include(cmake/speed.cmake) # ccache across worktrees, mold or lld, split DWARF
+include(cmake/gcc_workarounds.cmake) # GCC false positives in Boost headers, one place
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   target_compile_options(lol_options INTERFACE -ffunction-sections -fdata-sections)
@@ -94,11 +83,6 @@ lol_embed(lol_embedded_sources
 file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol/*.cpp)
 add_library(lol_core STATIC src/boost_impl.cpp ${LOL_CORE_SOURCES} ${lol_embedded_sources})
 target_include_directories(lol_core PUBLIC src ${CMAKE_BINARY_DIR}/generated)
-# boost_impl.cpp holds only Boost's own implementation. GCC's -Wnull-dereference runs after inlining
-# and fires inside Asio's scheduler under -fsanitize=thread (a false positive in a system header it
-# cannot suppress there); our own sources keep the warning.
-set_source_files_properties(src/boost_impl.cpp PROPERTIES
-  COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-null-dereference>")
 target_link_libraries(lol_core
   PUBLIC lol_options
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex
@@ -163,6 +147,12 @@ if(LOL_BUILD_TESTS)
     set_tests_properties(canary_leak_fails PROPERTIES LABELS canary
       ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:abort_on_error=0"
       PASS_REGULAR_EXPRESSION "LeakSanitizer: detected memory leaks")
+    add_executable(lol_canary_mismatch tests/canary/mismatch.cpp)
+    target_link_libraries(lol_canary_mismatch PRIVATE lol_options)
+    add_test(NAME canary_mismatch_fails COMMAND lol_canary_mismatch)
+    set_tests_properties(canary_mismatch_fails PROPERTIES LABELS canary
+      ENVIRONMENT "ASAN_OPTIONS=alloc_dealloc_mismatch=1:abort_on_error=0"
+      PASS_REGULAR_EXPRESSION "AddressSanitizer: alloc-dealloc-mismatch")
     add_executable(lol_canary_overflow tests/canary/overflow.cpp)
     target_link_libraries(lol_canary_overflow PRIVATE lol_options)
     add_test(NAME canary_overflow_fails COMMAND lol_canary_overflow)
@@ -193,4 +183,10 @@ if(LOL_BUILD_TESTS)
   set_tests_properties(version_flag PROPERTIES PASS_REGULAR_EXPRESSION "^lol ${LOL_VERSION_STRING}")
   add_test(NAME unknown_flag_fails COMMAND lol --nope)
   set_tests_properties(unknown_flag_fails PROPERTIES WILL_FAIL TRUE)
+endif()
+
+# ---- build speed and script tests (cmake/) --------------------------------------------
+include(cmake/pch.cmake)
+if(LOL_BUILD_TESTS)
+  include(cmake/script_tests.cmake)
 endif()

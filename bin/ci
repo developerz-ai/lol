@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Run one CI leg locally, exactly: the compiler, the bin/check stages and the tidy shard come from
+# that leg's line in .github/workflows/ci.yml, so the two cannot drift. Run it under `heavy`.
+#
+# Usage: bin/ci [-h] [--list] <leg> [--any-compiler]
+#   --list           the legs, one per line
+#   <leg>            e.g. gcc-14, clang-19, tidy-1
+#   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
+#                    (says so: the result is then not the leg's)
+#
+# The tidy scope follows the same rule as CI: everything on main, the change against origin/main on
+# a branch (CI diffs the PR's merge commit against its base, the same set). Only clang-tidy's own
+# version can differ: CI pins LLVM 19; bin/ci warns when yours is another.
+#
+# Exit codes: bin/check's (0 green · 75 refused: a tool or the leg's compiler is missing · other:
+#             red) · 2 no such leg
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+cd "$(dirname "$0")/.."
+workflow=.github/workflows/ci.yml
+
+# legs: "name<TAB>cc<TAB>cxx<TAB>args<TAB>shard" per matrix line `- { name: ..., ... }`.
+legs() {
+    grep -E '^[[:space:]]+- \{ name: ' "$workflow" | sed -E 's/^[[:space:]]+- \{ //; s/ \}[[:space:]]*$//' |
+        awk '{
+            line = $0; name = cc = cxx = args = shard = ""
+            while (match(line, /(name|cc|cxx|args|shard): ("[^"]*"|[^,]*)/)) {
+                pair = substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH)
+                key = pair; sub(/:.*/, "", key); val = pair; sub(/^[a-z]+: /, "", val); gsub(/"/, "", val)
+                if (key == "name") name = val; else if (key == "cc") cc = val; else if (key == "cxx") cxx = val
+                else if (key == "args") args = val; else if (key == "shard") shard = val
+            }
+            print name "\t" cc "\t" cxx "\t" args "\t" (shard == "" ? "1/1" : shard)
+        }'
+}
+
+leg=
+any=0
+for arg in "$@"; do
+    case $arg in
+        -h | --help) usage; exit 0 ;;
+        --list) legs | cut -f1; exit 0 ;;
+        --any-compiler) any=1 ;;
+        -*) echo "bin/ci: unknown option $arg" >&2; exit 2 ;;
+        *) leg=$arg ;;
+    esac
+done
+[[ -n $leg ]] || { usage >&2; exit 2; }
+line=$(legs | awk -F'\t' -v leg="$leg" '$1 == leg')
+[[ -n $line ]] || { echo "bin/ci: no leg $leg in $workflow; legs: $(legs | cut -f1 | paste -sd ' ')" >&2; exit 2; }
+IFS=$'\t' read -r _ cc cxx args shard <<< "$line"
+
+source bin/lib.sh
+if cxx_ok "$cxx"; then
+    export CC=$cc CXX=$cxx
+elif [[ $any -eq 1 ]]; then
+    unset CC CXX
+    need_cxx
+    echo "bin/ci: $cxx is not installed; grading $leg with $CXX instead (--any-compiler): not the leg's result" >&2
+else
+    echo "bin/ci: leg $leg needs $cxx: sudo apt-get install -y ${cxx/clang++/clang} (or --any-compiler)" >&2
+    exit 75
+fi
+tidy_major=$(clang-tidy --version 2>/dev/null | sed -n 's/.*version \([0-9]*\).*/\1/p')
+if [[ $args == *tidy* && -n $tidy_major && $tidy_major != 19 ]]; then
+    echo "bin/ci: clang-tidy $tidy_major here, 19 in CI: a check new in $tidy_major can differ" >&2
+fi
+
+export LOL_TIDY_SHARD=$shard
+echo "bin/ci: $leg = CC=$CC CXX=$CXX LOL_TIDY_SHARD=$shard bin/check $args" >&2
+# shellcheck disable=SC2086 # args is a word list from the workflow, e.g. "--skip tidy"
+exec bin/check $args

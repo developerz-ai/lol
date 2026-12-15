@@ -17,9 +17,9 @@
     },
     {
       "name": "debug",
-      "displayName": "Debug: fast iteration, mold when installed",
+      "displayName": "Debug: fast iteration, PCH, mold when installed",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOL_USE_MOLD": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOL_USE_MOLD": "ON", "LOL_PCH": "ON", "LOL_SPLIT_DWARF": "ON" }
     },
     {
       "name": "release",
@@ -29,15 +29,15 @@
     },
     {
       "name": "asan",
-      "displayName": "ASan + UBSan (+ LSan), -Werror: the gate",
+      "displayName": "ASan + UBSan (+ LSan), -Werror, no PCH: the gate",
       "inherits": "debug",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "address,undefined", "LOL_WERROR": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "address,undefined", "LOL_WERROR": "ON", "LOL_PCH": "OFF" }
     },
     {
       "name": "tsan",
       "displayName": "TSan: strand and subagent races",
       "inherits": "debug",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "thread", "LOL_WERROR": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "thread", "LOL_WERROR": "ON", "LOL_PCH": "OFF" }
     },
     {
       "name": "dist-linux",

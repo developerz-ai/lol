@@ -20,8 +20,8 @@ case $tool in
 esac
 need_vcpkg
 need_cxx
-[[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING
-step build cmake --build --preset debug
+configure debug
+step build build debug
 
 target=(build/debug/lol_tests)
 if [[ ${1:-} == --lol ]]; then

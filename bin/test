@@ -1,20 +1,50 @@
 #!/usr/bin/env bash
-# The inner loop: debug build, then the fast tests (labels slow and e2e skipped), plus a ccache line.
+# The inner loop: debug build (PCH, ccache shared across worktrees, mold), then the fast tests.
 #
-# Usage: bin/test [ctest args]     e.g. bin/test -R embed · bin/test -L concurrency
-#   Any ctest argument is passed through; with none, runs `-LE "slow|e2e"`.
+# Usage: bin/test [-h] [--changed] [ctest args]
+#   (none)       every test but the slow and e2e ones: -LE "slow|e2e"
+#   --changed    only the modules changed against origin/main (committed or not), plus every module
+#                whose sources include a changed header; slow and e2e still skipped
+#   ctest args   passed through, e.g. bin/test -R embed · bin/test -L concurrency
+#
+# Output: one summary line with each step's time and the ccache hit rate; on failure, the error
+# lines. Full logs in tmp/lol/test/ (LOL_VERBOSE=1 streams them).
 #
 # Exit codes: 0 pass · 75 a tool or vcpkg is missing · other: build or test failure
 set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+changed=0
+case ${1:-} in
+    -h | --help) usage; exit 0 ;;
+    --changed) changed=1; shift ;;
+esac
+
 cd "$(dirname "$0")/.."
 source bin/lib.sh
 
-need cmake ninja
+need cmake ninja git
 need_vcpkg
 need_cxx
 ccache_mark
-[[ -f build/debug/build.ninja ]] || step configure cmake --preset debug --log-level=WARNING
-step build cmake --build --preset debug
-ccache_report
-if [[ $# -eq 0 ]]; then set -- -LE 'slow|e2e'; fi
-exec ctest --preset debug "$@"
+configure debug
+step build build debug
+
+if [[ $changed -eq 1 ]]; then
+    base=$(change_base)
+    if [[ -z $base ]]; then
+        echo "bin/test: no merge base with origin/main (git fetch origin), so every module is tested" >&2
+    else
+        mapfile -t files < <(changed_files "$base")
+        mapfile -t users < <(includers "${files[@]}")
+        mapfile -t modules < <(for f in "${files[@]}" "${users[@]}"; do module_of "$f"; done | sort -u)
+        if [[ ${#modules[@]} -eq 0 ]]; then
+            finish green "no module changed, no tests run"
+            exit 0
+        fi
+        set -- -L "^($(IFS='|'; echo "${modules[*]}"))\$" "$@"
+    fi
+fi
+if [[ $# -eq 0 || $changed -eq 1 ]]; then set -- -LE 'slow|e2e' "$@"; fi
+step tests ctest --preset debug --no-tests=ignore "$@"
+finish green "$(grep -oE '[0-9]+% tests passed.*' "$(step_log tests)" | tail -n 1)"
