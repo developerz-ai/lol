@@ -1,0 +1,371 @@
+#include "lol/agent/judge.hpp"
+#include "lol/agent/run.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+namespace {
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+
+constexpr std::string_view kJudgePrompt =
+    "GOAL={{goal}}\nITEMS={{done_when}}\nEVIDENCE={{evidence}}";
+
+constexpr std::string_view kReport =
+    "Tests fixed.\nChanged: a.cpp\nVerified: make test → 0\nDeferred: none\nNext: nothing";
+
+std::string verdict_json(bool met, std::vector<std::string> gaps = {}, bool progress = true) {
+    boost::json::array g;
+    for (auto& s : gaps) {
+        g.emplace_back(s);
+    }
+    return boost::json::serialize(boost::json::object{
+        {"verdict", met ? "met" : "not_met"}, {"gaps", g}, {"progress", progress}});
+}
+
+struct Rig {
+    FakeProvider model;
+    FakeProvider judge_model;
+    FakeTools tools;
+    FakeShell shell;
+    RecordingObserver observer;
+    TempDir dir;
+    CommandLog commands;
+    Goal goal{"make the tests pass"};
+
+    Rig() {
+        shell.on("git diff --stat", 0, "");
+        shell.on("git status --porcelain", 0, "");
+        shell.on("command -v gh", 127, "");
+        tools.add("bash", [this](const auto& c, const auto&) {
+            auto cmd = std::string(c.args.at("command").as_string());
+            auto r = run_sh(dir.path(), cmd);
+            return ok(c, std::format("exit={} (1 ms)\n{}", r.exit_code, r.output));
+        });
+    }
+
+    Services services() {
+        return Services{model,
+                        tools,
+                        observer,
+                        dir.path(),
+                        dir.path() / "tmp/lol",
+                        nullptr,
+                        &commands,
+                        nullptr,
+                        nullptr,
+                        &goal.live_pins()};
+    }
+};
+
+RunResult drive_with_judge(Rig& rig, std::string prompt) {
+    return run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::string p) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            Agent agent(ex2, spec, r.services());
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            co_return co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
+        }(ex, rig, std::move(prompt));
+    });
+}
+
+} // namespace
+
+TEST_CASE("verdict: garbage, missing verdict, bad JSON are errors", "[agent][judge]") {
+    CHECK_FALSE(parse_verdict("I think it is done."));
+    CHECK_FALSE(parse_verdict("{\"gaps\": []}"));
+    CHECK_FALSE(parse_verdict("{\"verdict\": \"maybe\"}"));
+    CHECK_FALSE(parse_verdict("{\"verdict\": \"met\""));
+}
+
+TEST_CASE("verdict: fenced JSON, gaps, progress default", "[agent][judge]") {
+    auto v = parse_verdict("```json\n{\"verdict\": \"not_met\", \"gaps\": [\"run the tests\", "
+                           "\"\"], \"progress\": false}\n```");
+    REQUIRE(v);
+    CHECK_FALSE(v->met);
+    CHECK(v->gaps == std::vector<std::string>{"run the tests"});
+    CHECK_FALSE(v->progress);
+    auto bare = parse_verdict("{\"verdict\": \"not_met\"}");
+    REQUIRE(bare);
+    CHECK(bare->progress);
+    CHECK(bare->gaps.size() == 1); // a not_met with no gap still tells the agent what to do
+}
+
+TEST_CASE("bash exit codes come only from the bash result head", "[agent][judge]") {
+    CHECK(bash_exit_code("exit=0 (812 ms)\nok") == 0);
+    CHECK(bash_exit_code("exit=2 (1 ms)") == 2);
+    CHECK_FALSE(bash_exit_code("task_id=7 running"));
+    CHECK_FALSE(bash_exit_code("exit=x"));
+    CHECK_FALSE(bash_exit_code("tests pass, exit=0"));
+}
+
+TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge]") {
+    FakeShell shell;
+    shell.fail("git diff", "spawn failed: no git");
+    shell.on("git status", 128, "fatal: not a git repository");
+    shell.on("command -v gh", 1, "gh: not logged in");
+    CommandLog log;
+    for (int i = 0; i < 45; ++i) {
+        log.record({"main", std::format("cmd{}", i), i % 2});
+    }
+    TempDir dir;
+    auto ev = run_async([&](auto) -> asio::awaitable<Evidence> {
+        EvidenceCollector c(shell, dir.path(), "");
+        co_return co_await c.collect("final", log, "goal");
+    });
+    CHECK(ev.diff_stat == "unavailable: spawn failed: no git");
+    CHECK(ev.pr_states == "unavailable: exit 1: gh: not logged in");
+    REQUIRE(ev.commands.size() == 40);
+    CHECK(ev.commands.front().command == "cmd5");
+    auto text = ev.render();
+    CHECK(text.find("- [main] cmd44 → exit 0") != std::string::npos);
+}
+
+TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[agent][judge]") {
+    TempDir dir;
+    dir.write("docs/plans/2026/12/14/101-x/status.yml", "percent: 40\n");
+    FakeShell shell;
+    shell.on("git diff --stat abc", 0, " a.cpp | 2 +-\n 1 file changed\n");
+    shell.on("git status --porcelain", 0, " M a.cpp\n?? new.cpp\n");
+    shell.on("command -v gh", 0, "[{\"number\":3,\"state\":\"OPEN\"}]");
+    CommandLog log;
+    auto ev = run_async([&](auto) -> asio::awaitable<Evidence> {
+        EvidenceCollector c(shell, dir.path(), "abc");
+        co_return co_await c.collect("done", log, "/feature docs/plans/2026/12/14/101-x/ please");
+    });
+    CHECK(ev.diff_stat == "a.cpp | 2 +-\n 1 file changed\nnew file new.cpp");
+    CHECK(ev.pr_states == "[{\"number\":3,\"state\":\"OPEN\"}]");
+    CHECK(ev.status_yml == "percent: 40\n");
+    CHECK(ev.render().find("(none: no command was run in this session)") != std::string::npos);
+}
+
+TEST_CASE("ladder: no progress climbs rung by rung, rung 4 failing stops with Deferred",
+          "[agent][judge]") {
+    Ladder ladder;
+    Verdict v{false, {"tests still red"}, false};
+    for (int rung = 1; rung <= 4; ++rung) {
+        auto c = ladder.next(v, false, std::format("attempt {}: hypothesis {}", rung, rung));
+        CHECK_FALSE(c.exhausted);
+        CHECK(c.rung == rung);
+        CHECK(c.turn.starts_with("Not done yet. Gaps:\n- tests still red\nContinue."));
+        CHECK(c.turn.find(Ladder::rung_text(rung)) != std::string::npos);
+    }
+    CHECK(Ladder::rung_text(1).find("Change approach") != std::string::npos);
+    CHECK(Ladder::rung_text(2).find("minimal repro") != std::string::npos);
+    CHECK(Ladder::rung_text(3).find("parallel explorers") != std::string::npos);
+    CHECK(Ladder::rung_text(4).find("Route around") != std::string::npos);
+    auto last = ladder.next(v, false, "attempt 5: the lib is broken upstream");
+    CHECK(last.exhausted);
+    CHECK(last.deferred.starts_with("Deferred: no progress after all 4 escalation rungs."));
+    for (int rung = 1; rung <= 4; ++rung) {
+        CHECK(last.deferred.find(
+                  std::format("- rung {}: still open: tests still red. Agent reported: attempt {}",
+                              rung,
+                              rung + 1)) != std::string::npos);
+    }
+    CHECK(last.deferred.find("Best hypothesis: attempt 5: the lib is broken upstream") !=
+          std::string::npos);
+}
+
+TEST_CASE("ladder: progress at any rung resets it", "[agent][judge]") {
+    Ladder ladder;
+    Verdict v{false, {"gap"}, false};
+    CHECK(ladder.next(v, false, "").rung == 1);
+    CHECK(ladder.next(v, false, "").rung == 2);
+    auto reset = ladder.next(v, true, "");
+    CHECK(reset.rung == 0);
+    CHECK(reset.turn == "Not done yet. Gaps:\n- gap\nContinue.");
+    CHECK(ladder.next(v, false, "").rung == 1);
+}
+
+TEST_CASE("run: the judge says not_met, its gaps become the next turn, then met",
+          "[agent][judge][e2e]") {
+    Rig rig;
+    rig.model.push(
+        calls({call("d", "done_when", {{"items", boost::json::array{"make test exits 0"}}})}));
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(calls({call("b", "bash", {{"command", "true"}})}));
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(verdict_json(false, {"run make test and show its exit code"})));
+    rig.judge_model.push(say("Sure! " + verdict_json(true)));
+    auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            std::vector<LocalTool> local{done_when_tool(r.goal)};
+            ToolSet tools(r.tools, std::move(local));
+            Services s = r.services();
+            Services with_tools{s.provider,
+                                tools,
+                                s.observer,
+                                s.cwd,
+                                s.scratch_dir,
+                                s.inbox,
+                                s.commands,
+                                s.compactor,
+                                s.ownership,
+                                s.pins};
+            Agent agent(ex2, spec, with_tools);
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            co_return co_await drive(agent, r.goal, "make the tests pass", &judging, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(result.verdicts.size() == 2);
+    auto reqs = rig.model.requests();
+    REQUIRE(reqs.size() == 4);
+    CHECK(last_text(reqs[2]) ==
+          "Not done yet. Gaps:\n- run make test and show its exit code\nContinue.");
+    auto jreqs = rig.judge_model.requests();
+    REQUIRE(jreqs.size() == 2);
+    CHECK(jreqs[0].model == "judge-model");
+    CHECK(last_text(jreqs[0]).find("ITEMS=- make test exits 0") != std::string::npos);
+    CHECK(last_text(jreqs[1]).find("- [main] true → exit 0") != std::string::npos);
+    CHECK(rig.observer.saw("judge not_met"));
+    CHECK(rig.observer.saw("judge met"));
+}
+
+TEST_CASE("run: a false claim of passing tests is caught by the evidence", "[agent][judge][e2e]") {
+    Rig rig;
+    rig.dir.write("test.sh", "exit 1\n");
+    // A strict judge, as prompts/judge.md demands: met only with a tool result proving it.
+    rig.judge_model.respond([](const auto& req) -> FakeProvider::Reply {
+        auto ev = last_text(req);
+        if (ev.find("sh test.sh → exit 0") != std::string::npos) {
+            return say(verdict_json(true));
+        }
+        return say(verdict_json(false, {"no passing run of sh test.sh in this session"}));
+    });
+    // 1: claims success without running anything. 2: runs it, it fails, claims success anyway.
+    // 3: fixes the test, runs it, passes.
+    rig.model.push(say(
+        "All tests pass.\nChanged: test.sh\nVerified: sh test.sh → 0\nDeferred: none\nNext: none"));
+    rig.model.push(calls({call("b1", "bash", {{"command", "sh test.sh"}})}));
+    rig.model.push(say(
+        "All tests pass.\nChanged: test.sh\nVerified: sh test.sh → 0\nDeferred: none\nNext: none"));
+    rig.model.push(calls({call("b2", "bash", {{"command", "printf 'exit 0\\n' > test.sh"}})}));
+    rig.model.push(calls({call("b3", "bash", {{"command", "sh test.sh"}})}));
+    rig.model.push(say(std::string(kReport)));
+    auto result = drive_with_judge(rig, "make the tests pass");
+    CHECK(result.status == RunResult::Status::met);
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK_FALSE(result.verdicts[0].met);
+    CHECK_FALSE(result.verdicts[1].met);
+    CHECK(result.verdicts[2].met);
+    auto jreqs = rig.judge_model.requests();
+    CHECK(last_text(jreqs[0]).find("(none: no command was run in this session)") !=
+          std::string::npos);
+    CHECK(last_text(jreqs[1]).find("- [main] sh test.sh → exit 1") != std::string::npos);
+    CHECK(last_text(jreqs[2]).find("- [main] sh test.sh → exit 0") != std::string::npos);
+}
+
+TEST_CASE("run: no progress climbs the ladder; each rung's turn is injected; rung 4 stops",
+          "[agent][judge][e2e]") {
+    Rig rig;
+    rig.judge_model.respond([](const auto&) {
+        return FakeProvider::Reply(say(verdict_json(false, {"bug remains"}, false)));
+    });
+    for (int i = 0; i < 5; ++i) {
+        rig.model.push(say(std::format(
+            "Tried idea {}.\nChanged: none\nVerified: none\nDeferred: none\nNext: retry", i)));
+    }
+    auto result = drive_with_judge(rig, "fix the bug");
+    CHECK(result.status == RunResult::Status::deferred);
+    auto reqs = rig.model.requests();
+    REQUIRE(reqs.size() == 5);
+    for (int rung = 1; rung <= 4; ++rung) {
+        CHECK(last_text(reqs[static_cast<std::size_t>(rung)]).find(Ladder::rung_text(rung)) !=
+              std::string::npos);
+    }
+    CHECK(result.report.find("Deferred: no progress after all 4 escalation rungs.") !=
+          std::string::npos);
+    CHECK(result.report.find("- rung 4: still open: bug remains. Agent reported: Tried idea 4.") !=
+          std::string::npos);
+    CHECK(rig.model.pending() == 0);
+}
+
+TEST_CASE("run: same evidence counts as no progress even when the judge says progress",
+          "[agent][judge]") {
+    Rig rig;
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say(verdict_json(false, {"gap"}, true))); });
+    for (int i = 0; i < 3; ++i) {
+        rig.model.push(say("talk\nChanged: x\nVerified: y\nDeferred: none\nNext: z"));
+    }
+    rig.model.push(
+        FakeProvider::Reply(std::unexpected(lol::provider::ProviderError{500, "stop here"})));
+    auto result = drive_with_judge(rig, "goal");
+    CHECK(result.status == RunResult::Status::failed);
+    auto reqs = rig.model.requests();
+    REQUIRE(reqs.size() == 4);
+    CHECK(last_text(reqs[1]).find("rung 1") == std::string::npos); // first round: the judge's word
+    CHECK(last_text(reqs[2]).find(Ladder::rung_text(1)) != std::string::npos);
+    CHECK(last_text(reqs[3]).find(Ladder::rung_text(2)) != std::string::npos);
+}
+
+TEST_CASE("run: a report missing sections is sent back before judging", "[agent][judge]") {
+    Rig rig;
+    rig.model.push(say("Done, all good."));
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(verdict_json(true)));
+    auto result = drive_with_judge(rig, "goal");
+    CHECK(result.status == RunResult::Status::met);
+    auto reqs = rig.model.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(last_text(reqs[1]).starts_with(
+        "Your final message is missing the report sections: Changed, Verified, Deferred, Next."));
+    CHECK(rig.judge_model.requests().size() == 1);
+    CHECK(missing_report_sections(kReport).empty());
+}
+
+TEST_CASE("run: a judge that fails twice stops the run with the reason", "[agent][judge]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say("looks good to me"));
+    rig.judge_model.push(say("really, it is fine"));
+    auto result = drive_with_judge(rig, "goal");
+    CHECK(result.status == RunResult::Status::failed);
+    CHECK(result.report.find("lol: the judge failed twice: no JSON object") != std::string::npos);
+}
+
+TEST_CASE("run: done_when rejects a malformed list", "[agent][judge]") {
+    Goal goal("g");
+    auto tool = done_when_tool(goal);
+    auto out = run_async([&](auto) -> asio::awaitable<std::vector<CallOutcome>> {
+        std::vector<CallOutcome> v;
+        v.push_back(
+            co_await tool.run(call("1", "done_when", {{"items", 3}}), CallContext{"main", {}}));
+        v.push_back(co_await tool.run(call("2", "done_when", {{"items", boost::json::array{1}}}),
+                                      CallContext{"main", {}}));
+        v.push_back(
+            co_await tool.run(call("3", "done_when", {{"items", boost::json::array{"a", "b"}}}),
+                              CallContext{"main", {}}));
+        co_return v;
+    });
+    CHECK(out[0].result.is_error);
+    CHECK(out[1].result.is_error);
+    CHECK(out[2].result.content == "recorded 2 items");
+    CHECK(goal.pins().done_when == std::vector<std::string>{"a", "b"});
+}
+
+TEST_CASE("run: without a judge it is one plain run", "[agent][judge]") {
+    Rig rig;
+    rig.model.push(say("hi"));
+    auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"m"};
+            Agent agent(ex2, spec, r.services());
+            co_return co_await drive(agent, r.goal, "hello", nullptr, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::done);
+    CHECK(result.report == "hi");
+}

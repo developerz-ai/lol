@@ -4,7 +4,7 @@
 
 ## The `task` tool
 ```json
-{ "role": "worker", "prompt": "…", "files_owned": ["src/net/**"], "model": "glm", "background": false }
+{ "role": "worker", "prompt": "…", "why": "…", "files_owned": ["src/net/**"], "model": "glm", "background": false }
 ```
 - Runs a full agent loop with the same tools, minus `task` (no nested spawns: depth 1, so the coordinator sees everything and the width cap holds).
 - Returns only its final message. That message **is** the deliverable: file:line findings, what it changed, what it ran, what it couldn't do.

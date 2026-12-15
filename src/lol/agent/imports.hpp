@@ -1,0 +1,174 @@
+#pragma once
+
+#include "lol/prompt/library.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// What lol loads from a repo set up for any agent (docs/idea/08 § Auto-detect). Detection is by
+// file presence; the ecosystems are rows in the tables in imports.cpp, not code paths.
+namespace lol::agent::imports {
+
+struct Roots {
+    std::filesystem::path git_root; // == cwd outside a repo
+    std::filesystem::path cwd;
+    std::filesystem::path home; // user-level files; empty = none
+};
+
+// Walks up from `cwd` to the nearest dir holding `.git` (a dir, or a file for worktrees).
+[[nodiscard]] Roots find_roots(const std::filesystem::path& cwd, const std::filesystem::path& home);
+
+inline constexpr std::size_t kInstructionBudget = 32 * 1024;
+inline constexpr std::size_t kMaxInlineFile = 512 * 1024;
+
+struct Instruction {
+    std::string path; // absolute; shown to the model so it can say which rule it followed
+    std::string ecosystem;
+    std::string body; // after paragraph dedup
+};
+
+struct Listed {
+    std::string path;
+    std::string why; // "over the 32 KB budget", "612 KB, too large to inline", a rule description
+};
+
+// A rule that applies only to matching paths (Cursor `globs`, Copilot `applyTo`).
+struct ScopedRule {
+    std::string path;
+    std::string ecosystem;
+    std::filesystem::path base; // globs are relative to this dir
+    std::vector<std::string> globs;
+    std::string body;
+};
+
+// Project + user instructions: the always-on part for the system prompt, and the lazy part
+// (subdirectory files, glob-scoped rules) injected the first time a tool touches a path.
+class InstructionSet {
+public:
+    [[nodiscard]] static InstructionSet discover(const Roots& roots);
+
+    [[nodiscard]] std::span<const Instruction> always() const { return always_; }
+
+    [[nodiscard]] std::span<const Listed> listed() const { return listed_; }
+
+    [[nodiscard]] std::span<const ScopedRule> scoped() const { return scoped_; }
+
+    // `<instructions path="…">…</instructions>` blocks, then the listed files.
+    [[nodiscard]] std::string render() const;
+
+    // Instructions that apply to `path` and were not shown yet, rendered as blocks. Each file
+    // and each scoped rule is returned at most once per session.
+    [[nodiscard]] std::vector<std::string> on_touch(const std::filesystem::path& path);
+
+private:
+    struct Loaded;
+    void load_dir(const std::filesystem::path& dir, std::vector<Loaded>& out);
+    void load_file(const std::filesystem::path& file,
+                   std::string_view ecosystem,
+                   std::vector<Loaded>& out);
+    std::string dedup_paragraphs(std::string_view body);
+
+    Roots roots_;
+    std::vector<Instruction> always_;
+    std::vector<Listed> listed_;
+    std::vector<ScopedRule> scoped_;
+    std::vector<bool> scoped_shown_;
+    std::set<std::filesystem::path> scanned_dirs_;
+    std::set<std::filesystem::path> seen_paths_; // canonical paths already loaded
+    std::set<std::uint64_t> seen_files_;         // content hashes already loaded
+    std::set<std::uint64_t> seen_paragraphs_;
+};
+
+struct CommandDef {
+    enum class Syntax { markdown, gemini_toml };
+
+    std::string name; // `dir:name` for nested files
+    std::string description;
+    std::string argument_hint;
+    std::string model;
+    std::string agent;
+    std::string body;
+    std::string path;
+    Syntax syntax = Syntax::markdown;
+    bool project = false;
+};
+
+struct CommandCatalog {
+    std::vector<CommandDef> commands;
+    std::vector<CommandDef> shadowed; // lost a name clash; `/commands` lists them
+    std::vector<Listed> problems;     // unparseable files, with the reason
+
+    [[nodiscard]] const CommandDef* find(std::string_view name) const;
+};
+
+[[nodiscard]] CommandCatalog discover_commands(const Roots& roots);
+
+// A subagent role definition (`.claude/agents/*.md` and friends).
+struct RoleDef {
+    std::string name;
+    std::string description;
+    std::string model;              // a lol ref; unknown vendor ids fall back to the staff's worker
+    std::vector<std::string> tools; // narrows the role's tool set; empty = the role default
+    std::string body;
+    std::string path;
+};
+
+struct RoleCatalog {
+    std::vector<RoleDef> roles;
+    std::vector<Listed> problems;
+
+    [[nodiscard]] const RoleDef* find(std::string_view name) const;
+};
+
+[[nodiscard]] RoleCatalog discover_roles(const Roots& roots);
+
+struct SkillDef {
+    std::string name;
+    std::string description;
+    std::string path; // SKILL.md path, or the embedded `skills/<name>/SKILL.md` key
+    bool builtin = false;
+};
+
+struct SkillCatalog {
+    std::vector<SkillDef> skills;
+    std::vector<Listed> problems;
+
+    [[nodiscard]] const SkillDef* find(std::string_view name) const;
+};
+
+// Project > user > built-in for the same name.
+[[nodiscard]] SkillCatalog discover_skills(const Roots& roots, const prompt::Library& builtins);
+
+// One line per skill: `- name: description`.
+[[nodiscard]] std::string render_skill_index(std::span<const SkillDef> skills);
+
+struct McpServer {
+    std::string name;
+    std::string scope;  // project | global
+    std::string source; // the file it came from
+    std::string type;   // stdio | http
+    std::string command;
+    std::vector<std::string> args;
+    std::vector<std::pair<std::string, std::string>> env;
+    std::string url;
+    std::vector<std::pair<std::string, std::string>> headers;
+};
+
+struct McpConfig {
+    std::vector<McpServer> servers;
+    std::vector<Listed> problems;
+    std::vector<std::string> sources; // every config file read, for the re-stat on each turn
+};
+
+// Project beats global for one name; within a scope lol's own file first, then Claude Code's,
+// then the rest (contracts § 9).
+[[nodiscard]] McpConfig discover_mcp(const Roots& roots);
+
+} // namespace lol::agent::imports

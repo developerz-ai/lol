@@ -1,0 +1,92 @@
+#include "lol/agent/frontmatter.hpp"
+#include "lol/agent/glob.hpp"
+#include "lol/prompt/library.hpp"
+#include "lol/prompt/render.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <string_view>
+
+using lol::prompt::Var;
+
+TEST_CASE("render: an unknown placeholder is an error, not a literal", "[agent][prompt]") {
+    std::array vars{Var{"goal", "ship it"}};
+    auto r = lol::prompt::render("Goal: {{goal}}\nItems: {{done_when}}", vars);
+    REQUIRE_FALSE(r);
+    CHECK(r.error().message.find("{{done_when}}") != std::string::npos);
+}
+
+TEST_CASE("render: fills every placeholder, leaves non-placeholders alone", "[agent][prompt]") {
+    std::array vars{Var{"a", "1"}, Var{"b_2", "two"}};
+    auto r = lol::prompt::render("{{a}}+{{b_2}}={{a}} {{ not }} {x} {{}} }}", vars);
+    REQUIRE(r);
+    CHECK(*r == "1+two=1 {{ not }} {x} {{}} }}");
+}
+
+TEST_CASE("placeholders: distinct names in order of first use", "[agent][prompt]") {
+    auto names = lol::prompt::placeholders("{{b}} {{a}} {{b}} {{c_1}}");
+    CHECK(names == std::vector<std::string_view>{"b", "a", "c_1"});
+}
+
+TEST_CASE("library: lookup by path and prefix", "[agent][prompt]") {
+    std::array entries{lol::embedded::Entry{"prompts/system.md", "sys"},
+                       lol::embedded::Entry{"skills/verify/SKILL.md", "v"},
+                       lol::embedded::Entry{"skills/review/SKILL.md", "r"}};
+    lol::prompt::Library lib(entries);
+    CHECK(lib.get("prompts/system.md") == "sys");
+    CHECK_FALSE(lib.get("prompts/missing.md"));
+    CHECK(lib.under("skills/").size() == 2);
+}
+
+TEST_CASE("frontmatter: none, broken and BOM files are all body", "[agent][frontmatter]") {
+    CHECK(lol::agent::parse_frontmatter("plain").body == "plain");
+    auto unclosed = lol::agent::parse_frontmatter("---\nname: x\nno fence");
+    CHECK(unclosed.fields.empty());
+    CHECK(unclosed.body == "---\nname: x\nno fence");
+    auto bom = lol::agent::parse_frontmatter("\xEF\xBB\xBF---\nname: y\n---\nbody");
+    CHECK(bom.get("name") == "y");
+    CHECK(bom.body == "body");
+}
+
+TEST_CASE("frontmatter: scalars, quoted, inline and block lists", "[agent][frontmatter]") {
+    auto fm = lol::agent::parse_frontmatter("---\r\n"
+                                            "description: \"Review a diff, then report\"\r\n"
+                                            "model: 'opus'\r\n"
+                                            "tools: read, grep\r\n"
+                                            "globs: [\"src/**/*.ts\", lib/*.ts]\r\n"
+                                            "alwaysApply: false\r\n"
+                                            "applyTo:\r\n"
+                                            "  - \"**/*.py\"\r\n"
+                                            "  - docs/**\r\n"
+                                            "---\r\n"
+                                            "Body here.\n");
+    CHECK(fm.get("description") == "Review a diff, then report");
+    CHECK(fm.get("model") == "opus");
+    CHECK(fm.list("tools") == std::vector<std::string>{"read", "grep"});
+    CHECK(fm.list("globs") == std::vector<std::string>{"src/**/*.ts", "lib/*.ts"});
+    CHECK(fm.list("applyTo") == std::vector<std::string>{"**/*.py", "docs/**"});
+    CHECK(fm.get("alwaysApply") == "false");
+    CHECK_FALSE(fm.get("missing"));
+    CHECK(fm.body == "Body here.\n");
+}
+
+TEST_CASE("glob: segments, double star, classes, braces, basenames", "[agent][glob]") {
+    using lol::agent::glob_match;
+    CHECK_FALSE(glob_match("src/*.cpp", "src/net/a.cpp"));
+    CHECK(glob_match("src/*.cpp", "src/a.cpp"));
+    CHECK(glob_match("src/**", "src/net/deep/a.cpp"));
+    CHECK_FALSE(glob_match("src/**", "srcx/a.cpp"));
+    CHECK(glob_match("**/x/*.ts", "a/b/x/c.ts"));
+    CHECK(glob_match("**/x/*.ts", "x/c.ts"));
+    CHECK(glob_match("*.ts", "deep/dir/file.ts"));
+    CHECK_FALSE(glob_match("*.ts", "deep/dir/file.tsx"));
+    CHECK(glob_match("src/{net,store}/**", "src/store/db.cpp"));
+    CHECK_FALSE(glob_match("src/{net,store}/**", "src/ui/x.cpp"));
+    CHECK(glob_match("file[0-9].txt", "file7.txt"));
+    CHECK_FALSE(glob_match("file[!0-9].txt", "file7.txt"));
+    CHECK(glob_match("src/net", "src/net/a.cpp"));
+    CHECK(glob_match("src/net/", "src/net/a.cpp"));
+    CHECK(glob_match("./src/a.cpp", "src/a.cpp"));
+    CHECK_FALSE(glob_match("src/ne?/a", "src/n/x/a"));
+}

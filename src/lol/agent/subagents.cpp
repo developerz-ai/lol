@@ -1,0 +1,536 @@
+#include "lol/agent/subagents.hpp"
+
+#include "lol/agent/glob.hpp"
+#include "lol/agent/history.hpp"
+#include "lol/prompt/render.hpp"
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <format>
+#include <set>
+
+namespace lol::agent {
+
+namespace asio = boost::asio;
+
+namespace {
+
+constexpr std::array kBuiltinRoles = {
+    std::string_view{"worker"},
+    std::string_view{"explore"},
+    std::string_view{"review"},
+};
+
+bool read_only_role(std::string_view role) {
+    return role == "explore" || role == "review";
+}
+
+boost::json::object task_schema() {
+    auto str = boost::json::object{{"type", "string"}};
+    return boost::json::object{
+        {"type", "object"},
+        {"properties",
+         boost::json::object{
+             {"role",
+              boost::json::object{{"type", "string"},
+                                  {"description", "worker | explore | review | a repo role"}}},
+             {"prompt", str},
+             {"why",
+              boost::json::object{{"type", "string"}, {"description", "what the answer feeds"}}},
+             {"files_owned",
+              boost::json::object{{"type", "array"},
+                                  {"items", str},
+                                  {"description", "globs this agent alone may edit"}}},
+             {"model", str},
+             {"background", boost::json::object{{"type", "boolean"}}},
+             {"id",
+              boost::json::object{{"type", "string"},
+                                  {"description", "follow-up to a live agent, by name"}}},
+         }},
+        {"required", boost::json::array{"prompt"}},
+    };
+}
+
+std::string arg_string(const boost::json::object& args, std::string_view key) {
+    if (const auto* v = args.if_contains(key); v != nullptr && v->is_string()) {
+        return std::string(v->get_string());
+    }
+    return {};
+}
+
+std::string join(const std::vector<std::string>& items, std::string_view sep) {
+    std::string out;
+    for (const auto& i : items) {
+        if (!out.empty()) {
+            out += sep;
+        }
+        out += i;
+    }
+    return out;
+}
+
+CallOutcome error(const provider::ToolCall& call, std::string text) {
+    return CallOutcome{provider::ToolResult{call.id, std::move(text), true}};
+}
+
+std::string format_duration(std::chrono::steady_clock::duration d) {
+    auto s = std::chrono::duration_cast<std::chrono::seconds>(d).count();
+    if (s < 60) {
+        return std::format("{}s", s);
+    }
+    return std::format("{}m{:02}s", s / 60, s % 60);
+}
+
+} // namespace
+
+struct Hive::Member {
+    std::string name;
+    std::string role;
+    std::vector<std::string> files;
+    std::vector<std::string> models;
+    std::unique_ptr<ToolSet> tools;
+    std::unique_ptr<Agent> agent;
+    std::shared_ptr<Mailbox> inbox;
+    bool busy = false;
+};
+
+std::shared_ptr<Hive> Hive::create(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup) {
+    return std::shared_ptr<Hive>(new Hive(std::move(executor), std::move(deps), std::move(setup)));
+}
+
+Hive::Hive(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup)
+    : executor_(executor)
+    , deps_(std::move(deps))
+    , setup_(std::move(setup))
+    , gate_(executor, std::max<std::size_t>(1, setup_.width))
+    , done_(executor, 64) {
+}
+
+std::size_t Hive::running() const {
+    std::scoped_lock lock(mu_);
+    return running_;
+}
+
+void Hive::cancel_all() {
+    std::scoped_lock lock(mu_);
+    for (const auto& [name, m] : members_) {
+        if (m->busy) {
+            m->agent->cancel();
+        }
+    }
+}
+
+asio::awaitable<void> Hive::shutdown() {
+    cancel_all();
+    std::size_t pending = 0;
+    {
+        std::scoped_lock lock(mu_);
+        pending = background_started_;
+        background_started_ = 0;
+    }
+    for (std::size_t i = 0; i < pending; ++i) {
+        co_await done_.async_receive(asio::as_tuple(asio::use_awaitable));
+    }
+}
+
+LocalTool Hive::send_tool(std::string sender) {
+    LocalTool t;
+    t.def.name = "send";
+    t.def.description =
+        "Message another participant: to \"main\", an agent's name, or \"all\". Delivered at the "
+        "receiver's next tool boundary; never interrupts. Use it for collisions, contract changes, "
+        "and where the real bug is.";
+    t.def.schema = boost::json::object{
+        {"type", "object"},
+        {"properties",
+         boost::json::object{{"to", boost::json::object{{"type", "string"}}},
+                             {"text", boost::json::object{{"type", "string"}}}}},
+        {"required", boost::json::array{"to", "text"}},
+    };
+    t.parallel_safe = true;
+    // Weak: members' tool sets hold this tool and the hive holds the members.
+    t.run = [weak = weak_from_this(), sender = std::move(sender)](
+                const provider::ToolCall& call,
+                const CallContext& /*ctx*/) -> asio::awaitable<CallOutcome> {
+        auto self = weak.lock();
+        if (!self) {
+            co_return error(call, "send: the session's agents have shut down");
+        }
+        auto to = arg_string(call.args, "to");
+        auto text = arg_string(call.args, "text");
+        if (to.empty()) {
+            co_return error(
+                call, "send needs {\"to\": \"main\" | \"<agent>\" | \"all\", \"text\": \"…\"}");
+        }
+        auto sent = self->deps_.post.send(sender, to, text);
+        if (!sent) {
+            co_return error(call, sent.error());
+        }
+        co_return CallOutcome{provider::ToolResult{call.id, *sent}};
+    };
+    return t;
+}
+
+LocalTool Hive::task_tool() {
+    LocalTool t;
+    t.def.name = "task";
+    t.def.description =
+        "Spawn a subagent (role worker, explore, review, or a repo role) with its own context; "
+        "returns its final report. files_owned is its exclusive edit set. background: true returns "
+        "at once and the report arrives as mail. id: a follow-up to an agent that already holds "
+        "those paths. Many task calls in one step run in parallel, up to the width cap.";
+    t.def.schema = task_schema();
+    t.parallel_safe = true; // agents own disjoint files, so siblings may run side by side
+    t.run = [weak = weak_from_this()](const provider::ToolCall& call,
+                                      const CallContext& ctx) -> asio::awaitable<CallOutcome> {
+        auto self = weak.lock();
+        if (!self) {
+            co_return error(call, "task: the session's agents have shut down");
+        }
+        co_return co_await self->task(call, ctx);
+    };
+    return t;
+}
+
+std::string Hive::unique_name(std::string_view role, const std::vector<std::string>& files) {
+    std::string label;
+    if (!files.empty()) {
+        std::string_view f = files.front();
+        auto wild = f.find_first_of("*?[{");
+        f = f.substr(0, wild);
+        while (f.ends_with('/')) {
+            f.remove_suffix(1);
+        }
+        label = f;
+    }
+    auto base = label.empty() ? std::string(role) : std::format("{}:{}", role, label);
+    std::scoped_lock lock(mu_);
+    if (!members_.contains(base) && !label.empty()) {
+        return base;
+    }
+    for (int n = 1;; ++n) {
+        auto name = std::format("{}:{}", base, n);
+        if (!members_.contains(name)) {
+            return name;
+        }
+    }
+}
+
+asio::awaitable<std::vector<std::string>> Hive::changed_paths() {
+    std::vector<std::string> out;
+    auto r = co_await deps_.shell.run("git status --porcelain --untracked-files=all", deps_.cwd);
+    if (!r || r->exit_code != 0) {
+        co_return out;
+    }
+    std::string_view rest = r->output;
+    while (!rest.empty()) {
+        auto line = rest.substr(0, rest.find('\n'));
+        rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+        if (line.size() < 4) {
+            continue;
+        }
+        auto path = line.substr(3);
+        if (auto arrow = path.find(" -> "); arrow != std::string_view::npos) {
+            path = path.substr(arrow + 4);
+        }
+        out.emplace_back(path);
+    }
+    co_return out;
+}
+
+asio::awaitable<std::expected<std::shared_ptr<Hive::Member>, std::string>>
+Hive::spawn(const boost::json::object& args) {
+    auto role = arg_string(args, "role");
+    if (role.empty()) {
+        role = "worker";
+    }
+    const auto* role_def = deps_.roles.find(role);
+    if (role_def == nullptr && std::ranges::find(kBuiltinRoles, role) == kBuiltinRoles.end()) {
+        std::string known = "worker, explore, review";
+        for (const auto& r : deps_.roles.roles) {
+            known += ", " + r.name;
+        }
+        co_return std::unexpected(std::format("unknown role {}; roles: {}", role, known));
+    }
+    std::vector<std::string> files;
+    if (const auto* f = args.if_contains("files_owned"); f != nullptr) {
+        if (!f->is_array()) {
+            co_return std::unexpected("files_owned must be a list of globs");
+        }
+        for (const auto& g : f->get_array()) {
+            if (!g.is_string()) {
+                co_return std::unexpected("files_owned must be a list of globs");
+            }
+            files.emplace_back(g.get_string());
+        }
+    }
+    const bool read_only = read_only_role(role);
+    if (read_only && !files.empty()) {
+        co_return std::unexpected(
+            std::format("role {} is read-only: give it no files_owned", role));
+    }
+
+    auto member = std::make_shared<Member>();
+    member->role = role;
+    member->files = files;
+    member->name = unique_name(role, files);
+
+    // Models: an explicit `model`, then the role file's, then the staff's list for the role.
+    member->models = deps_.staff.models_for(read_only ? std::string_view(role) : "worker");
+    auto pick = arg_string(args, "model");
+    if (pick.empty() && role_def != nullptr) {
+        pick = role_def->model;
+    }
+    if (!pick.empty()) {
+        auto id = deps_.resolver.resolve(pick);
+        if (id) {
+            std::erase(member->models, *id);
+            member->models.insert(member->models.begin(), *id);
+        } else if (!arg_string(args, "model").empty()) {
+            co_return std::unexpected(std::format("model {}: {}", pick, id.error()));
+        }
+        // An unknown vendor id in a repo role file falls back to the staff (docs/idea/08).
+    }
+
+    std::vector<LocalTool> local{send_tool(member->name)};
+    member->tools = std::make_unique<ToolSet>(deps_.tools, std::move(local));
+    member->tools->deny({"task", "set_models", "done_when"});
+    if (read_only) {
+        member->tools->deny({"edit", "write", "undo"});
+    }
+    if (role_def != nullptr && !role_def->tools.empty()) {
+        std::set<std::string, std::less<>> allowed(role_def->tools.begin(), role_def->tools.end());
+        allowed.insert("send");
+        member->tools->allow_only(std::move(allowed));
+    }
+
+    if (!files.empty()) {
+        if (auto claimed = deps_.ownership.claim(member->name, files); !claimed) {
+            co_return std::unexpected(claimed.error());
+        }
+    }
+    member->inbox = deps_.post.join(member->name);
+    AgentSpec spec;
+    spec.name = member->name;
+    spec.role = role;
+    spec.models = member->models;
+    spec.system = setup_.system;
+    spec.max_tokens = setup_.max_tokens;
+    spec.window = setup_.window;
+    spec.compact = setup_.compact;
+    spec.instructions = setup_.instructions;
+    Services services{deps_.provider,
+                      *member->tools,
+                      deps_.observer,
+                      deps_.cwd,
+                      deps_.scratch_dir,
+                      member->inbox,
+                      deps_.commands,
+                      deps_.compactor,
+                      &deps_.ownership,
+                      nullptr};
+    member->agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
+    {
+        std::scoped_lock lock(mu_);
+        members_[member->name] = member;
+    }
+    co_return member;
+}
+
+asio::awaitable<std::string> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
+    co_await gate_.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
+
+    struct Slot {
+        Gate& gate;
+
+        explicit Slot(Gate& g) : gate(g) {}
+
+        Slot(const Slot&) = delete;
+        Slot& operator=(const Slot&) = delete;
+        Slot(Slot&&) = delete;
+        Slot& operator=(Slot&&) = delete;
+
+        ~Slot() {
+            gate.try_receive([](boost::system::error_code) {});
+        }
+    } slot{gate_};
+
+    {
+        std::scoped_lock lock(mu_);
+        member->busy = true;
+        ++running_;
+    }
+    if (!member->files.empty()) {
+        // Re-claim on a follow-up; a fresh spawn already holds it.
+        if (auto claimed = deps_.ownership.claim(member->name, member->files); !claimed) {
+            std::scoped_lock lock(mu_);
+            member->busy = false;
+            --running_;
+            co_return std::format("agent {} could not start: {}", member->name, claimed.error());
+        }
+    }
+    deps_.post.attach(member->name, member->inbox);
+    deps_.observer.on_agent(
+        member->name, member->role, AgentPhase::start, member->agent->model(), member->files);
+    const auto before =
+        member->files.empty() ? std::vector<std::string>{} : co_await changed_paths();
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto usage_before = member->agent->usage();
+
+    std::optional<TurnEnd> finished;
+    std::string internal_error;
+    try {
+        finished = co_await asio::co_spawn(
+            member->agent->strand(), member->agent->run(std::move(brief)), asio::use_awaitable);
+    } catch (const std::exception& e) {
+        internal_error = e.what();
+    }
+    std::string body;
+    if (!finished) {
+        body = std::format("failed: internal error: {}", internal_error);
+    } else if (finished->status == TurnEnd::Status::cancelled) {
+        body = "cancelled before it finished";
+    } else if (finished->status == TurnEnd::Status::failed) {
+        body = "failed: " + finished->text;
+    } else {
+        body = finished->text.empty() ? "(the agent ended without a report)" : finished->text;
+    }
+
+    // `bash` can write anywhere: diff the tree against the set and report, not block (05 § Limits).
+    if (!member->files.empty()) {
+        std::vector<std::string> outside;
+        for (const auto& p : co_await changed_paths()) {
+            const bool owned = std::ranges::any_of(
+                member->files, [&](const std::string& g) { return glob_match(g, p); });
+            if (!owned && std::ranges::find(before, p) == before.end()) {
+                outside.push_back(p);
+            }
+        }
+        if (!outside.empty()) {
+            body += std::format("\n\nlol: files changed outside {}'s set while it ran (by a "
+                                "command, or by another agent): {}",
+                                member->name,
+                                join(outside, ", "));
+        }
+        deps_.ownership.release(member->name);
+    }
+    deps_.post.leave(member->name);
+    const auto& u = member->agent->usage();
+    auto tokens = (u.in - usage_before.in) + (u.out - usage_before.out) +
+                  (u.cache_read - usage_before.cache_read);
+    deps_.observer.on_agent(
+        member->name, member->role, AgentPhase::done, member->agent->model(), member->files);
+    {
+        std::scoped_lock lock(mu_);
+        member->busy = false;
+        --running_;
+    }
+    co_return std::format("agent {} · {} tok · {}\n{}",
+                          member->name,
+                          tokens,
+                          format_duration(std::chrono::steady_clock::now() - t0),
+                          body);
+}
+
+asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
+    auto prompt = arg_string(call.args, "prompt");
+    if (prompt.empty()) {
+        co_return error(call, "task needs a prompt: the brief for the agent");
+    }
+    bool background = false;
+    if (const auto* b = call.args.if_contains("background"); b != nullptr && b->is_bool()) {
+        background = b->get_bool();
+    }
+
+    std::shared_ptr<Member> member;
+    std::string brief;
+    if (auto id = arg_string(call.args, "id"); !id.empty()) {
+        std::scoped_lock lock(mu_);
+        auto it = members_.find(id);
+        if (it == members_.end()) {
+            std::string names;
+            for (const auto& [n, m] : members_) {
+                names += names.empty() ? n : ", " + n;
+            }
+            co_return error(
+                call, std::format("no agent {}; known: {}", id, names.empty() ? "none" : names));
+        }
+        if (it->second->busy) {
+            co_return error(call,
+                            std::format("agent {} is still running; send it mail to add to its "
+                                        "brief, or wait for its report",
+                                        id));
+        }
+        member = it->second;
+        brief = prompt; // it keeps its context; the follow-up is just the next user turn
+    } else {
+        auto spawned = co_await spawn(call.args);
+        if (!spawned) {
+            co_return error(call, spawned.error());
+        }
+        member = *spawned;
+        std::string task_text = prompt;
+        if (const auto* def = deps_.roles.find(member->role);
+            def != nullptr && !def->body.empty()) {
+            task_text = def->body + "\n\n" + prompt;
+        }
+        auto why = arg_string(call.args, "why");
+        if (why.empty()) {
+            why =
+                "not stated by the coordinator: infer it from the task, and say so in your report";
+        }
+        auto files = member->files.empty()
+                         ? std::string("none: you are read-only, report what you find")
+                         : join(member->files, ", ");
+        auto roster = deps_.ownership.roster(member->name);
+        std::array vars{prompt::Var{"role", member->role},
+                        prompt::Var{"why", why},
+                        prompt::Var{"task", task_text},
+                        prompt::Var{"files_owned", files},
+                        prompt::Var{"roster", roster}};
+        auto rendered = prompt::render(setup_.brief_template, vars);
+        if (!rendered) {
+            co_return error(call, "subagent brief: " + rendered.error().message);
+        }
+        brief = std::move(*rendered);
+    }
+
+    if (!background) {
+        co_return CallOutcome{
+            provider::ToolResult{call.id, co_await run_member(member, std::move(brief))}};
+    }
+    {
+        std::scoped_lock lock(mu_);
+        ++background_started_;
+        member->busy = true; // no follow-up may slip in before the background run starts
+    }
+    auto parent = std::string(ctx.agent);
+    asio::co_spawn(
+        member->agent->strand(),
+        [self = shared_from_this(), member, brief = std::move(brief), parent]() mutable
+            -> asio::awaitable<void> {
+            auto report = co_await self->run_member(member, std::move(brief));
+            auto sent = self->deps_.post.send(member->name, parent, "finished:\n" + report);
+            if (!sent) {
+                // The parent left (its run ended): the report still reaches the session log.
+                self->deps_.observer.on_mail(member->name, parent, "undelivered: " + report);
+            }
+            co_await self->done_.async_send(boost::system::error_code{},
+                                            asio::as_tuple(asio::use_awaitable));
+        },
+        asio::detached);
+    co_return CallOutcome{provider::ToolResult{
+        call.id,
+        std::format("started agent {} in the background; its report arrives as mail. Follow up "
+                    "with task {{id: \"{}\", prompt}} once it reports.",
+                    member->name,
+                    member->name)}};
+}
+
+} // namespace lol::agent

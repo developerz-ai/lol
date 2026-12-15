@@ -1,0 +1,472 @@
+#include "lol/agent/loop.hpp"
+
+#include "lol/agent/files.hpp"
+#include "lol/agent/history.hpp"
+#include "lol/agent/judge.hpp"
+#include "lol/agent/ownership.hpp"
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <format>
+
+namespace lol::agent {
+
+namespace asio = boost::asio;
+
+namespace {
+
+// Streams text deltas to the observer as they arrive; everything else is assembled by the
+// provider into the returned message.
+class ForwardSink final : public provider::EventSink {
+public:
+    ForwardSink(Observer& observer, std::string_view agent) : observer_(observer), agent_(agent) {}
+
+    void on_event(const provider::StreamEvent& event) override {
+        if (const auto* t = std::get_if<provider::TextDelta>(&event)) {
+            observer_.on_text(agent_, t->text);
+        }
+    }
+
+private:
+    Observer& observer_;
+    std::string_view agent_;
+};
+
+void canonical(const boost::json::value& v,
+               std::pmr::string& out,
+               std::pmr::memory_resource& arena) {
+    switch (v.kind()) {
+    case boost::json::kind::object: {
+        std::pmr::vector<const boost::json::key_value_pair*> items(&arena);
+        for (const auto& kv : v.get_object()) {
+            items.push_back(&kv);
+        }
+        std::ranges::sort(items, {}, [](const auto* kv) { return kv->key(); });
+        out += '{';
+        for (const auto* kv : items) {
+            out += boost::json::serialize(kv->key());
+            out += ':';
+            canonical(kv->value(), out, arena);
+            out += ',';
+        }
+        out += '}';
+        break;
+    }
+    case boost::json::kind::array:
+        out += '[';
+        for (const auto& item : v.get_array()) {
+            canonical(item, out, arena);
+            out += ',';
+        }
+        out += ']';
+        break;
+    default:
+        out += boost::json::serialize(v);
+        break;
+    }
+}
+
+std::string string_arg(const provider::ToolCall& call, std::string_view key) {
+    if (const auto* v = call.args.if_contains(key); v != nullptr && v->is_string()) {
+        return std::string(v->get_string());
+    }
+    return {};
+}
+
+std::string safe_name(std::string_view name) {
+    std::string out(name);
+    std::ranges::replace_if(
+        out,
+        [](char c) { return !(std::isalnum(static_cast<unsigned char>(c)) || c == '-'); },
+        '_');
+    return out;
+}
+
+std::string describe(const std::exception& e) {
+    return e.what();
+}
+
+std::string describe(const std::exception_ptr& ep) {
+    try {
+        std::rethrow_exception(ep);
+    } catch (const std::exception& e) {
+        return e.what();
+    } catch (...) {
+        return "an exception of unknown type";
+    }
+}
+
+std::size_t line_count(std::string_view text) {
+    return static_cast<std::size_t>(std::ranges::count(text, '\n')) + (text.empty() ? 0 : 1);
+}
+
+provider::ToolResult error_result(const std::string& call_id, std::string text) {
+    return provider::ToolResult{call_id, std::move(text), true};
+}
+
+} // namespace
+
+std::uint64_t call_fingerprint(const provider::ToolCall& call, std::pmr::memory_resource& arena) {
+    std::pmr::string text(&arena);
+    text += call.name;
+    text += '\x1f';
+    canonical(boost::json::value(call.args), text, arena);
+    return fnv1a(text);
+}
+
+Agent::Agent(asio::any_io_executor executor, AgentSpec spec, Services services)
+    : strand_(asio::make_strand(std::move(executor)))
+    , spec_(std::move(spec))
+    , services_(std::move(services)) {
+}
+
+std::string_view Agent::model() const {
+    if (spec_.models.empty()) {
+        return {};
+    }
+    return spec_.models[std::min(model_index_, spec_.models.size() - 1)];
+}
+
+void Agent::cancel() {
+    cancelled_ = true;
+    asio::post(strand_, [this] { cancel_signal_.emit(asio::cancellation_type::terminal); });
+    for (const auto& listener : cancel_listeners_) {
+        listener();
+    }
+}
+
+std::vector<std::string> Agent::collect_mail() {
+    std::vector<std::string> out;
+    if (services_.inbox) {
+        for (const auto& mail : services_.inbox->drain()) {
+            out.push_back(render_mail(mail));
+        }
+    }
+    return out;
+}
+
+asio::awaitable<std::expected<void, std::string>> Agent::compact_now() {
+    co_return co_await maybe_compact(true);
+}
+
+asio::awaitable<std::expected<void, std::string>> Agent::maybe_compact(bool force) {
+    const auto before = estimate_tokens(history_);
+    const auto threshold = compact_threshold(spec_.compact, spec_.window, spec_.max_tokens);
+    if (!force && (!threshold || before < *threshold)) {
+        co_return std::expected<void, std::string>{};
+    }
+    elide_old_tool_output(history_);
+    auto after = estimate_tokens(history_);
+    if (force || (threshold && after >= *threshold)) {
+        if (services_.compactor == nullptr) {
+            if (force) {
+                co_return std::unexpected("no compact model configured: cannot summarise");
+            }
+        } else {
+            static const Pins no_pins;
+            auto done = co_await services_.compactor->summarise(
+                history_, spec_.system, services_.pins != nullptr ? *services_.pins : no_pins);
+            if (!done) {
+                co_return std::unexpected(done.error());
+            }
+            after = estimate_tokens(history_);
+        }
+    }
+    services_.observer.on_compact(spec_.name, before, after);
+    co_return std::expected<void, std::string>{};
+}
+
+std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call) {
+    std::pmr::monotonic_buffer_resource arena(&pool_);
+    const auto count = ++repeats_[call_fingerprint(call, arena)];
+    if (count >= kLoopRefuse) {
+        return error_result(
+            call.id,
+            std::format("refused: this exact {} call has run {} times with nothing changed in "
+                        "between. Change approach: restate the problem, list your assumptions, "
+                        "test the weakest one, take a new route.",
+                        call.name,
+                        count));
+    }
+    if (services_.ownership != nullptr && (call.name == "edit" || call.name == "write")) {
+        auto path = string_arg(call, "path");
+        if (!path.empty()) {
+            auto abs = std::filesystem::path(path).is_absolute() ? std::filesystem::path(path)
+                                                                 : services_.cwd / path;
+            if (auto ok = services_.ownership->check_write(spec_.name, abs); !ok) {
+                return error_result(call.id, ok.error());
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
+    services_.observer.on_tool(spec_.name, call);
+    CallOutcome outcome;
+    if (auto refused = guard(call)) {
+        outcome.result = std::move(*refused);
+    } else {
+        outcome = co_await services_.tools.call(call, CallContext{spec_.name, services_.cwd});
+        outcome.result.call_id = call.id;
+    }
+    services_.observer.on_tool_result(spec_.name, outcome.result);
+    co_return outcome;
+}
+
+asio::awaitable<std::vector<CallOutcome>>
+Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
+    std::vector<CallOutcome> outcomes(calls.size());
+    auto cancelled_result = [](const provider::ToolCall& c) {
+        return CallOutcome{error_result(c.id, "cancelled by the user (Esc)"), false};
+    };
+    // A tool coroutine that threw: Esc (operation_aborted) or a bug in the tool, said as such.
+    auto aborted_result = [this, &cancelled_result](const provider::ToolCall& c,
+                                                    const auto& error) {
+        if (cancelled_) {
+            return cancelled_result(c);
+        }
+        return CallOutcome{error_result(c.id, "tool failed inside lol: " + describe(error)), false};
+    };
+    std::size_t i = 0;
+    while (i < calls.size()) {
+        if (cancelled_) {
+            outcomes[i] = cancelled_result(*calls[i]);
+            ++i;
+            continue;
+        }
+        // A run of read-only calls goes out together; anything that writes runs alone, in order.
+        auto j = i + 1;
+        if (services_.tools.parallel_safe(calls[i]->name)) {
+            while (j < calls.size() && services_.tools.parallel_safe(calls[j]->name)) {
+                ++j;
+            }
+        }
+        if (j - i == 1) {
+            try {
+                outcomes[i] = co_await asio::co_spawn(
+                    strand_,
+                    run_one(*calls[i]),
+                    asio::bind_cancellation_slot(cancel_signal_.slot(), asio::use_awaitable));
+            } catch (const std::exception& e) {
+                outcomes[i] = aborted_result(*calls[i], e);
+            }
+        } else {
+            using Op = decltype(asio::co_spawn(strand_, run_one(*calls[i]), asio::deferred));
+            std::vector<Op> ops;
+            ops.reserve(j - i);
+            for (auto k = i; k < j; ++k) {
+                ops.push_back(asio::co_spawn(strand_, run_one(*calls[k]), asio::deferred));
+            }
+            auto group = co_await asio::experimental::make_parallel_group(std::move(ops))
+                             .async_wait(asio::experimental::wait_for_all(),
+                                         asio::bind_cancellation_slot(cancel_signal_.slot(),
+                                                                      asio::use_awaitable));
+            auto& errors = std::get<1>(group);
+            auto& results = std::get<2>(group);
+            for (auto k = i; k < j; ++k) {
+                outcomes[k] = errors[k - i] ? aborted_result(*calls[k], errors[k - i])
+                                            : std::move(results[k - i]);
+            }
+        }
+        i = j;
+    }
+    co_return outcomes;
+}
+
+void Agent::after_call(const provider::ToolCall& call,
+                       const CallOutcome& outcome,
+                       std::vector<std::string>& reminders) {
+    if (call.name == "bash" && services_.commands != nullptr) {
+        if (auto code = bash_exit_code(outcome.result.content)) {
+            services_.commands->record(
+                CommandRecord{spec_.name, string_arg(call, "command"), *code});
+        }
+    }
+    if (spec_.instructions) {
+        auto path = string_arg(call, "path");
+        if (!path.empty()) {
+            for (auto& block : spec_.instructions->on_touch(path)) {
+                reminders.push_back(std::format(
+                    "<lol-reminder>Instructions for this path:\n{}</lol-reminder>", block));
+            }
+        }
+    }
+    if (outcome.malformed) {
+        if (++malformed_streak_ >= kMalformedSwitch && model_index_ + 1 < spec_.models.size()) {
+            ++model_index_;
+            malformed_streak_ = 0;
+            reminders.push_back(std::format(
+                "<lol-reminder>{} malformed tool calls in a row: switched to {}</lol-reminder>",
+                kMalformedSwitch,
+                model()));
+        }
+    } else {
+        malformed_streak_ = 0;
+    }
+}
+
+void Agent::apply_output_budget(std::vector<CallOutcome>& outcomes) {
+    std::size_t shown = 0;
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        auto& r = outcomes[i].result;
+        if (i == 0 || shown + r.content.size() <= kStepOutputBudget) {
+            shown += r.content.size();
+            continue;
+        }
+        auto path = services_.scratch_dir / "out" /
+                    std::format("{}-{}.txt", safe_name(spec_.name), safe_name(r.call_id));
+        if (auto saved = write_text(path, r.content); saved) {
+            r.content = std::format("output saved: {} ({} lines) — page it with read/grep",
+                                    path.string(),
+                                    line_count(r.content));
+        } else {
+            r.content = std::format(
+                "output dropped: this step passed the 60 KB output budget and saving it failed "
+                "({}); rerun the call on its own",
+                saved.error());
+            r.is_error = true;
+        }
+    }
+}
+
+asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
+    cancelled_ = false;
+    if (!user_text.empty()) {
+        // After an Esc mid-stream the last message is the unanswered user turn: extend it.
+        if (!history_.empty() && history_.back().role == provider::Role::user) {
+            history_.back().parts.emplace_back(provider::Text{"\n\n" + user_text});
+        } else {
+            history_.push_back(user_message(std::move(user_text)));
+        }
+    }
+    int turns = 0;
+    for (;;) {
+        if (cancelled_) {
+            co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+        }
+        if (spec_.max_turns > 0 && ++turns > spec_.max_turns) {
+            co_return TurnEnd{TurnEnd::Status::failed,
+                              std::format("stopped: --max-turns {} reached", spec_.max_turns)};
+        }
+        if (auto compacted = co_await maybe_compact(false); !compacted) {
+            co_return TurnEnd{TurnEnd::Status::failed, compacted.error()};
+        }
+
+        const auto defs = services_.tools.defs();
+        provider::Request req;
+        req.model = std::string(model());
+        req.system = spec_.system;
+        req.messages = history_;
+        req.tools = defs;
+        req.max_tokens = spec_.max_tokens;
+        req.cache_key = spec_.name;
+        ForwardSink sink(services_.observer, spec_.name);
+        std::optional<std::expected<provider::Message, provider::ProviderError>> streamed;
+        std::string internal_error;
+        try {
+            streamed = co_await asio::co_spawn(
+                strand_,
+                services_.provider.stream(req, sink),
+                asio::bind_cancellation_slot(cancel_signal_.slot(), asio::use_awaitable));
+        } catch (const std::exception& e) {
+            internal_error = e.what(); // Esc aborts the stream by throwing operation_aborted
+        }
+        if (cancelled_) {
+            co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+        }
+        if (!streamed) {
+            co_return TurnEnd{TurnEnd::Status::failed, "provider stream threw: " + internal_error};
+        }
+        auto& reply = *streamed;
+        if (!reply) {
+            co_return TurnEnd{
+                TurnEnd::Status::failed,
+                std::format("provider error {}: {}", reply.error().status, reply.error().body)};
+        }
+        reply->role = provider::Role::assistant;
+        if (reply->model.empty()) {
+            reply->model = std::string(model());
+        }
+        usage_.in += reply->usage.in;
+        usage_.out += reply->usage.out;
+        usage_.cache_read += reply->usage.cache_read;
+        usage_.cache_write += reply->usage.cache_write;
+        services_.observer.on_usage(spec_.name, reply->model, reply->usage);
+        history_.push_back(std::move(*reply));
+
+        std::vector<provider::ToolCall> calls;
+        for (const auto* c : tool_calls_of(history_.back())) {
+            calls.push_back(*c);
+        }
+        if (calls.empty()) {
+            auto mail = collect_mail();
+            if (mail.empty()) {
+                co_return TurnEnd{TurnEnd::Status::end_turn, text_of(history_.back())};
+            }
+            std::string text;
+            for (const auto& m : mail) {
+                text += text.empty() ? m : "\n" + m;
+            }
+            history_.push_back(user_message(std::move(text)));
+            continue;
+        }
+
+        std::vector<const provider::ToolCall*> ptrs;
+        for (const auto& c : calls) {
+            ptrs.push_back(&c);
+        }
+        auto outcomes = co_await run_calls(ptrs);
+
+        std::vector<std::string> reminders;
+        {
+            std::pmr::monotonic_buffer_resource arena(&pool_);
+            for (std::size_t i = 0; i < calls.size(); ++i) {
+                const auto fp = call_fingerprint(calls[i], arena);
+                const auto count = repeats_[fp];
+                if (count >= kLoopNote && count < kLoopRefuse) {
+                    outcomes[i].result.content += std::format(
+                        "\n<lol-reminder>this exact call has run {} times; if it is not getting "
+                        "anywhere, change approach</lol-reminder>",
+                        count);
+                }
+                // A successful state-changing call starts a new situation: identical reads or
+                // test runs after it are not a loop.
+                if (!outcomes[i].result.is_error && !services_.tools.parallel_safe(calls[i].name)) {
+                    std::erase_if(repeats_, [fp](const auto& kv) { return kv.first != fp; });
+                }
+                after_call(calls[i], outcomes[i], reminders);
+            }
+        }
+        apply_output_budget(outcomes);
+        auto mail = collect_mail();
+        reminders.insert(reminders.end(), mail.begin(), mail.end());
+
+        provider::Message results;
+        results.role = provider::Role::tool;
+        for (auto& o : outcomes) {
+            results.parts.emplace_back(std::move(o.result));
+        }
+        std::string joined;
+        for (const auto& r : reminders) {
+            joined += joined.empty() ? r : "\n" + r;
+        }
+        if (!joined.empty()) {
+            append_to_last_result(results, joined);
+        }
+        history_.push_back(std::move(results));
+        if (cancelled_) {
+            co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+        }
+    }
+}
+
+} // namespace lol::agent

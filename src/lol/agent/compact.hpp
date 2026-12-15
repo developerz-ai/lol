@@ -1,0 +1,80 @@
+#pragma once
+
+#include "lol/provider/message.hpp"
+#include "lol/provider/provider.hpp"
+
+#include <boost/asio/awaitable.hpp>
+
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::agent {
+
+// `/autocompact`: auto (the window rule), a fixed percentage, or off (contracts § 11).
+struct CompactPolicy {
+    enum class Mode { automatic, percent, off };
+
+    Mode mode = Mode::automatic;
+    int percent = 0;
+
+    // "50%", "50", "auto", "off".
+    [[nodiscard]] static std::expected<CompactPolicy, std::string> parse(std::string_view arg);
+    [[nodiscard]] std::string str() const;
+};
+
+inline constexpr std::int64_t kLongWindow = 800'000;
+inline constexpr std::int64_t kKeepVerbatimTokens = 20'000;
+inline constexpr std::size_t kElideAfterTurns = 10;
+
+// Tokens at which this window compacts; nullopt = never (`off`).
+[[nodiscard]] std::optional<std::int64_t>
+compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t max_output);
+
+// History size in tokens: the last reported usage plus ~4 bytes/token for what came after.
+[[nodiscard]] std::int64_t estimate_tokens(std::span<const provider::Message> history);
+
+// Step 1, no model call: tool results older than the last `keep_turns` assistant turns become
+// `[elided: <tool> <first line>]`. Returns how many were elided.
+std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
+                                  std::size_t keep_turns = kElideAfterTurns);
+
+// What survives every compaction of a judged run: the goal, the done-when list, the judge's
+// last gaps (docs/idea/03 § Compaction).
+struct Pins {
+    std::string goal;
+    std::vector<std::string> done_when;
+    std::vector<std::string> gaps;
+
+    [[nodiscard]] bool empty() const { return goal.empty(); }
+
+    [[nodiscard]] std::string render() const;
+};
+
+class Compactor {
+public:
+    // `prompt` = prompts/compact.md; `model` = the compact role's model.
+    Compactor(provider::Provider& provider, std::string model, std::string prompt)
+        : provider_(provider), model_(std::move(model)), prompt_(std::move(prompt)) {}
+
+    // Step 2: the summary call, sent as the last message of the full history (a cache hit),
+    // then history = summary + pins + the last ~20k tokens verbatim.
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, std::string>>
+    summarise(std::vector<provider::Message>& history, std::string_view system, const Pins& pins);
+
+private:
+    provider::Provider& provider_;
+    std::string model_;
+    std::string prompt_;
+};
+
+// Index of the first message kept verbatim: the tail worth at most `budget` tokens, starting at
+// a user message that is not a bare tool result, so no tool call loses its result.
+[[nodiscard]] std::size_t verbatim_tail_start(std::span<const provider::Message> history,
+                                              std::int64_t budget = kKeepVerbatimTokens);
+
+} // namespace lol::agent

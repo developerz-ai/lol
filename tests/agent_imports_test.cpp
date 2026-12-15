@@ -1,0 +1,393 @@
+// Context-assembly golden tests, one fixture repo per ecosystem, built in a temp dir per test
+// (a committed fixture cannot hold the `.git` marker or the symlinks these cases need).
+#include "lol/agent/imports.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <array>
+
+namespace {
+
+using namespace lol::agent;
+using lol::agent::test::TempDir;
+namespace fs = std::filesystem;
+
+struct Repo {
+    TempDir dir;
+    TempDir home;
+
+    Repo() { fs::create_directories(dir.path() / ".git"); }
+
+    imports::Roots roots(const fs::path& sub = {}) const {
+        auto cwd = sub.empty() ? dir.path() : dir.path() / sub;
+        fs::create_directories(cwd);
+        return imports::find_roots(cwd, home.path());
+    }
+};
+
+std::vector<std::string> sources(const imports::InstructionSet& set, const fs::path& root) {
+    std::vector<std::string> out;
+    for (const auto& i : set.always()) {
+        out.push_back(fs::path(i.path).lexically_relative(root).generic_string());
+    }
+    return out;
+}
+
+bool listed(const imports::InstructionSet& set, std::string_view suffix) {
+    return std::ranges::any_of(set.listed(),
+                               [&](const imports::Listed& l) { return l.path.ends_with(suffix); });
+}
+
+} // namespace
+
+TEST_CASE("imports: a dir with no agent files loads nothing", "[agent][imports]") {
+    Repo r;
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.always().empty());
+    CHECK(set.render().empty());
+}
+
+TEST_CASE("imports: roots walk up to the .git dir", "[agent][imports]") {
+    Repo r;
+    auto roots = r.roots("a/b");
+    CHECK(roots.git_root == r.dir.path());
+    CHECK(roots.cwd == r.dir.path() / "a/b");
+}
+
+TEST_CASE("imports: claude code repo", "[agent][imports]") {
+    Repo r;
+    r.dir.write("CLAUDE.md", "Use bin/check.");
+    r.dir.write("CLAUDE.local.md", "Local note.");
+    r.dir.write(".claude/CLAUDE.md", "Nested claude.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) ==
+          std::vector<std::string>{"CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"});
+    CHECK(set.render().find("<instructions path=\"" + (r.dir.path() / "CLAUDE.md").string() +
+                            "\">\nUse bin/check.") != std::string::npos);
+}
+
+TEST_CASE("imports: codex repo, AGENTS.override.md before AGENTS.md", "[agent][imports]") {
+    Repo r;
+    r.dir.write("AGENTS.md", "Base rules.");
+    r.dir.write("AGENTS.override.md", "Override rules.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) ==
+          std::vector<std::string>{"AGENTS.override.md", "AGENTS.md"});
+}
+
+TEST_CASE("imports: AGENTS.md -> CLAUDE.md symlink loads once", "[agent][imports]") {
+    Repo r;
+    r.dir.write("CLAUDE.md", "One file.");
+    fs::create_symlink("CLAUDE.md", r.dir.path() / "AGENTS.md");
+    auto set = imports::InstructionSet::discover(r.roots());
+    REQUIRE(set.always().size() == 1);
+    CHECK(set.always()[0].path.ends_with("AGENTS.md")); // table order: the AGENTS family first
+}
+
+TEST_CASE("imports: two copies of one file load once", "[agent][imports]") {
+    Repo r;
+    r.dir.write("CLAUDE.md", "Same text.");
+    r.dir.write("GEMINI.md", "Same text.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"CLAUDE.md"});
+}
+
+TEST_CASE("imports: opencode repo, instructions from opencode.jsonc", "[agent][imports]") {
+    Repo r;
+    r.dir.write("opencode.jsonc",
+                "{\n // comment\n \"instructions\": [\"docs/rules.md\", \"guides/*.md\",],\n}");
+    r.dir.write("docs/rules.md", "Rule A.");
+    r.dir.write("guides/a.md", "Guide A.");
+    r.dir.write("guides/b.md", "Guide B.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) ==
+          std::vector<std::string>{"docs/rules.md", "guides/a.md", "guides/b.md"});
+}
+
+TEST_CASE("imports: a broken opencode.json is reported, not dropped", "[agent][imports]") {
+    Repo r;
+    r.dir.write("opencode.json", "{ nope");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(listed(set, "opencode.json"));
+}
+
+TEST_CASE("imports: gemini, qwen, crush, windsurf, kiro, junie repos", "[agent][imports]") {
+    Repo r;
+    r.dir.write("GEMINI.md", "g");
+    r.dir.write("QWEN.md", "q");
+    r.dir.write("CRUSH.md", "c");
+    r.dir.write(".windsurfrules", "w1");
+    r.dir.write(".windsurf/rules/b.md", "w2");
+    r.dir.write(".kiro/steering/tech.md", "k");
+    r.dir.write(".junie/guidelines.md", "j");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"GEMINI.md",
+                                                                 "QWEN.md",
+                                                                 "CRUSH.md",
+                                                                 ".windsurfrules",
+                                                                 ".windsurf/rules/b.md",
+                                                                 ".kiro/steering/tech.md",
+                                                                 ".junie/guidelines.md"});
+}
+
+TEST_CASE("imports: cline rules as a file and as a dir, roo rules", "[agent][imports]") {
+    Repo file_repo;
+    file_repo.dir.write(".clinerules", "cline file");
+    CHECK(sources(imports::InstructionSet::discover(file_repo.roots()), file_repo.dir.path()) ==
+          std::vector<std::string>{".clinerules"});
+
+    Repo dir_repo;
+    dir_repo.dir.write(".clinerules/01-a.md", "a");
+    dir_repo.dir.write(".clinerules/02-b.md", "b");
+    dir_repo.dir.write(".roo/rules/x.md", "roo");
+    CHECK(
+        sources(imports::InstructionSet::discover(dir_repo.roots()), dir_repo.dir.path()) ==
+        std::vector<std::string>{".clinerules/01-a.md", ".clinerules/02-b.md", ".roo/rules/x.md"});
+}
+
+TEST_CASE("imports: aider CONVENTIONS.md and read: files", "[agent][imports]") {
+    Repo r;
+    r.dir.write("CONVENTIONS.md", "conv");
+    r.dir.write(".aider.conf.yml", "model: x\nread:\n  - STYLE.md\n  - missing.md\n");
+    r.dir.write("STYLE.md", "style");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"CONVENTIONS.md", "STYLE.md"});
+}
+
+TEST_CASE("imports: cursor rules, always / globs / description", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".cursorrules", "legacy");
+    r.dir.write(".cursor/rules/always.mdc", "---\nalwaysApply: true\n---\nAlways on.");
+    r.dir.write(".cursor/rules/ts.mdc",
+                "---\nglobs: src/**/*.ts\nalwaysApply: false\n---\nTS rule.");
+    r.dir.write(".cursor/rules/manual.mdc", "---\ndescription: Release checklist\n---\nSteps.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) ==
+          std::vector<std::string>{".cursorrules", ".cursor/rules/always.mdc"});
+    REQUIRE(set.scoped().size() == 1);
+    CHECK(set.scoped()[0].body == "TS rule.");
+    REQUIRE(listed(set, "manual.mdc"));
+    CHECK(set.render().find("Release checklist") != std::string::npos);
+
+    CHECK(set.on_touch(r.dir.path() / "README.md").empty());
+    auto hit = set.on_touch(r.dir.path() / "src/app/main.ts");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0].find("TS rule.") != std::string::npos);
+    CHECK(set.on_touch(r.dir.path() / "src/other.ts").empty()); // once per session
+}
+
+TEST_CASE("imports: copilot instructions and applyTo", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".github/copilot-instructions.md", "copilot");
+    r.dir.write(".github/instructions/all.instructions.md",
+                "---\napplyTo: \"**\"\n---\nEverywhere.");
+    r.dir.write(".github/instructions/py.instructions.md",
+                "---\napplyTo: \"**/*.py\"\n---\nPython.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) ==
+          std::vector<std::string>{".github/copilot-instructions.md",
+                                   ".github/instructions/all.instructions.md"});
+    auto hit = set.on_touch("tool/x.py");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0].find("Python.") != std::string::npos);
+}
+
+TEST_CASE("imports: git root down to cwd, deepest last", "[agent][imports]") {
+    Repo r;
+    r.dir.write("AGENTS.md", "root");
+    r.dir.write("pkg/AGENTS.md", "pkg");
+    r.dir.write("pkg/app/CLAUDE.md", "app");
+    r.dir.write("other/AGENTS.md", "sibling");
+    auto set = imports::InstructionSet::discover(r.roots("pkg/app"));
+    CHECK(sources(set, r.dir.path()) ==
+          std::vector<std::string>{"AGENTS.md", "pkg/AGENTS.md", "pkg/app/CLAUDE.md"});
+}
+
+TEST_CASE("imports: subdirectory files load lazily on first touch", "[agent][imports]") {
+    Repo r;
+    r.dir.write("AGENTS.md", "root");
+    r.dir.write("src/net/AGENTS.md", "net rules");
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"AGENTS.md"});
+    auto hit = set.on_touch("src/net/client.cpp");
+    REQUIRE(hit.size() == 1);
+    CHECK(hit[0].find("net rules") != std::string::npos);
+    CHECK(set.on_touch("src/net/other.cpp").empty());
+    CHECK(set.on_touch("/elsewhere/file").empty());
+}
+
+TEST_CASE("imports: user level loads first and dedups with the repo", "[agent][imports]") {
+    Repo r;
+    r.home.write(".claude/CLAUDE.md", "Personal rule.\n\nShared rule.");
+    r.home.write(".codex/AGENTS.md", "Codex personal.");
+    r.dir.write("CLAUDE.md", "Shared rule.\n\nRepo rule.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    REQUIRE(set.always().size() == 3);
+    CHECK(set.always()[0].body == "Personal rule.\n\nShared rule.");
+    CHECK(set.always()[2].body == "Repo rule."); // the copy-pasted paragraph costs tokens once
+}
+
+TEST_CASE("imports: mixed repo loads every ecosystem, repeated paragraphs once",
+          "[agent][imports]") {
+    Repo r;
+    const std::string shared = "Never push to main.\n\nRun   the gate\nbefore a PR.";
+    r.dir.write("CLAUDE.md", shared + "\n\nClaude only.");
+    r.dir.write("AGENTS.md", "Agents only.\n\nNever push to main.");
+    r.dir.write(".cursorrules", "Run the gate before a PR.\n\nCursor only.");
+    r.dir.write("GEMINI.md", "Gemini only.");
+    auto set = imports::InstructionSet::discover(r.roots());
+    auto rendered = set.render();
+    CHECK(sources(set, r.dir.path()) ==
+          std::vector<std::string>{"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules"});
+    auto count = [&](std::string_view s) {
+        std::size_t n = 0;
+        for (auto p = rendered.find(s); p != std::string::npos; p = rendered.find(s, p + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    CHECK(count("Never push to main.") == 1);
+    CHECK(count("before a PR.") == 1);
+    CHECK(count("Cursor only.") == 1);
+}
+
+TEST_CASE("imports: over the 32 KB budget, root and nearest stay whole, others listed",
+          "[agent][imports]") {
+    Repo r;
+    std::string big(13 * 1024, 'r');
+    r.dir.write("AGENTS.md", "root " + big);
+    r.dir.write("a/AGENTS.md", "middle " + big);
+    r.dir.write("a/b/AGENTS.md", "nearest " + big);
+    r.home.write(".lol/AGENTS.md", "user " + std::string(2048, 'u'));
+    auto set = imports::InstructionSet::discover(r.roots("a/b"));
+    CHECK(sources(set, r.dir.path()) == std::vector<std::string>{"AGENTS.md", "a/b/AGENTS.md"});
+    CHECK(listed(set, "a/AGENTS.md"));
+    CHECK(listed(set, ".lol/AGENTS.md"));
+}
+
+TEST_CASE("imports: a file over 512 KB is listed, never inlined", "[agent][imports]") {
+    Repo r;
+    r.dir.write("CLAUDE.md", std::string(imports::kMaxInlineFile + 1, 'x'));
+    auto set = imports::InstructionSet::discover(r.roots());
+    CHECK(set.always().empty());
+    CHECK(listed(set, "CLAUDE.md"));
+}
+
+TEST_CASE("imports: commands from every ecosystem, project beats user, .claude first",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(
+        ".claude/commands/ship.md",
+        "---\ndescription: Ship it\nargument-hint: <pr>\nmodel: opus\n---\nShip $ARGUMENTS");
+    r.dir.write(".claude/commands/git/sync.md", "Sync.");
+    r.dir.write(".opencode/command/ship.md", "opencode ship");
+    r.dir.write(".opencode/command/lint.md", "---\nagent: build\n---\nLint.");
+    r.dir.write(".gemini/commands/git/commit.toml",
+                "description = \"Commit\"\nprompt = \"\"\"Commit {{args}}\"\"\"\n");
+    r.dir.write(".gemini/commands/bad.toml", "prompt = ");
+    r.dir.write(".cursor/commands/review.md", "Review it.");
+    r.home.write(".claude/commands/ship.md", "user ship");
+    r.home.write(".codex/prompts/explain.md", "Explain $1");
+    auto cat = imports::discover_commands(r.roots());
+    const auto* ship = cat.find("ship");
+    REQUIRE(ship != nullptr);
+    CHECK(ship->description == "Ship it");
+    CHECK(ship->argument_hint == "<pr>");
+    CHECK(ship->model == "opus");
+    CHECK(ship->body == "Ship $ARGUMENTS");
+    CHECK(ship->project);
+    REQUIRE(cat.find("git:sync") != nullptr);
+    REQUIRE(cat.find("lint") != nullptr);
+    CHECK(cat.find("lint")->agent == "build");
+    const auto* commit = cat.find("git:commit");
+    REQUIRE(commit != nullptr);
+    CHECK(commit->syntax == imports::CommandDef::Syntax::gemini_toml);
+    CHECK(commit->body == "Commit {{args}}");
+    CHECK(commit->description == "Commit");
+    CHECK(cat.find("review") != nullptr);
+    CHECK(cat.find("explain") != nullptr);
+    CHECK(cat.shadowed.size() == 2); // opencode ship, user ship
+    REQUIRE(cat.problems.size() == 1);
+    CHECK(cat.problems[0].path.ends_with("bad.toml"));
+}
+
+TEST_CASE("imports: subagent roles with model and tools", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/agents/reviewer.md",
+                "---\nname: reviewer\ndescription: Reviews diffs\nmodel: sonnet\ntools: read, "
+                "grep\n---\nYou review.");
+    r.dir.write(".opencode/agent/reviewer.md", "---\nname: reviewer\n---\nshadowed");
+    r.dir.write(".gemini/agents/docs.md", "Docs writer.");
+    auto cat = imports::discover_roles(r.roots());
+    REQUIRE(cat.roles.size() == 2);
+    const auto* rev = cat.find("reviewer");
+    REQUIRE(rev != nullptr);
+    CHECK(rev->model == "sonnet");
+    CHECK(rev->tools == std::vector<std::string>{"read", "grep"});
+    CHECK(rev->body == "You review.");
+    CHECK(cat.find("docs") != nullptr);
+}
+
+TEST_CASE("imports: skills, project > user > built-in", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/skills/verify/SKILL.md",
+                "---\nname: verify\ndescription: repo verify\n---\nbody");
+    r.dir.write(".agents/skills/deploy/SKILL.md", "---\ndescription: deploy it\n---\nbody");
+    r.home.write(".claude/skills/deploy/SKILL.md", "---\ndescription: user deploy\n---\nbody");
+    r.home.write(".lol/skills/notes/SKILL.md", "---\ndescription: notes\n---\nbody");
+    std::array entries{
+        lol::embedded::Entry{"skills/verify/SKILL.md",
+                             "---\nname: verify\ndescription: builtin\n---\n"},
+        lol::embedded::Entry{"skills/review/SKILL.md",
+                             "---\nname: review\ndescription: review a diff\n---\n"}};
+    lol::prompt::Library lib(entries);
+    auto cat = imports::discover_skills(r.roots(), lib);
+    REQUIRE(cat.find("verify") != nullptr);
+    CHECK(cat.find("verify")->description == "repo verify");
+    CHECK_FALSE(cat.find("verify")->builtin);
+    CHECK(cat.find("deploy")->description == "deploy it");
+    CHECK(cat.find("notes") != nullptr);
+    CHECK(cat.find("review")->builtin);
+    CHECK(imports::render_skill_index(cat.skills).find("- review: review a diff\n") !=
+          std::string::npos);
+}
+
+TEST_CASE("imports: MCP servers from every config, project beats global", "[agent][imports]") {
+    Repo r;
+    r.dir.write(".mcp.json",
+                R"({"mcpServers": {"pw": {"command": "npx", "args": ["pw"], "env": {"A": "1"}},
+                                                   "docs": {"type": "http", "url": "https://x/mcp", "headers": {"H": "v"}}}})");
+    r.dir.write(
+        "opencode.json",
+        R"({"mcp": {"local1": {"type": "local", "command": ["bin", "--x"], "environment": {"E": "2"}},
+                                             "remote1": {"type": "remote", "url": "https://r"}}})");
+    r.dir.write(".gemini/settings.json", R"({"mcpServers": {"g": {"httpUrl": "https://g"}}})");
+    r.dir.write(".cursor/mcp.json", "{broken");
+    r.home.write(".claude.json",
+                 R"({"mcpServers": {"pw": {"command": "global-pw"}, "mem": {"command": "mem"}}})");
+    r.home.write(
+        ".codex/config.toml",
+        "[mcp_servers.cx]\ncommand = \"cx\"\nargs = [\"-a\"]\n[mcp_servers.cx.env]\nK = \"v\"\n");
+    auto cfg = imports::discover_mcp(r.roots());
+    auto find = [&](std::string_view n) {
+        auto it = std::ranges::find(cfg.servers, n, &imports::McpServer::name);
+        return it == cfg.servers.end() ? nullptr : &*it;
+    };
+    REQUIRE(find("pw") != nullptr);
+    CHECK(find("pw")->command == "npx");
+    CHECK(find("pw")->scope == "project");
+    CHECK(find("pw")->env == std::vector<std::pair<std::string, std::string>>{{"A", "1"}});
+    CHECK(find("docs")->type == "http");
+    CHECK(find("local1")->command == "bin");
+    CHECK(find("local1")->args == std::vector<std::string>{"--x"});
+    CHECK(find("remote1")->url == "https://r");
+    CHECK(find("g")->type == "http");
+    CHECK(find("mem")->scope == "global");
+    REQUIRE(find("cx") != nullptr);
+    CHECK(find("cx")->args == std::vector<std::string>{"-a"});
+    REQUIRE(cfg.problems.size() == 1);
+    CHECK(cfg.problems[0].path.ends_with(".cursor/mcp.json"));
+}

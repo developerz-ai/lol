@@ -1,0 +1,455 @@
+#include "lol/agent/history.hpp"
+#include "lol/agent/subagents.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <boost/asio/deferred.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+namespace {
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+using namespace std::chrono_literals;
+
+constexpr std::string_view kBrief =
+    "ROLE={{role}} WHY={{why}}\nTASK={{task}}\nFILES={{files_owned}}\nROSTER={{roster}}";
+
+class Resolver final : public ModelResolver {
+public:
+    std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+        if (ref == "unknown-vendor-id") {
+            return std::unexpected("no such model");
+        }
+        return std::string(ref);
+    }
+
+    bool mentions_model(std::string_view) const override { return false; }
+};
+
+// The brief's TASK line names what each scripted agent does.
+std::string task_of(std::span<const lol::provider::Message> messages) {
+    auto first = text_of(messages.front());
+    auto at = first.find("TASK=");
+    return at == std::string::npos ? std::string{}
+                                   : first.substr(at + 5, first.find('\n', at) - at - 5);
+}
+
+std::string task_of(const lol::provider::Request& req) {
+    return task_of(req.messages);
+}
+
+std::string task_of(const Recorded& rec) {
+    return task_of(rec.messages);
+}
+
+struct Hive_ {
+    FakeProvider provider;
+    FakeTools tools;
+    FakeShell shell;
+    RecordingObserver observer;
+    TempDir dir;
+    Resolver resolver;
+    imports::RoleCatalog roles;
+    PostOffice post{observer};
+    Ownership ownership{dir.path()};
+    StaffBoard staff{Staff{"main-m", {"worker-a", "worker-b"}, "cheap", "judge-m", "cheap"},
+                     resolver,
+                     [](const Staff&) { return std::expected<void, std::string>{}; }};
+    std::size_t width = kDefaultWidth;
+
+    Hive_() {
+        shell.on("git status --porcelain", 0, "");
+        tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true, 20ms);
+        tools.add(
+            "edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); }, false, 40ms);
+        tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    }
+
+    std::shared_ptr<Hive> make(asio::any_io_executor ex) {
+        HiveSetup setup;
+        setup.width = width;
+        setup.system = "SYSTEM";
+        setup.brief_template = std::string(kBrief);
+        return Hive::create(ex,
+                            HiveDeps{provider,
+                                     tools,
+                                     observer,
+                                     shell,
+                                     post,
+                                     ownership,
+                                     staff,
+                                     resolver,
+                                     roles,
+                                     dir.path(),
+                                     dir.path() / "tmp/lol",
+                                     nullptr,
+                                     nullptr},
+                            setup);
+    }
+};
+
+// Runs `body(hive)` and shuts the hive down after.
+template <typename Body>
+auto with_hive(Hive_& h, Body body, int threads = 4) {
+    return run_async(
+        [&](auto ex) {
+            return
+                [](auto ex2, Hive_& hv, Body b)
+                    -> asio::awaitable<typename decltype(b(std::shared_ptr<Hive>{}))::value_type> {
+                    auto hive = hv.make(ex2);
+                    auto out = co_await b(hive);
+                    co_await hive->shutdown();
+                    co_return out;
+                }(ex, h, body);
+        },
+        threads);
+}
+
+asio::awaitable<CallOutcome>
+task(const std::shared_ptr<Hive>& hive, boost::json::object args, std::string id = "t1") {
+    auto tool = hive->task_tool();
+    co_return co_await tool.run(call(std::move(id), "task", std::move(args)),
+                                CallContext{"main", {}});
+}
+
+} // namespace
+
+TEST_CASE("task: bad arguments are tool errors", "[agent][subagents]") {
+    Hive_ h;
+    auto out = run_async([&](auto ex) {
+        return [](auto ex2, Hive_& hv) -> asio::awaitable<std::vector<CallOutcome>> {
+            auto hive = hv.make(ex2);
+            std::vector<CallOutcome> v;
+            v.push_back(co_await task(hive, {{"role", "worker"}}));
+            v.push_back(co_await task(hive, {{"role", "pilot"}, {"prompt", "x"}}));
+            v.push_back(co_await task(
+                hive,
+                {{"role", "explore"}, {"prompt", "x"}, {"files_owned", boost::json::array{"a"}}}));
+            v.push_back(co_await task(hive, {{"prompt", "x"}, {"files_owned", "src/**"}}));
+            v.push_back(co_await task(hive, {{"prompt", "x"}, {"id", "worker:ghost"}}));
+            co_await hive->shutdown();
+            co_return v;
+        }(ex, h);
+    });
+    CHECK(out[0].result.content == "task needs a prompt: the brief for the agent");
+    CHECK(out[1].result.content == "unknown role pilot; roles: worker, explore, review");
+    CHECK(out[2].result.content == "role explore is read-only: give it no files_owned");
+    CHECK(out[3].result.content == "files_owned must be a list of globs");
+    CHECK(out[4].result.content == "no agent worker:ghost; known: none");
+    for (const auto& o : out) {
+        CHECK(o.result.is_error);
+    }
+    CHECK(h.provider.requests().empty());
+}
+
+TEST_CASE("task: two workers with disjoint sets edit in parallel; a collision is refused",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        auto t = task_of(req);
+        const bool started = req.messages.size() == 1;
+        if (t == "net") {
+            if (started) {
+                return calls({call("n1", "edit", {{"path", "src/net/a.cpp"}}),
+                              call("n2", "edit", {{"path", "src/ui/x.cpp"}})});
+            }
+            return say("net done: " + last_text(req));
+        }
+        if (t == "ui") {
+            if (started) {
+                return calls({call("u1", "edit", {{"path", "src/ui/x.cpp"}})});
+            }
+            return say("ui done");
+        }
+        return FakeProvider::Reply(
+            std::unexpected(lol::provider::ProviderError{0, "unexpected brief: " + t}));
+    });
+    auto reports =
+        with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
+            auto tool = hive->task_tool();
+            auto ex = co_await asio::this_coro::executor;
+            using Op = decltype(asio::co_spawn(
+                ex, tool.run(call("", "task", {}), CallContext{}), asio::deferred));
+            // The calls and context outlive the deferred coroutines that hold references to them.
+            std::vector<lol::provider::ToolCall> cs{
+                call("a",
+                     "task",
+                     {{"prompt", "net"}, {"files_owned", boost::json::array{"src/net/**"}}}),
+                call("b",
+                     "task",
+                     {{"prompt", "ui"}, {"files_owned", boost::json::array{"src/ui/**"}}})};
+            const CallContext ctx{"main", {}};
+            std::vector<Op> ops;
+            for (const auto& c : cs) {
+                ops.push_back(asio::co_spawn(ex, tool.run(c, ctx), asio::deferred));
+            }
+            auto group = co_await asio::experimental::make_parallel_group(std::move(ops))
+                             .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+            std::vector<std::string> v;
+            for (auto& o : std::get<2>(group)) {
+                v.push_back(o.result.content);
+            }
+            co_return v;
+        });
+    REQUIRE(reports.size() == 2);
+    CHECK(reports[0].starts_with("agent worker:src/net · "));
+    CHECK(reports[0].find("src/ui/x.cpp is owned by worker:src/ui, report the collision instead") !=
+          std::string::npos);
+    CHECK(reports[1].starts_with("agent worker:src/ui · "));
+    CHECK(reports[1].ends_with("\nui done"));
+    CHECK(h.tools.max_in_flight() == 2); // the two edits overlapped in time
+    auto reqs = h.provider.requests();
+    std::set<std::string> models;
+    for (const auto& r : reqs) {
+        models.insert(r.model);
+        CHECK(r.system == "SYSTEM");
+        CHECK(std::ranges::find(r.tools, "task") == r.tools.end()); // depth 1
+    }
+    CHECK(models == std::set<std::string>{"worker-a", "worker-b"}); // round-robin
+    CHECK(h.observer.saw("agent worker:src/net worker start"));
+    CHECK(h.observer.saw("agent worker:src/ui worker done"));
+    CHECK_FALSE(h.ownership.owner_of("src/net/a.cpp")); // released when the report is in
+}
+
+TEST_CASE("task: overlapping file sets are refused at spawn", "[agent][subagents]") {
+    Hive_ h;
+    REQUIRE(h.ownership.claim("worker:src", {"src/**"}));
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(
+            hive, {{"prompt", "x"}, {"files_owned", boost::json::array{"src/net/**"}}});
+    });
+    CHECK(out.result.is_error);
+    CHECK(out.result.content == "files_owned src/net/** overlaps src/** held by worker:src; two "
+                                "agents never write one file");
+}
+
+TEST_CASE("task: the width cap holds", "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.width = 2;
+    std::atomic<int> live{0};
+    std::atomic<int> peak{0};
+    h.tools.add("read", [&](const auto& c, const auto&) { return ok(c, "x"); }, true, 30ms);
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            return calls({call("r", "read", {{"path", task_of(req)}})});
+        }
+        return say("read " + task_of(req));
+    });
+
+    struct Counter final : Observer {
+        std::atomic<int>& live;
+        std::atomic<int>& peak;
+
+        Counter(std::atomic<int>& l, std::atomic<int>& p) : live(l), peak(p) {}
+
+        void on_agent(std::string_view,
+                      std::string_view,
+                      AgentPhase s,
+                      std::string_view,
+                      const std::vector<std::string>&) override {
+            if (s == AgentPhase::start) {
+                auto now = ++live;
+                for (auto p = peak.load(); now > p && !peak.compare_exchange_weak(p, now);) {
+                }
+            } else {
+                --live;
+            }
+        }
+    } counter{live, peak};
+
+    auto reports = run_async(
+        [&](auto ex) {
+            return [](auto ex2, Hive_& hv, Counter& obs) -> asio::awaitable<std::size_t> {
+                HiveSetup setup;
+                setup.width = hv.width;
+                setup.brief_template = std::string(kBrief);
+                auto hive = Hive::create(ex2,
+                                         HiveDeps{hv.provider,
+                                                  hv.tools,
+                                                  obs,
+                                                  hv.shell,
+                                                  hv.post,
+                                                  hv.ownership,
+                                                  hv.staff,
+                                                  hv.resolver,
+                                                  hv.roles,
+                                                  hv.dir.path(),
+                                                  hv.dir.path(),
+                                                  nullptr,
+                                                  nullptr},
+                                         setup);
+                auto tool = hive->task_tool();
+                using Op = decltype(asio::co_spawn(
+                    ex2, tool.run(call("", "task", {}), CallContext{}), asio::deferred));
+                std::vector<lol::provider::ToolCall> cs;
+                for (int i = 0; i < 5; ++i) {
+                    cs.push_back(call(std::format("t{}", i),
+                                      "task",
+                                      {{"role", "explore"}, {"prompt", std::format("f{}", i)}}));
+                }
+                const CallContext ctx{"main", {}};
+                std::vector<Op> ops;
+                for (const auto& c : cs) {
+                    ops.push_back(asio::co_spawn(ex2, tool.run(c, ctx), asio::deferred));
+                }
+                auto group =
+                    co_await asio::experimental::make_parallel_group(std::move(ops))
+                        .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+                co_await hive->shutdown();
+                std::size_t n = 0;
+                for (const auto& o : std::get<2>(group)) {
+                    n += o.result.content.find("read f") != std::string::npos ? 1U : 0U;
+                }
+                co_return n;
+            }(ex, h, counter);
+        },
+        4);
+    CHECK(reports == 5);
+    CHECK(peak.load() == 2);
+}
+
+TEST_CASE("task: read-only roles never see edit tools; repo roles narrow tools",
+          "[agent][subagents]") {
+    Hive_ h;
+    h.roles.roles.push_back(imports::RoleDef{
+        "auditor", "audits", "unknown-vendor-id", {"read", "grep"}, "You audit.", ""});
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("report")); });
+    with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
+        co_await task(hive, {{"role", "explore"}, {"prompt", "map auth"}});
+        co_await task(hive, {{"role", "auditor"}, {"prompt", "audit db"}});
+        co_return 0;
+    });
+    auto reqs = h.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(reqs[0].model == "cheap");
+    CHECK(std::ranges::find(reqs[0].tools, "edit") == reqs[0].tools.end());
+    CHECK(std::ranges::find(reqs[0].tools, "read") != reqs[0].tools.end());
+    CHECK(std::ranges::find(reqs[0].tools, "send") != reqs[0].tools.end());
+    CHECK(reqs[1].tools == std::vector<std::string>{"read", "send"});
+    CHECK(reqs[1].model == "worker-a"); // unknown vendor id → the staff's worker
+    CHECK(task_of(reqs[1]) == "You audit.");
+    auto brief = text_of(reqs[1].messages.front());
+    CHECK(brief.starts_with("ROLE=auditor WHY=not stated by the coordinator"));
+    CHECK(brief.find("FILES=none: you are read-only") != std::string::npos);
+}
+
+TEST_CASE("task: a follow-up keeps the agent's context; a busy agent says so",
+          "[agent][subagents]") {
+    Hive_ h;
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return say(std::format("turn with {} messages", req.messages.size()));
+    });
+    auto outs =
+        with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
+            std::vector<std::string> v;
+            v.push_back((co_await task(hive,
+                                       {{"prompt", "first"},
+                                        {"files_owned", boost::json::array{"lib/**"}},
+                                        {"why", "feeds the plan"}}))
+                            .result.content);
+            v.push_back(
+                (co_await task(hive, {{"prompt", "second"}, {"id", "worker:lib"}})).result.content);
+            co_return v;
+        });
+    CHECK(outs[0].ends_with("turn with 1 messages"));
+    CHECK(outs[1].ends_with("turn with 3 messages"));
+    auto first = text_of(h.provider.requests()[0].messages.front());
+    CHECK(first.find("WHY=feeds the plan") != std::string::npos);
+    CHECK(first.find("FILES=lib/**") != std::string::npos);
+}
+
+TEST_CASE("task: background agents report by mail; agents mail each other",
+          "[agent][subagents][concurrency]") {
+    Hive_ h;
+    auto main_box = h.post.join("main");
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        auto t = task_of(req);
+        if (t == "explore auth" && req.messages.size() == 1) {
+            return calls({call("s", "send", {{"to", "main"}, {"text", "bug is in retry.cpp:88"}})});
+        }
+        return say("auth mapped");
+    });
+    // Shutdown cancels what still runs, so the body waits for the report (bounded) first.
+    auto [started, mail] = with_hive(
+        h,
+        [main_box](std::shared_ptr<Hive> hive)
+            -> asio::awaitable<std::pair<std::string, std::vector<Mail>>> {
+            auto out =
+                (co_await task(
+                     hive, {{"role", "explore"}, {"prompt", "explore auth"}, {"background", true}}))
+                    .result.content;
+            std::vector<Mail> got;
+            asio::steady_timer timer(co_await asio::this_coro::executor);
+            for (int i = 0; i < 1000 && got.size() < 2; ++i) {
+                for (auto& m : main_box->drain()) {
+                    got.push_back(std::move(m));
+                }
+                timer.expires_after(10ms);
+                co_await timer.async_wait(asio::use_awaitable);
+            }
+            co_return std::pair{std::move(out), std::move(got)};
+        });
+    CHECK(started.starts_with("started agent explore:1 in the background"));
+    REQUIRE(mail.size() == 2);
+    CHECK(mail[0].from == "explore:1");
+    CHECK(mail[0].text == "bug is in retry.cpp:88");
+    CHECK(mail[1].text.starts_with("finished:\nagent explore:1 · "));
+    CHECK(mail[1].text.ends_with("auth mapped"));
+    CHECK(h.observer.saw("✉ explore:1 → main: bug is in retry.cpp:88"));
+}
+
+TEST_CASE("task: files a command changed outside the set are reported", "[agent][subagents]") {
+    Hive_ h;
+    h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (req.messages.size() == 1) {
+            h.shell.on("git status --porcelain",
+                       0,
+                       " M src/net/a.cpp\n?? gen/out.txt\n R old -> src/ui/moved.cpp\n");
+            return calls({call("b", "bash", {{"command", "make gen"}})});
+        }
+        return say("generated");
+    });
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        co_return (
+            co_await task(hive,
+                          {{"prompt", "gen"}, {"files_owned", boost::json::array{"src/net/**"}}}))
+            .result.content;
+    });
+    CHECK(out.find("lol: files changed outside worker:src/net's set while it ran (by a command, or "
+                   "by another agent): "
+                   "gen/out.txt, src/ui/moved.cpp") != std::string::npos);
+}
+
+TEST_CASE("hive: cancel_all stops a running member", "[agent][subagents][concurrency]") {
+    Hive_ h;
+    h.provider.push_hang();
+    auto out = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        asio::steady_timer t(co_await asio::this_coro::executor);
+        t.expires_after(30ms);
+        t.async_wait([hive](auto) { hive->cancel_all(); });
+        co_return (co_await task(hive, {{"prompt", "long"}})).result.content;
+    });
+    CHECK(out.ends_with("cancelled before it finished"));
+}
+
+TEST_CASE("ownership: main writes anything unclaimed, never into a claim", "[agent][subagents]") {
+    TempDir d;
+    Ownership own(d.path());
+    REQUIRE(own.claim("worker:a", {"src/a/**"}));
+    CHECK(own.check_write("main", d.path() / "README.md"));
+    CHECK(own.check_write("main", "src/a/x.cpp").error() ==
+          "src/a/x.cpp is owned by worker:a, report the collision instead");
+    CHECK(own.check_write("worker:a", "src/a/x.cpp"));
+    REQUIRE(own.claim("worker:b", {"docs/*.md"}));
+    CHECK(own.check_write("worker:b", "README.md").error() ==
+          "README.md is owned by main, report the collision instead");
+    CHECK(own.roster("worker:a") == "worker:b: docs/*.md");
+    CHECK_FALSE(own.claim("worker:c", {"docs/x.md"}));
+    CHECK_FALSE(own.claim("worker:d", {"src"}));
+    CHECK(own.claim("worker:e", {"tests/**"}));
+    own.release("worker:a");
+    CHECK(own.check_write("main", "src/a/x.cpp"));
+}

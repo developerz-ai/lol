@@ -1,0 +1,199 @@
+#include "lol/agent/compact.hpp"
+#include "lol/agent/history.hpp"
+#include "lol/agent/loop.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+namespace {
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+using lol::provider::Role;
+
+Message tool_turn(std::string id, std::string content) {
+    Message m;
+    m.role = Role::tool;
+    m.parts.emplace_back(lol::provider::ToolResult{std::move(id), std::move(content)});
+    return m;
+}
+
+// n rounds of: assistant calls bash, tool answers with `body`.
+std::vector<Message> rounds(int n, const std::string& body) {
+    std::vector<Message> h{user_message("start")};
+    for (int i = 0; i < n; ++i) {
+        auto id = std::format("c{}", i);
+        h.push_back(calls({call(id, "bash", {{"command", std::format("step {}", i)}})}));
+        h.push_back(tool_turn(id, std::format("exit=0 (1 ms)\n{}", body)));
+    }
+    return h;
+}
+
+} // namespace
+
+TEST_CASE("autocompact: bad arguments are rejected", "[agent][compact]") {
+    CHECK_FALSE(CompactPolicy::parse("0%"));
+    CHECK_FALSE(CompactPolicy::parse("101"));
+    CHECK_FALSE(CompactPolicy::parse("half"));
+    CHECK_FALSE(CompactPolicy::parse("50%%"));
+    CHECK(CompactPolicy::parse("50%")->str() == "50%");
+    CHECK(CompactPolicy::parse("60")->percent == 60);
+    CHECK(CompactPolicy::parse("off")->str() == "off");
+    CHECK(CompactPolicy::parse("auto")->str() == "auto");
+}
+
+TEST_CASE("threshold: 1M window at 70 %, 200k only at the limit, override, off",
+          "[agent][compact]") {
+    CompactPolicy automatic;
+    CHECK(compact_threshold(automatic, 1'000'000, 32'000) == 700'000);
+    CHECK(compact_threshold(automatic, 200'000, 32'000) == 200'000 - 32'000 - 10'000);
+    CHECK(compact_threshold(automatic, 800'000, 32'000) == 800'000 - 32'000 - 40'000);
+    auto half = *CompactPolicy::parse("50%");
+    CHECK(compact_threshold(half, 1'000'000, 32'000) == 500'000);
+    CHECK(compact_threshold(half, 200'000, 32'000) == 100'000);
+    CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 200'000, 32'000));
+}
+
+TEST_CASE("estimate: last reported usage plus what came after", "[agent][compact]") {
+    std::vector<Message> h{user_message(std::string(4000, 'a'))};
+    CHECK(estimate_tokens(h) == 1000);
+    auto reply = say("ok");
+    reply.usage = {5000, 100, 2000, 0};
+    h.push_back(reply);
+    h.push_back(user_message(std::string(400, 'b')));
+    CHECK(estimate_tokens(h) == 7100 + 100);
+}
+
+TEST_CASE("elision: only tool output older than the last 10 turns, once", "[agent][compact]") {
+    auto h = rounds(12, "line one\nline two");
+    CHECK(elide_old_tool_output(h) == 2);
+    const auto& first = std::get<lol::provider::ToolResult>(h[2].parts[0]);
+    CHECK(first.content == "[elided: bash exit=0 (1 ms)]");
+    const auto& kept = std::get<lol::provider::ToolResult>(h[6].parts[0]);
+    CHECK(kept.content == "exit=0 (1 ms)\nline one\nline two");
+    CHECK(elide_old_tool_output(h) == 0);
+    auto short_h = rounds(5, "x");
+    CHECK(elide_old_tool_output(short_h) == 0);
+}
+
+TEST_CASE("tail: starts at a real user turn and fits the budget", "[agent][compact]") {
+    std::vector<Message> h{
+        user_message(std::string(400, 'o')), say("a"), user_message("recent"), say("b")};
+    auto t = rounds(2, "y");
+    h.insert(h.end(), t.begin() + 1, t.end());
+    CHECK(verbatim_tail_start(h, 1'000'000) == 0);
+    CHECK(verbatim_tail_start(h, 30) == 2);
+    CHECK(verbatim_tail_start(h, 1) == h.size()); // nothing fits
+}
+
+TEST_CASE("summary: a failing compact call is an error, history untouched", "[agent][compact]") {
+    FakeProvider p;
+    p.push(FakeProvider::Reply(std::unexpected(lol::provider::ProviderError{429, "slow down"})));
+    auto h = rounds(3, "z");
+    auto before = h.size();
+    auto r = run_async([&](auto) -> asio::awaitable<std::expected<void, std::string>> {
+        Compactor c(p, "cheap", "SUMMARISE");
+        co_return co_await c.summarise(h, "sys", Pins{});
+    });
+    REQUIRE_FALSE(r);
+    CHECK(r.error() == "compaction failed (429): slow down");
+    CHECK(h.size() == before);
+}
+
+TEST_CASE("summary: compact prompt last, summary + pins + verbatim tail", "[agent][compact]") {
+    FakeProvider p;
+    p.push(say("## Goal\nship it"));
+    std::vector<Message> h{user_message(std::string(200'000, 'o')), say("long ago")};
+    h.push_back(user_message("the latest instruction"));
+    h.push_back(say("on it"));
+    Pins pins{"ship the parser", {"ctest passes"}, {"fix the overflow"}};
+    auto r = run_async([&](auto) -> asio::awaitable<std::expected<void, std::string>> {
+        Compactor c(p, "cheap", "SUMMARISE");
+        co_return co_await c.summarise(h, "sys", pins);
+    });
+    REQUIRE(r);
+    auto req = p.requests().at(0);
+    CHECK(req.model == "cheap");
+    CHECK(req.system == "sys");
+    CHECK(req.messages.size() == 5);
+    CHECK(text_of(req.messages.back()) == "SUMMARISE");
+    REQUIRE(h.size() == 5);
+    auto head = text_of(h[0]);
+    CHECK(head.starts_with("Summary of the session so far (compacted):\n\n## Goal\nship it"));
+    CHECK(head.find("Goal (still in force after compaction):\nship the parser") !=
+          std::string::npos);
+    CHECK(head.find("- ctest passes") != std::string::npos);
+    CHECK(head.find("The judge's last gaps:\n- fix the overflow") != std::string::npos);
+    CHECK(text_of(h[2]) == "the latest instruction");
+    CHECK(text_of(h[3]) == "on it");
+    CHECK(text_of(h[4]) == "Continue from the summary."); // a request never ends on the assistant
+}
+
+TEST_CASE("agent: compacts before the request that would not fit, and /compact now",
+          "[agent][compact]") {
+    FakeProvider model;
+    FakeProvider cheap;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    tools.add(
+        "read", [](const auto& c, const auto&) { return ok(c, std::string(40'000, 'r')); }, true);
+    // A 20k-token window: two 40 KB reads (~20k tokens) push the next request over the limit.
+    model.push(calls({call("r1", "read", {{"path", "a"}})}));
+    model.push(calls({call("r2", "read", {{"path", "b"}})}));
+    model.push(say("done"));
+    model.push(say("after manual compact"));
+    cheap.respond([](const auto&) { return FakeProvider::Reply(say("summary")); });
+    Pins pins{"the goal", {}, {"gap A"}};
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  FakeProvider& m,
+                  FakeProvider& c,
+                  FakeTools& t,
+                  RecordingObserver& o,
+                  TempDir& d,
+                  Pins& pn) -> asio::awaitable<void> {
+            Compactor compactor(c, "cheap", "SUMMARISE");
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.window = 20'000;
+            spec.max_tokens = 2'000;
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr, &pn});
+            auto end = co_await agent.run("read a and b");
+            CHECK(end.text == "done");
+            auto first_pass = c.requests().size();
+            CHECK(first_pass >= 1);
+            REQUIRE(co_await agent.compact_now());
+            CHECK(c.requests().size() == first_pass + 1);
+            CHECK(text_of(agent.history().front()).find("gap A") != std::string::npos);
+            agent.set_compact_policy(*CompactPolicy::parse("off"));
+            co_await agent.run("again");
+            CHECK(c.requests().size() == first_pass + 1);
+        }(ex, model, cheap, tools, obs, dir, pins);
+    });
+    CHECK(obs.saw("compact main"));
+}
+
+TEST_CASE("agent: /compact without a compact model says so", "[agent][compact]") {
+    FakeProvider model;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    auto r = run_async([&](auto ex) {
+        return [](auto ex2, FakeProvider& m, FakeTools& t, RecordingObserver& o, TempDir& d)
+                   -> asio::awaitable<std::expected<void, std::string>> {
+            AgentSpec spec;
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, nullptr, nullptr, nullptr});
+            co_return co_await agent.compact_now();
+        }(ex, model, tools, obs, dir);
+    });
+    REQUIRE_FALSE(r);
+    CHECK(r.error() == "no compact model configured: cannot summarise");
+}
