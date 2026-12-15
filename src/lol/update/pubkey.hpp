@@ -1,0 +1,15 @@
+#pragma once
+
+#include <array>
+
+namespace lol::update {
+
+// Raw Ed25519 public key that signs every release's SHA256SUMS (the private half is the repo
+// secret LOL_RELEASE_SIGNING_KEY). install.sh carries the same key as PEM. Rotating it means
+// shipping one release signed by the old key whose binary carries the new one.
+inline constexpr std::array<unsigned char, 32> kReleasePublicKey = {
+    0x96, 0xbb, 0x93, 0x66, 0xa8, 0x93, 0xb3, 0x24, 0x83, 0x18, 0xc0, 0xc4, 0x10, 0x97, 0xbe, 0x29,
+    0xa8, 0xf6, 0x05, 0x84, 0xac, 0x8b, 0x86, 0x0e, 0xde, 0x9b, 0x52, 0x1e, 0xf7, 0xe7, 0x0f, 0x62,
+};
+
+} // namespace lol::update

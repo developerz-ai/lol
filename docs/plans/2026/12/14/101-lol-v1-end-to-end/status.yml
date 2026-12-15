@@ -1,35 +1,28 @@
 plan: 101-lol-v1-end-to-end
 title: lol v1 end to end
-status: in_progress
+status: not_started
 created_by: claude
-worked_by: "claude (coordinator + 12 slice agents)"
+worked_by: ""
 owner: developerz-ai
-percent: 20
-current_focus: "wave 2–5: net, config, store, provider, tools, agent, ui, app, update/release, bench/eval in parallel worktrees"
+percent: 0
+current_focus: ""
 slices:
-  - { file: 01-build-and-deps.md, status: done, percent: 100 }
-  - { file: 02-net.md, status: in_progress, percent: 0 }
-  - { file: 03-config.md, status: in_progress, percent: 0 }
-  - { file: 04-store.md, status: in_progress, percent: 0 }
-  - { file: 05-provider.md, status: in_progress, percent: 0 }
-  - { file: 06-tools.md, status: in_progress, percent: 0 }
-  - { file: 07-agent.md, status: in_progress, percent: 0 }
-  - { file: 08-ui.md, status: in_progress, percent: 0 }
-  - { file: 09-app.md, status: in_progress, percent: 0 }
-  - { file: 10-update-release.md, status: in_progress, percent: 0 }
-  - { file: 11-site.md, status: done, percent: 90 }
-  - { file: 12-bench-eval.md, status: in_progress, percent: 0 }
-evidence:
-  - "PR #5 build: vcpkg stack, globbed sources/tests, embedded prompts, Catch2 — CI green GCC 14 + Clang 19"
-  - "PR #10 gate: public-tree scan, ASan/UBSan/LSan, clang-tidy, TSan, sanitizer canaries, scoped gate (79) — warm CI 1–2 min"
-  - "PR #4 site live at https://developerz-ai.github.io/lol/ (install.sh 404 until slice 10)"
-  - "PRs #1/#7 developerz.ai maintainer + reviewer enabled; reviews run on every PR"
+  - { file: 01-build-and-deps.md, status: not_started, percent: 0 }
+  - { file: 02-net.md, status: not_started, percent: 0 }
+  - { file: 03-config.md, status: not_started, percent: 0 }
+  - { file: 04-store.md, status: not_started, percent: 0 }
+  - { file: 05-provider.md, status: not_started, percent: 0 }
+  - { file: 06-tools.md, status: not_started, percent: 0 }
+  - { file: 07-agent.md, status: not_started, percent: 0 }
+  - { file: 08-ui.md, status: not_started, percent: 0 }
+  - { file: 09-app.md, status: not_started, percent: 0 }
+  - { file: 10-update-release.md, status: not_started, percent: 0 }
+  - { file: 11-site.md, status: not_started, percent: 0 }
+  - { file: 12-bench-eval.md, status: not_started, percent: 0 }
+evidence: []
 works:
   - "M0 skeleton: lol -v/-h, arg parsing, bin/check green (commit 474beee)"
 tried_failed: []
-deviations:
-  - "isocline is a vcpkg overlay port, not vendored (owner rule: no libs in git)"
-  - "site: dependency-free Bun generator instead of Ultimate static export (decision 006)"
-  - "vcpkg x-gha binary cache removed upstream; CI caches vcpkg archives with actions/cache"
-next_step: "land 02 net, 03 config, 04 store; then 05 provider + 06 tools; 07 agent; 08 ui; 09 app; 10 release (v0.1.0) + 12 bench/eval"
+deviations: []
+next_step: "01-build-and-deps.md — bin/setup bootstraps vcpkg into ~/.cache/lol-vcpkg; then replace CMakeLists.txt with docs/research/cpp-stack.md § 9 and configure the debug preset"
 last_updated: 2026-12-14
