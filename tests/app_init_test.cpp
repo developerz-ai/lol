@@ -152,6 +152,48 @@ TEST_CASE("app: re-running init shows providers and can delete one", "[app]") {
     CHECK(cfg->providers[0].name == "b");
 }
 
+TEST_CASE("app: a provider added or replaced, then deleted, is never saved as the default",
+          "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    REQUIRE(
+        lol::config::save(
+            file,
+            lol::config::Config{
+                .providers = {{.name = "b", .profile = {}, .url = "https://b.example", .key = "k"}},
+                .search = std::nullopt})
+            .has_value());
+    // Add `mar` (checked), replace `b` (checked), then delete both: nothing checked is left, so
+    // no default is asked for or saved.
+    User user{.answers = {"a",
+                          "7",
+                          "mar",
+                          "https://m.example",
+                          "good-key",
+                          "r b",
+                          "",
+                          "good-key",
+                          "d mar",
+                          "d b",
+                          ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    std::string saved_default;
+    const auto r = run_init(file,
+                            user.io(),
+                            fake_catalog(),
+                            [&](std::string_view ref) -> std::expected<void, std::string> {
+                                saved_default = ref;
+                                return {};
+                            });
+    INFO((r ? std::string{} : r.error().message));
+    REQUIRE(r.has_value());
+    CHECK(saved_default.empty());
+    CHECK_FALSE(std::ranges::any_of(user.prompts,
+                                    [](const auto& p) { return p.contains("default model"); }));
+}
+
 TEST_CASE("app: suggest_default prefers the strongest coding family, newest first", "[app]") {
     CHECK(suggest_default(std::vector<std::string>{}).empty());
     CHECK(suggest_default(std::vector<std::string>{

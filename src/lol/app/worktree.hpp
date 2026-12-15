@@ -42,17 +42,20 @@ inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/
 // Creates (or reuses) the worktree for `name` in the repo at `repo_root`: `git worktree add
 // .claude/worktrees/<name> -b lol/<name>` (or onto the existing lol/<name> branch), keeps
 // `.claude/worktrees/` out of `git status` via .git/info/exclude, copies the main checkout's
-// gitignored top-level `.env*` files that the worktree lacks, then runs the setup command when
-// CLAUDE.md names one. A failed setup is an error: a worktree without its deps fails its first
-// gate for the wrong reason.
+// gitignored top-level `.env*` files that the worktree lacks (each made ignored in the
+// worktree first, never copied where git would show it), then runs the setup command when
+// CLAUDE.md names one, until it has succeeded once. A failed setup is an error: a worktree
+// without its deps fails its first gate for the wrong reason. An existing checkout is reused
+// only when it is a worktree of this repo on lol/<name>.
 [[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
                                                              std::string_view name,
                                                              const RunCommand& run);
 
 // Start-of-session maintenance (07-storage.md § Auto maintenance): removes every
-// `.claude/worktrees/*` that is clean and whose branch is done: its upstream is gone from the
-// remote (merged with --delete-branch), or it has commits and they are all on the default
-// branch. Then `git worktree prune`, and the merged `lol/*` branches it removed are deleted.
+// `.claude/worktrees/*` that is clean and whose branch is merged: it has commits, and the
+// default branch holds them (as ancestors, or as a squash: merging the branch changes
+// nothing). A deleted upstream alone is not proof. Then `git worktree prune`, and the merged
+// `lol/*` branches it removed are deleted.
 // A worktree that cannot be inspected is kept; what failed along the way is in `warnings`
 // for the caller to log (maintenance never stops a session).
 struct Pruned {

@@ -604,6 +604,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             append_to_last_result(results, joined);
         }
         history_.push_back(std::move(results));
+        services_.observer.on_exchange(spec_.name, history_);
         if (cancelled_) {
             co_return TurnEnd{TurnEnd::Status::cancelled, {}};
         }

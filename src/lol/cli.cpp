@@ -110,7 +110,9 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
                 }
                 run.max_cost_usd = *n;
             } else {
-                auto n = positive<std::int64_t>(arg, *v);
+                // Parsed as int, the type the agent loop counts in: a value above INT_MAX is an
+                // error here instead of narrowing to 0 ("no cap") later.
+                auto n = positive<int>(arg, *v);
                 if (!n) {
                     return std::unexpected(n.error());
                 }

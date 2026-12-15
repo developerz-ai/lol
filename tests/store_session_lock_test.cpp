@@ -1,11 +1,14 @@
 #include "lol/store/session_lock.hpp"
 
 #include "support/store_fakes.hpp"
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <filesystem>
 #include <format>
+#include <fstream>
 
 using namespace lol::store;
 using lol::store::test::Child;
@@ -87,4 +90,21 @@ TEST_CASE("session lock: held sees a live holder and nothing else", "[store]") {
     }
     CHECK_FALSE(SessionLock::held(dir.path() / "locks", 7));
     CHECK(SessionLock::acquire(dir.path() / "locks", 7)); // the probe left it free
+}
+
+TEST_CASE("session lock: a file that cannot be opened counts as held", "[store]") {
+    if (::geteuid() == 0) {
+        SKIP("root opens a mode-000 file");
+    }
+    const TempDir dir;
+    const auto locks = dir.path() / "locks";
+    std::filesystem::create_directories(locks);
+    const auto path = locks / "7.lock";
+    {
+        std::ofstream(path) << "1 1\n";
+    }
+    std::filesystem::permissions(path, std::filesystem::perms::none);
+    CHECK(SessionLock::held(locks, 7)); // EACCES is a doubt, and a doubt keeps the session
+    std::filesystem::permissions(
+        path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
 }

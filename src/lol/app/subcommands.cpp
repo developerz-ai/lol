@@ -15,14 +15,22 @@
 #include "lol/update/self_update.hpp"
 #include "lol/version.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/use_future.hpp>
 
+#include <atomic>
 #include <cstdlib>
+#include <exception>
+#include <expected>
 #include <filesystem>
+#include <optional>
 #include <print>
+#include <stop_token>
 #include <string>
 #include <thread>
 
@@ -86,7 +94,8 @@ public:
                              .clock = clock_,
                              .gauge = gauge_,
                              .catalog = catalog_,
-                             .listener = nullptr});
+                             .listener = nullptr,
+                             .priced_only = false});
         auto models = block_on(hub.models(p.name));
         if (!models) {
             return std::unexpected(provider::describe(models.error()));
@@ -250,7 +259,95 @@ int run_update(const cli::Update& command) {
     return 0;
 }
 
-std::optional<std::string> newer_release() {
+namespace {
+
+// The passive check's GitHub client: unauthenticated (a background check never sends
+// GITHUB_TOKEN; its answer is cached 24 h, far under the anonymous rate limit), and
+// cancellable from another thread, so leaving the REPL never waits on the network.
+class PassiveHttp final : public update::Http {
+public:
+    PassiveHttp() : client_(options()) {}
+
+    PassiveHttp(const PassiveHttp&) = delete;
+    PassiveHttp& operator=(const PassiveHttp&) = delete;
+    PassiveHttp(PassiveHttp&&) = delete;
+    PassiveHttp& operator=(PassiveHttp&&) = delete;
+    ~PassiveHttp() override = default;
+
+    // Any thread: the request in flight ends now (net honours terminal cancellation in DNS,
+    // connect, TLS and reads), and later ones fail at once.
+    void cancel() {
+        cancelled_ = true;
+        asio::post(io_, [this] { signal_.emit(asio::cancellation_type::terminal); });
+    }
+
+    [[nodiscard]] std::expected<std::string, update::Error> get(const std::string& url,
+                                                                std::size_t max_bytes) override {
+        const std::string shown = url.substr(0, url.find('?'));
+        auto fail = [&](std::string why) {
+            return std::unexpected(update::Error{.code = update::Code::network,
+                                                 .message = std::format("GET {}: {}", shown, why),
+                                                 .fix = {}});
+        };
+        net::Request request{.method = net::Method::get, .url = url};
+        request.headers.push_back({.name = "Accept", .value = "application/vnd.github+json"});
+        request.headers.push_back({.name = "X-GitHub-Api-Version", .value = "2022-11-28"});
+        request.idle_timeout = std::chrono::seconds{10};
+        std::optional<std::expected<net::Response, net::Error>> result;
+        std::exception_ptr thrown;
+        asio::co_spawn(io_,
+                       fetch(&client_, std::move(request), &cancelled_, &result),
+                       asio::bind_cancellation_slot(
+                           signal_.slot(), [&](std::exception_ptr e) { thrown = std::move(e); }));
+        io_.restart();
+        io_.run();
+        if (thrown || !result) {
+            return fail("request did not finish");
+        }
+        if (!*result) {
+            return fail((*result).error().message);
+        }
+        const auto& response = **result;
+        if (response.status != 200) {
+            return fail(std::format("HTTP {}", response.status));
+        }
+        if (response.body.size() > max_bytes) {
+            return fail(std::format("body is over {} bytes", max_bytes));
+        }
+        return response.body;
+    }
+
+private:
+    static net::ClientOptions options() {
+        auto o = update_client_options();
+        o.max_body = std::size_t{1} << 20U; // a release JSON is a few KB
+        return o;
+    }
+
+    // A plain coroutine, not a capturing lambda: the frame owns its parameters. A cancel()
+    // that ran before this started is seen here (its signal had no handler to reach yet).
+    static asio::awaitable<void>
+    fetch(net::HttpsClient* client,
+          net::Request request,
+          const std::atomic<bool>* cancelled,
+          std::optional<std::expected<net::Response, net::Error>>* out) {
+        if (cancelled->load()) {
+            out->emplace(std::unexpected(net::make_error(net::Code::cancelled, "cancelled")));
+            co_return;
+        }
+        out->emplace(co_await client->request(std::move(request)));
+    }
+
+    // Declared before the client: the client's sockets must die before their io_context.
+    asio::io_context io_;
+    net::HttpsClient client_;
+    asio::cancellation_signal signal_;
+    std::atomic<bool> cancelled_{false};
+};
+
+} // namespace
+
+std::optional<std::string> newer_release(const std::stop_token& stop) {
     const std::string name{update::kNoCheckEnv};
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread of lol writes the env
     if (update::passive_check_disabled(std::getenv(name.c_str()))) {
@@ -267,7 +364,8 @@ std::optional<std::string> newer_release() {
         return std::nullopt;
     }
     DbUpdateKv kv(std::move(*db));
-    update::GithubHttp http(update_client_options(), github_token());
+    PassiveHttp http;
+    const std::stop_callback cancel_on_stop(stop, [&http] { http.cancel(); });
     update::PassiveOptions options{};
     options.current_version = kVersion;
     options.now = std::chrono::system_clock::now();

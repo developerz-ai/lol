@@ -7,6 +7,17 @@
 
 namespace lol::app {
 
+namespace {
+
+std::string describe(const net::Error& error) {
+    if (error.fix.empty()) {
+        return error.message;
+    }
+    return std::format("{} ({})", error.message, error.fix);
+}
+
+} // namespace
+
 std::optional<net::Method> method_from(std::string_view name) {
     std::string upper{name};
     std::ranges::transform(
@@ -48,23 +59,38 @@ NetWebHttp::request(tools::web::HttpRequest request) {
     for (auto& [name, value] : request.headers) {
         out.headers.push_back(net::Header{.name = std::move(name), .value = std::move(value)});
     }
-    auto response = co_await client_.request(std::move(out));
-    if (!response) {
-        auto message = response.error().message;
-        if (!response.error().fix.empty()) {
-            message += " (" + response.error().fix + ")";
+    // open() + read(): the caller's max_body bounds what is transferred and buffered, not only
+    // what is returned (the client's own cap is far larger).
+    auto stream = co_await client_.open(std::move(out));
+    if (!stream) {
+        co_return std::unexpected(describe(stream.error()));
+    }
+    const auto too_large = std::format("response body over {} bytes", request.max_body);
+    const auto length = stream->content_length();
+    if (length && *length > request.max_body) {
+        co_return std::unexpected(too_large); // closing the stream drops the connection
+    }
+    tools::web::HttpResponse in{
+        .status = static_cast<int>(stream->status()), .headers = {}, .body = {}};
+    if (length) {
+        in.body.reserve(static_cast<std::size_t>(*length));
+    }
+    for (;;) {
+        auto chunk = co_await stream->read();
+        if (!chunk) {
+            co_return std::unexpected(describe(chunk.error()));
         }
-        co_return std::unexpected(std::move(message));
+        if (chunk->empty()) {
+            break;
+        }
+        if (chunk->size() > request.max_body - in.body.size()) {
+            co_return std::unexpected(too_large);
+        }
+        in.body.append(chunk->data(), chunk->size());
     }
-    if (response->body.size() > request.max_body) {
-        co_return std::unexpected(std::format("response body over {} bytes", request.max_body));
-    }
-    tools::web::HttpResponse in{.status = static_cast<int>(response->status),
-                                .headers = {},
-                                .body = std::move(response->body)};
-    in.headers.reserve(response->headers.size());
-    for (auto& h : response->headers) {
-        in.headers.emplace_back(std::move(h.name), std::move(h.value));
+    in.headers.reserve(stream->headers().size());
+    for (const auto& h : stream->headers()) {
+        in.headers.emplace_back(h.name, h.value);
     }
     co_return in;
 }

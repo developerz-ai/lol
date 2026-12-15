@@ -217,6 +217,12 @@ std::optional<std::string> resolve_default(std::string_view typed,
     return std::nullopt;
 }
 
+// Drops what was checked for `name` this run: a deleted provider must not be offered as the
+// default, and a replaced one is checked again.
+void forget(std::vector<Checked>& checked, std::string_view name) {
+    std::erase_if(checked, [&](const Checked& c) { return c.provider.name == name; });
+}
+
 } // namespace
 
 std::span<const Preset> presets() {
@@ -295,6 +301,7 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                 cfg.providers.push_back(added->provider);
                 checked.push_back(std::move(*added));
             } else if (verb == "d" && it != cfg.providers.end()) {
+                forget(checked, it->name);
                 cfg.providers.erase(it);
             } else if (verb == "r" && it != cfg.providers.end()) {
                 // Same name, new url and key: url defaults to the current one.
@@ -311,6 +318,7 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                     return std::unexpected(ok.error());
                 }
                 *it = ok->provider;
+                forget(checked, it->name);
                 checked.push_back(std::move(*ok));
             } else {
                 io.say("  ? a, r <name>, d <name>, or Enter");

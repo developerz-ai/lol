@@ -47,6 +47,12 @@ TEST_CASE("e2e: lol -w creates a worktree on lol/<name>, runs in it, and reuses 
     const auto wt = repo->root() / ".claude" / "worktrees" / "wt1";
     CHECK(std::filesystem::is_directory(wt));
     CHECK(std::filesystem::exists(wt / ".env"));
+    // .gitignore is not committed, so the worktree has no copy of it: the copied secret must
+    // still be ignored there, or `git add -A` in the worktree would stage it.
+    const auto wt_status = repo->git({"-C", wt.string(), "status", "--porcelain"});
+    REQUIRE(wt_status.has_value());
+    CHECK(wt_status->find(".env") == std::string::npos);
+    CHECK(repo->git({"-C", wt.string(), "check-ignore", "-q", "--", ".env"}).has_value());
     const auto branch = repo->git({"-C", wt.string(), "branch", "--show-current"});
     REQUIRE(branch.has_value());
     CHECK(*branch == "lol/wt1\n");

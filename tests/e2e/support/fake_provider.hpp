@@ -59,13 +59,14 @@ public:
 private:
     FakeProvider(int listen_fd, int wake_fd, std::uint16_t port, Responder responder);
     void accept_loop();
-    void serve(int fd);
+    void serve(int fd);          // one connection; closes fd when done
+    void serve_requests(int fd); // the request loop; returns when the connection is over
 
     int listen_fd_;
     int wake_fd_; // eventfd: written once by the destructor to stop every loop
     std::uint16_t port_;
     Responder responder_;
-    mutable std::mutex mutex_; // guards requests_, conns_ and calls into responder_
+    mutable std::mutex mutex_; // guards requests_, conns_ (open sockets only), responder_ calls
     std::vector<HttpRequest> requests_;
     std::vector<int> conns_;
     std::vector<std::thread> threads_;

@@ -36,6 +36,9 @@ struct HubDeps {
     provider::FuelGauge& gauge;
     provider::Catalog& catalog;
     provider::RouterListener* listener = nullptr;
+    // --max-cost: a request to a model without a known price is refused before it is sent,
+    // whoever picked the model (a command, /model, set_models), since the cap could not count it.
+    bool priced_only = false;
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in

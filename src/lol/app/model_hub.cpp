@@ -149,6 +149,25 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         e.message = std::format("model {} is not provider/model", request.model);
         co_return std::unexpected(std::move(e));
     }
+    if (deps_.priced_only) {
+        auto info = deps_.catalog.find(ref->provider, ref->model);
+        if (!info) {
+            // Not listed yet: list the provider once, then look again.
+            if (auto listed = co_await models(ref->provider); !listed) {
+                co_return std::unexpected(std::move(listed.error()));
+            }
+            info = deps_.catalog.find(ref->provider, ref->model);
+        }
+        if (!info || !info->pricing) {
+            co_return std::unexpected(provider::Error{
+                .kind = provider::ErrorKind::config,
+                .message = std::format("--max-cost needs a priced model, and the price of {} is "
+                                       "unknown, so the cap could not count it",
+                                       request.model),
+                .provider = ref->provider,
+                .model = ref->model});
+        }
+    }
     auto r = co_await router(*ref);
     if (!r) {
         co_return std::unexpected(std::move(r.error()));

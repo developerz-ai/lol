@@ -32,6 +32,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <format>
+#include <functional>
+#include <future>
 #include <utility>
 
 namespace lol::app {
@@ -79,7 +81,9 @@ store::Tokens tokens_of(const provider::Usage& u) {
 }
 
 // A kill -9 cannot unlink its session lock file; the flock went with the process. Files no
-// live lol holds are removed so ~/.lol/locks only lists live sessions.
+// live lol holds are removed so ~/.lol/locks only lists live sessions. The removal takes the
+// lock first and unlinks under it (SessionLock's own release), so a resume that locks the file
+// meanwhile either keeps it (we see it held) or retries on a fresh inode.
 void sweep_stale_locks(const fs::path& dir) {
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
@@ -93,15 +97,68 @@ void sweep_stale_locks(const fs::path& dir) {
         if (err != std::errc{} || end != stem.data() + stem.size()) {
             continue; // not a session lock
         }
-        if (!store::SessionLock::held(dir, id)) {
-            std::error_code rm;
-            fs::remove(path, rm);
-            if (rm) {
-                log::warn("stale lock {}: {}", path.string(), rm.message());
+        if (auto stale = store::SessionLock::acquire(dir, id); !stale) {
+            if (stale.error().code != store::Code::locked) {
+                log::warn("stale lock {}: {}", path.string(), stale.error().message);
             }
-        }
+        } // an acquired lock is released here: unlinked while held, then closed
     }
 }
+
+// The main agent's observer: everything goes to the session's fanout, and each completed tool
+// exchange is checkpointed to lol.db, so a kill mid-run keeps what already happened on disk.
+class Checkpointing final : public agent::Observer {
+public:
+    using Save = std::function<void(const std::vector<provider::Message>&)>;
+
+    Checkpointing(agent::Observer& inner, Save save) : inner_(inner), save_(std::move(save)) {}
+
+    void on_text(std::string_view agent, std::string_view delta) override {
+        inner_.on_text(agent, delta);
+    }
+
+    void on_tool(std::string_view agent, const provider::ToolCall& call) override {
+        inner_.on_tool(agent, call);
+    }
+
+    void on_tool_result(std::string_view agent, const provider::ToolResult& result) override {
+        inner_.on_tool_result(agent, result);
+    }
+
+    void on_agent(std::string_view name,
+                  std::string_view role,
+                  agent::AgentPhase state,
+                  std::string_view model,
+                  const std::vector<std::string>& files) override {
+        inner_.on_agent(name, role, state, model, files);
+    }
+
+    void on_usage(std::string_view agent,
+                  std::string_view model,
+                  const provider::Usage& usage) override {
+        inner_.on_usage(agent, model, usage);
+    }
+
+    void on_judge(const agent::Verdict& verdict) override { inner_.on_judge(verdict); }
+
+    void on_mail(std::string_view from, std::string_view to, std::string_view text) override {
+        inner_.on_mail(from, to, text);
+    }
+
+    void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override {
+        inner_.on_compact(agent, before, after);
+    }
+
+    void on_exchange(std::string_view agent,
+                     const std::vector<provider::Message>& history) override {
+        save_(history);
+        inner_.on_exchange(agent, history);
+    }
+
+private:
+    agent::Observer& inner_;
+    Save save_;
+};
 
 } // namespace
 
@@ -151,8 +208,17 @@ Session::Session(Launch launch)
         guard_error_ = guard.error();
     }
     const auto n = std::clamp(std::thread::hardware_concurrency(), 2U, 4U);
-    for (unsigned i = 0; i < n; ++i) {
-        threads_.emplace_back([this] { io_.run(); });
+    try {
+        for (unsigned i = 0; i < n; ++i) {
+            threads_.emplace_back([this] { io_.run(); });
+        }
+    } catch (...) {
+        // A thread that did start is inside io_.run(): release it before the join, or the
+        // unwinding constructor waits on it forever.
+        work_.reset();
+        io_.stop();
+        threads_.clear();
+        throw;
     }
 }
 
@@ -200,7 +266,9 @@ Session::~Session() {
     io_.stop();
     threads_.clear(); // joins
     blocking_.join();
-    if (session_id_ != 0) {
+    // Only the instance that holds the session may close it: a refused second `lol -c` must not
+    // mark the live window's session done.
+    if (session_id_ != 0 && lock_) {
         const std::scoped_lock lock(db_mutex_);
         if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
             log::warn("session status: {}", ok.error().message);
@@ -218,14 +286,24 @@ std::expected<std::unique_ptr<Session>, Error> Session::open(Launch launch, agen
                       &Session::open_tools,
                       &Session::open_record}) {
         if (auto ok = ((*s).*step)(); !ok) {
-            return std::unexpected(std::move(ok.error()));
+            return std::unexpected(s->scrubbed(std::move(ok.error())));
         }
     }
     if (auto ok = s->open_agent(ui); !ok) {
-        return std::unexpected(std::move(ok.error()));
+        return std::unexpected(s->scrubbed(std::move(ok.error())));
     }
     s->start_background();
     return s;
+}
+
+// A setup error can quote a failing command (a worktree setup script, git) that printed a key;
+// the callers print it to the terminal, so it is scrubbed once the keys are known.
+Error Session::scrubbed(Error error) const {
+    if (scrubber_) {
+        error.message = scrubber_->scrub(error.message);
+        error.fix = scrubber_->scrub(error.fix);
+    }
+    return error;
 }
 
 std::expected<void, Error> Session::open_store() {
@@ -356,7 +434,8 @@ std::expected<void, Error> Session::open_net() {
                                               .clock = clock_,
                                               .gauge = gauge_,
                                               .catalog = *catalog_,
-                                              .listener = ledger_.get()});
+                                              .listener = ledger_.get(),
+                                              .priced_only = launch_.run.max_cost_usd.has_value()});
     return {};
 }
 
@@ -375,10 +454,19 @@ std::expected<void, Error> Session::choose_models() {
         main_model_ = wanted;
     } else {
         // Fuzzy `-m opus`, or no default yet: match against what the providers list.
+        // Every provider is asked at once (one request each), so slow ones do not stack; the
+        // answers are read back in configured order, which is the selection order.
+        using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
+        std::vector<std::future<Listing>> pending;
+        pending.reserve(providers_.size());
+        for (const auto& p : providers_) {
+            pending.push_back(asio::co_spawn(io_, hub_->models(p.name), asio::use_future));
+        }
         std::vector<config::CatalogProvider> listed;
         std::string last_error;
-        for (const auto& p : providers_) {
-            auto models = block_on(hub_->models(p.name));
+        for (std::size_t i = 0; i < providers_.size(); ++i) {
+            const auto& p = providers_[i];
+            auto models = pending[i].get();
             if (!models) {
                 last_error = provider::describe(models.error());
                 log::warn("listing {}: {}", p.name, last_error);
@@ -402,15 +490,18 @@ std::expected<void, Error> Session::choose_models() {
             }
             main_model_ = found->ref();
         } else {
+            // The first provider that lists anything: an empty catalog is skipped, not fatal.
+            const auto first = std::ranges::find_if(
+                listed, [](const config::CatalogProvider& cp) { return !cp.models.empty(); });
+            if (first == listed.end()) {
+                return std::unexpected(
+                    setup_error("no provider lists any model", "check the keys, or run: lol init"));
+            }
             std::vector<std::string> ids;
-            for (const auto& m : listed.front().models) {
+            for (const auto& m : first->models) {
                 ids.push_back(m.id);
             }
-            if (ids.empty()) {
-                return std::unexpected(setup_error(
-                    std::format("{} lists no models", listed.front().name), "run: lol init"));
-            }
-            main_model_ = listed.front().name + "/" + suggest_default(ids);
+            main_model_ = first->name + "/" + suggest_default(ids);
         }
     }
     // --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.
@@ -534,42 +625,40 @@ std::expected<void, Error> Session::open_tools() {
 std::expected<void, Error> Session::open_record() {
     const std::scoped_lock lock(db_mutex_);
     const auto locks_dir = paths_.locks();
-    std::vector<provider::Message> resumed;
-    if (!launch_.run.resume.empty()) {
+    const bool resuming = !launch_.run.resume.empty();
+    if (resuming) {
         const auto scope = store::scope_of(cwd_.string(), repo_root_.string());
         auto recent = store::sessions::latest(*db_, scope);
         if (!recent) {
             return std::unexpected(setup_error(recent.error().message, recent.error().fix));
         }
+        if (recent->empty()) {
+            return std::unexpected(setup_error("no session to resume here", "start one: lol"));
+        }
         std::size_t index = 0;
-        if (launch_.run.resume != "last" && launch_.run.resume != "pick") {
+        if (launch_.run.resume == "pick") {
+            // A bare -r with a choice to make names the choices instead of guessing one.
+            if (recent->size() > 1) {
+                std::string listing;
+                for (std::size_t i = 0; i < recent->size(); ++i) {
+                    const auto& r = (*recent)[i];
+                    listing +=
+                        std::format("\n  {}  {}", i + 1, r.title.empty() ? r.model : r.title);
+                }
+                return std::unexpected(
+                    setup_error(std::format("{} sessions here:{}", recent->size(), listing),
+                                "pick one: lol -r <n>"));
+            }
+        } else if (launch_.run.resume != "last") {
             index = static_cast<std::size_t>(std::stoi(launch_.run.resume)) - 1;
         }
         if (index >= recent->size()) {
-            return std::unexpected(setup_error("no session to resume here", "start one: lol"));
+            return std::unexpected(
+                setup_error(std::format("no session {} here ({} kept)", index + 1, recent->size()),
+                            "pick one: lol -r <n>"));
         }
         session_id_ = (*recent)[index].id;
-        auto stored = store::messages::list(*db_, session_id_);
-        if (!stored) {
-            return std::unexpected(setup_error(stored.error().message, stored.error().fix));
-        }
-        for (const auto& m : *stored) {
-            boost::system::error_code ec;
-            const auto json = boost::json::parse(m.content_json, ec);
-            if (ec) {
-                return std::unexpected(setup_error(
-                    std::format("session {} message {}: {}", session_id_, m.seq, ec.message())));
-            }
-            auto msg = provider::message_from_json(json);
-            if (!msg) {
-                return std::unexpected(setup_error(msg.error().message));
-            }
-            resumed.push_back(std::move(*msg));
-        }
     } else {
-        const store::sessions::IsLive live = [locks_dir](std::int64_t id) {
-            return store::SessionLock::held(locks_dir, id);
-        };
         auto created = store::sessions::create(*db_,
                                                store::NewSession{.parent_id = std::nullopt,
                                                                  .cwd = cwd_.string(),
@@ -579,7 +668,7 @@ std::expected<void, Error> Session::open_record() {
                                                                  .model = main_model_,
                                                                  .models_json = "[]"},
                                                std::chrono::system_clock::now(),
-                                               live);
+                                               locks_dir);
         if (!created) {
             return std::unexpected(setup_error(created.error().message, created.error().fix));
         }
@@ -590,6 +679,33 @@ std::expected<void, Error> Session::open_record() {
         return std::unexpected(setup_error(held.error().message, held.error().fix));
     }
     lock_.emplace(std::move(*held));
+    if (!resuming) {
+        return {};
+    }
+    // Under the lock: retention may have deleted the session between the listing and the lock,
+    // and the previous holder may have saved more turns before it let go.
+    if (auto still = store::sessions::get(*db_, session_id_); !still) {
+        lock_.reset();
+        return std::unexpected(setup_error(still.error().message, "start one: lol"));
+    }
+    auto stored = store::messages::list(*db_, session_id_);
+    if (!stored) {
+        return std::unexpected(setup_error(stored.error().message, stored.error().fix));
+    }
+    std::vector<provider::Message> resumed;
+    for (const auto& m : *stored) {
+        boost::system::error_code ec;
+        const auto json = boost::json::parse(m.content_json, ec);
+        if (ec) {
+            return std::unexpected(setup_error(
+                std::format("session {} message {}: {}", session_id_, m.seq, ec.message())));
+        }
+        auto msg = provider::message_from_json(json);
+        if (!msg) {
+            return std::unexpected(setup_error(msg.error().message));
+        }
+        resumed.push_back(std::move(*msg));
+    }
     history_ = std::move(resumed);
     saved_messages_ = history_.size();
     return {};
@@ -797,6 +913,12 @@ std::expected<void, std::string> Session::compact_now() {
 }
 
 Outcome Session::run_line(const std::string& line) {
+    // The cap is per session: once it tripped, a later line starts nothing (the ledger's cancel
+    // fires once, so a new run would otherwise spend again before noticing).
+    if (over_budget_) {
+        return Outcome{.exit = Exit::budget,
+                       .report = "stopped: --max-cost reached earlier in this session"};
+    }
     auto invocation = agent::parse_input(line, project_->commands);
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_).string();
@@ -817,16 +939,19 @@ Outcome Session::run_line(const std::string& line) {
     }
     local.push_back(staff_board_->tool());
     agent::ToolSet tools(*toolbox_, std::move(local));
+    Checkpointing observer(
+        fanout_, [this](const std::vector<provider::Message>& history) { save_messages(history); });
     agent::AgentSpec spec;
     spec.models = {prepared->model.empty() ? main_model_ : prepared->model};
     spec.system = system_;
     spec.instructions = project_->instructions;
+    // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
     agent::Agent agent(io_.get_executor(),
                        std::move(spec),
                        agent::Services{.model = *hub_,
                                        .tools = tools,
-                                       .observer = fanout_,
+                                       .observer = observer,
                                        .cwd = cwd_,
                                        .scratch_dir = scratch_dir_,
                                        .inbox = inbox_,
@@ -937,10 +1062,14 @@ void Session::on_exit(std::uint64_t token) noexcept {
 }
 
 void Session::save_history() {
+    save_messages(history_);
+}
+
+void Session::save_messages(const std::vector<provider::Message>& history) {
     const std::scoped_lock lock(db_mutex_);
     const auto now = std::chrono::system_clock::now();
-    for (; saved_messages_ < history_.size(); ++saved_messages_) {
-        const auto& m = history_[saved_messages_];
+    for (; saved_messages_ < history.size(); ++saved_messages_) {
+        const auto& m = history[saved_messages_];
         auto ok = store::messages::append(
             *db_,
             session_id_,

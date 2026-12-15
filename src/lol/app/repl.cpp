@@ -183,19 +183,26 @@ public:
             line = input.text;
             break;
         }
-        if (busy_) {
-            session_.queue(std::move(line)); // the next tool boundary
+        bool queued = false;
+        {
+            // One decision under the lock the worker ends a run with: a line is either queued
+            // for the run in flight (which delivers it, or hands it on to the next run) or
+            // starts a run of its own; it is never queued into a run that already finished.
             const std::scoped_lock lock(mutex_);
-            typed_.push_back(typed(input));
+            queued = busy_;
+            if (queued) {
+                session_.queue(std::move(line)); // the next tool boundary
+                typed_.push_back(typed(input));
+            } else {
+                lines_.push_back(std::move(line));
+                typed_.clear(); // a new run: nothing of the last one is still queued
+                busy_ = true;
+            }
+        }
+        if (queued) {
             out_.say("queued");
             return;
         }
-        {
-            const std::scoped_lock lock(mutex_);
-            lines_.push_back(std::move(line));
-            typed_.clear(); // a new run: nothing of the last one is still queued
-        }
-        busy_ = true;
         wake_.notify_all();
     }
 
@@ -255,8 +262,9 @@ private:
             std::string line;
             {
                 std::unique_lock lock(mutex_);
-                wake_.wait(lock, [&] { return stop.stop_requested() || !lines_.empty(); });
-                if (stop.stop_requested()) {
+                // The stop_token overload: a stop requested between the predicate check and the
+                // sleep still wakes it (a bare notify there would be lost).
+                if (!wake_.wait(lock, stop, [&] { return !lines_.empty(); })) {
                     return;
                 }
                 line = std::move(lines_.front());
@@ -286,8 +294,31 @@ private:
             if (outcome.exit != Exit::done && !outcome.report.empty()) {
                 out_.say(std::string{agent::first_line(outcome.report)});
             }
-            busy_ = false;
+            finish_run();
         }
+    }
+
+    // A run ended. Lines queued for it that it never read become the next run, in the order
+    // typed, so nothing the user entered is dropped; otherwise the REPL goes idle. Under the
+    // same lock submit() decides with.
+    void finish_run() {
+        const std::scoped_lock lock(mutex_);
+        std::deque<std::string> unread;
+        while (auto text = session_.recall()) {
+            unread.push_front(std::move(*text));
+        }
+        typed_.clear();
+        if (unread.empty()) {
+            busy_ = false;
+            return;
+        }
+        log::info("repl: {} queued line(s) the run did not read start the next run", unread.size());
+        std::string next;
+        for (auto& text : unread) {
+            next += (next.empty() ? "" : "\n\n") + text;
+        }
+        lines_.push_back(std::move(next));
+        wake_.notify_all();
     }
 
     // Terminal title, and the bell on done/blocked/stopped (18-fleet): through the Screen, which
@@ -331,7 +362,9 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     ui::FdSink sink(STDOUT_FILENO);
     const auto size = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{});
-    const auto width = run.width ? static_cast<std::size_t>(*run.width) : size.cols;
+    // --width is the subagent cap (docs/idea/05-subagents.md), the session's business; the
+    // render width is the terminal's.
+    const auto width = size.cols;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
     const char* const no_color = std::getenv("NO_COLOR");
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
@@ -361,9 +394,10 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         return code(session.error().exit);
     }
     out.say(std::format("lol · {} · {}", (*session)->model(), (*session)->cwd().string()));
-    // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers.
-    std::jthread update_check([&out] {
-        if (const auto newer = newer_release()) {
+    // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers. Its
+    // stop token cancels the request in flight, so exit never waits on the network.
+    std::jthread update_check([&out](const std::stop_token& stop) {
+        if (const auto newer = newer_release(stop)) {
             out.say(update::banner_line(*newer));
         }
     });
@@ -381,6 +415,11 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         if (!repl) {
             std::println(stderr, "lol: {}", repl.error().message);
             return code(Exit::config);
+        }
+        if (!run.prompt.empty()) {
+            // `lol "fix the test"`: the prompt from argv is the first line, as if typed.
+            out.say("❯ " + run.prompt);
+            handler.submit(ui::classify(run.prompt, {}));
         }
         Session& live = **session;
         std::jthread ticker([&screen, &handler, &live, style, width](const std::stop_token& stop) {
@@ -420,7 +459,8 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
             exit_code = code(Exit::stopped);
         }
     }
-    update_check.join(); // its banner line needs the screen still open
+    update_check.request_stop(); // cancels a check still in flight
+    update_check.join();         // its banner line needs the screen still open
     screen.set_title("");
     (*session)->finish_background();
     if (auto closed = screen.close(); !closed) {

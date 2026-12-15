@@ -45,7 +45,13 @@ void BackgroundTasks::join() {
         const std::scoped_lock lock(mutex_);
         done.swap(threads_);
     }
-    done.clear();
+    // join() before destruction: a jthread's destructor would request stop first, and a task
+    // that honours its token would return before finishing the work join() waits for.
+    for (auto& t : done) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
 }
 
 } // namespace lol::app

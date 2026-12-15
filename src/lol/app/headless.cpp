@@ -23,25 +23,41 @@ void print_error(const Error& e) {
     }
 }
 
+// A run whose --json stream lost an event did not deliver its result: never exit 0 then.
+int finish(const JsonEvents& events, const cli::Run& run, Exit exit) {
+    if (run.json && events.failed()) {
+        std::println(stderr, "lol: --json: an event could not be written to stdout");
+        return exit == Exit::done ? code(Exit::stopped) : code(exit);
+    }
+    return code(exit);
+}
+
 } // namespace
 
 int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
-    std::string prompt = run.prompt;
-    if (::isatty(STDIN_FILENO) == 0) {
-        auto piped = read_piped_stdin(kMaxStdin);
-        if (!piped) {
-            print_error({.exit = Exit::config, .message = piped.error(), .fix = {}});
-            return code(Exit::config);
-        }
-        prompt = with_stdin(prompt, *piped);
-    }
-
     // The scrubber exists only once the session has resolved the keys; until then nothing
     // secret can reach an event.
     const config::Scrubber* scrubber = nullptr;
     JsonEvents events(JsonEvents::to(stdout), [&scrubber](std::string_view s) {
         return scrubber == nullptr ? std::string{s} : scrubber->scrub(s);
     });
+    // A setup failure ends a --json stream with its `done` event, like any other end.
+    const auto setup_failed = [&](const Error& e) {
+        if (run.json) {
+            events.done(code(e.exit), e.message);
+        }
+        print_error(e);
+        return finish(events, run, e.exit);
+    };
+
+    std::string prompt = run.prompt;
+    if (::isatty(STDIN_FILENO) == 0) {
+        auto piped = read_piped_stdin(kMaxStdin);
+        if (!piped) {
+            return setup_failed({.exit = Exit::config, .message = piped.error(), .fix = {}});
+        }
+        prompt = with_stdin(prompt, *piped);
+    }
     Session* session_ptr = nullptr;
     JsonObserver json(events,
                       [&session_ptr](std::string_view model_ref,
@@ -54,11 +70,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
 
     auto session = Session::open(Launch{.run = run, .cwd = cwd}, run.json ? &json : nullptr);
     if (!session) {
-        if (run.json) {
-            events.done(code(session.error().exit), session.error().message);
-        }
-        print_error(session.error());
-        return code(session.error().exit);
+        return setup_failed(session.error());
     }
     session_ptr = session->get();
     scrubber = &(*session)->scrubber();
@@ -83,7 +95,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     session->reset();
     log::close();
-    return code(outcome.exit);
+    return finish(events, run, outcome.exit);
 }
 
 } // namespace lol::app

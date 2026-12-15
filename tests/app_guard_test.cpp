@@ -1,5 +1,6 @@
 #include "lol/app/guard.hpp"
 
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -113,5 +114,55 @@ TEST_CASE("guard: a kill -9 of its owner still kills the owner's groups", "[app]
         std::this_thread::sleep_for(20ms);
     }
     CHECK(::kill(-group, 0) == -1);
+    REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 0) == 0);
+}
+
+TEST_CASE("guard: started with stdin, stdout and stderr closed it still kills its groups",
+          "[app][slow]") {
+    REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    std::array<int, 2> fds{};
+    REQUIRE(::pipe(fds.data()) == 0);
+    const pid_t owner = ::fork();
+    REQUIRE(owner >= 0);
+    if (owner == 0) {
+        ::close(fds[0]);
+        // Keep the report pipe above 2 so closing 0..2 frees exactly those slots.
+        const int report = ::fcntl(fds[1], F_DUPFD_CLOEXEC, 10);
+        if (report < 0) {
+            ::_exit(1);
+        }
+        ::close(fds[1]);
+        ::close(STDIN_FILENO);
+        ::close(STDOUT_FILENO);
+        ::close(STDERR_FILENO);
+        auto guard = ProcessGuard::start(500ms); // its pipe now takes the lowest free fds
+        const pid_t group = spawn_group();
+        if (!guard || group <= 0 || !guard->watch(group)) {
+            ::_exit(1);
+        }
+        if (::write(report, &group, sizeof group) != static_cast<ssize_t>(sizeof group)) {
+            ::_exit(1);
+        }
+        for (;;) {
+            ::pause();
+        }
+    }
+    ::close(fds[1]);
+    pid_t group = -1;
+    REQUIRE(::read(fds[0], &group, sizeof group) == static_cast<ssize_t>(sizeof group));
+    ::close(fds[0]);
+    ::kill(owner, SIGKILL);
+    REQUIRE(dies_within(owner, 3s));
+
+    const bool killed = dies_within(group, 3s);
+    if (!killed) {
+        ::kill(-group, SIGKILL);
+        (void)dies_within(group, 3s);
+    }
+    CHECK(killed);
+    const auto end = std::chrono::steady_clock::now() + 3s;
+    while (std::chrono::steady_clock::now() < end && ::waitpid(-1, nullptr, WNOHANG) >= 0) {
+        std::this_thread::sleep_for(20ms);
+    }
     REQUIRE(::prctl(PR_SET_CHILD_SUBREAPER, 0) == 0);
 }

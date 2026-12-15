@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 namespace lol::app {
@@ -22,8 +23,9 @@ namespace lol::app {
 [[nodiscard]] int run_update(const cli::Update& update);
 
 // The REPL banner's passive check: the newer release, when there is one and the 24 h cache
-// says to ask (LOL_NO_UPDATE_CHECK turns it off). Blocking; never an error the user sees.
-[[nodiscard]] std::optional<std::string> newer_release();
+// says to ask (LOL_NO_UPDATE_CHECK turns it off). Blocking until it answers or `stop` is
+// requested, which cancels the request in flight; never an error the user sees.
+[[nodiscard]] std::optional<std::string> newer_release(const std::stop_token& stop);
 
 // `lol init`.
 [[nodiscard]] int run_init_command();

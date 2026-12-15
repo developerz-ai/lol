@@ -6,13 +6,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 extern char** environ;
@@ -104,6 +107,79 @@ std::vector<std::string> child_env() {
     return env;
 }
 
+// Keeps the first kOutputCap bytes of stdout and the last kErrorTail bytes of stderr.
+void keep(CommandResult& result, bool is_out, std::string_view chunk) {
+    if (is_out) {
+        const auto room = kOutputCap - std::min(kOutputCap, result.out.size());
+        result.out.append(chunk.substr(0, room));
+        result.truncated = result.truncated || chunk.size() > room;
+        return;
+    }
+    result.err.append(chunk);
+    if (result.err.size() > kErrorTail) {
+        result.err.erase(0, result.err.size() - kErrorTail);
+        result.truncated = true;
+    }
+}
+
+// Reads both pipes to EOF. An error is a deadline ("") or a failed poll (its text).
+std::expected<void, std::string> drain(int out_fd,
+                                       int err_fd,
+                                       std::chrono::steady_clock::time_point deadline,
+                                       CommandResult& result) {
+    std::array<char, 16384> buf{};
+    std::array<pollfd, 2> fds{pollfd{.fd = out_fd, .events = POLLIN, .revents = 0},
+                              pollfd{.fd = err_fd, .events = POLLIN, .revents = 0}};
+    int open = 2;
+    while (open > 0) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            return std::unexpected(std::string{});
+        }
+        if (::poll(fds.data(), fds.size(), static_cast<int>(left.count())) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(errno_text("poll", errno));
+        }
+        for (std::size_t i = 0; i < fds.size(); ++i) {
+            if (fds[i].fd < 0 || fds[i].revents == 0) {
+                continue;
+            }
+            const auto n = ::read(fds[i].fd, buf.data(), buf.size());
+            if (n > 0) {
+                keep(result, i == 0, std::string_view{buf.data(), static_cast<std::size_t>(n)});
+            } else if (n == 0 || errno != EINTR) {
+                fds[i].fd = -1;
+                --open;
+            }
+        }
+    }
+    return {};
+}
+
+// Reaps `pid` by `deadline`: its wait status, nullopt when it is still running then, or the
+// waitpid error.
+std::expected<std::optional<int>, std::string>
+wait_until(pid_t pid, std::chrono::steady_clock::time_point deadline) {
+    constexpr auto kPoll = std::chrono::milliseconds{10};
+    for (;;) {
+        int status = 0;
+        const pid_t got = ::waitpid(pid, &status, WNOHANG);
+        if (got == pid) {
+            return status;
+        }
+        if (got < 0 && errno != EINTR) {
+            return std::unexpected(errno_text("waitpid", errno));
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return std::nullopt;
+        }
+        std::this_thread::sleep_for(kPoll);
+    }
+}
+
 } // namespace
 
 std::expected<CommandResult, std::string> run_command(std::span<const std::string> argv,
@@ -160,52 +236,34 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     err_write.reset();
 
     CommandResult result;
-    std::array<char, 16384> buf{};
-    std::array<pollfd, 2> fds{pollfd{.fd = out_read.get(), .events = POLLIN, .revents = 0},
-                              pollfd{.fd = err_read.get(), .events = POLLIN, .revents = 0}};
-    int open = 2;
-    bool timed_out = false;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (open > 0) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        if (left.count() <= 0) {
-            // The child is its own group leader (POSIX_SPAWN_SETPGROUP, pgroup 0).
-            ::kill(-pid, SIGKILL);
-            timed_out = true;
-            break;
-        }
-        if (::poll(fds.data(), fds.size(), static_cast<int>(left.count())) < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ::kill(-pid, SIGKILL);
-            break;
-        }
-        for (std::size_t i = 0; i < fds.size(); ++i) {
-            if (fds[i].fd < 0 || fds[i].revents == 0) {
-                continue;
-            }
-            const auto n = ::read(fds[i].fd, buf.data(), buf.size());
-            if (n > 0) {
-                (i == 0 ? result.out : result.err).append(buf.data(), static_cast<std::size_t>(n));
-            } else if (n == 0 || errno != EINTR) {
-                fds[i].fd = -1;
-                --open;
-            }
-        }
+    const auto drained = drain(out_read.get(), err_read.get(), deadline, result);
+    bool killed = false;
+    if (!drained) {
+        // The child is its own group leader (POSIX_SPAWN_SETPGROUP, pgroup 0).
+        ::kill(-pid, SIGKILL);
+        killed = true;
     }
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            return std::unexpected(errno_text("waitpid", errno));
-        }
+    // The exit is bounded by the same deadline: a child that closed its output early (a setup
+    // script logging to a file) still cannot outlive it.
+    constexpr auto kForever = std::chrono::steady_clock::time_point::max();
+    auto status = wait_until(pid, killed ? kForever : deadline);
+    if (status && !status->has_value()) {
+        ::kill(-pid, SIGKILL);
+        killed = true;
+        status = wait_until(pid, kForever);
     }
-    if (timed_out) {
-        return std::unexpected(
-            std::format("{} timed out after {} s", argv[0], timeout.count() / 1000));
+    if (!status) {
+        return std::unexpected(status.error());
     }
-    result.exit = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (!drained && !drained.error().empty()) {
+        return std::unexpected(drained.error());
+    }
+    if (killed) {
+        return std::unexpected(std::format("{} timed out after {}", argv[0], timeout));
+    }
+    const int raw = status->value_or(-1); // not killed: the child was reaped by the deadline
+    result.exit = WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
     return result;
 }
 

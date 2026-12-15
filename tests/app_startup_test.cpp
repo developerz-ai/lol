@@ -45,6 +45,28 @@ TEST_CASE("app: destroying BackgroundTasks stops and joins a long task", "[app][
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{5});
 }
 
+TEST_CASE("app: join waits for a running task to finish, without asking it to stop",
+          "[app][concurrency]") {
+    std::atomic<bool> finished{false};
+    std::atomic<bool> stopped{false};
+    BackgroundTasks tasks{[](std::string_view, std::string_view) {}};
+    tasks.start("maintenance", [&](const std::stop_token& stop) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
+        while (std::chrono::steady_clock::now() < end) {
+            if (stop.stop_requested()) {
+                stopped = true;
+                return std::string{};
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        finished = true;
+        return std::string{};
+    });
+    tasks.join();
+    CHECK(finished);
+    CHECK_FALSE(stopped);
+}
+
 TEST_CASE("app: harden_process ignores SIGPIPE and raises the fd limit", "[app]") {
     struct sigaction before{};
     rlimit limit_before{};

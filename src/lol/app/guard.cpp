@@ -30,15 +30,16 @@ void sleep_ms(long ms) {
     for (const int sig : {SIGINT, SIGHUP, SIGQUIT, SIGTSTP, SIGPIPE, SIGTTIN, SIGTTOU}) {
         (void)::signal(sig, SIG_IGN);
     }
+    // The pipe goes to fd 3 before anything else is opened (start() keeps it above 2).
+    if (in != 3) {
+        (void)::dup2(in, 3);
+    }
     // Nothing of lol's stays open here (a pty or pipe held by the guard would delay EOF).
     const int null = ::open("/dev/null", O_RDWR);
     if (null >= 0) {
         (void)::dup2(null, 0);
         (void)::dup2(null, 1);
         (void)::dup2(null, 2);
-    }
-    if (in != 3) {
-        (void)::dup2(in, 3);
     }
     (void)::close_range(4, ~0U, 0);
 
@@ -106,8 +107,27 @@ std::string errno_text(std::string_view what) {
 } // namespace
 
 std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::milliseconds grace) {
-    std::array<int, 2> fds{};
-    if (::pipe2(fds.data(), O_CLOEXEC) != 0) {
+    std::array<int, 2> raw{};
+    if (::pipe2(raw.data(), O_CLOEXEC) != 0) {
+        return std::unexpected(errno_text("guard pipe"));
+    }
+    // With stdin, stdout or stderr closed, pipe2 hands out 0..2: the child's /dev/null
+    // redirect would then overwrite its read end, and lol's own prints would land in the write
+    // end. Both ends move above the standard descriptors first.
+    std::array<int, 2> fds{-1, -1};
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        fds[i] = ::fcntl(raw[i], F_DUPFD_CLOEXEC, 3);
+    }
+    const int dup_errno = errno;
+    ::close(raw[0]);
+    ::close(raw[1]);
+    if (fds[0] < 0 || fds[1] < 0) {
+        for (const int fd : fds) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+        errno = dup_errno;
         return std::unexpected(errno_text("guard pipe"));
     }
     const pid_t pid = ::fork();

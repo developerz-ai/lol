@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <format>
 #include <fstream>
 #include <iterator>
 
@@ -121,6 +122,106 @@ TEST_CASE("app: a failing setup command is an error with the fix", "[app]") {
     CHECK(r.error().fix.contains("bin/setup"));
 }
 
+TEST_CASE("app: a .env ignored only by an uncommitted .gitignore stays ignored in the worktree",
+          "[app]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / ".gitignore", ".env\n"); // never committed: the worktree has no copy of it
+    write_file(root / ".env", "TOKEN=x\n");
+
+    const auto wt = ensure_worktree(root, "wt", git.runner());
+    INFO((wt ? std::string{} : wt.error().message));
+    REQUIRE(wt.has_value());
+    REQUIRE(wt->copied_env.size() == 1);
+    CHECK(slurp(wt->path / ".env") == "TOKEN=x\n");
+    // git add -A in the worktree must not stage the secret.
+    CHECK_FALSE(
+        git.git(wt->path, {"status", "--porcelain", "--untracked-files=all"}).contains(".env"));
+    git.git(wt->path, {"check-ignore", "-q", "--", ".env"});
+}
+
+TEST_CASE("app: a .env the worktree deliberately un-ignores is not copied", "[app]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    write_file(root / ".gitignore", "!.env.shared\n");
+    git.git(root, {"add", ".gitignore"});
+    git.git(root, {"commit", "-q", "-m", "c"});
+    write_file(root / ".gitignore", ".env.shared\n"); // ignored in this checkout only (uncommitted)
+    write_file(root / ".env.shared", "S=1\n");
+
+    const auto wt = ensure_worktree(root, "wt", git.runner());
+    INFO((wt ? std::string{} : wt.error().message));
+    REQUIRE(wt.has_value());
+    CHECK(wt->copied_env.empty());
+    CHECK_FALSE(std::filesystem::exists(wt->path / ".env.shared"));
+}
+
+TEST_CASE("app: a worktree switched off its lol/<name> branch is not reused", "[app]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto wt = ensure_worktree(root, "demo", git.runner());
+    REQUIRE(wt.has_value());
+    git.git(wt->path, {"switch", "-q", "-c", "other"});
+
+    const auto again = ensure_worktree(root, "demo", git.runner());
+    REQUIRE(!again.has_value());
+    CHECK(again.error().exit == Exit::config);
+    CHECK(again.error().message.contains("other"));
+    CHECK(again.error().fix.contains("lol/demo"));
+}
+
+TEST_CASE("app: a separate repository in the worktree slot is not reused", "[app]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto slot = root / ".claude" / "worktrees" / "alien";
+    std::filesystem::create_directories(slot);
+    git.git(slot, {"init", "-q", "-b", "lol/alien"});
+    write_file(slot / "f", "x\n");
+    git.git(slot, {"add", "f"});
+    git.git(slot, {"commit", "-q", "-m", "alien"});
+
+    const auto r = ensure_worktree(root, "alien", git.runner());
+    REQUIRE(!r.has_value());
+    CHECK(r.error().exit == Exit::config);
+}
+
+TEST_CASE("app: a setup that failed runs again when the worktree is reused", "[app]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto flag = dir.path() / "deps-reachable";
+    write_file(root / "CLAUDE.md", "## Commands\n```\n./setup.sh   # install deps\n```\n");
+    write_file(
+        root / "setup.sh",
+        std::format("#!/bin/sh\ntest -f '{}' || exit 1\necho ran > .setup-ran\n", flag.string()));
+    std::filesystem::permissions(
+        root / "setup.sh", std::filesystem::perms::owner_exec, std::filesystem::perm_options::add);
+    git.git(root, {"add", "CLAUDE.md", "setup.sh"});
+    git.git(root, {"commit", "-q", "-m", "setup"});
+
+    const auto failed = ensure_worktree(root, "wt", git.runner());
+    REQUIRE(!failed.has_value());
+    CHECK(failed.error().message.contains("./setup.sh"));
+
+    write_file(flag, "");
+    const auto retried = ensure_worktree(root, "wt", git.runner());
+    INFO((retried ? std::string{} : retried.error().message));
+    REQUIRE(retried.has_value());
+    CHECK_FALSE(retried->created);
+    CHECK(retried->setup == "./setup.sh");
+    CHECK(std::filesystem::exists(retried->path / ".setup-ran"));
+    // The setup marker lives in git's own dir: the status shows only what the script wrote.
+    CHECK(git.git(retried->path, {"status", "--porcelain"}) == "?? .setup-ran\n");
+
+    const auto done = ensure_worktree(root, "wt", git.runner());
+    REQUIRE(done.has_value());
+    CHECK_FALSE(done->setup.has_value()); // succeeded once: not run again
+}
+
 TEST_CASE("app: a dir in the worktree slot that is not a worktree is refused", "[app]") {
     TempDir dir;
     GitRunner git{dir.path()};
@@ -131,7 +232,9 @@ TEST_CASE("app: a dir in the worktree slot that is not a worktree is refused", "
     CHECK(r.error().exit == Exit::config);
 }
 
-TEST_CASE("app: prune keeps fresh and dirty worktrees, removes merged and gone ones", "[app]") {
+TEST_CASE("app: prune removes merged and squash-merged worktrees, keeps fresh, dirty and "
+          "unmerged ones",
+          "[app]") {
     TempDir dir;
     GitRunner git{dir.path()};
     const auto root = make_repo(git, dir.path(), true);
@@ -144,6 +247,7 @@ TEST_CASE("app: prune keeps fresh and dirty worktrees, removes merged and gone o
     const auto dirty = make("dirty");
     const auto merged = make("merged");
     const auto gone = make("gone");
+    const auto squashed = make("squashed");
 
     write_file(dirty / "WIP", "x\n");
     // merged: a commit that lands on origin/main.
@@ -151,12 +255,25 @@ TEST_CASE("app: prune keeps fresh and dirty worktrees, removes merged and gone o
     git.git(merged, {"add", "M"});
     git.git(merged, {"commit", "-q", "-m", "m"});
     git.git(merged, {"push", "-q", "origin", "lol/merged:main"});
-    // gone: pushed with an upstream, then deleted on the remote (a squash merge + delete).
+    // gone: pushed with an upstream, then deleted on the remote WITHOUT a merge. A gone upstream
+    // is no evidence: lol/gone is the only ref that still holds commit G.
     write_file(gone / "G", "g\n");
     git.git(gone, {"add", "G"});
     git.git(gone, {"commit", "-q", "-m", "g"});
     git.git(gone, {"push", "-q", "-u", "origin", "lol/gone"});
     git.git(root, {"push", "-q", "origin", "--delete", "lol/gone"});
+    // squashed: its change lands on origin/main as a different commit (a squash merge), then
+    // the remote branch is deleted.
+    write_file(squashed / "S", "s\n");
+    git.git(squashed, {"add", "S"});
+    git.git(squashed, {"commit", "-q", "-m", "s"});
+    git.git(squashed, {"push", "-q", "-u", "origin", "lol/squashed"});
+    git.git(root, {"pull", "-q", "--ff-only", "origin", "main"});
+    write_file(root / "S", "s\n");
+    git.git(root, {"add", "S"});
+    git.git(root, {"commit", "-q", "-m", "squash of lol/squashed"});
+    git.git(root, {"push", "-q", "origin", "main"});
+    git.git(root, {"push", "-q", "origin", "--delete", "lol/squashed"});
 
     const auto removed = prune_merged_worktrees(root, git.runner());
     REQUIRE(removed.has_value());
@@ -164,11 +281,13 @@ TEST_CASE("app: prune keeps fresh and dirty worktrees, removes merged and gone o
     CHECK(removed->warnings.empty());
     CHECK(std::filesystem::exists(fresh));
     CHECK(std::filesystem::exists(dirty));
+    CHECK(std::filesystem::exists(gone));
     CHECK_FALSE(std::filesystem::exists(merged));
-    CHECK_FALSE(std::filesystem::exists(gone));
+    CHECK_FALSE(std::filesystem::exists(squashed));
     const auto branches = git.git(root, {"branch", "--list", "lol/*"});
     CHECK_FALSE(branches.contains("lol/merged"));
-    CHECK_FALSE(branches.contains("lol/gone"));
+    CHECK_FALSE(branches.contains("lol/squashed"));
+    CHECK(branches.contains("lol/gone"));
     CHECK(branches.contains("lol/fresh"));
 }
 

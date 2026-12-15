@@ -17,11 +17,12 @@ namespace lol::app {
 
 // The `lol -p --json` stream (contracts § 6): one JSON object per line on stdout, flushed per
 // line so a script sees each event as it happens. Every string passes through `scrub` (the
-// key scrubber) before it is written.
+// key scrubber) before it is written, object keys included.
 class JsonEvents {
 public:
     using Scrub = std::function<std::string(std::string_view)>;
-    using Write = std::function<void(std::string_view)>;
+    // False when the line could not be written whole (a full disk, a closed pipe).
+    using Write = std::function<bool(std::string_view)>;
 
     struct Staff {
         std::string main;
@@ -73,12 +74,17 @@ public:
     // Writes to a stdio stream, flushing per line.
     [[nodiscard]] static Write to(std::FILE* stream);
 
+    // An event could not be written: the consumer missed part of the stream, so the run must
+    // not report success.
+    [[nodiscard]] bool failed() const noexcept { return failed_; }
+
 private:
     void emit(boost::json::object&& event);
     [[nodiscard]] std::string clean(std::string_view s) const;
 
     Write write_;
     Scrub scrub_;
+    bool failed_ = false;
 };
 
 } // namespace lol::app

@@ -177,10 +177,7 @@ FakeProvider::~FakeProvider() {
         }
     }
     for (auto& t : threads_) {
-        t.join();
-    }
-    for (const int fd : conns_) {
-        ::close(fd);
+        t.join(); // each worker closed its own socket on the way out
     }
     ::close(listen_fd_);
     ::close(wake_fd_);
@@ -208,6 +205,16 @@ void FakeProvider::accept_loop() {
 }
 
 void FakeProvider::serve(int fd) {
+    serve_requests(fd);
+    // Close as soon as the connection is done (a client waiting for EOF after
+    // `Connection: close` sees it now); under the lock, so the destructor never shuts down an fd
+    // number that was closed and reused.
+    const std::scoped_lock lock(mutex_);
+    std::erase(conns_, fd);
+    ::close(fd);
+}
+
+void FakeProvider::serve_requests(int fd) {
     std::string buf;
     std::array<char, 16384> chunk{};
     while (!stopping_) {

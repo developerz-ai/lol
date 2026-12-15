@@ -2,6 +2,7 @@
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -65,13 +66,45 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     INFO(lol->out());
     CHECK(answered);
 
-    // The second main request carries both the bash result (not cut short) and the note.
-    bool delivered = false;
+    // The request carrying t0's tool_result: the bash ran to the end (not cut short by the
+    // note), and the same request carries the queued note.
+    const auto requests = (*provider)->requests();
+    const auto sent = sent_tool_result(requests, "t0");
+    REQUIRE(sent.has_value());
+    const auto r = sent.value_or(SentToolResult{.request = 99, .is_error = true, .text = {}});
+    CHECK_FALSE(r.is_error);
+    CHECK(r.text.contains("slept"));
+    REQUIRE(r.request < requests.size());
+    CHECK(requests[r.request].body.contains("QUEUED-NOTE also check the readme"));
+    REQUIRE(lol->write("/exit\r"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+}
+
+TEST_CASE("e2e: lol \"<prompt>\" runs the prompt at once, with no keystroke", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{"answered the argv prompt\nChanged: nothing.\nVerified: nothing to "
+                     "run.\nDeferred: nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {"ARGV-PROMPT say hello"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    // Nothing is typed: the reply can only come from the prompt on the command line.
+    const bool answered = lol->wait_for_output("answered the argv prompt", 60s);
+    INFO(lol->out());
+    CHECK(answered);
+    bool sent = false;
     for (const auto& r : (*provider)->requests()) {
-        delivered = delivered || (r.body.contains("QUEUED-NOTE also check the readme") &&
-                                  r.body.contains("slept"));
+        sent = sent || r.body.contains("ARGV-PROMPT say hello");
     }
-    CHECK(delivered);
+    CHECK(sent);
+    REQUIRE(lol->wait_for_output("❯", 30s, 2)); // idle again, and the editor owns the tty
     REQUIRE(lol->write("/exit\r"));
     const auto exit = lol->wait(10s);
     REQUIRE(exit.has_value());

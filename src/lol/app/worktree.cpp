@@ -83,25 +83,73 @@ std::expected<std::string, Error> read_file(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
+// `git rev-parse --path-format=absolute <what>` in `dir`; nullopt when `dir` is not in a repo.
+std::expected<std::optional<fs::path>, Error>
+rev_parse_path(const RunCommand& run, const fs::path& dir, std::string_view what) {
+    auto r = git(run, dir, {"rev-parse", "--path-format=absolute", what});
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    if (r->exit != 0) {
+        return std::nullopt;
+    }
+    return fs::path{std::string{trim(r->out)}};
+}
+
+std::expected<std::string, Error> read_if_exists(const fs::path& path) {
+    if (!fs::exists(path)) {
+        return std::string{};
+    }
+    return read_file(path);
+}
+
+// Appends `lines` to an exclude file whose current text is `existing`, keeping what is there.
+std::expected<void, Error> append_lines(const fs::path& file,
+                                        std::string_view existing,
+                                        const std::vector<std::string_view>& lines) {
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+    std::ofstream out(file, std::ios::app);
+    if (!ec && !existing.empty() && existing.back() != '\n') {
+        out << '\n';
+    }
+    for (const auto line : lines) {
+        out << line << '\n';
+    }
+    if (ec || !out) {
+        return std::unexpected(Error{.exit = Exit::stopped,
+                                     .message = std::format("cannot write {}", file.string()),
+                                     .fix = {}});
+    }
+    return {};
+}
+
+// `git check-ignore` for one path relative to `dir`.
+std::expected<bool, Error>
+is_ignored(const RunCommand& run, const fs::path& dir, const std::string& name) {
+    auto r = git(run, dir, {"check-ignore", "-q", "--", name});
+    if (!r) {
+        return std::unexpected(r.error());
+    }
+    return r->exit == 0;
+}
+
 } // namespace
 
 std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunCommand& run) {
-    auto common = git(run, root, {"rev-parse", "--path-format=absolute", "--git-common-dir"});
+    auto common = rev_parse_path(run, root, "--git-common-dir");
     if (!common) {
         return std::unexpected(common.error());
     }
-    if (common->exit != 0) {
+    if (!*common) {
         return false; // not a git repository: nothing to hide, nothing written
     }
-    const fs::path exclude = fs::path{std::string{trim(common->out)}} / "info" / "exclude";
-    std::string existing;
-    if (fs::exists(exclude)) {
-        auto text = read_file(exclude);
-        if (!text) {
-            return std::unexpected(text.error());
-        }
-        existing = std::move(*text);
+    const fs::path exclude = **common / "info" / "exclude";
+    auto text = read_if_exists(exclude);
+    if (!text) {
+        return std::unexpected(text.error());
     }
+    const std::string existing = std::move(*text);
     std::vector<std::string_view> missing;
     for (const std::string_view entry : kLolState) {
         const auto bare = entry.substr(0, entry.size() - 1); // without the trailing slash
@@ -121,26 +169,54 @@ std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunComm
     if (missing.empty()) {
         return false;
     }
-    std::error_code ec;
-    fs::create_directories(exclude.parent_path(), ec);
-    std::ofstream out(exclude, std::ios::app);
-    if (!ec && !existing.empty() && existing.back() != '\n') {
-        out << '\n';
-    }
-    for (const auto entry : missing) {
-        out << entry << '\n';
-    }
-    if (ec || !out) {
-        return std::unexpected(Error{.exit = Exit::stopped,
-                                     .message = std::format("cannot write {}", exclude.string()),
-                                     .fix = {}});
+    if (auto ok = append_lines(exclude, existing, missing); !ok) {
+        return std::unexpected(ok.error());
     }
     return true;
 }
 
 namespace {
 
-// Copies the main checkout's gitignored top-level `.env*` files the worktree lacks.
+// Makes `name` ignored in the worktree `tree` before a secret is copied there: a `.env`
+// ignored only by the main checkout's uncommitted .gitignore would otherwise show up untracked
+// and be staged by the next `git add -A`. Adds `/<name>` to the shared info/exclude when
+// needed. False when the worktree still does not ignore it (its own .gitignore un-ignores the
+// file on purpose): the caller then does not copy.
+std::expected<bool, Error>
+ignore_in_tree(const fs::path& tree, const std::string& name, const RunCommand& run) {
+    auto ignored = is_ignored(run, tree, name);
+    if (!ignored || *ignored) {
+        return ignored;
+    }
+    auto common = rev_parse_path(run, tree, "--git-common-dir");
+    if (!common) {
+        return std::unexpected(common.error());
+    }
+    if (!*common) {
+        return false;
+    }
+    const fs::path exclude = **common / "info" / "exclude";
+    auto existing = read_if_exists(exclude);
+    if (!existing) {
+        return std::unexpected(existing.error());
+    }
+    const std::string line = "/" + name;
+    std::istringstream lines(*existing);
+    bool present = false;
+    for (std::string l; std::getline(lines, l);) {
+        present = present || trim(l) == line;
+    }
+    if (present) {
+        return false; // already excluded and still not ignored: the worktree un-ignores it
+    }
+    if (auto ok = append_lines(exclude, *existing, {line}); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return is_ignored(run, tree, name);
+}
+
+// Copies the main checkout's gitignored top-level `.env*` files the worktree lacks, each only
+// once the worktree ignores it too.
 std::expected<std::vector<fs::path>, Error>
 copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run) {
     std::vector<fs::path> copied;
@@ -150,12 +226,19 @@ copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run
         if (!name.starts_with(".env") || !entry.is_regular_file() || fs::exists(tree / name)) {
             continue;
         }
-        auto ignored = git(run, root, {"check-ignore", "-q", "--", name});
+        auto ignored = is_ignored(run, root, name);
         if (!ignored) {
             return std::unexpected(ignored.error());
         }
-        if (ignored->exit != 0) {
+        if (!*ignored) {
             continue; // tracked or not ignored: git already put it there, or it is not a secret
+        }
+        auto hidden = ignore_in_tree(tree, name, run);
+        if (!hidden) {
+            return std::unexpected(hidden.error());
+        }
+        if (!*hidden) {
+            continue; // the worktree un-ignores it: a copy there would be staged
         }
         fs::copy_file(entry.path(), tree / name, fs::copy_options::skip_existing, ec);
         if (ec) {
@@ -247,6 +330,56 @@ std::optional<std::string> setup_command(std::string_view claude_md) {
     return std::nullopt;
 }
 
+namespace {
+
+// In the worktree's own git dir (.git/worktrees/<name>/): git never shows it in a status.
+constexpr std::string_view kSetupDone = "lol-setup-done";
+
+// An existing `.claude/worktrees/<name>` is reused only when it is a worktree of this repo
+// (same common git dir), checked out at its top level, on lol/<name>.
+std::expected<void, Error>
+check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& run) {
+    const auto name = wt.path.filename().string();
+    const auto not_ours = [&](std::string why) {
+        return std::unexpected(Error{.exit = Exit::config,
+                                     .message = std::format("{} {}", wt.path.string(), why),
+                                     .fix = std::format("remove it, then: lol -w {}", name)});
+    };
+    auto top = rev_parse_path(run, wt.path, "--show-toplevel");
+    if (!top) {
+        return std::unexpected(top.error());
+    }
+    std::error_code ec;
+    if (!*top || !fs::equivalent(**top, wt.path, ec)) {
+        return not_ours("exists but is not a git worktree");
+    }
+    auto mine = rev_parse_path(run, repo_root, "--git-common-dir");
+    auto theirs = rev_parse_path(run, wt.path, "--git-common-dir");
+    if (!mine || !theirs) {
+        return std::unexpected(!mine ? mine.error() : theirs.error());
+    }
+    if (!*mine || !*theirs || !fs::equivalent(**mine, **theirs, ec)) {
+        return not_ours("is a checkout of another repository, not a worktree of this one");
+    }
+    auto branch = git_ok(run, wt.path, {"branch", "--show-current"});
+    if (!branch) {
+        return std::unexpected(branch.error());
+    }
+    const auto current = trim(*branch);
+    if (current != wt.branch) {
+        return std::unexpected(Error{
+            .exit = Exit::config,
+            .message = std::format("{} is on {}, not {}",
+                                   wt.path.string(),
+                                   current.empty() ? std::string_view{"a detached HEAD"} : current,
+                                   wt.branch),
+            .fix = std::format("git -C {} switch {}", wt.path.string(), wt.branch)});
+    }
+    return {};
+}
+
+} // namespace
+
 std::expected<Worktree, Error>
 ensure_worktree(const fs::path& repo_root, std::string_view name, const RunCommand& run) {
     if (auto ok = check_worktree_name(name); !ok) {
@@ -261,13 +394,8 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
         return std::unexpected(ok.error());
     }
     if (fs::exists(wt.path)) {
-        auto top = git_ok(run, wt.path, {"rev-parse", "--show-toplevel"});
-        std::error_code ec;
-        if (!top || !fs::equivalent(fs::path{std::string{trim(*top)}}, wt.path, ec)) {
-            return std::unexpected(Error{
-                .exit = Exit::config,
-                .message = std::format("{} exists but is not a git worktree", wt.path.string()),
-                .fix = std::format("remove it, then: lol -w {}", name)});
+        if (auto ok = check_reusable(repo_root, wt, run); !ok) {
+            return std::unexpected(ok.error());
         }
     } else {
         auto branch =
@@ -290,7 +418,20 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
         return std::unexpected(copied.error());
     }
     wt.copied_env = std::move(*copied);
-    if (!wt.created) {
+    // Setup runs until it has succeeded once: a failed setup leaves the checkout behind, and the
+    // next `lol -w` for the name must not reuse it without its deps.
+    auto git_dir = rev_parse_path(run, wt.path, "--git-dir");
+    if (!git_dir) {
+        return std::unexpected(git_dir.error());
+    }
+    if (!*git_dir) {
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot find the git dir of {}", wt.path.string()),
+                  .fix = {}});
+    }
+    const fs::path marker = **git_dir / kSetupDone;
+    if (fs::exists(marker)) {
         return wt;
     }
     const auto claude_md = wt.path / "CLAUDE.md";
@@ -316,8 +457,44 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
                       r ? std::string{trim(tail(r->err.empty() ? r->out : r->err))} : r.error()),
                   .fix = std::format("cd {} && {}", wt.path.string(), *wt.setup)});
     }
+    if (auto ok = append_lines(marker, {}, {*wt.setup}); !ok) {
+        return std::unexpected(ok.error());
+    }
     return wt;
 }
+
+namespace {
+
+// The work on `branch` is in `base`: the branch moved since it was created (a fresh,
+// untouched worktree is kept), and either every commit of it is an ancestor of `base`, or
+// merging it into `base` changes nothing (its changes landed as a squash or a rebase).
+bool merged_into(const RunCommand& run,
+                 const fs::path& repo_root,
+                 const std::string& base,
+                 const std::string& branch) {
+    auto reflog = git(run, repo_root, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
+    const auto moves = reflog && reflog->exit == 0 ? std::ranges::count(reflog->out, '\n') : 0;
+    if (moves <= 1) {
+        return false;
+    }
+    auto ahead = git(run, repo_root, {"rev-list", "--count", base + ".." + branch});
+    if (!ahead || ahead->exit != 0) {
+        return false;
+    }
+    if (trim(ahead->out) == "0") {
+        return true;
+    }
+    // Exit 1 is a conflict: not merged. The first output line is the merged tree.
+    auto merged = git(run, repo_root, {"merge-tree", "--write-tree", base, branch});
+    auto base_tree = git(run, repo_root, {"rev-parse", base + "^{tree}"});
+    if (!merged || merged->exit != 0 || !base_tree || base_tree->exit != 0) {
+        return false;
+    }
+    const std::string_view out = merged->out;
+    return trim(out.substr(0, out.find('\n'))) == trim(base_tree->out);
+}
+
+} // namespace
 
 std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
                                                     const RunCommand& run) {
@@ -326,8 +503,8 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
         return std::unexpected(list.error());
     }
     Pruned out;
-    // Refresh remote-tracking refs so a branch deleted on merge shows as [gone]. Offline or no
-    // remote: the [gone] rule just does not fire this time.
+    // Refresh remote-tracking refs so a merge on the remote is seen. Offline or no remote: the
+    // last fetched state of the base branch is what is compared against.
     if (auto remotes = git_ok(run, repo_root, {"remote"}); remotes && !trim(*remotes).empty()) {
         auto fetched = git(run, repo_root, {"fetch", "--prune", "--quiet"});
         if (!fetched || fetched->exit != 0) {
@@ -378,20 +555,9 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
         if (!status || status->exit != 0 || !trim(status->out).empty()) {
             continue; // dirty, or not inspectable: keep
         }
-        const auto ref = "refs/heads/" + e.branch;
-        auto track = git(run, repo_root, {"for-each-ref", "--format=%(upstream:track)", ref});
-        const bool gone = track && track->exit == 0 && trim(track->out) == "[gone]";
-        bool merged = false;
-        if (!gone && !base.empty()) {
-            // Merged = it moved since it was created (reflog has more than the creation entry)
-            // and every commit is on the base branch. A fresh, untouched worktree is kept.
-            auto ahead = git(run, repo_root, {"rev-list", "--count", base + ".." + e.branch});
-            auto reflog = git(run, repo_root, {"reflog", "show", "--format=%H", ref});
-            const auto moves =
-                reflog && reflog->exit == 0 ? std::ranges::count(reflog->out, '\n') : 0;
-            merged = ahead && ahead->exit == 0 && trim(ahead->out) == "0" && moves > 1;
-        }
-        if (!gone && !merged) {
+        // A gone upstream alone is no evidence: a branch deleted without a merge may be the only
+        // ref left holding its commits. Only the base branch containing the work counts.
+        if (base.empty() || !merged_into(run, repo_root, base, e.branch)) {
             continue;
         }
         if (auto gone_tree = git_ok(run, repo_root, {"worktree", "remove", e.path.string()});
@@ -401,8 +567,8 @@ std::expected<Pruned, Error> prune_merged_worktrees(const fs::path& repo_root,
         }
         out.removed.push_back(e.path);
         if (e.branch.starts_with("lol/")) {
-            // -D: merged was verified above against the base, which may be origin's; -d would
-            // only compare with the local HEAD.
+            // -D: merged was verified above against the base, which may be origin's and may hold
+            // the work as a squash; -d would only compare ancestry with the local HEAD.
             auto deleted = git(run, repo_root, {"branch", "-D", "--", e.branch});
             if (!deleted || deleted->exit != 0) {
                 out.warnings.push_back(

@@ -4,6 +4,10 @@
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,7 +17,10 @@ namespace {
 
 struct Sink {
     std::vector<std::string> lines;
-    JsonEvents events{[this](std::string_view s) { lines.emplace_back(s); },
+    JsonEvents events{[this](std::string_view s) {
+                          lines.emplace_back(s);
+                          return true;
+                      },
                       [](std::string_view s) {
                           std::string out{s};
                           for (auto at = out.find("sk-secret"); at != std::string::npos;
@@ -44,6 +51,69 @@ TEST_CASE("app: --json events never carry a key, even inside tool args", "[app]"
     CHECK(e.at("args").at("n").as_array()[0].as_int64() == 1);
     s.events.text("main", "key sk-secret");
     CHECK_FALSE(s.lines.back().contains("sk-secret"));
+}
+
+TEST_CASE("app: --json never writes a key held in an object key, at any depth", "[app]") {
+    Sink s;
+    s.events.tool(
+        "main",
+        "t1",
+        "mcp__x__call",
+        boost::json::parse(
+            R"({"sk-secret":1,"nested":{"auth":{"sk-secret":"v"}},"list":[{"sk-secret":2}]})"));
+    CHECK_FALSE(s.lines.back().contains("sk-secret"));
+    const auto args = s.last().at("args").as_object();
+    CHECK(args.at("«redacted»").as_int64() == 1);
+    CHECK(args.at("nested").at("auth").at("«redacted»").as_string() == "v");
+    CHECK(args.at("list").as_array()[0].at("«redacted»").as_int64() == 2);
+}
+
+TEST_CASE("app: two keys that scrub alike both survive, the later one suffixed", "[app]") {
+    Sink s;
+    s.events.tool("main",
+                  "t1",
+                  "x",
+                  boost::json::parse(R"({"sk-secret":1,"«redacted»":2,"«redacted»#2":3})"));
+    const auto args = s.last().at("args").as_object();
+    CHECK(args.size() == 3);
+    CHECK_FALSE(s.lines.back().contains("sk-secret"));
+    // Every value is kept; none overwrote another.
+    std::vector<std::int64_t> values;
+    for (const auto& [k, v] : args) {
+        values.push_back(v.as_int64());
+    }
+    std::ranges::sort(values);
+    CHECK(values == std::vector<std::int64_t>{1, 2, 3});
+}
+
+TEST_CASE("app: a --json line that cannot be written marks the stream failed", "[app]") {
+    int calls = 0;
+    JsonEvents events{[&calls](std::string_view) {
+                          ++calls;
+                          return false;
+                      },
+                      [](std::string_view s) { return std::string{s}; }};
+    CHECK_FALSE(events.failed());
+    events.done(0, "ok");
+    CHECK(calls == 1);
+    CHECK(events.failed());
+}
+
+TEST_CASE("app: --json to /dev/full reports the failed write", "[app]") {
+    struct Close {
+        void operator()(std::FILE* f) const noexcept {
+            std::fclose(f);
+        } // NOLINT(cert-err33-c,bugprone-unused-return-value): the stream already failed
+    };
+
+    const std::unique_ptr<std::FILE, Close> full(std::fopen("/dev/full", "w"));
+    if (!full) {
+        SKIP("no /dev/full");
+    }
+    JsonEvents events{JsonEvents::to(full.get()),
+                      [](std::string_view s) { return std::string{s}; }};
+    events.done(0, "ok");
+    CHECK(events.failed());
 }
 
 TEST_CASE("app: --json events have the contract shapes", "[app]") {

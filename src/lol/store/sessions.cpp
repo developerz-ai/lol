@@ -1,11 +1,15 @@
 #include "lol/store/sessions.hpp"
 
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sql.hpp"
 
+#include <filesystem>
 #include <format>
 #include <string>
 
 namespace lol::store {
+
+namespace fs = std::filesystem;
 
 using detail::guard;
 
@@ -92,8 +96,12 @@ Result<std::vector<std::int64_t>> remove_in_txn(Db& db, std::int64_t id) {
     return ids;
 }
 
-Result<std::vector<std::int64_t>>
-prune_in_txn(Db& db, std::string_view scope, int keep, const sessions::IsLive& live) {
+// `claims` keeps every candidate's lock until the caller commits.
+Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
+                                               std::string_view scope,
+                                               int keep,
+                                               const fs::path& locks_dir,
+                                               std::vector<SessionLock>& claims) {
     auto victims = guard([&] {
         auto q = db.stmt("SELECT id FROM sessions WHERE scope = ? AND parent_id IS NULL"
                          " ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?");
@@ -110,8 +118,12 @@ prune_in_txn(Db& db, std::string_view scope, int keep, const sessions::IsLive& l
     }
     std::vector<std::int64_t> pruned;
     for (const std::int64_t id : *victims) {
-        if (live && live(id)) {
-            continue; // open in another window: deleting it would lose its work
+        if (!locks_dir.empty()) {
+            auto claim = SessionLock::acquire(locks_dir, id);
+            if (!claim) {
+                continue; // open in another window (or a doubt): deleting it would lose its work
+            }
+            claims.push_back(std::move(*claim));
         }
         auto removed = remove_in_txn(db, id);
         if (!removed) {
@@ -144,7 +156,9 @@ Result<void> update_column(Db& db, std::string_view sql, std::int64_t id, std::s
 
 namespace lol::store::sessions {
 
-Result<Created> create(Db& db, const NewSession& session, TimePoint now, const IsLive& live) {
+Result<Created>
+create(Db& db, const NewSession& session, TimePoint now, const fs::path& locks_dir) {
+    std::vector<SessionLock> claims; // released after the commit (or the rollback)
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
@@ -176,7 +190,7 @@ Result<Created> create(Db& db, const NewSession& session, TimePoint now, const I
     }
     Created created{.id = *id, .pruned = {}};
     if (!session.parent_id) {
-        auto pruned = prune_in_txn(db, scope, kSessionsKept, live);
+        auto pruned = prune_in_txn(db, scope, kSessionsKept, locks_dir, claims);
         if (!pruned) {
             return std::unexpected(pruned.error());
         }
@@ -270,12 +284,13 @@ set_model(Db& db, std::int64_t id, std::string_view model, std::string_view mode
 }
 
 Result<std::vector<std::int64_t>>
-prune(Db& db, std::string_view scope, int keep, const IsLive& live) {
+prune(Db& db, std::string_view scope, int keep, const fs::path& locks_dir) {
+    std::vector<SessionLock> claims; // released after the commit (or the rollback)
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
     }
-    auto pruned = prune_in_txn(db, scope, keep, live);
+    auto pruned = prune_in_txn(db, scope, keep, locks_dir, claims);
     if (!pruned) {
         return pruned;
     }

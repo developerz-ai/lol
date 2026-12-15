@@ -5,6 +5,7 @@
 #include "support/scripted_model.hpp"
 
 #include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -147,8 +148,20 @@ TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {
 
     bool bash_ok = false;
     bool met = false;
+    int main_usage = 0;
     for (const auto& e : events) {
         const auto t = e.at("t").as_string();
+        if (t == "usage" && e.at("agent").as_string() == "main") {
+            // Each scripted reply reports 120 in / 42 out (support/anthropic_sse.cpp); the e2e
+            // model has no price, so its cost is null, never a fake 0.
+            INFO(boost::json::serialize(e));
+            CHECK(e.at("in").as_int64() == 120);
+            CHECK(e.at("out").as_int64() == 42);
+            CHECK(e.at("cache_read").as_int64() == 0);
+            CHECK(std::string_view{e.at("model").as_string()}.ends_with(kModel));
+            CHECK(e.at("cost_usd").is_null());
+            ++main_usage;
+        }
         if (t == "tool_result" && e.at("ok").as_bool() &&
             std::string_view{e.at("summary").as_string()}.starts_with("exit=0")) {
             bash_ok = true;
@@ -159,6 +172,7 @@ TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {
     }
     CHECK(bash_ok);
     CHECK(met);
+    CHECK(main_usage >= 2); // one per model reply of the main agent
 }
 
 TEST_CASE("e2e: piped stdin reaches the model as a <stdin> block", "[e2e]") {

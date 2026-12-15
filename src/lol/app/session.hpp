@@ -151,6 +151,9 @@ private:
     [[nodiscard]] std::expected<void, Error> open_record();
     void start_background();
     void save_history();
+    [[nodiscard]] Error scrubbed(Error error) const;
+    // Appends what `history` holds past the saved prefix (any thread; under db_mutex_).
+    void save_messages(const std::vector<provider::Message>& history);
     // tools::Services hooks: every process group a tool starts, recorded in lol.db (the next
     // start reaps it after a crash) and told to the guard (kill -9 of this lol).
     std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;

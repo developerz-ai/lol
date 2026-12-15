@@ -27,7 +27,8 @@ inline void write_file(const std::filesystem::path& path, std::string_view text)
     }
 }
 
-// Runs git for real, in a sealed config (no global/system config, fixed identity), recording
+// Runs git for real, in a sealed config (no global/system config, fixed identity, no inherited
+// repository overrides), recording
 // every argv. Git is local and fast: no network, no fake needed for its semantics.
 class GitRunner {
 public:
@@ -36,7 +37,25 @@ public:
     [[nodiscard]] RunCommand runner() {
         return [this](std::span<const std::string> argv, const std::filesystem::path& cwd) {
             calls.emplace_back(argv.begin(), argv.end());
+            // An outer git (a hook, a developer's GIT_DIR) must not redirect the fixture's git
+            // to another repository or index.
             std::vector<std::string> wrapped{"env",
+                                             "-u",
+                                             "GIT_DIR",
+                                             "-u",
+                                             "GIT_WORK_TREE",
+                                             "-u",
+                                             "GIT_INDEX_FILE",
+                                             "-u",
+                                             "GIT_OBJECT_DIRECTORY",
+                                             "-u",
+                                             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                                             "-u",
+                                             "GIT_COMMON_DIR",
+                                             "-u",
+                                             "GIT_NAMESPACE",
+                                             "-u",
+                                             "GIT_PREFIX",
                                              "GIT_CONFIG_NOSYSTEM=1",
                                              "GIT_CONFIG_GLOBAL=" + (home_ / ".gitconfig").string(),
                                              "GIT_AUTHOR_NAME=t",

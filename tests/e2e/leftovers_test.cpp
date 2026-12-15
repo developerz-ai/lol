@@ -73,6 +73,19 @@ bool wait_until_busy(pid_t sid, pid_t lol, std::chrono::seconds timeout) {
     return false;
 }
 
+// Polls until `done` holds for the run's live processes; false at the timeout.
+template <class Pred>
+bool wait_for_procs(pid_t sid, pid_t lol, std::chrono::seconds timeout, Pred done) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (done(alive_in(sid, lol))) {
+            return true;
+        }
+        std::this_thread::sleep_for(100ms);
+    }
+    return false;
+}
+
 std::vector<std::filesystem::path> lock_files(const std::filesystem::path& dir) {
     std::vector<std::filesystem::path> out;
     std::error_code ec;
@@ -132,8 +145,19 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     INFO("session:\n" << describe(session_members(lol->pid(), lol->pid())));
     REQUIRE(busy);
 
+    // Three foreground ./long.sh (main and the two agents) and the background dev server.
+    REQUIRE(count_comm(alive_in(lol->pid(), lol->pid()), "long.sh") == 3);
     REQUIRE(lol->write("\x1b"));
-    std::this_thread::sleep_for(300ms);
+    // Esc interrupts main's step: its foreground command stops, while the background dev
+    // server (a task that outlives the step) keeps running until /exit.
+    const bool interrupted =
+        wait_for_procs(lol->pid(), lol->pid(), 10s, [](const std::vector<ProcInfo>& procs) {
+            return count_comm(procs, "long.sh") < 3;
+        });
+    const auto after_esc = alive_in(lol->pid(), lol->pid());
+    INFO("after Esc:\n" << describe(after_esc));
+    CHECK(interrupted);
+    CHECK(count_comm(after_esc, "devserver.sh") == 1);
     REQUIRE(lol->write("/exit\r"));
     // This test is the subreaper: orphaned grandchildren come here, and until they are reaped
     // their zombies still count as group members, so reap while lol shuts down (as init would).
@@ -173,11 +197,13 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     REQUIRE(busy);
 
     lol->signal(SIGKILL);
+    // "Within 3 s" counts from the kill, not from when wait() finished draining lol's pipes.
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
     const auto exit = lol->wait(5s);
     REQUIRE(exit.has_value());
     CHECK((exit.has_value() && exit->signal == SIGKILL));
 
-    std::this_thread::sleep_for(3s);
+    std::this_thread::sleep_until(deadline);
     reaper.reap_orphans(lol->pid());
     const auto left = alive_in(lol->pid(), lol->pid());
     INFO("alive 3 s after kill -9:\n" << describe(left));

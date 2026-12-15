@@ -94,6 +94,10 @@ TEST_CASE("cli: caps are off unless passed, and must be positive numbers", "[cli
         CHECK_FALSE(parse(Args{"--max-cost", bad}).has_value());
     }
     CHECK_FALSE(parse(Args{"--max-turns", "1.5"}).has_value());
+    // Above INT_MAX would narrow to 0, the same as no cap: refused at parse time.
+    CHECK_FALSE(parse(Args{"--max-turns", "4294967296"}).has_value());
+    CHECK_FALSE(parse(Args{"--width", "2147483648"}).has_value());
+    CHECK(run_of({"-p", "--max-turns", "2147483647", "go"}).max_turns == 2147483647);
     CHECK_FALSE(parse(Args{"--width", "0"}).has_value());
     CHECK_FALSE(parse(Args{"--width"}).has_value());
 

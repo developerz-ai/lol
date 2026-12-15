@@ -5,6 +5,7 @@
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 
+#include <format>
 #include <utility>
 
 namespace lol::app {
@@ -21,7 +22,9 @@ json::value number_or_null(const std::optional<std::int64_t>& v) {
     return v ? json::value(*v) : json::value(nullptr);
 }
 
-// Scrubs every string inside a JSON value (tool args can carry a pasted key).
+// Scrubs every string inside a JSON value, object keys included (tool args can carry a pasted
+// key anywhere, e.g. {"sk-…": true}). Two keys that scrub to the same text both survive: the
+// later one gets a `#2`, `#3`, … suffix, so no value is dropped.
 json::value scrubbed(const json::value& v, const JsonEvents::Scrub& scrub) {
     switch (v.kind()) {
     case json::kind::string:
@@ -37,7 +40,12 @@ json::value scrubbed(const json::value& v, const JsonEvents::Scrub& scrub) {
     case json::kind::object: {
         json::object out;
         for (const auto& [k, item] : v.get_object()) {
-            out[k] = scrubbed(item, scrub);
+            const std::string base = scrub(k);
+            std::string key = base;
+            for (int n = 2; out.contains(key); ++n) {
+                key = std::format("{}#{}", base, n);
+            }
+            out[key] = scrubbed(item, scrub);
         }
         return out;
     }
@@ -59,8 +67,8 @@ JsonEvents::JsonEvents(Write write, Scrub scrub)
 
 JsonEvents::Write JsonEvents::to(std::FILE* stream) {
     return [stream](std::string_view line) {
-        std::fwrite(line.data(), 1, line.size(), stream);
-        std::fflush(stream);
+        const bool whole = std::fwrite(line.data(), 1, line.size(), stream) == line.size();
+        return std::fflush(stream) == 0 && whole;
     };
 }
 
@@ -71,7 +79,9 @@ std::string JsonEvents::clean(std::string_view s) const {
 void JsonEvents::emit(json::object&& event) {
     auto line = json::serialize(event);
     line += '\n';
-    write_(line);
+    if (!write_(line)) {
+        failed_ = true;
+    }
 }
 
 void JsonEvents::session(std::string_view id, const Staff& staff) {

@@ -1,0 +1,104 @@
+#include "lol/app/command.hpp"
+
+#include "support/app_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstdlib>
+#include <optional>
+#include <string>
+#include <vector>
+
+using lol::app::run_command;
+using namespace std::chrono_literals;
+
+namespace {
+
+// Sets an environment variable for one scope and restores the previous value.
+class ScopedEnv {
+public:
+    ScopedEnv(std::string name, const std::string& value) : name_(std::move(name)) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): ctest runs each case in its own process
+        if (const char* old = std::getenv(name_.c_str()); old != nullptr) {
+            old_ = old;
+        }
+        ::setenv(name_.c_str(), value.c_str(), 1); // NOLINT(concurrency-mt-unsafe): see above
+    }
+
+    ~ScopedEnv() {
+        if (old_) {
+            ::setenv(name_.c_str(), old_->c_str(), 1); // NOLINT(concurrency-mt-unsafe): see above
+        } else {
+            ::unsetenv(name_.c_str()); // NOLINT(concurrency-mt-unsafe): see above
+        }
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ScopedEnv(ScopedEnv&&) = delete;
+    ScopedEnv& operator=(ScopedEnv&&) = delete;
+
+private:
+    std::string name_;
+    std::optional<std::string> old_;
+};
+
+} // namespace
+
+TEST_CASE("run_command: a child that closes its output and keeps running still times out",
+          "[app]") {
+    const std::vector<std::string> argv{"sh", "-c", "exec >/dev/null 2>&1; sleep 5"};
+    const auto start = std::chrono::steady_clock::now();
+    const auto ran = run_command(argv, {}, 300ms);
+    const auto took = std::chrono::steady_clock::now() - start;
+    REQUIRE_FALSE(ran.has_value());
+    CHECK(ran.error().find("timed out") != std::string::npos);
+    CHECK(took < 3s);
+}
+
+TEST_CASE("run_command: a child past the deadline is killed and the run is an error", "[app]") {
+    const std::vector<std::string> argv{"sleep", "5"};
+    const auto ran = run_command(argv, {}, 200ms);
+    REQUIRE_FALSE(ran.has_value());
+    CHECK(ran.error() == "sleep timed out after 200ms");
+}
+
+TEST_CASE("run_command: captured output is bounded; stderr keeps its tail", "[app]") {
+    const std::vector<std::string> argv{
+        "sh",
+        "-c",
+        "head -c 9000000 /dev/zero; head -c 3000000 /dev/zero | tr '\\0' x >&2; echo LAST >&2"};
+    const auto ran = run_command(argv, {});
+    REQUIRE(ran.has_value());
+    CHECK(ran->exit == 0);
+    CHECK(ran->out.size() == lol::app::kOutputCap);
+    CHECK(ran->err.size() == lol::app::kErrorTail);
+    CHECK(ran->err.ends_with("xxLAST\n"));
+    CHECK(ran->truncated);
+}
+
+TEST_CASE("run_command: a small run is captured whole and not marked truncated", "[app]") {
+    const std::vector<std::string> argv{"sh", "-c", "echo out; echo err >&2; exit 3"};
+    const auto ran = run_command(argv, {});
+    REQUIRE(ran.has_value());
+    CHECK(ran->exit == 3);
+    CHECK(ran->out == "out\n");
+    CHECK(ran->err == "err\n");
+    CHECK_FALSE(ran->truncated);
+}
+
+TEST_CASE("fixture git ignores an inherited GIT_DIR and GIT_WORK_TREE", "[app]") {
+    lol::app::test::TempDir dir;
+    lol::app::test::GitRunner git{dir.path()};
+    const auto victim = lol::app::test::make_repo(git, dir / "victim", false);
+    std::string fixture_count;
+    {
+        const ScopedEnv git_dir{"GIT_DIR", (victim / ".git").string()};
+        const ScopedEnv work_tree{"GIT_WORK_TREE", victim.string()};
+        const auto fixture = lol::app::test::make_repo(git, dir / "fixture", false);
+        fixture_count = git.git(fixture, {"rev-list", "--count", "HEAD"});
+    }
+    CHECK(git.git(victim, {"rev-list", "--count", "HEAD"}) == "1\n");
+    CHECK(fixture_count == "1\n");
+}

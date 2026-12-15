@@ -179,7 +179,8 @@ Result<std::string> Maintenance::sessions() {
     std::size_t pruned = 0;
     std::size_t gone = 0;
     for (const std::string& scope : *scopes) {
-        auto dropped = sessions::prune(*db_, scope);
+        // Claimed like a new session's retention: a session open in a window survives.
+        auto dropped = sessions::prune(*db_, scope, kSessionsKept, paths_.locks());
         if (!dropped) {
             return std::unexpected(dropped.error());
         }
