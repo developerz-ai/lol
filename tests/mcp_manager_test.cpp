@@ -186,6 +186,7 @@ TEST_CASE("mcp manager: handles keep results for the session", "[tools][mcp]") {
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
     const auto dir = h.dir / "mcp";
     CHECK_FALSE(m.kept_size("r1"));
+    CHECK_FALSE(m.keep("/dev/null/nowhere", "x")); // an unwritable place is an error
     CHECK(m.handles().empty());
     CHECK(m.keep(dir, "one") == "r1");
     CHECK(m.keep(dir, "three") == "r2");
@@ -197,8 +198,7 @@ TEST_CASE("mcp manager: handles keep results for the session", "[tools][mcp]") {
     CHECK_FALSE(m.kept_size("r3"));
     CHECK_FALSE(m.kept_size("x1"));
     CHECK_FALSE(m.kept_size("r"));
-    CHECK(std::filesystem::is_empty(dir));         // no file is left to clean up
-    CHECK_FALSE(m.keep("/dev/null/nowhere", "x")); // an unwritable place is an error
+    CHECK(std::filesystem::is_empty(dir)); // no file is left to clean up
     CHECK(m.handles() == std::vector<std::string>{"r1", "r2"});
 }
 
@@ -280,17 +280,16 @@ TEST_CASE("mcp manager: a changed server starts only after its old process has e
     }
     lol::test::ToolHarness h;
     Manager m(h.io.get_executor(), fast_options(), nullptr, nullptr);
-    m.start({fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}})}); // exits only when killed
+    // Each server holds the lock for its whole life and exits at once when another one has it.
+    const auto lock = (h.dir / "lock").string();
+    m.start({fake_stdio("fake", {{"FAKE_MCP_LOCK", lock}, {"FAKE_MCP_IGNORE_EOF", "1"}})});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    std::istringstream ids(text_of(lol::test::run(h.io, m.call("fake", "whoami", {}))));
-    pid_t pid = 0;
-    ids >> pid;
-    REQUIRE(pid > 0);
+    REQUIRE(listed_one(h, m, "fake").state == "ready");
 
-    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_EXTRA", "1"}})});
-    // The dial waits for the old process, so by the first answer it is gone.
-    CHECK(has_tool(listed_one(h, m, "fake"), "t0"));
-    CHECK(lol::tools::group_members(pid).empty());
+    m.reconcile({fake_stdio("fake", {{"FAKE_MCP_LOCK", lock}, {"FAKE_MCP_EXTRA", "1"}})});
+    const auto now = listed_one(h, m, "fake");
+    CHECK(now.state == "ready");
+    CHECK(has_tool(now, "t0"));
     lol::test::run(h.io, m.shutdown());
 }
 
@@ -392,9 +391,13 @@ TEST_CASE("mcp manager: a read-only call is not sent once the tool loses its rea
     m.start({fake_stdio("fake")});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
     CHECK(lol::test::run(h.io, m.call("fake", "echo", {}, Tier::read_only)));
-    const auto refused = lol::test::run(h.io, m.call("fake", "fail", {}, Tier::read_only));
+    // The server announces a new list, in which echo is no longer read-only.
+    REQUIRE(lol::test::run(h.io, m.call("fake", "trigger_change", {})));
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    const auto refused = lol::test::run(h.io, m.call("fake", "echo", {}, Tier::read_only));
     REQUIRE_FALSE(refused);
-    CHECK(refused.error() == "not sent: `fail` is no longer marked read-only");
+    CHECK(refused.error() == "not sent: `echo` is no longer marked read-only");
+    CHECK(lol::test::run(h.io, m.call("fake", "echo", {}))); // the main agent still may
     lol::test::run(h.io, m.shutdown());
 }
 

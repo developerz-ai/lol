@@ -553,6 +553,11 @@ TEST_CASE("guards: gh writes with shell-expanded text are redirected to pr_write
                               std::string(R"x(gh pr edit 3 --body "x")x"),
                               std::string(R"x(gh pr edit 3 --title "at $(pwd)")x"),
                               std::string(R"x(gh pr edit 3 --title "at $HOME")x"),
+                              std::string(R"x(gh pr edit 3 -t"at ${HOME}")x"),
+                              std::string(R"x(gh pr edit 3 -b"x")x"),
+                              std::string(R"x(gh pr review 3 --comment -F - <<< "at $HOME")x"),
+                              std::string("gh pr comment 3 --body-file - < notes.txt"),
+                              std::string("gh issue create --title t -F - <<EOF\n$(pwd)\nEOF"),
                               std::string(R"x(gh issue edit 3 --body "x")x"),
                               std::string(R"x(gh issue create --body-file b --title "$(pwd)")x"),
                               std::string(R"x(gh pr comment 3 --body "x")x"),
@@ -581,6 +586,7 @@ TEST_CASE("guards: gh reads and file-fed issue text are fine", "[guards]") {
                               std::string("gh pr edit 3 --add-label bug --title 'fix: `x`'"),
                               std::string("gh pr edit 3 --body-file tmp/lol/pr.md"),
                               std::string("gh pr comment 3 --body-file tmp/lol/c.md"),
+                              std::string("gh pr comment 3 -F - <<'EOF'\nuse `x`\nEOF"),
                               std::string("gh pr review 3 --approve"),
                               std::string(R"x(gh pr edit "$PR" --add-label bug)x"),
                               std::string("gh pr list --state open"),
@@ -649,6 +655,11 @@ TEST_CASE("guards: a commit message from a here-document is checked", "[guards]"
               .refusal.contains("shell substitution"));
     CHECK(commit_plan("git commit -F - <<'EOF'\nsee " + home_path() + "\nEOF\n", "/r")
               .refusal.contains("home directory"));
+    // Any other standard input is text lol cannot read: refused, not skipped.
+    for (const auto* cmd : {"git commit -F - < msg.txt", "git commit -F - <<< 'fix: x'"}) {
+        CAPTURE(cmd);
+        CHECK(commit_plan(cmd, "/r").refusal.contains("cannot check"));
+    }
 }
 
 TEST_CASE("guards: a path refusal never repeats the line it found", "[guards]") {

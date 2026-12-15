@@ -511,6 +511,16 @@ TEST_CASE("mcp_call: text, image and notices share one result budget", "[tools][
         CHECK_FALSE(r.image);
         CHECK(r.content.size() <= 1024);
     }
+    SECTION("text that fits, but not with the notice of a dropped image") {
+        const auto r = run_with(json::array{
+            json::object{{"type", "text"}, {"text", std::string(980, 't')}},
+            json::object{
+                {"type", "image"}, {"data", std::string(400, 'A')}, {"mimeType", "image/png"}}});
+        CHECK_FALSE(r.image);
+        CHECK(r.content.find("[image omitted: image/png") != std::string::npos);
+        CHECK(r.content.find("result kept as r1") != std::string::npos); // all of it, by handle
+        CHECK(r.content.size() <= 1024);
+    }
     SECTION("a result that is one huge key keeps its outline short") {
         const auto r = run_with(json::array{
             json::object{{"type", "text"}, {"text", "{\"" + std::string(60'000, 'k') + "\": 1}"}}});

@@ -546,7 +546,9 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
 // GitHub text written through a shell: `gh pr create --body "…$(…)…"` expands substitutions and
 // variables inside double quotes, so command output (local paths, env values) lands in a public
 // PR. pr_write takes the text as a tool argument, which no shell ever sees, and scans it first.
-std::optional<Redirect> check_gh(const Words& w, const std::vector<bool>& expands) {
+std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at) {
+    const auto& w = parsed.commands[at];
+    const auto& expands = parsed.expands[at];
     const auto i = command_index(w);
     if (i + 2 >= w.size() || basename(w[i]) != "gh") {
         return std::nullopt;
@@ -554,17 +556,20 @@ std::optional<Redirect> check_gh(const Words& w, const std::vector<bool>& expand
     const std::string_view noun = w[i + 1];
     const std::string_view verb = w[i + 2];
     const auto rest = std::span(w).subspan(i + 3);
-    const auto has = [&rest](std::string_view flag) {
-        return std::ranges::any_of(rest, [flag](const std::string& a) {
-            return a == flag || a.starts_with(std::string(flag) + "=");
-        });
+    // `--flag value`, `--flag=value`, `-f value` or `-fvalue`.
+    const auto is = [](std::string_view word, std::string_view flag) {
+        return word == flag || word.starts_with(std::string(flag) + "=") ||
+               (flag.size() == 2 && word.starts_with(flag));
+    };
+    const auto has = [&](std::string_view flag) {
+        return std::ranges::any_of(rest, [&](const std::string& a) { return is(a, flag); });
     };
     // The shell would expand something inside a title or body given on the command line.
     const auto text_expands = [&] {
         for (std::size_t k = i + 3; k < w.size(); ++k) {
             for (const std::string_view flag : {"--title", "-t", "--body", "-b"}) {
-                if ((w[k] == flag && (expands[k] || (k + 1 < w.size() && expands[k + 1]))) ||
-                    (w[k].starts_with(std::string(flag) + "=") && expands[k])) {
+                if (is(w[k], flag) &&
+                    (expands[k] || (w[k] == flag && k + 1 < w.size() && expands[k + 1]))) {
                     return true;
                 }
             }
@@ -578,9 +583,16 @@ std::optional<Redirect> check_gh(const Words& w, const std::vector<bool>& expand
             "and lol checks it for secrets and local paths before posting.")};
     }
     const bool inline_body = has("--body") || has("-b");
-    const bool from_file = has("--body-file") || has("-F");
+    // `-` is a file only as a here-document the shell leaves alone: any other standard input
+    // (`<<<`, `<`, a pipe) is text lol never sees.
+    const bool from_stdin = std::ranges::any_of(
+        rest, [](const std::string& a) { return a == "-" || a == "-F-" || a == "--body-file=-"; });
+    const bool from_file = (has("--body-file") || has("-F")) &&
+                           (!from_stdin || (!parsed.heredocs.empty() && !parsed.heredoc_expands));
+    const bool unseen_body = from_stdin && !from_file;
     // Labels, reviewers, a literal title: no tool does these, and no output can leak through them.
-    if ((noun == "pr" || noun == "issue") && verb == "edit" && (inline_body || text_expands)) {
+    if ((noun == "pr" || noun == "issue") && verb == "edit" &&
+        (inline_body || text_expands || unseen_body)) {
         return Redirect{std::format(
             "not run: `gh {} edit` with inline text expands `$(…)`, backticks and variables into a "
             "public page. Write the body with the write tool (under tmp/lol/), then run `gh {} "
@@ -588,7 +600,7 @@ std::optional<Redirect> check_gh(const Words& w, const std::vector<bool>& expand
             noun,
             noun)};
     }
-    if (noun == "pr" && (inline_body || (verb == "comment" && !from_file)) &&
+    if (noun == "pr" && (inline_body || unseen_body || (verb == "comment" && !from_file)) &&
         (verb == "comment" || verb == "review")) {
         return Redirect{std::format(
             "not run: `gh pr {}` puts shell-expanded text into a public PR. Answer review threads "
@@ -635,7 +647,7 @@ Verdict inspect_one(std::string_view command, const Where& where, int depth) {
                 }
             }
         }
-        if (auto r = check_gh(w, parsed.expands[at])) {
+        if (auto r = check_gh(parsed, at)) {
             return *r;
         }
         const auto g = git_call(w, where.cwd);
@@ -1129,6 +1141,10 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
     const auto first = flags.size() - g.args.size(); // the args are the command's last words
     const auto add_file = [&](std::string_view name, bool expands) {
         if (name == "-") {
+            if (parsed.heredocs.empty()) {
+                out.unread = "`-` is standard input, which lol can read only as a here-document";
+                return;
+            }
             out.text += parsed.heredocs;
             out.expands = out.expands || parsed.heredoc_expands;
             return;

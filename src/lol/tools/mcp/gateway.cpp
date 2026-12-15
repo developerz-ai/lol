@@ -432,8 +432,24 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
                              seen,
                              kCallRefuse);
     }
-    const auto around = label.size() + 1 + notes.size(); // what the result is wrapped in
-    if (around + r.content.size() > cap) {
+    // One cap for the whole result: an image that does not fit beside the text is dropped, since it
+    // cannot be cut or paged, and the result says so.
+    const auto size_now = [&] { return label.size() + 1 + r.content.size() + notes.size(); };
+    const auto omit_image = [&] {
+        if (r.image && size_now() + r.image->base64.size() > cap) {
+            notes += std::format("\n[image omitted: {} ({} bytes base64): text and image together "
+                                 "are over the {}-byte cap]",
+                                 std::string_view(r.image->media_type).substr(0, 64),
+                                 r.image->base64.size(),
+                                 cap);
+            r.image.reset();
+        }
+    };
+    // A text too long by itself is kept under a handle below, and an image may fit its preview.
+    if (size_now() <= cap) {
+        omit_image();
+    }
+    if (size_now() > cap) {
         const auto size = r.content.size();
         const auto full = outline(r.content);
         const auto shape = full.substr(0, char_start(full, std::min(kOutline, cap / 4)));
@@ -461,16 +477,7 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
                                           : "; this already ran: do not call it again to "
                                             "see the rest");
     }
-    // One cap for the whole result: an image that does not fit beside the (kept) text is dropped,
-    // since it cannot be cut or paged, and the result says so.
-    if (r.image && around + r.content.size() + r.image->base64.size() > cap) {
-        notes += std::format("\n[image omitted: {} ({} bytes base64): text and image together are "
-                             "over the {}-byte cap]",
-                             r.image->media_type,
-                             r.image->base64.size(),
-                             cap);
-        r.image.reset();
-    }
+    omit_image();
     r.content = std::format("{}\n{}{}", label, r.content, notes);
     co_return r;
 }

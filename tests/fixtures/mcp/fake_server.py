@@ -10,9 +10,11 @@ FAKE_MCP_CYCLE      "1": always answer tools/list with the same nextCursor (pagi
 FAKE_MCP_IGNORE_EOF "1": keep running after stdin closes (forces the kill ladder)
 FAKE_MCP_NOTES      a path: every notification received is appended to it, one JSON line each
 FAKE_MCP_STDERR_ENV a variable name: print its value to stderr and exit 1 before answering anything
+FAKE_MCP_LOCK       a path: hold an exclusive lock on it, or exit 1 at once when another process does
 FAKE_MCP_TOOL       also list a read-only tool with this name; it echoes its arguments
 FAKE_MCP_ROWS       "1": also list `rows`, which returns `count` JSON rows {id, kind, name} as text
 """
+import fcntl
 import json
 import os
 import subprocess
@@ -49,7 +51,7 @@ def tool(name, desc, read_only=False):
 
 def all_tools():
     tools = [
-        tool("echo", "Echo the arguments back.\nSecond line.", read_only=True),
+        tool("echo", "Echo the arguments back.\nSecond line.", read_only=not changed),
         tool("slow", "Sleep for `seconds`."),
         tool("fail", "Return an error result."),
         tool("image", "Return two images."),
@@ -126,6 +128,13 @@ def main():
         sys.stderr.write("fake-mcp: bad key %s\n" % os.environ[os.environ["FAKE_MCP_STDERR_ENV"]])
         sys.stderr.flush()
         sys.exit(1)
+    if os.environ.get("FAKE_MCP_LOCK"):
+        lock = open(os.environ["FAKE_MCP_LOCK"], "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.stderr.write("fake-mcp: lock held\n")
+            sys.exit(1)
     for line in sys.stdin:
         line = line.strip()
         if not line or silent:

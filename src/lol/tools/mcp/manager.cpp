@@ -80,9 +80,12 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     std::map<std::string, std::string, std::less<>> ids;
 
     struct Kept {
-        UniqueFd file;
+        std::size_t offset = 0; // in spool
         std::size_t size = 0;
     };
+
+    UniqueFd spool; // opened by the first keep(), then open until the end: one fd for all results
+    std::size_t spool_end = 0;
 
     std::vector<Kept> kept;                               // handle rN = kept[N-1]
     const Kept* find_kept(std::string_view handle) const; // caller holds mu
@@ -799,29 +802,40 @@ std::expected<std::string, std::string> Manager::keep(const std::filesystem::pat
         return std::unexpected(
             std::format("{}: {}", dir.string(), std::generic_category().message(err)));
     };
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        return failed(ec.value());
+    Impl::Kept entry{.offset = 0, .size = text.size()};
+    int fd = -1;
+    {
+        const std::scoped_lock lock(impl_->mu);
+        if (!impl_->spool) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            if (ec) {
+                return failed(ec.value());
+            }
+            auto name = (dir / "mcp-XXXXXX").string();
+            UniqueFd file(::mkostemp(name.data(), O_CLOEXEC));
+            // Unlinked at once: the descriptor alone holds it, so there is nothing to clean up.
+            if (!file || ::unlink(name.c_str()) != 0) {
+                return failed(errno);
+            }
+            impl_->spool = std::move(file);
+        }
+        fd = impl_->spool.get();
+        entry.offset = impl_->spool_end; // this range is ours: the write needs no lock
+        impl_->spool_end += text.size();
     }
-    auto name = (dir / "mcp-XXXXXX").string();
-    UniqueFd file(::mkostemp(name.data(), O_CLOEXEC));
-    if (!file) {
-        return failed(errno);
-    }
-    if (::unlink(name.c_str()) != 0) { // the descriptor alone holds it: nothing to clean up
-        return failed(errno);
-    }
-    const auto size = text.size();
+    auto at = entry.offset;
     while (!text.empty()) {
-        const auto n = ::write(file.get(), text.data(), text.size());
+        const auto n = ::pwrite(fd, text.data(), text.size(), static_cast<off_t>(at));
         if (n < 0 && errno != EINTR) {
             return failed(errno);
         }
-        text.remove_prefix(n < 0 ? 0 : static_cast<std::size_t>(n));
+        const auto wrote = n < 0 ? 0 : static_cast<std::size_t>(n);
+        at += wrote;
+        text.remove_prefix(wrote);
     }
     const std::scoped_lock lock(impl_->mu);
-    impl_->kept.push_back({.file = std::move(file), .size = size});
+    impl_->kept.push_back(entry);
     return std::format("r{}", impl_->kept.size());
 }
 
@@ -846,17 +860,23 @@ std::optional<std::size_t> Manager::kept_size(std::string_view handle) const {
 
 std::expected<std::string, std::string>
 Manager::read_kept(std::string_view handle, std::size_t offset, std::size_t length) const {
-    const std::scoped_lock lock(impl_->mu);
-    const auto* k = impl_->find_kept(handle);
-    if (k == nullptr) {
-        return std::unexpected(std::format("no handle `{}`", handle));
+    Impl::Kept k;
+    int fd = -1;
+    {
+        const std::scoped_lock lock(impl_->mu);
+        const auto* found = impl_->find_kept(handle);
+        if (found == nullptr) {
+            return std::unexpected(std::format("no handle `{}`", handle));
+        }
+        k = *found; // never rewritten, so the read needs no lock
+        fd = impl_->spool.get();
     }
-    offset = std::min(offset, k->size);
-    std::string out(std::min(length, k->size - offset), '\0');
+    offset = std::min(offset, k.size);
+    std::string out(std::min(length, k.size - offset), '\0');
     std::size_t got = 0;
     while (got < out.size()) {
         const auto n = ::pread(
-            k->file.get(), out.data() + got, out.size() - got, static_cast<off_t>(offset + got));
+            fd, out.data() + got, out.size() - got, static_cast<off_t>(k.offset + offset + got));
         if (n == 0 || (n < 0 && errno != EINTR)) {
             return std::unexpected(std::format(
                 "{}: {}", handle, n == 0 ? "cut short" : std::generic_category().message(errno)));
