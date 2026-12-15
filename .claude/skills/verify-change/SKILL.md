@@ -18,7 +18,7 @@ description: "Use before every commit or PR in lol: prove the change with the re
 
 The build and test steps queue through `heavy` by themselves on a shared box (`heavy bin/check` is fine too: a nested call does not queue twice).
 
-**A local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI grades GCC 14 and Clang 19 with clang-tidy 19. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
+**clang-format and clang-tidy are CI's major (19)**: `bin/check` uses `clang-tidy-19`/`clang-format-19` and refuses (75, with the apt line) rather than grade with another version, because 22 flags code 19 passes. **For the compiler, a local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI grades GCC 14 and Clang 19 with clang-tidy 19. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
 
 ## Exit codes
 | Exit | Means |

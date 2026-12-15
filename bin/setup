@@ -29,6 +29,14 @@ fi
 
 source bin/lib.sh
 pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
+# The gate grades format and lint with CI's LLVM major (scripts/lib/llvm.ts), never another one.
+llvm=19
+for tool in clang-format clang-tidy; do
+  if ! command -v "$tool-$llvm" >/dev/null &&
+    ! { command -v "$tool" >/dev/null && "$tool" --version | grep -q "version $llvm\."; }; then
+    missing+=("$tool-$llvm (sudo apt-get install -y $tool-$llvm)")
+  fi
+done
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "bin/setup: missing: ${missing[*]}" >&2
   echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2

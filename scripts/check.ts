@@ -9,6 +9,7 @@ import { type Runner, run } from './lib/exec';
 import { EXIT, main, refuse, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { includers, isTooling, moduleOf } from './lib/includes';
+import { LLVM_MAJOR, llvmTool, shimDir } from './lib/llvm';
 import { Steps } from './lib/log';
 import { parseShard, shardOf, tidyScope } from './lib/scope';
 import { needCxx, needTools, needVcpkg } from './lib/toolchain';
@@ -29,11 +30,12 @@ export const HELP = `Usage: bin/check [--only <stages>] [--skip <stages>]     th
 
 The full gate's stages, in order (<stages> is a comma list):
   public-tree  bin/check-public-tree --self-test, then the scan
-  format       clang-format --dry-run --Werror on every tracked C++ file
+  format       clang-format 19 (CI's major, refused otherwise) --dry-run --Werror on every C++ file
   scripts      the bin/ tooling: bun install --frozen-lockfile, tsc --noEmit, biome, bun test
                scripts, shellcheck bin/
   asan         configure + build with ASan+UBSan (LSan on), -Werror, no PCH; run every test
-  tidy         clang-tidy (bin/tidy) over the asan compile database, scoped below
+  tidy         clang-tidy 19 (CI's major, refused otherwise) via bin/tidy over the asan compile
+               database, scoped below
   tsan         build the TSan test binaries, run the tests labelled concurrency
   bench        bench/selftest and the eval harness unit tests (no network, no model)
 
@@ -103,6 +105,17 @@ async function scriptsStage(c: Ctx): Promise<void> {
   await c.steps.step('shellcheck', ['shellcheck', '-x', ...shell], { cwd: c.root });
 }
 
+/** bin/tidy runs `clang-tidy`: hand it the pinned major through PATH. */
+async function runTidy(c: Ctx, preset: string, files: readonly string[]): Promise<void> {
+  const clangTidy = await llvmTool(c.run, SCRIPT, 'clang-tidy');
+  const shim = shimDir(c.steps.logs, clangTidy);
+  await c.steps.step(`clang-tidy ${LLVM_MAJOR}`, ['bin/tidy', '--preset', preset, ...files], {
+    cwd: c.root,
+    env: { PATH: `${shim}:${c.env['PATH'] ?? ''}` },
+    heavy: true,
+  });
+}
+
 async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
   const scopeEnv = c.env['LOL_TIDY'];
   const ref =
@@ -132,8 +145,9 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   const has = (s: Stage): boolean => stages.includes(s);
   const cxxStages = has('asan') || has('tidy') || has('tsan');
   let cxx = '';
+  if (has('tidy')) await llvmTool(c.run, SCRIPT, 'clang-tidy'); // refuse before any build
   if (cxxStages) {
-    needTools(SCRIPT, ['cmake', 'ninja', ...(has('tidy') ? ['clang-tidy'] : [])]);
+    needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
     cxx = (await needCxx(c.run, SCRIPT, c.env)).cxx;
     await c.steps.markCcache();
@@ -145,7 +159,7 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     await c.steps.step('public tree', ['bin/check-public-tree'], { cwd: c.root });
   }
   if (has('format')) {
-    needTools(SCRIPT, ['clang-format']);
+    const clangFormat = await llvmTool(c.run, SCRIPT, 'clang-format');
     const sources = await c.git.lines([
       'ls-files',
       '--cached',
@@ -155,7 +169,7 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       '*.cpp',
       '*.hpp',
     ]);
-    await c.steps.step('format', ['clang-format', '--dry-run', '--Werror', ...sources], {
+    await c.steps.step('format', [clangFormat, '--dry-run', '--Werror', ...sources], {
       cwd: c.root,
     });
   }
@@ -171,11 +185,7 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       await build(c.steps, c.root, 'asan', ['generated/lol/embedded.hpp'], 'generated headers');
     const files = shardOf(await tidyFiles(c, 'asan'), shard[0], shard[1]);
     if (files.length === 0) c.steps.note('clang-tidy: no C++ in scope');
-    else
-      await c.steps.step('clang-tidy', ['bin/tidy', '--preset', 'asan', ...files], {
-        cwd: c.root,
-        heavy: true,
-      });
+    else await runTidy(c, 'asan', files);
   }
   if (has('tsan')) {
     await configure(c.steps, c.root, 'tsan', cxx, true);
@@ -210,15 +220,15 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
   const modules = [...new Set(rel.flatMap((p) => moduleOf(p) ?? []))].sort();
   await c.steps.step('public tree', ['bin/check-public-tree'], { cwd: c.root });
   if (cpp.length > 0) {
-    needTools(SCRIPT, ['clang-format']);
-    await c.steps.step('format', ['clang-format', '--dry-run', '--Werror', ...cpp], {
+    const clangFormat = await llvmTool(c.run, SCRIPT, 'clang-format');
+    await c.steps.step('format', [clangFormat, '--dry-run', '--Werror', ...cpp], {
       cwd: c.root,
     });
   }
   if (rel.some(isTooling)) await scriptsStage(c);
   let linted = 0;
   if (cpp.length > 0 || modules.length > 0) {
-    needTools(SCRIPT, ['cmake', 'ninja', 'clang-tidy']);
+    needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
     const { cxx } = await needCxx(c.run, SCRIPT, c.env);
     await c.steps.markCcache();
@@ -233,11 +243,7 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
       (f) => f !== 'src/boost_impl.cpp' && built.has(f),
     );
     linted = lint.length;
-    if (lint.length > 0)
-      await c.steps.step('clang-tidy', ['bin/tidy', '--preset', 'debug', ...lint], {
-        cwd: c.root,
-        heavy: true,
-      });
+    if (lint.length > 0) await runTidy(c, 'debug', lint);
     if (modules.length > 0) {
       await c.steps.step(
         'tests',

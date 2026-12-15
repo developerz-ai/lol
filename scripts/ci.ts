@@ -16,10 +16,10 @@ export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
                    (it says so: the result is then not the leg's)
 
 The tidy scope follows CI's rule: everything on main, the change against origin/main on a branch.
-Two things can still differ: CI checks the PR merged into the current main, so a file main added
+One thing can still differ: CI checks the PR merged into the current main, so a file main added
 since your merge base that includes a header you changed is linted there and not here (rebase onto
-origin/main first for an exact match); and clang-tidy's version: CI pins LLVM 19, bin/ci warns
-when yours is another. A local pass is evidence for this machine's toolchain only.
+origin/main first for an exact match). clang-format and clang-tidy are pinned to CI's LLVM major
+(scripts/lib/llvm.ts): bin/check refuses (75) another one rather than grade with it.
 
 Exit codes: bin/check's (0 green · 75 refused: a tool or the leg's compiler is missing · other:
 red) · 64 no such leg or bad usage`;
@@ -71,13 +71,6 @@ if (import.meta.main) {
         `bin/ci: ${leg.cxx} is not installed; grading ${leg.name} with ${local.cxx} instead: not the leg's result\n`,
       );
       plan = planFor(leg, local.cxx, local.cc);
-    }
-    if (leg.args.includes('tidy') && !leg.args.includes('--skip')) {
-      const version = /version (\d+)/.exec((await run(['clang-tidy', '--version'])).stdout)?.[1];
-      if (version !== undefined && version !== '19')
-        process.stderr.write(
-          `bin/ci: clang-tidy ${version} here, 19 in CI: a check new in ${version} can differ\n`,
-        );
     }
     process.stderr.write(
       `bin/ci: ${leg.name} = ${Object.entries(plan.env)

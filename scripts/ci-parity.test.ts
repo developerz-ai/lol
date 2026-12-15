@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STAGES } from './check';
 import { planFor, WORKFLOW } from './ci';
+import { LLVM_MAJOR } from './lib/llvm';
 import { jobIds, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
@@ -67,5 +68,19 @@ describe('the legs', () => {
     expect(tidy.map((l) => Number(l.shard.split('/')[0])).sort()).toEqual(
       Array.from({ length: n }, (_, i) => i + 1),
     );
+  });
+});
+
+describe('tool versions', () => {
+  test('CI installs the LLVM major the local gate pins, for every LLVM tool and Clang leg', () => {
+    const install = /apt-get install[^\n]*/.exec(workflow)?.[0] ?? '';
+    for (const tool of ['clang-format', 'clang-tidy', 'clang'])
+      expect(install).toContain(`${tool}-${LLVM_MAJOR}`);
+    const majors = [...install.matchAll(/clang(?:-format|-tidy|-rt)?-(\d+)/g)].map((m) =>
+      Number(m[1]),
+    );
+    expect(new Set(majors)).toEqual(new Set([LLVM_MAJOR]));
+    for (const leg of legs.filter((l) => l.cxx.startsWith('clang')))
+      expect(leg.cxx).toBe(`clang++-${LLVM_MAJOR}`);
   });
 });

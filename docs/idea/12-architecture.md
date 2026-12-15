@@ -20,7 +20,7 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | logging | **spdlog** async to `~/.lol/logs/` | never stdout in the REPL |
 | allocator | **mimalloc** static (Linux) | musl malloc is slow under string/JSON churn |
 | tests | **Catch2 v3** (M0: plain asserts) | per-test ctest entries, benchmarks |
-| format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`) | in `bin/check` |
+| format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`), **LLVM 19** locally and in CI (pinned in `scripts/lib/llvm.ts`, asserted against `ci.yml`) | in `bin/check`; another major is refused, never used: 22 flags code 19 passes |
 | dev scripts | **Bun + TypeScript** in `scripts/` (devDependencies: typescript, @biomejs/biome, @types/bun, pinned in `bun.lock`) | typed, unit-tested orchestration for `bin/`; nothing of it ships ([decision 008](../decisions/008-dev-scripts-in-bun.md)) |
 
 ## Modules
