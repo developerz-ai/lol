@@ -286,9 +286,10 @@ TEST_CASE("guards: scratch files at the repo root go to tmp/lol", "[guards]") {
                                std::string("debug_dump.txt"));
     INFO(name);
     const auto r = redirect_write(repo.path() / name, where);
-    REQUIRE(r);
-    CHECK(r.value().path == repo.path() / "tmp" / "lol" / name);
-    CHECK(r.value().note.find("tmp/lol") != std::string::npos);
+    REQUIRE(r.has_value());
+    const auto redirected = r.value_or(WriteRedirect{});
+    CHECK(redirected.path == repo.path() / "tmp" / "lol" / name);
+    CHECK(redirected.note.find("tmp/lol") != std::string::npos);
 }
 
 TEST_CASE("guards: real files, subdirs, existing files and non-repos are written as asked",

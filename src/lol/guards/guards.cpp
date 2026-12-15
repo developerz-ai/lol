@@ -283,7 +283,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
             if (std::ranges::all_of(
                     letters,
                     [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; }) &&
-                letters.find('f') != std::string_view::npos) {
+                letters.contains('f')) {
                 force_flag = true;
             }
         } else {
@@ -490,25 +490,42 @@ struct Shape {
 const std::vector<Shape>& shapes() {
     static const std::vector<Shape> table = [] {
         std::vector<Shape> s;
-        s.push_back(
-            {"Anthropic API key", boost::regex(R"(\bsk-ant-[A-Za-z0-9_\-]{20,})"), true, 7});
-        s.push_back({"OpenRouter API key",
-                     boost::regex(R"(\bsk-or-(?:v1-)?[A-Za-z0-9_\-]{20,})"),
-                     true,
-                     6});
-        s.push_back({"OpenAI-style API key",
-                     boost::regex(R"(\bsk-(?!ant-|or-)(?:proj-)?[A-Za-z0-9_\-]{20,})"),
-                     true,
-                     3});
-        s.push_back({"live API key", boost::regex(R"(\bmar_live_[A-Za-z0-9]{16,})"), true, 9});
-        s.push_back({"GitHub token", boost::regex(R"(\bgh[pousr]_[A-Za-z0-9]{36,})"), true, 4});
-        s.push_back({"GitHub token", boost::regex(R"(\bgithub_pat_[A-Za-z0-9_]{22,})"), true, 11});
-        s.push_back({"AWS access key id", boost::regex(R"(\bAKIA[0-9A-Z]{16}\b)"), true, 4});
-        s.push_back({"Slack token", boost::regex(R"(\bxox[baprs]-[A-Za-z0-9\-]{10,})"), true, 5});
-        s.push_back({"PEM private key",
-                     boost::regex(R"(-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----)"),
-                     false,
-                     0});
+        s.push_back(Shape{.kind = "Anthropic API key",
+                          .re = boost::regex(R"(\bsk-ant-[A-Za-z0-9_\-]{20,})"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 7});
+        s.push_back(Shape{.kind = "OpenRouter API key",
+                          .re = boost::regex(R"(\bsk-or-(?:v1-)?[A-Za-z0-9_\-]{20,})"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 6});
+        s.push_back(Shape{.kind = "OpenAI-style API key",
+                          .re = boost::regex(R"(\bsk-(?!ant-|or-)(?:proj-)?[A-Za-z0-9_\-]{20,})"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 3});
+        s.push_back(Shape{.kind = "live API key",
+                          .re = boost::regex(R"(\bmar_live_[A-Za-z0-9]{16,})"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 9});
+        s.push_back(Shape{.kind = "GitHub token",
+                          .re = boost::regex(R"(\bgh[pousr]_[A-Za-z0-9]{36,})"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 4});
+        s.push_back(Shape{.kind = "GitHub token",
+                          .re = boost::regex(R"(\bgithub_pat_[A-Za-z0-9_]{22,})"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 11});
+        s.push_back(Shape{.kind = "AWS access key id",
+                          .re = boost::regex(R"(\bAKIA[0-9A-Z]{16}\b)"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 4});
+        s.push_back(Shape{.kind = "Slack token",
+                          .re = boost::regex(R"(\bxox[baprs]-[A-Za-z0-9\-]{10,})"),
+                          .needs_mixed_body = true,
+                          .prefix_len = 5});
+        s.push_back(Shape{.kind = "PEM private key",
+                          .re = boost::regex(R"(-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----)"),
+                          .needs_mixed_body = false,
+                          .prefix_len = 0});
         return s;
     }();
     return table;
@@ -609,7 +626,7 @@ CommitScope commit_scope(std::string_view command) {
                         this_scope = CommitScope::all;
                         break;
                     }
-                    if (std::string_view("mFCctu").find(c) != std::string_view::npos) {
+                    if (std::string_view("mFCctu").contains(c)) {
                         break; // the rest is this option's value
                     }
                 }
