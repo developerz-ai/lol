@@ -1,0 +1,8 @@
+HTTP/1.1 429 Too Many Requests
+content-type: application/json
+retry-after: 3
+anthropic-ratelimit-requests-limit: 50
+anthropic-ratelimit-requests-remaining: 0
+anthropic-ratelimit-requests-reset: 2026-12-14T12:00:03Z
+
+{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}

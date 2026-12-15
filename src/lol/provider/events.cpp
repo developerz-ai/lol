@@ -1,0 +1,127 @@
+#include "lol/provider/events.hpp"
+
+#include <boost/json/parse.hpp>
+
+#include <utility>
+
+namespace lol::provider {
+
+namespace {
+
+template <typename... Ts>
+struct Overloaded : Ts... {
+    using Ts::operator()...;
+};
+
+void merge_usage(Usage& into, const Usage& reading) {
+    const auto keep = [](std::int64_t& field, std::int64_t value) {
+        if (value != 0) {
+            field = value;
+        }
+    };
+    keep(into.in, reading.in);
+    keep(into.out, reading.out);
+    keep(into.cache_read, reading.cache_read);
+    keep(into.cache_write, reading.cache_write);
+}
+
+} // namespace
+
+bool is_output(const StreamEvent& event) {
+    return std::visit(
+        Overloaded{
+            [](const TextDelta& e) { return !e.text.empty(); },
+            [](const ThinkingDelta& e) { return !e.text.empty() || !e.signature.empty(); },
+            [](const ToolCallStart& /*e*/) { return true; },
+            [](const ToolCallArgsDelta& e) { return !e.json_fragment.empty(); },
+            [](const auto& /*other*/) { return false; },
+        },
+        event);
+}
+
+void Assembler::close_call(Call& call) {
+    call.open = false;
+    auto& tool = std::get<ToolCall>(message_.parts.at(call.part));
+    std::string raw = std::exchange(call.args, std::string{});
+    if (raw.empty()) {
+        tool.args = {};
+        return;
+    }
+    boost::json::parse_options options{};
+    options.max_depth = kMaxArgsDepth;
+    boost::system::error_code ec{};
+    auto parsed = boost::json::parse(raw, ec, {}, options);
+    if (!ec && parsed.is_object()) {
+        tool.args = std::move(parsed.get_object());
+    } else {
+        tool.raw_args = std::move(raw);
+    }
+}
+
+void Assembler::on_event(const StreamEvent& event) {
+    auto& parts = message_.parts;
+    std::visit(
+        Overloaded{
+            [&](const TextDelta& e) {
+                if (e.text.empty()) {
+                    return;
+                }
+                if (auto* last = parts.empty() ? nullptr : std::get_if<Text>(&parts.back())) {
+                    last->text += e.text;
+                } else {
+                    parts.emplace_back(Text{std::string{e.text}});
+                }
+            },
+            [&](const ThinkingDelta& e) {
+                auto* last = parts.empty() ? nullptr : std::get_if<Thinking>(&parts.back());
+                if (last == nullptr || last->redacted != e.redacted || e.block_start) {
+                    parts.emplace_back(Thinking{.redacted = e.redacted});
+                    last = &std::get<Thinking>(parts.back());
+                }
+                last->text += e.text;
+                last->signature += e.signature;
+            },
+            [&](const ToolCallStart& e) {
+                if (calls_.contains(e.id)) {
+                    return;
+                }
+                calls_.emplace(std::string{e.id}, Call{.part = parts.size()});
+                parts.emplace_back(ToolCall{.id = std::string{e.id}, .name = std::string{e.name}});
+            },
+            [&](const ToolCallArgsDelta& e) {
+                if (const auto it = calls_.find(e.id); it != calls_.end() && it->second.open) {
+                    it->second.args += e.json_fragment;
+                }
+            },
+            [&](const ToolCallEnd& e) {
+                if (const auto it = calls_.find(e.id); it != calls_.end() && it->second.open) {
+                    close_call(it->second);
+                }
+            },
+            [&](const Stop& e) {
+                message_.stop = e.reason;
+                stopped_ = true;
+            },
+            [&](const UsageEvent& e) { merge_usage(message_.usage, e.usage); },
+            [&](const ProviderError& /*e*/) {
+                message_.stop = StopReason::error;
+                failed_ = true;
+            },
+        },
+        event);
+}
+
+Message Assembler::take() {
+    for (auto& [id, call] : calls_) {
+        if (call.open) {
+            close_call(call);
+        }
+    }
+    calls_.clear();
+    Message out = std::exchange(message_, Message{.role = Role::assistant});
+    stopped_ = false;
+    failed_ = false;
+    return out;
+}
+
+} // namespace lol::provider

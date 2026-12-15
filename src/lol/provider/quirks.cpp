@@ -1,0 +1,197 @@
+#include "lol/provider/quirks.hpp"
+
+#include "lol/provider/json_util.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <string>
+#include <utility>
+
+namespace lol::provider {
+
+namespace {
+
+struct BoolField {
+    std::string_view name{};
+    bool Quirks::* member;
+};
+
+constexpr std::array<BoolField, 11> kBoolFields{{
+    {"developer_role", &Quirks::developer_role},
+    {"usage_in_streaming", &Quirks::usage_in_streaming},
+    {"non_null_assistant_content", &Quirks::non_null_assistant_content},
+    {"tools_with_tool_history", &Quirks::tools_with_tool_history},
+    {"tool_result_name", &Quirks::tool_result_name},
+    {"assistant_after_tool_result", &Quirks::assistant_after_tool_result},
+    {"mid_convo_system", &Quirks::mid_convo_system},
+    {"replay_reasoning", &Quirks::replay_reasoning},
+    {"prompt_cache_key", &Quirks::prompt_cache_key},
+    {"claude_cache_control", &Quirks::claude_cache_control},
+    {"require_parameters", &Quirks::require_parameters},
+}};
+
+constexpr std::array<std::string_view, 5> kThinking{
+    "none", "openai", "openrouter", "thinking_object", "qwen"};
+constexpr std::array<std::string_view, 2> kMaxTokens{"max_tokens", "max_completion_tokens"};
+
+bool host_is(std::string_view host, std::string_view domain) {
+    return host == domain || (host.size() > domain.size() && host.ends_with(domain) &&
+                              host[host.size() - domain.size() - 1] == '.');
+}
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+// A 400 we learn from complains about a parameter, not about the prompt.
+// The parameter itself is refused (not its value).
+bool names_an_unsupported_parameter(std::string_view body) {
+    static constexpr std::array<std::string_view, 8> kMarkers{"unsupported",
+                                                              "not supported",
+                                                              "unknown",
+                                                              "unrecognized",
+                                                              "extra",
+                                                              "not permitted",
+                                                              "not allowed",
+                                                              "does not support"};
+    return std::ranges::any_of(kMarkers,
+                               [&](std::string_view m) { return body.find(m) != body.npos; });
+}
+
+// Refused, or one of its values refused ("invalid value: 'developer'").
+bool names_a_bad_parameter(std::string_view body) {
+    return names_an_unsupported_parameter(body) || body.find("invalid") != body.npos;
+}
+
+bool mentions(std::string_view body, std::string_view param) {
+    return body.find(param) != std::string_view::npos;
+}
+
+} // namespace
+
+Quirks quirks_for_host(std::string_view host) {
+    Quirks q{};
+    if (host_is(host, "api.openai.com")) {
+        q.max_tokens_field = MaxTokensField::max_completion_tokens;
+        q.developer_role = true;
+        q.prompt_cache_key = true;
+    } else if (host_is(host, "openrouter.ai")) {
+        q.thinking = ThinkingFormat::openrouter;
+        q.claude_cache_control = true;
+        q.require_parameters = true;
+    } else if (host_is(host, "z.ai") || host_is(host, "bigmodel.cn") ||
+               host_is(host, "deepseek.com")) {
+        q.thinking = ThinkingFormat::thinking_object;
+        q.replay_reasoning = true;
+    } else if (host_is(host, "moonshot.ai") || host_is(host, "moonshot.cn")) {
+        q.thinking = ThinkingFormat::none;
+        q.replay_reasoning = true;
+        q.non_null_assistant_content = true;
+    } else if (host.find("dashscope") != std::string_view::npos) {
+        q.thinking = ThinkingFormat::qwen;
+    } else if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]") {
+        // vLLM / Ollama / llama.cpp: chat templates often reject a system turn that is not first
+        // and differ in how reasoning is switched on.
+        q.thinking = ThinkingFormat::none;
+        q.mid_convo_system = false;
+        q.non_null_assistant_content = true;
+    }
+    return q;
+}
+
+bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
+    const std::string body = lower(raw_body);
+    if (!names_a_bad_parameter(body)) {
+        return false;
+    }
+    const Quirks before = quirks;
+
+    // "'max_tokens' is not supported … use 'max_completion_tokens'": the first named is the bad
+    // one. Only a refused name switches fields: "invalid value for max_completion_tokens: must
+    // be at least 1" is about the value, and the other spelling would fail the same way.
+    // With one name in the message, that one is refused; with both, the first.
+    const auto max_tokens_at = body.find("max_tokens");
+    const auto completion_at = body.find("max_completion_tokens");
+    if (names_an_unsupported_parameter(body) &&
+        (max_tokens_at != body.npos || completion_at != body.npos)) {
+        const auto refused_field = max_tokens_at < completion_at
+                                       ? MaxTokensField::max_tokens
+                                       : MaxTokensField::max_completion_tokens;
+        if (quirks.max_tokens_field == refused_field) {
+            quirks.max_tokens_field = refused_field == MaxTokensField::max_tokens
+                                          ? MaxTokensField::max_completion_tokens
+                                          : MaxTokensField::max_tokens;
+        }
+    }
+
+    if (mentions(body, "stream_options")) {
+        quirks.usage_in_streaming = false;
+    }
+    if (mentions(body, "developer")) {
+        quirks.developer_role = false;
+    }
+    if (mentions(body, "prompt_cache_key")) {
+        quirks.prompt_cache_key = false;
+    }
+    // ThinkingFormat::openai is reasoning_effort in Chat and a reasoning object in Responses: a
+    // refusal naming either turns it off.
+    if (mentions(body, "reasoning_content")) {
+        quirks.replay_reasoning = false;
+    } else if (((quirks.thinking == ThinkingFormat::openai ||
+                 quirks.thinking == ThinkingFormat::openrouter) &&
+                mentions(body, "reasoning")) ||
+               (quirks.thinking == ThinkingFormat::thinking_object && mentions(body, "thinking")) ||
+               (quirks.thinking == ThinkingFormat::qwen && mentions(body, "enable_thinking"))) {
+        quirks.thinking = ThinkingFormat::none;
+    }
+    if (mentions(body, "cache_control")) {
+        quirks.claude_cache_control = false;
+    }
+    // require_parameters is never learned away: it is what keeps OpenRouter from routing to a
+    // backend that silently drops a parameter (contracts § 2). A refusal surfaces as the 400.
+    return quirks != before;
+}
+
+boost::json::value to_json(const Quirks& quirks) {
+    boost::json::object o{};
+    o["max_tokens_field"] = kMaxTokens.at(std::to_underlying(quirks.max_tokens_field));
+    o["thinking"] = kThinking.at(std::to_underlying(quirks.thinking));
+    for (const auto& f : kBoolFields) {
+        o[f.name] = quirks.*(f.member);
+    }
+    return o;
+}
+
+std::optional<Quirks> quirks_from_json(const boost::json::value& json, const Quirks& base) {
+    const auto* o = json.if_object();
+    if (o == nullptr) {
+        return std::nullopt;
+    }
+    Quirks q = base;
+    if (const auto field = json::string_at(*o, "max_tokens_field"); !field.empty()) {
+        const auto* it = std::ranges::find(kMaxTokens, field);
+        if (it == kMaxTokens.end()) {
+            return std::nullopt;
+        }
+        q.max_tokens_field = static_cast<MaxTokensField>(it - kMaxTokens.begin());
+    }
+    if (const auto thinking = json::string_at(*o, "thinking"); !thinking.empty()) {
+        const auto* it = std::ranges::find(kThinking, thinking);
+        if (it == kThinking.end()) {
+            return std::nullopt;
+        }
+        q.thinking = static_cast<ThinkingFormat>(it - kThinking.begin());
+    }
+    for (const auto& f : kBoolFields) {
+        if (const auto* v = o->if_contains(f.name); v != nullptr && v->is_bool()) {
+            q.*(f.member) = v->get_bool();
+        }
+    }
+    return q;
+}
+
+} // namespace lol::provider
