@@ -72,11 +72,19 @@ std::vector<std::string> sse_events(std::string_view body) {
     lol::net::SseParser parser;
     std::vector<std::string> out;
     parser.feed(body);
-    for (auto ev = parser.next(); ev && *ev; ev = parser.next()) {
-        out.push_back(std::format("{}|{}", ev->value().event, ev->value().data));
+    for (auto ev = parser.next(); ev; ev = parser.next()) {
+        const auto& event = *ev;
+        if (!event) {
+            break;
+        }
+        out.push_back(std::format("{}|{}", event->event, event->data));
     }
-    for (auto ev = parser.finish(); ev && *ev; ev = parser.finish()) {
-        out.push_back(std::format("{}|{}", ev->value().event, ev->value().data));
+    for (auto ev = parser.finish(); ev; ev = parser.finish()) {
+        const auto& event = *ev;
+        if (!event) {
+            break;
+        }
+        out.push_back(std::format("{}|{}", event->event, event->data));
     }
     return out;
 }
@@ -531,7 +539,8 @@ TEST_CASE("client: cancellation mid-stream closes the socket within 50 ms",
     ioc.run();
     const auto returned_at = std::chrono::steady_clock::now();
     REQUIRE(result.has_value());
-    const auto& outcome = result.value();
+    const auto outcome = std::move(result).value_or(
+        std::unexpected(lol::net::make_error(Code::closed, "the handler did not run")));
     REQUIRE_FALSE(outcome.has_value());
     CHECK(outcome.error().code == Code::cancelled);
     CHECK(returned_at - cancelled_at < 50ms);

@@ -32,7 +32,7 @@ struct Ev {
 };
 
 Ev copy(const SseEvent& e) {
-    return Ev(e.event, e.data, e.id);
+    return {e.event, e.data, e.id};
 }
 
 // Parses `input` fed in the given pieces, then finish().
@@ -44,19 +44,21 @@ std::vector<Ev> parse_pieces(const std::vector<std::string_view>& pieces) {
         for (;;) {
             auto ev = parser.next();
             REQUIRE(ev.has_value());
-            if (!*ev) {
+            const auto& event = *ev;
+            if (!event) {
                 break;
             }
-            out.push_back(copy(ev->value()));
+            out.push_back(copy(*event));
         }
     }
     for (;;) {
         auto ev = parser.finish();
         REQUIRE(ev.has_value());
-        if (!*ev) {
+        const auto& event = *ev;
+        if (!event) {
             break;
         }
-        out.push_back(copy(ev->value()));
+        out.push_back(copy(*event));
     }
     return out;
 }
@@ -222,8 +224,9 @@ TEST_CASE("sse: an event inside one chunk is a view into that chunk", "[net][sse
     parser.feed(chunk);
     auto ev = parser.next();
     REQUIRE(ev.has_value());
-    REQUIRE(ev->has_value());
-    const auto data = ev->value().data;
+    const auto& event = *ev;
+    REQUIRE(event.has_value());
+    const auto data = event.value_or(SseEvent{}).data;
     CHECK(data == "zero-copy");
     CHECK(data.data() >= chunk.data());
     CHECK(data.data() < chunk.data() + chunk.size());

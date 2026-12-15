@@ -60,12 +60,12 @@ TEST_CASE("proxy: picks the proxy by scheme and honours NO_PROXY", "[net][proxy]
     auto https = lol::net::proxy_for(config, url("https://api.x.com/"));
     REQUIRE(https.has_value());
     REQUIRE(https->has_value());
-    CHECK(https->value().authority() == "corp:3128"); // scheme-less, like curl
+    CHECK(https->value_or(lol::net::Url{}).authority() == "corp:3128"); // scheme-less, like curl
 
     auto http = lol::net::proxy_for(config, url("http://api.x.com/"));
     REQUIRE(http.has_value());
     REQUIRE(http->has_value());
-    CHECK(http->value().authority() == "web:8080");
+    CHECK(http->value_or(lol::net::Url{}).authority() == "web:8080");
 
     auto bypass = lol::net::proxy_for(config, url("https://a.internal.x/"));
     REQUIRE(bypass.has_value());
@@ -148,10 +148,10 @@ TEST_CASE("ca: probe order for a static OpenSSL", "[net][ca]") {
         files = {"/etc/ssl/cert.pem",
                  "/etc/pki/tls/certs/ca-bundle.crt",
                  "/etc/ssl/certs/ca-certificates.crt"};
-        CHECK(lol::net::find_ca_bundle("", env_of({}), probe).value().path ==
-              "/etc/ssl/certs/ca-certificates.crt");
+        CHECK(lol::net::find_ca_bundle("", env_of({}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/etc/ssl/certs/ca-certificates.crt"});
         files.erase("/etc/ssl/certs/ca-certificates.crt");
-        CHECK(lol::net::find_ca_bundle("", env_of({}), probe).value().path ==
-              "/etc/pki/tls/certs/ca-bundle.crt");
+        CHECK(lol::net::find_ca_bundle("", env_of({}), probe) ==
+              CaSource{.kind = CaSource::Kind::file, .path = "/etc/pki/tls/certs/ca-bundle.crt"});
     }
 }

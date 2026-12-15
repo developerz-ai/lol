@@ -135,7 +135,7 @@ Error to_error(const boost::system::error_code& ec, std::string_view what, Code 
         return make_error(Code::protocol,
                           std::format("{}: malformed HTTP ({})", what, ec.message()));
     }
-    return {fallback, std::format("{}: {}", what, ec.message()), {}};
+    return make_error(fallback, std::format("{}: {}", what, ec.message()));
 }
 
 // True when an idle pooled socket is still usable: no EOF and no unexpected bytes.
@@ -179,9 +179,9 @@ struct Connection {
         return std::visit(
             [&f](auto& t) -> decltype(auto) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(t)>, beast::tcp_stream>) {
-                    return f(t);
+                    return std::forward<F>(f)(t);
                 } else {
-                    return f(*t);
+                    return std::forward<F>(f)(*t);
                 }
             },
             transport);
@@ -325,32 +325,25 @@ std::expected<ssl::context*, Error> ClientCore::context() {
 }
 
 std::unique_ptr<Connection> ClientCore::take_idle(const std::string& key) {
-    std::deque<std::unique_ptr<Connection>> stale;
-    std::unique_ptr<Connection> found;
-    {
-        const std::scoped_lock lock(mutex);
-        auto it = pool.find(key);
-        if (it == pool.end()) {
-            return nullptr;
-        }
-        auto& idle = it->second;
-        const auto now = Clock::now();
-        while (!idle.empty() && !found) {
-            auto conn = std::move(idle.back()); // most recently used first
-            idle.pop_back();
-            if (now - conn->idle_since < options.pool_idle_timeout &&
-                idle_socket_alive(conn->tcp().socket())) {
-                found = std::move(conn);
-            } else {
-                stale.push_back(std::move(conn));
+    for (;;) {
+        std::unique_ptr<Connection> conn;
+        {
+            const std::scoped_lock lock(mutex);
+            const auto it = pool.find(key);
+            if (it == pool.end() || it->second.empty()) {
+                return nullptr;
             }
+            conn = std::move(it->second.back()); // most recently used first
+            it->second.pop_back();
         }
-    }
-    for (auto& conn : stale) {
+        // The liveness probe is a syscall: made outside the lock.
+        if (Clock::now() - conn->idle_since < options.pool_idle_timeout &&
+            idle_socket_alive(conn->tcp().socket())) {
+            return conn;
+        }
         remember_session(*conn);
         conn->close();
     }
-    return found;
 }
 
 void ClientCore::remember_session(Connection& conn) {

@@ -93,4 +93,37 @@ done
 [[ ${#regexes[@]} -gt 0 ]] || { echo "bin/tidy: nothing in scope is built by the $preset preset" >&2; exit 0; }
 echo "bin/tidy: ${#regexes[@]} file(s), $preset database" >&2
 # GCC-only warning flags in a GCC database are unknown to clang: not a finding.
-"$runner" -quiet -clang-tidy-binary "$(command -v clang-tidy)" -p "$db" -j "${LOL_JOBS:-4}" -extra-arg=-Wno-unknown-warning-option "${regexes[@]}"
+log=$(mktemp)
+counts=$(mktemp)
+trap 'rm -f "$log" "$counts"' EXIT
+status=0
+"$runner" -quiet -clang-tidy-binary "$(command -v clang-tidy)" -p "$db" -j "${LOL_JOBS:-4}" \
+    -extra-arg=-Wno-unknown-warning-option "${regexes[@]}" >"$log" 2>&1 || status=$?
+
+# A clang-analyzer finding located in a third-party header (Asio's coroutine frames, Catch2's
+# macros) is still reported when its path passes through our code: such a note overrides
+# HeaderFilterRegex. The analyzer does not model C++20 coroutine promises, and the header can be
+# neither fixed nor NOLINTed from here, so that finding is dropped with its notes. Any finding
+# located in src/ or tests/, and any other check in any file, still fails the run.
+awk -v ours="^($root/src/|$root/tests/)" -v counts="$counts" '
+    /^\/[^:]+:[0-9]+:[0-9]+: (warning|error): / {
+        split($0, at, ":")
+        check = $0
+        sub(/.*\[/, "", check)
+        drop = at[1] !~ ours && check ~ /^clang-analyzer-/
+        if (drop) dropped++
+        else if ($0 ~ /: error: /) errors++
+    }
+    /^[0-9]+ (warnings?|errors?)( and [0-9]+ errors?)? generated|^Suppressed |^Use -header-filter/ {
+        drop = 0
+    }
+    /^Error while processing / { errors++ }
+    !drop { print }
+    END { print errors + 0, dropped + 0 > counts }
+' "$log"
+read -r errors dropped <"$counts"
+if [[ $dropped -gt 0 ]]; then
+    echo "bin/tidy: dropped $dropped clang-analyzer finding(s) located in third-party headers" >&2
+    [[ $status -ne 0 && $errors -eq 0 ]] && status=0
+fi
+exit "$status"
