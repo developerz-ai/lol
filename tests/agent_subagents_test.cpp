@@ -148,19 +148,31 @@ TEST_CASE("task: bad arguments are tool errors", "[agent][subagents]") {
 TEST_CASE("task: two workers with disjoint sets edit in parallel; a collision is refused",
           "[agent][subagents][concurrency]") {
     Hive_ h;
-    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+    // ui keeps its claim (a `hold` step) until net has seen the refusal: no timing assumption.
+    std::atomic<bool> net_refused{false};
+    h.tools.add("hold", [&](const auto& c, const auto&) {
+        for (int i = 0; i < 1000 && !net_refused.load(); ++i) {
+            std::this_thread::sleep_for(5ms);
+        }
+        return ok(c, "held");
+    });
+    h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
         auto t = task_of(req);
-        const bool started = req.messages.size() == 1;
+        const auto step = req.messages.size();
         if (t == "net") {
-            if (started) {
+            if (step == 1) {
                 return calls({call("n1", "edit", {{"path", "src/net/a.cpp"}}),
                               call("n2", "edit", {{"path", "src/ui/x.cpp"}})});
             }
+            net_refused = true;
             return say("net done: " + last_text(req));
         }
         if (t == "ui") {
-            if (started) {
+            if (step == 1) {
                 return calls({call("u1", "edit", {{"path", "src/ui/x.cpp"}})});
+            }
+            if (step == 3) {
+                return calls({call("u2", "hold", {})});
             }
             return say("ui done");
         }

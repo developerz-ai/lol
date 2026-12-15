@@ -167,7 +167,9 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
             CHECK(end.text == "done");
             auto first_pass = c.requests().size();
             CHECK(first_pass >= 1);
-            REQUIRE(co_await agent.compact_now());
+            // Awaited outside the macro: GCC 14 mis-evaluates co_await inside Catch's try block.
+            auto compacted = co_await agent.compact_now();
+            REQUIRE(compacted);
             CHECK(c.requests().size() == first_pass + 1);
             CHECK(text_of(agent.history().front()).find("gap A") != std::string::npos);
             agent.set_compact_policy(*CompactPolicy::parse("off"));
