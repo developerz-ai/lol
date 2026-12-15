@@ -4,9 +4,12 @@
 //   TestCa         an in-memory CA + a leaf for localhost/127.0.0.1, written to a temp dir
 //   FakeServer     a scripted HTTP(S)/1.1 server on 127.0.0.1:0, own thread
 //   FakeProxy      an HTTP proxy on 127.0.0.1:0: CONNECT tunnels + absolute-form requests
+//   FakeResolver   a HostResolver from a table that can hold a host's lookups (stalled DNS)
 //   run()          drive one coroutine to completion on an io_context
 // Scripts are raw bytes, so a test controls the exact wire: chunk splits, CRLF,
 // truncation, pauses, mid-chunk closes.
+
+#include "lol/net/https_client.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
@@ -33,15 +36,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -408,6 +415,78 @@ private:
     std::vector<Received> requests_;
     std::vector<std::chrono::steady_clock::time_point> peer_closes_;
     std::atomic<std::size_t> connections_{0};
+};
+
+// ---- name lookups -------------------------------------------------------------------
+
+// A HostResolver answering from a table, which can hold a host's lookups until release().
+// Its state is shared with the lookup threads, so a lookup the client stopped waiting for can
+// still finish after the test moved on; the destructor releases every held host.
+class FakeResolver {
+public:
+    explicit FakeResolver(std::map<std::string, std::string> answers)
+        : state_(std::make_shared<State>()) {
+        state_->answers = std::move(answers);
+    }
+
+    FakeResolver(const FakeResolver&) = delete;
+    FakeResolver& operator=(const FakeResolver&) = delete;
+    FakeResolver(FakeResolver&&) = delete;
+    FakeResolver& operator=(FakeResolver&&) = delete;
+
+    ~FakeResolver() { release(); }
+
+    void hold(const std::string& host) {
+        const std::scoped_lock lock(state_->mutex);
+        state_->held.insert(host);
+    }
+
+    void release() {
+        {
+            const std::scoped_lock lock(state_->mutex);
+            state_->held.clear();
+        }
+        state_->changed.notify_all();
+    }
+
+    [[nodiscard]] int calls(const std::string& host) const {
+        const std::scoped_lock lock(state_->mutex);
+        const auto it = state_->calls.find(host);
+        return it == state_->calls.end() ? 0 : it->second;
+    }
+
+    [[nodiscard]] lol::net::HostResolver resolver() const {
+        return [state =
+                    state_](const std::string& host,
+                            std::uint16_t) -> std::expected<std::vector<std::string>, std::string> {
+            std::unique_lock lock(state->mutex);
+            ++state->calls[host];
+            state->changed.notify_all();
+            state->changed.wait(lock, [&] { return !state->held.contains(host); });
+            const auto it = state->answers.find(host);
+            if (it == state->answers.end()) {
+                return std::unexpected("no such host");
+            }
+            return std::vector<std::string>{it->second};
+        };
+    }
+
+    // Blocks until `host` has been asked for `n` times.
+    void wait_for_calls(const std::string& host, int n) const {
+        std::unique_lock lock(state_->mutex);
+        state_->changed.wait(lock, [&] { return state_->calls[host] >= n; });
+    }
+
+private:
+    struct State {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::map<std::string, std::string> answers;
+        std::set<std::string> held;
+        std::map<std::string, int> calls;
+    };
+
+    std::shared_ptr<State> state_;
 };
 
 // ---- proxy -----------------------------------------------------------------------

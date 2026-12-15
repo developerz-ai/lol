@@ -27,7 +27,6 @@
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
-#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/core/stream_traits.hpp>
@@ -52,6 +51,8 @@
 #include <map>
 #include <mutex>
 #include <ranges>
+#include <system_error>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -245,19 +246,48 @@ using detail::Connection;
 
 namespace detail {
 
-// One getaddrinfo per host:port at a time: callers arriving while it runs wait for its
-// answer instead of starting another, so a stalled DNS server never piles up resolver work.
-// Callers poll for the answer: the DNS thread never posts into a caller's io_context, which
-// may be stopping or dying.
+using Endpoints = std::vector<tcp::endpoint>;
+
+// One name lookup per host:port at a time: callers arriving while it runs wait for its answer
+// instead of starting another, so a stalled DNS server never piles up resolver work. Callers
+// poll for the answer: the lookup's thread never touches a caller's io_context.
 struct Lookup {
     std::mutex mutex;
-    std::optional<std::pair<boost::system::error_code, tcp::resolver::results_type>> result;
+    std::optional<std::expected<Endpoints, std::string>> result;
 };
 
-// The running lookups, keyed by host:port.
-struct Lookups {
-    std::mutex mutex;
+// The DNS cache and the running lookups. Shared with the lookup threads, which outlive the
+// client when getaddrinfo stalls: nothing here refers back to the client.
+struct DnsState {
+    struct Entry {
+        Endpoints endpoints;
+        Clock::time_point expires;
+    };
+
+    std::mutex mutex; // guards both maps
+    std::unordered_map<std::string, Entry> cache;
     std::unordered_map<std::string, std::shared_ptr<Lookup>> running;
+
+    // Under `mutex`.
+    std::optional<Endpoints> cached(const std::string& key) const {
+        if (auto it = cache.find(key); it != cache.end() && it->second.expires > Clock::now()) {
+            return it->second.endpoints;
+        }
+        return std::nullopt;
+    }
+
+    // Under `mutex`.
+    void store(const std::string& key, Endpoints endpoints, std::chrono::milliseconds ttl) {
+        if (cache.size() >= kMaxDnsEntries) {
+            const auto now = Clock::now();
+            std::erase_if(cache, [&](const auto& entry) { return entry.second.expires <= now; });
+            if (cache.size() >= kMaxDnsEntries) {
+                cache.erase(cache.begin());
+            }
+        }
+        cache.insert_or_assign(
+            key, Entry{.endpoints = std::move(endpoints), .expires = Clock::now() + ttl});
+    }
 };
 
 // Shared by the client and every open Stream (which returns its connection here).
@@ -293,19 +323,10 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::mutex mutex; // guards everything below
     std::unordered_map<std::string, std::deque<std::unique_ptr<Connection>>> pool;
 
-    struct DnsEntry {
-        std::vector<tcp::endpoint> endpoints;
-        Clock::time_point expires;
-    };
-
-    std::unordered_map<std::string, DnsEntry> dns;
     std::map<std::string, SessionPtr, std::less<>> sessions;
     std::optional<std::expected<ssl::context, Error>> tls_context; // built on first https use
     std::unordered_set<const asio::execution_context*> watched;    // contexts with a PoolService
-    Lookups lookups;
-    // Runs every getaddrinfo. Declared last, so it is joined first: no resolver handler runs
-    // once the rest of the client is gone. Joining waits for a getaddrinfo already started.
-    asio::thread_pool dns_threads{1};
+    std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
     std::expected<ssl::context*, Error> context();
     std::unique_ptr<Connection> take_idle(const std::string& key);
@@ -314,8 +335,6 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
     void forget_context(const asio::execution_context* context);
-    std::optional<std::vector<tcp::endpoint>> cached(const std::string& key);
-    void cache(const std::string& key, std::vector<tcp::endpoint> endpoints);
 
     asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
     resolve(const std::string& host, std::uint16_t port);
@@ -558,16 +577,50 @@ namespace {
 
 using detail::Lookup;
 
+// The blocking lookup a lookup thread runs: the configured resolver, else getaddrinfo.
+std::expected<Endpoints, std::string>
+lookup_blocking(const HostResolver& resolver, const std::string& host, std::uint16_t port) {
+    if (!resolver) {
+        asio::io_context context; // a synchronous resolve runs getaddrinfo on this thread
+        tcp::resolver system(context);
+        boost::system::error_code ec;
+        const auto results = system.resolve(host, std::to_string(port), ec);
+        if (ec) {
+            return std::unexpected(ec.message());
+        }
+        Endpoints endpoints;
+        endpoints.reserve(results.size());
+        for (const auto& entry : results) {
+            endpoints.push_back(entry.endpoint());
+        }
+        return endpoints;
+    }
+    auto addresses = resolver(host, port);
+    if (!addresses) {
+        return std::unexpected(std::move(addresses.error()));
+    }
+    Endpoints endpoints;
+    for (const auto& text : *addresses) {
+        boost::system::error_code ec;
+        const auto address = asio::ip::make_address(text, ec);
+        if (ec) {
+            return std::unexpected(std::format("the resolver returned '{}', not an IP", text));
+        }
+        endpoints.emplace_back(address, port);
+    }
+    return endpoints;
+}
+
 // Waits for `lookup` to answer, at most `timeout`, polling with a backoff of 1 to 20 ms.
-// getaddrinfo can't be interrupted, so on a deadline or a cancellation the lookup is left to
-// finish on its own.
-asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
+// A lookup can't be interrupted, so on a deadline or a cancellation it is left to finish on
+// its own thread.
+asio::awaitable<std::expected<Endpoints, Error>>
 await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::milliseconds timeout) {
     using std::chrono::milliseconds;
     const auto deadline = Clock::now() + timeout;
     asio::steady_timer tick(co_await asio::this_coro::executor);
     milliseconds pause{1};
-    std::optional<std::pair<boost::system::error_code, tcp::resolver::results_type>> result;
+    std::optional<std::expected<Endpoints, std::string>> result;
     for (;;) {
         {
             const std::scoped_lock lock(lookup->mutex);
@@ -591,66 +644,32 @@ await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::mill
                        std::format("cannot resolve '{}': no answer in {}", host, timeout),
                        "check the box's DNS"));
     }
-    const auto& [ec, results] = *result;
-    if (ec) {
+    if (!*result) {
         co_return std::unexpected(
             make_error(Code::resolve,
-                       std::format("cannot resolve '{}': {}", host, ec.message()),
+                       std::format("cannot resolve '{}': {}", host, result->error()),
                        "check the host in base_url and the box's DNS"));
     }
-    std::vector<tcp::endpoint> endpoints;
-    endpoints.reserve(results.size());
-    for (const auto& entry : results) {
-        endpoints.push_back(entry.endpoint());
-    }
-    co_return endpoints;
+    co_return std::move(**result);
 }
 
 } // namespace
 
-std::optional<std::vector<tcp::endpoint>> ClientCore::cached(const std::string& key) {
-    const std::scoped_lock lock(mutex);
-    if (auto it = dns.find(key); it != dns.end() && it->second.expires > Clock::now()) {
-        ++dns_hits;
-        return it->second.endpoints;
-    }
-    return std::nullopt;
-}
-
-void ClientCore::cache(const std::string& key, std::vector<tcp::endpoint> endpoints) {
-    const std::scoped_lock lock(mutex);
-    if (dns.size() >= kMaxDnsEntries) {
-        const auto now = Clock::now();
-        std::erase_if(dns, [&](const auto& entry) { return entry.second.expires <= now; });
-        if (dns.size() >= kMaxDnsEntries) {
-            dns.erase(dns.begin());
-        }
-    }
-    dns.insert_or_assign(
-        key,
-        DnsEntry{.endpoints = std::move(endpoints), .expires = Clock::now() + options.dns_ttl});
-}
-
 asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
 ClientCore::resolve(const std::string& host, std::uint16_t port) {
     const std::string key = std::format("{}:{}", host, port);
-    if (auto hit = cached(key)) {
-        co_return std::move(*hit);
-    }
     std::shared_ptr<Lookup> lookup;
     bool start = false;
     {
-        const std::scoped_lock lock(lookups.mutex);
-        auto& running = lookups.running[key];
+        const std::scoped_lock lock(dns->mutex);
+        if (auto hit = dns->cached(key)) {
+            ++dns_hits;
+            co_return std::move(*hit);
+        }
+        auto& running = dns->running[key];
         if (!running) {
-            // A lookup may have finished since the cache check: it fills the cache before it
-            // leaves `running`, so this second look closes the gap.
-            if (auto hit = cached(key)) {
-                lookups.running.erase(key);
-                co_return std::move(*hit);
-            }
-            if (lookups.running.size() > kMaxLookups) {
-                lookups.running.erase(key);
+            if (dns->running.size() > kMaxLookups) {
+                dns->running.erase(key);
                 co_return std::unexpected(
                     make_error(Code::resolve,
                                std::format("cannot resolve '{}': {} DNS lookups already wait "
@@ -666,36 +685,37 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
     }
     if (start) {
         ++dns_lookups; // lookups started: concurrent callers share one
-        // On the client's own DNS thread, never the caller's io_context: a context that stops
-        // or dies mid-lookup can't strand the entry other callers wait on.
-        auto resolver = std::make_shared<tcp::resolver>(dns_threads.get_executor());
-        resolver->async_resolve(
-            host,
-            std::to_string(port),
-            // `this` is safe: dns_threads is joined before the rest of the client dies.
-            [this, resolver, lookup, key](boost::system::error_code ec,
-                                          tcp::resolver::results_type results) {
-                if (!ec) {
-                    std::vector<tcp::endpoint> endpoints;
-                    endpoints.reserve(results.size());
-                    for (const auto& entry : results) {
-                        endpoints.push_back(entry.endpoint());
-                    }
-                    cache(key, std::move(endpoints)); // before leaving `running`
+        // A thread per lookup (at most kMaxLookups run): getaddrinfo can't be interrupted, so
+        // one stalled host must not hold up another, and the client must not wait for it when
+        // it is destroyed. The thread owns what it touches; it ends when the lookup does.
+        try {
+            std::thread([state = dns,
+                         lookup,
+                         key,
+                         host,
+                         port,
+                         resolver = options.resolver,
+                         ttl = options.dns_ttl] {
+                auto answer = lookup_blocking(resolver, host, port);
+                const std::scoped_lock lock(state->mutex);
+                if (answer) {
+                    state->store(key, *answer, ttl); // cached before it leaves `running`
                 }
-                {
-                    const std::scoped_lock lock(lookup->mutex);
-                    lookup->result.emplace(ec, std::move(results));
-                }
-                const std::scoped_lock lock(lookups.mutex);
-                lookups.running.erase(key);
-            });
+                state->running.erase(key);
+                const std::scoped_lock answered(lookup->mutex);
+                lookup->result = std::move(answer);
+            }).detach();
+        } catch (const std::system_error& e) {
+            {
+                const std::scoped_lock lock(dns->mutex);
+                dns->running.erase(key);
+            }
+            co_return std::unexpected(
+                make_error(Code::resolve,
+                           std::format("cannot start a DNS lookup for '{}': {}", host, e.what())));
+        }
     }
-    auto found = co_await await_lookup(lookup, host, options.connect_timeout);
-    if (!found) {
-        co_return std::unexpected(std::move(found.error()));
-    }
-    co_return std::move(*found);
+    co_return co_await await_lookup(lookup, host, options.connect_timeout);
 }
 
 asio::awaitable<std::expected<void, Error>>

@@ -45,6 +45,7 @@ using lol::test::net::chunk;
 using lol::test::net::chunked_head;
 using lol::test::net::Close;
 using lol::test::net::FakeProxy;
+using lol::test::net::FakeResolver;
 using lol::test::net::FakeServer;
 using lol::test::net::http_response;
 using lol::test::net::Pause;
@@ -541,20 +542,57 @@ TEST_CASE("client: concurrent lookups of one host share one getaddrinfo",
     CHECK(client.stats().dns_lookups == 1);
 }
 
+TEST_CASE("client: a stalled DNS lookup is Code::timeout and holds up no other host",
+          "[net][client][dns]") {
+    const FakeServer server([](const Received&) { return ok("fast"); });
+    FakeResolver dns({{"slow.test", "127.0.0.1"}, {"fast.test", "127.0.0.1"}});
+    dns.hold("slow.test");
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.resolver = dns.resolver(), .connect_timeout = 100ms});
+    const auto started = std::chrono::steady_clock::now();
+    auto slow = run(ioc, client.request({.url = server.url("/", "slow.test")}));
+    REQUIRE_FALSE(slow.has_value());
+    CHECK(slow.error().code == Code::timeout);
+    CHECK(std::chrono::steady_clock::now() - started < 1s);
+    // slow.test is still held: fast.test resolves on a lookup thread of its own.
+    auto fast = run(ioc, client.request({.url = server.url("/", "fast.test")}));
+    REQUIRE(fast.has_value());
+    CHECK(fast->body == "fast");
+}
+
+TEST_CASE("client: destroying a client never waits for a stalled lookup", "[net][client][dns]") {
+    FakeResolver dns({{"slow.test", "127.0.0.1"}});
+    dns.hold("slow.test");
+    auto client = std::make_unique<HttpsClient>(
+        ClientOptions{.resolver = dns.resolver(), .connect_timeout = 50ms});
+    asio::io_context ioc;
+    auto res = run(ioc, client->request({.url = "http://slow.test:9/"}));
+    REQUIRE_FALSE(res.has_value());
+    const auto started = std::chrono::steady_clock::now();
+    client.reset();
+    CHECK(std::chrono::steady_clock::now() - started < 100ms);
+}
+
 TEST_CASE("client: an io_context torn down mid-lookup doesn't strand the host",
-          "[net][client][concurrency]") {
+          "[net][client][dns][concurrency]") {
     const FakeServer server([](const Received&) { return ok(); });
-    HttpsClient client;
+    FakeResolver dns({{"slow.test", "127.0.0.1"}});
+    dns.hold("slow.test");
+    HttpsClient client(ClientOptions{.resolver = dns.resolver()});
     {
         asio::io_context first;
         asio::co_spawn(
-            first, client.request({.url = server.url("/", "localhost")}), asio::detached);
-        first.poll(); // the lookup has started; the context dies without waiting for it
-    }
+            first, client.request({.url = server.url("/", "slow.test")}), asio::detached);
+        first.poll();
+        dns.wait_for_calls("slow.test", 1); // the lookup is running and held
+    } // the waiting context dies; the lookup goes on
+    dns.release();
     asio::io_context second;
-    auto res = run(second, client.request({.url = server.url("/", "localhost")}));
+    auto res = run(second, client.request({.url = server.url("/", "slow.test")}));
     REQUIRE(res.has_value());
     CHECK(res->body == "ok");
+    CHECK(dns.calls("slow.test") == 1); // the second request used the first lookup
+    CHECK(client.stats().dns_lookups == 1);
 }
 
 TEST_CASE("client: bytes past a response are never pooled", "[net][client][pool]") {
