@@ -142,7 +142,8 @@ TEST_CASE("mcp stdio: a cancelled call sends notifications/cancelled and reports
         SKIP("python3 not installed");
     }
     boost::asio::io_context io;
-    auto s = start(io, fake_stdio("fake"));
+    const lol::test::TempDir dir;
+    auto s = start(io, fake_stdio("fake", {{"FAKE_MCP_NOTES", (dir / "notes.jsonl").string()}}));
     REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
     boost::asio::cancellation_signal cancel;
     std::optional<std::expected<json::value, RpcError>> out;
@@ -161,6 +162,15 @@ TEST_CASE("mcp stdio: a cancelled call sends notifications/cancelled and reports
     const auto got = lol::test::must(std::move(out));
     REQUIRE_FALSE(got);
     CHECK(got.error().kind == RpcError::Kind::cancelled);
+    // The server must be told: the notice names the cancelled request (initialize = 1,
+    // tools/list = 2, the call = 3). The fake reads it once its 2 s sleep ends.
+    const auto told = [&dir] {
+        return lol::test::slurp(dir, "notes.jsonl")
+                   .find(
+                       R"("method": "notifications/cancelled", "params": {"reason": "cancelled", )"
+                       R"("requestId": 3})") != std::string::npos;
+    };
+    CHECK(lol::test::run_until(io, told));
     run(io, s.transport->close());
 }
 
@@ -200,6 +210,26 @@ TEST_CASE("mcp stdio: shutdown leaves no process of the server's group, grandchi
     run(io, s.transport->close()); // ignores EOF → the ladder kills the group
     CHECK(lol::test::run_until(io, [pgid] { return gone(pgid); }, 5s));
     CHECK(lol::tools::zombie_children().empty());
+}
+
+TEST_CASE("mcp stdio: dropping the last handle of an idle server kills it",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake"));
+    REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
+    const auto who = run(io, s.client->call("whoami", {}, Clock::now() + 10s));
+    REQUIRE(who);
+    std::istringstream ids(text_of(*who));
+    pid_t pid = 0;
+    pid_t pgid = 0;
+    ids >> pid >> pgid;
+    REQUIRE(pgid > 0);
+    s.client.reset();
+    s.transport.reset(); // no close(): the readers alone must not keep the server alive
+    CHECK(lol::test::run_until(io, [pgid] { return gone(pgid); }, 5s));
 }
 
 TEST_CASE("mcp stdio: a server that dies is reported with its stderr tail",

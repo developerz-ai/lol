@@ -1,11 +1,13 @@
 #pragma once
 
 // A counting semaphore for coroutines on any executor (fetch: 8 in flight, 2 per host; search: 4).
-// Thread-safe. A waiter parks on its own timer; release hands the slot over and wakes it. The timer
-// re-arms every 50 ms as a backstop, so a wake that raced the wait's initiation is never lost.
+// Thread-safe, also on a multi-threaded executor without a strand. A waiter parks on its own
+// one-slot concurrent channel; release hands the slot over and sends the wake into it. The channel
+// is thread-safe and buffers the wake, so a wake that lands before the wait starts is never lost.
 
 #include <boost/asio/awaitable.hpp>
-#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+#include <boost/system/error_code.hpp>
 
 #include <cstddef>
 #include <deque>
@@ -53,8 +55,10 @@ public:
     }
 
 private:
+    using Wake = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
+
     struct Waiter {
-        std::shared_ptr<boost::asio::steady_timer> timer;
+        std::shared_ptr<Wake> wake;
         bool granted = false;
     };
 

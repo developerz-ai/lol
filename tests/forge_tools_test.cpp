@@ -44,16 +44,28 @@ std::string thread_page(int first, int n, int unresolved, const std::string& nex
         {"data", {{"repository", {{"pullRequest", {{"reviewThreads", std::move(rt)}}}}}}}});
 }
 
+// status_green.json with its review threads replaced by these nodes (and more pages behind them).
+std::string green_with_threads(boost::json::array nodes, bool more) {
+    auto v = boost::json::parse(gh_fixture("status_green.json"));
+    v.at("data").at("repository").at("pullRequest").as_object()["reviewThreads"] =
+        boost::json::object{{"pageInfo", {{"hasNextPage", more}}}, {"nodes", std::move(nodes)}};
+    return boost::json::serialize(v);
+}
+
+// status_green.json with one field of the PR replaced.
+std::string green_with(std::string_view key, boost::json::value value) {
+    auto v = boost::json::parse(gh_fixture("status_green.json"));
+    v.at("data").at("repository").at("pullRequest").as_object()[key] = std::move(value);
+    return boost::json::serialize(v);
+}
+
 // status_green.json with its first 100 threads all resolved and more pages behind them.
 std::string green_with_more_threads() {
-    auto v = boost::json::parse(gh_fixture("status_green.json"));
     boost::json::array nodes;
     for (int i = 0; i < 100; ++i) {
         nodes.push_back(boost::json::object{{"isResolved", true}});
     }
-    v.at("data").at("repository").at("pullRequest").as_object()["reviewThreads"] =
-        boost::json::object{{"pageInfo", {{"hasNextPage", true}}}, {"nodes", std::move(nodes)}};
-    return boost::json::serialize(v);
+    return green_with_threads(std::move(nodes), true);
 }
 
 struct ForgeHarness {
@@ -106,7 +118,6 @@ TEST_CASE("pr_status is one GraphQL call and renders the block", "[tools][forge]
     CHECK(has(r.content, "verdict: failing"));
     CHECK(has(r.content, "head: a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"));
     CHECK(has(r.content, "failed jobs: test"));
-    CHECK_FALSE(f.gh.state().green(12));
 }
 
 TEST_CASE("pr_status defaults to the current branch in the same single call", "[tools][forge]") {
@@ -116,10 +127,23 @@ TEST_CASE("pr_status defaults to the current branch in the same single call", "[
     REQUIRE_FALSE(r.is_error);
     CHECK(f.gh.calls.size() == 1);
     CHECK(has(r.content, "verdict: green"));
-    CHECK(f.gh.state().green(34) == "feedfacefeedfacefeedfacefeedfacefeedface");
 }
 
-TEST_CASE("pr_status re-runs infra failures once per head sha", "[tools][forge]") {
+TEST_CASE("pr_status: a failed re-run request does not use up the one re-run", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_infra.json"));
+    f.gh.on({"run", "rerun", "777", "--failed"}, {.exit_code = 1, .out = "", .err = "HTTP 502"});
+    f.gh.on({"run", "rerun", "777", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
+    auto r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+    CHECK(has(r.content, "not counted"));
+    r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+    CHECK(has(r.content, "run 777 restarted"));
+    r = f.h.call(forge::pr_status_tool(), {{"pr", 12}});
+    CHECK(has(r.content, "already re-run once"));
+    CHECK(f.gh.count("run rerun 777 --failed") == 2);
+}
+
+TEST_CASE("pr_status re-runs infra failures once per workflow run", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_infra.json"));
     f.gh.on({"run", "rerun", "777", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
@@ -153,7 +177,6 @@ TEST_CASE("pr_status counts unresolved threads past the first 100", "[tools][for
     CHECK(has(r.content, "verdict: threads"));
     CHECK(has(r.content, "unresolved threads: 2"));
     CHECK(f.gh.count("isOutdated") == 2);
-    CHECK_FALSE(f.gh.state().green(12));
 }
 
 TEST_CASE("pr_merge refuses when thread 101+ is unresolved", "[tools][forge]") {
@@ -167,23 +190,75 @@ TEST_CASE("pr_merge refuses when thread 101+ is unresolved", "[tools][forge]") {
     CHECK(f.gh.count("pr merge") == 0);
 }
 
-TEST_CASE("pr_merge refuses a recorded green head once a review thread is unresolved",
-          "[tools][forge]") {
+TEST_CASE("pr_merge re-checks at merge time: a green that regressed is refused", "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"isOutdated"}, thread_page(1, 3, 1, ""));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
-    REQUIRE_FALSE(f.h.call(forge::pr_status_tool(), {{"pr", 12}}).is_error);
-    REQUIRE(f.gh.state().green(12));
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));
+    REQUIRE(has(f.h.call(forge::pr_status_tool(), {{"pr", 12}}).content, "verdict: green"));
     const auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}});
     CHECK(r.is_error);
-    CHECK(has(r.content, "1 unresolved review thread(s)"));
+    CHECK(has(r.content, "verdict: failing"));
     CHECK(f.gh.count("pr merge") == 0);
-    CHECK_FALSE(f.gh.state().green(12));
+}
+
+TEST_CASE("pr_merge re-checks at merge time: a dismissed approval on the same head is refused",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    f.gh.on_json({"api", "graphql", "number=12"},
+                 green_with("reviewDecision", "CHANGES_REQUESTED"));
+    REQUIRE(has(f.h.call(forge::pr_status_tool(), {{"pr", 12}}).content, "verdict: green"));
+    const auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "requested changes"));
+    CHECK(f.gh.count("pr merge") == 0);
+}
+
+TEST_CASE("pr_merge with admin is still refused while a review thread is unresolved",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json(
+        {"api", "graphql", "number=12"},
+        green_with_threads(boost::json::array{boost::json::object{{"isResolved", false}}}, false));
+    const auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}, {"admin", true}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "verdict: threads"));
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(f.gh.count("--admin") == 0);
+}
+
+TEST_CASE("pr_merge refuses a partial status response instead of reading it as green",
+          "[tools][forge]") {
+    ForgeHarness f;
+    auto v = boost::json::parse(green_with("reviewThreads", nullptr));
+    v.as_object()["errors"] = boost::json::array{boost::json::object{
+        {"message", "Something went wrong"}, {"path", boost::json::array{"repository"}}}};
+    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v), 1);
+    const auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "partial data"));
+    CHECK(f.gh.count("pr merge") == 0);
+}
+
+TEST_CASE("pr_merge reports a queued merge as not merged, and an unreadable one as unverified",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on_json({"pr", "view", "12"}, R"({"state":"OPEN","mergeCommit":null,"url":"u"})");
+    f.gh.on({"pr", "view", "12"}, {.exit_code = 1, .out = "", .err = "HTTP 502"});
+    auto r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "queued to merge (state OPEN)"));
+    CHECK(has(r.content, "not merged yet"));
+    CHECK_FALSE(has(r.content, "branch deleted"));
+    r = f.h.call(forge::pr_merge_tool(), {{"pr", 12}});
+    CHECK(has(r.content, "could not be read back"));
+    CHECK_FALSE(has(r.content, "merge sha"));
 }
 
 TEST_CASE("pr_merge merges exactly the green head sha", "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"isOutdated"}, thread_page(1, 2, 0, ""));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
     f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
     f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
@@ -194,14 +269,13 @@ TEST_CASE("pr_merge merges exactly the green head sha", "[tools][forge]") {
                      "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678") == 1);
     CHECK(f.gh.count("--admin") == 0);
     CHECK(has(r.content, "merge sha 0123456789abcdef0123456789abcdef01234567"));
-    // the recorded green sha: no second status call, one re-read of the review threads
-    CHECK(f.gh.count("api graphql") == 2);
-    CHECK(f.gh.count("isOutdated") == 1);
+    CHECK(f.gh.count("api graphql") == 2); // pr_status, then pr_merge's own check right before
+    CHECK(has(r.content, "branch deleted"));
 }
 
 TEST_CASE("pr_merge reports the forge's refusal with the current verdict", "[tools][forge]") {
     ForgeHarness f;
-    f.gh.on_json({"isOutdated"}, thread_page(1, 1, 0, ""));
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));
     f.gh.on({"pr merge"},
@@ -214,7 +288,6 @@ TEST_CASE("pr_merge reports the forge's refusal with the current verdict", "[too
     CHECK(has(r.content, "head branch was modified"));
     CHECK(has(r.content, "verdict: failing"));
     CHECK(f.gh.count("--admin") == 1);
-    CHECK_FALSE(f.gh.state().green(12));
 }
 
 TEST_CASE("pr_threads pages with cursors, dedups by id, hides resolved", "[tools][forge]") {
@@ -264,16 +337,51 @@ TEST_CASE("reply_document batches every reply into one aliased mutation", "[tool
     CHECK(has(
         doc.query,
         "r0: addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $t0, body: $b0})"));
-    CHECK(has(doc.query, "s0: resolveReviewThread(input: {threadId: $t0})"));
     CHECK(has(doc.query, "r1: addPullRequestReviewThreadReply"));
-    CHECK_FALSE(has(doc.query, "s1:"));
-    CHECK_FALSE(has(doc.query, "quoted")); // values only as variables
+    CHECK_FALSE(has(doc.query, "resolveReviewThread")); // resolves go only after a reply posted
+    CHECK_FALSE(has(doc.query, "quoted"));              // values only as variables
     REQUIRE(doc.variables.size() == 4);
     CHECK(doc.variables[3].second == "won't: \"quoted\"");
 }
 
+TEST_CASE("resolve_document resolves only the given replies, aliased by reply index",
+          "[tools][forge]") {
+    const auto doc = forge::resolve_document({{2, "PRRT_3"}});
+    CHECK(doc.query == "mutation($t2: ID!) { s2: resolveReviewThread(input: {threadId: $t2}) { "
+                       "thread { isResolved } } }");
+    REQUIRE(doc.variables.size() == 1);
+    CHECK(doc.variables[0].second == "PRRT_3");
+}
+
+TEST_CASE("pr_reply never resolves a thread whose reply failed", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"addPullRequestReviewThreadReply"},
+                 R"({"data":{"r0":null},"errors":[{"path":["r0"],"message":"locked"}]})",
+                 1);
+    const auto r = f.h.call(
+        forge::pr_reply_tool(),
+        {{"replies",
+          boost::json::array{boost::json::object{{"thread_id", "PRRT_1"}, {"body", "done"}}}}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "PRRT_1: error: locked"));
+    CHECK(f.gh.count("resolveReviewThread") == 0);
+}
+
+TEST_CASE("pr_reply reports a resolve that GitHub did not confirm", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"addPullRequestReviewThreadReply"}, R"({"data":{"r0":{"comment":{"url":"u"}}}})");
+    f.gh.on_json({"resolveReviewThread"}, R"({"data":{"s0":{"thread":{"isResolved":false}}}})");
+    const auto r = f.h.call(
+        forge::pr_reply_tool(),
+        {{"replies",
+          boost::json::array{boost::json::object{{"thread_id", "PRRT_1"}, {"body", "done"}}}}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "PRRT_1: posted; resolve error: not resolved"));
+}
+
 TEST_CASE("pr_reply reports per-reply errors from a partial response", "[tools][forge]") {
     ForgeHarness f;
+    f.gh.on_json({"resolveReviewThread"}, R"({"data":{"s0":{"thread":{"isResolved":true}}}})");
     f.gh.on_json(
         {"api", "graphql", "addPullRequestReviewThreadReply"}, gh_fixture("reply_partial.json"), 1);
     const auto r = f.h.call(
@@ -283,7 +391,8 @@ TEST_CASE("pr_reply reports per-reply errors from a partial response", "[tools][
               boost::json::object{{"thread_id", "PRRT_1"}, {"body", "done"}},
               boost::json::object{{"thread_id", "PRRT_bad"}, {"body", "x"}, {"resolve", false}}}}});
     CHECK(r.is_error);
-    CHECK(f.gh.calls.size() == 1);
+    CHECK(f.gh.calls.size() == 2); // the replies, then the one resolve for the posted reply
+    CHECK(f.gh.count("threadId: $t1") == 0); // the failed reply's thread is not resolved
     CHECK(has(r.content, "1 of 2 replies posted"));
     CHECK(has(r.content, "PRRT_1: posted + resolved"));
     CHECK(has(r.content, "PRRT_bad: error: Could not resolve"));
@@ -291,6 +400,7 @@ TEST_CASE("pr_reply reports per-reply errors from a partial response", "[tools][
 
 TEST_CASE("pr_reply: all posted is a success", "[tools][forge]") {
     ForgeHarness f;
+    f.gh.on_json({"resolveReviewThread"}, R"({"data":{"s0":{"thread":{"isResolved":true}}}})");
     f.gh.on_json({"api", "graphql"}, gh_fixture("reply_ok.json"));
     const auto r = f.h.call(
         forge::pr_reply_tool(),
@@ -331,10 +441,49 @@ TEST_CASE("ci_logs digests every failed job of the PR and saves the full log", "
     REQUIRE_FALSE(r.is_error);
     CHECK(has(r.content, "== test (run 9001, job 102)"));
     CHECK(has(r.content, "FAILED: REQUIRE"));
-    const auto saved = f.h.dir.path() / "tmp" / "lol" / "ci" / "9001-test.log";
+    const auto saved = f.h.dir.path() / "tmp" / "lol" / "ci" / "9001-102-test.log";
     CHECK(has(r.content, "full log: " + saved.string()));
     CHECK(std::filesystem::file_size(saved) > 1000);
     CHECK(f.gh.count("actions/jobs/101/logs") == 0); // only failed jobs
+}
+
+TEST_CASE("ci_logs by run finds a failed job on the second page of jobs", "[tools][forge]") {
+    ForgeHarness f;
+    boost::json::array first;
+    for (int i = 0; i < 100; ++i) {
+        first.push_back(boost::json::object{
+            {"id", 1000 + i}, {"name", std::format("shard {}", i)}, {"conclusion", "success"}});
+    }
+    f.gh.on_json(
+        {"actions/runs/4242/jobs", "&page=1"},
+        boost::json::serialize(boost::json::object{{"total_count", 101}, {"jobs", first}}));
+    f.gh.on_json(
+        {"actions/runs/4242/jobs", "&page=2"},
+        R"({"total_count":101,"jobs":[{"id":2000,"name":"late","conclusion":"failure"}]})");
+    f.gh.on({"actions/jobs/2000/logs"}, {.exit_code = 0, .out = "error: boom\n", .err = {}});
+    const auto r = f.h.call(forge::ci_logs_tool(), {{"run", 4242}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "== late (run 4242, job 2000)"));
+    CHECK(f.gh.count("actions/runs/4242/jobs") == 2);
+}
+
+TEST_CASE("ci_logs keeps the logs of jobs whose names sanitize alike apart", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"actions/runs/4242/jobs"},
+                 R"json({"total_count":2,"jobs":[
+                     {"id":601,"name":"lint (a)","conclusion":"failure"},
+                     {"id":602,"name":"lint [a]","conclusion":"failure"}]})json");
+    f.gh.on({"actions/jobs/601/logs"}, {.exit_code = 0, .out = "first\n", .err = {}});
+    f.gh.on({"actions/jobs/602/logs"}, {.exit_code = 0, .out = "second\n", .err = {}});
+    const auto r = f.h.call(forge::ci_logs_tool(), {{"run", 4242}});
+    REQUIRE_FALSE(r.is_error);
+    const auto dir = f.h.dir.path() / "tmp" / "lol" / "ci";
+    std::size_t logs = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        CHECK(e.path().filename().string().starts_with("4242-60"));
+        ++logs;
+    }
+    CHECK(logs == 2);
 }
 
 TEST_CASE("ci_logs by run filters jobs by name", "[tools][forge]") {

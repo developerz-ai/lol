@@ -61,8 +61,9 @@ std::expected<json::value, std::string> parse_json(std::string_view body, std::s
     boost::system::error_code ec;
     auto v = json::parse(body, ec);
     if (ec) {
+        // Never the body: a provider may echo the request's key in it.
         return std::unexpected(
-            std::format("{}: response is not JSON: {}", who, body.substr(0, 200)));
+            std::format("{}: response is not JSON ({} bytes, {})", who, body.size(), ec.message()));
     }
     return v;
 }
@@ -81,7 +82,10 @@ hits_at(std::string_view body,
     }
     const json::value* cur = &*v;
     for (const auto key : path) {
-        if (!cur->is_object() || !cur->get_object().contains(key)) {
+        if (!cur->is_object()) {
+            return std::unexpected(std::format("{}: unexpected response shape", who));
+        }
+        if (!cur->get_object().contains(key)) {
             return std::vector<SearchHit>{}; // no results section: zero hits, not an error
         }
         cur = &cur->get_object().at(key);
@@ -116,8 +120,13 @@ hits_at(std::string_view body,
     return out;
 }
 
+// Backend and status only: the body can echo the request's credential.
 std::string api_error(std::string_view who, const HttpResponse& r) {
-    return std::format("{}: HTTP {}: {}", who, r.status, r.body.substr(0, 200));
+    return std::format("{}: HTTP {} ({} bytes of body not shown)", who, r.status, r.body.size());
+}
+
+bool success(int status) {
+    return status >= 200 && status < 300;
 }
 
 class DuckDuckGo final : public SearchBackend {
@@ -138,7 +147,7 @@ public:
                 co_return std::unexpected(std::format("duckduckgo: {}", r.error()));
             }
             if (!duckduckgo_rate_limited(r->status, r->body)) {
-                if (r->status >= 400) {
+                if (!success(r->status)) { // a 3xx is not followed here: it has no results
                     co_return std::unexpected(api_error("duckduckgo", *r));
                 }
                 auto hits = parse_duckduckgo(r->body);
@@ -181,7 +190,7 @@ public:
         if (!r) {
             co_return std::unexpected(std::format("{}: {}", name_, r.error()));
         }
-        if (r->status >= 400) {
+        if (!success(r->status)) {
             co_return std::unexpected(api_error(name_, *r));
         }
         auto hits = parse_(r->body);
@@ -321,8 +330,15 @@ std::expected<std::vector<SearchHit>, std::string> parse_duckduckgo(std::string_
                 continue;
             }
             std::string url(n->attr("href"));
+            // Only DuckDuckGo's own redirect (//duckduckgo.com/l/?uddg=…) is unwrapped; a result
+            // whose real URL carries a uddg parameter is shown as it is.
             if (auto ref = boost::urls::parse_uri_reference(url); ref) {
-                if (auto it = ref->params().find("uddg"); it != ref->params().end()) {
+                const std::string_view host(ref->encoded_host().data(), ref->encoded_host().size());
+                const std::string_view path(ref->encoded_path().data(), ref->encoded_path().size());
+                const bool redirect = (host.empty() || host == "duckduckgo.com" ||
+                                       host.ends_with(".duckduckgo.com")) &&
+                                      path.starts_with("/l/");
+                if (auto it = ref->params().find("uddg"); redirect && it != ref->params().end()) {
                     url = std::string((*it).value);
                 }
             }
@@ -406,6 +422,11 @@ make_search_backend(const SearchConfig& c, Http& http) {
         if (!base) {
             return std::unexpected(std::format(
                 R"(searxng needs a URL: [search] searxng = "https://your-searxng/" (got "{}"))",
+                c.url));
+        }
+        if (base->has_query() || base->has_fragment()) {
+            return std::unexpected(std::format(
+                R"(searxng URL must not carry a query or fragment: [search] searxng = "{}")",
                 c.url));
         }
         std::string root(base->buffer());

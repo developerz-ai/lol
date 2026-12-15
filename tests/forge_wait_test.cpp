@@ -59,7 +59,6 @@ TEST_CASE("pr_wait returns a task id and wakes once when the verdict leaves pend
     CHECK(got[0].find("PR #12 is no longer pending") != std::string::npos);
     CHECK(got[0].find("verdict: green") != std::string::npos);
     CHECK(w.gh.count("api graphql") == 3);
-    CHECK(w.gh.state().green(12)); // the wake also records the green head for pr_merge
     // nothing more arrives later
     w.h.io.restart();
     w.h.io.run_for(50ms);

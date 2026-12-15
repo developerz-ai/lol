@@ -64,6 +64,24 @@ TEST_CASE("mcp config: a missing env var marks the server down with the fix", "[
     CHECK(r.servers[0].skip_reason == "missing env GH_TOKEN (fix: export GH_TOKEN=…)");
 }
 
+TEST_CASE("mcp config: an unset ${VAR} as the command keeps the server, down, ahead of a "
+          "global one",
+          "[tools][mcp]") {
+    const lol::test::TempDir dir;
+    const auto project =
+        put(dir, "repo/.mcp.json", R"({"mcpServers": {"db": {"command": "${MCP_COMMAND}"}}})");
+    const auto global =
+        put(dir, "home/.lol/mcp.json", R"({"mcpServers": {"db": {"command": "global-db"}}})");
+    const std::vector<std::filesystem::path> files{project, global};
+    const auto r = load(files, env_of({}));
+    CHECK(r.errors.empty());
+    REQUIRE(r.servers.size() == 1);
+    CHECK(r.servers[0].source == project);
+    CHECK(r.servers[0].skip_reason == "missing env MCP_COMMAND (fix: export MCP_COMMAND=…)");
+    CHECK(parse(R"({"mcpServers": {"x": {"command": ""}}})", "/p/.mcp.json", env_of({}))
+              .errors.size() == 1);
+}
+
 TEST_CASE("mcp config: http servers by type or by url", "[tools][mcp]") {
     const auto r = parse(R"({"mcpServers": {
         "a": {"type": "http", "url": "https://a/mcp", "headers": {"Authorization": "Bearer ${T}"}},
@@ -112,6 +130,18 @@ TEST_CASE("mcp config: the cache hash ignores env values; the fingerprint does n
     auto c = a;
     c.args = {"--other"};
     CHECK(config_hash(a) != config_hash(c));
+}
+
+TEST_CASE("mcp config: an argument and an env key with the same text hash differently",
+          "[tools][mcp]") {
+    ServerConfig arg;
+    arg.name = "s";
+    arg.command = "srv";
+    arg.args = {"MODE"};
+    ServerConfig env = arg;
+    env.args.clear();
+    env.env = {{"MODE", "prod"}};
+    CHECK(config_hash(arg) != config_hash(env));
 }
 
 TEST_CASE("mcp config: ConfigWatch sees create, edit and delete", "[tools][mcp]") {

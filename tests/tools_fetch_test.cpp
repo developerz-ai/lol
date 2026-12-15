@@ -1,12 +1,23 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/fetch.hpp"
+#include "lol/tools/web/limiter.hpp"
 
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <thread>
+#include <vector>
 
 using namespace lol;
 using namespace std::chrono_literals;
@@ -129,6 +140,44 @@ TEST_CASE("the cache serves a repeat fetch, and one URL in flight is one request
     CHECK(f.http.count("https://a.example/") == 1);
 }
 
+TEST_CASE("the semaphore holds its bound on a multi-threaded executor without a strand",
+          "[tools][web][fetch][concurrency]") {
+    boost::asio::io_context io(4);
+    tools::web::Semaphore sem(2);
+    std::atomic<int> in_use{0};
+    std::atomic<int> peak{0};
+    std::atomic<int> done{0};
+    for (int i = 0; i < 200; ++i) {
+        boost::asio::co_spawn(
+            io,
+            [](tools::web::Semaphore& s,
+               std::atomic<int>& use,
+               std::atomic<int>& top,
+               std::atomic<int>& finished) -> boost::asio::awaitable<void> {
+                const auto permit = co_await s.take();
+                const int now = ++use;
+                int seen = top.load();
+                while (now > seen && !top.compare_exchange_weak(seen, now)) {
+                }
+                co_await boost::asio::post(co_await boost::asio::this_coro::executor,
+                                           boost::asio::use_awaitable);
+                --use;
+                ++finished;
+            }(sem, in_use, peak, done),
+            boost::asio::detached);
+    }
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&io] { io.run(); });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    CHECK(done == 200);
+    CHECK(peak <= 2);
+    CHECK(sem.available() == 2);
+}
+
 TEST_CASE("errors are not cached", "[tools][web][fetch]") {
     Fixture f;
     f.http.routes["https://a.example/"].error = "timeout";
@@ -138,6 +187,48 @@ TEST_CASE("errors are not cached", "[tools][web][fetch]") {
     const auto r = f.fetch(urls({"https://a.example/"}));
     CHECK_FALSE(r.is_error);
     CHECK(f.http.count("https://a.example/") == 2);
+}
+
+TEST_CASE("HTTP errors and challenge pages are not cached", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/", test::response(429, "slow down"));
+    f.http.on("https://a.example/", test::response(200, "<p>back</p>"));
+    CHECK(f.fetch(urls({"https://a.example/"})).is_error);
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.find("back") != std::string::npos);
+    CHECK(f.http.count("https://a.example/") == 2);
+}
+
+TEST_CASE("the cache is bounded by the bytes it holds", "[tools][web][fetch]") {
+    test::ToolHarness h;
+    test::ScriptedHttp http;
+    FetchState state(tools::web::FetchLimits{.max_cached_bytes = 2500});
+    for (int i = 0; i < 4; ++i) {
+        const auto u = std::format("https://a.example/{}", i);
+        http.on(u, test::response(200, std::string(1000, 'x')));
+        CHECK(test::run(h.io, state.get(http, u)));
+    }
+    CHECK(state.cached() == 2);
+}
+
+TEST_CASE("two URLs that land on one final URL keep separate files", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/1", test::response(302, "", {{"Location", "/final"}}));
+    f.http.on("https://a.example/2", test::response(302, "", {{"Location", "/final"}}));
+    f.http.on("https://a.example/final",
+              test::response(200, "first body", {{"Content-Type", "text/plain"}}));
+    f.http.on("https://a.example/final",
+              test::response(200, "second body", {{"Content-Type", "text/plain"}}));
+    const auto one = f.fetch(urls({"https://a.example/1"}));
+    const auto two = f.fetch(urls({"https://a.example/2"}));
+    const auto path_of = [](const std::string& text) {
+        const auto at = text.find("saved: ") + 7;
+        return text.substr(at, text.find('\n', at) - at);
+    };
+    REQUIRE(path_of(one.content) != path_of(two.content));
+    CHECK(tools::read_file(path_of(one.content)).value_or("") == "first body");
+    CHECK(tools::read_file(path_of(two.content)).value_or("") == "second body");
 }
 
 TEST_CASE("the cache expires after its TTL", "[tools][web][fetch]") {
@@ -171,11 +262,27 @@ TEST_CASE("at most 2 requests per host and 8 overall are in flight",
     CHECK(f.http.requests.size() == 18);
 }
 
+TEST_CASE("a JSON or text 200 that mentions a captcha is content, not a challenge",
+          "[tools][web][fetch]") {
+    CHECK_FALSE(tools::web::looks_blocked(200, "application/json", R"({"captcha":false})"));
+    CHECK_FALSE(tools::web::looks_blocked(200, "text/plain", "captcha docs"));
+    Fixture f;
+    f.http.on("https://api.example/x",
+              test::response(200, R"({"captcha":false})", {{"Content-Type", "application/json"}}));
+    auto args = urls({"https://api.example/x"});
+    args["raw"] = true;
+    const auto r = f.fetch(args);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.ends_with(R"({"captcha":false})"));
+}
+
 TEST_CASE("challenge pages are reported as blocked", "[tools][web][fetch]") {
-    CHECK(tools::web::looks_blocked(403, test::web_fixture("blocked_cf.html")));
-    CHECK(tools::web::looks_blocked(200, "<p>Please enable JavaScript to view this page.</p>"));
-    CHECK_FALSE(tools::web::looks_blocked(403, "<p>Forbidden</p>"));
-    CHECK_FALSE(tools::web::looks_blocked(200, std::string(4096, 'x') + "enable javascript"));
+    CHECK(tools::web::looks_blocked(403, "text/html", test::web_fixture("blocked_cf.html")));
+    CHECK(tools::web::looks_blocked(
+        200, "text/html", "<p>Please enable JavaScript to view this page.</p>"));
+    CHECK_FALSE(tools::web::looks_blocked(403, "text/html", "<p>Forbidden</p>"));
+    CHECK_FALSE(
+        tools::web::looks_blocked(200, "text/html", std::string(4096, 'x') + "enable javascript"));
     Fixture f;
     f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
     const auto r = f.fetch(urls({"https://cf.example/"}));
@@ -196,6 +303,22 @@ TEST_CASE("JSON is pretty-printed; raw returns the body", "[tools][web][fetch]")
     auto args = urls({"https://a.example/raw"});
     args["raw"] = true;
     CHECK(f.fetch(args).content.ends_with("<p>raw <b>html</b></p>"));
+}
+
+TEST_CASE("raw keeps JSON byte for byte and never extracts a PDF", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://api.example/x",
+              test::response(200, R"({"a":1})", {{"Content-Type", "application/json"}}));
+    f.http.on("https://a.example/doc.pdf",
+              test::response(200, "%PDF-1.7 body", {{"Content-Type", "application/pdf"}}));
+    auto json_args = urls({"https://api.example/x"});
+    json_args["raw"] = true;
+    CHECK(f.fetch(json_args).content.ends_with(R"({"a":1})"));
+    auto pdf_args = urls({"https://a.example/doc.pdf"});
+    pdf_args["raw"] = true;
+    const auto pdf = f.fetch(pdf_args);
+    CHECK(pdf.content.find("[13 bytes, application/pdf] saved: ") != std::string::npos);
+    CHECK(pdf.content.ends_with(".pdf")); // saved as it came, not run through pdftotext
 }
 
 TEST_CASE("the full text is saved and the shown part is capped at 100 KB", "[tools][web][fetch]") {
@@ -222,14 +345,16 @@ TEST_CASE("binary bodies are saved, not shown", "[tools][web][fetch]") {
           std::string::npos);
 }
 
-TEST_CASE("question goes through the summarizer; without one the page is shown",
+TEST_CASE("question goes through the summarizer; without an answer the page stays out",
           "[tools][web][fetch]") {
     Fixture f;
     f.http.on("https://a.example/", test::response(200, "<p>long page</p>"));
     auto args = urls({"https://a.example/"});
     args["question"] = "what is it?";
     const auto plain = f.fetch(args);
-    CHECK(plain.content.find("(no summarizer configured") != std::string::npos);
+    CHECK(plain.content.find("question not answered: no summarizer configured; the page is at ") !=
+          std::string::npos);
+    CHECK(plain.content.find("long page") == std::string::npos);
     test::FakeSummarizer s;
     f.h.services.summarizer = &s;
     const auto r = f.fetch(args);

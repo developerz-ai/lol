@@ -25,7 +25,9 @@ constexpr std::string_view kQuery =
     "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
     "$owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: "
     "$cursor) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line "
-    "originalLine comments(first: 50) { nodes { author { login } body diffHunk } } } } } } }";
+    "originalLine comments(first: 50) { totalCount nodes { author { login } body diffHunk } } } } "
+    "} } "
+    "}";
 
 std::string last_lines(std::string_view text, std::size_t n) {
     std::size_t count = 0;
@@ -118,24 +120,33 @@ int unresolved_count(const std::vector<ReviewThread>& threads) {
 }
 
 std::expected<ThreadPage, std::string> parse_thread_page(const json::value& response) {
+    // Fails closed: an incomplete page must never read as "no open threads" (pr_merge relies on
+    // it).
+    if (const auto* errors = at(response, {"errors"});
+        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
+        return std::unexpected(std::format("GitHub returned partial data ({})",
+                                           str_at(errors->as_array().front(), {"message"})));
+    }
     const auto* rt = at(response, {"data", "repository", "pullRequest", "reviewThreads"});
     if (rt == nullptr || !rt->is_object()) {
         return std::unexpected(std::string("no reviewThreads in the response"));
     }
     ThreadPage page;
-    if (const auto* h = at(*rt, {"pageInfo", "hasNextPage"}); h != nullptr && h->is_bool()) {
-        page.has_next = h->as_bool();
+    const auto* has_next = at(*rt, {"pageInfo", "hasNextPage"});
+    if (has_next == nullptr || !has_next->is_bool()) {
+        return std::unexpected(std::string("reviewThreads has no pageInfo.hasNextPage"));
     }
+    page.has_next = has_next->as_bool();
     page.end_cursor = str_at(*rt, {"pageInfo", "endCursor"});
     const auto* nodes = at(*rt, {"nodes"});
     if (nodes == nullptr || !nodes->is_array()) {
-        return page;
+        return std::unexpected(std::string("reviewThreads has no nodes list"));
     }
     for (const auto& n : nodes->as_array()) {
         ReviewThread t;
         t.id = str_at(n, {"id"});
         if (t.id.empty()) {
-            continue;
+            return std::unexpected(std::string("a review thread without an id"));
         }
         t.path = str_at(n, {"path"});
         for (const auto* key : {"line", "originalLine"}) {
@@ -159,6 +170,12 @@ std::expected<ThreadPage, std::string> parse_thread_page(const json::value& resp
                     ThreadComment{.author = author.empty() ? "ghost" : std::move(author),
                                   .body = str_at(c, {"body"})});
             }
+        }
+        t.comments_total = t.comments.size();
+        if (const auto* total = at(n, {"comments", "totalCount"});
+            total != nullptr && total->is_int64() && total->as_int64() > 0) {
+            t.comments_total =
+                std::max(t.comments_total, static_cast<std::size_t>(total->as_int64()));
         }
         page.threads.push_back(std::move(t));
     }
@@ -196,11 +213,16 @@ std::string render_threads(const std::vector<ReviewThread>& threads, bool all) {
         for (const auto& c : t.comments) {
             out += std::format("  - {}: {}\n", c.author, c.body);
         }
+        if (t.comments_total > t.comments.size()) {
+            out += std::format("  ({} later comment(s) not shown: only the first {} are read)\n",
+                               t.comments_total - t.comments.size(),
+                               t.comments.size());
+        }
     }
     auto head =
         std::format("{} unresolved of {} threads; showing {}", unresolved, threads.size(), shown);
     if (shown > 0 && !all) {
-        head += "; answer them all in one pr_reply call";
+        head += "; answer them with pr_reply, at most 50 replies per call";
     }
     if (!out.empty() && out.back() == '\n') {
         out.pop_back();
@@ -228,7 +250,7 @@ Tool pr_threads_tool() {
         .description =
             "Unresolved review threads of a PR (default: the current branch's; all:true includes "
             "resolved): thread_id, path:line, the diff hunk (≤ 15 lines), every comment, outdated "
-            "flag. Answer them with one pr_reply call.",
+            "flag. Answer them with pr_reply (at most 50 replies per call).",
         .schema = schema(kSchema),
         .run = run_pr_threads,
     };

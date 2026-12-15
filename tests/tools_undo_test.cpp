@@ -25,6 +25,17 @@ TEST_CASE("undo: steps below 1 are refused before touching the store", "[tools][
     CHECK(snaps.calls.empty());
 }
 
+TEST_CASE("undo: steps past INT_MAX are refused before touching the store", "[tools][undo]") {
+    lol::test::ToolHarness h;
+    lol::test::FakeSnapshots snaps;
+    h.services.snapshots = &snaps;
+    const auto r =
+        h.call(lol::tools::undo_tool(), json::object{{"steps", std::int64_t{4294967297}}});
+    CHECK(r.is_error);
+    CHECK(r.content.find("between 1 and") != std::string::npos);
+    CHECK(snaps.calls.empty());
+}
+
 TEST_CASE("undo: a store failure is reported, never swallowed", "[tools][undo]") {
     lol::test::ToolHarness h;
     lol::test::FakeSnapshots snaps;

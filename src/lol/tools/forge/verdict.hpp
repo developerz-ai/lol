@@ -54,6 +54,9 @@ struct PrFacts {
     std::string review_decision;
     bool draft = false;
     std::optional<TimePoint> head_committed;
+    std::optional<TimePoint>
+        head_seen;                  // when lol first saw this head; the stall clocks run from it
+    bool checks_incomplete = false; // more than the 100 check contexts one page holds
     std::vector<Check> checks;
     int unresolved_threads = 0;
 };

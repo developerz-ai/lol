@@ -1,5 +1,6 @@
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/http.hpp"
+#include "lol/tools/mcp/manager.hpp"
 
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
@@ -105,6 +106,191 @@ TEST_CASE("mcp http: a tools/call is never retried after a session expiry", "[to
     REQUIRE_FALSE(r);
     CHECK(r.error().kind == RpcError::Kind::session_expired);
     CHECK(http.requests.size() == 4); // exactly one call request
+}
+
+TEST_CASE("mcp http: after a session expiry the next call opens a new session; none is replayed",
+          "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    FakeHttp http;
+    const json::value ok_result =
+        json::object{{"content", json::array{json::object{{"type", "text"}, {"text", "done"}}}}};
+    http.replies.push_back(FakeHttp::json_result(init_result(), {{"Mcp-Session-Id", "s1"}}));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("a")));
+    http.replies.push_back(FakeHttp::status(404)); // the first call: the session is gone
+    http.replies.push_back(FakeHttp::json_result(init_result(), {{"Mcp-Session-Id", "s2"}}));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("a")));
+    http.replies.push_back(FakeHttp::json_result(ok_result)); // the second call
+    ManagerOptions o;
+    o.connect_deadline = std::chrono::seconds(5);
+    o.call_timeout = std::chrono::seconds(5);
+    Manager m(h.io.get_executor(), o, nullptr, &http);
+    m.start({http_config()});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    lol::tools::Registry reg;
+    m.sync(reg);
+    const auto* tool = reg.find("mcp__remote__a");
+    REQUIRE(tool != nullptr);
+
+    const auto first = h.call(*tool, json::object{});
+    CHECK(first.is_error);
+    CHECK(first.content.find("session expired") != std::string::npos);
+    const auto second = h.call(*tool, json::object{});
+    INFO(second.content);
+    CHECK_FALSE(second.is_error);
+    CHECK(second.content == "done");
+    std::size_t calls = 0;
+    for (const auto& r : http.requests) {
+        calls += r.body.find("tools/call") != std::string::npos ? 1UZ : 0UZ;
+    }
+    CHECK(calls == 2); // one per explicit call: the expired one is not replayed
+    CHECK(lol::test::header_value(http.requests.back().headers, "Mcp-Session-Id") == "s2");
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp http: a malformed tools/list page fails the handshake, never a partial catalog",
+          "[tools][mcp]") {
+    boost::asio::io_context io;
+    for (const auto* page : {R"({"nextCursor": null})", R"({"tools": [], "nextCursor": 7})"}) {
+        FakeHttp http;
+        http.replies.push_back(FakeHttp::json_result(init_result()));
+        http.replies.push_back(FakeHttp::status(202));
+        http.replies.push_back(FakeHttp::json_result(json::parse(page)));
+        Client client(start_http(http, http_config()));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        INFO(page);
+        REQUIRE_FALSE(hs);
+        CHECK(describe(hs.error()).find("tools/list") != std::string::npos);
+    }
+}
+
+TEST_CASE("mcp http: an unsupported protocol version ends the handshake; a supported one is sent",
+          "[tools][mcp]") {
+    boost::asio::io_context io;
+    {
+        FakeHttp http;
+        http.replies.push_back(FakeHttp::json_result(json::parse(
+            R"({"protocolVersion":"1999-01-01","capabilities":{},"serverInfo":{"name":"r"}})")));
+        Client client(start_http(http, http_config()));
+        const auto hs =
+            lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+        REQUIRE_FALSE(hs);
+        CHECK(describe(hs.error()).find("1999-01-01") != std::string::npos);
+        CHECK(http.requests.size() == 1); // no notifications/initialized after a refusal
+    }
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::json_result(json::parse(
+        R"({"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"r"}})")));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("a")));
+    Client client(start_http(http, http_config()));
+    REQUIRE(lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5))));
+    CHECK(lol::test::header_value(http.requests[0].headers, "MCP-Protocol-Version") ==
+          "2025-06-18");
+    CHECK(lol::test::header_value(http.requests[1].headers, "MCP-Protocol-Version") ==
+          "2025-03-26");
+    CHECK(lol::test::header_value(http.requests[2].headers, "MCP-Protocol-Version") ==
+          "2025-03-26");
+}
+
+TEST_CASE("mcp http: diagnostics name the endpoint without query, userinfo or fragment",
+          "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::status(500, "boom"));
+    auto c = http_config();
+    c.url = "https://user:pw@example.com/mcp?token=s3cr3t#frag";
+    Client client(start_http(http, c));
+    const auto hs = lol::test::run(io, client.handshake(Clock::now() + std::chrono::seconds(5)));
+    REQUIRE_FALSE(hs);
+    const auto said = describe(hs.error()) + client.transport().diagnostics();
+    CHECK(said.find("https://example.com/mcp") != std::string::npos);
+    CHECK(said.find("s3cr3t") == std::string::npos);
+    CHECK(said.find("pw@") == std::string::npos);
+    CHECK(said.find("frag") == std::string::npos);
+}
+
+TEST_CASE("mcp http: a notification past its deadline is not sent", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    auto t = start_http(http, http_config());
+    const auto r = lol::test::run(
+        io,
+        t->notify("notifications/initialized", nullptr, Clock::now() - std::chrono::seconds(1)));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().kind == RpcError::Kind::timeout);
+    CHECK(http.requests.empty());
+}
+
+TEST_CASE("mcp manager: calls after shutdown fail at once; a reconfigured server's old entry "
+          "is refused",
+          "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    FakeHttp http;
+    for (int i = 0; i < 2; ++i) {
+        http.replies.push_back(FakeHttp::json_result(init_result()));
+        http.replies.push_back(FakeHttp::status(202));
+        http.replies.push_back(FakeHttp::json_result(tools_page("a")));
+    }
+    ManagerOptions o;
+    o.connect_deadline = std::chrono::seconds(5);
+    Manager m(h.io.get_executor(), o, nullptr, &http);
+    m.start({http_config()});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    lol::tools::Registry reg;
+    m.sync(reg);
+    const auto* old_entry = reg.find("mcp__remote__a");
+    REQUIRE(old_entry != nullptr);
+    const auto old_tool = *old_entry; // kept across the next sync, as a model's stale call would
+
+    auto moved = http_config();
+    moved.url = "https://other.example.test/mcp";
+    m.reconcile({moved});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    const auto before = http.requests.size();
+    const auto stale = h.call(old_tool, json::object{});
+    CHECK(stale.is_error);
+    CHECK(stale.content.find("reconfigured") != std::string::npos);
+    CHECK(http.requests.size() == before); // nothing was sent to the replacement
+
+    lol::test::run(h.io, m.shutdown());
+    m.sync(reg);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto after = h.call(old_tool, json::object{});
+    CHECK(after.is_error);
+    CHECK(after.content.find("shut down") != std::string::npos);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+}
+
+TEST_CASE("mcp manager: an image over the result cap is omitted and said so", "[tools][mcp]") {
+    lol::test::ToolHarness h;
+    FakeHttp http;
+    http.replies.push_back(FakeHttp::json_result(init_result()));
+    http.replies.push_back(FakeHttp::status(202));
+    http.replies.push_back(FakeHttp::json_result(tools_page("shot")));
+    const std::string big(4096, 'A');
+    http.replies.push_back(FakeHttp::json_result(json::object{
+        {"content",
+         json::array{json::object{{"type", "text"}, {"text", "a picture"}},
+                     json::object{{"type", "image"}, {"data", big}, {"mimeType", "image/png"}}}}}));
+    ManagerOptions o;
+    o.connect_deadline = std::chrono::seconds(5);
+    o.call_timeout = std::chrono::seconds(5);
+    o.result_cap = 1024;
+    Manager m(h.io.get_executor(), o, nullptr, &http);
+    m.start({http_config()});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    lol::tools::Registry reg;
+    m.sync(reg);
+    const auto* tool = reg.find("mcp__remote__shot");
+    REQUIRE(tool != nullptr);
+    const auto r = h.call(*tool, json::object{});
+    CHECK_FALSE(r.image);
+    CHECK(r.content.find("a picture") != std::string::npos);
+    CHECK(r.content.find("[image omitted: image/png (4096 bytes base64)") != std::string::npos);
+    lol::test::run(h.io, m.shutdown());
 }
 
 TEST_CASE("mcp http: close sends DELETE for the session", "[tools][mcp]") {

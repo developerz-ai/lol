@@ -1,12 +1,14 @@
 #include "lol/tools/fs.hpp"
 
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <random>
@@ -33,6 +35,120 @@ write_all(int fd, std::string_view content, const std::filesystem::path& p) {
             return std::unexpected(sys_error(p, "write"));
         }
         content.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return {};
+}
+
+std::expected<void, std::string>
+pwrite_all(int fd, std::string_view content, const std::filesystem::path& p) {
+    off_t at = 0;
+    while (!content.empty()) {
+        const auto n = ::pwrite(fd, content.data(), content.size(), at);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(sys_error(p, "write"));
+        }
+        content.remove_prefix(static_cast<std::size_t>(n));
+        at += n;
+    }
+    return {};
+}
+
+// Whole file from an open fd with bounded read(2) calls: a file truncated while it is read ends
+// the copy early instead of faulting (an mmap of it would SIGBUS).
+std::expected<std::string, std::string> read_fd(int fd, const std::filesystem::path& p) {
+    std::string out;
+    std::array<char, 64UZ * 1024> buf{};
+    for (;;) {
+        const auto n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(sys_error(p, "read"));
+        }
+        if (n == 0) {
+            return out;
+        }
+        out.append(buf.data(), static_cast<std::size_t>(n));
+    }
+}
+
+// The file a symlink chain finally names, even when it does not exist yet (a dangling link is
+// written through to its target, never replaced). Relative targets resolve against the link's
+// directory; a loop is an error.
+std::expected<std::filesystem::path, std::string> follow_links(const std::filesystem::path& p) {
+    constexpr int kMaxHops = 40; // the kernel's own ELOOP limit
+    std::filesystem::path at = p;
+    for (int hop = 0; hop < kMaxHops; ++hop) {
+        std::error_code ec;
+        if (!std::filesystem::is_symlink(at, ec)) {
+            return at.lexically_normal();
+        }
+        auto next = std::filesystem::read_symlink(at, ec);
+        if (ec) {
+            return std::unexpected(
+                std::format("{}: cannot resolve symlink: {}", p.string(), ec.message()));
+        }
+        at = next.is_absolute() ? next : at.parent_path() / next;
+    }
+    return std::unexpected(std::format("{}: too many levels of symbolic links", p.string()));
+}
+
+// Rewrites a hard-linked inode in place (renaming would detach this name from the other links)
+// without ever losing the old bytes: the space is reserved before the first byte changes, and a
+// failed write puts the original back.
+std::expected<void, std::string> rewrite_in_place(const std::filesystem::path& target,
+                                                  std::string_view content) {
+    const UniqueFd fd(::open(target.c_str(), O_RDWR | O_CLOEXEC));
+    if (!fd) {
+        return std::unexpected(sys_error(target, "open"));
+    }
+    auto original = read_fd(fd.get(), target);
+    if (!original) {
+        return std::unexpected(original.error());
+    }
+    if (!content.empty()) {
+        if (const int rc = ::posix_fallocate(fd.get(), 0, static_cast<off_t>(content.size()));
+            rc != 0) {
+            return std::unexpected(std::format("{}: reserving {} bytes failed: {}; the file is "
+                                               "unchanged",
+                                               target.string(),
+                                               content.size(),
+                                               std::generic_category().message(rc)));
+        }
+    }
+    auto written = pwrite_all(fd.get(), content, target);
+    if (written && ::ftruncate(fd.get(), static_cast<off_t>(content.size())) != 0) {
+        written = std::unexpected(sys_error(target, "truncate"));
+    }
+    if (!written) {
+        const bool restored = pwrite_all(fd.get(), *original, target) &&
+                              ::ftruncate(fd.get(), static_cast<off_t>(original->size())) == 0 &&
+                              ::fsync(fd.get()) == 0;
+        return std::unexpected(std::format("{}; {}",
+                                           written.error(),
+                                           restored ? "the original content was put back"
+                                                    : "restoring the original content also "
+                                                      "failed: the file may be damaged"));
+    }
+    if (::fsync(fd.get()) != 0) {
+        return std::unexpected(sys_error(target, "fsync"));
+    }
+    return {};
+}
+
+// Makes a rename durable: the new directory entry survives a crash only once the directory
+// itself is synced.
+std::expected<void, std::string> sync_dir(const std::filesystem::path& dir) {
+    const UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!fd) {
+        return std::unexpected(sys_error(dir, "open"));
+    }
+    if (::fsync(fd.get()) != 0) {
+        return std::unexpected(sys_error(dir, "fsync"));
     }
     return {};
 }
@@ -70,53 +186,20 @@ void UniqueFd::reset() noexcept {
     }
 }
 
-std::expected<MappedFile, std::string> MappedFile::open(const std::filesystem::path& p) {
-    const UniqueFd fd(::open(p.c_str(), O_RDONLY | O_CLOEXEC));
-    if (!fd) {
-        return std::unexpected(sys_error(p, "open"));
+std::string safe_stem(std::string_view id) {
+    constexpr std::size_t kMaxStem = 64;
+    const bool plain = !id.empty() && id.size() <= kMaxStem && std::ranges::all_of(id, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-';
+    });
+    if (plain) {
+        return std::string(id);
     }
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0) {
-        return std::unexpected(sys_error(p, "stat"));
+    // FNV-1a: stable across runs, so the same id always names the same file
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const char c : id) {
+        h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
     }
-    MappedFile m;
-    m.size_ = static_cast<std::size_t>(st.st_size);
-    if (m.size_ == 0) {
-        return m;
-    }
-    void* data = ::mmap(nullptr, m.size_, PROT_READ, MAP_PRIVATE, fd.get(), 0);
-    if (data == MAP_FAILED) {
-        return std::unexpected(sys_error(p, "mmap"));
-    }
-    m.data_ = data;
-    (void)::madvise(m.data_, m.size_, MADV_SEQUENTIAL); // a hint; failure changes nothing
-    return m;
-}
-
-MappedFile::MappedFile(MappedFile&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)) {
-}
-
-MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
-    if (this != &other) {
-        if (data_ != nullptr) {
-            (void)::munmap(data_, size_);
-        }
-        data_ = std::exchange(other.data_, nullptr);
-        size_ = std::exchange(other.size_, 0);
-    }
-    return *this;
-}
-
-MappedFile::~MappedFile() {
-    if (data_ != nullptr) {
-        (void)::munmap(data_, size_); // only fails for an invalid range, which we never pass
-    }
-}
-
-std::string_view MappedFile::view() const noexcept {
-    return data_ == nullptr ? std::string_view{}
-                            : std::string_view(static_cast<const char*>(data_), size_);
+    return std::format("id-{:016x}", h);
 }
 
 bool looks_binary(std::string_view bytes) noexcept {
@@ -124,42 +207,27 @@ bool looks_binary(std::string_view bytes) noexcept {
 }
 
 std::expected<std::string, std::string> read_file(const std::filesystem::path& p) {
-    auto m = MappedFile::open(p);
-    if (!m) {
-        return std::unexpected(m.error());
+    const UniqueFd fd(::open(p.c_str(), O_RDONLY | O_CLOEXEC));
+    if (!fd) {
+        return std::unexpected(sys_error(p, "open"));
     }
-    return std::string(m->view());
+    return read_fd(fd.get(), p);
 }
 
 std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
                                               std::string_view content) {
-    std::filesystem::path target = p;
-    std::error_code ec;
-    if (std::filesystem::is_symlink(p, ec)) {
-        target = std::filesystem::weakly_canonical(p, ec);
-        if (ec) {
-            return std::unexpected(
-                std::format("{}: cannot resolve symlink: {}", p.string(), ec.message()));
-        }
+    const auto followed = follow_links(p);
+    if (!followed) {
+        return std::unexpected(followed.error());
     }
+    const auto& target = *followed;
     struct stat st{};
     const bool exists = ::stat(target.c_str(), &st) == 0;
     if (!exists && errno != ENOENT) {
         return std::unexpected(sys_error(target, "stat"));
     }
     if (exists && st.st_nlink > 1) {
-        // Renaming would detach this name from the other links; rewrite the shared inode instead.
-        const UniqueFd fd(::open(target.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC));
-        if (!fd) {
-            return std::unexpected(sys_error(target, "open"));
-        }
-        if (auto w = write_all(fd.get(), content, target); !w) {
-            return w;
-        }
-        if (::fsync(fd.get()) != 0) {
-            return std::unexpected(sys_error(target, "fsync"));
-        }
-        return {};
+        return rewrite_in_place(target, content);
     }
     const auto tmp = target.parent_path() / temp_name(target);
     const mode_t mode = exists ? (st.st_mode & 07777) : 0666;
@@ -202,6 +270,10 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
         return std::unexpected(sys_error(target, "rename"));
     }
     guard.armed = false;
+    if (auto synced = sync_dir(target.parent_path()); !synced) {
+        return std::unexpected(std::format(
+            "{} was written, but making it durable failed: {}", target.string(), synced.error()));
+    }
     return {};
 }
 
@@ -211,7 +283,16 @@ std::filesystem::path real_key(const std::filesystem::path& path) {
     return std::filesystem::weakly_canonical(abs, ec).lexically_normal();
 }
 
-PathLocks::Guard::Guard(PathLocks& owner, std::filesystem::path key, std::shared_ptr<std::mutex> m)
+std::string lock_key(const std::filesystem::path& path) {
+    // An existing file is its inode: two hard links to it are one lock.
+    struct stat st{};
+    if (::stat(path.c_str(), &st) == 0) {
+        return std::format("inode {}:{}", st.st_dev, st.st_ino);
+    }
+    return "path " + real_key(path).string();
+}
+
+PathLocks::Guard::Guard(PathLocks& owner, std::string key, std::shared_ptr<std::mutex> m)
     : owner_(owner), key_(std::move(key)), mutex_(std::move(m)), lock_(*mutex_) {
 }
 
@@ -222,7 +303,7 @@ PathLocks::Guard::~Guard() {
 }
 
 std::unique_ptr<PathLocks::Guard> PathLocks::lock(const std::filesystem::path& path) {
-    auto key = real_key(path);
+    auto key = lock_key(path);
     std::shared_ptr<std::mutex> m;
     {
         const std::scoped_lock lock(mutex_);
@@ -236,7 +317,7 @@ std::unique_ptr<PathLocks::Guard> PathLocks::lock(const std::filesystem::path& p
     return std::make_unique<Guard>(*this, std::move(key), std::move(m));
 }
 
-void PathLocks::release(const std::filesystem::path& key) {
+void PathLocks::release(const std::string& key) {
     const std::scoped_lock lock(mutex_);
     if (const auto it = locks_.find(key); it != locks_.end() && it->second.expired()) {
         locks_.erase(it);

@@ -2,13 +2,11 @@
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/error.hpp>
-#include <boost/asio/post.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
-#include <chrono>
 
 namespace lol::tools::web {
 
@@ -23,30 +21,24 @@ asio::awaitable<void> Semaphore::acquire() {
             --free_;
             co_return;
         }
-        waiter->timer = std::make_shared<asio::steady_timer>(ex);
+        waiter->wake = std::make_shared<Wake>(ex, 1);
         waiters_.push_back(waiter);
     }
-    for (;;) {
-        waiter->timer->expires_after(std::chrono::milliseconds(50));
-        (void)co_await waiter->timer->async_wait(asio::as_tuple(asio::use_awaitable));
-        const auto cs = co_await asio::this_coro::cancellation_state;
-        bool granted = false;
-        {
-            const std::scoped_lock lock(mutex_);
-            granted = waiter->granted;
-            if (!granted && cs.cancelled() != asio::cancellation_type::none) {
-                std::erase(waiters_, waiter);
-            }
+    // Completes when release() sends the wake, or with an error when this coroutine is cancelled.
+    const auto [ec] = co_await waiter->wake->async_receive(asio::as_tuple(asio::use_awaitable));
+    bool granted = false;
+    {
+        const std::scoped_lock lock(mutex_);
+        granted = waiter->granted;
+        if (!granted) {
+            std::erase(waiters_, waiter);
         }
-        if (cs.cancelled() != asio::cancellation_type::none) {
-            if (granted) {
-                release(); // handed a slot while being cancelled: give it back
-            }
-            throw boost::system::system_error(asio::error::operation_aborted);
-        }
+    }
+    if (ec || !granted) {
         if (granted) {
-            co_return;
+            release(); // handed a slot while being cancelled: give it back
         }
+        throw boost::system::system_error(ec ? ec : asio::error::operation_aborted);
     }
 }
 
@@ -62,8 +54,8 @@ void Semaphore::release() {
         waiters_.pop_front();
         next->granted = true;
     }
-    // Wake it on its own executor; the 50 ms re-arm covers a wake that lands before the wait.
-    asio::post(next->timer->get_executor(), [timer = next->timer] { timer->cancel(); });
+    // One wake per waiter into a one-slot buffer: it always fits, from any thread.
+    (void)next->wake->try_send(boost::system::error_code{});
 }
 
 std::size_t Semaphore::available() const {

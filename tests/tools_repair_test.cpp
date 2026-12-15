@@ -110,6 +110,93 @@ TEST_CASE("args are coerced to the schema", "[tools][repair]") {
           R"({"queries":["just one"]})");
 }
 
+TEST_CASE("an integer no int64 holds is an argument error, never a conversion", "[tools][repair]") {
+    const auto r = registry();
+    for (const auto* args : {R"({"path":"a","offset":1e30})",
+                             R"({"path":"a","offset":-1e20})",
+                             R"({"path":"a","offset":18446744073709551615})"}) {
+        INFO(args);
+        auto rep = repair(r, "read", json::parse(args));
+        REQUIRE_FALSE(rep);
+        CHECK(rep.error().find("offset is out of range") != std::string::npos);
+    }
+    CHECK_FALSE(repair(r, "read", json::parse(R"({"path":"a","offset":2.5})")));
+}
+
+TEST_CASE("undeclared fields: refused, unless the schema opens them with additionalProperties",
+          "[tools][repair]") {
+    Registry r;
+    REQUIRE(r.add(echo("strict", R"({"type":"object","properties":{}})")));
+    REQUIRE(
+        r.add(echo("open", R"({"type":"object","properties":{},"additionalProperties":true})")));
+    REQUIRE(r.add(echo("typed", R"({"type":"object","properties":{},
+        "additionalProperties":{"type":"integer"}})")));
+    REQUIRE(r.add(echo("flags", R"({"type":"object","properties":{"value":true,"never":false}})")));
+    auto strict = repair(r, "strict", json::parse(R"({"q":"x"})"));
+    REQUIRE_FALSE(strict);
+    CHECK(strict.error().find("unknown field q") != std::string::npos);
+    CHECK(repair(r, "open", json::parse(R"({"q":"x","n":1})")));
+    CHECK(repair(r, "typed", json::parse(R"({"n":1})")));
+    CHECK_FALSE(repair(r, "typed", json::parse(R"({"n":"x"})")));
+    CHECK(repair(r, "flags", json::parse(R"({"value":{"any":"thing"}})")));
+    auto never = repair(r, "flags", json::parse(R"({"never":1})"));
+    REQUIRE_FALSE(never);
+    CHECK(never.error().find("never is not allowed") != std::string::npos);
+}
+
+TEST_CASE("a step's budget bounds a result whose spill fails, note included", "[tools][repair]") {
+    lol::test::ToolHarness h;
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "big",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{}})"),
+                       .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(std::string(40UZ * 1024, 'x'));
+                       }}));
+    put(h.dir, "tmp/lol/out", "a file where the spill dir should be");
+    LocalExecutor exec(r);
+    StepBudget step;
+    auto ctx = h.ctx();
+    ctx.step = &step;
+    const auto first = lol::test::run(h.io, exec.call("big", json::object{}, ctx));
+    const auto second = lol::test::run(h.io, exec.call("big", json::object{}, ctx));
+    CHECK(first.content.size() == 40UZ * 1024);
+    CHECK(second.content.find("saving it failed") != std::string::npos);
+    CHECK(first.content.size() + second.content.size() <= kStepCapBytes);
+}
+
+TEST_CASE("a result over the cap with the step budget spent is spilled once, whole",
+          "[tools][repair]") {
+    lol::test::ToolHarness h;
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "huge",
+                       .description = "",
+                       .schema = schema(R"({"type":"object","properties":{}})"),
+                       .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok(std::string(70UZ * 1024, 'y'));
+                       }}));
+    LocalExecutor exec(r);
+    StepBudget step(0);
+    auto ctx = h.ctx();
+    ctx.step = &step;
+    const auto res = lol::test::run(h.io, exec.call("huge", json::object{}, ctx));
+    REQUIRE(res.content.starts_with("output saved: "));
+    const auto path = res.content.substr(14, res.content.find(' ', 14) - 14);
+    CHECK(slurp(h.dir, std::filesystem::path(path).lexically_relative(h.dir.path()).string()) ==
+          std::string(70UZ * 1024, 'y'));
+}
+
+TEST_CASE("a call id with path parts never leaves the spill directory", "[tools][repair]") {
+    lol::test::TempDir dir;
+    auto p = spill_text(dir / "out", "../../escape", "text");
+    REQUIRE(p);
+    CHECK(p->parent_path() == dir / "out");
+    CHECK(p->filename().string().starts_with("id-"));
+    CHECK(safe_stem("call_01-ab") == "call_01-ab");
+    CHECK(safe_stem("../x") == safe_stem("../x")); // stable
+    CHECK(safe_stem("") != "");
+}
+
 TEST_CASE("stringified JSON arguments are parsed", "[tools][repair]") {
     const auto r = registry();
     auto rep = repair(r, "bash", json::value(R"({"command":"ls","silence_ms":"500"})"));

@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <print>
@@ -28,11 +29,13 @@ namespace json = boost::json;
 
 std::filesystem::path Ctx::resolve(std::string_view path) const {
     std::filesystem::path p(path);
-    if (!path.empty() && path.front() == '~') {
+    // Only `~` and `~/…`: `~notes` is a relative file name (and `~user` is not expanded).
+    if (path == "~" || path.starts_with("~/")) {
         // lol never calls setenv once its threads run, so this read cannot race a write.
         // NOLINTNEXTLINE(concurrency-mt-unsafe)
         if (const char* home = std::getenv("HOME"); home != nullptr) {
-            p = std::filesystem::path(home) / std::string(path.substr(path.size() > 1 ? 2 : 1));
+            p = path == "~" ? std::filesystem::path(home)
+                            : std::filesystem::path(home) / std::string(path.substr(2));
         }
     }
     if (p.is_relative()) {
@@ -181,6 +184,15 @@ std::optional<json::value> parse_json(std::string_view text) {
 
 json::value coerce(json::value v, const json::object& schema);
 
+// [INT64_MIN, 2^63): the doubles that convert to int64 without undefined behaviour.
+constexpr double kInt64Min = -9223372036854775808.0;
+constexpr double kInt64End = 9223372036854775808.0;
+
+// A whole number (1e30, inf) that no int64 holds.
+bool whole_out_of_range(double d) {
+    return d == std::trunc(d) && !(d >= kInt64Min && d < kInt64End);
+}
+
 json::object coerce_object(json::object obj, const json::object& schema) {
     const auto* props = schema.if_contains("properties");
     if (props == nullptr || !props->is_object()) {
@@ -237,13 +249,11 @@ json::value coerce(json::value v, const json::object& schema) {
         }
     }
     if (type == "integer" && v.is_double()) {
+        // 20.0 → 20; anything outside int64 or fractional stays a double and fails validation
         const double d = v.get_double();
-        if (d == static_cast<double>(static_cast<std::int64_t>(d))) {
+        if (d >= kInt64Min && d < kInt64End && d == std::trunc(d)) {
             return static_cast<std::int64_t>(d);
         }
-    }
-    if (type == "integer" && v.is_uint64()) {
-        return static_cast<std::int64_t>(v.get_uint64());
     }
     if (type == "array" && !v.is_array() && !v.is_null()) {
         // A lone item where a list is expected: ["x"], not an error.
@@ -275,7 +285,7 @@ bool matches(const json::value& v, std::string_view type) {
         return v.is_string();
     }
     if (type == "integer") {
-        return v.is_int64() || v.is_uint64();
+        return v.is_int64(); // a uint64 is past INT64_MAX: no tool takes it
     }
     if (type == "number") {
         return v.is_number();
@@ -293,8 +303,15 @@ bool matches(const json::value& v, std::string_view type) {
 }
 
 std::expected<void, std::string>
+check(const json::value& v, const json::value& schema_value, const std::string& where);
+
+std::expected<void, std::string>
 check(const json::value& v, const json::object& schema, const std::string& where) {
     const auto type = type_of(schema);
+    if (type == "integer" &&
+        (v.is_uint64() || (v.is_double() && whole_out_of_range(v.get_double())))) {
+        return std::unexpected(std::format("{} is out of range (a 64-bit signed integer)", where));
+    }
     if (!type.empty() && !matches(v, type)) {
         return std::unexpected(std::format("{} must be {}", where, type));
     }
@@ -315,11 +332,10 @@ check(const json::value& v, const json::object& schema, const std::string& where
             return std::unexpected(
                 std::format("{} takes at most {} items", where, m->to_number<std::int64_t>()));
         }
-        if (const auto* items = schema.if_contains("items");
-            items != nullptr && items->is_object()) {
+        if (const auto* items = schema.if_contains("items"); items != nullptr) {
             std::size_t i = 0;
             for (const auto& e : v.get_array()) {
-                if (auto r = check(e, items->get_object(), std::format("{}[{}]", where, i++)); !r) {
+                if (auto r = check(e, *items, std::format("{}[{}]", where, i++)); !r) {
                     return r;
                 }
             }
@@ -330,18 +346,28 @@ check(const json::value& v, const json::object& schema, const std::string& where
         const auto* props = schema.if_contains("properties");
         if (const auto* req = schema.if_contains("required"); req != nullptr && req->is_array()) {
             for (const auto& r : req->get_array()) {
-                if (!obj.contains(r.get_string())) {
+                if (r.is_string() && !obj.contains(r.get_string())) {
                     return std::unexpected(std::format("{}missing required field {}",
                                                        where.empty() ? "" : where + ": ",
                                                        std::string_view(r.get_string())));
                 }
             }
         }
+        // Undeclared fields: refused (a typo the model can fix) unless the schema opens them up
+        // with additionalProperties, as MCP servers do.
+        const auto* extra = schema.if_contains("additionalProperties");
+        const bool open = extra != nullptr && !(extra->is_bool() && !extra->get_bool());
         if (props != nullptr && props->is_object()) {
             for (const auto& [k, sub] : obj) {
                 const auto* ps = props->get_object().if_contains(k);
                 const auto field = where.empty() ? std::string(k)
                                                  : std::format("{}.{}", where, std::string_view(k));
+                if (ps == nullptr && open) {
+                    if (auto r = check(sub, *extra, field); !r) {
+                        return r;
+                    }
+                    continue;
+                }
                 if (ps == nullptr) {
                     std::string known;
                     for (const auto& [pk, unused] : props->get_object()) {
@@ -351,11 +377,23 @@ check(const json::value& v, const json::object& schema, const std::string& where
                     return std::unexpected(
                         std::format("unknown field {}; fields: {}", field, known));
                 }
-                if (auto r = check(sub, ps->get_object(), field); !r) {
+                if (auto r = check(sub, *ps, field); !r) {
                     return r;
                 }
             }
         }
+    }
+    return {};
+}
+
+// A subschema may be an object or a boolean (true: anything, false: nothing).
+std::expected<void, std::string>
+check(const json::value& v, const json::value& schema_value, const std::string& where) {
+    if (schema_value.is_object()) {
+        return check(v, schema_value.get_object(), where);
+    }
+    if (schema_value.is_bool() && !schema_value.get_bool()) {
+        return std::unexpected(std::format("{} is not allowed", where));
     }
     return {};
 }

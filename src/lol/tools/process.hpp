@@ -28,7 +28,8 @@ namespace lol::tools {
 // Tells the app about every process group lol starts, so a restart after lol itself was SIGKILLed
 // can take down what it left (pdeathsig only reaches the leader). Both must not throw.
 struct SpawnHooks {
-    // Right after the spawn: the group id (the leader's pid) and the command line; returns a token.
+    // Right after the spawn: the group id (the leader's pid) and the executable's name (never the
+    // arguments: they may carry a credential); returns a token.
     std::function<std::uint64_t(pid_t pgid, std::string_view cmd)> on_spawn{};
     // Once, with that token, when the leader is reaped and no process of the group is left.
     std::function<void(std::uint64_t token)> on_exit{};
@@ -101,7 +102,9 @@ public:
 private:
     Child(const boost::asio::any_io_executor& executor, pid_t pid);
     bool try_reap() noexcept;
-    // True when no process of the group is alive; then reports the exit once (hooks.on_exit).
+    // True when no live process of the group is left; then reports the exit once (hooks.on_exit).
+    // Latched once the leader is reaped too: the numeric id may be reused by an unrelated group
+    // afterwards, so it is never probed or signalled again.
     bool group_gone() noexcept;
     void record_status(int status) noexcept;
 
@@ -117,6 +120,7 @@ private:
     std::chrono::milliseconds grace_{2000};
     std::function<void(std::uint64_t)> on_exit_;
     std::optional<std::uint64_t> token_;
+    bool group_done_ = false;
 };
 
 struct CommandOutput {

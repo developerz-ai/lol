@@ -46,12 +46,15 @@ std::string lower(std::string_view s) {
     return out;
 }
 
+// GitHub's own refusal ("The job was not started because your account is locked due to a billing
+// issue", "… recent account payments have failed or your spending limit needs to be increased"),
+// never a word in a lint message such as "payment.cpp: unused variable".
 bool names_billing(std::string_view text) {
     static constexpr std::array<std::string_view, 4> kMarkers{
         "billing", "spending limit", "account is locked", "payment"};
     const auto l = lower(text);
-    return std::ranges::any_of(kMarkers,
-                               [&l](std::string_view m) { return l.find(m) != std::string::npos; });
+    return l.contains("job was not started because") &&
+           std::ranges::any_of(kMarkers, [&l](std::string_view m) { return l.contains(m); });
 }
 
 std::string join_names(const std::vector<const Check*>& checks, std::size_t max = 8) {
@@ -221,10 +224,13 @@ Decision decide(const PrFacts& f, TimePoint now) {
         return {.verdict = Verdict::failing,
                 .reason = std::format("{} failed: {}", failed.size(), join_names(failed))};
     }
+    // The stall clocks start when lol first saw this head, not when it was committed: an old
+    // commit pushed (or a PR opened on it) just now has had no time to register checks.
+    const auto head_since = f.head_seen ? f.head_seen : f.head_committed;
     if (!running.empty()) {
         std::optional<TimePoint> earliest;
         for (const auto* c : running) {
-            const auto since = c->started ? c->started : f.head_committed;
+            const auto since = c->started ? c->started : head_since;
             if (since && (!earliest || *since < *earliest)) {
                 earliest = since;
             }
@@ -237,7 +243,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
                 .reason = std::format("{} running: {}", running.size(), join_names(running))};
     }
     if (f.checks.empty()) {
-        if (f.head_committed && now - *f.head_committed > kNoChecksStall) {
+        if (head_since && now - *head_since > kNoChecksStall) {
             return {.verdict = Verdict::stalled, .reason = "no checks registered for 15 min"};
         }
         return {.verdict = Verdict::pending, .reason = "waiting for checks to register"};
@@ -259,9 +265,18 @@ Decision decide(const PrFacts& f, TimePoint now) {
     if (f.review_decision == "CHANGES_REQUESTED") {
         return {.verdict = Verdict::threads, .reason = "a reviewer requested changes"};
     }
+    if (f.review_decision == "REVIEW_REQUIRED") {
+        return {.verdict = Verdict::unmergeable,
+                .reason = "a required review is missing (reviewDecision REVIEW_REQUIRED)"};
+    }
     if (f.merge_state == "BLOCKED") {
         return {.verdict = Verdict::unmergeable,
                 .reason = "blocked by branch rules (required reviews or checks)"};
+    }
+    if (f.checks_incomplete) {
+        return {.verdict = Verdict::unmergeable,
+                .reason = "more than 100 checks on the head: lol reads the first 100 and never "
+                          "calls such a PR green; check the rest on GitHub"};
     }
     return {.verdict = Verdict::green,
             .reason = std::format("all {} checks passed; mergeable", f.checks.size())};
@@ -297,6 +312,11 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     if (commits != nullptr && commits->is_array() && !commits->as_array().empty()) {
         const auto& commit = commits->as_array().back();
         f.head_committed = parse_time(str_at(commit, {"commit", "committedDate"}));
+        if (const auto* more =
+                at(commit, {"commit", "statusCheckRollup", "contexts", "pageInfo", "hasNextPage"});
+            more != nullptr && more->is_bool()) {
+            f.checks_incomplete = more->as_bool();
+        }
         const auto* contexts = at(commit, {"commit", "statusCheckRollup", "contexts", "nodes"});
         if (contexts != nullptr && contexts->is_array()) {
             for (const auto& node : contexts->as_array()) {

@@ -66,7 +66,8 @@ public:
 private:
     void sanitize(std::string_view raw);
     void end_line();
-    void push_line(std::string line);
+    void push_line(std::string line, bool to_spill);
+    void spill_partial();
     void overflow_to_disk();
     void flush_spill();
     void write_spill(std::string_view text);
@@ -76,6 +77,9 @@ private:
     std::filesystem::path spill_path_;
     Limits limits_;
     std::string line_; // the line being assembled, carried across chunks
+    // A line longer than kMaxPartialLine: its first chunk (kept in RAM, cut like any long line);
+    // the whole line goes to the spill in pieces, with no newline invented between them.
+    std::string partial_head_;
     std::vector<std::string> head_;
     std::deque<std::string> tail_;
     std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)
@@ -97,6 +101,7 @@ private:
     bool cut_line_ = false;
     bool binary_ = false;
     bool saw_novel_ = false;
+    bool partial_ = false; // line_ continues a line whose start is already in the spill
 };
 
 } // namespace lol::tools

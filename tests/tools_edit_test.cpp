@@ -90,6 +90,39 @@ TEST_CASE("edit: ambiguous old names the lines; all:true replaces every one", "[
     CHECK(slurp(h.dir, "a.txt") == "z\ny\nz\n");
 }
 
+TEST_CASE("edit: an old that overlaps itself is ambiguous", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "banana\n");
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "ana", "ANA"));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "overlapping"));
+    CHECK(slurp(h.dir, "a.txt") == "banana\n");
+    CHECK_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "ana", "ANA", true)).is_error);
+    CHECK(slurp(h.dir, "a.txt") == "bANAna\n");
+}
+
+TEST_CASE("edit: many matches name ten lines, then a count", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", std::string(100000, 'x'));
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "x", "y"));
+    CHECK(r.is_error);
+    CHECK(has(r.content,
+              "old matches 100000 places (lines 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 and "
+              "99990 more)"));
+}
+
+TEST_CASE("edit: a result past the size budget is refused before it is built", "[tools][edit]") {
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", std::string(4096, 'x'));
+    read_it(h, p);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "x", std::string(4096, 'y'), true));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "edit refuses results over"));
+    CHECK(slurp(h.dir, "a.txt") == std::string(4096, 'x'));
+}
+
 TEST_CASE("edit: overlapping edits are refused, nothing written", "[tools][edit]") {
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", "abcdef\n");
@@ -124,6 +157,28 @@ TEST_CASE("edit: stale read asks to re-read", "[tools][edit]") {
     const auto r = h.call(lol::tools::edit_tool(), one_edit(p, "one", "1"));
     CHECK(r.is_error);
     CHECK(has(r.content, "read it again"));
+}
+
+TEST_CASE("edit: freshness is judged on the bytes the edit is planned on", "[tools][edit]") {
+    // The planned bytes differ from what was read: refused, even if a later reread could match.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "one\n");
+    read_it(h, p);
+    put(h.dir, "a.txt", "one two\n");
+    CHECK(h.call(lol::tools::edit_tool(), one_edit(p, "one", "1")).is_error);
+    CHECK(slurp(h.dir, "a.txt") == "one two\n");
+    CHECK_FALSE(h.agent.files.check_fresh(p, "one two\n").has_value());
+    CHECK(h.agent.files.check_fresh(p, "one\n").has_value());
+}
+
+TEST_CASE("edit: a symlink to a protected file is refused", "[tools][edit]") {
+    ToolHarness h;
+    (void)put(h.dir, ".git/config", "[core]\n");
+    std::filesystem::create_symlink(h.dir / ".git/config", h.dir / "notes.txt");
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(h.dir / "notes.txt", "[core]", "[x]"));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "resolves to"));
+    CHECK(slurp(h.dir, ".git/config") == "[core]\n");
 }
 
 TEST_CASE("edit: a never-read file takes only a unique exact match", "[tools][edit]") {
@@ -193,6 +248,24 @@ TEST_CASE("edit: may_write refusal (files_owned)", "[tools][edit]") {
     const auto r = lol::test::run(h.io, lol::tools::edit_tool().run(one_edit(p, "x", "y"), ctx));
     CHECK(r.is_error);
     CHECK(has(r.content, "owned by worker-2"));
+}
+
+TEST_CASE("edit: ownership is checked where a symlink lands", "[tools][edit]") {
+    ToolHarness h;
+    const auto owned = put(h.dir, "theirs/a.txt", "x\n");
+    std::filesystem::create_symlink(owned, h.dir / "mine.txt");
+    auto ctx = h.ctx();
+    ctx.may_write = [&](const std::filesystem::path& p) -> std::expected<void, std::string> {
+        if (std::filesystem::weakly_canonical(p) == std::filesystem::weakly_canonical(owned)) {
+            return std::unexpected(std::string("owned by worker-2"));
+        }
+        return {};
+    };
+    const auto r = lol::test::run(
+        h.io, lol::tools::edit_tool().run(one_edit(h.dir / "mine.txt", "x", "y"), ctx));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "owned by worker-2"));
+    CHECK(slurp(h.dir, "theirs/a.txt") == "x\n");
 }
 
 TEST_CASE("edit: parallel edits to one file serialise and both land", "[tools][edit]") {

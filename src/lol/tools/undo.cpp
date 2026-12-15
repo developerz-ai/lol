@@ -8,6 +8,7 @@
 #include "lol/tools/state.hpp"
 
 #include <format>
+#include <limits>
 
 namespace lol::tools {
 
@@ -15,8 +16,9 @@ namespace {
 
 boost::asio::awaitable<ToolResult> run_undo(const Args& args, Ctx& ctx) {
     const std::int64_t steps = args.contains("steps") ? args.at("steps").as_int64() : 1;
-    if (steps < 1) {
-        co_return fail("undo: steps must be 1 or more");
+    if (steps < 1 || steps > std::numeric_limits<int>::max()) {
+        co_return fail(
+            std::format("undo: steps must be between 1 and {}", std::numeric_limits<int>::max()));
     }
     auto* snapshots = ctx.services.snapshots;
     if (snapshots == nullptr) {

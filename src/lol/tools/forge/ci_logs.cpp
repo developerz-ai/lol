@@ -61,6 +61,8 @@ struct FailedJob {
     std::string name;
 };
 
+constexpr int kMaxJobPages = 20; // 2000 jobs in one run
+
 bool failed_conclusion(std::string_view c) {
     return c == "failure" || c == "timed_out" || c == "cancelled" || c == "startup_failure" ||
            c == "FAILURE" || c == "TIMED_OUT" || c == "CANCELLED" || c == "STARTUP_FAILURE";
@@ -81,17 +83,30 @@ bool name_matches(std::string_view name, std::string_view filter) {
 
 asio::awaitable<std::expected<std::vector<FailedJob>, std::string>> jobs_of_run(
     GhRunner& gh, std::int64_t run, std::string_view filter, const std::filesystem::path& cwd) {
-    auto v = co_await run_json(
-        gh,
-        {"api",
-         std::format("repos/{{owner}}/{{repo}}/actions/runs/{}/jobs?filter=latest&per_page=100",
-                     run)},
-        cwd);
-    if (!v) {
-        co_return std::unexpected(v.error());
-    }
+    // Every page: a run's only failed job can sit past the first 100.
     std::vector<FailedJob> out;
-    if (const auto* jobs = at(*v, {"jobs"}); jobs != nullptr && jobs->is_array()) {
+    std::int64_t seen = 0;
+    for (int page = 1;; ++page) {
+        if (page > kMaxJobPages) {
+            co_return std::unexpected(
+                std::format("run {}: more than {} pages of jobs; stopped", run, kMaxJobPages));
+        }
+        // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
+        std::vector<std::string> argv{
+            "api",
+            std::format(
+                "repos/{{owner}}/{{repo}}/actions/runs/{}/jobs?filter=latest&per_page=100&page={}",
+                run,
+                page)};
+        auto v = co_await run_json(gh, std::move(argv), cwd);
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        const auto* jobs = at(*v, {"jobs"});
+        if (jobs == nullptr || !jobs->is_array()) {
+            co_return std::unexpected(
+                std::format("run {}: the jobs response has no jobs list", run));
+        }
         for (const auto& j : jobs->as_array()) {
             const auto name = str_at(j, {"name"});
             const bool wanted = filter.empty() ? failed_conclusion(str_at(j, {"conclusion"}))
@@ -100,6 +115,12 @@ asio::awaitable<std::expected<std::vector<FailedJob>, std::string>> jobs_of_run(
             if (wanted && id != nullptr && id->is_int64()) {
                 out.push_back(FailedJob{.run_id = run, .id = id->as_int64(), .name = name});
             }
+        }
+        seen += static_cast<std::int64_t>(jobs->as_array().size());
+        const auto* total = at(*v, {"total_count"});
+        if (jobs->as_array().empty() || total == nullptr || !total->is_int64() ||
+            seen >= total->as_int64()) {
+            break;
         }
     }
     co_return out;
@@ -154,7 +175,9 @@ asio::awaitable<ToolResult> run_ci_logs(const Args& args, Ctx& ctx) {
             continue;
         }
         out += digest_log(*log);
-        const auto path = dir / std::format("{}-{}.log", job.run_id, safe_name(job.name));
+        // The job id keeps names that sanitize alike (`lint (a)`, `lint [a]`) apart.
+        const auto path =
+            dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
         if (ec) {
             out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
         } else if (auto w = write_atomic(path, *log); !w) {

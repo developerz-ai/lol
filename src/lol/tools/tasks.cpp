@@ -5,6 +5,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/dispatch.hpp>
 #include <boost/asio/error.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/system/system_error.hpp>
@@ -13,6 +14,7 @@
 #include <array>
 #include <csignal>
 #include <format>
+#include <future>
 #include <utility>
 
 namespace lol::tools {
@@ -28,6 +30,7 @@ constexpr std::size_t kReadChunk = 64UZ * 1024;
 constexpr std::size_t kKeepSettled = 64;
 constexpr std::size_t kReminderLines = 20;
 constexpr std::size_t kReminderBytes = 3000;
+constexpr milliseconds kClaimWait{100}; // kill_sync: for the strand to pick the ladder up
 
 milliseconds watch_period(milliseconds silence) {
     return std::clamp(silence / 4, milliseconds(10), milliseconds(1000));
@@ -63,7 +66,12 @@ std::expected<std::shared_ptr<Job>, std::string> Job::start(const asio::any_io_e
     }
     std::shared_ptr<Job> job(
         new Job(asio::make_strand(executor), std::move(*child), std::move(spec)));
-    asio::co_spawn(job->strand_, job->supervise(), asio::detached);
+    // the frame owns a reference before it is scheduled: dropping the returned pointer at once
+    // must not leave supervise() to resume on a destroyed Job
+    asio::co_spawn(
+        job->strand_,
+        [](std::shared_ptr<Job> self) -> asio::awaitable<void> { co_await self->supervise(); }(job),
+        asio::detached);
     return job;
 }
 
@@ -153,15 +161,52 @@ void Job::kill(std::string reason) {
         asio::detached);
 }
 
-void Job::kill_sync(std::string reason) noexcept {
-    if (settled_ || child_->reaped()) {
-        return;
+void Job::stop_now(const std::string& reason) noexcept {
+    if (settled_) {
+        return; // a reaped leader is not enough: its group may still be in the TERM grace
     }
     if (result_.kill_reason.empty()) {
-        result_.kill_reason = std::move(reason);
+        result_.kill_reason = reason;
     }
     killing_ = true;
-    (void)child_->kill_tree_sync(spec_.grace);
+    (void)child_->kill_tree_sync(spec_.grace); // returns at once when the group is already gone
+}
+
+void Job::kill_sync(std::string reason) noexcept {
+    try {
+        if (strand_.running_in_this_thread()) {
+            stop_now(reason);
+            return;
+        }
+        // Run the ladder on the strand, so it never races the supervisor reaping the child.
+        // Whoever claims first runs it: the strand handler, or this thread when the handler has
+        // not started within kClaimWait (the executor no longer runs, e.g. after io.run()
+        // returned, so nothing else touches the job).
+        auto claimed = std::make_shared<std::atomic<bool>>(false);
+        auto started = std::make_shared<std::promise<void>>();
+        auto done = std::make_shared<std::promise<void>>();
+        auto on_strand = started->get_future();
+        auto finished = done->get_future();
+        asio::post(strand_, [self = shared_from_this(), claimed, started, done, reason] {
+            if (claimed->exchange(true)) {
+                return;
+            }
+            started->set_value();
+            self->stop_now(reason);
+            done->set_value();
+        });
+        if (on_strand.wait_for(kClaimWait) == std::future_status::ready) {
+            finished.wait();
+            return;
+        }
+        if (!claimed->exchange(true)) {
+            stop_now(reason);
+            return;
+        }
+        finished.wait(); // the handler claimed it a moment ago
+    } catch (const std::exception&) {
+        stop_now(reason); // posting failed (allocation): nothing else can reach the job now
+    }
 }
 
 void Job::settle() {
@@ -271,6 +316,9 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
                 break;
             }
             tasks_.erase(it);
+        }
+        if (tasks_.contains(id)) {
+            return std::unexpected(std::format("task id {} is already in use", id));
         }
         tasks_.emplace(id, Entry{.job = job, .description = description});
     }

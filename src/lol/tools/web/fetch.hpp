@@ -33,13 +33,15 @@ struct Fetched {
 struct FetchLimits {
     std::chrono::milliseconds ttl{15 * 60 * 1000};
     std::size_t max_cached = 256;
+    std::size_t max_cached_bytes = 64UZ * 1024 * 1024; // bodies held across the cache
     std::size_t in_flight = 8;
     std::size_t per_host = 2;
     int max_redirects = 10;
 };
 
-// 403/429/503 with a challenge page, or a tiny page that only says to enable JavaScript.
-[[nodiscard]] bool looks_blocked(int status, std::string_view body);
+// 403/429/503 with a challenge page, or a tiny HTML page that only says to enable JavaScript (a
+// JSON or text 200 that mentions "captcha" is content, not a challenge).
+[[nodiscard]] bool looks_blocked(int status, std::string_view content_type, std::string_view body);
 
 class FetchState {
 public:

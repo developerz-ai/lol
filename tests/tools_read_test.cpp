@@ -5,6 +5,7 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -107,6 +108,19 @@ TEST_CASE("read: big files page by bytes under the result cap", "[tools][read]")
     const auto r = read(h, "big.txt");
     CHECK(r.content.size() < 50 * 1024);
     CHECK(has(r.content, "continue with offset="));
+}
+
+TEST_CASE("read: a file past the load budget names the tools that slice it", "[tools][read]") {
+    ToolHarness h;
+    const auto p = h.dir / "huge.log";
+    {
+        std::ofstream(p).put('x');
+    }
+    std::filesystem::resize_file(p, 600UZ * 1024 * 1024); // sparse: no disk used
+    const auto r = h.call(lol::tools::read_tool(), {{"path", "huge.log"}});
+    CHECK(r.is_error);
+    CHECK(r.content.find("read loads at most") != std::string::npos);
+    CHECK(r.content.find("sed -n") != std::string::npos);
 }
 
 TEST_CASE("read: directory listing is capped", "[tools][read]") {

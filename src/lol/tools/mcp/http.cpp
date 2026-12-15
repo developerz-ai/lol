@@ -1,31 +1,64 @@
 #include "lol/tools/mcp/http.hpp"
 
+#include "lol/tools/mcp/client.hpp"
 #include "lol/tools/web/http.hpp"
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <optional>
 #include <utility>
+#include <variant>
 
 namespace lol::tools::mcp {
 
+namespace asio = boost::asio;
 namespace json = boost::json;
+using namespace boost::asio::experimental::awaitable_operators;
 using std::chrono::duration_cast;
 using std::chrono::milliseconds;
 
 namespace {
 
-constexpr std::string_view kProtocolVersion = "2025-06-18";
 constexpr std::size_t kExcerpt = 300;
+// How long the notifications/cancelled for an abandoned request may take.
+constexpr auto kCancelNotice = milliseconds(2'000);
 
 bool iequals(std::string_view a, std::string_view b) {
     return std::ranges::equal(a, b, [](char x, char y) {
         return std::tolower(static_cast<unsigned char>(x)) ==
                std::tolower(static_cast<unsigned char>(y));
     });
+}
+
+// scheme://host[:port]/path of a URL: no userinfo, query or fragment, where an expanded ${TOKEN}
+// may sit. Every diagnostic names the endpoint by this, never by the configured URL.
+std::string endpoint_label(std::string_view url) {
+    auto cut = url.find_first_of("?#");
+    std::string_view base = url.substr(0, cut);
+    const auto scheme = base.find("://");
+    const auto host_at = scheme == std::string_view::npos ? 0 : scheme + 3;
+    const auto path_at = base.find('/', host_at);
+    const auto authority =
+        base.substr(host_at, path_at == std::string_view::npos ? base.npos : path_at - host_at);
+    std::string out(base.substr(0, host_at));
+    if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
+        out.append(authority.substr(at + 1));
+    } else {
+        out.append(authority);
+    }
+    if (path_at != std::string_view::npos) {
+        out.append(base.substr(path_at));
+    }
+    return out;
 }
 
 // Local lookup so this file depends on the web seam's interface only, not its implementation.
@@ -40,17 +73,38 @@ std::string header_of(const web::HttpResponse& r, std::string_view name) {
 
 class HttpTransport final : public Transport {
 public:
-    HttpTransport(web::Http& http, ServerConfig config) : http_(http), config_(std::move(config)) {}
+    HttpTransport(web::Http& http, ServerConfig config)
+        : http_(http), config_(std::move(config)), label_(endpoint_label(config_.url)) {}
 
     boost::asio::awaitable<std::expected<json::value, RpcError>>
     request(std::string method, json::value params, Clock::time_point deadline) override {
         const auto id = next_id_++;
-        const auto left = duration_cast<milliseconds>(deadline - Clock::now());
-        if (left.count() <= 0) {
+        if (Clock::now() >= deadline) {
             co_return std::unexpected(RpcError{.kind = RpcError::Kind::timeout, .message = method});
         }
-        auto resp =
-            co_await post(json::serialize(make_request(id, method, std::move(params))), left);
+        std::optional<std::expected<web::HttpResponse, RpcError>> sent;
+        bool cancelled = false;
+        try {
+            sent = co_await post(json::serialize(make_request(id, method, std::move(params))),
+                                 deadline);
+        } catch (const boost::system::system_error& e) {
+            if (e.code() != asio::error::operation_aborted) {
+                throw;
+            }
+            cancelled = true;
+        }
+        if (cancelled || (!*sent && sent->error().kind == RpcError::Kind::timeout)) {
+            // The POST may have reached the server: tell it to stop, once, bounded. Never a replay.
+            co_await asio::this_coro::reset_cancellation_state();
+            (void)co_await notify(
+                "notifications/cancelled",
+                json::object{{"requestId", id}, {"reason", cancelled ? "cancelled" : "timeout"}},
+                Clock::now() + kCancelNotice);
+            co_return std::unexpected(
+                RpcError{.kind = cancelled ? RpcError::Kind::cancelled : RpcError::Kind::timeout,
+                         .message = std::format("{} got no answer", method)});
+        }
+        auto& resp = *sent;
         if (!resp) {
             co_return std::unexpected(resp.error());
         }
@@ -74,7 +128,7 @@ public:
             if (ec) {
                 co_return std::unexpected(RpcError{
                     .kind = RpcError::Kind::transport,
-                    .message = std::format("{}: not JSON: {}", config_.url, excerpt(resp->body))});
+                    .message = std::format("{}: not JSON: {}", label_, excerpt(resp->body))});
             }
             if (v.is_array()) {
                 for (auto& m : v.get_array()) {
@@ -101,18 +155,21 @@ public:
             }
         }
         if (!answer) {
-            co_return std::unexpected(RpcError{
-                .kind = RpcError::Kind::transport,
-                .message = std::format(
-                    "{}: no response for {} in {}", config_.url, method, excerpt(resp->body))});
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::transport,
+                         .message = std::format(
+                             "{}: no response for {} in {}", label_, method, excerpt(resp->body))});
         }
         co_return std::move(*answer);
     }
 
-    boost::asio::awaitable<std::expected<void, RpcError>> notify(std::string method,
-                                                                 json::value params) override {
-        auto resp = co_await post(json::serialize(make_notification(method, std::move(params))),
-                                  milliseconds(30'000));
+    boost::asio::awaitable<std::expected<void, RpcError>>
+    notify(std::string method, json::value params, Clock::time_point deadline) override {
+        if (Clock::now() >= deadline) {
+            co_return std::unexpected(RpcError{.kind = RpcError::Kind::timeout, .message = method});
+        }
+        auto resp =
+            co_await post(json::serialize(make_notification(method, std::move(params))), deadline);
         if (!resp) {
             co_return std::unexpected(resp.error());
         }
@@ -139,7 +196,10 @@ public:
 
     void kill_now() noexcept override { closed_ = true; }
 
-    [[nodiscard]] bool alive() const override { return !closed_ && last_error_.empty(); }
+    // An expired session is dead for calls: the manager opens a new one on the next call.
+    [[nodiscard]] bool alive() const override {
+        return !closed_ && !expired_ && last_error_.empty();
+    }
 
     [[nodiscard]] std::string diagnostics() const override {
         return last_error_.empty() ? std::string("connection closed") : last_error_;
@@ -148,7 +208,10 @@ public:
     void reset_session() override {
         session_.clear();
         last_error_.clear();
+        expired_ = false;
     }
+
+    void use_protocol(std::string version) override { protocol_ = std::move(version); }
 
 private:
     static std::string excerpt(std::string_view body) {
@@ -158,7 +221,7 @@ private:
     [[nodiscard]] web::Headers base_headers() const {
         web::Headers h{{"Content-Type", "application/json"},
                        {"Accept", "application/json, text/event-stream"},
-                       {"MCP-Protocol-Version", std::string(kProtocolVersion)}};
+                       {"MCP-Protocol-Version", protocol_}};
         if (!session_.empty()) {
             h.emplace_back("Mcp-Session-Id", session_);
         }
@@ -166,27 +229,42 @@ private:
         return h;
     }
 
-    boost::asio::awaitable<std::expected<web::HttpResponse, RpcError>> post(std::string body,
-                                                                            milliseconds timeout) {
+    // One POST, bounded by the absolute deadline (a server that trickles bytes cannot hold it past
+    // the deadline: the idle timeout alone would let it).
+    boost::asio::awaitable<std::expected<web::HttpResponse, RpcError>>
+    post(std::string body, Clock::time_point deadline) {
         web::HttpRequest req{.method = "POST",
                              .url = config_.url,
                              .headers = base_headers(),
                              .body = std::move(body)};
-        req.idle_timeout = timeout;
+        req.idle_timeout =
+            std::max(milliseconds(1), duration_cast<milliseconds>(deadline - Clock::now()));
         const bool had_session = !session_.empty();
-        auto resp = co_await http_.request(std::move(req));
+        asio::steady_timer timer(co_await asio::this_coro::executor, deadline);
+        auto raced = co_await (http_.request(std::move(req)) ||
+                               timer.async_wait(asio::as_tuple(asio::use_awaitable)));
+        if (raced.index() == 1) {
+            // The timer also ends when the caller cancels: that is a cancellation, not a timeout.
+            if (std::get<0>(std::get<1>(raced)) == asio::error::operation_aborted) {
+                throw boost::system::system_error(asio::error::operation_aborted);
+            }
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::timeout,
+                         .message = std::format("{}: no answer before the deadline", label_)});
+        }
+        auto resp = std::get<0>(std::move(raced));
         if (!resp) {
-            last_error_ = std::format("{}: {}", config_.url, resp.error());
+            last_error_ = std::format("{}: {}", label_, resp.error());
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
         }
         if (resp->status == 404 && had_session) {
+            expired_ = true;
             co_return std::unexpected(
-                RpcError{.kind = RpcError::Kind::session_expired, .message = config_.url});
+                RpcError{.kind = RpcError::Kind::session_expired, .message = label_});
         }
         if (resp->status >= 400) {
-            last_error_ =
-                std::format("{}: HTTP {}: {}", config_.url, resp->status, excerpt(resp->body));
+            last_error_ = std::format("{}: HTTP {}: {}", label_, resp->status, excerpt(resp->body));
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
         }
@@ -195,7 +273,10 @@ private:
 
     web::Http& http_;
     ServerConfig config_;
+    std::string label_;
+    std::string protocol_{kProtocol};
     std::string session_;
+    bool expired_ = false;
     std::int64_t next_id_ = 1;
     bool closed_ = false;
     std::string last_error_;

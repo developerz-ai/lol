@@ -35,8 +35,10 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
         co_return fail(std::move(*refused));
     }
     if (ctx.may_write) {
-        if (auto allowed = ctx.may_write(path); !allowed) {
-            co_return fail(allowed.error());
+        for (const auto& target : edit::write_targets(path)) {
+            if (auto allowed = ctx.may_write(target); !allowed) {
+                co_return fail(allowed.error());
+            }
         }
     }
     if (const auto line = edit::omission_placeholder(content); line != 0) {

@@ -92,10 +92,14 @@ public:
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = diagnostics()});
         }
+        if (Clock::now() >= deadline) {
+            co_return std::unexpected(RpcError{.kind = RpcError::Kind::timeout,
+                                               .message = std::format("{} got no answer", method)});
+        }
         const auto id = next_id_++;
         Pending p{.timer = asio::steady_timer(ex_, deadline), .result = std::nullopt};
         pending_.emplace(id, &p);
-        enqueue(json::serialize(make_request(id, method, std::move(params))));
+        enqueue(json::serialize(make_request(id, method, std::move(params))), id);
         (void)co_await p.timer.async_wait(asio::as_tuple(asio::use_awaitable));
         pending_.erase(id);
         if (p.result) {
@@ -103,10 +107,22 @@ public:
         }
         const auto cs = co_await asio::this_coro::cancellation_state;
         const bool cancelled = cs.cancelled() != asio::cancellation_type::none;
-        // Let the server stop computing what nobody will read.
-        enqueue(json::serialize(make_notification(
-            "notifications/cancelled",
-            json::object{{"requestId", id}, {"reason", cancelled ? "cancelled" : "timeout"}})));
+        switch (withdraw(id)) {
+        case Withdrawn::unsent:
+            break; // the server never saw it: nothing to cancel, and it will never be sent
+        case Withdrawn::writing:
+            // stdin did not take one line within the whole request budget: the server stopped
+            // reading, and a half-written line cannot be taken back. Close it.
+            die(std::format("the server stopped reading its stdin ({} not delivered)", method));
+            (void)co_await child_->kill_tree(options_.kill_grace);
+            break;
+        case Withdrawn::sent:
+            // Let the server stop computing what nobody will read.
+            enqueue(json::serialize(make_notification(
+                "notifications/cancelled",
+                json::object{{"requestId", id}, {"reason", cancelled ? "cancelled" : "timeout"}})));
+            break;
+        }
         if (cancelled) {
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::cancelled, .message = method});
@@ -115,8 +131,9 @@ public:
                                            .message = std::format("{} got no answer", method)});
     }
 
-    asio::awaitable<std::expected<void, RpcError>> notify(std::string method,
-                                                          json::value params) override {
+    asio::awaitable<std::expected<void, RpcError>>
+    notify(std::string method, json::value params, Clock::time_point /*deadline*/) override {
+        // Queued, not awaited: the write loop owns delivery and dies on a write error.
         if (!alive_) {
             co_return std::unexpected(
                 RpcError{.kind = RpcError::Kind::transport, .message = diagnostics()});
@@ -140,13 +157,7 @@ public:
             in->close(ignored);
         }
         // Spec order: stdin closed → wait for a voluntary exit → the shared kill ladder.
-        auto exited = std::make_shared<bool>(false);
-        auto timer = std::make_shared<asio::steady_timer>(ex_, options_.exit_wait);
-        asio::co_spawn(ex_, await_exit(self, exited, timer), asio::detached);
-        (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
-        if (!*exited || !group_members(child_->pid()).empty()) {
-            (void)co_await child_->kill_tree(options_.kill_grace);
-        }
+        co_await reap(self);
         child_->out().close(ignored);
         if (auto* err = child_->err()) {
             err->close(ignored);
@@ -156,6 +167,7 @@ public:
     void kill_now() noexcept override {
         closed_ = true;
         alive_ = false;
+        fail_all("closed");
         (void)child_->kill_tree_sync(options_.kill_grace);
     }
 
@@ -175,9 +187,44 @@ private:
         std::optional<std::expected<json::value, RpcError>> result;
     };
 
-    void enqueue(std::string line) {
+    struct Line {
+        std::string text;
+        std::int64_t request_id = 0; // 0: a notification or a reply
+    };
+
+    enum class Withdrawn : std::uint8_t { unsent, writing, sent };
+
+    // Takes an expired request back out of the outbox. The front line is the one being written
+    // while writing_ is set; every other queued line has not reached the pipe yet.
+    Withdrawn withdraw(std::int64_t id) {
+        for (std::size_t i = 0; i < outbox_.size(); ++i) {
+            if (outbox_[i].request_id != id) {
+                continue;
+            }
+            if (i == 0 && writing_) {
+                return Withdrawn::writing;
+            }
+            outbox_.erase(outbox_.begin() + static_cast<std::ptrdiff_t>(i));
+            return Withdrawn::unsent;
+        }
+        return Withdrawn::sent;
+    }
+
+    // Waits up to exit_wait for the server to exit by itself, then runs the kill ladder on what is
+    // left of its group. Bounded either way.
+    static asio::awaitable<void> reap(std::shared_ptr<StdioTransport> self) {
+        auto exited = std::make_shared<bool>(false);
+        auto timer = std::make_shared<asio::steady_timer>(self->ex_, self->options_.exit_wait);
+        asio::co_spawn(self->ex_, await_exit(self, exited, timer), asio::detached);
+        (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
+        if (!*exited || !group_members(self->child_->pid()).empty()) {
+            (void)co_await self->child_->kill_tree(self->options_.kill_grace);
+        }
+    }
+
+    void enqueue(std::string line, std::int64_t request_id = 0) {
         line.push_back('\n');
-        outbox_.push_back(std::move(line));
+        outbox_.push_back(Line{.text = std::move(line), .request_id = request_id});
         if (!writing_) {
             writing_ = true;
             asio::co_spawn(ex_, write_loop(shared_from_this()), asio::detached);
@@ -204,13 +251,15 @@ private:
                 break;
             }
             auto [ec, n] = co_await asio::async_write(
-                *in, asio::buffer(self->outbox_.front()), asio::as_tuple(asio::use_awaitable));
+                *in, asio::buffer(self->outbox_.front().text), asio::as_tuple(asio::use_awaitable));
             if (ec) {
                 self->die(std::format("write to the server failed: {}", ec.message()));
                 self->outbox_.clear();
                 break;
             }
-            self->outbox_.pop_front();
+            if (!self->outbox_.empty()) {
+                self->outbox_.pop_front();
+            }
         }
         self->writing_ = false;
     }
@@ -240,11 +289,11 @@ private:
             co_return;
         }
         self->die("the server closed its stdout");
-        try {
-            const int code = co_await self->child_->wait();
-            self->dead_reason_ = std::format("server exited ({})", code);
-        } catch (const boost::system::system_error&) {
-            co_return; // shutting down
+        // A server that closed stdout but keeps running is useless: bounded wait, then the ladder,
+        // so reconnects never pile up live servers.
+        co_await reap(self);
+        if (const auto code = self->child_->exit_code()) {
+            self->dead_reason_ = std::format("server exited ({})", *code);
         }
     }
 
@@ -344,7 +393,7 @@ private:
     LineFramer framer_;
     std::map<std::int64_t, Pending*> pending_;
     std::int64_t next_id_ = 1;
-    std::deque<std::string> outbox_;
+    std::deque<Line> outbox_;
     bool writing_ = false;
     bool alive_ = true;
     bool closed_ = false;
@@ -352,6 +401,44 @@ private:
     std::string stderr_tail_;
     std::deque<std::string> log_;
     NotificationFn on_notification_;
+};
+
+// What start_stdio hands out. The readers hold the transport itself; dropping the last handle
+// kills the server (bounded, blocking, the destructor path), which ends both readers, which frees
+// the transport. Without it an idle server would outlive every owner.
+class StdioHandle final : public Transport {
+public:
+    explicit StdioHandle(std::shared_ptr<StdioTransport> inner) : inner_(std::move(inner)) {}
+
+    StdioHandle(const StdioHandle&) = delete;
+    StdioHandle& operator=(const StdioHandle&) = delete;
+    StdioHandle(StdioHandle&&) = delete;
+    StdioHandle& operator=(StdioHandle&&) = delete;
+
+    ~StdioHandle() override { inner_->kill_now(); }
+
+    asio::awaitable<std::expected<json::value, RpcError>>
+    request(std::string method, json::value params, Clock::time_point deadline) override {
+        co_return co_await inner_->request(std::move(method), std::move(params), deadline);
+    }
+
+    asio::awaitable<std::expected<void, RpcError>>
+    notify(std::string method, json::value params, Clock::time_point deadline) override {
+        co_return co_await inner_->notify(std::move(method), std::move(params), deadline);
+    }
+
+    void on_notification(NotificationFn fn) override { inner_->on_notification(std::move(fn)); }
+
+    asio::awaitable<void> close() override { co_await inner_->close(); }
+
+    void kill_now() noexcept override { inner_->kill_now(); }
+
+    bool alive() const override { return inner_->alive(); }
+
+    std::string diagnostics() const override { return inner_->diagnostics(); }
+
+private:
+    std::shared_ptr<StdioTransport> inner_;
 };
 
 } // namespace
@@ -389,7 +476,7 @@ start_stdio(const asio::any_io_executor& executor,
     }
     auto t = std::make_shared<StdioTransport>(executor, std::move(*child), config.name, options);
     t->begin();
-    return t;
+    return std::shared_ptr<Transport>(std::make_shared<StdioHandle>(std::move(t)));
 }
 
 } // namespace lol::tools::mcp

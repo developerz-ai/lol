@@ -22,7 +22,9 @@ namespace lol::tools::search {
 [[nodiscard]] bool wildmatch(std::string_view pattern, std::string_view path);
 
 // `{a,b}` alternatives expanded (nested braces too); a pattern without braces is returned as is.
-[[nodiscard]] std::vector<std::string> expand_braces(std::string_view pattern);
+// More than 1024 alternatives is an error, never a partial list.
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+expand_braces(std::string_view pattern);
 
 // The longest leading run of '/'-separated segments with no glob metacharacter, and the rest:
 // "src/api/**/*.ts" → {"src/api", "**/*.ts"}.
@@ -61,6 +63,10 @@ struct WalkOptions {
     std::filesystem::path root;              // a directory
     std::vector<std::filesystem::path> skip; // absolute dirs never entered (lol's scratch dir)
     bool gitignore = true;
+    // The root is a glob's literal prefix, not a path the caller named: skip it when an
+    // enclosing .gitignore ignores it (or a directory between it and the repo), as a walk from
+    // the top would.
+    bool root_may_be_ignored = false;
 };
 
 struct WalkEntry {
@@ -91,6 +97,7 @@ struct GrepQuery {
     bool case_insensitive = false;
     std::filesystem::path cwd;     // result paths are shown relative to it
     std::filesystem::path scratch; // never searched (lol's own logs)
+    std::size_t max = 0;           // match lines kept (0 = all); later matches are only counted
 };
 
 struct HitLine {
@@ -107,6 +114,7 @@ struct FileHits {
 struct GrepFindings {
     std::vector<FileHits> files;
     std::vector<std::string> notes; // partial results, unreadable paths: said, never dropped
+    std::size_t omitted = 0;        // matches counted past GrepQuery::max, their text not kept
     bool context = false; // context lines were asked for: gaps get a `--` line, as rg prints them
 };
 

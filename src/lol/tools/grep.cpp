@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <system_error>
@@ -59,12 +60,17 @@ std::string base64_decode(std::string_view in) {
     return out;
 }
 
-std::string_view text_of(const boost::json::value* v) {
+// rg's {"text": …} or, for bytes that are not UTF-8, {"bytes": base64}.
+std::string text_of(const boost::json::value* v) {
     if (v == nullptr || !v->is_object()) {
         return {};
     }
-    if (const auto* t = v->get_object().if_contains("text"); t != nullptr && t->is_string()) {
-        return t->get_string();
+    const auto& o = v->get_object();
+    if (const auto* t = o.if_contains("text"); t != nullptr && t->is_string()) {
+        return std::string(t->get_string());
+    }
+    if (const auto* b = o.if_contains("bytes"); b != nullptr && b->is_string()) {
+        return base64_decode(b->get_string());
     }
     return {};
 }
@@ -80,7 +86,8 @@ public:
         if (negate) {
             glob.remove_prefix(1);
         }
-        for (auto& g : expand_braces(glob)) {
+        // An over-budget glob is refused before a filter is built (grep_fallback, run_grep).
+        for (auto& g : expand_braces(glob).value_or(std::vector<std::string>{})) {
             (negate ? negatives_ : positives_).push_back(std::move(g));
         }
     }
@@ -102,8 +109,14 @@ private:
     std::vector<std::string> negatives_;
 };
 
-// Match lines of one file plus `context` lines around each, merged.
-void search_text(std::string_view text, const boost::regex& re, int context, FileHits& out) {
+// Match lines of one file plus `context` lines around each, merged. At most `budget` match lines
+// are kept (budget is decremented); every further match is only counted in `omitted`.
+void search_text(std::string_view text,
+                 const boost::regex& re,
+                 int context,
+                 FileHits& out,
+                 std::size_t& budget,
+                 std::size_t& omitted) {
     std::vector<std::string_view> lines;
     while (!text.empty()) {
         const auto nl = text.find('\n');
@@ -113,9 +126,14 @@ void search_text(std::string_view text, const boost::regex& re, int context, Fil
     std::vector<std::size_t> hits;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (boost::regex_search(lines[i].begin(), lines[i].end(), re)) {
-            hits.push_back(i);
+            if (hits.size() < budget) {
+                hits.push_back(i);
+            } else {
+                ++omitted;
+            }
         }
     }
+    budget -= hits.size();
     const auto ctx = static_cast<std::size_t>(std::max(context, 0));
     std::size_t next = 0; // first line index not yet emitted
     for (std::size_t h = 0; h < hits.size(); ++h) {
@@ -135,6 +153,9 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     if (auto guard = check_regex(q.pattern); !guard) {
         return std::unexpected(guard.error());
     }
+    if (auto globs = expand_braces(q.glob); !globs) {
+        return std::unexpected(globs.error());
+    }
     const auto flags =
         static_cast<boost::regex::flag_type>(boost::regex::perl | boost::regex::no_except |
                                              (q.case_insensitive ? boost::regex::icase : 0));
@@ -148,26 +169,35 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
     std::size_t skipped_big = 0;
     bool too_complex = false;
     const GlobFilter filter(q.glob);
+    auto budget = q.max == 0 ? std::numeric_limits<std::size_t>::max() : q.max;
     // An explicitly named file is searched whatever the glob says (as rg does).
     auto search_file = [&](const std::filesystem::path& abs, std::string_view rel, bool named) {
         if (!named && !filter.keep(rel)) {
             return true;
         }
-        auto m = MappedFile::open(abs);
-        if (!m) {
-            ++unreadable;
-            return true;
-        }
-        if (m->view().size() > kMaxFileBytes) {
+        // Plain reads, never a mapping: a file truncated by another process mid-search must give
+        // short data, not SIGBUS.
+        std::error_code size_ec;
+        if (const auto size = std::filesystem::file_size(abs, size_ec);
+            !size_ec && size > kMaxFileBytes) {
             ++skipped_big;
             return true;
         }
-        if (looks_binary(m->view())) {
+        auto content = read_file(abs);
+        if (!content) {
+            ++unreadable;
+            return true;
+        }
+        if (content->size() > kMaxFileBytes) {
+            ++skipped_big; // grew between the stat and the read
+            return true;
+        }
+        if (looks_binary(*content)) {
             return true;
         }
         FileHits hits{.path = display_path(abs, q.cwd), .lines = {}};
         try {
-            search_text(m->view(), re, q.context, hits);
+            search_text(*content, re, q.context, hits, budget, out.omitted);
         } catch (const std::runtime_error&) {
             too_complex = true; // Boost.Regex's own backtracking limit tripped: say so, stop
             return false;
@@ -223,18 +253,11 @@ GrepFindings parse_rg_json(std::string_view json_lines) {
             continue;
         }
         const auto& d = data->get_object();
-        std::string path(text_of(d.if_contains("path")));
+        std::string path = text_of(d.if_contains("path"));
         if (path.starts_with("./")) {
             path.erase(0, 2);
         }
-        std::string text(text_of(d.if_contains("lines")));
-        if (const auto* lines = d.if_contains("lines");
-            text.empty() && lines != nullptr && lines->is_object()) {
-            if (const auto* b = lines->get_object().if_contains("bytes");
-                b != nullptr && b->is_string()) {
-                text = base64_decode(b->get_string());
-            }
-        }
+        std::string text = text_of(d.if_contains("lines"));
         const auto* num = d.if_contains("line_number");
         if (path.empty() || num == nullptr || !num->is_number()) {
             continue;
@@ -258,6 +281,7 @@ std::string render_grep(GrepFindings findings, std::size_t max) {
         std::ranges::sort(f.lines, {}, &HitLine::number);
         total += static_cast<std::size_t>(std::ranges::count_if(f.lines, &HitLine::match));
     }
+    total += findings.omitted;
     std::string out;
     std::size_t shown = 0;
     for (const auto& f : findings.files) {
@@ -346,14 +370,20 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         argv.emplace_back("-C");
         argv.push_back(std::to_string(q.context));
     }
-    if (!q.glob.empty()) {
+    // A positive rg --glob overrides .gitignore (it whitelists ignored files), so only an
+    // exclusion goes to rg; a positive glob filters rg's results below, like the fallback.
+    const bool positive_glob = !q.glob.empty() && !q.glob.starts_with('!');
+    if (!q.glob.empty() && !positive_glob) {
         argv.emplace_back("--glob");
         argv.push_back(q.glob);
     }
     argv.emplace_back("-e");
     argv.push_back(q.pattern);
     argv.emplace_back("--");
-    const auto target = q.root == q.cwd ? std::string(".") : search::display_path(q.root, q.cwd);
+    auto target = q.root == q.cwd ? std::string(".") : search::display_path(q.root, q.cwd);
+    if (target.starts_with('-')) {
+        target.insert(0, "./"); // rg reads stdin for `-`, even after `--`
+    }
     argv.push_back(target);
     SpawnSpec spec{.argv = std::move(argv),
                    .cwd = q.cwd,
@@ -366,6 +396,16 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     }
     auto findings = search::parse_rg_json(run->out);
     findings.context = q.context > 0;
+    if (positive_glob) {
+        const search::GlobFilter keep(q.glob);
+        std::error_code kind_ec;
+        const bool one_file = std::filesystem::is_regular_file(q.root, kind_ec);
+        std::erase_if(findings.files, [&](const search::FileHits& f) {
+            const auto rel =
+                (q.cwd / f.path).lexically_normal().lexically_relative(q.root).generic_string();
+            return !one_file && !keep.keep(rel); // a named file is searched whatever the glob
+        });
+    }
     if (run->exit_code >= 2) {
         auto err = run->err;
         while (!err.empty() && (err.back() == '\n' || err.back() == ' ')) {
@@ -401,8 +441,12 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
             std::clamp<std::int64_t>(args.at("context").as_int64(), 0, kMaxContext));
     }
     q.case_insensitive = args.contains("case_insensitive") && args.at("case_insensitive").as_bool();
+    if (auto globs = search::expand_braces(q.glob); !globs) {
+        co_return fail(globs.error());
+    }
     const auto max = static_cast<std::size_t>(
         std::max<std::int64_t>(args.contains("max") ? args.at("max").as_int64() : kDefaultMax, 1));
+    q.max = max;
     std::error_code ec;
     if (!std::filesystem::exists(q.root, ec)) {
         co_return fail(std::format("{}: no such file or directory", q.root.string()));

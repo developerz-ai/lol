@@ -25,6 +25,27 @@ struct Found {
     std::filesystem::file_time_type mtime;
 };
 
+// A literal prefix below `base` that passes through a symlink: the walk never follows one, so
+// `src/link/*.ts` must not list what `src/**/*.ts` skips.
+bool through_symlink(const std::filesystem::path& base, const std::filesystem::path& root) {
+    const auto rel = root.lexically_relative(base);
+    if (rel.empty() || rel.begin()->string() == "..") {
+        return false; // an absolute prefix elsewhere: the caller named it
+    }
+    auto at = base;
+    for (const auto& part : rel) {
+        if (part == ".") {
+            continue;
+        }
+        at /= part;
+        std::error_code ec;
+        if (std::filesystem::is_symlink(std::filesystem::symlink_status(at, ec))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     const std::string pattern(args.at("pattern").as_string());
     if (pattern.empty()) {
@@ -35,20 +56,27 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
     if (!std::filesystem::is_directory(base, ec)) {
         co_return fail(std::format("{}: not a directory", base.string()));
     }
+    auto alternatives = search::expand_braces(pattern);
+    if (!alternatives) {
+        co_return fail(alternatives.error());
+    }
     std::map<std::filesystem::path, std::filesystem::file_time_type> hits;
     std::size_t unreadable = 0;
-    for (const auto& alt : search::expand_braces(pattern)) {
+    for (const auto& alt : *alternatives) {
         const auto split = search::split_glob(alt);
         const auto root = split.prefix.empty() ? base
                                                : (std::filesystem::path(split.prefix).is_absolute()
                                                       ? std::filesystem::path(split.prefix)
                                                       : base / split.prefix)
                                                      .lexically_normal();
-        if (!std::filesystem::is_directory(root, ec)) {
+        if (!std::filesystem::is_directory(root, ec) || through_symlink(base, root)) {
             continue;
         }
         const auto stats = search::walk(
-            search::WalkOptions{.root = root, .skip = {ctx.scratch_dir}, .gitignore = true},
+            search::WalkOptions{.root = root,
+                                .skip = {ctx.scratch_dir},
+                                .gitignore = true,
+                                .root_may_be_ignored = !split.prefix.empty()},
             [&](const search::WalkEntry& e) {
                 if (search::wildmatch(split.rest, e.rel)) {
                     std::error_code mec;

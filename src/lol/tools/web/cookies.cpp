@@ -12,6 +12,10 @@ namespace lol::tools::web {
 
 namespace {
 
+// RFC 6265bis § 5.6: a cookie lives at most 400 days, whatever Expires or Max-Age say. That also
+// keeps every expiry inside the clock's range.
+constexpr std::chrono::seconds kMaxLifetime = std::chrono::days(400);
+
 std::string lower(std::string_view s) {
     std::string out(s);
     std::ranges::transform(
@@ -141,7 +145,9 @@ std::optional<Clock::time_point> parse_http_date(std::string_view text) {
     tm.tm_hour = hh;
     tm.tm_min = mm;
     tm.tm_sec = ss;
-    return Clock::from_time_t(::timegm(&tm));
+    // Year 9999 fits time_t but not the clock's nanosecond count: clamp before converting.
+    const std::time_t latest = Clock::to_time_t(Clock::time_point::max());
+    return Clock::from_time_t(std::min(::timegm(&tm), latest));
 }
 
 std::optional<Cookie>
@@ -156,7 +162,6 @@ parse_set_cookie(std::string_view header, const UrlParts& request, Clock::time_p
              .value = std::string(trim(pair.substr(eq + 1))),
              .domain = request.host,
              .path = default_path(request.path),
-             .host_only = true,
              .secure = false,
              .expires = std::nullopt,
              .created = now};
@@ -184,8 +189,9 @@ parse_set_cookie(std::string_view header, const UrlParts& request, Clock::time_p
                 (d.find('.') == std::string::npos && d != request.host)) {
                 return std::nullopt;
             }
-            c.domain = d;
-            c.host_only = false;
+            // Without a public suffix list "co.uk" and "github.io" cannot be told from
+            // "example.com", so a Domain never widens a cookie: it stays host-only and can never
+            // reach another site under a shared suffix.
         } else if (key == "path" && !val.empty() && val.front() == '/') {
             c.path = std::string(val);
         } else if (key == "secure") {
@@ -193,13 +199,17 @@ parse_set_cookie(std::string_view header, const UrlParts& request, Clock::time_p
         } else if (key == "max-age") {
             long long secs = 0;
             if (to_int(val, secs)) {
-                max_age = secs <= 0 ? Clock::time_point::min() : now + std::chrono::seconds(secs);
+                max_age = secs <= 0 ? Clock::time_point::min()
+                                    : now + std::min(std::chrono::seconds(secs), kMaxLifetime);
             }
         } else if (key == "expires") {
             expires = parse_http_date(val);
         }
     }
     c.expires = max_age ? max_age : expires;
+    if (c.expires && *c.expires > now + kMaxLifetime) {
+        c.expires = now + kMaxLifetime;
+    }
     return c;
 }
 
@@ -245,9 +255,7 @@ std::string CookieJar::header_for(std::string_view url, Clock::time_point now) c
             if (c.expires && *c.expires <= now) {
                 continue;
             }
-            const bool host_ok =
-                c.host_only ? req->host == c.domain : domain_match(req->host, c.domain);
-            if (!host_ok || !path_match(req->path, c.path) ||
+            if (req->host != c.domain || !path_match(req->path, c.path) ||
                 (c.secure && req->scheme != "https")) {
                 continue;
             }

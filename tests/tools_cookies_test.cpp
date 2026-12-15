@@ -28,6 +28,30 @@ TEST_CASE("a Domain that does not cover the host, or a bare TLD, is rejected",
     CHECK_FALSE(parse_set_cookie("a=1; Domain=xample.com", at("https://example.com/"), now0));
 }
 
+TEST_CASE("a cookie for a shared suffix never reaches another site under it",
+          "[tools][web][cookies]") {
+    CookieJar jar;
+    jar.store("https://a.co.uk/", {"t=1; Domain=co.uk; Path=/"}, now0);
+    jar.store("https://alice.github.io/", {"u=1; Domain=github.io; Path=/"}, now0);
+    CHECK(jar.header_for("https://b.co.uk/", now0).empty());
+    CHECK(jar.header_for("https://mallory.github.io/", now0).empty());
+    CHECK(jar.header_for("https://a.co.uk/", now0) == "t=1");
+    CHECK(jar.header_for("https://alice.github.io/", now0) == "u=1");
+}
+
+TEST_CASE("Expires and Max-Age past the clock's range are capped at 400 days",
+          "[tools][web][cookies]") {
+    const auto far = parse_set_cookie(
+        "a=1; Expires=Fri, 31 Dec 9999 23:59:59 GMT", at("https://a.example/"), now0);
+    REQUIRE(far);
+    CHECK(far.value_or(Cookie{}).expires == now0 + std::chrono::days(400));
+    const auto huge =
+        parse_set_cookie("b=1; Max-Age=9223372036854775807", at("https://a.example/"), now0);
+    REQUIRE(huge);
+    CHECK(huge.value_or(Cookie{}).expires == now0 + std::chrono::days(400));
+    CHECK(parse_http_date("Fri, 31 Dec 9999 23:59:59 GMT").has_value());
+}
+
 TEST_CASE("Set-Cookie attributes are parsed", "[tools][web][cookies]") {
     const auto parsed = parse_set_cookie(
         "sid=\"abc\"; Domain=.Example.com; Path=/app; Secure; HttpOnly; Max-Age=60",
@@ -37,8 +61,7 @@ TEST_CASE("Set-Cookie attributes are parsed", "[tools][web][cookies]") {
     const Cookie c = parsed.value_or(Cookie{});
     CHECK(c.name == "sid");
     CHECK(c.value == "abc");
-    CHECK(c.domain == "example.com");
-    CHECK_FALSE(c.host_only);
+    CHECK(c.domain == "www.example.com"); // a Domain never widens a cookie past its host
     CHECK(c.path == "/app");
     CHECK(c.secure);
     CHECK(c.expires == now0 + 60s);
@@ -46,7 +69,6 @@ TEST_CASE("Set-Cookie attributes are parsed", "[tools][web][cookies]") {
     const auto parsed_d = parse_set_cookie("x=1", at("http://h.example/a/b/c"), now0);
     REQUIRE(parsed_d);
     const Cookie d = parsed_d.value_or(Cookie{});
-    CHECK(d.host_only);
     CHECK(d.path == "/a/b");
     CHECK_FALSE(d.expires);
 }
@@ -62,7 +84,7 @@ TEST_CASE("HTTP dates parse in the common forms", "[tools][web][cookies]") {
     CHECK_FALSE(parse_http_date("Wed, 32 Oct 2015 07:28:00 GMT"));
 }
 
-TEST_CASE("the jar applies host, domain, path and secure rules", "[tools][web][cookies]") {
+TEST_CASE("the jar applies host, path and secure rules", "[tools][web][cookies]") {
     CookieJar jar;
     jar.store("https://www.example.com/app/login",
               {"host=1",
@@ -74,7 +96,7 @@ TEST_CASE("the jar applies host, domain, path and secure rules", "[tools][web][c
     CHECK(jar.header_for("https://www.example.com/app/x", now0) == "host=1; dom=2; sec=4");
     CHECK(jar.header_for("https://www.example.com/app/admin/x", now0) ==
           "deep=3; host=1; dom=2; sec=4");
-    CHECK(jar.header_for("http://api.example.com/", now0) == "dom=2");
+    CHECK(jar.header_for("http://api.example.com/", now0).empty());
     CHECK(jar.header_for("https://example.org/", now0).empty());
     CHECK(jar.header_for("https://www.example.com/application", now0) == "dom=2; sec=4");
 }

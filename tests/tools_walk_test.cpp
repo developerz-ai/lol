@@ -1,6 +1,7 @@
 #include "lol/tools/walk.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <sys/stat.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -14,9 +15,13 @@ using namespace lol::tools::search;
 namespace {
 
 std::vector<std::string> walked(const std::filesystem::path& root,
-                                std::vector<std::filesystem::path> skip = {}) {
+                                std::vector<std::filesystem::path> skip = {},
+                                bool root_may_be_ignored = false) {
     std::vector<std::string> out;
-    (void)walk(WalkOptions{.root = root, .skip = std::move(skip), .gitignore = true},
+    (void)walk(WalkOptions{.root = root,
+                           .skip = std::move(skip),
+                           .gitignore = true,
+                           .root_may_be_ignored = root_may_be_ignored},
                [&](const WalkEntry& e) {
                    out.push_back(e.rel);
                    return true;
@@ -58,11 +63,35 @@ TEST_CASE("wildmatch refuses what git refuses", "[tools][walk]") {
     }
 }
 
+TEST_CASE("wildmatch with many stars and a missing suffix stays polynomial", "[tools][walk]") {
+    const std::string path(200, 'a');
+    CHECK_FALSE(wildmatch("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", path));
+    CHECK_FALSE(wildmatch("**/*a*a*a*a*a*a*a*a*a*a*a*a*b", "x/y/" + path));
+    CHECK(wildmatch("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a", path));
+}
+
+TEST_CASE("expand_braces refuses past its budget instead of materialising it", "[tools][walk]") {
+    std::string over;
+    for (int i = 0; i < 25; ++i) {
+        over += "{a,b}";
+    }
+    const auto refused = expand_braces(over);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().find("more than 1024 brace alternatives") != std::string::npos);
+    CHECK(expand_braces("{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}")
+              .value_or(std::vector<std::string>{})
+              .size() == 1024);
+}
+
 TEST_CASE("expand_braces and split_glob", "[tools][walk]") {
-    CHECK(expand_braces("x{y}") == std::vector<std::string>{"x{y}"});
-    CHECK(expand_braces("*.{ts,tsx}") == std::vector<std::string>{"*.ts", "*.tsx"});
-    CHECK(expand_braces("{a,b}/{c,d}") == std::vector<std::string>{"a/c", "a/d", "b/c", "b/d"});
-    CHECK(expand_braces("{a,{b,c}}") == std::vector<std::string>{"a", "b", "c"});
+    CHECK(expand_braces("x{y}").value_or(std::vector<std::string>{}) ==
+          std::vector<std::string>{"x{y}"});
+    CHECK(expand_braces("*.{ts,tsx}").value_or(std::vector<std::string>{}) ==
+          std::vector<std::string>{"*.ts", "*.tsx"});
+    CHECK(expand_braces("{a,b}/{c,d}").value_or(std::vector<std::string>{}) ==
+          std::vector<std::string>{"a/c", "a/d", "b/c", "b/d"});
+    CHECK(expand_braces("{a,{b,c}}").value_or(std::vector<std::string>{}) ==
+          std::vector<std::string>{"a", "b", "c"});
 
     CHECK(split_glob("*.ts").prefix.empty());
     CHECK(split_glob("src/api/**/*.ts").prefix == "src/api");
@@ -155,6 +184,27 @@ TEST_CASE("walk of a subdirectory still honours the repo root's rules", "[tools]
     (void)put(t, "src/gen/b.cpp", "x");
 
     CHECK(walked(t / "src") == std::vector<std::string>{"a.cpp"});
+}
+
+TEST_CASE("walk: a FIFO named .gitignore does not hang the walk", "[tools][walk]") {
+    const TempDir t;
+    (void)put(t, "a.txt", "x");
+    REQUIRE(::mkfifo((t / ".gitignore").c_str(), 0600) == 0);
+    CHECK(walked(t.path()) == std::vector<std::string>{"a.txt"});
+}
+
+TEST_CASE("walk: a glob root under an ignored directory is skipped only when asked",
+          "[tools][walk]") {
+    const TempDir t;
+    std::filesystem::create_directories(t / ".git");
+    (void)put(t, ".gitignore", "gen/\na/b/\nk/*\n!k/keep/\n");
+    (void)put(t, "gen/out.ts", "x");
+    (void)put(t, "a/b/c/d.ts", "x");
+    (void)put(t, "k/keep/e.ts", "x");
+    CHECK(walked(t / "gen", {}, true).empty());
+    CHECK(walked(t / "a/b/c", {}, true).empty());
+    CHECK(walked(t / "k/keep", {}, true) == std::vector<std::string>{"e.ts"});
+    CHECK(walked(t / "gen") == std::vector<std::string>{"out.ts"}); // a named root is walked
 }
 
 TEST_CASE("walk stops when the callback says so", "[tools][walk]") {

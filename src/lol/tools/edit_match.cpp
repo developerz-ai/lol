@@ -13,6 +13,8 @@ namespace lol::tools::edit {
 namespace {
 
 constexpr std::size_t kHintLines = 12;
+constexpr std::size_t kMaxLineOccurrences = 64; // a line seen more often votes for nothing
+constexpr std::size_t kMaxVoteWork = 1UZ << 20; // occurrence visits per miss hint
 
 struct Line {
     std::size_t begin = 0; // first byte
@@ -184,6 +186,9 @@ std::vector<Span> find_lines(std::string_view text, std::string_view old, Norm n
         want.push_back(norm(old.substr(l.begin, l.end - l.begin)));
         any = any || !want.back().empty();
     }
+    if (old.ends_with('\n')) {
+        want.emplace_back(); // `a\n\n`: the blank last line is part of what must match
+    }
     if (old.empty() || !any) {
         return {};
     }
@@ -346,22 +351,34 @@ std::string miss_hint(std::string_view text, std::string_view old, std::string_v
             where[std::move(n)].push_back(i);
         }
     }
+    // A line that occurs everywhere says nothing about where `old` was meant to go, and voting
+    // with it costs lines × occurrences: such lines are skipped, and the total work is bounded.
     std::map<std::ptrdiff_t, std::size_t> votes;
     const auto old_lines = split_lines(old);
-    for (std::size_t j = 0; j < old_lines.size(); ++j) {
+    bool too_common = false;
+    std::size_t work = 0;
+    for (std::size_t j = 0; j < old_lines.size() && work < kMaxVoteWork; ++j) {
         const auto n =
             collapse(old.substr(old_lines[j].begin, old_lines[j].end - old_lines[j].begin));
         if (n.empty()) {
             continue;
         }
         if (const auto it = where.find(n); it != where.end()) {
+            if (it->second.size() > kMaxLineOccurrences) {
+                too_common = true;
+                continue;
+            }
+            work += it->second.size();
             for (const auto i : it->second) {
                 ++votes[static_cast<std::ptrdiff_t>(i) - static_cast<std::ptrdiff_t>(j)];
             }
         }
     }
     if (votes.empty()) {
-        return "`old` not found, and none of its lines occur in the file; read the file again";
+        return too_common ? "`old` not found, and its lines are too common in the file to "
+                            "locate a region; read the file again around the place you mean"
+                          : "`old` not found, and none of its lines occur in the file; read the "
+                            "file again";
     }
     const auto best = std::ranges::max_element(votes, [](const auto& a, const auto& b) {
                           return a.second < b.second;
@@ -456,7 +473,9 @@ bool inside_git_dir(const std::filesystem::path& p) {
     return std::ranges::any_of(p, [](const std::filesystem::path& part) { return part == ".git"; });
 }
 
-std::optional<std::string> refuse_path(const std::filesystem::path& p) {
+namespace {
+
+std::optional<std::string> refuse_one(const std::filesystem::path& p) {
     if (inside_git_dir(p)) {
         return std::format("{}: refusing to write inside .git/ (git executes hooks and config "
                            "there); use git commands through bash",
@@ -468,6 +487,33 @@ std::optional<std::string> refuse_path(const std::filesystem::path& p) {
                            *cmd);
     }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<std::string> refuse_path(const std::filesystem::path& p) {
+    if (auto r = refuse_one(p)) {
+        return r;
+    }
+    // The write goes through symlinks: judge where it lands too (`notes` → .git/config).
+    std::error_code ec;
+    const auto real = std::filesystem::weakly_canonical(p, ec);
+    if (!ec && real != p.lexically_normal()) {
+        if (auto r = refuse_one(real)) {
+            return std::format("{} resolves to {}", p.string(), *r);
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::filesystem::path> write_targets(const std::filesystem::path& p) {
+    std::vector<std::filesystem::path> out{p};
+    std::error_code ec;
+    auto real = std::filesystem::weakly_canonical(p, ec);
+    if (!ec && real != p.lexically_normal()) {
+        out.push_back(std::move(real));
+    }
+    return out;
 }
 
 std::size_t omission_placeholder(std::string_view content) {

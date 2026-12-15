@@ -67,7 +67,9 @@ public:
     [[nodiscard]] boost::asio::awaitable<bool> wait_for(std::chrono::milliseconds limit);
     // Asks the job to die (ladder on its strand); settles normally afterwards.
     void kill(std::string reason);
-    // Blocking ladder, for owners that are going away (TaskTable destructor).
+    // Blocking ladder, for owners that are going away (TaskTable destructor). Callable from any
+    // thread: it runs on the job's strand (or right here when the executor no longer runs), so it
+    // never races the supervisor reaping the child.
     void kill_sync(std::string reason) noexcept;
 
     // Callbacks run on the job's strand once it settles (registered before or after).
@@ -94,6 +96,7 @@ private:
     boost::asio::awaitable<void> watch_silence();
     boost::asio::awaitable<void> supervise();
     boost::asio::awaitable<void> do_kill(std::string reason);
+    void stop_now(const std::string& reason) noexcept; // the ladder itself; strand or idle only
     void settle();
 
     Strand strand_;

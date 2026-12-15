@@ -44,6 +44,19 @@ enum class CommitScope : std::uint8_t {
 };
 [[nodiscard]] CommitScope commit_scope(std::string_view command);
 
+// The commit a command would make, as far as it can be known before it runs.
+struct CommitPlan {
+    CommitScope scope = CommitScope::none;
+    std::filesystem::path dir{}; // the repository it commits in (cwd, after `cd` and `git -C`)
+    std::string unknown{};       // non-empty: why that repository cannot be known beforehand
+    // Non-empty when the same call stages before committing, so the index scanned now is not the
+    // one committed: the two halves, re-quoted, to run as separate calls.
+    std::string stage_part{};
+    std::string commit_part{};
+};
+
+[[nodiscard]] CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd);
+
 struct SecretHit {
     std::string file{};
     std::uint64_t line = 0; // line in the new file, 0 when unknown

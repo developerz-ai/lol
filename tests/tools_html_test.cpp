@@ -30,6 +30,39 @@ TEST_CASE("entities decode, unknown ones stay literal", "[tools][web][html]") {
     CHECK(decode_entities("&#0;") == "\xEF\xBF\xBD");
 }
 
+TEST_CASE("a hidden article never beats a visible main", "[tools][web][html]") {
+    const auto page = extract("<body><div hidden><article><p>hidden text that must not show up "
+                              "anywhere</p></article></div><main><p>the visible main text of "
+                              "this page</p></main></body>",
+                              "https://a.example/");
+    CHECK(page.markdown == "the visible main text of this page");
+}
+
+TEST_CASE("one very wide row cuts the table instead of padding every row", "[tools][web][html]") {
+    std::string html = "<table><tr>";
+    for (int i = 0; i < 1000; ++i) {
+        html += "<td>c</td>";
+    }
+    html += "</tr>";
+    for (int i = 0; i < 1000; ++i) {
+        html += "<tr><td>r</td></tr>";
+    }
+    html += "</table>";
+    const auto md = extract(html, "https://a.example/", false).markdown;
+    CHECK(md.ends_with("[table cut at 64 columns]"));
+    CHECK(md.size() < 1001UZ * 64 * 5); // 64 columns of " x |" per row, not 1000
+}
+
+TEST_CASE("bare ampersands decode in one pass and keep their text", "[tools][web][html]") {
+    std::string text;
+    for (int i = 0; i < 20000; ++i) {
+        text += "a & b ";
+    }
+    CHECK(decode_entities(text) == text);
+    CHECK(decode_entities("&amp;" + std::string(40, 'x') + ";") ==
+          "&" + std::string(40, 'x') + ";");
+}
+
 TEST_CASE("relative URLs resolve against the base", "[tools][web][html]") {
     CHECK(resolve_url("https://a.example/x/y", "z") == "https://a.example/x/z");
     CHECK(resolve_url("https://a.example/x/y", "/root") == "https://a.example/root");

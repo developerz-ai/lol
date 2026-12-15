@@ -88,6 +88,13 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
          },
          Verdict::billing,
          "billing"},
+        {"a lint annotation naming a payment file is no billing stop",
+         [](PrFacts& f) {
+             f.checks[1].state = CheckState::failure;
+             f.checks[1].annotations = {"payment.cpp: unused variable 'x'"};
+         },
+         Verdict::failing,
+         "1 failed"},
         {"conflicts",
          [](PrFacts& f) { f.mergeable = "CONFLICTING"; },
          Verdict::unmergeable,
@@ -139,7 +146,30 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
          },
          Verdict::stalled,
          "more than 2 h"},
+        {"old commit first seen now: queued check is not stalled",
+         [](PrFacts& f) {
+             f.checks[1].state = CheckState::pending;
+             f.head_committed = test_now() - 5h;
+             f.head_seen = test_now() - 1min;
+         },
+         Verdict::pending,
+         "1 running"},
         {"no checks yet", [](PrFacts& f) { f.checks.clear(); }, Verdict::pending, "register"},
+        {"old commit first seen now: no checks yet is not stalled",
+         [](PrFacts& f) {
+             f.checks.clear();
+             f.head_committed = test_now() - 3h;
+             f.head_seen = test_now() - 1min;
+         },
+         Verdict::pending,
+         "register"},
+        {"no checks 20 min after first seen",
+         [](PrFacts& f) {
+             f.checks.clear();
+             f.head_seen = test_now() - 20min;
+         },
+         Verdict::stalled,
+         "15 min"},
         {"no checks for 20 min",
          [](PrFacts& f) {
              f.checks.clear();
@@ -168,6 +198,14 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
          },
          Verdict::threads,
          "unresolved"},
+        {"a required review is missing",
+         [](PrFacts& f) { f.review_decision = "REVIEW_REQUIRED"; },
+         Verdict::unmergeable,
+         "required review"},
+        {"more than 100 checks is never green",
+         [](PrFacts& f) { f.checks_incomplete = true; },
+         Verdict::unmergeable,
+         "more than 100 checks"},
         {"blocked by rules",
          [](PrFacts& f) { f.merge_state = "BLOCKED"; },
          Verdict::unmergeable,

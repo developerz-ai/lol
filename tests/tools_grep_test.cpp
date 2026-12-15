@@ -160,6 +160,67 @@ TEST_CASE("grep: rg and the fallback give the same result", "[tools][grep]") {
     }
 }
 
+TEST_CASE("grep fallback keeps at most max matches and counts the rest", "[tools][grep]") {
+    const TempDir t;
+    std::string many;
+    for (int i = 0; i < 1000; ++i) {
+        many += "x\n";
+    }
+    (void)put(t, "a.txt", many);
+    (void)put(t, "b.txt", many);
+    auto q = query(t, "x");
+    q.max = 3;
+    const auto found = search::grep_fallback(q);
+    REQUIRE(found.has_value());
+    std::size_t kept = 0;
+    for (const auto& f : found->files) {
+        kept += f.lines.size();
+    }
+    CHECK(kept == 3);
+    CHECK(found->omitted == 1997);
+    CHECK(search::render_grep(*found, 3).ends_with("1997 more matches; narrow the pattern or "
+                                                   "raise max"));
+}
+
+TEST_CASE("grep: a glob never brings back a gitignored file", "[tools][grep]") {
+    const TempDir t;
+    std::filesystem::create_directories(t / ".git");
+    (void)put(t, ".gitignore", "private.txt\n");
+    (void)put(t, "private.txt", "needle\n");
+    (void)put(t, "public.txt", "needle\n");
+    ToolHarness h;
+    h.cwd = t.path();
+    const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "*.txt"}});
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content == "public.txt:1:needle");
+    auto q = query(t, "needle");
+    q.glob = "*.txt";
+    const auto found = search::grep_fallback(q);
+    REQUIRE(found.has_value());
+    CHECK(search::render_grep(*found, 200) == "public.txt:1:needle");
+}
+
+TEST_CASE("grep: a file named - is searched, not stdin", "[tools][grep]") {
+    const TempDir t;
+    (void)put(t, "-", "needle\n");
+    ToolHarness h;
+    h.cwd = t.path();
+    const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"path", "-"}});
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.ends_with(":1:needle"));
+}
+
+TEST_CASE("grep: an over-budget brace glob is an error", "[tools][grep]") {
+    const TempDir t;
+    auto q = query(t, "x");
+    for (int i = 0; i < 12; ++i) {
+        q.glob += "{a,b}";
+    }
+    const auto found = search::grep_fallback(q);
+    REQUIRE_FALSE(found.has_value());
+    CHECK(found.error().find("brace alternatives") != std::string::npos);
+}
+
 TEST_CASE("grep: no matches is a result, not an error", "[tools][grep]") {
     const TempDir t;
     fixture(t);
@@ -180,8 +241,10 @@ TEST_CASE("parse_rg_json reads matches, context and non-UTF-8 lines", "[tools][g
         "\n"
         R"({"type":"match","data":{"path":{"text":"b.bin"},"lines":{"bytes":"aGk="},"line_number":7}})"
         "\n"
+        R"({"type":"match","data":{"path":{"bytes":"Yy5iaW4="},"lines":{"text":"yo\n"},"line_number":1}})"
+        "\n"
         R"({"type":"match","data":{"path":{"text":"cut")");
-    CHECK(search::render_grep(f, 10) == "a.txt-1-before\na.txt:2:hit\nb.bin:7:hi");
+    CHECK(search::render_grep(f, 10) == "a.txt-1-before\na.txt:2:hit\nb.bin:7:hi\nc.bin:1:yo");
 }
 
 TEST_CASE("grep: `--` separates context groups only when context was asked for", "[tools][grep]") {

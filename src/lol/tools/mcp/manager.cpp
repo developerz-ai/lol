@@ -128,6 +128,10 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
     void begin_connect(Server& s, Pending& out) {
         s.gen = ++next_gen;
         s.connecting = true;
+        // A refresh of the old generation exits on the gen check; its flags must not block the
+        // new generation's refreshes.
+        s.refreshing = false;
+        s.refresh_pending = false;
         if (s.state != State::ready) {
             s.state = State::connecting;
         }
@@ -247,8 +251,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 const std::scoped_lock lock(self->mu);
                 const auto it = self->servers.find(name);
                 if (it == self->servers.end() || it->second.gen != gen || !it->second.client) {
-                    if (it != self->servers.end()) {
-                        it->second.refreshing = false;
+                    if (it != self->servers.end() && it->second.gen == gen) {
+                        it->second.refreshing = false; // only the owning generation touches it
                     }
                     co_return;
                 }
@@ -345,10 +349,11 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     }
                 }
             }
-            self->spawn(pending);
+            // Old servers go first: a replacement may need the port or lock its predecessor holds.
             for (auto& c : to_close) {
                 co_await c->transport().close();
             }
+            self->spawn(pending);
             const std::scoped_lock lock(self->mu);
             if (!self->dirty) {
                 self->reconciling = false;
@@ -404,6 +409,19 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         if (serialized <= options.result_cap) {
             return r;
         }
+        // The cap holds for an image too: one that does not fit is dropped, and the result says
+        // so (an image cannot be cut or read back in parts).
+        if (r.image && r.image->base64.size() > options.result_cap) {
+            r.content += std::format("\n[image omitted: {} ({} bytes base64) is over the {}-byte "
+                                     "result cap]",
+                                     r.image->media_type,
+                                     r.image->base64.size(),
+                                     options.result_cap);
+            r.image.reset();
+        }
+        if (r.content.size() <= options.result_cap) {
+            return r;
+        }
         const auto id = ctx.call_id.empty() ? std::string(wire) : ctx.call_id;
         auto saved = spill_text(ctx.scratch_dir / "mcp", id, r.content);
         const auto hint =
@@ -437,17 +455,41 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                                                std::string server,
                                                std::string tool,
                                                std::string wire,
+                                               std::string fp,
                                                json::object args,
                                                const Ctx& ctx) {
         {
             const std::scoped_lock lock(self->mu);
-            if (self->deferred_tools.contains(wire) && !self->schema_shown.contains(wire)) {
+            if (self->stopped) {
+                co_return fail("mcp is shut down");
+            }
+            // The registry entry was built for one config revision; a same-named replacement may
+            // have different tools, so a call through a stale entry is refused, never forwarded.
+            if (const auto it = self->servers.find(server);
+                it != self->servers.end() && it->second.fp != fp) {
+                co_return fail(std::format("mcp server {} was reconfigured; {} is from the old "
+                                           "config and is refreshed at the next turn",
+                                           server,
+                                           wire));
+            }
+            const auto shown_key = [&]() -> std::string {
+                const auto it = self->servers.find(server);
+                if (it == self->servers.end()) {
+                    return {};
+                }
+                const auto t = std::ranges::find(it->second.tools, tool, &ToolDef::name);
+                return t == it->second.tools.end() ? std::string()
+                                                   : wire + '\0' + json::serialize(t->input_schema);
+            }();
+            if (self->deferred_tools.contains(wire) && !shown_key.empty() &&
+                !self->schema_shown.contains(shown_key)) {
                 // Many servers: the prompt carries names only; the schema comes on first use.
                 const auto it = self->servers.find(server);
                 if (it != self->servers.end()) {
                     const auto t = std::ranges::find(it->second.tools, tool, &ToolDef::name);
                     if (t != it->second.tools.end()) {
-                        self->schema_shown.insert(wire);
+                        // keyed by the schema too: a list_changed that alters it shows it again
+                        self->schema_shown.insert(shown_key);
                         co_return fail(std::format(
                             "first use of {}: its full input schema is below; call it again with "
                             "arguments that match it\n{}",
@@ -511,7 +553,19 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         auto r =
             co_await client->call(tool, std::move(args), Clock::now() + self->options.call_timeout);
         if (!r) {
-            if (!client->transport().alive()) {
+            if (r.error().kind == RpcError::Kind::session_expired) {
+                // Not a failure of the server: the next call opens a fresh session at once. This
+                // call is not replayed (it may have run).
+                const std::scoped_lock lock(self->mu);
+                if (auto it = self->servers.find(server);
+                    it != self->servers.end() && it->second.client == client) {
+                    auto& s = it->second;
+                    s.state = State::down;
+                    s.client.reset();
+                    s.reason = "session expired; a new session opens on the next call";
+                    s.retry_at = Clock::now();
+                }
+            } else if (!client->transport().alive()) {
                 const std::scoped_lock lock(self->mu);
                 if (auto it = self->servers.find(server);
                     it != self->servers.end() && it->second.client == client) {
@@ -533,6 +587,7 @@ asio::awaitable<ToolResult> call_tool(std::weak_ptr<Manager::Impl> weak,
                                       std::string server,
                                       std::string raw,
                                       std::string wire,
+                                      std::string fp,
                                       const Args& args,
                                       Ctx& ctx) {
     auto self = weak.lock();
@@ -541,7 +596,8 @@ asio::awaitable<ToolResult> call_tool(std::weak_ptr<Manager::Impl> weak,
     }
     co_return co_await asio::co_spawn(
         self->strand,
-        Manager::Impl::do_call(self, std::move(server), std::move(raw), std::move(wire), args, ctx),
+        Manager::Impl::do_call(
+            self, std::move(server), std::move(raw), std::move(wire), std::move(fp), args, ctx),
         asio::use_awaitable);
 }
 
@@ -601,7 +657,8 @@ bool Manager::reload_if_changed(ConfigWatch& watch, const EnvLookup& env) {
 void Manager::sync(Registry& registry) {
     const std::scoped_lock lock(impl_->mu);
     registry.remove_prefix("mcp__");
-    impl_->names.clear();
+    // Wire names are kept for the whole session: a retired name stays reserved, so a stale call
+    // can never reach a tool that later took the same name.
     impl_->deferred_tools.clear();
     std::size_t total = 0;
     for (const auto& [name, s] : impl_->servers) {
@@ -616,8 +673,9 @@ void Manager::sync(Registry& registry) {
             tool.name = wire;
             tool.description = defer ? one_line(t.description) : t.description;
             tool.schema = defer ? json::object{{"type", "object"}} : t.input_schema;
-            tool.run = [weak, srv = server, raw = t.name, wire](const Args& args, Ctx& ctx) {
-                return call_tool(weak, srv, raw, wire, args, ctx);
+            tool.run = [weak, srv = server, raw = t.name, wire, fp = s.fp](const Args& args,
+                                                                           Ctx& ctx) {
+                return call_tool(weak, srv, raw, wire, fp, args, ctx);
             };
             if (defer) {
                 impl_->deferred_tools.emplace(wire, ToolRef{.server = server, .tool = t.name});

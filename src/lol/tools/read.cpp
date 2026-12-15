@@ -30,6 +30,7 @@ constexpr std::size_t kMaxListing = 200;
 constexpr std::size_t kMaxSuggestions = 5;
 constexpr std::size_t kMaxImageBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kMaxPdfText = 4UZ * 1024 * 1024;
+constexpr std::size_t kMaxReadBytes = 512UZ * 1024 * 1024; // read loads the whole file
 constexpr milliseconds kPdfDeadline{60'000};
 
 std::string base64(std::string_view in) {
@@ -215,11 +216,21 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
     if (!std::filesystem::is_regular_file(status)) {
         co_return fail(std::format("{} is not a regular file", path.string()));
     }
-    auto file = MappedFile::open(path);
+    // Plain reads, never a mapping: a file another process truncates while it is read must give
+    // short data, not SIGBUS.
+    const auto size = std::filesystem::file_size(path, ec);
+    if (!ec && size > kMaxReadBytes) {
+        co_return fail(std::format("{} is {} bytes; read loads at most {} bytes. Use grep on it, "
+                                   "or bash (sed -n 'A,Bp', tail -n) for a slice",
+                                   path.string(),
+                                   size,
+                                   kMaxReadBytes));
+    }
+    auto file = read_file(path);
     if (!file) {
         co_return fail(file.error());
     }
-    const auto bytes = file->view();
+    const std::string_view bytes = *file;
     if (const auto type = image_type(bytes); !type.empty()) {
         if (bytes.size() > kMaxImageBytes) {
             co_return fail(std::format("{}: {} image of {} bytes is too large to show (max {})",
@@ -254,8 +265,16 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
             co_return fail(std::format(
                 "pdftotext {} failed (exit {}): {}", path.string(), text->exit_code, text->err));
         }
-        co_return ok(
-            std::format("PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit)));
+        auto shown =
+            std::format("PDF {} as text:\n{}", path.string(), numbered(text->out, offset, limit));
+        if (text->truncated) {
+            shown += std::format("\n[the extracted text was cut at {} bytes: later pages are not "
+                                 "available here; run `pdftotext -f N -l M {} -` through bash for "
+                                 "them]",
+                                 kMaxPdfText,
+                                 path.string());
+        }
+        co_return ok(std::move(shown));
     }
     if (looks_binary(bytes)) {
         co_return fail(

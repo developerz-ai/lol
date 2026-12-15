@@ -179,6 +179,54 @@ TEST_CASE("API requests carry the vendor's auth and shape", "[tools][web][search
     CHECK(hits->size() == 1);
 }
 
+TEST_CASE("search errors never carry the response body", "[tools][web][search]") {
+    test::ToolHarness h;
+    test::ScriptedHttp http;
+    http.on("https://api.tavily.com/search", test::response(401, "echo: key=kt-secret"));
+    auto tavily = make_search_backend({.backend = "tavily", .key = "kt-secret"}, http);
+    const auto r = test::run(h.io, (*tavily)->search("q", 3));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("kt-secret") == std::string::npos);
+    const auto bad = parse_brave("not json, key=kb-secret");
+    REQUIRE_FALSE(bad);
+    CHECK(bad.error().find("kb-secret") == std::string::npos);
+}
+
+TEST_CASE("a results parent of the wrong type is a shape error", "[tools][web][search]") {
+    const auto r = parse_brave(R"({"web":[]})");
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("unexpected response shape") != std::string::npos);
+}
+
+TEST_CASE("a DuckDuckGo redirect with no body is an error, not zero results",
+          "[tools][web][search]") {
+    test::ToolHarness h;
+    test::ScriptedHttp http;
+    http.on("https://html.duckduckgo.com/html/?q=x",
+            test::response(302, "", {{"Location", "https://duckduckgo.com/"}}));
+    auto ddg = make_search_backend({.backend = "duckduckgo"}, http);
+    REQUIRE(ddg);
+    const auto r = test::run(h.io, (*ddg)->search("x", 3));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().starts_with("duckduckgo: HTTP 302"));
+}
+
+TEST_CASE("only DuckDuckGo's own redirect links are unwrapped", "[tools][web][search]") {
+    const auto hits = parse_duckduckgo(
+        R"(<a class="result__a" href="https://site.example/page?uddg=https%3A%2F%2Fother.example">Site</a>)");
+    REQUIRE(hits);
+    REQUIRE(hits->size() == 1);
+    CHECK(hits->front().url == "https://site.example/page?uddg=https%3A%2F%2Fother.example");
+}
+
+TEST_CASE("a SearXNG URL with a query or fragment is refused", "[tools][web][search]") {
+    test::ScriptedHttp http;
+    const auto b =
+        make_search_backend({.backend = "searxng", .url = "https://sx.example/base?lang=en"}, http);
+    REQUIRE_FALSE(b);
+    CHECK(b.error().find("must not carry a query") != std::string::npos);
+}
+
 TEST_CASE("HTTP errors from an API name the backend and status", "[tools][web][search]") {
     test::ToolHarness h;
     test::ScriptedHttp http;

@@ -90,6 +90,9 @@ private:
 
 // The refusal both edit and write give for a path inside .git/ or a lockfile; nullopt = writable.
 [[nodiscard]] std::optional<std::string> refuse_path(const std::filesystem::path& p);
+// The paths a write to `p` touches: `p`, plus where its symlinks lead when that differs. Every
+// one must pass the ownership check (files_owned).
+[[nodiscard]] std::vector<std::filesystem::path> write_targets(const std::filesystem::path& p);
 
 // Lines like `// ... rest of code` or `# ... existing code ...`: an omission the model left in
 // place of real content. Returns the first such line (1-based), or 0.

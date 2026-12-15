@@ -93,7 +93,7 @@ TEST_CASE("bash reports its process group on spawn, then the same token once it 
     INFO(r.content);
     REQUIRE_FALSE(r.is_error);
     REQUIRE(spawned.size() == 1);
-    CHECK(spawned.front().second.find("/proc/$$/stat") != std::string::npos);
+    CHECK(spawned.front().second == "bash"); // the executable only: arguments may hold secrets
     const auto pgids = pids_in(r.content);
     REQUIRE(pgids.size() == 1);
     CHECK(pgids.front() == spawned.front().first);
@@ -191,6 +191,11 @@ TEST_CASE("leftover processes in the command's group are stopped when it exits",
 TEST_CASE("cancelling a foreground call leaves no process of it alive",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;
+    pid_t pgid = 0;
+    h.services.on_spawn = [&](pid_t g, std::string_view) {
+        pgid = g;
+        return std::uint64_t{1};
+    };
     const auto tool = bash_tool();
     auto ctx = h.ctx();
     auto args = cmd("echo pid=$$; sleep 30 & echo pid=$!; sleep 30");
@@ -200,8 +205,9 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
                    tool.run(args, ctx),
                    asio::bind_cancellation_slot(
                        cancel.slot(), [&](std::exception_ptr, ToolResult) { done = true; }));
-    // let it start and print its pids into the log
-    lol::test::run_until(h.io, [&] { return false; }, milliseconds(300));
+    // the leader and both sleeps are running before the cancel, so the check below is not vacuous
+    REQUIRE(lol::test::run_until(
+        h.io, [&] { return pgid != 0 && group_members(pgid).size() >= 3; }, milliseconds(5000)));
     cancel.emit(asio::cancellation_type::terminal);
     REQUIRE(lol::test::run_until(h.io, [&] { return done; }));
     // The kill ladder runs on the io_context after the cancelled call returns: run it (no other
@@ -226,6 +232,7 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
     lol::test::run_until(
         h.io, [&] { return leftovers().empty() && zombie_children().empty(); }, milliseconds(5000));
     CHECK(leftovers().empty());
+    CHECK(group_members(pgid).empty());
     CHECK(zombie_children().empty());
 }
 
@@ -288,6 +295,54 @@ TEST_CASE("session exit kills every background task", "[tools][bash][concurrency
     }
     CHECK(all_dead(pids));
     CHECK(zombie_children().empty());
+}
+
+TEST_CASE("cd then exit still carries the cwd to the next call", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    std::filesystem::create_directories(h.dir / "sub");
+    const auto r = h.call(bash_tool(), cmd("cd sub; exit 0"));
+    CHECK_FALSE(r.is_error);
+    CHECK(h.cwd == h.dir / "sub");
+    CHECK(h.call(bash_tool(), cmd("cd ..; exit 4")).content.starts_with("exit=4"));
+    CHECK(h.cwd == h.dir.path());
+}
+
+TEST_CASE("a call that stages and commits is refused with the two calls to run instead",
+          "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && echo hi > a.txt")).is_error);
+    const auto r = h.call(bash_tool(), cmd("git add a.txt && git commit -m 'first one'"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("stages and commits at once") != std::string::npos);
+    CHECK(r.content.find("\n  git add a.txt\n") != std::string::npos);
+    CHECK(r.content.find("\n  git commit -m 'first one'") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error); // nothing ran
+}
+
+TEST_CASE("a staged .env on an unborn branch stops `git commit -am`", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(
+        h.call(bash_tool(), cmd("git init -q && printf 'A=1\\n' > .env && git add -f .env"))
+            .is_error);
+    const auto r = h.call(bash_tool(), cmd("git commit -am init"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find(".env") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+}
+
+TEST_CASE("`git -C other commit` scans the other repository's index", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(),
+                         cmd("mkdir other && cd other && git init -q && printf 'A=1\\n' > .env && "
+                             "git add -f .env"))
+                      .is_error);
+    h.cwd = h.dir.path();
+    const auto r = h.call(bash_tool(), cmd("git -C other commit -m init"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find(".env") != std::string::npos);
 }
 
 TEST_CASE("the hygiene guards run before the command", "[tools][bash]") {

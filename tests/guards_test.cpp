@@ -55,6 +55,15 @@ TEST_CASE("guards: the redirect names the branch given with -b", "[guards]") {
     CHECK(message(v).ends_with("git worktree add .claude/worktrees/repo-x -b feat/x"));
 }
 
+TEST_CASE("guards: the redirect keeps the start point and flags", "[guards]") {
+    const auto v = inspect_command("git worktree add ../topic main", repo_where());
+    CHECK(message(v).ends_with("git worktree add .claude/worktrees/topic main -b topic"));
+    const auto w =
+        inspect_command("git worktree add --detach '../my wt' v1.2 --reason x", repo_where());
+    CHECK(message(w).ends_with("git worktree add '.claude/worktrees/my wt' --detach v1.2 "
+                               "--reason x"));
+}
+
 TEST_CASE("guards: worktrees under .claude/worktrees are allowed", "[guards]") {
     const auto cmd = GENERATE(std::string("git worktree add .claude/worktrees/x -b lol/x"),
                               std::string("git worktree add /r/.claude/worktrees/y"),
@@ -115,6 +124,18 @@ TEST_CASE("guards: a bare force-push is refused only while on the default branch
     CHECK(allowed(inspect_command("git push --force", Repo("feat/x").where())));
 }
 
+TEST_CASE("guards: a forced push of every branch is refused from any branch", "[guards]") {
+    const Repo repo("feat/x");
+    const auto cmd = GENERATE(std::string("git push --force --all origin"),
+                              std::string("git push -f --mirror"),
+                              std::string("git push --branches --force-with-lease origin"));
+    INFO(cmd);
+    const auto v = inspect_command(cmd, repo.where());
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).find("force-push to main") != std::string::npos);
+    CHECK(allowed(inspect_command("git push --all origin", repo.where())));
+}
+
 TEST_CASE("guards: ordinary and feature-branch pushes are allowed", "[guards]") {
     const Repo repo("main");
     const auto cmd = GENERATE(std::string("git push origin main"),
@@ -135,7 +156,9 @@ TEST_CASE("guards: poll loops get the background advice", "[guards]") {
                  std::string("until gh pr checks 3; do sleep 30; done"),
                  std::string("for i in $(seq 1 50); do make check && break; sleep 10; done"),
                  std::string("watch -n 5 kubectl get pods"),
-                 std::string("while :\ndo\n  sleep 5\ndone"));
+                 std::string("while :\ndo\n  sleep 5\ndone"),
+                 std::string("while sleep 5; do make check && break; done"),
+                 std::string("if true; then while true; do sleep 1; done; fi"));
     INFO(cmd);
     const auto v = inspect_command(cmd, repo_where());
     REQUIRE_FALSE(allowed(v));
@@ -146,9 +169,31 @@ TEST_CASE("guards: loops without sleep, and a lone sleep, are fine", "[guards]")
     const auto cmd = GENERATE(std::string("for f in *.cpp; do clang-format -i $f; done"),
                               std::string("sleep 1 && make"),
                               std::string("while read l; do echo $l; done < f"),
-                              std::string("echo 'while true; do sleep 1; done'"));
+                              std::string("echo 'while true; do sleep 1; done'"),
+                              std::string("echo for sleep done"),
+                              std::string("printf '%s' while; echo sleep; echo done"));
     INFO(cmd);
     CHECK(allowed(inspect_command(cmd, repo_where())));
+}
+
+// ---- here-documents are data
+// ---------------------------------------------------------------------
+
+TEST_CASE("guards: a here-document body is never read as commands", "[guards]") {
+    const auto cmd = GENERATE(
+        std::string(
+            "cat > notes.md <<'EOF'\nNever run:\ngit stash\ngit push --force origin main\nEOF"),
+        std::string("cat <<-EOF > a.txt\n\tgit stash\n\tEOF\necho done"),
+        std::string("cat <<\"END\" >x\nwhile true; do sleep 1; done\nEND"));
+    INFO(cmd);
+    CHECK(allowed(inspect_command(cmd, repo_where())));
+}
+
+TEST_CASE("guards: commands after a here-document are still checked", "[guards]") {
+    const auto v =
+        inspect_command("cat > a.txt <<EOF\nhello\nEOF\ngit stash push -m x", repo_where());
+    CHECK_FALSE(allowed(v));
+    CHECK(allowed(inspect_command("cat <<<'git stash'", repo_where()))); // a here-string is data
 }
 
 // ---- commits ------------------------------------------------------------------------------------
@@ -164,6 +209,16 @@ TEST_CASE("guards: commit scope", "[guards]") {
     CHECK(commit_scope("git commit -a") == CommitScope::all);
     CHECK(commit_scope("git commit -ma") == CommitScope::staged);
     CHECK(commit_scope("git -C sub commit -a -m x") == CommitScope::all);
+}
+
+TEST_CASE("guards: a commit of paths takes the working tree, not the index", "[guards]") {
+    CHECK(commit_scope("git commit -m update -- config.txt") == CommitScope::all);
+    CHECK(commit_scope("git commit -m update config.txt") == CommitScope::all);
+    CHECK(commit_scope("git commit --only -m x a.txt") == CommitScope::all);
+    CHECK(commit_scope("git commit -i -m x a.txt") == CommitScope::all);
+    CHECK(commit_scope("git commit --pathspec-from-file=list -m x") == CommitScope::all);
+    CHECK(commit_scope("git commit --author 'A <a@b>' -m x") == CommitScope::staged);
+    CHECK(commit_scope("git commit -m x --") == CommitScope::staged);
 }
 
 namespace {
@@ -242,6 +297,19 @@ TEST_CASE("guards: removed secrets and context lines are not hits", "[guards]") 
         "IAIOSFODNN7EXAMPL3\n-sk-"
         "ant-api03-Xy7Kp2mQ9vB4nR8tL1wZ6cF3\n";
     CHECK(scan_diff(diff).empty());
+}
+
+TEST_CASE("guards: a C-quoted .env path is still a .env", "[guards]") {
+    const std::string diff = "diff --git \"a/caf\\303\\251/.env\" \"b/caf\\303\\251/.env\"\n"
+                             "new file mode 100644\n"
+                             "--- /dev/null\n"
+                             "+++ \"b/caf\\303\\251/.env\"\n"
+                             "@@ -0,0 +1 @@\n"
+                             "+TOKEN=plain\n";
+    const auto hits = scan_diff(diff);
+    REQUIRE(hits.size() == 1);
+    CHECK(hits.front().file == "caf\xc3\xa9/.env");
+    CHECK(hits.front().kind == ".env file");
 }
 
 TEST_CASE("guards: a committed .env is a hit, examples are not", "[guards]") {

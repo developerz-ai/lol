@@ -1,4 +1,5 @@
-// pr_reply (contracts § 3b): answer (and resolve) every review thread in one call.
+// pr_reply (contracts § 3b): answer every review thread in one mutation, then resolve, in a second
+// one, only the threads whose reply was posted.
 
 #include "lol/tools/forge/reply.hpp"
 
@@ -10,6 +11,7 @@
 
 #include <format>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace lol::tools::forge {
@@ -74,7 +76,30 @@ asio::awaitable<ToolResult> run_pr_reply(const Args& args, Ctx& ctx) {
     if (!resp) {
         co_return fail(resp.error());
     }
-    auto text = render_reply_result(replies, *resp);
+    // Resolve only what was answered: a thread whose reply failed stays open.
+    std::vector<std::pair<std::size_t, std::string>> to_resolve;
+    for (const auto i : posted_replies(replies, *resp)) {
+        if (replies[i].resolve) {
+            to_resolve.emplace_back(i, replies[i].thread_id);
+        }
+    }
+    std::optional<json::value> resolved;
+    std::string resolve_failure;
+    if (!to_resolve.empty()) {
+        const auto rdoc = resolve_document(to_resolve);
+        std::vector<std::string> rargv{"api", "graphql", "-f", "query=" + rdoc.query};
+        for (const auto& [k, v] : rdoc.variables) {
+            rargv.insert(rargv.end(), {"-f", std::format("{}={}", k, v)});
+        }
+        auto r = co_await run_json(*gh, std::move(rargv), ctx.cwd);
+        if (r) {
+            resolved = std::move(*r);
+        } else {
+            resolve_failure = r.error();
+        }
+    }
+    auto text =
+        render_reply_result(replies, *resp, resolved ? &*resolved : nullptr, resolve_failure);
     const bool any_error = text.find("error:") != std::string::npos;
     co_return any_error ? fail(std::move(text)) : ok(std::move(text));
 }
@@ -92,12 +117,6 @@ ReplyDocument reply_document(const std::vector<Reply>& replies) {
             " r{0}: addPullRequestReviewThreadReply(input: {{pullRequestReviewThreadId: "
             "$t{0}, body: $b{0}}}) {{ comment {{ url }} }}",
             i);
-        if (r.resolve) {
-            body +=
-                std::format(" s{0}: resolveReviewThread(input: {{threadId: $t{0}}}) {{ thread {{ "
-                            "isResolved }} }}",
-                            i);
-        }
         doc.variables.emplace_back(std::format("t{}", i), r.thread_id);
         doc.variables.emplace_back(std::format("b{}", i), r.body);
     }
@@ -105,8 +124,39 @@ ReplyDocument reply_document(const std::vector<Reply>& replies) {
     return doc;
 }
 
-std::string render_reply_result(const std::vector<Reply>& replies, const json::value& response) {
-    const auto errors = errors_by_alias(response);
+ReplyDocument resolve_document(const std::vector<std::pair<std::size_t, std::string>>& threads) {
+    ReplyDocument doc;
+    std::string params;
+    std::string body;
+    for (const auto& [i, id] : threads) {
+        params += std::format("{}$t{}: ID!", params.empty() ? "" : ", ", i);
+        body += std::format(
+            " s{0}: resolveReviewThread(input: {{threadId: $t{0}}}) {{ thread {{ isResolved }} }}",
+            i);
+        doc.variables.emplace_back(std::format("t{}", i), id);
+    }
+    doc.query = std::format("mutation({}) {{{} }}", params, body);
+    return doc;
+}
+
+std::vector<std::size_t> posted_replies(const std::vector<Reply>& replies,
+                                        const json::value& replied) {
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < replies.size(); ++i) {
+        if (has_data(replied, std::format("r{}", i))) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+std::string render_reply_result(const std::vector<Reply>& replies,
+                                const json::value& replied,
+                                const json::value* resolved,
+                                std::string_view resolve_failure) {
+    const auto errors = errors_by_alias(replied);
+    const auto resolve_errors =
+        resolved != nullptr ? errors_by_alias(*resolved) : std::map<std::string, std::string>{};
     std::string out;
     std::size_t posted = 0;
     for (std::size_t i = 0; i < replies.size(); ++i) {
@@ -114,7 +164,7 @@ std::string render_reply_result(const std::vector<Reply>& replies, const json::v
         const auto ra = std::format("r{}", i);
         const auto sa = std::format("s{}", i);
         out += std::format("\n{}: ", r.thread_id);
-        if (!has_data(response, ra)) {
+        if (!has_data(replied, ra)) {
             const auto it = errors.find(ra);
             out += "error: " + (it != errors.end() ? it->second : std::string("reply not posted"));
             continue;
@@ -124,12 +174,16 @@ std::string render_reply_result(const std::vector<Reply>& replies, const json::v
         if (!r.resolve) {
             continue;
         }
-        if (has_data(response, sa)) {
+        const auto* is =
+            resolved != nullptr ? at(*resolved, {"data", sa, "thread", "isResolved"}) : nullptr;
+        if (is != nullptr && is->is_bool() && is->as_bool()) {
             out += " + resolved";
+        } else if (!resolve_failure.empty()) {
+            out += "; resolve error: " + std::string(resolve_failure);
         } else {
-            const auto it = errors.find(sa);
+            const auto it = resolve_errors.find(sa);
             out += "; resolve error: " +
-                   (it != errors.end() ? it->second : std::string("not resolved"));
+                   (it != resolve_errors.end() ? it->second : std::string("not resolved"));
         }
     }
     return std::format("{} of {} replies posted", posted, replies.size()) + out;
@@ -174,7 +228,8 @@ Tool pr_reply_tool() {
         .name = "pr_reply",
         .description =
             "Answer review threads, all in one call: each reply posts `body` to `thread_id` (from "
-            "pr_threads) and resolves the thread unless resolve:false. Per reply: posted + "
+            "pr_threads) and, once posted, resolves the thread unless resolve:false. Per reply: "
+            "posted + "
             "resolved, or the error.",
         .schema = schema(kSchema),
         .run = run_pr_reply,

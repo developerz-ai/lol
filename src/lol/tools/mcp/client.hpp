@@ -10,6 +10,7 @@
 #include <boost/json/array.hpp>
 #include <boost/json/object.hpp>
 
+#include <array>
 #include <expected>
 #include <memory>
 #include <string>
@@ -19,6 +20,9 @@
 namespace lol::tools::mcp {
 
 inline constexpr std::string_view kProtocol = "2025-06-18";
+// Versions this client speaks: the one it asks for, and the previous streamable-HTTP revision a
+// server may answer with. Anything else ends the handshake (the spec's "disconnect").
+inline constexpr std::array<std::string_view, 2> kSupportedProtocols{"2025-06-18", "2025-03-26"};
 
 struct ToolDef {
     std::string name;

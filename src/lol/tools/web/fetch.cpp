@@ -173,8 +173,9 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
     }
     const auto& f = *got;
     const auto type = lower(f.content_type);
-    const auto id = hex_id(f.final_url);
-    if (looks_blocked(f.status, f.body)) {
+    // Two URLs can land on one final URL with different bodies: each keeps its own file.
+    const auto id = hex_id(std::format("{}\n{}", f.url, f.final_url));
+    if (looks_blocked(f.status, type, f.body)) {
         co_return Item{.text = std::format(
                            "## {}\nstatus: {}\nblocked: needs a real browser. Use a browser MCP "
                            "tool (playwright, browser-use, chrome-devtools) if one is "
@@ -186,7 +187,24 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
     std::string title;
     std::string content;
     std::string ext = "md";
-    if (type.find("application/pdf") != std::string::npos || f.body.starts_with("%PDF-")) {
+    const bool pdf_body =
+        type.find("application/pdf") != std::string::npos || f.body.starts_with("%PDF-");
+    if (req.raw && (pdf_body || looks_binary(f.body))) {
+        // raw: no extraction. A body that is not text is saved and pointed at, never decoded.
+        auto bin = save(req.dir, id + (pdf_body ? ".pdf" : ".bin"), f.body);
+        co_return Item{
+            .text = std::format("## {}\nstatus: {}\n[{} bytes, {}] {}",
+                                f.final_url,
+                                f.status,
+                                f.body.size(),
+                                f.content_type.empty() ? "unknown type" : f.content_type,
+                                bin ? "saved: " + bin->string() : "saving failed: " + bin.error()),
+            .ok = f.status < 400};
+    }
+    if (req.raw) {
+        content = f.body;
+        ext = "txt";
+    } else if (pdf_body) {
         auto pdf = save(req.dir, id + ".pdf", f.body);
         if (!pdf) {
             co_return Item{
@@ -194,10 +212,6 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
                 .ok = false};
         }
         content = co_await pdf_text(*pdf, req.hooks);
-        ext = "txt";
-    } else if (req.raw) {
-        content =
-            type.find("json") != std::string::npos ? pretty_json(f.body).value_or(f.body) : f.body;
         ext = "txt";
     } else if (type.find("json") != std::string::npos) {
         content = pretty_json(f.body).value_or(f.body);
@@ -224,13 +238,16 @@ asio::awaitable<Item> fetch_one(Request req, std::string url) {
     auto saved = save(req.dir, std::format("{}.{}", id, ext), content);
     const auto saved_note = saved ? saved->string() : std::format("not saved: {}", saved.error());
     if (!req.question.empty()) {
+        // The page never enters the main context on a question: without an answer the agent
+        // gets the saved path, and reads the page only if it decides to.
         if (req.summarizer == nullptr) {
-            content = "(no summarizer configured: the whole page follows)\n" + content;
+            content = std::format(
+                "(question not answered: no summarizer configured; the page is at {})", saved_note);
         } else if (auto answer = co_await req.summarizer->answer(req.question, content); answer) {
             content = std::move(*answer);
         } else {
             content = std::format(
-                "(question pass failed: {}; the whole page follows)\n{}", answer.error(), content);
+                "(question not answered: {}; the page is at {})", answer.error(), saved_note);
         }
     }
     if (content.size() > kShownBytes) {
@@ -286,7 +303,7 @@ run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx) {
 
 } // namespace
 
-bool looks_blocked(int status, std::string_view body) {
+bool looks_blocked(int status, std::string_view content_type, std::string_view body) {
     static constexpr std::array<std::string_view, 9> kMarkers{
         "cf-chl",
         "just a moment",
@@ -304,8 +321,8 @@ bool looks_blocked(int status, std::string_view body) {
     if (status == 403 || status == 429 || status == 503) {
         return marker;
     }
-    // A 200 that is only a "turn on JavaScript" shell.
-    return status < 300 && body.size() < kTinyBody && marker;
+    // A 200 that is only a "turn on JavaScript" shell: an HTML page, never JSON or text.
+    return status < 300 && body.size() < kTinyBody && marker && looks_html(content_type, body);
 }
 
 std::shared_ptr<Semaphore> FetchState::host_slots(const std::string& host) {
@@ -337,16 +354,26 @@ void FetchState::finish(const std::string& url,
         flight->result = std::move(result);
         flight->done = true;
         flight->at = std::chrono::steady_clock::now();
-        if (!flight->result) {
+        // Errors, HTTP errors (a 429 must not stick for 15 minutes) and challenge pages are
+        // not cached; the waiters of this flight still get the result.
+        const auto& r = flight->result;
+        if (!r || r->status >= 400 || looks_blocked(r->status, lower(r->content_type), r->body)) {
             if (auto it = flights_.find(url); it != flights_.end() && it->second == flight) {
-                flights_.erase(it); // errors are not cached; waiters still get this one
+                flights_.erase(it);
             }
         }
         const auto now = std::chrono::steady_clock::now();
         std::erase_if(flights_, [&](const auto& kv) {
             return kv.second->done && now - kv.second->at > limits_.ttl;
         });
-        while (flights_.size() > limits_.max_cached) {
+        const auto held = [this] {
+            std::size_t bytes = 0;
+            for (const auto& [u, f] : flights_) {
+                bytes += f->done && f->result ? f->result->body.size() : 0;
+            }
+            return bytes;
+        };
+        while (flights_.size() > limits_.max_cached || held() > limits_.max_cached_bytes) {
             auto oldest = flights_.end();
             for (auto it = flights_.begin(); it != flights_.end(); ++it) {
                 if (it->second->done &&

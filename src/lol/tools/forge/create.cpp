@@ -72,8 +72,9 @@ asio::awaitable<ToolResult> run_pr_create(const Args& args, Ctx& ctx) {
     if (ec) {
         co_return fail(std::format("{}: {}", dir.string(), ec.message()));
     }
-    const TempBody body(dir /
-                        std::format("pr-body-{}.md", ctx.call_id.empty() ? "call" : ctx.call_id));
+    // The call id comes from the provider: made path-safe before it names a file.
+    const TempBody body(
+        dir / std::format("pr-body-{}.md", ctx.call_id.empty() ? "call" : safe_stem(ctx.call_id)));
     if (auto w = write_atomic(body.path(), opt_str(args, "body")); !w) {
         co_return fail(w.error());
     }

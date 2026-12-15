@@ -25,8 +25,10 @@ struct Status {
     Decision decision;
 };
 
-// ONE `gh api graphql` call: the PR (by number, or the current branch's latest), its head commit's
-// check rollup with step counts and annotations, mergeability, review decision, thread states.
+// ONE `gh api graphql` call on the fast path (more only past 100 review threads, via
+// fetch_threads): the PR (by number, or the current branch's latest), its head commit's check
+// rollup with step counts and annotations, mergeability, review decision, thread states. A partial
+// response is an error, never a verdict.
 [[nodiscard]] boost::asio::awaitable<std::expected<Status, std::string>>
 fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem::path& cwd);
 
@@ -44,7 +46,7 @@ fetch_threads(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd);
 [[nodiscard]] boost::asio::awaitable<std::string>
 rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
 
-// Records the green head for pr_merge (or forgets a stale one) and renders the block.
+// Renders the block; on an infra verdict re-runs the failed jobs once first.
 [[nodiscard]] boost::asio::awaitable<std::string>
 settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
 

@@ -63,27 +63,20 @@ ForgeState::~ForgeState() {
     stop_waits();
 }
 
-void ForgeState::set_green(std::int64_t pr, std::string sha) {
+std::chrono::system_clock::time_point ForgeState::first_seen(const std::string& sha) {
+    const auto t = now(); // outside the lock: an injected clock may do anything
     const std::scoped_lock lock(mutex_);
-    green_[pr] = std::move(sha);
+    return seen_.try_emplace(sha, t).first->second;
 }
 
-void ForgeState::clear_green(std::int64_t pr) {
+bool ForgeState::reran(std::int64_t run) const {
     const std::scoped_lock lock(mutex_);
-    green_.erase(pr);
+    return reran_.contains(run);
 }
 
-std::optional<std::string> ForgeState::green(std::int64_t pr) const {
+void ForgeState::mark_reran(std::int64_t run) {
     const std::scoped_lock lock(mutex_);
-    if (const auto it = green_.find(pr); it != green_.end()) {
-        return it->second;
-    }
-    return std::nullopt;
-}
-
-bool ForgeState::mark_rerun(const std::string& sha) {
-    const std::scoped_lock lock(mutex_);
-    return reran_.insert(sha).second;
+    reran_.insert(run);
 }
 
 std::shared_ptr<WaitHandle> ForgeState::add_wait(std::string id) {

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <format>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -22,8 +23,31 @@ namespace {
 struct Planned {
     std::size_t edit = 0; // 1-based index in edits[]
     edit::Span span;      // in the normalised text
-    std::string replacement;
+    // One copy per edit, shared by all its spans: all:true over many matches must not copy the
+    // replacement once per match.
+    std::shared_ptr<const std::string> replacement;
 };
+
+constexpr std::size_t kShownLocations = 10;
+
+// "3, 7, 19 and 41 more": line numbers of the first spans, in one forward scan.
+std::string locations(std::string_view text, const std::vector<edit::Span>& spans) {
+    std::string out;
+    std::size_t line = 1;
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < spans.size() && i < kShownLocations; ++i) {
+        line += static_cast<std::size_t>(
+            std::count(text.begin() + static_cast<std::ptrdiff_t>(at),
+                       text.begin() + static_cast<std::ptrdiff_t>(spans[i].begin),
+                       '\n'));
+        at = spans[i].begin;
+        out += std::format("{}{}", out.empty() ? "" : ", ", line);
+    }
+    if (spans.size() > kShownLocations) {
+        out += std::format(" and {} more", spans.size() - kShownLocations);
+    }
+    return out;
+}
 
 struct Spec {
     std::string old;
@@ -83,17 +107,25 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
                 std::format("edit {}: {}", n, edit::miss_hint(text, old, replacement)));
         }
         if (match->spans.size() > 1 && !s.all) {
-            std::string lines;
-            for (const auto& sp : match->spans) {
-                lines +=
-                    std::format("{}{}", lines.empty() ? "" : ", ", edit::line_of(text, sp.begin));
-            }
             return std::unexpected(std::format("edit {}: old matches {} places (lines {}); add "
                                                "surrounding lines to make it unique, "
                                                "or set all:true",
                                                n,
                                                match->spans.size(),
-                                               lines));
+                                               locations(text, match->spans)));
+        }
+        // The matcher skips past each exact hit, so `ana` in `banana` reports one span; a second
+        // occurrence overlapping it still makes `old` ambiguous.
+        if (match->spans.size() == 1 && !s.all && match->rung == edit::Rung::exact) {
+            const auto first = match->spans.front().begin;
+            if (const auto again = text.find(old, first + 1); again != std::string_view::npos) {
+                return std::unexpected(std::format(
+                    "edit {}: old matches overlapping places (lines {}, {}); add surrounding "
+                    "lines to make it unique",
+                    n,
+                    edit::line_of(text, first),
+                    edit::line_of(text, again)));
+            }
         }
         if (never_read && (match->rung != edit::Rung::exact || match->spans.size() > 1)) {
             return std::unexpected(std::format("edit {}: only a unique exact match may edit a file "
@@ -104,8 +136,9 @@ std::expected<std::vector<Planned>, std::string> plan(std::string_view text,
             notes.push_back(std::format(
                 "edit {} matched {}; check the result", n, edit::to_string(match->rung)));
         }
+        const auto shared = std::make_shared<const std::string>(std::move(replacement));
         for (const auto& sp : match->spans) {
-            planned.push_back({.edit = n, .span = sp, .replacement = replacement});
+            planned.push_back({.edit = n, .span = sp, .replacement = shared});
         }
     }
     std::ranges::sort(planned, {}, [](const Planned& p) { return p.span.begin; });
@@ -127,8 +160,10 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
         co_return fail(std::move(*refused));
     }
     if (ctx.may_write) {
-        if (auto allowed = ctx.may_write(path); !allowed) {
-            co_return fail(allowed.error());
+        for (const auto& target : edit::write_targets(path)) {
+            if (auto allowed = ctx.may_write(target); !allowed) {
+                co_return fail(allowed.error());
+            }
         }
     }
     auto specs = specs_of(args);
@@ -162,7 +197,8 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
     }
     const bool never_read = !ctx.agent.files.seen(path);
     if (!never_read) {
-        if (auto fresh = ctx.agent.files.check_fresh(path); !fresh) {
+        // Judged on the bytes the edit is planned on, not on a second read that could differ.
+        if (auto fresh = ctx.agent.files.check_fresh(path, *raw); !fresh) {
             co_return fail(fresh.error());
         }
     }
@@ -174,8 +210,20 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
     }
 
     const bool crlf = norm.conventions().crlf;
+    std::size_t projected = raw->size();
+    for (const auto& p : *planned) {
+        projected += p.replacement->size() * (crlf ? 2 : 1);
+        projected -= std::min(projected, p.span.end - p.span.begin);
+    }
+    if (projected > kMaxEditableBytes) {
+        co_return fail(std::format("{}: the edit would make the file about {} bytes; edit refuses "
+                                   "results over {} bytes (use bash for generated content)",
+                                   path.string(),
+                                   projected,
+                                   kMaxEditableBytes));
+    }
     std::string out;
-    out.reserve(raw->size() + 256);
+    out.reserve(projected);
     std::size_t raw_pos = 0;
     std::size_t added = 0;
     std::size_t removed = 0;
@@ -183,10 +231,10 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
         const auto begin = norm.raw_offset(p.span.begin);
         const auto end = norm.raw_offset(p.span.end);
         out.append(*raw, raw_pos, begin - raw_pos);
-        out += edit::with_endings(p.replacement, crlf);
+        out += edit::with_endings(*p.replacement, crlf);
         raw_pos = end;
         removed += edit::count_lines(norm.text().substr(p.span.begin, p.span.end - p.span.begin));
-        added += edit::count_lines(p.replacement);
+        added += edit::count_lines(*p.replacement);
     }
     out.append(*raw, raw_pos);
     if (auto w = write_atomic(path, out); !w) {

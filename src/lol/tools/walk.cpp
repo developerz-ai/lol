@@ -8,10 +8,12 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <optional>
 #include <ranges>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 namespace lol::tools::search {
@@ -20,6 +22,7 @@ namespace {
 
 constexpr std::size_t kMaxIgnoreFile = 5UZ * 1024 * 1024;
 constexpr std::string_view kGlobMeta = "*?[{\\";
+constexpr std::size_t kMaxBraceAlternatives = 1024;
 
 // p[i] == '['. On a well-formed class: sets `hit` and moves i past ']'. A '[' without a closing
 // ']' is a literal and returns false.
@@ -60,7 +63,42 @@ bool match_class(std::string_view p, std::size_t& i, char c, bool& hit) {
     return true;
 }
 
-bool wm(std::string_view p, std::string_view s) {
+// Failed (pattern rest, path rest) pairs, keyed by their remaining lengths: every recursive call
+// gets a suffix of the original pattern and path, so a pair is tried at most once and many stars
+// cost O(pattern × path), never a combinatorial retry.
+class Memo {
+public:
+    explicit Memo(std::size_t path_size) : cols_(path_size + 1) {}
+
+    [[nodiscard]] bool failed(std::string_view p, std::string_view s) const {
+        return failed_.contains(key(p, s));
+    }
+
+    void fail(std::string_view p, std::string_view s) { failed_.insert(key(p, s)); }
+
+private:
+    [[nodiscard]] std::size_t key(std::string_view p, std::string_view s) const {
+        return (p.size() * cols_) + s.size();
+    }
+
+    std::size_t cols_;
+    std::unordered_set<std::size_t> failed_;
+};
+
+bool wm(std::string_view p, std::string_view s, Memo& memo);
+
+bool wm_once(std::string_view p, std::string_view s, Memo& memo) {
+    if (memo.failed(p, s)) {
+        return false;
+    }
+    if (wm(p, s, memo)) {
+        return true;
+    }
+    memo.fail(p, s);
+    return false;
+}
+
+bool wm(std::string_view p, std::string_view s, Memo& memo) {
     std::size_t pi = 0;
     std::size_t si = 0;
     while (pi < p.size()) {
@@ -77,7 +115,7 @@ bool wm(std::string_view p, std::string_view s) {
                 }
                 const auto rest = p.substr(q + 1); // "**/" = zero or more directories
                 for (std::size_t k = si;;) {
-                    if (wm(rest, s.substr(k))) {
+                    if (wm_once(rest, s.substr(k), memo)) {
                         return true;
                     }
                     const auto slash = s.find('/', k);
@@ -89,7 +127,7 @@ bool wm(std::string_view p, std::string_view s) {
             }
             const auto rest = p.substr(q);
             for (std::size_t k = si;; ++k) {
-                if (wm(rest, s.substr(k))) {
+                if (wm_once(rest, s.substr(k), memo)) {
                     return true;
                 }
                 if (k >= s.size() || s[k] == '/') {
@@ -138,7 +176,8 @@ std::string_view basename(std::string_view rel) {
 
 // Reads an ignore file without following a symlink; a missing or oversized file is no rules.
 IgnoreRules load_rules(const std::filesystem::path& file) {
-    const UniqueFd fd(::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    // O_NONBLOCK: a FIFO named .gitignore must not hang the walk in open(); fstat rejects it.
+    const UniqueFd fd(::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     if (!fd) {
         return {};
     }
@@ -174,6 +213,9 @@ public:
     WalkStats run() {
         if (opt_.gitignore) {
             load_ancestors();
+            if (opt_.root_may_be_ignored && root_ignored()) {
+                return stats_;
+            }
         }
         (void)dir(opt_.root, "");
         return stats_;
@@ -222,6 +264,40 @@ private:
                     Scope{.rules = std::move(rules), .lead = lead_of(dir), .strip = 0});
             }
         }
+    }
+
+    // Whether the root or a directory between it and the repo is ignored by the ancestor scopes,
+    // judged as the walk judges a directory it meets (innermost scope with a verdict wins).
+    [[nodiscard]] bool root_ignored() const {
+        auto depth_of = [](std::string_view lead) {
+            return static_cast<std::size_t>(std::ranges::count(lead, '/'));
+        };
+        std::size_t deepest = 0; // components between the repo and the root
+        for (const auto& s : scopes_) {
+            deepest = std::max(deepest, depth_of(s.lead));
+        }
+        for (std::size_t j = 1; j <= deepest; ++j) {
+            for (const auto& scope : std::views::reverse(scopes_)) {
+                const auto below = depth_of(scope.lead); // root's depth under this scope's dir
+                if (below + j <= deepest) {
+                    continue; // ancestor j is this scope's dir or above it
+                }
+                // ancestor j relative to this scope's dir: the first (j - (deepest - below))
+                // components of its lead
+                std::size_t want = j - (deepest - below);
+                std::size_t cut = 0;
+                for (; want > 0; --want) {
+                    cut = scope.lead.find('/', cut) + 1;
+                }
+                if (const auto v = scope.rules.match(scope.lead.substr(0, cut - 1), true)) {
+                    if (*v) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] bool ignored(const std::string& rel, bool is_dir) const {
@@ -317,10 +393,14 @@ private:
 } // namespace
 
 bool wildmatch(std::string_view pattern, std::string_view path) {
-    return wm(pattern, path);
+    Memo memo(path.size());
+    return wm(pattern, path, memo);
 }
 
-std::vector<std::string> expand_braces(std::string_view pattern) {
+namespace {
+
+// Appends the alternatives of `pattern` to `out`; false once `out` would pass `limit`.
+bool expand_into(std::string_view pattern, std::vector<std::string>& out, std::size_t limit) {
     std::size_t open = std::string_view::npos;
     int depth = 0;
     std::vector<std::size_t> commas;
@@ -344,22 +424,39 @@ std::vector<std::string> expand_braces(std::string_view pattern) {
             }
             const auto head = pattern.substr(0, open);
             const auto tail = pattern.substr(i + 1);
-            std::vector<std::string> out;
             std::size_t start = open + 1;
             commas.push_back(i);
             for (const auto end : commas) {
                 std::string alt(head);
                 alt += pattern.substr(start, end - start);
                 alt += tail;
-                for (auto& e : expand_braces(alt)) {
-                    out.push_back(std::move(e));
+                if (!expand_into(alt, out, limit)) {
+                    return false;
                 }
                 start = end + 1;
             }
-            return out;
+            return true;
         }
     }
-    return {std::string(pattern)};
+    if (out.size() >= limit) {
+        return false;
+    }
+    out.emplace_back(pattern);
+    return true;
+}
+
+} // namespace
+
+std::expected<std::vector<std::string>, std::string> expand_braces(std::string_view pattern) {
+    std::vector<std::string> out;
+    if (!expand_into(pattern, out, kMaxBraceAlternatives)) {
+        return std::unexpected(std::format(
+            "pattern `{}` expands to more than {} brace alternatives; split it or use a broader "
+            "glob",
+            pattern,
+            kMaxBraceAlternatives));
+    }
+    return out;
 }
 
 GlobSplit split_glob(std::string_view pattern) {

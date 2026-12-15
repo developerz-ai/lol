@@ -21,8 +21,74 @@ namespace {
 using Words = std::vector<std::string>;
 
 // ---- shell-ish tokenising ------------------------------------------------------------------
+// The delimiter of a here-document opened at text[i] ("<<WORD", "<<-'WORD'"), and where it ends.
+struct Heredoc {
+    std::string delimiter;
+    bool strip_tabs = false;
+};
+
+// Reads "<<[-]WORD" at text[i] (i points at the first '<'); advances i past WORD.
+std::optional<Heredoc> heredoc_at(std::string_view text, std::size_t& i) {
+    if (text.substr(i, 2) != "<<" || text.substr(i, 3) == "<<<") {
+        return std::nullopt;
+    }
+    std::size_t j = i + 2;
+    Heredoc h;
+    if (j < text.size() && text[j] == '-') {
+        h.strip_tabs = true;
+        ++j;
+    }
+    while (j < text.size() && (text[j] == ' ' || text[j] == '\t')) {
+        ++j;
+    }
+    char quote = 0;
+    for (; j < text.size(); ++j) {
+        const char c = text[j];
+        if (quote != 0) {
+            if (c == quote) {
+                quote = 0;
+            } else {
+                h.delimiter.push_back(c);
+            }
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+        } else if (c == '\\') {
+            continue;
+        } else if (std::string_view(" \t\n;&|<>()").contains(c)) {
+            break;
+        } else {
+            h.delimiter.push_back(c);
+        }
+    }
+    if (h.delimiter.empty()) {
+        return std::nullopt;
+    }
+    i = j - 1;
+    return h;
+}
+
+// Index just past the body of `h` that starts at text[from] (a line equal to the delimiter ends
+// it; an unterminated body runs to the end, as in the shell).
+std::size_t skip_heredoc_body(std::string_view text, std::size_t from, const Heredoc& h) {
+    while (from < text.size()) {
+        const auto nl = text.find('\n', from);
+        auto line = text.substr(from, nl == std::string_view::npos ? text.npos : nl - from);
+        if (h.strip_tabs) {
+            while (line.starts_with('\t')) {
+                line.remove_prefix(1);
+            }
+        }
+        from = nl == std::string_view::npos ? text.size() : nl + 1;
+        if (line == h.delimiter) {
+            break;
+        }
+    }
+    return from;
+}
+
 // Splits a command line into simple commands (at ; & | && || newlines, $( ) and backticks), each
-// a list of words with quotes removed. Not a shell parser: enough to see what a command runs.
+// a list of words with quotes removed. Here-document bodies are data, never commands. Not a shell
+// parser: enough to see what a command runs.
 std::vector<Words> simple_commands(std::string_view text) {
     std::vector<Words> out;
     Words words;
@@ -41,6 +107,7 @@ std::vector<Words> simple_commands(std::string_view text) {
         }
     };
     char quote = 0;
+    std::vector<Heredoc> pending; // opened on this line, their bodies start after the newline
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         if (quote == '\'') {
@@ -89,10 +156,25 @@ std::vector<Words> simple_commands(std::string_view text) {
                 in_word = true;
             }
             break;
+        case '<':
+            if (auto h = heredoc_at(text, i)) {
+                end_word();
+                pending.push_back(std::move(*h));
+            } else {
+                word.push_back(c);
+                in_word = true;
+            }
+            break;
+        case '\n':
+            end_command();
+            for (const auto& h : pending) {
+                i = skip_heredoc_body(text, i + 1, h) - 1;
+            }
+            pending.clear();
+            break;
         case ';':
         case '&':
         case '|':
-        case '\n':
         case '`':
         case '(':
         case ')':
@@ -184,35 +266,54 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
         return std::nullopt;
     }
     static constexpr std::array<std::string_view, 3> kWithValue{"-b", "-B", "--reason"};
-    std::string branch;
-    std::optional<std::string> path;
+    bool named_branch = false;
+    std::optional<std::size_t> path_at;
     for (std::size_t i = 1; i < g.args.size(); ++i) {
         const auto& a = g.args[i];
         if (std::ranges::find(kWithValue, a) != kWithValue.end() && i + 1 < g.args.size()) {
-            if (a == "-b" || a == "-B") {
-                branch = g.args[i + 1];
-            }
+            named_branch = named_branch || a == "-b" || a == "-B";
             ++i;
-        } else if (!a.starts_with("-") && !path) {
-            path = a;
+        } else if (a == "--detach" || a == "-d") {
+            named_branch = true; // detached: no branch to name (git refuses -b with it)
+        } else if (!a.starts_with("-") && !path_at) {
+            path_at = i;
         }
     }
-    if (!path) {
+    if (!path_at) {
         return std::nullopt; // git itself reports the missing path
     }
-    std::filesystem::path p(*path);
+    std::filesystem::path p(g.args[*path_at]);
     p = (p.is_absolute() ? p : g.dir / p).lexically_normal();
     const auto home = (where.repo_root / ".claude" / "worktrees").lexically_normal();
     if (under(p, home) && p != home) {
         return std::nullopt;
     }
     const auto name = p.filename().empty() ? std::string("work") : p.filename().string();
+    // The same call with only the destination moved: start point, -b/-B and flags are kept.
+    std::string suggestion = "git worktree add";
+    auto append = [&suggestion](std::string_view w) {
+        const bool plain = !w.empty() && std::ranges::all_of(w, [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+                   std::string_view("-_./=:@+%,").contains(c);
+        });
+        suggestion += plain ? std::format(" {}", w) : std::format(" '{}'", w);
+    };
+    // The destination first (git takes options after it), then every other word in order.
+    append(".claude/worktrees/" + name);
+    for (std::size_t i = 1; i < g.args.size(); ++i) {
+        if (i != *path_at) {
+            append(g.args[i]);
+        }
+    }
+    if (!named_branch) {
+        append("-b");
+        append(name);
+    }
     return Redirect{std::format(
         "refused: worktrees live under {}/ (sibling or elsewhere checkouts are never cleaned up). "
-        "Run instead: git worktree add .claude/worktrees/{} -b {}",
+        "Run instead: {}",
         home.string(),
-        name,
-        branch.empty() ? name : branch)};
+        suggestion)};
 }
 
 std::optional<Redirect> check_stash(const GitCall& g) {
@@ -267,6 +368,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
         return std::nullopt;
     }
     bool force_flag = false;
+    bool every_branch = false; // --all, --branches, --mirror: local main is pushed too
     Words positional;
     for (std::size_t i = 0; i < g.args.size(); ++i) {
         const auto& a = g.args[i];
@@ -276,6 +378,8 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
                     a == "--exec") &&
                    i + 1 < g.args.size()) {
             ++i;
+        } else if (a == "--all" || a == "--branches" || a == "--mirror") {
+            every_branch = true;
         } else if (a.starts_with("--")) {
             continue;
         } else if (a.starts_with("-") && a.size() > 1) {
@@ -300,7 +404,9 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
         return t == "HEAD" ? current : std::string(t);
     };
     std::vector<std::string> forced_targets;
-    if (positional.size() <= 1) {
+    if (force_flag && every_branch) {
+        forced_targets.emplace_back("main"); // git pushes every local branch, the default included
+    } else if (positional.size() <= 1) {
         if (force_flag) {
             forced_targets.push_back(current);
         }
@@ -338,15 +444,20 @@ std::optional<Redirect> check_poll(const std::vector<Words>& commands) {
         if (i < w.size() && basename(w[i]) == "watch") {
             return Redirect{std::string(kAdvice)};
         }
-        // a loop keyword may sit behind skipped keywords too
-        for (const auto& word : w) {
-            if (word == "while" || word == "until" || word == "for") {
-                in_loop = true;
-            } else if (in_loop && word == "sleep") {
-                slept = true;
-            } else if (in_loop && word == "done" && slept) {
-                return Redirect{std::string(kAdvice)};
-            }
+        // Only the word in command position counts (behind do/then/!/env…): `echo for sleep done`
+        // is an echo, not a loop.
+        if (i >= w.size()) {
+            continue;
+        }
+        const auto& word = w[i];
+        if (word == "while" || word == "until" || word == "for") {
+            in_loop = true;
+            // `while sleep 5; do …`: the condition itself is the sleep
+            slept = slept || (word != "for" && i + 1 < w.size() && basename(w[i + 1]) == "sleep");
+        } else if (in_loop && basename(word) == "sleep") {
+            slept = true;
+        } else if (in_loop && word == "done" && slept) {
+            return Redirect{std::string(kAdvice)};
         }
     }
     return std::nullopt;
@@ -392,6 +503,60 @@ struct FileHeader {
     std::string path;
     bool deleted = false;
 };
+
+// A path as git prints it in a diff header: plain, or C-quoted when it holds a byte outside
+// printable ASCII, a quote or a backslash ("caf\303\251/.env" with core.quotePath, the default).
+std::string git_path(std::string_view p) {
+    if (p.size() < 2 || p.front() != '"' || p.back() != '"') {
+        return std::string(p);
+    }
+    p = p.substr(1, p.size() - 2);
+    std::string out;
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        if (p[i] != '\\' || i + 1 == p.size()) {
+            out.push_back(p[i]);
+            continue;
+        }
+        const char e = p[++i];
+        if (e >= '0' && e <= '7') {
+            unsigned v = 0;
+            std::size_t n = 0;
+            for (; n < 3 && i < p.size() && p[i] >= '0' && p[i] <= '7'; ++n, ++i) {
+                v = v * 8 + static_cast<unsigned>(p[i] - '0');
+            }
+            --i;
+            out.push_back(static_cast<char>(v & 0xFFU));
+            continue;
+        }
+        switch (e) {
+        case 'n':
+            out.push_back('\n');
+            break;
+        case 't':
+            out.push_back('\t');
+            break;
+        case 'r':
+            out.push_back('\r');
+            break;
+        case 'a':
+            out.push_back('\a');
+            break;
+        case 'b':
+            out.push_back('\b');
+            break;
+        case 'f':
+            out.push_back('\f');
+            break;
+        case 'v':
+            out.push_back('\v');
+            break;
+        default:
+            out.push_back(e);
+            break; // \" and \\ .
+        }
+    }
+    return out;
+}
 
 // "-a,b" / "+c,d" → (start, count); a missing count is 1.
 std::pair<std::uint64_t, std::uint64_t> hunk_range(std::string_view s) {
@@ -446,19 +611,22 @@ void walk_diff(std::string_view diff, OnLine on_line, OnFile on_file) {
         }
         if (line.starts_with("diff --git ")) {
             flush();
-            const auto b = line.rfind(" b/");
-            file.path =
-                b == std::string_view::npos ? std::string() : std::string(line.substr(b + 3));
+            const bool quoted = line.ends_with('"');
+            const auto b = line.rfind(quoted ? " \"b/" : " b/");
+            file.path = b == std::string_view::npos
+                            ? std::string()
+                            : git_path(quoted ? "\"" + std::string(line.substr(b + 4))
+                                              : std::string(line.substr(b + 3)));
             have_file = true;
         } else if (line.starts_with("+++ ")) {
-            auto p = line.substr(4);
+            auto p = git_path(line.substr(4));
             if (p == "/dev/null") {
                 file.deleted = true;
             } else {
                 if (p.starts_with("b/")) {
-                    p.remove_prefix(2);
+                    p.erase(0, 2);
                 }
-                file.path = std::string(p);
+                file.path = std::move(p);
                 have_file = true;
             }
         } else if (line.starts_with("deleted file mode")) {
@@ -609,6 +777,102 @@ Verdict inspect_command(std::string_view command, const Where& where) {
     return inspect_one(command, where, 0);
 }
 
+namespace {
+
+// -a/--all, a pathspec, -o/--only, -i/--include and --pathspec-from-file commit working-tree
+// content, not only the index: those are `all` (git diff HEAD, a superset of what is committed).
+CommitScope scope_of(const GitCall& g) {
+    // Long options whose value is the next word when it is not attached with '='.
+    static constexpr std::array<std::string_view, 11> kLongValue{"--author",
+                                                                 "--date",
+                                                                 "--message",
+                                                                 "--file",
+                                                                 "--template",
+                                                                 "--reuse-message",
+                                                                 "--reedit-message",
+                                                                 "--fixup",
+                                                                 "--squash",
+                                                                 "--trailer",
+                                                                 "--cleanup"};
+    auto scope = CommitScope::staged;
+    for (std::size_t k = 0; k < g.args.size(); ++k) {
+        const std::string_view a = g.args[k];
+        if (a == "--") {
+            if (k + 1 < g.args.size()) {
+                scope = CommitScope::all; // pathspecs follow
+            }
+            break;
+        }
+        if (a == "--all" || a == "--only" || a == "--include" ||
+            a.starts_with("--pathspec-from-file")) {
+            scope = CommitScope::all;
+        } else if (std::ranges::find(kLongValue, a) != kLongValue.end()) {
+            ++k; // its value
+        } else if (a.starts_with("--")) {
+            continue;
+        } else if (a.starts_with("-") && a.size() > 1) {
+            const auto letters = a.substr(1);
+            for (std::size_t j = 0; j < letters.size(); ++j) {
+                const char c = letters[j];
+                if (c == 'a' || c == 'o' || c == 'i') {
+                    scope = CommitScope::all;
+                }
+                if (std::string_view("mFCct").contains(c)) {
+                    if (j + 1 == letters.size()) {
+                        ++k; // `-m msg`: the value is the next word
+                    }
+                    break; // `-mmsg`: the rest is this option's value
+                }
+                if (c == 'u') {
+                    break; // -u[mode]: only an attached value
+                }
+            }
+        } else {
+            scope = CommitScope::all; // a pathspec
+        }
+    }
+    return scope;
+}
+
+// git subcommands that can put new content into the index.
+bool stages(const GitCall& g) {
+    static constexpr std::array<std::string_view, 8> kStaging{
+        "add", "stage", "mv", "apply", "update-index", "read-tree", "checkout", "restore"};
+    return std::ranges::find(kStaging, g.sub) != kStaging.end();
+}
+
+// A word as the shell reads it back: bare when safe, else single-quoted.
+std::string shell_word(std::string_view w) {
+    const bool safe = !w.empty() && std::ranges::all_of(w, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view("_./:=@%+,-").contains(c);
+    });
+    if (safe) {
+        return std::string(w);
+    }
+    std::string out = "'";
+    for (const char c : w) {
+        out += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    }
+    return out + "'";
+}
+
+std::string shell_line(const std::vector<Words>& commands) {
+    std::string out;
+    for (const auto& w : commands) {
+        out += out.empty() ? "" : " && ";
+        std::string line;
+        for (const auto& word : w) {
+            line += line.empty() ? "" : " ";
+            line += shell_word(word);
+        }
+        out += line;
+    }
+    return out;
+}
+
+} // namespace
+
 CommitScope commit_scope(std::string_view command) {
     auto scope = CommitScope::none;
     for (const auto& w : simple_commands(command)) {
@@ -616,27 +880,75 @@ CommitScope commit_scope(std::string_view command) {
         if (!g || g->sub != "commit") {
             continue;
         }
-        auto this_scope = CommitScope::staged;
-        for (const auto& a : g->args) {
-            if (a == "--all") {
-                this_scope = CommitScope::all;
-            } else if (a.starts_with("-") && !a.starts_with("--")) {
-                for (const char c : std::string_view(a).substr(1)) {
-                    if (c == 'a') {
-                        this_scope = CommitScope::all;
-                        break;
-                    }
-                    if (std::string_view("mFCctu").contains(c)) {
-                        break; // the rest is this option's value
-                    }
-                }
-            }
-        }
+        const auto this_scope = scope_of(*g);
         if (this_scope == CommitScope::all || scope == CommitScope::none) {
             scope = this_scope;
         }
     }
     return scope;
+}
+
+CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd) {
+    CommitPlan plan;
+    auto dir = cwd;
+    bool dir_known = true;
+    bool dir_set = false;
+    std::vector<Words> before;
+    std::vector<Words> staging;
+    std::vector<Words> rest;
+    for (const auto& w : simple_commands(command)) {
+        const auto i = command_index(w);
+        if (i < w.size() && basename(w[i]) == "cd") {
+            if (i + 2 == w.size() && !w[i + 1].starts_with("-") && !w[i + 1].contains('$') &&
+                !w[i + 1].starts_with("~")) {
+                const std::filesystem::path d(w[i + 1]);
+                dir = (d.is_absolute() ? d : dir / d).lexically_normal();
+            } else {
+                dir_known = false; // `cd`, `cd -`, `cd $X`: not knowable before it runs
+            }
+        }
+        const auto g = git_call(w, dir);
+        const bool env_git_dir =
+            std::ranges::any_of(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(i), [](auto& a) {
+                return a.starts_with("GIT_DIR=") || a.starts_with("GIT_WORK_TREE=") ||
+                       a.starts_with("GIT_INDEX_FILE=");
+            });
+        if (g && g->sub == "commit") {
+            const auto scope = scope_of(*g);
+            if (scope == CommitScope::all || plan.scope == CommitScope::none) {
+                plan.scope = scope;
+            }
+            const bool redirected = env_git_dir || std::ranges::any_of(w, [](const auto& a) {
+                                        return a == "--git-dir" || a == "--work-tree" ||
+                                               a.starts_with("--git-dir=") ||
+                                               a.starts_with("--work-tree=");
+                                    });
+            if (redirected) {
+                plan.unknown = "it points git at another repository (--git-dir, --work-tree or "
+                               "GIT_DIR)";
+            } else if (!dir_known) {
+                plan.unknown = "a `cd` before it moves to a directory only known when it runs";
+            } else if (dir_set && g->dir != plan.dir) {
+                plan.unknown = "it commits in more than one repository";
+            }
+            plan.dir = g->dir;
+            dir_set = true;
+            rest.push_back(w);
+            continue;
+        }
+        if (plan.scope == CommitScope::none) {
+            (g && stages(*g) ? staging : before).push_back(w);
+        } else {
+            rest.push_back(w);
+        }
+    }
+    if (plan.scope != CommitScope::none && !staging.empty()) {
+        auto first = before;
+        first.insert(first.end(), staging.begin(), staging.end());
+        plan.stage_part = shell_line(first);
+        plan.commit_part = shell_line(rest);
+    }
+    return plan;
 }
 
 std::vector<SecretHit> scan_diff(std::string_view unified_diff) {

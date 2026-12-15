@@ -92,6 +92,26 @@ TEST_CASE("miss_hint: nearest numbered lines by line vote", "[tools][edit_match]
     CHECK(hint.find("1: line 1\n") == std::string::npos);
 }
 
+TEST_CASE("find: a blank last line in old must be there", "[tools][edit_match]") {
+    CHECK_FALSE(find("a\nb\n", "a \n\n").has_value());
+    const auto m = must(find("a\n\nb\n", "a \n\n"));
+    CHECK(m.spans.size() == 1);
+    CHECK(m.spans.front().begin == 0);
+    CHECK(m.spans.front().end == 3);
+}
+
+TEST_CASE("miss_hint: lines that occur everywhere do not vote", "[tools][edit_match]") {
+    std::string text;
+    for (int i = 0; i < 100000; ++i) {
+        text += "x\n";
+    }
+    std::string old = "y\n";
+    for (int i = 0; i < 10000; ++i) {
+        old += "x\n";
+    }
+    CHECK(miss_hint(text, old, "z").find("too common") != std::string::npos);
+}
+
 TEST_CASE("miss_hint: nothing in common says to re-read", "[tools][edit_match]") {
     CHECK(miss_hint("a\nb\n", "zzz", "y").find("read the file again") != std::string::npos);
 }
@@ -130,6 +150,17 @@ TEST_CASE("refuse_path: .git and lockfiles", "[tools][edit_match]") {
     CHECK(must(refuse_path("/r/go.sum")).find("go mod tidy") != std::string::npos);
     CHECK_FALSE(refuse_path("/r/src/git.cpp").has_value());
     CHECK_FALSE(refuse_path("/r/.gitignore").has_value());
+}
+
+TEST_CASE("refuse_path: judged where a symlink lands too", "[tools][edit_match]") {
+    const lol::test::TempDir t;
+    (void)put(t, ".git/config", "x");
+    (void)put(t, "go.sum", "x");
+    std::filesystem::create_symlink(t / ".git/config", t / "notes.txt");
+    std::filesystem::create_symlink(t / "go.sum", t / "sums.txt");
+    CHECK(must(refuse_path(t / "notes.txt")).find("resolves to") != std::string::npos);
+    CHECK(must(refuse_path(t / "sums.txt")).find("go mod tidy") != std::string::npos);
+    CHECK_FALSE(refuse_path(t / "plain.txt").has_value());
 }
 
 TEST_CASE("omission_placeholder", "[tools][edit_match]") {

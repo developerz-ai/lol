@@ -64,6 +64,12 @@ std::optional<Incoming> classify(const json::value& v) {
         return std::nullopt;
     }
     const auto& o = v.get_object();
+    // A log line that happens to carry `id` and `result` is not a reply: JSON-RPC 2.0 messages say
+    // so.
+    if (const auto* version = o.if_contains("jsonrpc");
+        version == nullptr || !version->is_string() || version->get_string() != "2.0") {
+        return std::nullopt;
+    }
     Incoming in;
     const auto* method = o.if_contains("method");
     const auto* id = o.if_contains("id");
@@ -94,9 +100,12 @@ std::optional<Incoming> classify(const json::value& v) {
     }
     if (const auto* e = o.if_contains("error"); e != nullptr && e->is_object()) {
         RpcError err;
-        if (const auto* c = e->get_object().if_contains("code"); c != nullptr && c->is_number()) {
-            err.code = c->to_number<std::int64_t>();
+        // An error code is an integer; anything else (1.5, "x", absent) is a malformed reply.
+        const auto* c = e->get_object().if_contains("code");
+        if (c == nullptr || !c->is_int64()) {
+            return std::nullopt;
         }
+        err.code = c->get_int64();
         if (const auto* m = e->get_object().if_contains("message");
             m != nullptr && m->is_string()) {
             err.message = std::string(m->get_string());

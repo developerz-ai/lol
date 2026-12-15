@@ -1,6 +1,7 @@
 #include "lol/tools/output.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <sys/stat.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -91,6 +92,29 @@ TEST_CASE("a repeated line is not new output; a new one is", "[tools][output]") 
     CHECK_FALSE(c.feed("waiting\nwaiting\n"));
     CHECK_FALSE(c.feed("partial line without newline"));
     CHECK(c.feed(" done\n"));
+}
+
+TEST_CASE("a FIFO at the spill path is reported, not waited on", "[tools][output]") {
+    lol::test::TempDir dir;
+    REQUIRE(::mkfifo((dir / "x.log").c_str(), 0600) == 0);
+    OutputCapture c(dir / "x.log", OutputCapture::Limits{.always_spill = true});
+    c.feed("one\n");
+    c.finish();
+    CHECK_FALSE(c.spill_error().empty());
+}
+
+TEST_CASE("a newline-free line over 64 KiB stays one line in the spill", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    const std::string json = "{\"k\":\"" + std::string(200'000, 'v') + "\"}";
+    for (std::size_t at = 0; at < json.size(); at += 3000) {
+        c.feed(std::string_view(json).substr(at, 3000));
+    }
+    c.feed("\nnext\n");
+    c.finish();
+    CHECK(slurp(dir, "x.log") == json + "\nnext\n");
+    CHECK(c.render().find("[line cut]") != std::string::npos);
+    CHECK(c.render().find("next") != std::string::npos);
 }
 
 TEST_CASE("a huge line is cut in RAM and kept whole on disk", "[tools][output]") {

@@ -32,8 +32,10 @@ public:
     // cancellation `notifications/cancelled` is sent so the server can stop working.
     [[nodiscard]] virtual boost::asio::awaitable<std::expected<boost::json::value, RpcError>>
     request(std::string method, boost::json::value params, Clock::time_point deadline) = 0;
+    // Sends a notification; bounded by `deadline` (the handshake's, so a stalled
+    // notifications/initialized cannot outlive the connect budget).
     [[nodiscard]] virtual boost::asio::awaitable<std::expected<void, RpcError>>
-    notify(std::string method, boost::json::value params) = 0;
+    notify(std::string method, boost::json::value params, Clock::time_point deadline) = 0;
     virtual void on_notification(NotificationFn fn) = 0;
 
     // Orderly shutdown in the spec's order; bounded; leaves no process behind.
@@ -47,6 +49,9 @@ public:
 
     // HTTP: forget the session id before a re-initialize. stdio: nothing to forget.
     virtual void reset_session() {}
+
+    // The protocol version initialize negotiated; HTTP sends it on every later request.
+    virtual void use_protocol(std::string /*version*/) {}
 };
 
 } // namespace lol::tools::mcp

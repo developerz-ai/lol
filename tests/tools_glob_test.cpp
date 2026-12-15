@@ -29,6 +29,36 @@ TEST_CASE("glob: a path that is not a directory is an error", "[tools][glob]") {
     CHECK(r.is_error);
 }
 
+TEST_CASE("glob: a brace pattern past the budget is an error", "[tools][glob]") {
+    ToolHarness h;
+    std::string pattern;
+    for (int i = 0; i < 12; ++i) {
+        pattern += "{a,b}";
+    }
+    const auto r = h.call(glob_tool(), {{"pattern", pattern}});
+    CHECK(r.is_error);
+    CHECK(r.content.find("brace alternatives") != std::string::npos);
+}
+
+TEST_CASE("glob: a literal prefix through a symlink is not followed", "[tools][glob]") {
+    ToolHarness h;
+    (void)put(h.dir, "src/real/x.ts", "x");
+    std::filesystem::create_directory_symlink(h.dir / "src/real", h.dir / "src/link");
+    CHECK(h.call(glob_tool(), {{"pattern", "src/link/*.ts"}}).content ==
+          "no files match src/link/*.ts");
+    CHECK(h.call(glob_tool(), {{"pattern", "src/**/*.ts"}}).content == "src/real/x.ts");
+}
+
+TEST_CASE("glob: a literal prefix inside an ignored directory matches nothing", "[tools][glob]") {
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / ".git");
+    (void)put(h.dir, ".gitignore", "gen/\n");
+    (void)put(h.dir, "gen/out.ts", "x");
+    (void)put(h.dir, "src/a.ts", "x");
+    CHECK(h.call(glob_tool(), {{"pattern", "gen/*.ts"}}).content == "no files match gen/*.ts");
+    CHECK(h.call(glob_tool(), {{"pattern", "**/*.ts"}}).content == "src/a.ts");
+}
+
 TEST_CASE("glob: no match says so", "[tools][glob]") {
     ToolHarness h;
     const auto r = h.call(glob_tool(), {{"pattern", "**/*.nothing"}});

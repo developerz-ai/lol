@@ -47,6 +47,10 @@ public:
     // ok when the file on disk still has the content this agent last read or wrote.
     [[nodiscard]] std::expected<void, std::string>
     check_fresh(const std::filesystem::path& path) const;
+    // Same, judged on bytes the caller already read (the exact bytes an edit is planned on), so
+    // no second read can disagree with them.
+    [[nodiscard]] std::expected<void, std::string> check_fresh(const std::filesystem::path& path,
+                                                               std::string_view content) const;
     void forget(const std::filesystem::path& path);
 
 private:

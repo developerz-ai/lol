@@ -30,11 +30,13 @@ public:
     // Reserves n bytes; false (nothing reserved) when they do not fit.
     [[nodiscard]] bool take(std::size_t n) noexcept;
 
+    [[nodiscard]] std::size_t left() const noexcept { return left_.load(); }
+
 private:
     std::atomic<std::size_t> left_;
 };
 
-// Writes text to <dir>/<id>.txt and returns the path (the "output saved: …" pointer).
+// Writes text to <dir>/<safe_stem(id)>.txt and returns the path (the "output saved: …" pointer).
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
 spill_text(const std::filesystem::path& dir, std::string_view id, std::string_view text);
 

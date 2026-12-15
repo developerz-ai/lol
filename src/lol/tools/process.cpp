@@ -122,8 +122,13 @@ std::expected<Pipe, std::string> make_pipe() {
     return Pipe{.read = UniqueFd(fds[0]), .write = UniqueFd(fds[1])};
 }
 
+// A live (non-zombie) member: a zombie is dead, and in a container whose PID 1 never reaps
+// orphans it stays forever, so it must not read as a survivor.
 bool group_alive(pid_t pgid) noexcept {
-    return ::kill(-pgid, 0) == 0 || errno == EPERM;
+    if (::kill(-pgid, 0) != 0 && errno != EPERM) {
+        return false;
+    }
+    return !group_members(pgid).empty();
 }
 
 void signal_group(pid_t pid, int sig) noexcept {
@@ -227,12 +232,7 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         child->cwd_fd_ = cwd->read.release();
     }
     if (spec.hooks.on_spawn) {
-        std::string cmd;
-        for (const auto& a : spec.argv) {
-            cmd += cmd.empty() ? "" : " ";
-            cmd += a;
-        }
-        child->token_ = spec.hooks.on_spawn(pid, cmd);
+        child->token_ = spec.hooks.on_spawn(pid, exe.filename().string());
         child->on_exit_ = spec.hooks.on_exit;
     }
     return child;
@@ -240,10 +240,10 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
 
 Child::~Child() {
     // unreaped, or the leader exited and stragglers of its group are still alive
-    if (!exit_code_ || group_alive(pid_)) {
-        (void)kill_tree_sync(grace_);
+    (void)try_reap();
+    if (!exit_code_ || !group_gone()) {
+        (void)kill_tree_sync(grace_); // a group that survives SIGKILL stays reported as alive
     }
-    (void)group_gone(); // a group that survived SIGKILL stays reported as alive
     if (cwd_fd_ >= 0) {
         (void)::close(cwd_fd_);
     }
@@ -279,9 +279,13 @@ bool Child::try_reap() noexcept {
 }
 
 bool Child::group_gone() noexcept {
+    if (group_done_) {
+        return true;
+    }
     if (group_alive(pid_)) {
         return false;
     }
+    group_done_ = exit_code_.has_value();
     if (exit_code_ && token_) {
         const auto token = *token_;
         token_.reset();
@@ -408,6 +412,7 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
 namespace {
 
 constexpr std::size_t kErrTail = 8UZ * 1024;
+constexpr std::chrono::milliseconds kErrDrain{500}; // after exit, for stderr to reach EOF
 
 // Kills and reaps on every exit path of run_command (return, deadline, cancellation).
 struct RunGuard {
@@ -435,29 +440,52 @@ struct RunGuard {
     }
 };
 
-asio::awaitable<void> drain_tail(std::shared_ptr<Child> child, std::shared_ptr<std::string> into) {
+// The stderr reader of run_command: keeps the last kErrTail bytes; `signal` wakes the joiner.
+struct ErrTail {
+    explicit ErrTail(const asio::any_io_executor& ex) : signal(ex) {}
+
+    std::string text;
+    bool done = false;
+    asio::steady_timer signal;
+};
+
+asio::awaitable<void> drain_tail(std::shared_ptr<Child> child, std::shared_ptr<ErrTail> tail) {
     std::array<char, 4096> buf{};
     for (;;) {
         auto [ec, n] = co_await child->err()->async_read_some(asio::buffer(buf),
                                                               asio::as_tuple(asio::use_awaitable));
-        into->append(buf.data(), n);
-        if (into->size() > 2 * kErrTail) {
-            into->erase(0, into->size() - kErrTail);
+        tail->text.append(buf.data(), n);
+        if (tail->text.size() > 2 * kErrTail) {
+            tail->text.erase(0, tail->text.size() - kErrTail);
         }
         if (ec) {
-            co_return;
+            break;
         }
     }
+    tail->done = true;
+    tail->signal.cancel();
 }
 
+// Past the deadline: the ladder, then both read ends closed, so a reader blocked on a pipe that a
+// process outside the group still holds returns too. Every coroutine of one run_command runs on
+// the same executor, so closing here does not race the reads.
 asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
                                     std::shared_ptr<asio::steady_timer> timer) {
     auto [ec] = co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
     if (ec) {
         co_return; // cancelled: the command finished first
     }
-    if (auto child = weak.lock(); child && !child->reaped()) {
+    auto child = weak.lock();
+    if (!child) {
+        co_return;
+    }
+    if (!child->reaped()) {
         (void)co_await child->kill_tree(std::chrono::milliseconds(500));
+    }
+    boost::system::error_code ignored; // closing our own read ends to end the reads
+    child->out().close(ignored);
+    if (auto* e = child->err()) {
+        e->close(ignored);
     }
 }
 
@@ -473,7 +501,7 @@ run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadl
     }
     const RunGuard guard(std::shared_ptr<Child>(std::move(*spawned)),
                          std::make_shared<asio::steady_timer>(ex, deadline));
-    auto err = std::make_shared<std::string>();
+    auto err = std::make_shared<ErrTail>(ex);
     asio::co_spawn(ex, drain_tail(guard.child, err), asio::detached);
     asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline), asio::detached);
     CommandOutput result;
@@ -488,12 +516,25 @@ run_command(SpawnSpec spec, std::size_t max_out, std::chrono::milliseconds deadl
             break;
         }
     }
+    const auto timed_out = [&] {
+        return std::format(
+            "{}: killed after {} ms (deadline)", spec.argv.front(), deadline.count());
+    };
+    if (guard.child->killed_by_us()) {
+        co_return std::unexpected(timed_out());
+    }
     result.exit_code = co_await guard.child->wait();
     if (guard.child->killed_by_us()) {
-        co_return std::unexpected(
-            std::format("{}: killed after {} ms (deadline)", spec.argv.front(), deadline.count()));
+        co_return std::unexpected(timed_out());
     }
-    result.err = *err;
+    // stderr may still hold the diagnostic: join its reader, bounded (a holder outside the group
+    // may keep the pipe open; the deadline closes it then)
+    if (!err->done) {
+        err->signal.expires_after(kErrDrain);
+        (void)co_await err->signal.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+    const std::string_view text = err->text;
+    result.err = std::string(text.substr(text.size() - std::min(text.size(), kErrTail)));
     co_return result;
 }
 
@@ -654,7 +695,11 @@ std::filesystem::path find_program(std::string_view name) {
         }
         auto candidate = std::filesystem::path(dir) / name;
         if (::access(candidate.c_str(), X_OK) == 0 && !std::filesystem::is_directory(candidate)) {
-            return candidate;
+            // absolute: a relative PATH entry was checked against lol's cwd, and the child runs
+            // in another one
+            std::error_code ec;
+            auto absolute = std::filesystem::absolute(candidate, ec);
+            return ec ? std::filesystem::path() : absolute;
         }
     }
     return {};

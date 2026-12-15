@@ -37,8 +37,6 @@ public:
     [[nodiscard]] std::string assign(std::string_view server, std::string_view tool);
     [[nodiscard]] std::optional<ToolRef> lookup(std::string_view wire) const;
 
-    void clear() { by_wire_.clear(); }
-
 private:
     std::map<std::string, ToolRef, std::less<>> by_wire_;
 };

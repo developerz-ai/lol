@@ -3,6 +3,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <algorithm>
 #include <format>
 #include <set>
 #include <utility>
@@ -158,6 +159,16 @@ Client::initialize(Clock::time_point deadline) {
         if (const auto* pv = o.if_contains("protocolVersion"); pv != nullptr && pv->is_string()) {
             protocol_ = std::string(pv->get_string());
         }
+        if (std::ranges::find(kSupportedProtocols, protocol_) == kSupportedProtocols.end()) {
+            co_return std::unexpected(RpcError{
+                .kind = RpcError::Kind::transport,
+                .message = std::format("initialize: the server answered protocol version \"{}\"; "
+                                       "lol speaks {} and {}",
+                                       protocol_,
+                                       kSupportedProtocols[0],
+                                       kSupportedProtocols[1])});
+        }
+        transport_->use_protocol(protocol_);
         if (const auto* si = o.if_contains("serverInfo"); si != nullptr && si->is_object()) {
             if (const auto* n = si->get_object().if_contains("name");
                 n != nullptr && n->is_string()) {
@@ -165,7 +176,7 @@ Client::initialize(Clock::time_point deadline) {
             }
         }
     }
-    co_return co_await transport_->notify("notifications/initialized", nullptr);
+    co_return co_await transport_->notify("notifications/initialized", nullptr, deadline);
 }
 
 boost::asio::awaitable<std::expected<Handshake, RpcError>>
@@ -189,14 +200,24 @@ Client::list_pages(Clock::time_point deadline) {
                                                .message = "tools/list: result is not an object"});
         }
         const auto& o = page->get_object();
-        if (const auto* tools = o.if_contains("tools"); tools != nullptr && tools->is_array()) {
-            auto defs = parse_tools(tools->get_array(), h.dropped);
-            h.tools.insert(h.tools.end(),
-                           std::make_move_iterator(defs.begin()),
-                           std::make_move_iterator(defs.end()));
+        // A malformed page is an error, never a successful end with a partial catalog.
+        const auto* tools = o.if_contains("tools");
+        if (tools == nullptr || !tools->is_array()) {
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::transport,
+                         .message = "tools/list: the page has no tools array"});
         }
+        auto defs = parse_tools(tools->get_array(), h.dropped);
+        h.tools.insert(h.tools.end(),
+                       std::make_move_iterator(defs.begin()),
+                       std::make_move_iterator(defs.end()));
         const auto* next = o.if_contains("nextCursor");
-        if (next == nullptr || !next->is_string() || next->get_string().empty()) {
+        if (next != nullptr && !next->is_null() && !next->is_string()) {
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::transport,
+                         .message = "tools/list: nextCursor is neither a string nor null"});
+        }
+        if (next == nullptr || next->is_null() || next->get_string().empty()) {
             break;
         }
         cursor = std::string(next->get_string());

@@ -1,7 +1,9 @@
 #pragma once
 
 // A cookie jar per session (contracts § 3a): Set-Cookie honoured across redirects and later
-// fetches. RFC 6265 subset: Domain (host-only vs domain), Path, Expires, Max-Age, Secure.
+// fetches. RFC 6265 subset: Path, Expires, Max-Age (capped at 400 days), Secure. A Domain
+// attribute is validated but never widens a cookie past its host: there is no public suffix
+// list, so every cookie is host-only.
 // Thread-safe; bounded (oldest cookies go first past kMaxCookies).
 
 #include <chrono>
@@ -19,9 +21,8 @@ using Clock = std::chrono::system_clock;
 struct Cookie {
     std::string name;
     std::string value;
-    std::string domain; // lowercase, no leading dot
+    std::string domain; // the host that set it, lowercase: the only host it is sent to
     std::string path;
-    bool host_only = true;
     bool secure = false;
     std::optional<Clock::time_point> expires; // nullopt: a session cookie
     Clock::time_point created;

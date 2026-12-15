@@ -69,7 +69,16 @@ std::expected<void, std::string> FileState::check_fresh(const std::filesystem::p
     if (!now) {
         return std::unexpected(now.error());
     }
-    if (hash_bytes(*now) != it->second.hash) {
+    return check_fresh(path, *now);
+}
+
+std::expected<void, std::string> FileState::check_fresh(const std::filesystem::path& path,
+                                                        std::string_view content) const {
+    const auto it = entries_.find(path);
+    if (it == entries_.end()) {
+        return std::unexpected(std::format("{}: read it first", path.string()));
+    }
+    if (hash_bytes(content) != it->second.hash) {
         return std::unexpected(std::format(
             "{} changed on disk since you {} it (by the user, another agent or a command); "
             "read it again",

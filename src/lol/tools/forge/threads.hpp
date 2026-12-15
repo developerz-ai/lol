@@ -2,6 +2,7 @@
 
 #include <boost/json/value.hpp>
 
+#include <cstddef>
 #include <expected>
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@ struct ReviewThread {
     bool outdated = false;
     std::string diff_hunk;
     std::vector<ThreadComment> comments;
+    std::size_t comments_total = 0; // GitHub's count; more than `comments` when past the first 50
 };
 
 struct ThreadPage {

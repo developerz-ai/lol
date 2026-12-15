@@ -8,12 +8,16 @@
 #include <cctype>
 #include <charconv>
 #include <format>
+#include <unordered_map>
 
 namespace lol::tools::web {
 
 namespace {
 
 constexpr std::size_t kMaxDepth = 256;
+// A table wider than this is cut (and says so): one huge row must not make every short row pay
+// for it.
+constexpr std::size_t kMaxTableColumns = 64;
 
 bool is_space(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
@@ -455,6 +459,16 @@ bool boilerplate(const Node& n) {
     return false;
 }
 
+// n or any ancestor is hidden or boilerplate: a candidate inside it is never the page's content.
+bool pruned(const Node& n) {
+    for (const Node* at = &n; at != nullptr; at = at->parent) {
+        if (!at->is_text() && boilerplate(*at)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::size_t content_length(const Node& n) {
     if (n.is_text()) {
         return collapse(n.text).size();
@@ -479,13 +493,15 @@ std::size_t link_length(const Node& n) {
 
 // Readability-style: paragraphs vote for their parent (full) and grandparent (half).
 const Node* densest(const Node& root) {
+    // Insertion order breaks ties; the index keeps each vote O(1) on pages with many containers.
     std::vector<std::pair<const Node*, double>> scores;
-    auto add = [&scores](const Node* n, double s) {
-        const auto it = std::ranges::find(scores, n, &std::pair<const Node*, double>::first);
-        if (it == scores.end()) {
+    std::unordered_map<const Node*, std::size_t> index;
+    auto add = [&scores, &index](const Node* n, double s) {
+        const auto [it, fresh] = index.try_emplace(n, scores.size());
+        if (fresh) {
             scores.emplace_back(n, s);
         } else {
-            it->second += s;
+            scores[it->second].second += s;
         }
     };
     for (const auto* tag : {"p", "pre", "td", "li"}) {
@@ -505,7 +521,7 @@ const Node* densest(const Node& root) {
     const Node* best = nullptr;
     double best_score = 0;
     for (const auto& [n, s] : scores) {
-        if (boilerplate(*n)) {
+        if (pruned(*n)) {
             continue;
         }
         const auto len = static_cast<double>(content_length(*n));
@@ -523,6 +539,9 @@ const Node* first_or_largest(const Node& root, std::string_view tag) {
     const Node* best = nullptr;
     std::size_t best_len = 0;
     for (const auto* n : find_all(root, tag)) {
+        if (pruned(*n)) {
+            continue;
+        }
         const auto len = content_length(*n);
         if (len > best_len) {
             best_len = len;
@@ -707,6 +726,7 @@ private:
             }
         }
         std::size_t width = 0;
+        bool cut = false;
         for (const auto* tr : trs) {
             std::vector<std::string> cells;
             for (const auto& td : tr->children) {
@@ -728,6 +748,10 @@ private:
                 cells.push_back(std::move(escaped));
             }
             if (!cells.empty()) {
+                if (cells.size() > kMaxTableColumns) {
+                    cells.resize(kMaxTableColumns);
+                    cut = true;
+                }
                 width = std::max(width, cells.size());
                 rows.push_back(std::move(cells));
             }
@@ -737,11 +761,10 @@ private:
         }
         std::string out;
         for (std::size_t r = 0; r < rows.size(); ++r) {
-            rows[r].resize(width);
             out += '|';
-            for (const auto& c : rows[r]) {
+            for (std::size_t k = 0; k < width; ++k) { // a short row pads without allocating
                 out += ' ';
-                out += c;
+                out += k < rows[r].size() ? rows[r][k] : std::string_view{};
                 out += " |";
             }
             out += '\n';
@@ -754,6 +777,9 @@ private:
             }
         }
         out.pop_back();
+        if (cut) {
+            out += std::format("\n[table cut at {} columns]", kMaxTableColumns);
+        }
         return out;
     }
 
@@ -912,8 +938,12 @@ std::string decode_entities(std::string_view text) {
             break;
         }
         out.append(text.substr(i, amp - i));
-        const auto semi = text.find(';', amp);
-        if (semi == std::string_view::npos || semi - amp > 32) {
+        // Look for the ';' only inside the 32-byte entity window: a text full of bare '&' stays
+        // linear.
+        const auto window = text.substr(amp, 33);
+        const auto rel = window.find(';');
+        const auto semi = rel == std::string_view::npos ? rel : amp + rel;
+        if (semi == std::string_view::npos) {
             out.push_back('&');
             i = amp + 1;
             continue;
@@ -1011,7 +1041,7 @@ Page extract(std::string_view html, std::string_view base_url, bool main_only) {
         }
         if (root == nullptr) {
             for (const auto* n : find_all(*doc, "")) {
-                if (n->attr("role") == "main") {
+                if (n->attr("role") == "main" && !pruned(*n)) {
                     root = n;
                     break;
                 }

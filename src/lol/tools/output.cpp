@@ -3,6 +3,7 @@
 #include "lol/tools/state.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -74,7 +75,7 @@ void OutputCapture::finish() {
         return;
     }
     pending_cr_ = false;
-    if (!line_.empty()) {
+    if (!line_.empty() || partial_) {
         end_line();
     }
     flush_spill();
@@ -127,7 +128,7 @@ void OutputCapture::sanitize(std::string_view raw) {
         }
         line_.push_back(ch);
         if (line_.size() >= kMaxPartialLine) {
-            end_line();
+            spill_partial();
         }
     }
 }
@@ -144,20 +145,46 @@ bool OutputCapture::novel(std::string_view line) {
     return true;
 }
 
+// A newline-free stream: the piece goes to the spill as is, so the full log keeps the line whole.
+void OutputCapture::spill_partial() {
+    if (!spill_) {
+        cut_line_ = true;
+        overflow_to_disk();
+    }
+    write_spill(line_);
+    if (!partial_) {
+        partial_head_ = line_;
+        partial_ = true;
+    }
+    line_.clear();
+}
+
 void OutputCapture::end_line() {
     ++line_count_;
+    if (partial_) {
+        write_spill(line_);
+        write_spill("\n");
+        line_.clear();
+        partial_ = false;
+        auto head = std::exchange(partial_head_, {});
+        if (novel(head)) {
+            saw_novel_ = true;
+        }
+        push_line(std::move(head), false);
+        return;
+    }
     if (novel(line_)) {
         saw_novel_ = true;
     }
-    push_line(std::exchange(line_, {}));
+    push_line(std::exchange(line_, {}), true);
 }
 
-void OutputCapture::push_line(std::string line) {
-    if (spill_) {
+void OutputCapture::push_line(std::string line, bool to_spill) {
+    if (spill_ && to_spill) {
         write_spill(line);
         write_spill("\n");
     }
-    if (line.size() > kMaxLineInRam && !spill_) {
+    if (to_spill && line.size() > kMaxLineInRam && !spill_) {
         cut_line_ = true;
         overflow_to_disk();
         write_spill(line);
@@ -197,11 +224,20 @@ void OutputCapture::overflow_to_disk() {
         spill_error_ = std::format("{}: {}", spill_path_.parent_path().string(), ec.message());
         return;
     }
-    // O_CLOEXEC: children never inherit the log fd.
-    spill_ = UniqueFd(::open(spill_path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644));
+    // O_CLOEXEC: children never inherit the log fd. O_NOFOLLOW | O_NONBLOCK and a regular-file
+    // check: a symlink or a FIFO planted at the path is reported, never followed or waited on.
+    spill_ = UniqueFd(::open(spill_path_.c_str(),
+                             O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                             0644));
     if (!spill_) {
         spill_error_ =
             std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
+        return;
+    }
+    struct stat st{};
+    if (::fstat(spill_.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        spill_error_ = std::format("{}: not a regular file", spill_path_.string());
+        spill_.reset();
         return;
     }
     for (const auto& l : head_) {

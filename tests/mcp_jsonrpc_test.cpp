@@ -37,6 +37,19 @@ TEST_CASE("mcp jsonrpc: lines split at any byte are reassembled", "[tools][mcp]"
     }
 }
 
+TEST_CASE("mcp jsonrpc: a message without jsonrpc 2.0 or with a non-integer error code is "
+          "not a reply",
+          "[tools][mcp]") {
+    // a server's stdout log line that happens to look like a reply must not complete a call
+    CHECK_FALSE(classify(json::parse(R"({"id":3,"result":{"ok":true}})")));
+    CHECK_FALSE(classify(json::parse(R"({"jsonrpc":"1.0","id":3,"result":{}})")));
+    CHECK_FALSE(classify(json::parse(R"({"jsonrpc":2,"id":3,"result":{}})")));
+    // a fractional or missing code is malformed, never a throw that kills the reader
+    CHECK_FALSE(
+        classify(json::parse(R"({"jsonrpc":"2.0","id":4,"error":{"code":1.5,"message":"x"}})")));
+    CHECK_FALSE(classify(json::parse(R"({"jsonrpc":"2.0","id":4,"error":{"message":"x"}})")));
+}
+
 TEST_CASE("mcp jsonrpc: classify tells responses, errors, notifications and requests apart",
           "[tools][mcp]") {
     CHECK_FALSE(classify(json::parse("42")));

@@ -15,6 +15,7 @@
 #include <boost/asio/use_awaitable.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <format>
 #include <utility>
@@ -25,10 +26,19 @@ namespace asio = boost::asio;
 
 namespace {
 
+struct WaitTiming {
+    std::chrono::milliseconds first;
+    std::chrono::milliseconds max;
+    int error_limit = 0;
+};
+
 // Runs on services.executor. `handle->stop` is set when the session's forge state goes away; it is
-// checked after every suspension, before the runner is touched again.
+// checked before the runner is first touched and after every suspension, before it is touched
+// again or a reminder is posted. (The timing is copied at spawn, so a wait that starts after the
+// runner is gone never reads it.)
 asio::awaitable<void> wait_loop(GhRunner* gh,
                                 std::shared_ptr<WaitHandle> handle,
+                                WaitTiming timing,
                                 std::int64_t pr,
                                 std::filesystem::path cwd,
                                 std::shared_ptr<Reminders> notify) {
@@ -49,9 +59,9 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
 
     try {
         asio::steady_timer timer(co_await asio::this_coro::executor);
-        auto interval = gh->state().wait_first;
-        const auto max = gh->state().wait_max;
-        const auto limit = gh->state().wait_error_limit;
+        auto interval = timing.first;
+        const auto max = timing.max;
+        const auto limit = timing.error_limit;
         int errors = 0;
         for (bool first = true;; first = false) {
             if (!first) {
@@ -84,6 +94,9 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
                 continue;
             }
             auto text = co_await settle_status(*gh, *s, cwd);
+            if (handle->stop) {
+                co_return;
+            }
             notify->push(
                 std::format("pr_wait {}: PR #{} is no longer pending\n{}", handle->id, pr, text));
             co_return;
@@ -106,8 +119,11 @@ asio::awaitable<ToolResult> run_pr_wait(const Args& args, Ctx& ctx) {
     }
     auto id = ctx.services.tasks.next_id();
     auto handle = gh->state().add_wait(id);
+    const WaitTiming timing{.first = gh->state().wait_first,
+                            .max = gh->state().wait_max,
+                            .error_limit = gh->state().wait_error_limit};
     asio::co_spawn(ctx.services.executor,
-                   wait_loop(gh, std::move(handle), *pr, ctx.cwd, ctx.agent.reminders),
+                   wait_loop(gh, std::move(handle), timing, *pr, ctx.cwd, ctx.agent.reminders),
                    asio::detached);
     co_return ok(std::format("task {} waits on PR #{}; one reminder with the new pr_status arrives "
                              "when its verdict leaves pending. Keep working meanwhile; never poll.",

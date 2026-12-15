@@ -2,11 +2,13 @@
 #include "lol/tools/state.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <csignal>
 #include <thread>
 
 using namespace lol::tools;
@@ -87,22 +89,74 @@ TEST_CASE("write_atomic writes through a symlink and in place for hard links", "
     CHECK(slurp(dir, "real.txt") == "shared");
 }
 
+namespace {
+
+// Caps the size any file of this process may grow to, and ignores SIGXFSZ so going past the cap is
+// an error return (EFBIG), the way a full disk is. Restored on scope exit.
+class FileSizeLimit {
+public:
+    explicit FileSizeLimit(rlim_t bytes) {
+        REQUIRE(::getrlimit(RLIMIT_FSIZE, &old_) == 0);
+        old_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+        rlimit lim = old_;
+        lim.rlim_cur = bytes;
+        REQUIRE(::setrlimit(RLIMIT_FSIZE, &lim) == 0);
+    }
+
+    FileSizeLimit(const FileSizeLimit&) = delete;
+    FileSizeLimit& operator=(const FileSizeLimit&) = delete;
+    FileSizeLimit(FileSizeLimit&&) = delete;
+    FileSizeLimit& operator=(FileSizeLimit&&) = delete;
+
+    ~FileSizeLimit() {
+        (void)::setrlimit(RLIMIT_FSIZE, &old_); // restoring the limit we read cannot fail
+        (void)std::signal(SIGXFSZ, old_handler_);
+    }
+
+private:
+    rlimit old_{};
+    void (*old_handler_)(int) = nullptr;
+};
+
+} // namespace
+
+TEST_CASE("write_atomic on a hard link that cannot grow leaves every link's old bytes",
+          "[tools][fs]") {
+    lol::test::TempDir dir;
+    const auto target = put(dir, "real.txt", "keep me");
+    std::filesystem::create_hard_link(target, dir / "hard.txt");
+    {
+        const FileSizeLimit limit(4096);
+        auto r = write_atomic(dir / "hard.txt", std::string(100'000, 'x'));
+        REQUIRE_FALSE(r);
+        CHECK(r.error().find("unchanged") != std::string::npos);
+    }
+    CHECK(slurp(dir, "real.txt") == "keep me");
+    CHECK(slurp(dir, "hard.txt") == "keep me");
+    REQUIRE(write_atomic(dir / "hard.txt", "short"));
+    CHECK(slurp(dir, "real.txt") == "short");
+}
+
+TEST_CASE("write_atomic through a dangling symlink creates its target and keeps the link",
+          "[tools][fs]") {
+    lol::test::TempDir dir;
+    std::filesystem::create_directories(dir / "sub");
+    std::filesystem::create_symlink("sub/new.txt", dir / "link.txt");
+    REQUIRE(write_atomic(dir / "link.txt", "made"));
+    CHECK(std::filesystem::is_symlink(dir / "link.txt"));
+    CHECK(slurp(dir, "sub/new.txt") == "made");
+
+    std::filesystem::create_symlink("loop", dir / "loop");
+    auto loop = write_atomic(dir / "loop", "x");
+    REQUIRE_FALSE(loop);
+    CHECK(loop.error().find("too many levels") != std::string::npos);
+}
+
 TEST_CASE("write_atomic fails with a named error in a missing directory", "[tools][fs]") {
     lol::test::TempDir dir;
     auto r = write_atomic(dir / "no" / "such" / "f.txt", "x");
     REQUIRE_FALSE(r);
     CHECK(r.error().find("create failed") != std::string::npos);
-}
-
-TEST_CASE("mmap views a file; empty files and missing files", "[tools][fs]") {
-    lol::test::TempDir dir;
-    auto m = MappedFile::open(put(dir, "a", "hello"));
-    REQUIRE(m);
-    CHECK(m->view() == "hello");
-    auto e = MappedFile::open(put(dir, "empty", ""));
-    REQUIRE(e);
-    CHECK(e->view().empty());
-    CHECK_FALSE(MappedFile::open(dir / "missing"));
 }
 
 TEST_CASE("binary sniff follows git: NUL in the first 8 KiB", "[tools][fs]") {
@@ -141,4 +195,25 @@ TEST_CASE("path locks serialise one path and are dropped when unused", "[tools][
     auto a = locks.lock(dir / "a");
     auto b = locks.lock(dir / "b"); // different paths do not block each other
     CHECK(locks.size() == 2);
+}
+
+TEST_CASE("two hard links to one file share one lock", "[tools][fs]") {
+    lol::test::TempDir dir;
+    const auto target = put(dir, "real.txt", "x");
+    std::filesystem::create_hard_link(target, dir / "hard.txt");
+    CHECK(lock_key(target) == lock_key(dir / "hard.txt"));
+    CHECK(lock_key(target) != lock_key(dir / "other.txt"));
+    PathLocks locks;
+    auto g = locks.lock(target);
+    CHECK(locks.size() == 1);
+}
+
+TEST_CASE("resolve expands only ~ and ~/, never a name that starts with ~", "[tools][state]") {
+    const lol::test::ScopedEnv env({{"HOME", "/tmp/lol-home"}});
+    lol::test::ToolHarness h;
+    const auto ctx = h.ctx();
+    CHECK(ctx.resolve("~notes") == h.dir.path() / "~notes");
+    CHECK(ctx.resolve("~") == std::filesystem::path("/tmp/lol-home"));
+    CHECK(ctx.resolve("~/a/b.txt") == std::filesystem::path("/tmp/lol-home/a/b.txt"));
+    CHECK(ctx.resolve("rel.txt") == h.dir.path() / "rel.txt");
 }

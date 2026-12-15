@@ -2,7 +2,7 @@
 
 // The forge tools' only way out (contracts § 3b): `gh` with the user's existing login. Injected
 // through Services so every forge tool runs offline in tests against recorded JSON. The runner
-// also carries the session's forge state (last green head sha per PR, infra re-runs done, live
+// also carries the session's forge state (when each head was first seen, infra re-runs done, live
 // pr_wait tasks), so that state lives exactly as long as the session.
 
 #include "lol/tools/process.hpp"
@@ -35,7 +35,9 @@ struct GhOutput {
 };
 
 // One pr_wait in flight. The coroutine holds it; the session's ForgeState holds it too and sets
-// `stop` when the session ends, so a wait never touches a runner that is gone.
+// `stop` when the session ends, so a wait between calls never touches a runner that is gone. A gh
+// call already in flight still uses the runner: the owner destroys the runner only after the
+// executor that runs pr_wait has stopped.
 struct WaitHandle {
     std::string id;
     std::atomic<bool> stop = false;
@@ -51,13 +53,15 @@ public:
     ForgeState& operator=(ForgeState&&) = delete;
     ~ForgeState();
 
-    // pr_status saw this head green: pr_merge may merge exactly this sha.
-    void set_green(std::int64_t pr, std::string sha);
-    void clear_green(std::int64_t pr);
-    [[nodiscard]] std::optional<std::string> green(std::int64_t pr) const;
+    // When this session first saw a head sha (recorded on the first call): the clock for "no
+    // checks registered" and "pending too long", so an old commit pushed now is not stalled at
+    // once.
+    [[nodiscard]] std::chrono::system_clock::time_point first_seen(const std::string& sha);
 
-    // infra verdict: failed jobs are re-run once per head sha, never twice.
-    [[nodiscard]] bool mark_rerun(const std::string& sha); // false: already done for this sha
+    // infra verdict: a workflow run's failed jobs are re-run once, never twice. Only a restart gh
+    // accepted counts; a failed request stays eligible.
+    [[nodiscard]] bool reran(std::int64_t run) const;
+    void mark_reran(std::int64_t run);
 
     [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
     [[nodiscard]] std::size_t live_waits() const;
@@ -74,8 +78,8 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::map<std::int64_t, std::string> green_;
-    std::set<std::string> reran_;
+    std::map<std::string, std::chrono::system_clock::time_point> seen_;
+    std::set<std::int64_t> reran_;
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };
 

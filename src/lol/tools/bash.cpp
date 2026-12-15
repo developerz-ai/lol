@@ -64,35 +64,94 @@ private:
 };
 
 std::string wrap(std::string_view command) {
-    // fd 3 carries the final cwd back without touching the model-visible output.
-    return std::format("{}\n__lol_rc=$?; pwd -P >&3 2>/dev/null; exit $__lol_rc", command);
+    // fd 3 carries the final cwd back without touching the model-visible output. An EXIT trap,
+    // so `cd sub; exit 0` reports it too; bash keeps the command's own exit status.
+    return std::format("trap 'pwd -P >&3 2>/dev/null' EXIT\n{}", command);
 }
 
-asio::awaitable<std::optional<std::string>>
-scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> env) {
-    const auto scope = guards::commit_scope(command);
-    if (scope == guards::CommitScope::none) {
-        co_return std::nullopt;
-    }
-    env.emplace_back("LC_ALL=C");
-    env.emplace_back("GIT_OPTIONAL_LOCKS=0");
+// One `git diff` of the commit candidate; a refusal when it cannot be read whole.
+asio::awaitable<std::expected<std::string, std::string>> read_diff(std::vector<std::string> argv,
+                                                                   const guards::CommitPlan& plan,
+                                                                   const Ctx& ctx,
+                                                                   std::vector<std::string> env) {
     SpawnSpec spec{
-        .argv = scope == guards::CommitScope::all
-                    ? std::vector<std::string>{"git", "diff", "HEAD", "--no-color", "--no-ext-diff"}
-                    : std::vector<std::string>{"git",
-                                               "diff",
-                                               "--cached",
-                                               "--no-color",
-                                               "--no-ext-diff"},
-        .cwd = ctx.cwd,
+        .argv = std::move(argv),
+        .cwd = plan.dir,
         .env = std::move(env),
         .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
     };
     auto diff = co_await run_command(std::move(spec), kDiffCap, kGitDeadline);
-    if (!diff || diff->exit_code != 0) {
-        co_return std::nullopt; // not a repo / no HEAD yet: git itself reports it when it runs
+    if (!diff) {
+        co_return std::unexpected(std::format(
+            "not run: the commit could not be checked for secrets first ({})", diff.error()));
     }
-    const auto verdict = guards::check_commit_diff(diff->out);
+    if (diff->exit_code != 0) {
+        co_return std::unexpected(std::format(
+            "not run: the commit could not be checked for secrets first (git diff exit {}: {})",
+            diff->exit_code,
+            diff->err));
+    }
+    if (diff->truncated) {
+        co_return std::unexpected(std::format(
+            "not run: the diff to commit is over {} MiB, too large to check for secrets in full. "
+            "Commit it in smaller parts.",
+            kDiffCap / (1024 * 1024)));
+    }
+    co_return std::move(diff->out);
+}
+
+// The secret scan before a commit runs. Fails closed: a commit whose candidate cannot be read in
+// full, or is only staged by the same call, is refused with the exact way to run it instead.
+asio::awaitable<std::optional<std::string>>
+scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> env) {
+    const auto plan = guards::commit_plan(command, ctx.cwd);
+    if (plan.scope == guards::CommitScope::none) {
+        co_return std::nullopt;
+    }
+    if (!plan.unknown.empty()) {
+        co_return std::format(
+            "not run: this commit cannot be checked for secrets first: {}. Run `git commit` from "
+            "the repository's own directory (cd there in a separate call).",
+            plan.unknown);
+    }
+    if (!plan.stage_part.empty()) {
+        co_return std::format(
+            "not run: this call stages and commits at once, so the staged diff cannot be checked "
+            "for secrets first. Run the staging part alone:\n  {}\nthen, in a separate bash "
+            "call:\n  {}",
+            plan.stage_part,
+            plan.commit_part);
+    }
+    if (!std::filesystem::is_directory(plan.dir)) {
+        co_return std::nullopt; // git itself reports the missing directory when it runs
+    }
+    env.emplace_back("LC_ALL=C");
+    env.emplace_back("GIT_OPTIONAL_LOCKS=0");
+    SpawnSpec probe{
+        .argv = {"git", "rev-parse", "--is-inside-work-tree"},
+        .cwd = plan.dir,
+        .env = env,
+        .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
+    };
+    auto inside = co_await run_command(std::move(probe), 4096, kGitDeadline);
+    if (inside && inside->exit_code != 0) {
+        co_return std::nullopt; // not a repository: `git commit` fails on its own
+    }
+    // index vs HEAD (the empty tree on an unborn branch), plus tracked worktree changes for -a
+    std::string candidate;
+    std::vector<std::vector<std::string>> diffs{
+        {"git", "diff", "--cached", "--no-color", "--no-ext-diff"}};
+    if (plan.scope == guards::CommitScope::all) {
+        diffs.push_back({"git", "diff", "--no-color", "--no-ext-diff"});
+    }
+    for (auto& argv : diffs) {
+        auto part = co_await read_diff(std::move(argv), plan, ctx, env);
+        if (!part) {
+            co_return std::move(part.error());
+        }
+        candidate += *part;
+    }
+    const auto verdict = guards::check_commit_diff(candidate);
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return r->message;
     }
@@ -163,7 +222,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
                            .nice = heavy ? 10 : 5,
                            .report_cwd = true,
                            .hooks = {.on_spawn = svc.on_spawn, .on_exit = svc.on_exit}},
-        .log = ctx.scratch_dir / "bash" / std::format("{}.log", id),
+        .log = ctx.scratch_dir / "bash" / std::format("{}.log", safe_stem(id)),
         .log_always = background,
         .silence = silence,
         .grace = svc.bash.kill_grace,

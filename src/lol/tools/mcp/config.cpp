@@ -139,7 +139,9 @@ std::expected<ServerConfig, std::string> parse_server(std::string_view name,
             return std::unexpected(std::string(R"(needs "command" (stdio) or "url" (http))"));
         }
         auto command = expand_field(*cmd, env, missing);
-        if (!command || command->empty()) {
+        // An unset ${VAR} empties the command but is not malformed: the server is kept and shown
+        // down with the variable to export, so a same-named global server cannot take its place.
+        if (!command || (command->empty() && missing.empty())) {
             return std::unexpected(std::string("command must be a non-empty string"));
         }
         c.command = std::move(*command);
@@ -255,9 +257,12 @@ std::string config_hash(const ServerConfig& c) {
     std::string acc;
     mix(acc, c.kind == Kind::stdio ? "stdio" : "http");
     mix(acc, c.command);
+    // Each list is tagged and counted, so `args: ["MODE"]` and an env key MODE never collide.
+    mix(acc, std::format("args:{}", c.args.size()));
     for (const auto& a : c.args) {
         mix(acc, a);
     }
+    mix(acc, std::format("env:{}", c.env.size()));
     for (const auto& [k, v] : c.env) {
         mix(acc, k);
     }
