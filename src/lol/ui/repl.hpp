@@ -1,0 +1,171 @@
+#pragma once
+
+#include "lol/ui/error.hpp"
+#include "lol/ui/screen.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// The prompt: isocline line editing with history in ~/.lol/history and Tab completion for
+// `/commands`, `@path`, `@<agent>` and `@model:` (01-cli § Keys, 10-ui § Layout). The input is
+// always live: what is typed while the agent works is handed over at once and the app queues it.
+namespace lol::ui {
+
+// One submitted line, classified.
+// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
+// leave fields out; clang-tidy calls it redundant.
+// NOLINTBEGIN(readability-redundant-member-init)
+struct Input {
+    enum class Kind : std::uint8_t {
+        prompt,  // plain text (it may hold `@path` attachments; the agent layer expands them)
+        command, // `/name args`: name without the slash
+        shell,   // `!cmd`
+        mention, // `@agent text`: mail to one live subagent
+    };
+    Kind kind = Kind::prompt;
+    std::string name{}; // command name or agent name
+    std::string text{}; // the prompt, the command's arguments, the shell command, the message
+
+    friend bool operator==(const Input&, const Input&) = default;
+};
+
+// NOLINTEND(readability-redundant-member-init)
+
+// `agents`: the live subagents' names, so `@worker:src/net use the pool` is mail and
+// `@src/x.cpp explain` is a prompt with an attachment.
+[[nodiscard]] Input classify(std::string_view line, std::span<const std::string> agents);
+
+// NOLINTBEGIN(readability-redundant-member-init)
+struct CompletionSource {
+    std::vector<std::string> commands{}; // without the slash: built-in and imported
+    std::vector<std::string> agents{};   // live subagents
+    std::vector<std::string> models{};   // catalog refs for `@model:`
+    std::filesystem::path root{};        // `@path` is relative to this
+};
+
+// NOLINTEND(readability-redundant-member-init)
+
+// NOLINTBEGIN(readability-redundant-member-init)
+struct Completion {
+    std::string replacement{}; // replaces the last `delete_before` bytes before the cursor
+    std::string display{};     // what the menu shows
+    std::size_t delete_before = 0;
+
+    friend bool operator==(const Completion&, const Completion&) = default;
+};
+
+// NOLINTEND(readability-redundant-member-init)
+
+inline constexpr std::size_t kMaxCompletions = 50;
+
+// Completions for the word before the cursor. A word at the start that begins with `/` completes
+// commands; `@model:` models; `@` agents, then files and directories under `root`.
+[[nodiscard]] std::vector<Completion> complete(std::string_view before_cursor,
+                                               const CompletionSource& source);
+
+// Keys the REPL hands to the app while the user edits.
+enum class ReplKey : std::uint8_t {
+    expand_tool, // Ctrl-O: the last tool lines, expanded
+    agent_table, // Ctrl-T: every agent with tokens in/out/cached, model, cost
+    pulse,       // Ctrl-S: a progress pulse now
+};
+
+// What the REPL reports to the app; called on the REPL's thread (the one in Repl::run).
+class ReplHandler {
+public:
+    ReplHandler() = default;
+    ReplHandler(const ReplHandler&) = delete;
+    ReplHandler& operator=(const ReplHandler&) = delete;
+    ReplHandler(ReplHandler&&) = delete;
+    ReplHandler& operator=(ReplHandler&&) = delete;
+    virtual ~ReplHandler() = default;
+
+    // A line was entered. While the agent works, the app queues it for the next tool boundary.
+    virtual void submit(Input input) = 0;
+    // Esc (or Ctrl-C) on an empty prompt while the agent works: stop the current step now.
+    virtual void interrupt() = 0;
+    virtual void key(ReplKey key) = 0;
+    // ↑ on an empty prompt: take the last queued message back out of the queue, as the line the
+    // user typed; the prompt then holds it, ready to edit. nullopt when nothing is queued (the
+    // editor walks the history instead).
+    [[nodiscard]] virtual std::optional<std::string> recall() = 0;
+    // True while a turn runs.
+    [[nodiscard]] virtual bool busy() const = 0;
+};
+
+// NOLINTBEGIN(readability-redundant-member-init)
+struct ReplOptions {
+    std::filesystem::path history{}; // ~/.lol/history; empty = no history file
+    long history_max = 1000;
+    bool color = true;
+    std::chrono::milliseconds quit_window{2000}; // Ctrl-C twice this close quits
+};
+
+// NOLINTEND(readability-redundant-member-init)
+
+// isocline keeps process-wide state, so there is one Repl at a time (Code::busy otherwise).
+class Repl {
+public:
+    [[nodiscard]] static std::expected<std::unique_ptr<Repl>, Error>
+    create(Screen& screen, ReplHandler& handler, ReplOptions options);
+
+    Repl(const Repl&) = delete;
+    Repl& operator=(const Repl&) = delete;
+    Repl(Repl&&) = delete;
+    Repl& operator=(Repl&&) = delete;
+    ~Repl();
+
+    // Replaces what Tab completes (commands imported, agents started, catalog refreshed).
+    void set_completions(CompletionSource source);
+
+    // Reads lines on this thread until Ctrl-D on an empty prompt, Ctrl-C twice within the quit
+    // window, or `/exit`. Keys: Esc on an empty prompt interrupts a running turn (on text it
+    // clears it); Ctrl-C clears text, else interrupts and arms quit; Enter on an empty prompt does
+    // nothing; ↑ on an empty prompt recalls the last queued message; Ctrl-O, Ctrl-T, Ctrl-S go
+    // to the handler.
+    [[nodiscard]] std::expected<void, Error> run();
+
+    // The key decision, separate from isocline so it is testable: what `key` (an ASCII code) does
+    // with `input` on the prompt at `now`.
+    enum class KeyAction : std::uint8_t {
+        pass,    // the editor handles it
+        handled, // consumed
+        replace, // consumed; the prompt now holds replacement()
+        quit,    // end run()
+    };
+    [[nodiscard]] KeyAction
+    on_key(long key, std::string_view input, std::chrono::steady_clock::time_point now);
+
+    // The text a KeyAction::replace puts on the prompt.
+    [[nodiscard]] const std::string& replacement() const noexcept { return replacement_; }
+
+    // Editor callbacks (public for isocline's C hooks): what Tab offers, and the input as shown.
+    [[nodiscard]] std::vector<Completion> completions_for(std::string_view before_cursor) const;
+    void on_input(std::string_view input);
+
+private:
+    Repl(Screen& screen, ReplHandler& handler, ReplOptions options);
+
+    void note(std::string_view text);
+
+    Screen& screen_;
+    ReplHandler& handler_;
+    ReplOptions options_;
+    mutable std::mutex mutex_;
+    CompletionSource source_;
+    std::optional<std::chrono::steady_clock::time_point> quit_armed_;
+    std::string replacement_;
+    std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
+};
+
+} // namespace lol::ui

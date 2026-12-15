@@ -1,0 +1,230 @@
+#include "lol/ui/repl.hpp"
+#include "lol/ui/terminal.hpp"
+
+#include "support/temp_dir.hpp"
+#include "support/ui_fakes.hpp"
+#include "ui_pty.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstdlib>
+#include <format>
+#include <fstream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace lol::ui;
+using V = std::vector<std::string>;
+
+TEST_CASE("ui repl: lines that look like commands but are not stay prompts", "[ui]") {
+    const V agents{"engine"};
+    CHECK(classify("", agents) == Input{Input::Kind::prompt, "", ""});
+    CHECK(classify("/usr/bin is odd", agents).kind == Input::Kind::prompt); // a path, not a command
+    CHECK(classify("/ spaced", agents).kind == Input::Kind::prompt);
+    CHECK(classify("!", agents).kind == Input::Kind::prompt);
+    CHECK(classify("@stranger do it", agents).kind == Input::Kind::prompt); // not a live agent
+    CHECK(classify("@engine", agents).kind == Input::Kind::prompt);         // mail needs a message
+}
+
+TEST_CASE("ui repl: classify commands, shell, mail and prompts", "[ui]") {
+    const V agents{"engine", "worker:src/net"};
+    CHECK(classify("/feature add a pricing page ", agents) ==
+          Input{Input::Kind::command, "feature", "add a pricing page"});
+    CHECK(classify("  /exit", agents) == Input{Input::Kind::command, "exit", ""});
+    CHECK(classify("!git status", agents) == Input{Input::Kind::shell, "", "git status"});
+    CHECK(classify("@worker:src/net use the pool", agents) ==
+          Input{Input::Kind::mention, "worker:src/net", "use the pool"});
+    CHECK(classify("@src/x.cpp explain this", agents) ==
+          Input{Input::Kind::prompt, "", "@src/x.cpp explain this"});
+    CHECK(classify("fix the flaky test\n", agents) ==
+          Input{Input::Kind::prompt, "", "fix the flaky test"});
+}
+
+TEST_CASE("ui repl: completion of a missing directory offers nothing", "[ui]") {
+    CompletionSource source;
+    source.root = "/nonexistent/lol-ui-test";
+    CHECK(complete("look at @src/", source).empty());
+    CHECK(complete("plain words", source).empty());
+}
+
+TEST_CASE("ui repl: completion for /commands, @model:, @agents and @paths", "[ui]") {
+    const lol::test::TempDir dir;
+    test::touch(dir.path(), "src/lol/ui/repl.cpp");
+    test::touch(dir.path(), "src/main.cpp");
+    test::touch(dir.path(), ".hidden");
+    test::touch(dir.path(), "README.md");
+    const CompletionSource source{.commands = {"planx", "feature", "model", "fix-ci"},
+                                  .agents = {"engine", "src-worker"},
+                                  .models = {"moonshotai/kimi-k3", "z-ai/glm-5.4"},
+                                  .root = dir.path()};
+    using C = std::vector<Completion>;
+    CHECK(complete("/f", source) == C{{"/feature ", "/feature", 2}, {"/fix-ci ", "/fix-ci", 2}});
+    CHECK(complete("/feature @mo", source).empty() == true);
+    CHECK(complete("use @model:KIMI", source) ==
+          C{{"@model:moonshotai/kimi-k3 ", "moonshotai/kimi-k3", 11}});
+    CHECK(complete("@s", source) == C{{"@src-worker ", "@src-worker", 2}, {"@src/", "src/", 2}});
+    CHECK(complete("see @src/", source) ==
+          C{{"@src/lol/", "lol/", 5}, {"@src/main.cpp", "main.cpp", 5}});
+    CHECK(complete("@", source).size() == 4); // two agents, README.md, src/ (no dotfiles)
+    CHECK(complete("@.h", source) == C{{"@.hidden", ".hidden", 3}});
+}
+
+namespace {
+
+// The app side of the REPL in the pty child: every event is printed into the scrollback, the
+// queue count into the frame.
+class EchoHandler final : public ReplHandler {
+public:
+    explicit EchoHandler(Screen& screen) : screen_(screen) {}
+
+    void submit(Input input) override {
+        ++submitted_;
+        const auto kind =
+            input.kind == Input::Kind::command ? "command " + input.name : std::string{"prompt"};
+        say(std::format("[queued {}: {} {}]", submitted_, kind, input.text));
+        queue_.push_back(input.kind == Input::Kind::command ? "/" + input.name + " " + input.text
+                                                            : input.text);
+        show_queue();
+    }
+
+    [[nodiscard]] std::optional<std::string> recall() override {
+        if (queue_.empty()) {
+            return std::nullopt;
+        }
+        auto back = std::move(queue_.back());
+        queue_.pop_back();
+        say(std::format("[recall {}]", back));
+        show_queue();
+        return back;
+    }
+
+    void interrupt() override { say("[interrupt]"); }
+
+    void key(ReplKey key) override { say(std::format("[key {}]", static_cast<int>(key))); }
+
+    [[nodiscard]] bool busy() const override { return true; }
+
+private:
+    void show_queue() {
+        screen_.set_frame({std::format(" queued: {}", queue_.size())});
+        if (!screen_.paint_now()) {
+            std::_Exit(6); // the screen failed: end the child so the parent sees it
+        }
+    }
+
+    void say(const std::string& text) {
+        const V line{text};
+        if (!screen_.print(line)) {
+            std::_Exit(6);
+        }
+    }
+
+    Screen& screen_;
+    int submitted_ = 0;
+    std::vector<std::string> queue_;
+};
+
+} // namespace
+
+TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app; Ctrl-C ×2 quits",
+          "[ui][pty][slow]") {
+    const lol::test::TempDir dir;
+    const auto history = dir.path() / "history";
+    test::PtyChild child{
+        24, 100, [&] {
+            FdSink out{STDOUT_FILENO};
+            Screen screen{out,
+                          {.size = terminal_size(STDIN_FILENO).value_or(Size{}), .style = Style{}}};
+            if (!screen.open(1)) {
+                return 10;
+            }
+            EchoHandler handler{screen};
+            auto repl = Repl::create(screen, handler, {.history = history, .color = false});
+            if (!repl) {
+                return 11;
+            }
+            if (Repl::create(screen, handler, {}).has_value()) {
+                return 12; // isocline is process-wide: a second prompt must be refused
+            }
+            (*repl)->set_completions({.commands = {"feature", "planx", "model"}});
+            if (!(*repl)->run()) {
+                return 13;
+            }
+            const V bye{"[bye]"};
+            return screen.print(bye) && screen.close() ? 0 : 14;
+        }};
+    REQUIRE(child.ok());
+    // On a miss, show what the child's terminal got.
+    const auto seen = [&](std::string_view needle,
+                          std::chrono::milliseconds timeout = std::chrono::seconds{10},
+                          std::size_t from = 0) {
+        const bool found = child.wait_for(needle, timeout, from);
+        if (!found) {
+            UNSCOPED_INFO("no `" << needle << "` in:\n" << test::visible(child.output()));
+        }
+        return found;
+    };
+    REQUIRE(child.wait_raw());
+
+    child.type("hello\r");
+    REQUIRE(seen("[queued 1: prompt hello]"));
+    REQUIRE(seen("queued: 1"));
+    REQUIRE(child.wait_raw()); // the next prompt is up
+
+    // A lone Esc is told from an escape sequence by a pause; give the editor that pause.
+    const auto esc = [&] {
+        child.type("\x1b");
+        std::this_thread::sleep_for(std::chrono::milliseconds{400});
+    };
+    esc(); // Esc on an empty prompt while busy
+    REQUIRE(seen("[interrupt]"));
+
+    child.type("\x0f");
+    REQUIRE(seen("[key 0]"));
+    child.type("\x14");
+    REQUIRE(seen("[key 1]"));
+    child.type("\x13");
+    REQUIRE(seen("[key 2]"));
+    // ↑ on an empty prompt takes the queued "hello" back onto the prompt, to edit and resend.
+    child.type("\x1b[A");
+    REQUIRE(seen("[recall hello]"));
+    REQUIRE(seen("queued: 0"));
+    child.type(" again\r");
+    REQUIRE(seen("[queued 2: prompt hello again]"));
+    REQUIRE(child.wait_raw());
+    child.type("\x1b[A");
+    REQUIRE(seen("[recall hello again]"));
+    esc(); // Esc on text clears it, no interrupt
+
+    child.type("/fe\t");
+    child.type(" add tests\r");
+    REQUIRE(seen("[queued 3: command feature add tests]"));
+    REQUIRE(child.wait_raw());
+
+    const auto mark = child.output().size();
+    child.type("\r"); // Enter on an empty prompt does nothing
+    child.type("abc");
+    esc();              // Esc on text clears it, no interrupt
+    child.type("\x03"); // Ctrl-C: interrupts (busy) and arms quit
+    REQUIRE(seen("Ctrl-C again to quit", std::chrono::seconds{10}, mark));
+    child.type("\x03");
+    REQUIRE(seen("[bye]", std::chrono::seconds{10}, mark));
+    CHECK(child.wait_exit() == 0);
+
+    const auto after = child.output().substr(mark);
+    CHECK(after.find("[queued 4") == std::string::npos);
+    std::size_t interrupts = 0;
+    for (auto at = after.find("[interrupt]"); at != std::string::npos;
+         at = after.find("[interrupt]", at + 1)) {
+        ++interrupts;
+    }
+    CHECK(interrupts == 1);
+
+    const std::ifstream in{history};
+    std::stringstream saved;
+    saved << in.rdbuf();
+    CHECK(saved.str().find("hello") != std::string::npos);
+}

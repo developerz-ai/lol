@@ -1,6 +1,7 @@
 {
   "name": "isocline",
   "version-date": "2026-04-23",
+  "port-version": 2,
   "description": "Portable readline alternative: history, completion, multiline editing, no dependencies",
   "homepage": "https://github.com/daanx/isocline",
   "license": "MIT",
