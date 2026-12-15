@@ -93,48 +93,64 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
 
 std::vector<std::string>
 agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& style) {
-    std::vector<const AgentRow*> all;
-    for (const auto& r : rows) {
-        all.push_back(&r);
-    }
-    const auto name_w = std::max<std::size_t>(name_cols(all), 5);
+    std::size_t name_w = 5;
     std::size_t model_w = 5;
-    for (const auto* r : all) {
-        model_w = std::min(std::max(model_w, text::width(r->model)), std::size_t{24});
+    for (const auto& r : rows) {
+        name_w = std::min(std::max(name_w, text::width(r.name)), kNameMax);
+        model_w = std::min(std::max(model_w, text::width(r.model)), std::size_t{24});
     }
-    const auto line = [&](std::string_view mark,
-                          std::string_view name,
-                          std::string_view model,
-                          std::string_view in,
-                          std::string_view out,
-                          std::string_view cached,
-                          std::string_view cost,
-                          std::string_view elapsed) {
-        auto l = std::format(" {} {}  {}  {} {} {} {} {}",
-                             mark,
-                             text::fit(name, name_w),
-                             text::fit(model, model_w),
-                             text::fit_right(in, 6),
-                             text::fit_right(out, 6),
-                             text::fit_right(cached, 6),
-                             text::fit_right(cost, 7),
-                             text::fit_right(elapsed, 6));
+
+    struct Cells {
+        std::string_view name, model, in, out, cached, cost, elapsed;
+    };
+
+    // Narrow terminals drop the token split first (cached, then in/out): cost and time stay.
+    std::size_t detail = 3; // token columns shown: 3 = in out cached, 2 = in out, 0 = none
+    const auto line = [&](std::string_view mark, const Cells& c) {
+        auto l =
+            std::format(" {} {}  {}", mark, text::fit(c.name, name_w), text::fit(c.model, model_w));
+        if (detail >= 2) {
+            l += " " + text::fit_right(c.in, 6) + " " + text::fit_right(c.out, 6);
+        }
+        if (detail >= 3) {
+            l += " " + text::fit_right(c.cached, 6);
+        }
+        l += " " + text::fit_right(c.cost, 7) + " " + text::fit_right(c.elapsed, 6);
+        return l;
+    };
+    const Cells header{.name = "agent",
+                       .model = "model",
+                       .in = "in",
+                       .out = "out",
+                       .cached = "cached",
+                       .cost = "cost",
+                       .elapsed = "time"};
+    for (const auto d : {3UZ, 2UZ, 0UZ}) {
+        detail = d;
+        if (text::width(line(" ", header)) <= width) {
+            break;
+        }
+    }
+    const auto fit = [&](std::string l) {
         return text::width(l) > width ? text::truncate(text::strip_ansi(l), width) : l;
     };
     std::vector<std::string> out;
-    out.push_back(
-        style.paint(Tone::dim, line(" ", "agent", "model", "in", "out", "cached", "cost", "time")));
-    for (const auto* r : all) {
-        auto l = line(" ",
-                      r->name,
-                      r->model,
-                      show::tokens(r->tokens_in),
-                      show::tokens(r->tokens_out),
-                      show::tokens(r->tokens_cached),
-                      table_cell(r->cost_usd),
-                      show::duration(r->elapsed));
-        // Swap the placeholder mark for the coloured glyph (same width: one column).
-        out.push_back(" " + glyph(r->state, style) + l.substr(2));
+    out.reserve(rows.size() + 1);
+    out.push_back(style.paint(Tone::dim, fit(line(" ", header))));
+    for (const auto& r : rows) {
+        const auto in = show::tokens(r.tokens_in);
+        const auto o = show::tokens(r.tokens_out);
+        const auto cached = show::tokens(r.tokens_cached);
+        const auto cost = table_cell(r.cost_usd);
+        const auto elapsed = show::duration(r.elapsed);
+        out.push_back(fit(line(glyph(r.state, style),
+                               {.name = r.name,
+                                .model = r.model,
+                                .in = in,
+                                .out = o,
+                                .cached = cached,
+                                .cost = cost,
+                                .elapsed = elapsed})));
     }
     return out;
 }
@@ -156,7 +172,11 @@ queued_rows(std::span<const std::string> queued, std::size_t width, const Style&
 }
 
 std::string tool_line(const ToolLine& tool, std::size_t width, const Style& style) {
-    const auto plain = tool.name + (tool.summary.empty() ? "" : " " + tool.summary);
+    auto plain = text::sanitize(tool.name);
+    if (!tool.summary.empty()) {
+        plain += " " + text::sanitize(tool.summary);
+    }
+    std::ranges::replace(plain, '\n', ' ');
     const auto body = text::truncate(plain, width > 4 ? width - 4 : 0);
     const auto mark = tool.ok ? style.paint(Tone::green, "✓") : style.paint(Tone::red, "✗");
     return "  " + mark + " " + (tool.ok ? style.paint(Tone::dim, body) : body);
@@ -165,21 +185,40 @@ std::string tool_line(const ToolLine& tool, std::size_t width, const Style& styl
 std::vector<std::string>
 tool_detail(const ToolLine& tool, std::size_t width, std::size_t max_lines, const Style& style) {
     std::vector<std::string> out{tool_line(tool, width, style)};
-    const auto all = text::lines(tool.output);
     const auto indent = std::string(4, ' ');
     const auto cols = width > 4 ? width - 4 : 0;
     const auto emit = [&](std::string_view l) {
-        out.push_back(indent + style.paint(Tone::dim, text::truncate(text::strip_ansi(l), cols)));
+        out.push_back(indent + style.paint(Tone::dim, text::truncate(text::sanitize(l), cols)));
     };
-    if (all.size() <= max_lines) {
-        std::ranges::for_each(all, emit);
+    const std::string_view all = tool.output;
+    const auto body = all.ends_with('\n') ? all.substr(0, all.size() - 1) : all;
+    const auto count =
+        body.empty() ? 0 : static_cast<std::size_t>(std::ranges::count(body, '\n')) + 1;
+    if (count <= max_lines) {
+        std::ranges::for_each(text::lines(body), emit);
         return out;
     }
+    // Only the shown head and tail are sliced out: a huge output is scanned, never split whole.
     const auto half = max_lines / 2;
-    std::for_each(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(half), emit);
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < half; ++i) {
+        const auto nl = body.find('\n', at);
+        emit(body.substr(at, nl - at));
+        at = nl + 1;
+    }
     out.push_back(indent +
-                  style.paint(Tone::dim, std::format("… {} more lines", all.size() - (2 * half))));
-    std::for_each(all.end() - static_cast<std::ptrdiff_t>(half), all.end(), emit);
+                  style.paint(Tone::dim, std::format("… {} more lines", count - (2 * half))));
+    auto from = body.size();
+    for (std::size_t i = 0; i < half; ++i) {
+        from = body.rfind('\n', from - 1);
+    }
+    for (std::size_t i = 0; i < half; ++i) {
+        const auto start = from + 1;
+        const auto nl = body.find('\n', start);
+        emit(
+            body.substr(start, nl == std::string_view::npos ? std::string_view::npos : nl - start));
+        from = nl;
+    }
     return out;
 }
 

@@ -111,11 +111,26 @@ public:
     [[nodiscard]] Size size() const;
     [[nodiscard]] std::size_t frames() const; // paints so far (tests count them)
 
+    // Frame rows that fit under the live area's other parts right now (a picker sizes its list
+    // to this so the selected row is never clipped).
+    [[nodiscard]] std::size_t frame_room() const;
+
 private:
+    // How much of the requested preview, prompt block and frame fits the terminal; the requested
+    // rows are kept whole, so a taller terminal shows them all again.
+    struct Fit {
+        std::size_t preview = 0; // the preview's last rows
+        std::size_t block = 0;   // input rows in the prompt block (0 when no input)
+        std::size_t frame = 0;   // the frame's first rows
+        std::size_t room = 0;    // rows left for the frame and the preview
+    };
+
+    [[nodiscard]] Fit fit() const;
+    [[nodiscard]] std::size_t max_block_rows() const;
     [[nodiscard]] std::vector<std::string> input_rows(std::string_view input) const;
-    [[nodiscard]] std::vector<std::string> live_rows() const;
+    [[nodiscard]] std::vector<std::string> live_rows(const Fit& fit) const;
+    [[nodiscard]] std::vector<std::string> shown_frame(const Fit& fit) const;
     [[nodiscard]] std::string fit_row(std::string_view row) const;
-    void clamp_rows();
 
     enum class Cursor : std::uint8_t {
         keep,       // the editor owns it: put it back where it was, relative to the prompt

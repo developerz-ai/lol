@@ -10,8 +10,11 @@
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 using namespace lol::ui;
 using V = std::vector<std::string>;
@@ -78,14 +81,24 @@ public:
     explicit EchoHandler(Screen& screen) : screen_(screen) {}
 
     void submit(Input input) override {
-        ++queued_;
+        ++submitted_;
         const auto kind =
             input.kind == Input::Kind::command ? "command " + input.name : std::string{"prompt"};
-        say(std::format("[queued {}: {} {}]", queued_, kind, input.text));
-        screen_.set_frame({std::format(" queued: {}", queued_)});
-        if (!screen_.paint_now()) {
-            std::_Exit(6); // the screen failed: end the child so the parent sees it
+        say(std::format("[queued {}: {} {}]", submitted_, kind, input.text));
+        queue_.push_back(input.kind == Input::Kind::command ? "/" + input.name + " " + input.text
+                                                            : input.text);
+        show_queue();
+    }
+
+    [[nodiscard]] std::optional<std::string> recall() override {
+        if (queue_.empty()) {
+            return std::nullopt;
         }
+        auto back = std::move(queue_.back());
+        queue_.pop_back();
+        say(std::format("[recall {}]", back));
+        show_queue();
+        return back;
     }
 
     void interrupt() override { say("[interrupt]"); }
@@ -95,6 +108,13 @@ public:
     [[nodiscard]] bool busy() const override { return true; }
 
 private:
+    void show_queue() {
+        screen_.set_frame({std::format(" queued: {}", queue_.size())});
+        if (!screen_.paint_now()) {
+            std::_Exit(6); // the screen failed: end the child so the parent sees it
+        }
+    }
+
     void say(const std::string& text) {
         const V line{text};
         if (!screen_.print(line)) {
@@ -103,7 +123,8 @@ private:
     }
 
     Screen& screen_;
-    int queued_ = 0;
+    int submitted_ = 0;
+    std::vector<std::string> queue_;
 };
 
 } // namespace
@@ -167,13 +188,20 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     REQUIRE(seen("[key 1]"));
     child.type("\x13");
     REQUIRE(seen("[key 2]"));
-    child.type("\x1b[A"); // ↑ on an empty prompt: recall the queued "hello" from history
-    REQUIRE(seen("[key 3]"));
+    // ↑ on an empty prompt takes the queued "hello" back onto the prompt, to edit and resend.
+    child.type("\x1b[A");
+    REQUIRE(seen("[recall hello]"));
+    REQUIRE(seen("queued: 0"));
+    child.type(" again\r");
+    REQUIRE(seen("[queued 2: prompt hello again]"));
+    REQUIRE(child.wait_raw());
+    child.type("\x1b[A");
+    REQUIRE(seen("[recall hello again]"));
     esc(); // Esc on text clears it, no interrupt
 
     child.type("/fe\t");
     child.type(" add tests\r");
-    REQUIRE(seen("[queued 2: command feature add tests]"));
+    REQUIRE(seen("[queued 3: command feature add tests]"));
     REQUIRE(child.wait_raw());
 
     const auto mark = child.output().size();
@@ -187,7 +215,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     CHECK(child.wait_exit() == 0);
 
     const auto after = child.output().substr(mark);
-    CHECK(after.find("[queued 3") == std::string::npos);
+    CHECK(after.find("[queued 4") == std::string::npos);
     std::size_t interrupts = 0;
     for (auto at = after.find("[interrupt]"); at != std::string::npos;
          at = after.find("[interrupt]", at + 1)) {

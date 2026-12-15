@@ -59,7 +59,7 @@ TEST_CASE("ui text: lines and strip_ansi", "[ui]") {
 
 TEST_CASE("ui text: sanitize keeps untrusted text from driving the terminal", "[ui]") {
     CHECK(text::sanitize("ok\x1b]2;pwned\a then \x1b[2J") == "ok then ");
-    CHECK(text::sanitize("tab\tand\nnewline") == "tab\tand\nnewline");
+    CHECK(text::sanitize("tab\tand\nnewline") == "tab    and\nnewline");
     CHECK(text::sanitize("bell\a") == "bell�");
     CHECK(text::sanitize("c1 \xc2\x9b") == "c1 �"); // U+009B is a one-byte CSI on some terms
     CHECK(text::sanitize("bad \xff") == "bad �");

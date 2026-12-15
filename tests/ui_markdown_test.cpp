@@ -61,6 +61,32 @@ TEST_CASE("ui markdown: escapes in model text never reach the terminal", "[ui]")
     CHECK(lines[0] == "hi there");
 }
 
+TEST_CASE("ui markdown: entities and links cannot smuggle control bytes", "[ui]") {
+    const auto lines = render_markdown(
+        "a&#13;b &#27;[2J c &#7; [x](http://e.com/&#27;) &#x9b;\n", 80, Style{.color = true});
+    for (const auto& l : lines) {
+        CHECK(l.find('\r') == std::string::npos);
+        CHECK(l.find('\a') == std::string::npos);
+        CHECK(l.find("\x1b[2J") == std::string::npos);
+        CHECK(l.find("\xc2\x9b") == std::string::npos); // C1 CSI
+    }
+}
+
+TEST_CASE("ui markdown: a word wider than the row is cut, never overflows", "[ui]") {
+    const std::string url = "https://example.com/" + std::string(70, 'x');
+    for (const auto& style : {Style{}, Style{.color = true}}) {
+        const auto lines = render_markdown("see `" + url + "` now\n", 30, style);
+        REQUIRE(lines.size() >= 3);
+        CHECK(text::strip_ansi(lines.front()) == "see");
+        std::string joined;
+        for (const auto& l : lines) {
+            CHECK(text::width(l) <= 30);
+            joined += text::strip_ansi(l);
+        }
+        CHECK(joined == "see" + url + "now");
+    }
+}
+
 TEST_CASE("ui markdown: empty input renders nothing", "[ui]") {
     CHECK(render_markdown("", 80, Style{}).empty());
     MarkdownStream stream{80, Style{}};
@@ -97,7 +123,11 @@ TEST_CASE("ui markdown: complete_prefix finds where finished blocks end", "[ui]"
     CHECK(complete_prefix("") == 0);
     CHECK(complete_prefix("partial paragraph") == 0);
     CHECK(complete_prefix("para\nstill para\n") == 0);
-    CHECK(complete_prefix("para\n\nnext") == 6);
+    CHECK(complete_prefix("para\n\nnext") == 0); // the next line decides; it is unfinished
+    CHECK(complete_prefix("para\n\nnext\n") == 6);
+    CHECK(complete_prefix("- a\n\n- b\n") == 0);   // a loose list goes on
+    CHECK(complete_prefix("1. a\n\n1. b\n") == 0); // so does a `1.` `1.` list
+    CHECK(complete_prefix("- a\n\n  more of a\n\nafter\n") == 18);
     CHECK(complete_prefix("# Title\nbody") == 8);
     CHECK(complete_prefix("```\ncode\n\nmore\n") == 0); // a blank line inside a fence is not an end
     CHECK(complete_prefix("```\ncode\n```\nafter") == 13);
@@ -114,15 +144,27 @@ TEST_CASE("ui markdown: streaming in any chunk size renders like the whole text"
     }
 }
 
+TEST_CASE("ui markdown: lists stream like the whole text across blank lines", "[ui]") {
+    for (const std::string_view doc :
+         {"1. first\n\n1. second\n\nafter\n", "- item\n\n  second paragraph of it\n\n- next\n"}) {
+        const auto whole = render_markdown(doc, 80, Style{});
+        for (const std::size_t chunk : {1UZ, 5UZ}) {
+            INFO(doc << " in chunks of " << chunk);
+            CHECK(stream_all(doc, chunk, 80) == whole);
+        }
+    }
+}
+
 TEST_CASE("ui markdown: the open block stays raw until it completes", "[ui]") {
     MarkdownStream stream{80, Style{}};
     CHECK(stream.feed("Some **bold").empty());
     CHECK(stream.pending() == "Some **bold");
     CHECK(stream.feed("** text\n").empty());
-    const auto done = stream.feed("\nNext");
+    CHECK(stream.feed("\nNext").empty()); // a blank line ends nothing until the next line shows
+    const auto done = stream.feed("\n");
     using V = std::vector<std::string>;
     CHECK(done == V{"Some bold text"});
-    CHECK(stream.pending() == "Next");
+    CHECK(stream.pending() == "Next\n");
     CHECK(stream.finish() == V{"", "Next"});
     CHECK(stream.pending().empty());
 }

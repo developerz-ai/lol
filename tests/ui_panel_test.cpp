@@ -119,3 +119,45 @@ TEST_CASE("ui panel: queued messages under the prompt, newest last", "[ui]") {
           V{"   +1 more queued", " ⧗ queued  two lines", " ⧗ queued  three", " ⧗ queued  four"});
     CHECK(queued_rows(V{"a long message"}, 20, Style{}) == V{" ⧗ queued  a long m…"});
 }
+
+TEST_CASE("ui panel: tool text cannot move the cursor; tabs count as drawn", "[ui]") {
+    const ToolLine t{.ok = false,
+                     .name = "bash\r",
+                     .summary = "x\x1b[2Ky\ttab",
+                     .output = "1\r2\n\x1b]2;t\a3\n"};
+    CHECK(tool_line(t, 100, Style{}) == "  ✗ bash� xy    tab");
+    using V = std::vector<std::string>;
+    CHECK(tool_detail(t, 100, 10, Style{}) == V{"  ✗ bash� xy    tab", "    1�2", "    3"});
+    CHECK(queued_rows(V{"a\tb"}, 80, Style{}) == V{" ⧗ queued  a    b"});
+}
+
+TEST_CASE("ui panel: the agent table drops token columns before it truncates", "[ui]") {
+    std::vector<AgentRow> rows(1);
+    rows[0].name = "an-agent-name!";
+    rows[0].model = "provider/a-long-model-id";
+    rows[0].cost_usd = 1.2;
+    for (const std::size_t w : {100UZ, 60UZ, 40UZ, 1UZ}) {
+        INFO("width " << w);
+        for (const auto& l : agent_table(rows, w, Style{.color = true})) {
+            CHECK(text::width(l) <= w);
+        }
+    }
+    const auto at60 = agent_table(rows, 60, Style{});
+    CHECK(at60[0].find("cost") != std::string::npos);
+    CHECK(at60[1].find("$1.20") != std::string::npos);
+}
+
+TEST_CASE("ui panel: a huge tool output shows its head and tail", "[ui]") {
+    std::string big;
+    for (int i = 0; i < 100'000; ++i) {
+        big += std::format("line {}\n", i);
+    }
+    const ToolLine t{.ok = true, .name = "bash", .summary = "", .output = big};
+    using V = std::vector<std::string>;
+    CHECK(tool_detail(t, 80, 4, Style{}) == V{"  ✓ bash",
+                                              "    line 0",
+                                              "    line 1",
+                                              "    … 99996 more lines",
+                                              "    line 99998",
+                                              "    line 99999"});
+}

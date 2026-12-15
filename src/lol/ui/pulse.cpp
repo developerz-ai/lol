@@ -79,6 +79,10 @@ std::string_view after_label(std::string_view line, std::string_view label) noex
 }
 
 // The first number at or after `pos`, with its end.
+// No ETA part a model could mean is larger; bigger numbers are noise, and rejecting them keeps
+// `hours · 60 + minutes` inside an int.
+constexpr int kMaxEtaPart = 100'000;
+
 std::optional<std::pair<int, std::size_t>> number_at(std::string_view s, std::size_t pos) {
     while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos])) == 0) {
         ++pos;
@@ -88,8 +92,8 @@ std::optional<std::pair<int, std::size_t>> number_at(std::string_view s, std::si
     }
     int v = 0;
     const auto [ptr, ec] = std::from_chars(s.data() + pos, s.data() + s.size(), v);
-    if (ec != std::errc{}) {
-        return std::nullopt;
+    if (ec != std::errc{} || v > kMaxEtaPart) {
+        return std::nullopt; // out of range: no estimate rather than overflowing arithmetic
     }
     return std::pair{v, static_cast<std::size_t>(ptr - s.data())};
 }
@@ -100,20 +104,29 @@ void parse_eta(std::string_view s, Pulse& pulse) {
     if (tilde == std::string_view::npos) {
         return;
     }
-    auto first = number_at(s, tilde);
-    if (!first || first->second - tilde > 3) {
+    auto at = tilde + 1;
+    while (at < s.size() && s[at] == ' ') {
+        ++at;
+    }
+    if (at >= s.size() || std::isdigit(static_cast<unsigned char>(s[at])) == 0) {
+        return; // the number must follow the tilde
+    }
+    const auto first = number_at(s, at);
+    if (!first) {
         return;
     }
     auto rest = trim(s.substr(first->second));
-    int minutes = first->first;
+    int minutes = first->first; // ≤ kMaxEtaPart · 60 + kMaxEtaPart: fits an int
     if (rest.starts_with('h')) {
         minutes *= 60;
         rest.remove_prefix(1);
         const auto more = trim(rest);
         if (!more.empty() && std::isdigit(static_cast<unsigned char>(more.front())) != 0) {
-            if (const auto m = number_at(more, 0)) {
-                minutes += m->first;
+            const auto m = number_at(more, 0);
+            if (!m) {
+                return;
             }
+            minutes += m->first;
         }
     }
     pulse.eta = std::chrono::minutes{minutes};

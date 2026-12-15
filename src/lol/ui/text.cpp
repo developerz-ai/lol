@@ -355,8 +355,10 @@ std::string sanitize(std::string_view s) {
             continue;
         }
         const auto [cp, len] = decode(s, i);
-        const bool control = (cp < 0x20 && cp != '\t' && cp != '\n') || (cp >= 0x7F && cp < 0xA0);
-        if (control || (cp == 0xFFFD && len == 1)) {
+        const bool control = (cp < 0x20 && cp != '\n') || (cp >= 0x7F && cp < 0xA0);
+        if (cp == '\t') {
+            out += "    ";
+        } else if (control || (cp == 0xFFFD && len == 1)) {
             out += "\uFFFD";
         } else {
             out += s.substr(i, len);

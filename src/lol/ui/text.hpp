@@ -37,9 +37,10 @@ namespace lol::ui::text {
 // Splits on '\n'; a trailing newline does not add an empty last line.
 [[nodiscard]] std::vector<std::string_view> lines(std::string_view s);
 
-// Text from a model, a tool or a file made safe to print: escape sequences dropped, other control
-// characters (except tab and newline) and C1 controls replaced with U+FFFD, so nothing it says can
-// move the cursor, retitle the window or rewrite the screen.
+// Text from a model, a tool or a file made safe to print: escape sequences dropped, a tab expanded
+// to four spaces (so measured width is drawn width), other control characters (except newline) and
+// C1 controls replaced with U+FFFD, so nothing it says can move the cursor, retitle the window or
+// rewrite the screen.
 [[nodiscard]] std::string sanitize(std::string_view s);
 
 // Drops ANSI escape sequences (CSI and OSC) from `s`.

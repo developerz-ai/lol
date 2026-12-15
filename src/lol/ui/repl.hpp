@@ -78,8 +78,6 @@ enum class ReplKey : std::uint8_t {
     expand_tool, // Ctrl-O: the last tool lines, expanded
     agent_table, // Ctrl-T: every agent with tokens in/out/cached, model, cost
     pulse,       // Ctrl-S: a progress pulse now
-    recall,      // ↑ on an empty prompt: take back the last queued message (the editor then
-                 // shows it from history, ready to edit)
 };
 
 // What the REPL reports to the app; called on the REPL's thread (the one in Repl::run).
@@ -97,6 +95,10 @@ public:
     // Esc (or Ctrl-C) on an empty prompt while the agent works: stop the current step now.
     virtual void interrupt() = 0;
     virtual void key(ReplKey key) = 0;
+    // ↑ on an empty prompt: take the last queued message back out of the queue, as the line the
+    // user typed; the prompt then holds it, ready to edit. nullopt when nothing is queued (the
+    // editor walks the history instead).
+    [[nodiscard]] virtual std::optional<std::string> recall() = 0;
     // True while a turn runs.
     [[nodiscard]] virtual bool busy() const = 0;
 };
@@ -138,10 +140,14 @@ public:
     enum class KeyAction : std::uint8_t {
         pass,    // the editor handles it
         handled, // consumed
+        replace, // consumed; the prompt now holds replacement()
         quit,    // end run()
     };
     [[nodiscard]] KeyAction
     on_key(long key, std::string_view input, std::chrono::steady_clock::time_point now);
+
+    // The text a KeyAction::replace puts on the prompt.
+    [[nodiscard]] const std::string& replacement() const noexcept { return replacement_; }
 
     // Editor callbacks (public for isocline's C hooks): what Tab offers, and the input as shown.
     [[nodiscard]] std::vector<Completion> completions_for(std::string_view before_cursor) const;
@@ -158,6 +164,7 @@ private:
     mutable std::mutex mutex_;
     CompletionSource source_;
     std::optional<std::chrono::steady_clock::time_point> quit_armed_;
+    std::string replacement_;
     std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
 };
 

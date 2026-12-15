@@ -297,7 +297,8 @@ public:
             push_tone(Tone::underline);
             break;
         case MD_SPAN_A:
-            links_.emplace_back(attr(static_cast<MD_SPAN_A_DETAIL*>(detail)->href), "");
+            links_.emplace_back(text::sanitize(attr(static_cast<MD_SPAN_A_DETAIL*>(detail)->href)),
+                                "");
             push_tone(Tone::underline);
             break;
         case MD_SPAN_IMG:
@@ -379,7 +380,7 @@ public:
             }
             break;
         case MD_TEXT_ENTITY:
-            add_text(decode_entity(s));
+            add_text(text::sanitize(decode_entity(s))); // `&#27;` must not become an ESC
             break;
         case MD_TEXT_NULLCHAR:
             add_text("�");
@@ -489,12 +490,13 @@ private:
         leaf_ = Leaf::none;
     }
 
-    // Greedy word wrap over styled pieces; `\n` pieces are hard breaks.
+    // Greedy word wrap over styled pieces; `\n` pieces are hard breaks. A word wider than the
+    // room (a long URL) is cut at column boundaries, each cut keeping its style.
     void wrap_pieces() {
-        const auto cols = room();
+        const auto cols = std::max<std::size_t>(room(), 1);
         std::string line;
         std::size_t line_cols = 0;
-        std::string word;
+        std::vector<std::pair<std::string, std::string>> word; // sgr, plain text
         std::size_t word_cols = 0;
         bool space_before = false;
 
@@ -503,19 +505,52 @@ private:
             line.clear();
             line_cols = 0;
         };
+        const auto paint_word = [&] {
+            std::string out;
+            for (const auto& [sgr, plain] : word) {
+                out += paint(sgr, plain);
+            }
+            return out;
+        };
+        const auto split_word = [&] { // the word is wider than a whole row
+            if (line_cols > 0) {
+                push_line();
+            }
+            for (const auto& [sgr, plain] : word) {
+                std::string_view rest = plain;
+                while (!rest.empty()) {
+                    if (line_cols == cols) {
+                        push_line();
+                    }
+                    const auto first = text::split_cols(rest, cols - line_cols).front();
+                    if (line_cols > 0 && text::width(first) > cols - line_cols) {
+                        push_line(); // a wide character that does not fit the row's last column
+                        continue;
+                    }
+                    const auto take = first.empty() ? rest.size() : first.size();
+                    line += paint(sgr, rest.substr(0, take));
+                    line_cols += text::width(rest.substr(0, take));
+                    rest.remove_prefix(take);
+                }
+            }
+        };
         const auto push_word = [&] {
             if (word.empty()) {
                 return;
             }
             const auto gap = line_cols > 0 && space_before ? 1U : 0U;
-            if (line_cols > 0 && line_cols + gap + word_cols > cols) {
-                push_line();
-            } else if (gap != 0) {
-                line += ' ';
-                ++line_cols;
+            if (word_cols > cols) {
+                split_word();
+            } else {
+                if (line_cols > 0 && line_cols + gap + word_cols > cols) {
+                    push_line();
+                } else if (gap != 0) {
+                    line += ' ';
+                    ++line_cols;
+                }
+                line += paint_word();
+                line_cols += word_cols;
             }
-            line += word;
-            line_cols += word_cols;
             word.clear();
             word_cols = 0;
             space_before = false;
@@ -540,7 +575,7 @@ private:
                 }
                 const auto end = std::min(p.text.find(' ', i), p.text.size());
                 const auto chunk = std::string_view{p.text}.substr(i, end - i);
-                word += paint(p.sgr, chunk);
+                word.emplace_back(p.sgr, std::string{chunk});
                 word_cols += text::width(chunk);
                 i = end;
             }
@@ -674,6 +709,26 @@ bool atx_heading(std::string_view line) noexcept {
     return n >= 1 && n <= 6 && (i + n == line.size() || line[i + n] == ' ');
 }
 
+// After a blank line: does `line` keep the block above open (indented continuation, or another
+// list item, which keeps a loose or `1.`-numbered list one block)?
+bool continues_block(std::string_view line) noexcept {
+    if (line.front() == ' ' || line.front() == '\t') {
+        return true;
+    }
+    const auto marker_end = [&](std::size_t at) {
+        return at == line.size() || line[at] == ' ' || line[at] == '\t';
+    };
+    if (line.front() == '-' || line.front() == '*' || line.front() == '+') {
+        return marker_end(1);
+    }
+    std::size_t digits = 0;
+    while (digits < line.size() && digits < 9 && line[digits] >= '0' && line[digits] <= '9') {
+        ++digits;
+    }
+    return digits > 0 && digits < line.size() && (line[digits] == '.' || line[digits] == ')') &&
+           marker_end(digits + 1);
+}
+
 } // namespace
 
 std::vector<std::string>
@@ -694,7 +749,8 @@ render_markdown(std::string_view markdown, std::size_t width, const Style& style
     if (md_parse(markdown.data(), static_cast<MD_SIZE>(markdown.size()), &parser, &r) != 0) {
         // md4c fails only when it cannot allocate: show the text as written rather than lose it.
         std::vector<std::string> raw;
-        for (const auto line : text::lines(markdown)) {
+        const auto clean = text::sanitize(markdown);
+        for (const auto line : text::lines(clean)) {
             raw.emplace_back(line);
         }
         return raw;
@@ -702,35 +758,56 @@ render_markdown(std::string_view markdown, std::size_t width, const Style& style
     return r.take();
 }
 
-std::size_t complete_prefix(std::string_view markdown) noexcept {
-    std::size_t done = 0;
-    std::size_t pos = 0;
-    std::optional<std::pair<char, std::size_t>> open;
-    while (pos < markdown.size()) {
-        const auto nl = markdown.find('\n', pos);
+void BlockScanner::scan(std::string_view markdown) noexcept {
+    while (pos_ < markdown.size()) {
+        const auto nl = markdown.find('\n', pos_);
         if (nl == std::string_view::npos) {
-            break; // an unfinished line never completes a block
+            return; // an unfinished line decides nothing
         }
-        const auto line = markdown.substr(pos, nl - pos);
-        pos = nl + 1;
+        const auto line = markdown.substr(pos_, nl - pos_);
+        pos_ = nl + 1;
         const auto f = fence(line);
-        if (open) {
-            if (f && f->first == open->first && f->second >= open->second &&
+        if (fence_) {
+            if (f && f->first == fence_->first && f->second >= fence_->second &&
                 blank(line.substr(line.find(f->first) + f->second))) {
-                open.reset();
-                done = pos;
+                if (fence_top_) {
+                    done_ = pos_;
+                }
+                fence_.reset();
             }
             continue;
         }
-        if (f) {
-            open = f;
+        if (blank(line)) {
+            blank_end_ = pos_;
             continue;
         }
-        if (blank(line) || atx_heading(line)) {
-            done = pos;
+        if (blank_end_) {
+            if (!continues_block(line)) {
+                done_ = *blank_end_;
+            }
+            blank_end_.reset();
+        }
+        if (f) {
+            fence_ = f;
+            fence_top_ = !line.empty() && line.front() == f->first;
+        } else if (line.starts_with('#') && atx_heading(line)) {
+            done_ = pos_;
         }
     }
-    return done;
+}
+
+void BlockScanner::drop(std::size_t n) noexcept {
+    pos_ -= n;
+    done_ -= n;
+    if (blank_end_) {
+        *blank_end_ -= n;
+    }
+}
+
+std::size_t complete_prefix(std::string_view markdown) noexcept {
+    BlockScanner scanner;
+    scanner.scan(markdown);
+    return scanner.done();
 }
 
 MarkdownStream::MarkdownStream(std::size_t width, Style style) noexcept
@@ -751,18 +828,21 @@ std::vector<std::string> MarkdownStream::render(std::string_view markdown) {
 
 std::vector<std::string> MarkdownStream::feed(std::string_view delta) {
     buffer_ += delta;
-    const auto n = complete_prefix(buffer_);
+    scanner_.scan(buffer_);
+    const auto n = scanner_.done();
     if (n == 0) {
         return {};
     }
     auto lines = render(std::string_view{buffer_}.substr(0, n));
     buffer_.erase(0, n);
+    scanner_.drop(n);
     return lines;
 }
 
 std::vector<std::string> MarkdownStream::finish() {
     auto lines = render(buffer_);
     buffer_.clear();
+    scanner_ = BlockScanner{};
     emitted_ = false;
     return lines;
 }

@@ -4,13 +4,16 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <format>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -22,8 +25,10 @@ constexpr std::array kFatalSignals{
     SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
 
 // Process-wide restore state, read by signal handlers: only lock-free atomics and plain data
-// written before `armed` is set.
+// written before `armed` is set. `owned` is taken first, atomically, so two installs can never
+// both write the record.
 struct RestoreState {
+    std::atomic<bool> owned{false};
     std::atomic<bool> armed{false};
     int fd = -1;
     termios saved{};
@@ -39,15 +44,20 @@ std::atomic<bool> g_atexit_registered{false};
 
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
-// Async-signal-safe: write(2) and tcsetattr(3) only.
+// Async-signal-safe: tcsetattr(3), poll(2) and write(2) only.
 void restore_terminal() noexcept {
     if (!g_restore.armed.exchange(false)) {
         return;
     }
+    // The mode first: it cannot block. The reset bytes are best effort and only written when the
+    // terminal takes them now, so a reader that stopped reading cannot hang the exit.
+    ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
     // End a synchronized update, reset scroll margins and colours, show the cursor.
     static constexpr std::string_view kReset = "\x1b[?2026l\x1b[r\x1b[0m\x1b[?25h";
-    [[maybe_unused]] const auto written = ::write(g_restore.fd, kReset.data(), kReset.size());
-    ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
+    pollfd p{.fd = g_restore.fd, .events = POLLOUT, .revents = 0};
+    if (::poll(&p, 1, 0) == 1 && (p.revents & POLLOUT) != 0) {
+        [[maybe_unused]] const auto written = ::write(g_restore.fd, kReset.data(), kReset.size());
+    }
 }
 
 void on_fatal(int sig, siginfo_t* /*info*/, void* /*context*/) {
@@ -132,11 +142,13 @@ RawMode::~RawMode() {
 }
 
 std::expected<TerminalGuard, Error> TerminalGuard::install(int fd) {
-    if (g_restore.armed.load()) {
+    bool expected = false;
+    if (!g_restore.owned.compare_exchange_strong(expected, true)) {
         return std::unexpected(Error{
             .code = Code::busy, .message = "a terminal guard is already installed", .fix = ""});
     }
     if (::isatty(fd) == 0 || ::tcgetattr(fd, &g_restore.saved) != 0) {
+        g_restore.owned.store(false);
         return std::unexpected(Error{
             .code = Code::not_tty, .message = "the terminal guard needs a terminal", .fix = ""});
     }
@@ -152,6 +164,7 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd) {
             for (std::size_t k = 0; k < i; ++k) {
                 ::sigaction(kFatalSignals.at(k), &g_restore.previous.at(k), nullptr);
             }
+            g_restore.owned.store(false);
             return std::unexpected(err);
         }
     }
@@ -183,11 +196,50 @@ TerminalGuard::~TerminalGuard() {
         ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
     }
     ::sigaction(SIGWINCH, &g_restore.previous_winch, nullptr);
+    g_restore.owned.store(false); // only now may another guard take the record
 }
 
 bool TerminalGuard::take_resize() noexcept {
     return g_resized.exchange(false);
 }
+
+namespace {
+
+// The row of the first complete `ESC [ row ; col R` in `reply`; other bytes (keys the user typed,
+// a lone `R`) are skipped.
+std::optional<std::size_t> parse_cursor_report(std::string_view reply) noexcept {
+    for (auto at = reply.find("\x1b["); at != std::string_view::npos;
+         at = reply.find("\x1b[", at + 1)) {
+        std::size_t row = 0;
+        std::size_t col = 0;
+        const auto* first = reply.data() + at + 2;
+        const auto* end = reply.data() + reply.size();
+        const auto r = std::from_chars(first, end, row);
+        if (r.ec != std::errc{} || r.ptr == first || r.ptr == end || *r.ptr != ';') {
+            continue;
+        }
+        const auto c = std::from_chars(r.ptr + 1, end, col);
+        if (c.ec == std::errc{} && c.ptr != r.ptr + 1 && c.ptr != end && *c.ptr == 'R') {
+            return row;
+        }
+    }
+    return std::nullopt;
+}
+
+// Waits up to `timeout` for input on `fd`: true when there is some.
+std::expected<bool, Error> wait_readable(int fd, std::chrono::milliseconds timeout) {
+    pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
+    const auto ready = ::poll(&p, 1, static_cast<int>(std::max<std::int64_t>(timeout.count(), 0)));
+    if (ready < 0) {
+        if (errno == EINTR) {
+            return false;
+        }
+        return std::unexpected(io_error("poll on the terminal failed"));
+    }
+    return ready > 0;
+}
+
+} // namespace
 
 std::expected<std::size_t, Error> cursor_row(int in, Sink& out, std::chrono::milliseconds timeout) {
     if (auto w = out.write("\x1b[6n"); !w) {
@@ -195,19 +247,21 @@ std::expected<std::size_t, Error> cursor_row(int in, Sink& out, std::chrono::mil
     }
     std::string reply;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (reply.find('R') == std::string::npos) {
+    while (true) {
+        if (const auto row = parse_cursor_report(reply)) {
+            return *row;
+        }
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
         if (left.count() <= 0) {
             return std::unexpected(Error{
                 .code = Code::io, .message = "the terminal did not report the cursor", .fix = ""});
         }
-        pollfd p{.fd = in, .events = POLLIN, .revents = 0};
-        const auto ready = ::poll(&p, 1, static_cast<int>(left.count()));
-        if (ready < 0 && errno != EINTR) {
-            return std::unexpected(io_error("poll on the terminal failed"));
+        const auto ready = wait_readable(in, left);
+        if (!ready) {
+            return std::unexpected(ready.error());
         }
-        if (ready <= 0) {
+        if (!*ready) {
             continue;
         }
         std::array<char, 64> buf{};
@@ -217,45 +271,44 @@ std::expected<std::size_t, Error> cursor_row(int in, Sink& out, std::chrono::mil
         }
         reply.append(buf.data(), static_cast<std::size_t>(n));
     }
-    // The reply is ESC [ row ; col R, possibly after bytes the user typed.
-    const auto start = reply.rfind("\x1b[");
-    std::size_t row = 0;
-    if (start != std::string::npos) {
-        const auto* first = reply.data() + start + 2;
-        const auto [ptr, ec] = std::from_chars(first, reply.data() + reply.size(), row);
-        if (ec == std::errc{} && ptr != first && *ptr == ';') {
-            return row;
-        }
-    }
-    return std::unexpected(
-        Error{.code = Code::invalid, .message = "unreadable cursor position report", .fix = ""});
 }
 
 std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::milliseconds timeout) {
-    pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
-    const auto ready = ::poll(&p, 1, static_cast<int>(timeout.count()));
-    if (ready < 0) {
-        if (errno == EINTR) {
-            return std::vector<Key>{};
+    // A terminal sends a key's bytes together, but a read can still end inside them: wait this
+    // long for the rest before an ESC counts as the Esc key.
+    static constexpr std::chrono::milliseconds kRestOfKey{30};
+    std::string bytes;
+    auto wait = timeout;
+    while (true) {
+        const auto ready = wait_readable(fd, wait);
+        if (!ready) {
+            return std::unexpected(ready.error());
         }
-        return std::unexpected(io_error("poll on the terminal failed"));
-    }
-    if (ready == 0) {
-        return std::vector<Key>{};
-    }
-    std::array<char, 256> buf{};
-    const auto n = ::read(fd, buf.data(), buf.size());
-    if (n < 0) {
-        if (errno == EINTR) {
-            return std::vector<Key>{};
+        if (!*ready) {
+            break; // nothing (more) arrived
         }
-        return std::unexpected(io_error("reading the terminal failed"));
+        std::array<char, 256> buf{};
+        const auto n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(io_error("reading the terminal failed"));
+        }
+        if (n == 0) {
+            if (!bytes.empty()) {
+                break; // keys that arrived before the input closed still count
+            }
+            return std::unexpected(
+                Error{.code = Code::io, .message = "the terminal closed its input", .fix = ""});
+        }
+        bytes.append(buf.data(), static_cast<std::size_t>(n));
+        if (incomplete_tail(bytes) == 0) {
+            break;
+        }
+        wait = kRestOfKey;
     }
-    if (n == 0) {
-        return std::unexpected(
-            Error{.code = Code::io, .message = "the terminal closed its input", .fix = ""});
-    }
-    return decode_keys(std::string_view{buf.data(), static_cast<std::size_t>(n)});
+    return decode_keys(bytes);
 }
 
 std::expected<std::unique_ptr<TtyKeys>, Error> TtyKeys::open(int fd) {

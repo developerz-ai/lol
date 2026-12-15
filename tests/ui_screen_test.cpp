@@ -137,6 +137,36 @@ TEST_CASE("ui screen: input wider than a row makes room before the editor draws 
     CHECK(sink.vt().screen() == V{"", rule(10), "❯ abcdefgh", "ijk", rule(10), "status"});
 }
 
+TEST_CASE("ui screen: a prompt on a short terminal hides frame rows, never loses them", "[ui]") {
+    test::VtSink sink{6, 20};
+    Screen screen{sink, opts(6, 20)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"a", "b", "c"});
+    REQUIRE(screen.paint_now());
+    CHECK(screen.frame_room() == 4);
+    REQUIRE(screen.begin_input());
+    CHECK(screen.frame_room() == 2);
+    CHECK(sink.vt().screen() == V{rule(20), "❯", rule(20), "a", "b", ""});
+    REQUIRE(screen.end_input());
+    CHECK(sink.vt().screen() == V{rule(20), "a", "b", "c", "", ""});
+}
+
+TEST_CASE("ui screen: a paste taller than the terminal keeps the live area inside it", "[ui]") {
+    test::VtSink sink{6, 10};
+    Screen screen{sink, opts(6, 10)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status"});
+    REQUIRE(screen.begin_input());
+    const std::string paste(70, 'x');
+    REQUIRE(screen.input_changed(paste));
+    const auto shown = sink.vt().screen();
+    CHECK(shown == V{rule(10), std::string(10, 'x'), std::string(10, 'x'), "xx", rule(10), ""});
+    // ↑ the end of the paste; the frame gave its row up
+    CHECK(sink.vt().cursor_row() < 6);
+    REQUIRE(screen.end_input());
+    CHECK(sink.vt().screen() == V{rule(10), "status", "", "", "", ""});
+}
+
 TEST_CASE("ui screen: the preview shows the open block and gives way to committed text", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};

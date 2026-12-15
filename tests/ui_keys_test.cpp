@@ -36,3 +36,17 @@ TEST_CASE("ui keys: text, editing keys, arrows, Esc", "[ui]") {
     CHECK(decode_keys("\x1b") == V{key(KeyKind::esc)});
     CHECK(decode_keys("\x1b\x1b[A") == V{key(KeyKind::esc), key(KeyKind::up)});
 }
+
+TEST_CASE("ui keys: incomplete_tail finds a key cut short", "[ui]") {
+    CHECK(incomplete_tail("") == 0);
+    CHECK(incomplete_tail("abc") == 0);
+    CHECK(incomplete_tail("a\x1b") == 1);
+    CHECK(incomplete_tail("a\x1b[") == 2);
+    CHECK(incomplete_tail("a\x1b[1;5") == 5);
+    CHECK(incomplete_tail("a\x1b[A") == 0);
+    CHECK(incomplete_tail("\x1bOA") == 0);
+    CHECK(incomplete_tail("\x1bx") == 0);    // Alt+x
+    CHECK(incomplete_tail("\xe2\x94") == 2); // two of the three bytes of `─`
+    CHECK(incomplete_tail("\xe2\x94\x80") == 0);
+    CHECK(incomplete_tail("\xc3") == 1);
+}

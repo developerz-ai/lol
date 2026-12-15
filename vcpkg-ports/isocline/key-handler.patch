@@ -8,14 +8,16 @@ cursor-up on an empty prompt to take back the last queued message
 
 What: `ic_set_key_handler(fn, arg)`. `fn(key, input, arg)` runs for every key read, before the
 editor acts on it, and returns IC_KEY_DEFAULT (editor handles it), IC_KEY_HANDLED (consumed;
-redraw and keep editing) or IC_KEY_STOP (readline returns NULL). Additive: with no handler set,
-behaviour is unchanged. Written to be upstreamable to daanx/isocline.
+redraw and keep editing) or IC_KEY_STOP (readline returns NULL). A handler that returns
+IC_KEY_HANDLED may call `ic_set_input(text)` to replace the input (the cursor goes to its end).
+Additive: with no handler set, behaviour is unchanged. Written to be upstreamable to
+daanx/isocline.
 
 diff --git a/include/isocline.h b/include/isocline.h
-index 9843334..e6e3dbe 100644
+index 9843334..307aae0 100644
 --- a/include/isocline.h
 +++ b/include/isocline.h
-@@ -295,6 +295,32 @@ void ic_highlight_formatted(ic_highlight_env_t* henv, const char* input, const c
+@@ -295,6 +295,36 @@ void ic_highlight_formatted(ic_highlight_env_t* henv, const char* input, const c
  
  /// \}
  
@@ -43,16 +45,20 @@ index 9843334..e6e3dbe 100644
 +/// Set the key handler (NULL removes it). There is one per process, like the highlighter.
 +void ic_set_key_handler(ic_key_handler_fun_t* handler, void* arg);
 +
++/// From a key handler that returns IC_KEY_HANDLED: replace the input being edited with `text`
++/// (the cursor goes to its end), e.g. to take back a message the application had queued.
++void ic_set_input(const char* text);
++
 +/// \}
 +
  //--------------------------------------------------------------
  // Readline with a specific completer and highlighter
  //--------------------------------------------------------------
 diff --git a/src/editline.c b/src/editline.c
-index 4444e21..5fd39d9 100644
+index 4444e21..7cb0d29 100644
 --- a/src/editline.c
 +++ b/src/editline.c
-@@ -914,6 +914,18 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+@@ -914,6 +914,25 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
      sbuf_clear(eb.hint);
      sbuf_clear(eb.hint_help);
  
@@ -63,6 +69,13 @@ index 4444e21..5fd39d9 100644
 +        c = KEY_EVENT_STOP;           // returns NULL below
 +      }
 +      else if (action == IC_KEY_HANDLED) {
++        if (env->key_input != NULL) { // the handler replaced the input
++          editor_start_modify(&eb);
++          sbuf_replace(eb.input, env->key_input);
++          eb.pos = sbuf_len(eb.input);
++          mem_free(env->mem, env->key_input);
++          env->key_input = NULL;
++        }
 +        edit_refresh(env, &eb);       // the handler may have written to the terminal
 +        continue;
 +      }
@@ -72,23 +85,24 @@ index 4444e21..5fd39d9 100644
      if ((c == KEY_RIGHT || c == KEY_END) && had_hint) {
        edit_generate_completions(env, &eb, true);
 diff --git a/src/env.h b/src/env.h
-index edfc100..c91a4cd 100644
+index edfc100..1475cfc 100644
 --- a/src/env.h
 +++ b/src/env.h
-@@ -33,6 +33,8 @@ struct ic_env_s {
+@@ -33,6 +33,9 @@ struct ic_env_s {
    const char*     cprompt_marker;   // prompt marker for continuation lines (defaults to `prompt_marker`)
    ic_highlight_fun_t* highlighter;  // highlight callback
    void*           highlighter_arg;  // user state for the highlighter.
 +  ic_key_handler_fun_t* key_handler; // key callback, sees each key before the editor
 +  void*           key_handler_arg;  // user state for the key handler.
++  char*           key_input;        // set by ic_set_input from a key handler; NULL otherwise
    const char*     match_braces;     // matching braces, e.g "()[]{}"
    const char*     auto_braces;      // auto insertion braces, e.g "()[]{}\"\"''"
    char            multiline_eol;    // character used for multiline input ("\") (set to 0 to disable)
 diff --git a/src/isocline.c b/src/isocline.c
-index 3c1a0ca..74190db 100644
+index 3c1a0ca..2e3f221 100644
 --- a/src/isocline.c
 +++ b/src/isocline.c
-@@ -330,6 +330,12 @@ ic_public void ic_set_default_highlighter(ic_highlight_fun_t* highlighter, void*
+@@ -330,6 +330,18 @@ ic_public void ic_set_default_highlighter(ic_highlight_fun_t* highlighter, void*
    env->highlighter_arg = arg;
  }
  
@@ -98,6 +112,20 @@ index 3c1a0ca..74190db 100644
 +  env->key_handler_arg = arg;
 +}
 +
++ic_public void ic_set_input(const char* text) {
++  ic_env_t* env = ic_get_env(); if (env==NULL || text==NULL) return;
++  mem_free(env->mem, env->key_input);
++  env->key_input = mem_strdup(env->mem, text);
++}
++
  
  ic_public void ic_free( void* p ) {
    ic_env_t* env = ic_get_env(); if (env==NULL) return;
+@@ -501,6 +513,7 @@ static void ic_env_free(ic_env_t* env) {
+   mem_free(env->mem,env->prompt_marker);
+   mem_free(env->mem, env->match_braces);
+   mem_free(env->mem, env->auto_braces);
++  mem_free(env->mem, env->key_input);
+   env->prompt_marker = NULL;
+ 
+   // and deallocate ourselves

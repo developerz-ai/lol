@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <span>
 #include <tuple>
+#include <utility>
 
 namespace lol::ui {
 
@@ -217,8 +219,9 @@ FormState Picker::key(const Key& key) {
 std::vector<std::string>
 Picker::render(std::size_t width, std::size_t max_rows, const Style& style) const {
     std::vector<std::string> out;
-    out.push_back(" " + style.paint(Tone::bold, title_) + "  " + style.paint(Tone::green, "❯") +
-                  " " + text::truncate(query_, width > 20 ? width - 20 : 1));
+    out.push_back(" " + style.paint(Tone::bold, text::sanitize(title_)) + "  " +
+                  style.paint(Tone::green, "❯") + " " +
+                  text::truncate(text::sanitize(query_), width > 20 ? width - 20 : 1));
     if (matches_.empty()) {
         out.push_back(style.paint(Tone::dim, "   no match"));
         return out;
@@ -230,7 +233,7 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
         const auto idx = matches_[i];
         const auto num = numbered_ ? std::format("{}  ", idx + 1) : std::string{};
         const auto room = width > 4 + num.size() ? width - 4 - num.size() : 1;
-        const auto body = text::truncate(items_[idx], room);
+        const auto body = text::truncate(text::sanitize(items_[idx]), room);
         if (i == cursor_) {
             std::string line = " " + style.paint(Tone::cyan, "▸");
             line += " " + num;
@@ -249,7 +252,10 @@ PicksForm::PicksForm(std::vector<Pick> picks) : picks_(std::move(picks)) {
 }
 
 FormState PicksForm::key(const Key& key) {
-    touched_ = true;
+    // Only a key that does something counts as an answer: a stray one keeps the 60 s default.
+    const bool acts = key.kind != KeyKind::backspace && key.kind != KeyKind::other &&
+                      (key.kind != KeyKind::text || digit(key).has_value());
+    touched_ = touched_ || acts;
     if (picks_.empty()) {
         return key.kind == KeyKind::ctrl_c ? FormState::cancelled : FormState::done;
     }
@@ -302,20 +308,32 @@ std::vector<std::string> PicksForm::render(std::size_t width,
     out.push_back(text::truncate(head + ":", width));
     std::size_t q_cols = 0;
     for (const auto& p : picks_) {
-        q_cols = std::max(q_cols, text::width(p.question));
+        q_cols = std::max(q_cols, text::width(text::sanitize(p.question)));
     }
     q_cols = std::min(q_cols, width / 2);
     for (std::size_t i = 0; i < picks_.size(); ++i) {
         const auto& p = picks_[i];
         const auto num = std::to_string(i + 1);
-        std::string line = " " + (i == row_ ? style.paint(Tone::cyan, num) : num) + "  " +
-                           text::fit(p.question, q_cols) + "   ";
+        const auto head = " " + (i == row_ ? style.paint(Tone::cyan, num) : num) + "  ";
+        const auto question = text::sanitize(p.question);
+        std::string line = head + text::fit(question, q_cols) + "   ";
         for (std::size_t o = 0; o < p.options.size(); ++o) {
             if (o > 0) {
                 line += "   ";
             }
-            line += o == p.chosen ? style.paint(Tone::bold, "▸ " + p.options[o])
-                                  : style.paint(Tone::dim, p.options[o]);
+            const auto option = text::sanitize(p.options[o]);
+            line += o == p.chosen ? style.paint(Tone::bold, "▸ " + option)
+                                  : style.paint(Tone::dim, option);
+        }
+        if (text::width(line) > width) {
+            // Too narrow for every option: the chosen one stays visible, the question gives way.
+            const auto chosen =
+                p.chosen < p.options.size() ? text::sanitize(p.options[p.chosen]) : std::string{};
+            const auto fixed = 1 + num.size() + 2 + 3 + 2; // " N  " … "   ▸ "
+            const auto room = width > fixed ? width - fixed : 0;
+            const auto q = std::min(q_cols, room / 2);
+            line = head + text::fit(question, q) + "   " +
+                   style.paint(Tone::bold, "▸ " + text::truncate(chosen, room - q));
         }
         out.push_back(text::width(line) > width ? text::truncate(text::strip_ansi(line), width)
                                                 : line);
@@ -371,10 +389,34 @@ std::vector<std::string> level_options(std::span<const ModelChoice> choices,
     return out;
 }
 
+namespace {
+
+// Keys read but not used by one picker stay for the next (/model's levels share one key stream:
+// `w` Enter `g` Enter typed ahead lands in two pickers, not one).
+class PendingKeys final : public KeySource {
+public:
+    explicit PendingKeys(KeySource& source) : source_(source) {}
+
+    std::expected<std::vector<Key>, Error> read(std::chrono::milliseconds timeout) override {
+        if (!held_.empty()) {
+            return std::exchange(held_, {});
+        }
+        return source_.read(timeout);
+    }
+
+    void hold(std::span<const Key> rest) { held_.assign(rest.begin(), rest.end()); }
+
+private:
+    KeySource& source_;
+    std::vector<Key> held_;
+};
+
 std::expected<std::size_t, Error>
-run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style) {
+pick_one(Screen& screen, PendingKeys& keys, Picker& picker, const Style& style) {
     while (true) {
-        screen.set_frame(picker.render(screen.size().cols, kPickerRows, style));
+        const auto room = screen.frame_room();
+        const auto list_rows = std::clamp<std::size_t>(room > 1 ? room - 1 : 1, 1, kPickerRows);
+        screen.set_frame(picker.render(screen.size().cols, list_rows, style));
         if (auto p = screen.paint_now(); !p) {
             return std::unexpected(std::move(p.error()));
         }
@@ -382,11 +424,12 @@ run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style) 
         if (!got) {
             return std::unexpected(std::move(got.error()));
         }
-        for (const auto& k : *got) {
-            switch (picker.key(k)) {
+        for (std::size_t i = 0; i < got->size(); ++i) {
+            switch (picker.key((*got)[i])) {
             case FormState::open:
                 break;
             case FormState::done:
+                keys.hold(std::span{*got}.subspan(i + 1));
                 if (const auto p = picker.picked()) {
                     return *p;
                 }
@@ -401,6 +444,14 @@ run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style) 
     }
 }
 
+} // namespace
+
+std::expected<std::size_t, Error>
+run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style) {
+    PendingKeys pending{keys};
+    return pick_one(screen, pending, picker, style);
+}
+
 std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
                                                    KeySource& keys,
                                                    std::span<const ModelChoice> all,
@@ -412,6 +463,7 @@ std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
     }
     static constexpr std::array<std::string_view, 3> kLevels{"profile", "provider", "model"};
     std::array<std::string, 3> picked;
+    PendingKeys pending{keys};
     for (std::size_t level = 0; level < kLevels.size(); ++level) {
         auto options = level_options(all, level, picked[0], picked[1]);
         if (options.size() == 1) {
@@ -419,7 +471,7 @@ std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
             continue;
         }
         Picker picker{std::format("/model · {}", kLevels.at(level)), options};
-        auto i = run_picker(screen, keys, picker, style);
+        auto i = pick_one(screen, pending, picker, style);
         if (!i) {
             return std::unexpected(std::move(i.error()));
         }
@@ -458,6 +510,9 @@ std::expected<std::vector<std::size_t>, Error> run_picks(Screen& screen,
         auto got = keys.read(kKeyWait);
         if (!got) {
             return std::unexpected(std::move(got.error()));
+        }
+        if (!form.touched() && now() >= deadline) {
+            return chosen(); // keys that arrive after the deadline do not reopen it
         }
         for (const auto& k : *got) {
             switch (form.key(k)) {

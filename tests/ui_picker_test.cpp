@@ -1,8 +1,12 @@
 #include "lol/ui/picker.hpp"
+#include "lol/ui/text.hpp"
 
 #include "support/ui_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <format>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -187,6 +191,13 @@ TEST_CASE("ui picker: /model walks profile → provider → model, skipping sing
     CHECK(c->provider == "router");
     CHECK(c->model == "glm");
 
+    // Typed ahead in one read: the keys the profile picker did not use go to the model picker.
+    test::ScriptedKeys ahead{
+        {{text_key('w'), key(KeyKind::enter), text_key('g'), key(KeyKind::enter)}}};
+    const auto typed = run_model_picker(screen, ahead, all, Style{});
+    REQUIRE(typed.has_value());
+    CHECK(typed.value_or(ModelChoice{}).model == "glm");
+
     const auto none = run_model_picker(screen, keys, {}, Style{});
     REQUIRE_FALSE(none.has_value());
     CHECK(none.error().code == Code::invalid);
@@ -212,4 +223,78 @@ TEST_CASE("ui picker: /resume rows", "[ui]") {
     test::check_golden("resume",
                        test::joined(resume_rows(sessions, 120)) +
                            test::joined(resume_rows(sessions, 60)));
+}
+
+TEST_CASE("ui picks: a key that does nothing does not stop the default timer", "[ui]") {
+    test::VtSink sink{10, 80};
+    Screen screen{sink, opts(10, 80)};
+    REQUIRE(screen.open(1));
+    test::FakeClock clock;
+    PicksForm form{{{.question = "q1", .options = {"a", "b"}}}};
+
+    // A stray key first, then nothing; each read moves the clock 20 s. Bounded: it fails rather
+    // than spin if the deadline is never enforced.
+    struct StrayThenIdle final : KeySource {
+        test::FakeClock& clock;
+        int reads = 0;
+
+        explicit StrayThenIdle(test::FakeClock& c) : clock(c) {}
+
+        std::expected<std::vector<Key>, Error>
+        read(std::chrono::milliseconds /*timeout*/) override {
+            clock.advance(20s);
+            if (++reads > 10) {
+                return std::unexpected(
+                    Error{.code = Code::io, .message = "still waiting", .fix = ""});
+            }
+            if (reads == 1) {
+                return std::vector<Key>{key(KeyKind::other), key(KeyKind::backspace)};
+            }
+            return std::vector<Key>{};
+        }
+    } keys{clock};
+
+    const auto chosen = run_picks(screen, keys, form, Style{}, 60s, [&] { return clock.now; });
+    REQUIRE(chosen.has_value());
+    CHECK(chosen.value_or(std::vector<std::size_t>{}) == std::vector<std::size_t>{0});
+    CHECK_FALSE(form.touched());
+}
+
+TEST_CASE("ui picks: on a narrow row the chosen answer stays visible", "[ui]") {
+    PicksForm form{{{.question = "Pay for a z.ai coding plan to run workers on GLM?",
+                     .options = {"no, use the router", "yes"}}}};
+    form.key(key(KeyKind::right));
+    const auto rows = form.render(40, std::nullopt, Style{});
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[1].find("▸ yes") != std::string::npos);
+    CHECK(text::width(rows[1]) <= 40);
+}
+
+TEST_CASE("ui picker: the selected row stays on a short screen", "[ui]") {
+    test::VtSink sink{8, 40};
+    Screen screen{sink, opts(8, 40)};
+    REQUIRE(screen.open(1));
+    std::vector<std::string> items;
+    for (int i = 1; i <= 8; ++i) {
+        items.push_back(std::format("item {}", i));
+    }
+    Picker picker{"pick", items};
+    test::ScriptedKeys keys{{std::vector<Key>(5, key(KeyKind::down)), {key(KeyKind::esc)}}};
+    const auto r = run_picker(screen, keys, picker, Style{});
+    REQUIRE_FALSE(r.has_value());
+    const auto shown = sink.vt().screen();
+    CHECK(std::ranges::find(shown, " ▸ item 6") != shown.end());
+}
+
+TEST_CASE("ui picker: options cannot drive the terminal", "[ui]") {
+    Picker picker{"t\x1b]2;x\a", {"a\rb", "\x1b[2Jc"}};
+    for (const auto& l : picker.render(40, 8, Style{})) {
+        CHECK(l.find('\x1b') == std::string::npos);
+        CHECK(l.find('\r') == std::string::npos);
+    }
+    PicksForm form{{{.question = "q\r", .options = {"\x1b[2Ja", "b"}}}};
+    for (const auto& l : form.render(80, std::nullopt, Style{})) {
+        CHECK(l.find('\x1b') == std::string::npos);
+        CHECK(l.find('\r') == std::string::npos);
+    }
 }

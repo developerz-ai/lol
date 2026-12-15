@@ -7,7 +7,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstddef>
+#include <filesystem>
+#include <string>
 #include <system_error>
+#include <vector>
 
 namespace lol::ui {
 
@@ -76,25 +80,30 @@ void add_paths(std::vector<Completion>& out,
     const bool show_hidden = base.starts_with('.');
 
     std::error_code ec;
-    const std::filesystem::directory_iterator it{root / std::filesystem::path{dir}, ec};
+    std::filesystem::directory_iterator it{root / std::filesystem::path{dir}, ec};
+    // Names first (no stat), the kind only for the few shown: Tab in a huge directory stays fast.
+    std::vector<std::filesystem::directory_entry> entries;
+    for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        if (name.starts_with(base) && (!name.starts_with('.') || show_hidden)) {
+            entries.push_back(*it);
+        }
+    }
     if (ec) {
-        return; // nothing to offer for a directory that is not there: not an error to report
+        return; // an unreadable directory has nothing to offer: not an error to report
     }
-    std::vector<std::pair<std::string, bool>> names;
-    for (const auto& entry : it) {
-        auto name = entry.path().filename().string();
-        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden)) {
-            continue;
-        }
-        std::error_code dir_ec;
-        names.emplace_back(std::move(name), entry.is_directory(dir_ec));
-    }
-    std::ranges::sort(names);
-    for (const auto& [name, is_dir] : names) {
-        if (out.size() >= kMaxCompletions) {
-            break;
-        }
-        const auto shown = name + (is_dir ? "/" : "");
+    const auto shown_count =
+        std::min(entries.size(), kMaxCompletions - std::min(out.size(), kMaxCompletions));
+    const auto by_name = [](const auto& a, const auto& b) {
+        return a.path().filename() < b.path().filename();
+    };
+    std::ranges::partial_sort(
+        entries, entries.begin() + static_cast<std::ptrdiff_t>(shown_count), by_name);
+    entries.resize(shown_count);
+    for (const auto& entry : entries) {
+        std::error_code kind_ec;
+        const auto shown =
+            entry.path().filename().string() + (entry.is_directory(kind_ec) ? "/" : "");
         out.push_back({"@" + std::string{dir} + shown, shown, token.size()});
     }
 }
@@ -181,10 +190,14 @@ void highlight_hook(ic_highlight_env_t* /*henv*/, const char* input, void* arg) 
 }
 
 ic_key_action_t key_hook(long key, const char* input, void* arg) {
-    switch (static_cast<Repl*>(arg)->on_key(key, input, std::chrono::steady_clock::now())) {
+    auto* repl = static_cast<Repl*>(arg);
+    switch (repl->on_key(key, input, std::chrono::steady_clock::now())) {
     case Repl::KeyAction::pass:
         return IC_KEY_DEFAULT;
     case Repl::KeyAction::handled:
+        return IC_KEY_HANDLED;
+    case Repl::KeyAction::replace:
+        ic_set_input(repl->replacement().c_str());
         return IC_KEY_HANDLED;
     case Repl::KeyAction::quit:
         return IC_KEY_STOP;
@@ -283,9 +296,12 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
         return empty ? KeyAction::handled : KeyAction::pass;
     case kUp:
         if (input.empty()) {
-            handler_.key(ReplKey::recall);
+            if (auto back = handler_.recall()) {
+                replacement_ = std::move(*back);
+                return KeyAction::replace;
+            }
         }
-        return KeyAction::pass; // the editor walks the history either way
+        return KeyAction::pass; // the editor walks the history
     case kCtrlO:
         handler_.key(ReplKey::expand_tool);
         return KeyAction::handled;

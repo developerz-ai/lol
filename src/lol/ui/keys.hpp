@@ -34,9 +34,13 @@ struct Key {
     friend bool operator==(const Key&, const Key&) = default;
 };
 
-// Decodes one read's worth of bytes. A lone ESC at the end of the read is the Esc key (the
-// terminal sends a sequence in one write, so a split one is not worth waiting for).
+// Decodes bytes into keys. A lone ESC at the end is the Esc key: a reader that may have cut a
+// sequence short asks incomplete_tail() first and waits briefly for the rest.
 [[nodiscard]] std::vector<Key> decode_keys(std::string_view bytes);
+
+// Bytes at the end of `bytes` that start a key but do not finish it: an ESC, an unfinished
+// `ESC [` / `ESC O` sequence, or the lead of a multi-byte UTF-8 character. 0 when complete.
+[[nodiscard]] std::size_t incomplete_tail(std::string_view bytes) noexcept;
 
 // Where interactive screens read keys from: the tty in the app, a script in tests.
 class KeySource {

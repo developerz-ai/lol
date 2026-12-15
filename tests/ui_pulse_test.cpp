@@ -4,6 +4,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <string>
+
 using namespace lol::ui;
 using namespace std::chrono_literals;
 
@@ -115,4 +117,17 @@ TEST_CASE("ui pulse: rendered block", "[ui]") {
     std::string out = test::joined(render_pulse(p, sample(), totals, "21:40", 100, Style{}));
     out += test::joined(render_pulse(p, sample(), totals, "21:40", 60, Style{.color = true}));
     test::check_golden("pulse", out);
+}
+
+TEST_CASE("ui pulse: ETA numbers of any length, never an overflow", "[ui]") {
+    const auto eta = [](std::string_view line) {
+        const auto p = parse_pulse("done a\nnow b\nnext c\n" + std::string{line} + "\n");
+        REQUIRE(p.has_value());
+        return p.value_or(Pulse{}).eta;
+    };
+    CHECK(eta("ETA ~120 min (±30)") == std::chrono::minutes{120});
+    CHECK(eta("ETA ~ 2h 5 min") == std::chrono::minutes{125});
+    CHECK_FALSE(eta("ETA ~1h 2147483647 min").has_value());
+    CHECK_FALSE(eta("ETA ~99999999999 min").has_value());
+    CHECK_FALSE(eta("ETA about 3 h, ~ soon").has_value());
 }

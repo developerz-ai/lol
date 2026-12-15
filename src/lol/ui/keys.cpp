@@ -1,5 +1,7 @@
 #include "lol/ui/keys.hpp"
 
+#include <algorithm>
+
 namespace lol::ui {
 
 namespace {
@@ -117,6 +119,33 @@ std::vector<Key> decode_keys(std::string_view bytes) {
         i += len;
     }
     return keys;
+}
+
+std::size_t incomplete_tail(std::string_view bytes) noexcept {
+    // An escape sequence: the last ESC with no final byte after it.
+    if (const auto esc = bytes.rfind('\x1b'); esc != std::string_view::npos) {
+        const auto rest = bytes.substr(esc);
+        if (rest.size() == 1) {
+            return 1;
+        }
+        if (rest[1] == '[' || rest[1] == 'O') {
+            const bool finished = std::ranges::any_of(rest.substr(2), [](char ch) {
+                const auto u = static_cast<unsigned char>(ch);
+                return u >= 0x40 && u <= 0x7E;
+            });
+            if (!finished) {
+                return rest.size();
+            }
+        }
+    }
+    // A UTF-8 lead byte whose continuation bytes have not all arrived.
+    for (std::size_t back = 1; back <= std::min<std::size_t>(3, bytes.size()); ++back) {
+        const auto c = static_cast<unsigned char>(bytes[bytes.size() - back]);
+        if ((c & 0xC0U) != 0x80U) { // not a continuation byte: a lead or ASCII
+            return c >= 0xC0U && utf8_len(c) > back ? back : 0;
+        }
+    }
+    return 0;
 }
 
 } // namespace lol::ui

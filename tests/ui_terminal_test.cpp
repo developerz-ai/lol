@@ -10,6 +10,7 @@
 
 #include <array>
 #include <string_view>
+#include <thread>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -187,7 +188,8 @@ TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
                          }};
     REQUIRE(child.ok());
     REQUIRE(child.wait_for("\x1b[6n"));
-    child.type("x\x1b[7;12R"); // a stray key before the report is skipped
+    child.type("xR"); // stray keys before the report, even an `R`, are skipped
+    child.type("\x1b[7;12R");
     CHECK(child.wait_exit() == 7);
     const auto size = terminal_size(child.slave());
     REQUIRE(size.has_value());
@@ -207,4 +209,26 @@ TEST_CASE("ui terminal: read_keys decodes, times out, and reports a closed input
     const auto closed = read_keys(p.r, 10ms);
     REQUIRE_FALSE(closed.has_value());
     CHECK(closed.error().code == Code::io);
+}
+
+TEST_CASE("ui terminal: a key split across reads is joined, a lone Esc is Esc", "[ui]") {
+    const Pipe p;
+    REQUIRE(::write(p.w, "ab\x1b", 3) == 3);
+    ssize_t wrote = 0; // Catch2 assertions are not thread-safe: checked after join
+    std::jthread rest{[&] {
+        std::this_thread::sleep_for(10ms);
+        wrote = ::write(p.w, "[A", 2);
+    }};
+    const auto keys = read_keys(p.r, 100ms);
+    rest.join();
+    CHECK(wrote == 2);
+    REQUIRE(keys.has_value());
+    using V = std::vector<Key>;
+    CHECK(keys.value_or(V{}) == V{Key{.kind = KeyKind::text, .ch = 'a'},
+                                  Key{.kind = KeyKind::text, .ch = 'b'},
+                                  Key{.kind = KeyKind::up, .ch = 0}});
+
+    REQUIRE(::write(p.w, "\x1b", 1) == 1);
+    const auto esc = read_keys(p.r, 100ms);
+    CHECK(esc.value_or(V{}) == V{Key{.kind = KeyKind::esc, .ch = 0}});
 }
