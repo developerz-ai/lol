@@ -314,9 +314,9 @@ std::vector<std::string> PicksForm::render(std::size_t width,
     for (std::size_t i = 0; i < picks_.size(); ++i) {
         const auto& p = picks_[i];
         const auto num = std::to_string(i + 1);
-        const auto head = " " + (i == row_ ? style.paint(Tone::cyan, num) : num) + "  ";
+        const auto lead = " " + (i == row_ ? style.paint(Tone::cyan, num) : num) + "  ";
         const auto question = text::sanitize(p.question);
-        std::string line = head + text::fit(question, q_cols) + "   ";
+        std::string line = lead + text::fit(question, q_cols) + "   ";
         for (std::size_t o = 0; o < p.options.size(); ++o) {
             if (o > 0) {
                 line += "   ";
@@ -332,7 +332,7 @@ std::vector<std::string> PicksForm::render(std::size_t width,
             const auto fixed = 1 + num.size() + 2 + 3 + 2; // " N  " … "   ▸ "
             const auto room = width > fixed ? width - fixed : 0;
             const auto q = std::min(q_cols, room / 2);
-            line = head + text::fit(question, q) + "   " +
+            line = lead + text::fit(question, q) + "   " +
                    style.paint(Tone::bold, "▸ " + text::truncate(chosen, room - q));
         }
         out.push_back(text::width(line) > width ? text::truncate(text::strip_ansi(line), width)
