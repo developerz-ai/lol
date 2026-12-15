@@ -311,7 +311,9 @@ TEST_CASE("summary: a last tool result that alone overflows is sent as text, nev
         p,
         h);
     REQUIRE(r);
-    for (const auto& m : p.requests().at(0).messages) {
+    const auto sent = p.requests();
+    REQUIRE_FALSE(sent.empty());
+    for (const auto& m : sent.front().messages) {
         CHECK_FALSE(is_tool_result_turn(m));
         CHECK(m.role != Role::tool);
     }
