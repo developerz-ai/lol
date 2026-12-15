@@ -4,6 +4,8 @@
 
 #include "lol/tools/builtin.hpp"
 
+#include "support/tools_fakes.hpp"
+
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -189,8 +191,8 @@ void compare(const Spec& want, const json::object& got, const std::string& where
         compare(*want.items, got.at("items").as_object(), where + "[]");
         if (want.min_items) {
             CHECK(got.contains("minItems"));
-            CHECK(got.at("minItems").to_number<long>() == want.min_items.value());
-            CHECK(got.at("maxItems").to_number<long>() == want.max_items.value());
+            CHECK(got.at("minItems").to_number<long>() == lol::test::must(want.min_items));
+            CHECK(got.at("maxItems").to_number<long>() == lol::test::must(want.max_items));
         }
     }
     if (want.type == "object") {

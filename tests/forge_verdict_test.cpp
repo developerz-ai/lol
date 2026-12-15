@@ -1,5 +1,6 @@
 #include "lol/tools/forge/verdict.hpp"
 
+#include "support/tools_fakes.hpp"
 #include "support/tools_forge_fakes.hpp"
 
 #include <boost/json/parse.hpp>
@@ -15,9 +16,7 @@ using namespace std::chrono_literals;
 namespace {
 
 TimePoint t(const char* iso) {
-    auto p = parse_time(iso);
-    REQUIRE(p);
-    return p.value();
+    return lol::test::must(parse_time(iso));
 }
 
 Check check(std::string name, CheckState s, int steps = 4) {
@@ -58,8 +57,7 @@ TEST_CASE("parse_time rejects malformed timestamps", "[tools][forge][verdict]") 
     CHECK_FALSE(parse_time("2026-12-14T25:00:00Z"));
     CHECK_FALSE(parse_time("2026-12-xxT10:00:00Z"));
     CHECK(parse_time("2026-12-14T10:00:00.123Z") == parse_time("2026-12-14T10:00:00Z"));
-    CHECK(parse_time("2026-12-14T10:00:01Z").value() - parse_time("2026-12-14T10:00:00Z").value() ==
-          1s);
+    CHECK(t("2026-12-14T10:00:01Z") - t("2026-12-14T10:00:00Z") == 1s);
 }
 
 TEST_CASE("facts_from_json refuses a response without a PR", "[tools][forge][verdict]") {

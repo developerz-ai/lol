@@ -25,12 +25,23 @@
 #include <future>
 #include <initializer_list>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace lol::test {
+
+// Unwraps an optional the test expects to hold a value; a nullopt fails the test case. Unlike
+// REQUIRE(x) then x.value(), the check is visible to bugprone-unchecked-optional-access.
+template <class T>
+T must(std::optional<T> value) {
+    if (!value) {
+        throw std::runtime_error("expected a value, got nullopt");
+    }
+    return std::move(*value);
+}
 
 // Writes a file under dir (creating parent dirs) and returns its path.
 inline std::filesystem::path

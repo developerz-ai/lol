@@ -1,10 +1,13 @@
 #include "lol/tools/mcp/names.hpp"
 
+#include "support/tools_fakes.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <string>
 
+using lol::test::must;
 using lol::tools::mcp::NameTable;
 using lol::tools::mcp::server_prefix;
 using lol::tools::mcp::wire_name;
@@ -75,9 +78,7 @@ TEST_CASE("mcp names: raw identities never share a name and every name resolves 
     const auto c1 = t.assign("a_b", "tool");
     const auto c2 = t.assign("a.b", "tool");
     CHECK(c1 != c2);
-    REQUIRE(t.lookup(c1));
-    REQUIRE(t.lookup(c2));
-    CHECK(t.lookup(c1).value().server == "a_b");
-    CHECK(t.lookup(c2).value().server == "a.b");
+    CHECK(must(t.lookup(c1)).server == "a_b");
+    CHECK(must(t.lookup(c2)).server == "a.b");
     CHECK_FALSE(t.lookup("mcp__nope__x"));
 }

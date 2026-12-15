@@ -1,5 +1,7 @@
 #include "lol/tools/edit_match.hpp"
 
+#include "support/tools_fakes.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <optional>
@@ -8,17 +10,9 @@
 #include <utility>
 
 using namespace lol::tools::edit;
+using lol::test::must;
 
 namespace {
-
-// Unwraps an optional the test expects to hold a value; a nullopt fails the test case.
-template <class T>
-T must(std::optional<T> value) {
-    if (!value) {
-        throw std::runtime_error("expected a value, got nullopt");
-    }
-    return std::move(*value);
-}
 
 std::string slice(std::string_view text, Span s) {
     return std::string(text.substr(s.begin, s.end - s.begin));

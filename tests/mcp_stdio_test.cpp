@@ -158,8 +158,9 @@ TEST_CASE("mcp stdio: a cancelled call sends notifications/cancelled and reports
     io.run_for(100ms);
     cancel.emit(boost::asio::cancellation_type::terminal);
     REQUIRE(lol::test::run_until(io, [&out] { return out.has_value(); }));
-    REQUIRE_FALSE(out.value());
-    CHECK(out.value().error().kind == RpcError::Kind::cancelled);
+    const auto got = lol::test::must(std::move(out));
+    REQUIRE_FALSE(got);
+    CHECK(got.error().kind == RpcError::Kind::cancelled);
     run(io, s.transport->close());
 }
 

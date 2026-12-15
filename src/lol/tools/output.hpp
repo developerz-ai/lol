@@ -5,9 +5,10 @@
 // file. Sanitizing happens before any cut: ANSI escapes stripped, `\r` redraws collapsed to their
 // final segment, stray control bytes dropped, binary output detected by git's NUL-in-8-KiB rule.
 
+#include "lol/tools/fs.hpp"
+
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -55,7 +56,7 @@ public:
 
     [[nodiscard]] std::uint64_t lines() const { return line_count_; }
 
-    [[nodiscard]] bool spilled() const { return spill_ != nullptr; }
+    [[nodiscard]] bool spilled() const { return static_cast<bool>(spill_); }
 
     [[nodiscard]] const std::filesystem::path& spill_path() const { return spill_path_; }
 
@@ -63,10 +64,6 @@ public:
     [[nodiscard]] const std::string& spill_error() const { return spill_error_; }
 
 private:
-    struct FileCloser {
-        void operator()(std::FILE* f) const noexcept;
-    };
-
     void sanitize(std::string_view raw);
     void end_line();
     void push_line(std::string line);
@@ -82,7 +79,8 @@ private:
     std::vector<std::string> head_;
     std::deque<std::string> tail_;
     std::deque<std::uint64_t> recent_; // hashes of recent lines (novelty)
-    std::unique_ptr<std::FILE, FileCloser> spill_;
+    UniqueFd spill_;
+    std::string spill_buf_; // written out by flush_spill() at the end of feed() and finish()
     std::string spill_error_;
     std::size_t head_size_ = 0;
     std::size_t tail_size_ = 0;

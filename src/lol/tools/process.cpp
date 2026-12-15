@@ -295,7 +295,7 @@ bool Child::group_gone() noexcept {
 asio::awaitable<int> Child::wait() {
     if (exit_code_) {
         (void)group_gone();
-        co_return exit_code_.value(); // try_reap() set it
+        co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
     }
     const int pidfd = open_pidfd(pid_);
     if (pidfd >= 0) {
@@ -312,13 +312,13 @@ asio::awaitable<int> Child::wait() {
             co_await t.async_wait(asio::use_awaitable);
         }
         (void)group_gone();
-        co_return exit_code_.value(); // try_reap() set it
+        co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
     }
     while (!try_reap()) {
         std::this_thread::yield();
     }
     (void)group_gone();
-    co_return exit_code_.value(); // try_reap() set it
+    co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
 }
 
 std::optional<std::filesystem::path> Child::reported_cwd() {

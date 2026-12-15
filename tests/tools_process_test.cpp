@@ -209,9 +209,7 @@ TEST_CASE("reported_cwd reads fd 3", "[tools][process]") {
     REQUIRE(c);
     (void)lol::test::run(io, read_all((*c)->out()));
     CHECK(lol::test::run(io, (*c)->wait()) == 0);
-    const auto cwd = (*c)->reported_cwd();
-    REQUIRE(cwd);
-    CHECK(cwd.value() == dir.path());
+    CHECK(lol::test::must((*c)->reported_cwd()) == dir.path());
 }
 
 TEST_CASE("run_command collects stdout and stderr separately", "[tools][process]") {

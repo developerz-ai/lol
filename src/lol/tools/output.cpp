@@ -2,6 +2,9 @@
 
 #include "lol/tools/state.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -16,6 +19,7 @@ namespace {
 constexpr std::size_t kSniffBytes = 8UZ * 1024;      // git's buffer_is_binary window
 constexpr std::size_t kMaxLineInRam = 4UZ * 1024;    // longer lines are cut in RAM, whole on disk
 constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // a newline-free stream is broken here
+constexpr std::size_t kSpillBuffer = 64UZ * 1024;    // pending log bytes before a write(2)
 
 std::string cut_line(std::string line) {
     if (line.size() > kMaxLineInRam) {
@@ -26,12 +30,6 @@ std::string cut_line(std::string line) {
 }
 
 } // namespace
-
-void OutputCapture::FileCloser::operator()(std::FILE* f) const noexcept {
-    if (f != nullptr) {
-        (void)std::fclose(f); // write errors were already checked per write
-    }
-}
 
 OutputCapture::OutputCapture(std::filesystem::path spill_path)
     : OutputCapture(std::move(spill_path), Limits{}) {
@@ -199,8 +197,8 @@ void OutputCapture::overflow_to_disk() {
         spill_error_ = std::format("{}: {}", spill_path_.parent_path().string(), ec.message());
         return;
     }
-    // "e" = O_CLOEXEC: children never inherit the log fd.
-    spill_.reset(std::fopen(spill_path_.c_str(), "ae"));
+    // O_CLOEXEC: children never inherit the log fd.
+    spill_ = UniqueFd(::open(spill_path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644));
     if (!spill_) {
         spill_error_ =
             std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
@@ -217,21 +215,30 @@ void OutputCapture::overflow_to_disk() {
 }
 
 void OutputCapture::flush_spill() {
-    if (spill_ && std::fflush(spill_.get()) != 0) {
-        spill_error_ =
-            std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
-        spill_.reset();
+    std::string_view rest = spill_buf_;
+    while (spill_ && !rest.empty()) {
+        const auto n = ::write(spill_.get(), rest.data(), rest.size());
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            spill_error_ =
+                std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
+            spill_.reset();
+            break;
+        }
+        rest.remove_prefix(static_cast<std::size_t>(n));
     }
+    spill_buf_.clear();
 }
 
 void OutputCapture::write_spill(std::string_view text) {
-    if (!spill_ || text.empty()) {
+    if (!spill_) {
         return;
     }
-    if (std::fwrite(text.data(), 1, text.size(), spill_.get()) != text.size()) {
-        spill_error_ =
-            std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
-        spill_.reset();
+    spill_buf_ += text;
+    if (spill_buf_.size() >= kSpillBuffer) {
+        flush_spill();
     }
 }
 

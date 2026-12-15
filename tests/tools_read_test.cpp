@@ -10,18 +10,10 @@
 #include <string>
 #include <utility>
 
+using lol::test::must;
 using lol::test::ToolHarness;
 
 namespace {
-
-// Unwraps an optional the test expects to hold a value; a nullopt fails the test case.
-template <class T>
-T must(std::optional<T> value) {
-    if (!value) {
-        throw std::runtime_error("expected a value, got nullopt");
-    }
-    return std::move(*value);
-}
 
 bool has(const std::string& s, std::string_view part) {
     return s.find(part) != std::string::npos;

@@ -154,7 +154,7 @@ TEST_CASE("the executor bounds a huge result and appends reminders", "[tools][ex
                        .schema = schema(R"({"type":"object","properties":{}})"),
                        .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
                            std::string s;
-                           for (int i = 0; i < 20'000; ++i) {
+                           while (s.size() < 220'000UZ) { // 20,000 lines
                                s += "0123456789\n";
                            }
                            co_return ok(std::move(s));
