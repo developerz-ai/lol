@@ -1,0 +1,326 @@
+#include "lol/tools/tasks.hpp"
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/dispatch.hpp>
+#include <boost/asio/error.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/system/system_error.hpp>
+
+#include <algorithm>
+#include <array>
+#include <csignal>
+#include <format>
+#include <utility>
+
+namespace lol::tools {
+
+namespace asio = boost::asio;
+using std::chrono::duration_cast;
+using std::chrono::milliseconds;
+using std::chrono::steady_clock;
+
+namespace {
+
+constexpr std::size_t kReadChunk = 64 * 1024;
+constexpr std::size_t kKeepSettled = 64;
+constexpr std::size_t kReminderLines = 20;
+constexpr std::size_t kReminderBytes = 3000;
+
+milliseconds watch_period(milliseconds silence) {
+    return std::clamp(silence / 4, milliseconds(10), milliseconds(1000));
+}
+
+} // namespace
+
+Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
+    : strand_(std::move(strand))
+    , child_(std::move(child))
+    , pgid_(child_->pid())
+    , spec_(std::move(spec))
+    , output_(spec_.log,
+              OutputCapture::Limits{.head_bytes = 8 * 1024,
+                                    .tail_bytes = 50 * 1024,
+                                    .tail_lines = 2000,
+                                    .novelty_window = 256,
+                                    .always_spill = spec_.log_always})
+    , started_(steady_clock::now())
+    , last_output_(started_)
+    , drain_signal_(strand_)
+    , watch_timer_(strand_) {
+    child_->set_grace(spec_.grace);
+}
+
+Job::~Job() = default; // child_'s destructor runs the ladder if the job never settled
+
+std::expected<std::shared_ptr<Job>, std::string> Job::start(const asio::any_io_executor& executor,
+                                                            JobSpec spec) {
+    auto child = Child::spawn(executor, spec.spawn);
+    if (!child) {
+        return std::unexpected(child.error());
+    }
+    std::shared_ptr<Job> job(
+        new Job(asio::make_strand(executor), std::move(*child), std::move(spec)));
+    asio::co_spawn(job->strand_, job->supervise(), asio::detached);
+    return job;
+}
+
+asio::awaitable<void> Job::read_loop() {
+    auto self = shared_from_this();
+    std::array<char, kReadChunk> buf{};
+    for (;;) {
+        auto [ec, n] = co_await child_->out().async_read_some(asio::buffer(buf),
+                                                              asio::as_tuple(asio::use_awaitable));
+        if (n > 0 && output_.feed(std::string_view(buf.data(), n))) {
+            last_output_ = steady_clock::now();
+        }
+        if (ec) {
+            break; // EOF, or the pipe closed by supervise after the drain window
+        }
+    }
+    reading_ = false;
+    drain_signal_.cancel();
+}
+
+asio::awaitable<void> Job::watch_silence() {
+    auto self = shared_from_this();
+    const auto period = watch_period(spec_.silence);
+    while (!settled_ && !killing_) {
+        watch_timer_.expires_after(period);
+        co_await watch_timer_.async_wait(asio::as_tuple(asio::use_awaitable));
+        if (settled_ || killing_) {
+            break;
+        }
+        if (steady_clock::now() - last_output_ >= spec_.silence) {
+            co_await do_kill(std::format("silence {} s without new output",
+                                         std::chrono::duration<double>(spec_.silence).count()));
+        }
+    }
+}
+
+asio::awaitable<void> Job::supervise() {
+    auto self = shared_from_this();
+    asio::co_spawn(strand_, read_loop(), asio::detached);
+    asio::co_spawn(strand_, watch_silence(), asio::detached);
+    (void)co_await child_->wait();
+    // The leader is gone; anything still in its group is a leftover (`cmd &`). It dies with it:
+    // a run leaves nothing behind. Servers belong in background:true.
+    if (!group_members(pgid_).empty()) {
+        const auto outcome = co_await child_->kill_tree(spec_.grace);
+        if (outcome == KillOutcome::survived) {
+            result_.output_note = "[processes of this command's group survived SIGKILL]";
+        } else if (result_.kill_reason.empty()) {
+            result_.output_note =
+                "[lol stopped processes this command left running in its group; use "
+                "background:true for servers]";
+        }
+    }
+    if (reading_) {
+        drain_signal_.expires_after(spec_.pipe_drain);
+        co_await drain_signal_.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+    if (reading_) {
+        boost::system::error_code ignored; // closing to stop the reader; the note says why
+        child_->out().close(ignored);
+        result_.output_note +=
+            "[output cut: a process outside the command's group still holds stdout]";
+        while (reading_) {
+            asio::steady_timer t(strand_, milliseconds(1));
+            co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
+        }
+    }
+    settle();
+}
+
+asio::awaitable<void> Job::do_kill(std::string reason) {
+    if (killing_ || settled_) {
+        co_return;
+    }
+    killing_ = true;
+    result_.kill_reason = std::move(reason);
+    (void)co_await child_->kill_tree(spec_.grace);
+}
+
+void Job::kill(std::string reason) {
+    asio::co_spawn(
+        strand_,
+        [self = shared_from_this(), reason = std::move(reason)]() mutable -> asio::awaitable<void> {
+            co_await self->do_kill(std::move(reason));
+        },
+        asio::detached);
+}
+
+void Job::kill_sync(std::string reason) noexcept {
+    if (settled_ || child_->reaped()) {
+        return;
+    }
+    if (result_.kill_reason.empty()) {
+        result_.kill_reason = std::move(reason);
+    }
+    killing_ = true;
+    (void)child_->kill_tree_sync(spec_.grace);
+}
+
+void Job::settle() {
+    result_.exit_code = child_->exit_code().value_or(128);
+    result_.term_signal = child_->term_signal();
+    result_.killed_by_lol = child_->killed_by_us() && !result_.kill_reason.empty();
+    result_.elapsed = duration_cast<milliseconds>(steady_clock::now() - started_);
+    result_.cwd = child_->reported_cwd();
+    output_.finish();
+    spec_.heavy.reset(); // the slot is free the moment the command is done
+    settled_ = true;
+    watch_timer_.cancel();
+    for (auto* w : waiters_) {
+        w->cancel();
+    }
+    for (auto& fn : std::exchange(on_settled_, {})) {
+        fn(*this);
+    }
+}
+
+void Job::on_settled(std::function<void(const Job&)> fn) {
+    asio::dispatch(strand_, [self = shared_from_this(), fn = std::move(fn)]() mutable {
+        if (self->settled_) {
+            fn(*self);
+        } else {
+            self->on_settled_.push_back(std::move(fn));
+        }
+    });
+}
+
+asio::awaitable<bool> Job::wait_for(milliseconds limit) {
+    auto self = shared_from_this();
+    co_return co_await asio::co_spawn(
+        strand_,
+        [self, limit]() -> asio::awaitable<bool> {
+            const auto deadline = steady_clock::now() + limit;
+            while (!self->settled_) {
+                const auto now = steady_clock::now();
+                if (now >= deadline) {
+                    co_return false;
+                }
+                asio::steady_timer t(self->strand_, deadline - now);
+                self->waiters_.push_back(&t); // settle() cancels it
+                (void)co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
+                std::erase(self->waiters_, &t);
+                const auto cs = co_await asio::this_coro::cancellation_state;
+                if (cs.cancelled() != asio::cancellation_type::none) {
+                    throw boost::system::system_error(asio::error::operation_aborted);
+                }
+            }
+            co_return true;
+        },
+        asio::use_awaitable);
+}
+
+std::string render_job(const Job& job) {
+    const auto& r = job.result();
+    std::string out = std::format("exit={} ({} ms)", r.exit_code, r.elapsed.count());
+    const auto text = job.output().render();
+    if (!text.empty()) {
+        out += '\n';
+        out += text;
+    }
+    if (!r.output_note.empty()) {
+        out += '\n';
+        out += r.output_note;
+    }
+    if (r.killed_by_lol) {
+        out += std::format("\n[killed by lol: {}]", r.kill_reason);
+    } else if (r.term_signal == SIGKILL) {
+        out += "\n(killed by SIGKILL; not by lol: likely the OOM killer)";
+    } else if (r.term_signal != 0) {
+        out += std::format("\n(killed by signal {})", r.term_signal);
+    }
+    return out;
+}
+
+TaskTable::~TaskTable() {
+    kill_all();
+}
+
+std::string TaskTable::next_id() {
+    const std::scoped_lock lock(mutex_);
+    return std::format("bg_{}", ++seq_);
+}
+
+std::expected<void, std::string> TaskTable::adopt(std::string id,
+                                                  std::shared_ptr<Job> job,
+                                                  std::string description,
+                                                  std::shared_ptr<Reminders> notify) {
+    {
+        const std::scoped_lock lock(mutex_);
+        std::size_t live = 0;
+        for (const auto& [k, e] : tasks_) {
+            if (!e.job->settled()) {
+                ++live;
+            }
+        }
+        if (live >= max_running_) {
+            return std::unexpected(std::format(
+                "{} background tasks are running (the cap); stop one first (kill -TERM -<pgid>)",
+                live));
+        }
+        while (tasks_.size() >= kKeepSettled) {
+            const auto it = std::ranges::find_if(
+                tasks_, [](const auto& kv) { return kv.second.job->settled(); });
+            if (it == tasks_.end()) {
+                break;
+            }
+            tasks_.erase(it);
+        }
+        tasks_.emplace(id, Entry{.job = job, .description = description});
+    }
+    job->on_settled([id, description, notify](const Job& j) {
+        const auto& r = j.result();
+        std::string text = std::format("task {}{} exited={} ({} ms)",
+                                       id,
+                                       description.empty() ? "" : " (" + description + ")",
+                                       r.exit_code,
+                                       r.elapsed.count());
+        if (r.killed_by_lol) {
+            text += std::format(" [killed by lol: {}]", r.kill_reason);
+        }
+        if (const auto tail = j.output().tail_text(kReminderLines, kReminderBytes); !tail.empty()) {
+            text += "\n" + tail;
+        }
+        text += std::format("\nfull output: {}", j.log_path().string());
+        notify->push(std::move(text));
+    });
+    return {};
+}
+
+std::vector<TaskInfo> TaskTable::list() const {
+    const std::scoped_lock lock(mutex_);
+    std::vector<TaskInfo> out;
+    for (const auto& [id, e] : tasks_) {
+        out.push_back(TaskInfo{.id = id,
+                               .description = e.description,
+                               .pgid = e.job->pgid(),
+                               .running = !e.job->settled(),
+                               .log = e.job->log_path()});
+    }
+    return out;
+}
+
+std::size_t TaskTable::running() const {
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(
+        std::ranges::count_if(tasks_, [](const auto& kv) { return !kv.second.job->settled(); }));
+}
+
+void TaskTable::kill_all() noexcept {
+    std::map<std::string, Entry> tasks;
+    {
+        const std::scoped_lock lock(mutex_);
+        tasks.swap(tasks_);
+    }
+    for (auto& [id, e] : tasks) {
+        e.job->kill_sync("session exit");
+    }
+}
+
+} // namespace lol::tools

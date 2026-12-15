@@ -1,0 +1,80 @@
+#include "lol/tools/builtin.hpp"
+
+#include "support/tools_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <string>
+
+using lol::test::put;
+using lol::test::ToolHarness;
+using namespace lol::tools;
+
+namespace {
+
+void touch(const std::filesystem::path& p, int minutes_ago) {
+    std::filesystem::last_write_time(
+        p, std::filesystem::file_time_type::clock::now() - std::chrono::minutes(minutes_ago));
+}
+
+} // namespace
+
+TEST_CASE("glob: a path that is not a directory is an error", "[tools][glob]") {
+    ToolHarness h;
+    (void)put(h.dir, "file.txt", "x");
+    auto r = h.call(glob_tool(), {{"pattern", "*"}, {"path", "file.txt"}});
+    CHECK(r.is_error);
+    r = h.call(glob_tool(), {{"pattern", "*"}, {"path", "missing"}});
+    CHECK(r.is_error);
+}
+
+TEST_CASE("glob: no match says so", "[tools][glob]") {
+    ToolHarness h;
+    const auto r = h.call(glob_tool(), {{"pattern", "**/*.nothing"}});
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content == "no files match **/*.nothing");
+}
+
+TEST_CASE("glob: newest first, cwd-relative, gitignore and prunes honoured", "[tools][glob]") {
+    ToolHarness h;
+    touch(put(h.dir, "src/old.ts", "x"), 30);
+    touch(put(h.dir, "src/api/new.ts", "x"), 1);
+    touch(put(h.dir, "src/api/mid.tsx", "x"), 10);
+    (void)put(h.dir, "src/api/skip.js", "x");
+    (void)put(h.dir, "node_modules/dep/index.ts", "x");
+    (void)put(h.dir, ".gitignore", "gen/\n");
+    (void)put(h.dir, "gen/out.ts", "x");
+    (void)put(h.dir, ".git/hooks/x.ts", "x");
+    (void)put(h.dir, "tmp/lol/out/x.ts", "x");
+
+    auto r = h.call(glob_tool(), {{"pattern", "**/*.{ts,tsx}"}});
+    CHECK(r.content == "src/api/new.ts\nsrc/api/mid.tsx\nsrc/old.ts");
+
+    // `*` stays in one directory; the walk starts at the literal prefix
+    r = h.call(glob_tool(), {{"pattern", "src/api/*.ts"}});
+    CHECK(r.content == "src/api/new.ts");
+    r = h.call(glob_tool(), {{"pattern", "*.ts"}, {"path", "src"}});
+    CHECK(r.content == "src/old.ts");
+
+    // an explicit prefix inside a pruned dir is honoured
+    r = h.call(glob_tool(), {{"pattern", "node_modules/dep/*.ts"}});
+    CHECK(r.content == "node_modules/dep/index.ts");
+}
+
+TEST_CASE("glob: caps at 500 and says how many more", "[tools][glob]") {
+    ToolHarness h;
+    for (int i = 0; i < 503; ++i) {
+        (void)put(h.dir, "many/f" + std::to_string(i) + ".txt", "");
+    }
+    const auto r = h.call(glob_tool(), {{"pattern", "many/*.txt"}});
+    CHECK(r.content.ends_with("\n3 more; narrow the pattern"));
+}
+
+TEST_CASE("glob: a directory symlink loop is not followed", "[tools][glob]") {
+    ToolHarness h;
+    (void)put(h.dir, "a/x.txt", "x");
+    std::filesystem::create_directory_symlink(h.dir.path(), h.dir / "a/loop");
+    const auto r = h.call(glob_tool(), {{"pattern", "**/*.txt"}});
+    CHECK(r.content == "a/x.txt");
+}

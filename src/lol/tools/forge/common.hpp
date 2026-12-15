@@ -1,0 +1,48 @@
+#pragma once
+
+// Helpers the forge tools share: the one-call PR status fetch and argument access.
+
+#include "lol/tools/forge/gh.hpp"
+#include "lol/tools/forge/verdict.hpp"
+#include "lol/tools/result.hpp"
+#include "lol/tools/tool.hpp"
+
+#include <boost/asio/awaitable.hpp>
+
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace lol::tools::forge {
+
+struct Status {
+    PrFacts facts;
+    Decision decision;
+};
+
+// ONE `gh api graphql` call: the PR (by number, or the current branch's latest), its head commit's
+// check rollup with step counts and annotations, mergeability, review decision, thread states.
+[[nodiscard]] boost::asio::awaitable<std::expected<Status, std::string>>
+fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem::path& cwd);
+
+// The status GraphQL document (exposed for the fixture test).
+[[nodiscard]] std::string status_query(bool by_branch);
+
+// infra verdict: `gh run rerun <run> --failed` once per head sha; the note says what happened.
+[[nodiscard]] boost::asio::awaitable<std::string>
+rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
+
+// Records the green head for pr_merge (or forgets a stale one) and renders the block.
+[[nodiscard]] boost::asio::awaitable<std::string>
+settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
+
+[[nodiscard]] std::optional<std::int64_t> opt_int(const Args& args, std::string_view key);
+[[nodiscard]] bool opt_bool(const Args& args, std::string_view key, bool fallback = false);
+[[nodiscard]] std::string opt_str(const Args& args, std::string_view key);
+
+[[nodiscard]] ToolResult no_gh();
+
+} // namespace lol::tools::forge

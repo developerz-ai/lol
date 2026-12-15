@@ -1,0 +1,146 @@
+#include "lol/tools/edit_match.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+
+using namespace lol::tools::edit;
+
+namespace {
+
+std::string slice(std::string_view text, Span s) {
+    return std::string(text.substr(s.begin, s.end - s.begin));
+}
+
+} // namespace
+
+TEST_CASE("find: nothing on any rung is nullopt", "[tools][edit_match]") {
+    CHECK_FALSE(find("alpha\nbeta\n", "gamma").has_value());
+    CHECK_FALSE(find("alpha\n", "").has_value());
+}
+
+TEST_CASE("find: a blank-only old never matches loosely", "[tools][edit_match]") {
+    CHECK_FALSE(find("a\n\n\nb\n", "   \n \n").has_value());
+}
+
+TEST_CASE("find: exact, every non-overlapping occurrence", "[tools][edit_match]") {
+    const std::string text = "x = 1\ny = 1\nx = 1\n";
+    const auto m = find(text, "x = 1");
+    REQUIRE(m);
+    CHECK(m->rung == Rung::exact);
+    REQUIRE(m->spans.size() == 2);
+    CHECK(m->spans[0].begin == 0);
+    CHECK(slice(text, m->spans[1]) == "x = 1");
+    CHECK(find("aaaa", "aa")->spans.size() == 2);
+}
+
+TEST_CASE("find: typographic fold maps back to the literal bytes", "[tools][edit_match]") {
+    const std::string text = "say(\xE2\x80\x9Chi\xE2\x80\x9D) \xE2\x80\x94 ok\n";
+    const auto m = find(text, "say(\"hi\") - ok");
+    REQUIRE(m);
+    CHECK(m->rung == Rung::typographic);
+    REQUIRE(m->spans.size() == 1);
+    CHECK(slice(text, m->spans[0]) == "say(\xE2\x80\x9Chi\xE2\x80\x9D) \xE2\x80\x94 ok");
+    // and the other direction: the model sent curly quotes, the file has straight ones
+    CHECK(find("it's\n", "it\xE2\x80\x99s")->rung == Rung::typographic);
+}
+
+TEST_CASE("find: trailing whitespace ignored on whole lines", "[tools][edit_match]") {
+    const std::string text = "int a = 1;   \nint b = 2;\t\nend\n";
+    const auto m = find(text, "int a = 1;\nint b = 2;\n");
+    REQUIRE(m);
+    CHECK(m->rung == Rung::trailing_ws);
+    CHECK(slice(text, m->spans[0]) == "int a = 1;   \nint b = 2;\t\n");
+}
+
+TEST_CASE("find: indentation and inner whitespace ignored", "[tools][edit_match]") {
+    const std::string text = "if (x) {\n        return   y;\n}\n";
+    const auto m = find(text, "if (x) {\n  return y;\n}");
+    REQUIRE(m);
+    CHECK(m->rung == Rung::whitespace);
+    CHECK(slice(text, m->spans[0]) == "if (x) {\n        return   y;\n}");
+}
+
+TEST_CASE("find: exact wins over looser rungs", "[tools][edit_match]") {
+    CHECK(find("a  b\na b\n", "a b")->rung == Rung::exact);
+}
+
+TEST_CASE("xml_unescape", "[tools][edit_match]") {
+    CHECK_FALSE(xml_unescape("plain").has_value());
+    CHECK(xml_unescape("a &lt; b &amp;&amp; c&#10;d") == "a < b && c\nd");
+    CHECK(xml_unescape("&quot;x&quot; &#39;y&apos;") == "\"x\" 'y'");
+}
+
+TEST_CASE("miss_hint: already applied", "[tools][edit_match]") {
+    const auto hint = miss_hint("one\nTWO\nthree\n", "two", "TWO");
+    CHECK(hint.find("already applied") != std::string::npos);
+    CHECK(hint.find("line 2") != std::string::npos);
+}
+
+TEST_CASE("miss_hint: nearest numbered lines by line vote", "[tools][edit_match]") {
+    std::string text;
+    for (int i = 1; i <= 40; ++i) {
+        text += "line " + std::to_string(i) + "\n";
+    }
+    // two lines of old occur at 20 and 21; the third is wrong
+    const auto hint = miss_hint(text, "line 20\nline 21\nline 21b", "x");
+    CHECK(hint.find("closest region") != std::string::npos);
+    CHECK(hint.find("20: line 20") != std::string::npos);
+    CHECK(hint.find("21: line 21") != std::string::npos);
+    CHECK(hint.find("1: line 1\n") == std::string::npos);
+}
+
+TEST_CASE("miss_hint: nothing in common says to re-read", "[tools][edit_match]") {
+    CHECK(miss_hint("a\nb\n", "zzz", "y").find("read the file again") != std::string::npos);
+}
+
+TEST_CASE("Normalized: CRLF, BOM, raw offsets", "[tools][edit_match]") {
+    const std::string raw = "\xEF\xBB\xBF"
+                            "a\r\nb\r\nc";
+    const Normalized n(raw);
+    CHECK(n.text() == "a\nb\nc");
+    CHECK(n.conventions().bom);
+    CHECK(n.conventions().crlf);
+    CHECK(n.raw_offset(0) == 3);
+    CHECK(n.raw_offset(1) == 4);  // before the CR of line 1
+    CHECK(n.raw_offset(2) == 6);  // 'b'
+    CHECK(n.raw_offset(5) == 10); // end
+    CHECK_FALSE(Normalized("a\nb\r\nc\n").conventions().crlf);
+}
+
+TEST_CASE("with_endings", "[tools][edit_match]") {
+    CHECK(with_endings("a\nb\n", true) == "a\r\nb\r\n");
+    CHECK(with_endings("a\r\nb", true) == "a\r\nb");
+    CHECK(with_endings("a\r\nb", false) == "a\nb");
+}
+
+TEST_CASE("count_lines and line_of", "[tools][edit_match]") {
+    CHECK(count_lines("") == 0);
+    CHECK(count_lines("a") == 1);
+    CHECK(count_lines("a\n") == 1);
+    CHECK(count_lines("a\nb") == 2);
+    CHECK(line_of("a\nb\nc", 4) == 3);
+}
+
+TEST_CASE("refuse_path: .git and lockfiles", "[tools][edit_match]") {
+    CHECK(refuse_path("/r/.git/hooks/pre-commit").has_value());
+    CHECK(refuse_path("/r/package-lock.json")->find("npm install") != std::string::npos);
+    CHECK(refuse_path("/r/go.sum")->find("go mod tidy") != std::string::npos);
+    CHECK_FALSE(refuse_path("/r/src/git.cpp").has_value());
+    CHECK_FALSE(refuse_path("/r/.gitignore").has_value());
+}
+
+TEST_CASE("omission_placeholder", "[tools][edit_match]") {
+    CHECK(omission_placeholder("int a;\n// ... rest of code\n") == 2);
+    CHECK(omission_placeholder("# ... existing code ...\n") == 1);
+    CHECK(omission_placeholder("/* unchanged */\n") == 1);
+    CHECK(omission_placeholder("<!-- ... remaining code … -->\n") == 1);
+    CHECK(omission_placeholder("// rest of the file parses headers\nx = ...\n") == 0);
+    CHECK(omission_placeholder("def f():\n    ...\n") == 0);
+}
+
+TEST_CASE("pasted_read_prefix", "[tools][edit_match]") {
+    CHECK(pasted_read_prefix("a\n1: x\n2: y\n3: \nb\n") == 2);
+    CHECK(pasted_read_prefix("1: x\n2: y\nz\n") == 0);
+    CHECK(pasted_read_prefix("key: value\nother: v\nthird: v\n") == 0);
+}

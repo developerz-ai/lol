@@ -1,0 +1,249 @@
+#include "lol/tools/mcp/http.hpp"
+
+#include "lol/tools/web/http.hpp"
+
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <format>
+#include <utility>
+
+namespace lol::tools::mcp {
+
+namespace json = boost::json;
+using std::chrono::duration_cast;
+using std::chrono::milliseconds;
+
+namespace {
+
+constexpr std::string_view kProtocolVersion = "2025-06-18";
+constexpr std::size_t kExcerpt = 300;
+
+bool iequals(std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) ==
+               std::tolower(static_cast<unsigned char>(y));
+    });
+}
+
+// Local lookup so this file depends on the web seam's interface only, not its implementation.
+std::string header_of(const web::HttpResponse& r, std::string_view name) {
+    for (const auto& [k, v] : r.headers) {
+        if (iequals(k, name)) {
+            return v;
+        }
+    }
+    return {};
+}
+
+class HttpTransport final : public Transport {
+public:
+    HttpTransport(web::Http& http, ServerConfig config) : http_(http), config_(std::move(config)) {}
+
+    boost::asio::awaitable<std::expected<json::value, RpcError>>
+    request(std::string method, json::value params, Clock::time_point deadline) override {
+        const auto id = next_id_++;
+        const auto left = duration_cast<milliseconds>(deadline - Clock::now());
+        if (left.count() <= 0) {
+            co_return std::unexpected(RpcError{.kind = RpcError::Kind::timeout, .message = method});
+        }
+        auto resp =
+            co_await post(json::serialize(make_request(id, method, std::move(params))), left);
+        if (!resp) {
+            co_return std::unexpected(resp.error());
+        }
+        if (const auto sid = header_of(*resp, "mcp-session-id"); !sid.empty()) {
+            session_ = sid;
+        }
+        // Responses may come as a JSON object, a batch array, or SSE events; notifications ride
+        // along.
+        std::vector<json::value> messages;
+        if (iequals(header_of(*resp, "content-type").substr(0, 17), "text/event-stream")) {
+            for (const auto& data : sse_data(resp->body)) {
+                boost::system::error_code ec;
+                auto v = json::parse(data, ec);
+                if (!ec) {
+                    messages.push_back(std::move(v));
+                }
+            }
+        } else {
+            boost::system::error_code ec;
+            auto v = json::parse(resp->body, ec);
+            if (ec) {
+                co_return std::unexpected(RpcError{
+                    .kind = RpcError::Kind::transport,
+                    .message = std::format("{}: not JSON: {}", config_.url, excerpt(resp->body))});
+            }
+            if (v.is_array()) {
+                for (auto& m : v.get_array()) {
+                    messages.push_back(std::move(m));
+                }
+            } else {
+                messages.push_back(std::move(v));
+            }
+        }
+        std::optional<std::expected<json::value, RpcError>> answer;
+        for (const auto& m : messages) {
+            auto in = classify(m);
+            if (!in) {
+                continue;
+            }
+            if (in->kind == Incoming::Kind::notification && on_notification_) {
+                on_notification_(in->method, in->params);
+            } else if (in->kind == Incoming::Kind::response && id_of(in->id) == id) {
+                if (in->error) {
+                    answer = std::unexpected(*in->error);
+                } else {
+                    answer = std::move(in->result);
+                }
+            }
+        }
+        if (!answer) {
+            co_return std::unexpected(RpcError{
+                .kind = RpcError::Kind::transport,
+                .message = std::format(
+                    "{}: no response for {} in {}", config_.url, method, excerpt(resp->body))});
+        }
+        co_return std::move(*answer);
+    }
+
+    boost::asio::awaitable<std::expected<void, RpcError>> notify(std::string method,
+                                                                 json::value params) override {
+        auto resp = co_await post(json::serialize(make_notification(method, std::move(params))),
+                                  milliseconds(30'000));
+        if (!resp) {
+            co_return std::unexpected(resp.error());
+        }
+        co_return std::expected<void, RpcError>{};
+    }
+
+    void on_notification(NotificationFn fn) override { on_notification_ = std::move(fn); }
+
+    boost::asio::awaitable<void> close() override {
+        if (closed_ || session_.empty()) {
+            closed_ = true;
+            co_return;
+        }
+        closed_ = true;
+        web::HttpRequest req;
+        req.method = "DELETE";
+        req.url = config_.url;
+        req.headers = base_headers();
+        req.idle_timeout = milliseconds(5'000);
+        // Best effort: the server expires the session itself if this does not arrive.
+        (void)co_await http_.request(std::move(req));
+        session_.clear();
+    }
+
+    void kill_now() noexcept override { closed_ = true; }
+
+    bool alive() const override { return !closed_ && last_error_.empty(); }
+
+    std::string diagnostics() const override {
+        return last_error_.empty() ? std::string("connection closed") : last_error_;
+    }
+
+    void reset_session() override {
+        session_.clear();
+        last_error_.clear();
+    }
+
+private:
+    static std::string excerpt(std::string_view body) {
+        return std::string(body.substr(0, kExcerpt));
+    }
+
+    web::Headers base_headers() const {
+        web::Headers h{{"Content-Type", "application/json"},
+                       {"Accept", "application/json, text/event-stream"},
+                       {"MCP-Protocol-Version", std::string(kProtocolVersion)}};
+        if (!session_.empty()) {
+            h.emplace_back("Mcp-Session-Id", session_);
+        }
+        h.insert(h.end(), config_.headers.begin(), config_.headers.end());
+        return h;
+    }
+
+    boost::asio::awaitable<std::expected<web::HttpResponse, RpcError>> post(std::string body,
+                                                                            milliseconds timeout) {
+        web::HttpRequest req{.method = "POST",
+                             .url = config_.url,
+                             .headers = base_headers(),
+                             .body = std::move(body)};
+        req.idle_timeout = timeout;
+        const bool had_session = !session_.empty();
+        auto resp = co_await http_.request(std::move(req));
+        if (!resp) {
+            last_error_ = std::format("{}: {}", config_.url, resp.error());
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
+        }
+        if (resp->status == 404 && had_session) {
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::session_expired, .message = config_.url});
+        }
+        if (resp->status >= 400) {
+            last_error_ =
+                std::format("{}: HTTP {}: {}", config_.url, resp->status, excerpt(resp->body));
+            co_return std::unexpected(
+                RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
+        }
+        co_return std::move(*resp);
+    }
+
+    web::Http& http_;
+    ServerConfig config_;
+    std::string session_;
+    std::int64_t next_id_ = 1;
+    bool closed_ = false;
+    std::string last_error_;
+    NotificationFn on_notification_;
+};
+
+} // namespace
+
+std::vector<std::string> sse_data(std::string_view body) {
+    std::vector<std::string> out;
+    std::string data;
+    bool has_data = false;
+    auto flush = [&] {
+        if (has_data) {
+            out.push_back(std::move(data));
+        }
+        data.clear();
+        has_data = false;
+    };
+    while (!body.empty()) {
+        const auto nl = body.find('\n');
+        auto line = body.substr(0, nl);
+        body = nl == std::string_view::npos ? std::string_view{} : body.substr(nl + 1);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (line.empty()) {
+            flush();
+            continue;
+        }
+        if (line.starts_with("data:")) {
+            auto v = line.substr(5);
+            if (!v.empty() && v.front() == ' ') {
+                v.remove_prefix(1);
+            }
+            if (has_data) {
+                data.push_back('\n');
+            }
+            data.append(v);
+            has_data = true;
+        }
+    }
+    flush();
+    return out;
+}
+
+std::shared_ptr<Transport> start_http(web::Http& http, const ServerConfig& config) {
+    return std::make_shared<HttpTransport>(http, config);
+}
+
+} // namespace lol::tools::mcp

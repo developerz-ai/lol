@@ -1,0 +1,4 @@
+{"type": "search", "query": {"original": "ring buffer"}, "web": {"type": "search", "results": [
+  {"title": "Circular buffer - Wikipedia", "url": "https://en.wikipedia.org/wiki/Circular_buffer", "description": "A <strong>circular buffer</strong> is a data structure.", "language": "en"},
+  {"title": "Ring buffers", "url": "https://example.com/ring", "description": "", "extra_snippets": ["Fixed memory, last N items."]}
+]}}

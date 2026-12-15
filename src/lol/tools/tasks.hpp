@@ -1,0 +1,161 @@
+#pragma once
+
+// A running command (Job) and the table of background tasks. A Job owns its Child, reads its
+// output into a bounded capture, kills it after silence_ms without new output, and settles once:
+// exit + output drained. The TaskTable owns background jobs and kills every one of them when it is
+// destroyed (session exit), so no dev server outlives lol.
+
+#include "lol/tools/heavy.hpp"
+#include "lol/tools/output.hpp"
+#include "lol/tools/process.hpp"
+#include "lol/tools/state.hpp"
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace lol::tools {
+
+struct JobSpec {
+    SpawnSpec spawn{};
+    std::filesystem::path log{}; // the full-output file (written on overflow, or always)
+    bool log_always = false;     // background: the model can read it while it runs
+    std::chrono::milliseconds silence{120'000};
+    std::chrono::milliseconds grace{2'000};
+    std::chrono::milliseconds pipe_drain{2'000};
+    std::unique_ptr<HeavyLease> heavy{}; // held until the job settles
+};
+
+struct JobResult {
+    int exit_code = 0;
+    int term_signal = 0;
+    bool killed_by_lol = false;
+    std::string kill_reason{}; // "silence 120s", "cancelled", "session exit"; empty when none
+    std::chrono::milliseconds elapsed{0};
+    std::optional<std::filesystem::path> cwd{};
+    std::string output_note{}; // e.g. a pipe still held by a process outside the group
+};
+
+class Job : public std::enable_shared_from_this<Job> {
+public:
+    using Strand = boost::asio::strand<boost::asio::any_io_executor>;
+
+    [[nodiscard]] static std::expected<std::shared_ptr<Job>, std::string>
+    start(const boost::asio::any_io_executor& executor, JobSpec spec);
+
+    Job(const Job&) = delete;
+    Job& operator=(const Job&) = delete;
+    Job(Job&&) = delete;
+    Job& operator=(Job&&) = delete;
+    ~Job();
+
+    // Resumes on the caller's executor. true = settled; false = still running after `limit`.
+    [[nodiscard]] boost::asio::awaitable<bool> wait_for(std::chrono::milliseconds limit);
+    // Asks the job to die (ladder on its strand); settles normally afterwards.
+    void kill(std::string reason);
+    // Blocking ladder, for owners that are going away (TaskTable destructor).
+    void kill_sync(std::string reason) noexcept;
+
+    // Callbacks run on the job's strand once it settles (registered before or after).
+    void on_settled(std::function<void(const Job&)> fn);
+
+    // Valid once settled; the capture is safe to read once settled.
+    [[nodiscard]] bool settled() const noexcept { return settled_; }
+
+    [[nodiscard]] const JobResult& result() const noexcept { return result_; }
+
+    [[nodiscard]] const OutputCapture& output() const noexcept { return output_; }
+
+    [[nodiscard]] pid_t pgid() const noexcept { return pgid_; }
+
+    [[nodiscard]] const std::filesystem::path& log_path() const noexcept {
+        return output_.spill_path();
+    }
+
+    [[nodiscard]] const Strand& strand() const noexcept { return strand_; }
+
+private:
+    Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec);
+    boost::asio::awaitable<void> read_loop();
+    boost::asio::awaitable<void> watch_silence();
+    boost::asio::awaitable<void> supervise();
+    boost::asio::awaitable<void> do_kill(std::string reason);
+    void settle();
+
+    Strand strand_;
+    std::unique_ptr<Child> child_;
+    pid_t pgid_;
+    JobSpec spec_;
+    OutputCapture output_;
+    std::chrono::steady_clock::time_point started_;
+    std::chrono::steady_clock::time_point last_output_;
+    bool reading_ = true;
+    bool killing_ = false;
+    std::atomic<bool> settled_ = false; // read by owners on other strands
+    JobResult result_;
+    boost::asio::steady_timer drain_signal_;          // cancelled when the reader hits EOF
+    boost::asio::steady_timer watch_timer_;           // the silence watchdog; cancelled on settle
+    std::vector<boost::asio::steady_timer*> waiters_; // wait_for() timers, cancelled on settle
+    std::vector<std::function<void(const Job&)>> on_settled_;
+};
+
+struct TaskInfo {
+    std::string id{};
+    std::string description{};
+    pid_t pgid = 0;
+    bool running = true;
+    std::filesystem::path log{};
+};
+
+class TaskTable {
+public:
+    explicit TaskTable(std::size_t max_running = 16) noexcept : max_running_(max_running) {}
+
+    TaskTable(const TaskTable&) = delete;
+    TaskTable& operator=(const TaskTable&) = delete;
+    TaskTable(TaskTable&&) = delete;
+    TaskTable& operator=(TaskTable&&) = delete;
+    // Kills every task still running (session exit).
+    ~TaskTable();
+
+    // Reserves the next id (bg_1, bg_2, …): ids never carry command text (it may hold a secret).
+    [[nodiscard]] std::string next_id();
+    // Takes ownership; on settle a reminder with the exit code and output tail goes to `notify`.
+    [[nodiscard]] std::expected<void, std::string> adopt(std::string id,
+                                                         std::shared_ptr<Job> job,
+                                                         std::string description,
+                                                         std::shared_ptr<Reminders> notify);
+    [[nodiscard]] std::vector<TaskInfo> list() const;
+    [[nodiscard]] std::size_t running() const;
+    void kill_all() noexcept;
+
+private:
+    struct Entry {
+        std::shared_ptr<Job> job;
+        std::string description;
+    };
+
+    mutable std::mutex mutex_;
+    std::map<std::string, Entry> tasks_;
+    std::size_t max_running_;
+    std::size_t seq_ = 0;
+};
+
+// "exit=<n> (<ms> ms)\n<output>" plus why lol killed it, or why the OS did.
+[[nodiscard]] std::string render_job(const Job& job);
+
+} // namespace lol::tools

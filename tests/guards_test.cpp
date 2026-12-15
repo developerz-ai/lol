@@ -1,0 +1,376 @@
+#include "lol/guards/guards.hpp"
+
+#include "support/tools_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <string>
+#include <variant>
+
+using namespace lol::guards;
+
+namespace {
+
+const Where kRepo{.repo_root = "/r", .cwd = "/r"};
+
+std::string message(const Verdict& v) {
+    const auto* r = std::get_if<Redirect>(&v);
+    return r == nullptr ? std::string() : r->message;
+}
+
+// A repo whose current branch is `branch` (for push checks that read .git/HEAD).
+struct Repo {
+    lol::test::TempDir dir;
+
+    explicit Repo(std::string_view branch) {
+        put(dir, ".git/HEAD", std::string("ref: refs/heads/") + std::string(branch) + "\n");
+    }
+
+    [[nodiscard]] Where where() const { return {.repo_root = dir.path(), .cwd = dir.path()}; }
+};
+
+} // namespace
+
+// ---- worktree placement ------------------------------------------------------------------------
+
+TEST_CASE("guards: a worktree outside .claude/worktrees is redirected", "[guards]") {
+    const auto cmd = GENERATE(std::string("git worktree add ../repo-x -b feat/x"),
+                              std::string("git worktree add /tmp/wt"),
+                              std::string("cd /r && git worktree add wt -b x"),
+                              std::string("git -C /r worktree add ../elsewhere"),
+                              std::string("git worktree add .claude/worktrees"),
+                              std::string("echo hi; git worktree add -b x ../sib main"),
+                              std::string("bash -c 'git worktree add ../x'"));
+    const auto v = inspect_command(cmd, kRepo);
+    INFO(cmd);
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).find("git worktree add .claude/worktrees/") != std::string::npos);
+}
+
+TEST_CASE("guards: the redirect names the branch given with -b", "[guards]") {
+    const auto v = inspect_command("git worktree add ../repo-x -b feat/x", kRepo);
+    CHECK(message(v).ends_with("git worktree add .claude/worktrees/repo-x -b feat/x"));
+}
+
+TEST_CASE("guards: worktrees under .claude/worktrees are allowed", "[guards]") {
+    const auto cmd = GENERATE(std::string("git worktree add .claude/worktrees/x -b lol/x"),
+                              std::string("git worktree add /r/.claude/worktrees/y"),
+                              std::string("git -C /r worktree add .claude/worktrees/z -B z"),
+                              std::string("git worktree list"),
+                              std::string("git worktree remove ../old"));
+    INFO(cmd);
+    CHECK(allowed(inspect_command(cmd, kRepo)));
+}
+
+TEST_CASE("guards: worktree add outside any repo is git's business", "[guards]") {
+    CHECK(allowed(inspect_command("git worktree add ../x", {.repo_root = {}, .cwd = "/tmp"})));
+}
+
+// ---- stash -----------------------------------------------------------------------------------
+
+TEST_CASE("guards: every git stash form is refused", "[guards]") {
+    const auto cmd = GENERATE(std::string("git stash"),
+                              std::string("git stash pop"),
+                              std::string("git stash push -m wip"),
+                              std::string("git -c core.pager=cat stash list"),
+                              std::string("make && git stash"),
+                              std::string("x=$(git stash create)"));
+    INFO(cmd);
+    const auto v = inspect_command(cmd, kRepo);
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).find("stash") != std::string::npos);
+}
+
+TEST_CASE("guards: words that only mention stash are fine", "[guards]") {
+    const auto cmd = GENERATE(std::string("echo 'git stash'"),
+                              std::string("grep -r stash src"),
+                              std::string("git log --grep stash"));
+    INFO(cmd);
+    CHECK(allowed(inspect_command(cmd, kRepo)));
+}
+
+// ---- force-push to the default branch -----------------------------------------------------------
+
+TEST_CASE("guards: force-push to main/master is refused", "[guards]") {
+    const Repo repo("feature");
+    const auto cmd = GENERATE(std::string("git push -f origin main"),
+                              std::string("git push --force origin master"),
+                              std::string("git push --force-with-lease origin main"),
+                              std::string("git push origin +main"),
+                              std::string("git push origin +HEAD:main"),
+                              std::string("git push -uf origin refs/heads/main"),
+                              std::string("git push origin feat:feat --force main"));
+    INFO(cmd);
+    const auto v = inspect_command(cmd, repo.where());
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).find("force-push") != std::string::npos);
+}
+
+TEST_CASE("guards: a bare force-push is refused only while on the default branch", "[guards]") {
+    CHECK_FALSE(allowed(inspect_command("git push --force", Repo("main").where())));
+    CHECK_FALSE(allowed(inspect_command("git push -f origin", Repo("master").where())));
+    CHECK(allowed(inspect_command("git push --force", Repo("feat/x").where())));
+}
+
+TEST_CASE("guards: ordinary and feature-branch pushes are allowed", "[guards]") {
+    const Repo repo("main");
+    const auto cmd = GENERATE(std::string("git push origin main"),
+                              std::string("git push -u origin feat/x"),
+                              std::string("git push --force origin feat/x"),
+                              std::string("git push origin +feat/x"),
+                              std::string("git push --force-if-includes origin main"),
+                              std::string("git push -o ci.skip origin main"));
+    INFO(cmd);
+    CHECK(allowed(inspect_command(cmd, repo.where())));
+}
+
+// ---- poll loops --------------------------------------------------------------------------------
+
+TEST_CASE("guards: poll loops get the background advice", "[guards]") {
+    const auto cmd =
+        GENERATE(std::string("while true; do curl -s localhost:3000 && break; sleep 2; done"),
+                 std::string("until gh pr checks 3; do sleep 30; done"),
+                 std::string("for i in $(seq 1 50); do make check && break; sleep 10; done"),
+                 std::string("watch -n 5 kubectl get pods"),
+                 std::string("while :\ndo\n  sleep 5\ndone"));
+    INFO(cmd);
+    const auto v = inspect_command(cmd, kRepo);
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).find("background:true") != std::string::npos);
+}
+
+TEST_CASE("guards: loops without sleep, and a lone sleep, are fine", "[guards]") {
+    const auto cmd = GENERATE(std::string("for f in *.cpp; do clang-format -i $f; done"),
+                              std::string("sleep 1 && make"),
+                              std::string("while read l; do echo $l; done < f"),
+                              std::string("echo 'while true; do sleep 1; done'"));
+    INFO(cmd);
+    CHECK(allowed(inspect_command(cmd, kRepo)));
+}
+
+// ---- commits ------------------------------------------------------------------------------------
+
+TEST_CASE("guards: commit scope", "[guards]") {
+    CHECK(commit_scope("ls -la") == CommitScope::none);
+    CHECK(commit_scope("git log --format=commit") == CommitScope::none);
+    CHECK(commit_scope("git commit -m 'fix: a'") == CommitScope::staged);
+    CHECK(commit_scope("git commit -m 'add -a flag'") == CommitScope::staged);
+    CHECK(commit_scope("git add x && git commit") == CommitScope::staged);
+    CHECK(commit_scope("git commit -am 'wip'") == CommitScope::all);
+    CHECK(commit_scope("git commit --all -m x") == CommitScope::all);
+    CHECK(commit_scope("git commit -a") == CommitScope::all);
+    CHECK(commit_scope("git commit -ma") == CommitScope::staged);
+    CHECK(commit_scope("git -C sub commit -a -m x") == CommitScope::all);
+}
+
+namespace {
+
+std::string diff_adding(std::string_view file, std::string_view line) {
+    return std::string("diff --git a/") + std::string(file) + " b/" + std::string(file) +
+           "\nindex 1..2 100644\n--- a/" + std::string(file) + "\n+++ b/" + std::string(file) +
+           "\n@@ -1,2 +1,3 @@\n keep\n+" + std::string(line) + "\n keep\n";
+}
+
+} // namespace
+
+TEST_CASE("guards: secrets in added lines are found with file:line and no value", "[guards]") {
+    struct Row {
+        std::string line;
+        std::string kind;
+    };
+
+    // Each fake key is split across two literals so the public-tree scan never sees a key shape.
+    const auto row =
+        GENERATE(Row{"key = \"sk-"
+                     "ant-api03-Xy7Kp2mQ9vB4nR8tL1wZ6cF3\"",
+                     "Anthropic API key"},
+                 Row{"OPENAI_API_KEY=sk-"
+                     "proj-4fH8kL2mN9pQ3rS7tV1wX5yZ",
+                     "OpenAI-style API key"},
+                 Row{"export K=sk-or-v1-a83b5c71d9e24f6a8b0c2d4e6f80a1b3", "OpenRouter API key"},
+                 Row{"token: mar_live_9aB3cD5eF7gH1jK2", "live API key"},
+                 Row{"GH=gh"
+                     "p_1a2B3c4D5e6F7g8H9i0J1k2L3m4N5o6P7q8R",
+                     "GitHub token"},
+                 Row{"pat = github_"
+                     "pat_11ABCDEFG0123456789_abcdefXYZ",
+                     "GitHub token"},
+                 Row{"aws_access_key_id = AK"
+                     "IAIOSFODNN7EXAMPL3",
+                     "AWS access key id"},
+                 Row{"slack: xo"
+                     "xb-1234567890-abcdefghij",
+                     "Slack token"},
+                 Row{"-----BEGIN OPENSSH "
+                     "PRIVATE KEY-----",
+                     "PEM private key"},
+                 Row{"-----BEGIN RSA "
+                     "PRIVATE KEY-----",
+                     "PEM private key"});
+    INFO(row.line);
+    const auto hits = scan_diff(diff_adding("src/config.py", row.line));
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].file == "src/config.py");
+    CHECK(hits[0].line == 2);
+    CHECK(hits[0].kind == row.kind);
+    const auto v = check_commit_diff(diff_adding("src/config.py", row.line));
+    REQUIRE_FALSE(allowed(v));
+    CHECK(message(v).find("src/config.py:2") != std::string::npos);
+    CHECK(message(v).find(".gitignore") != std::string::npos);
+    CHECK(message(v).find(row.line.substr(row.line.size() - 6)) == std::string::npos);
+}
+
+TEST_CASE("guards: key-looking text that is not a key passes", "[guards]") {
+    const auto line = GENERATE(std::string("docs: set OPENAI_API_KEY=sk-..."),
+                               std::string("example: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+                               std::string("const prefix = \"ghp_\";"),
+                               std::string("name: task-runner-sk-helper-module-for-docs"),
+                               std::string("-----BEGIN PUBLIC KEY-----"),
+                               std::string("AKIA is the AWS prefix"));
+    INFO(line);
+    CHECK(scan_diff(diff_adding("README.md", line)).empty());
+    CHECK(allowed(check_commit_diff(diff_adding("README.md", line))));
+}
+
+TEST_CASE("guards: removed secrets and context lines are not hits", "[guards]") {
+    const std::string diff =
+        "diff --git a/a.env.py b/a.env.py\n--- a/a.env.py\n+++ b/a.env.py\n@@ -1,2 +1,1 @@\n"
+        " AK"
+        "IAIOSFODNN7EXAMPL3\n-sk-"
+        "ant-api03-Xy7Kp2mQ9vB4nR8tL1wZ6cF3\n";
+    CHECK(scan_diff(diff).empty());
+}
+
+TEST_CASE("guards: a committed .env is a hit, examples are not", "[guards]") {
+    CHECK(scan_diff(diff_adding(".env", "DEBUG=1")).size() == 1);
+    CHECK(scan_diff(diff_adding("app/.env.production", "DEBUG=1")).size() == 1);
+    CHECK(scan_diff(diff_adding(".env.example", "API_KEY=")).empty());
+    CHECK(scan_diff(diff_adding(".env.sample", "API_KEY=")).empty());
+    // an empty new .env has no hunk at all
+    CHECK(scan_diff("diff --git a/.env b/.env\nnew file mode 100644\nindex 0000000..e69de29\n")
+              .size() == 1);
+    // deleting .env from git is the fix, not a leak
+    CHECK(
+        scan_diff("diff --git a/.env b/.env\ndeleted file mode 100644\n--- a/.env\n+++ /dev/null\n"
+                  "@@ -1 +0,0 @@\n-X=1\n")
+            .empty());
+}
+
+TEST_CASE("guards: line numbers follow hunks; '--' and '++' content is not a header", "[guards]") {
+    const std::string diff = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n"
+                             "@@ -10,3 +20,4 @@\n ctx\n--- old sql comment\n+++ new sql comment\n"
+                             "+AK"
+                             "IAIOSFODNN7EXAMPL3\n ctx\n";
+    const auto hits = scan_diff(diff);
+    REQUIRE(hits.size() == 1);
+    CHECK(hits[0].file == "q.sql");
+    CHECK(hits[0].line == 22);
+}
+
+// ---- root clutter ---------------------------------------------------------------------------
+
+TEST_CASE("guards: scratch files at the repo root go to tmp/lol", "[guards]") {
+    lol::test::TempDir repo;
+    const Where where{.repo_root = repo.path(), .cwd = repo.path()};
+    const auto name = GENERATE(std::string("build.log"),
+                               std::string("notes.md"),
+                               std::string("NOTES-today.md"),
+                               std::string("test_quick.py"),
+                               std::string("out.txt"),
+                               std::string("output.json"),
+                               std::string("scratch.cpp"),
+                               std::string("tmp1.txt"),
+                               std::string("debug_dump.txt"));
+    INFO(name);
+    const auto r = redirect_write(repo.path() / name, where);
+    REQUIRE(r);
+    CHECK(r->path == repo.path() / "tmp" / "lol" / name);
+    CHECK(r->note.find("tmp/lol") != std::string::npos);
+}
+
+TEST_CASE("guards: real files, subdirs, existing files and non-repos are written as asked",
+          "[guards]") {
+    lol::test::TempDir repo;
+    const Where where{.repo_root = repo.path(), .cwd = repo.path()};
+    CHECK_FALSE(redirect_write(repo.path() / "README.md", where));
+    CHECK_FALSE(redirect_write(repo.path() / "outline.md", where));
+    CHECK_FALSE(redirect_write(repo.path() / "logs" / "app.log", where));
+    CHECK_FALSE(redirect_write(repo.path() / "tests" / "test_x.py", where));
+    put(repo, "notes.md", "tracked notes");
+    CHECK_FALSE(redirect_write(repo.path() / "notes.md", where));
+    CHECK_FALSE(redirect_write("/elsewhere/out.txt", {.repo_root = {}, .cwd = "/elsewhere"}));
+}
+
+// ---- gate loosening ------------------------------------------------------------------------
+
+TEST_CASE("guards: loosened gates are flagged with file:line", "[guards]") {
+    struct Row {
+        std::string line;
+        std::string what;
+    };
+
+    const auto row = GENERATE(Row{"// eslint-disable-next-line no-console", "eslint-disable"},
+                              Row{"import os  # noqa: F401", "# noqa"},
+                              Row{"int x; // NOLINT", "NOLINT"},
+                              Row{"// @ts-ignore", "@ts-ignore"},
+                              Row{"#[allow(dead_code)]", "#[allow"},
+                              Row{"it.skip('flaky', () => {})", ".skip"},
+                              Row{"describe.only('x', () => {})", ".only"},
+                              Row{"@pytest.mark.skip(reason='later')", "pytest skip"},
+                              Row{"@pytest.mark.xfail", "xfail"},
+                              Row{"    t.Skip(\"later\")", "t.Skip"},
+                              Row{"#[ignore]", "#[ignore]"},
+                              Row{"    SKIP(\"needs network\");", "SKIP"});
+    INFO(row.line);
+    const auto l = loosened(diff_adding("src/x.ts", row.line));
+    REQUIRE(l.size() == 1);
+    CHECK(l[0].file == "src/x.ts");
+    CHECK(l[0].line == 2);
+    CHECK(l[0].what.find(row.what) != std::string::npos);
+}
+
+TEST_CASE("guards: lowering a coverage floor is flagged, raising it is not", "[guards]") {
+    const std::string lower =
+        "diff --git a/pyproject.toml b/pyproject.toml\n--- a/pyproject.toml\n"
+        "+++ b/pyproject.toml\n@@ -5,1 +5,1 @@\n-fail_under = 90\n+fail_under = 75\n";
+    const auto l = loosened(lower);
+    REQUIRE(l.size() == 1);
+    CHECK(l[0].what.find("coverage floor lowered") != std::string::npos);
+    CHECK(l[0].line == 5);
+    const std::string raise =
+        "diff --git a/jest.config.js b/jest.config.js\n--- a/jest.config.js\n"
+        "+++ b/jest.config.js\n@@ -3,1 +3,1 @@\n-    branches: 70,\n+    branches: 80,\n";
+    CHECK(loosened(raise).empty());
+}
+
+TEST_CASE("guards: removing a skip or an ordinary change is not loosening", "[guards]") {
+    const std::string diff = "diff --git a/t.py b/t.py\n--- a/t.py\n+++ b/t.py\n@@ -1,2 +1,2 @@\n"
+                             "-"
+                             "@pytest.mark.skip\n+def test_ok():\n";
+    CHECK(loosened(diff).empty());
+}
+
+// ---- .git/info/exclude ---------------------------------------------------------------------
+
+TEST_CASE("guards: excludes fail outside a git repo", "[guards]") {
+    lol::test::TempDir dir;
+    CHECK_FALSE(ensure_git_excludes(dir.path()));
+}
+
+TEST_CASE("guards: excludes are appended once and existing lines kept", "[guards]") {
+    lol::test::TempDir repo;
+    put(repo, ".git/info/exclude", "# user line\n*.swp");
+    REQUIRE(ensure_git_excludes(repo.path()));
+    REQUIRE(ensure_git_excludes(repo.path()));
+    CHECK(slurp(repo, ".git/info/exclude") == "# user line\n*.swp\ntmp/lol/\n.claude/worktrees/\n");
+}
+
+TEST_CASE("guards: a worktree's excludes go to the common git dir", "[guards]") {
+    lol::test::TempDir root;
+    put(root, "main/.git/HEAD", "ref: refs/heads/main\n");
+    put(root, "main/.git/worktrees/w/commondir", "../..\n");
+    put(root, "w/.git", "gitdir: " + (root.path() / "main/.git/worktrees/w").string() + "\n");
+    REQUIRE(ensure_git_excludes(root.path() / "w"));
+    CHECK(slurp(root, "main/.git/info/exclude") == "tmp/lol/\n.claude/worktrees/\n");
+}

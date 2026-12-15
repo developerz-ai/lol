@@ -1,0 +1,225 @@
+#include "lol/tools/mcp/client.hpp"
+#include "lol/tools/mcp/stdio.hpp"
+#include "lol/tools/process.hpp"
+
+#include "support/tools_fakes.hpp"
+#include "support/tools_mcp_fakes.hpp"
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/json/parse.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <charconv>
+#include <csignal>
+#include <sstream>
+
+using namespace lol::tools::mcp;
+using lol::test::fake_stdio;
+using lol::test::run;
+namespace json = boost::json;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Started {
+    std::shared_ptr<Transport> transport;
+    std::unique_ptr<Client> client;
+};
+
+Started start(boost::asio::io_context& io,
+              const ServerConfig& c,
+              StdioOptions o = {.exit_wait = 300ms, .kill_grace = 300ms}) {
+    auto t = start_stdio(io.get_executor(), c, std::filesystem::current_path(), o);
+    REQUIRE(t);
+    return Started{*t, std::make_unique<Client>(*t)};
+}
+
+std::string text_of(const json::value& result) {
+    return convert_result(result).content;
+}
+
+bool gone(pid_t pgid) {
+    return lol::tools::group_members(pgid).empty();
+}
+
+} // namespace
+
+TEST_CASE("mcp stdio: a server that never answers fails the handshake at the deadline",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("silent", {{"FAKE_MCP_SILENT", "1"}}));
+    const auto t0 = Clock::now();
+    const auto hs = run(io, s.client->handshake(Clock::now() + 500ms));
+    REQUIRE_FALSE(hs);
+    CHECK(hs.error().kind == RpcError::Kind::timeout);
+    CHECK(Clock::now() - t0 < 5s);
+    run(io, s.transport->close());
+}
+
+TEST_CASE("mcp stdio: a missing command fails to start with the reason",
+          "[tools][mcp][concurrency]") {
+    boost::asio::io_context io;
+    ServerConfig c;
+    c.name = "nope";
+    c.command = "lol-no-such-mcp-server";
+    const auto t = start_stdio(io.get_executor(), c, std::filesystem::current_path());
+    REQUIRE_FALSE(t);
+    CHECK(t.error().find("not found") != std::string::npos);
+}
+
+TEST_CASE("mcp stdio: a pagination cycle is refused", "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("cycle", {{"FAKE_MCP_CYCLE", "1"}}));
+    const auto hs = run(io, s.client->handshake(Clock::now() + 10s));
+    REQUIRE_FALSE(hs);
+    CHECK(hs.error().message.find("pagination cycle") != std::string::npos);
+    run(io, s.transport->close());
+}
+
+TEST_CASE("mcp stdio: handshake reads every page, skips the banner, drops a bad tool",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake", {{"FAKE_MCP_PAGES", "3"}, {"FAKE_MCP_BAD_TOOL", "1"}}));
+    const auto hs = run(io, s.client->handshake(Clock::now() + 10s));
+    REQUIRE(hs);
+    CHECK(hs->server_name == "fake");
+    CHECK(hs->tools.size() == 8);
+    CHECK(hs->dropped.size() == 1);
+
+    SECTION("calls: echo, error result, one image, unknown tool") {
+        const auto echo =
+            run(io, s.client->call("echo", json::object{{"text", "hi"}}, Clock::now() + 10s));
+        REQUIRE(echo);
+        CHECK(text_of(*echo) == R"({"text": "hi"})");
+        const auto failed = run(io, s.client->call("fail", {}, Clock::now() + 10s));
+        REQUIRE(failed);
+        CHECK(convert_result(*failed).is_error);
+        const auto img = run(io, s.client->call("image", {}, Clock::now() + 10s));
+        REQUIRE(img);
+        CHECK(convert_result(*img).image.has_value());
+        const auto unknown = run(io, s.client->call("nope", {}, Clock::now() + 10s));
+        REQUIRE_FALSE(unknown);
+        CHECK(unknown.error().code == -32602);
+    }
+
+    SECTION("a slow call times out and the connection stays usable") {
+        const auto slow =
+            run(io, s.client->call("slow", json::object{{"seconds", 1}}, Clock::now() + 200ms));
+        REQUIRE_FALSE(slow);
+        CHECK(slow.error().kind == RpcError::Kind::timeout);
+        CHECK(s.transport->alive());
+        const auto echo = run(io, s.client->call("echo", {}, Clock::now() + 10s));
+        CHECK(echo.has_value());
+    }
+
+    SECTION("list_changed arrives as a notification") {
+        int notified = 0;
+        s.transport->on_notification([&notified](const std::string& m, const json::value&) {
+            notified += m == "notifications/tools/list_changed" ? 1 : 0;
+        });
+        REQUIRE(run(io, s.client->call("trigger_change", {}, Clock::now() + 10s)));
+        CHECK(notified == 1);
+        const auto again = run(io, s.client->list_tools(Clock::now() + 10s));
+        REQUIRE(again);
+        CHECK(again->tools.size() == 9);
+    }
+    run(io, s.transport->close());
+}
+
+TEST_CASE("mcp stdio: a cancelled call sends notifications/cancelled and reports cancelled",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake"));
+    REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
+    boost::asio::cancellation_signal cancel;
+    std::optional<std::expected<json::value, RpcError>> out;
+    boost::asio::co_spawn(
+        io,
+        s.client->call("slow", json::object{{"seconds", 2}}, Clock::now() + 30s),
+        boost::asio::bind_cancellation_slot(
+            cancel.slot(), [&out](std::exception_ptr e, std::expected<json::value, RpcError> r) {
+                REQUIRE_FALSE(e);
+                out = std::move(r);
+            }));
+    io.restart();
+    io.run_for(100ms);
+    cancel.emit(boost::asio::cancellation_type::terminal);
+    REQUIRE(lol::test::run_until(io, [&out] { return out.has_value(); }));
+    REQUIRE_FALSE(*out);
+    CHECK(out->error().kind == RpcError::Kind::cancelled);
+    run(io, s.transport->close());
+}
+
+TEST_CASE("mcp stdio: the env is a closed floor plus the declared env", "[tools][mcp]") {
+    ServerConfig c;
+    c.env = {{"TOKEN", "abc"}, {"PATH", "/declared"}};
+    const auto env = server_environment(c, [](std::string_view n) -> std::optional<std::string> {
+        if (n == "PATH" || n == "HOME" || n == "OPENAI_API_KEY") {
+            return std::string("v");
+        }
+        return std::nullopt;
+    });
+    CHECK(std::ranges::find(env, "TOKEN=abc") != env.end());
+    CHECK(std::ranges::find(env, "PATH=/declared") != env.end());
+    CHECK(std::ranges::find(env, "HOME=v") != env.end());
+    CHECK(std::ranges::none_of(
+        env, [](const std::string& kv) { return kv.starts_with("OPENAI_API_KEY"); }));
+}
+
+TEST_CASE("mcp stdio: shutdown leaves no process of the server's group, grandchild included",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake", {{"FAKE_MCP_IGNORE_EOF", "1"}}));
+    REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
+    const auto who = run(io, s.client->call("whoami", {}, Clock::now() + 10s));
+    REQUIRE(who);
+    std::istringstream ids(text_of(*who));
+    pid_t pid = 0;
+    pid_t pgid = 0;
+    ids >> pid >> pgid;
+    CHECK(pid == pgid); // its own process group
+    REQUIRE(run(io, s.client->call("spawn_child", {}, Clock::now() + 10s)));
+    CHECK(lol::tools::group_members(pgid).size() >= 2);
+    run(io, s.transport->close()); // ignores EOF → the ladder kills the group
+    CHECK(lol::test::run_until(io, [pgid] { return gone(pgid); }, 5s));
+    CHECK(lol::tools::zombie_children().empty());
+}
+
+TEST_CASE("mcp stdio: a server that dies is reported with its stderr tail",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    boost::asio::io_context io;
+    auto s = start(io, fake_stdio("fake"));
+    REQUIRE(run(io, s.client->handshake(Clock::now() + 10s)));
+    const auto who = run(io, s.client->call("whoami", {}, Clock::now() + 10s));
+    REQUIRE(who);
+    std::istringstream ids(text_of(*who));
+    pid_t pid = 0;
+    ids >> pid;
+    ::kill(pid, SIGKILL);
+    REQUIRE(lol::test::run_until(io, [&s] { return !s.transport->alive(); }, 5s));
+    const auto r = run(io, s.client->call("echo", {}, Clock::now() + 10s));
+    REQUIRE_FALSE(r);
+    CHECK(r.error().kind == RpcError::Kind::transport);
+    CHECK(s.transport->diagnostics().find("stderr is alive") != std::string::npos);
+    run(io, s.transport->close());
+    CHECK(lol::tools::zombie_children().empty());
+}

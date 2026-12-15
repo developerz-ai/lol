@@ -1,0 +1,1064 @@
+#include "lol/tools/web/html.hpp"
+
+#include <boost/url/parse.hpp>
+#include <boost/url/url.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <format>
+
+namespace lol::tools::web {
+
+namespace {
+
+constexpr std::size_t kMaxDepth = 256;
+
+bool is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+bool ieq_prefix(std::string_view text, std::size_t at, std::string_view word) {
+    if (at + word.size() > text.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < word.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[at + i])) != word[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <std::size_t N>
+bool in(std::string_view tag, const std::array<std::string_view, N>& set) {
+    return std::ranges::find(set, tag) != set.end();
+}
+
+constexpr std::array<std::string_view, 14> kVoid{"area",
+                                                 "base",
+                                                 "br",
+                                                 "col",
+                                                 "embed",
+                                                 "hr",
+                                                 "img",
+                                                 "input",
+                                                 "link",
+                                                 "meta",
+                                                 "param",
+                                                 "source",
+                                                 "track",
+                                                 "wbr"};
+
+// Content kept as text (title, textarea) or dropped (script, style …) without parsing tags inside.
+constexpr std::array<std::string_view, 7> kRaw{
+    "script", "style", "title", "textarea", "xmp", "noscript", "template"};
+
+constexpr std::array<std::string_view, 41> kBlock{
+    "address", "article", "aside", "blockquote", "body",     "center",     "dd",
+    "details", "div",     "dl",    "dt",         "fieldset", "figcaption", "figure",
+    "footer",  "form",    "h1",    "h2",         "h3",       "h4",         "h5",
+    "h6",      "header",  "hr",    "html",       "li",       "main",       "nav",
+    "ol",      "p",       "pre",   "section",    "summary",  "table",      "tbody",
+    "td",      "tfoot",   "th",    "thead",      "tr",       "ul"};
+
+// Page chrome, never content.
+constexpr std::array<std::string_view, 15> kDrop{"script",
+                                                 "style",
+                                                 "nav",
+                                                 "footer",
+                                                 "aside",
+                                                 "header",
+                                                 "noscript",
+                                                 "svg",
+                                                 "form",
+                                                 "iframe",
+                                                 "button",
+                                                 "template",
+                                                 "select",
+                                                 "dialog",
+                                                 "canvas"};
+
+// class/id tokens that mark boilerplate blocks.
+constexpr std::array<std::string_view, 15> kBoilerplate{"cookie",
+                                                        "cookies",
+                                                        "sidebar",
+                                                        "share",
+                                                        "social",
+                                                        "advert",
+                                                        "ads",
+                                                        "promo",
+                                                        "newsletter",
+                                                        "breadcrumb",
+                                                        "breadcrumbs",
+                                                        "popup",
+                                                        "modal",
+                                                        "subscribe",
+                                                        "related"};
+
+struct Entity {
+    std::string_view name;
+    std::string_view utf8;
+};
+
+constexpr std::array<Entity, 32> kEntities{{
+    {"amp", "&"},   {"lt", "<"},     {"gt", ">"},    {"quot", "\""},  {"apos", "'"},
+    {"nbsp", " "},  {"mdash", "—"},  {"ndash", "–"}, {"hellip", "…"}, {"copy", "©"},
+    {"reg", "®"},   {"trade", "™"},  {"laquo", "«"}, {"raquo", "»"},  {"lsquo", "‘"},
+    {"rsquo", "’"}, {"ldquo", "“"},  {"rdquo", "”"}, {"middot", "·"}, {"bull", "•"},
+    {"times", "×"}, {"divide", "÷"}, {"deg", "°"},   {"euro", "€"},   {"pound", "£"},
+    {"yen", "¥"},   {"cent", "¢"},   {"sect", "§"},  {"para", "¶"},   {"larr", "←"},
+    {"rarr", "→"},  {"shy", ""},
+}};
+
+void append_utf8(std::string& out, unsigned cp) {
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        cp = 0xFFFD;
+    }
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+class Builder {
+public:
+    explicit Builder(std::string_view html) : html_(html) {
+        root_ = std::make_unique<Node>();
+        root_->tag = "#document";
+        stack_.push_back(root_.get());
+    }
+
+    std::unique_ptr<Node> run() {
+        while (pos_ < html_.size()) {
+            if (html_[pos_] == '<') {
+                tag();
+            } else {
+                text();
+            }
+        }
+        return std::move(root_);
+    }
+
+private:
+    Node* top() { return stack_.back(); }
+
+    void add_text(std::string s) {
+        if (s.empty()) {
+            return;
+        }
+        auto& kids = top()->children;
+        if (!kids.empty() && kids.back()->is_text()) {
+            kids.back()->text += s;
+            return;
+        }
+        auto n = std::make_unique<Node>();
+        n->text = std::move(s);
+        n->parent = top();
+        kids.push_back(std::move(n));
+    }
+
+    void text() {
+        const auto end = html_.find('<', pos_);
+        const auto stop = end == std::string_view::npos ? html_.size() : end;
+        add_text(decode_entities(html_.substr(pos_, stop - pos_)));
+        pos_ = stop;
+    }
+
+    void skip_past(std::string_view token) {
+        const auto at = html_.find(token, pos_);
+        pos_ = at == std::string_view::npos ? html_.size() : at + token.size();
+    }
+
+    std::string name() {
+        const auto start = pos_;
+        while (pos_ < html_.size() &&
+               (std::isalnum(static_cast<unsigned char>(html_[pos_])) || html_[pos_] == '-' ||
+                html_[pos_] == ':' || html_[pos_] == '_')) {
+            ++pos_;
+        }
+        return lower(html_.substr(start, pos_ - start));
+    }
+
+    void tag() {
+        if (html_.substr(pos_).starts_with("<!--")) {
+            pos_ += 4;
+            skip_past("-->");
+            return;
+        }
+        if (pos_ + 1 < html_.size() && (html_[pos_ + 1] == '!' || html_[pos_ + 1] == '?')) {
+            skip_past(">");
+            return;
+        }
+        if (pos_ + 1 < html_.size() && html_[pos_ + 1] == '/') {
+            pos_ += 2;
+            const auto n = name();
+            skip_past(">");
+            close(n);
+            return;
+        }
+        if (pos_ + 1 >= html_.size() ||
+            !std::isalpha(static_cast<unsigned char>(html_[pos_ + 1]))) {
+            add_text("<");
+            ++pos_;
+            return;
+        }
+        ++pos_;
+        auto node = std::make_unique<Node>();
+        node->tag = name();
+        bool self_closing = false;
+        while (pos_ < html_.size()) {
+            while (pos_ < html_.size() && is_space(html_[pos_])) {
+                ++pos_;
+            }
+            if (pos_ >= html_.size()) {
+                break;
+            }
+            if (html_[pos_] == '>') {
+                ++pos_;
+                break;
+            }
+            if (html_[pos_] == '/') {
+                self_closing = true;
+                ++pos_;
+                continue;
+            }
+            const auto start = pos_;
+            while (pos_ < html_.size() && !is_space(html_[pos_]) && html_[pos_] != '=' &&
+                   html_[pos_] != '>' && html_[pos_] != '/') {
+                ++pos_;
+            }
+            auto key = lower(html_.substr(start, pos_ - start));
+            if (key.empty()) {
+                ++pos_; // a stray character: skip it
+                continue;
+            }
+            std::string value;
+            while (pos_ < html_.size() && is_space(html_[pos_])) {
+                ++pos_;
+            }
+            if (pos_ < html_.size() && html_[pos_] == '=') {
+                ++pos_;
+                while (pos_ < html_.size() && is_space(html_[pos_])) {
+                    ++pos_;
+                }
+                if (pos_ < html_.size() && (html_[pos_] == '"' || html_[pos_] == '\'')) {
+                    const char q = html_[pos_++];
+                    const auto end = html_.find(q, pos_);
+                    const auto stop = end == std::string_view::npos ? html_.size() : end;
+                    value = decode_entities(html_.substr(pos_, stop - pos_));
+                    pos_ = std::min(html_.size(), stop + 1);
+                } else {
+                    const auto vs = pos_;
+                    while (pos_ < html_.size() && !is_space(html_[pos_]) && html_[pos_] != '>') {
+                        ++pos_;
+                    }
+                    value = decode_entities(html_.substr(vs, pos_ - vs));
+                }
+            }
+            self_closing = false;
+            node->attrs.emplace_back(std::move(key), std::move(value));
+        }
+        open(std::move(node), self_closing);
+    }
+
+    void implicit_close(std::string_view tag) {
+        const auto close_upto = [this](std::initializer_list<std::string_view> targets,
+                                       std::initializer_list<std::string_view> barriers) {
+            for (auto i = stack_.size(); i-- > 1;) {
+                const auto& t = stack_[i]->tag;
+                if (std::ranges::find(barriers, t) != barriers.end()) {
+                    return;
+                }
+                if (std::ranges::find(targets, t) != targets.end()) {
+                    stack_.resize(i);
+                    return;
+                }
+            }
+        };
+        if (in(tag, kBlock) && top()->tag == "p") {
+            stack_.pop_back();
+        }
+        if (tag == "li") {
+            close_upto({"li"}, {"ul", "ol", "table"});
+        } else if (tag == "dt" || tag == "dd") {
+            close_upto({"dt", "dd"}, {"dl", "table"});
+        } else if (tag == "tr") {
+            close_upto({"tr"}, {"table", "tbody", "thead", "tfoot"});
+        } else if (tag == "td" || tag == "th") {
+            close_upto({"td", "th"}, {"tr", "table"});
+        } else if (tag == "tbody" || tag == "thead" || tag == "tfoot") {
+            close_upto({"tbody", "thead", "tfoot"}, {"table"});
+        } else if (tag == "option") {
+            close_upto({"option"}, {"select"});
+        }
+    }
+
+    void open(std::unique_ptr<Node> node, bool self_closing) {
+        implicit_close(node->tag);
+        node->parent = top();
+        Node* raw = node.get();
+        top()->children.push_back(std::move(node));
+        const auto& tag = raw->tag;
+        if (in(tag, kRaw)) {
+            const auto end = find_close(tag);
+            const auto content = html_.substr(pos_, end - pos_);
+            if (tag == "title" || tag == "textarea" || tag == "xmp") {
+                auto t = std::make_unique<Node>();
+                t->text = tag == "xmp" ? std::string(content) : decode_entities(content);
+                t->parent = raw;
+                raw->children.push_back(std::move(t));
+            }
+            pos_ = end;
+            if (pos_ < html_.size()) {
+                skip_past(">");
+            }
+            return;
+        }
+        if (self_closing || in(tag, kVoid) || stack_.size() >= kMaxDepth) {
+            return;
+        }
+        stack_.push_back(raw);
+    }
+
+    std::size_t find_close(std::string_view tag) const {
+        auto at = pos_;
+        for (;;) {
+            at = html_.find("</", at);
+            if (at == std::string_view::npos) {
+                return html_.size();
+            }
+            if (ieq_prefix(html_, at + 2, tag)) {
+                return at;
+            }
+            at += 2;
+        }
+    }
+
+    void close(std::string_view tag) {
+        for (auto i = stack_.size(); i-- > 1;) {
+            if (stack_[i]->tag == tag) {
+                stack_.resize(i);
+                return;
+            }
+        }
+    }
+
+    std::string_view html_;
+    std::size_t pos_ = 0;
+    std::unique_ptr<Node> root_;
+    std::vector<Node*> stack_;
+};
+
+void collect(const Node& n, std::string_view tag, std::vector<const Node*>& out) {
+    for (const auto& c : n.children) {
+        if (!c->is_text()) {
+            if (tag.empty() || c->tag == tag) {
+                out.push_back(c.get());
+            }
+            collect(*c, tag, out);
+        }
+    }
+}
+
+void raw_text(const Node& n, std::string& out) {
+    if (n.is_text()) {
+        out += n.text;
+        return;
+    }
+    if (n.tag == "br") {
+        out += '\n';
+    }
+    for (const auto& c : n.children) {
+        raw_text(*c, out);
+    }
+}
+
+std::string collapse(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    bool space = false;
+    for (const char c : s) {
+        if (is_space(c)) {
+            space = true;
+            continue;
+        }
+        if (space && !out.empty()) {
+            out.push_back(' ');
+        }
+        space = false;
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::vector<std::string_view> tokens(std::string_view s) {
+    std::vector<std::string_view> out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && !std::isalnum(static_cast<unsigned char>(s[i]))) {
+            ++i;
+        }
+        auto j = i;
+        while (j < s.size() && std::isalnum(static_cast<unsigned char>(s[j]))) {
+            ++j;
+        }
+        if (j > i) {
+            out.push_back(s.substr(i, j - i));
+        }
+        i = j;
+    }
+    return out;
+}
+
+bool boilerplate(const Node& n) {
+    if (in(n.tag, kDrop) || n.has_attr("hidden") || n.attr("aria-hidden") == "true") {
+        return true;
+    }
+    const auto role = n.attr("role");
+    if (role == "navigation" || role == "banner" || role == "contentinfo" ||
+        role == "complementary") {
+        return true;
+    }
+    const auto style = lower(n.attr("style"));
+    if (style.find("display:none") != std::string::npos ||
+        style.find("display: none") != std::string::npos) {
+        return true;
+    }
+    for (const auto attr : {n.attr("class"), n.attr("id")}) {
+        const auto low = lower(attr);
+        for (const auto t : tokens(low)) {
+            if (in(t, kBoilerplate)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::size_t content_length(const Node& n) {
+    if (n.is_text()) {
+        return collapse(n.text).size();
+    }
+    if (boilerplate(n)) {
+        return 0;
+    }
+    std::size_t total = 0;
+    for (const auto& c : n.children) {
+        total += content_length(*c);
+    }
+    return total;
+}
+
+std::size_t link_length(const Node& n) {
+    std::size_t total = 0;
+    for (const auto* a : find_all(n, "a")) {
+        total += text_of(*a).size();
+    }
+    return total;
+}
+
+// Readability-style: paragraphs vote for their parent (full) and grandparent (half).
+const Node* densest(const Node& root) {
+    std::vector<std::pair<const Node*, double>> scores;
+    auto add = [&scores](const Node* n, double s) {
+        const auto it = std::ranges::find(scores, n, &std::pair<const Node*, double>::first);
+        if (it == scores.end()) {
+            scores.emplace_back(n, s);
+        } else {
+            it->second += s;
+        }
+    };
+    for (const auto* tag : {"p", "pre", "td", "li"}) {
+        for (const auto* p : find_all(root, tag)) {
+            const auto text = text_of(*p);
+            if (text.size() < 25 || p->parent == nullptr) {
+                continue;
+            }
+            const double s = 1.0 + static_cast<double>(std::ranges::count(text, ',')) +
+                             std::min(3.0, static_cast<double>(text.size()) / 100.0);
+            add(p->parent, s);
+            if (p->parent->parent != nullptr) {
+                add(p->parent->parent, s / 2);
+            }
+        }
+    }
+    const Node* best = nullptr;
+    double best_score = 0;
+    for (const auto& [n, s] : scores) {
+        if (boilerplate(*n)) {
+            continue;
+        }
+        const auto len = static_cast<double>(content_length(*n));
+        const double link_density = len > 0 ? static_cast<double>(link_length(*n)) / len : 1.0;
+        const double score = s * (1.0 - link_density);
+        if (score > best_score) {
+            best_score = score;
+            best = n;
+        }
+    }
+    return best;
+}
+
+const Node* first_or_largest(const Node& root, std::string_view tag) {
+    const Node* best = nullptr;
+    std::size_t best_len = 0;
+    for (const auto* n : find_all(root, tag)) {
+        const auto len = content_length(*n);
+        if (len > best_len) {
+            best_len = len;
+            best = n;
+        }
+    }
+    return best;
+}
+
+class Markdown {
+public:
+    explicit Markdown(std::string base) : base_(std::move(base)) {}
+
+    std::string blocks(const Node& n, std::string_view sep = "\n\n") {
+        std::vector<std::string> parts;
+        std::string run;
+        auto flush = [&] {
+            auto p = tidy(run);
+            if (!p.empty()) {
+                parts.push_back(std::move(p));
+            }
+            run.clear();
+        };
+        for (const auto& c : n.children) {
+            if (!c->is_text() && boilerplate(*c)) {
+                continue;
+            }
+            if (!c->is_text() && in(c->tag, kBlock)) {
+                flush();
+                auto b = block(*c);
+                if (!b.empty()) {
+                    parts.push_back(std::move(b));
+                }
+            } else {
+                run += inline_text(*c);
+            }
+        }
+        flush();
+        std::string out;
+        for (const auto& p : parts) {
+            if (!out.empty()) {
+                out += sep;
+            }
+            out += p;
+        }
+        return out;
+    }
+
+private:
+    // Trims every line and drops blank-only content.
+    static std::string tidy(std::string_view s) {
+        std::string out;
+        std::size_t i = 0;
+        while (i <= s.size()) {
+            const auto nl = s.find('\n', i);
+            const auto end = nl == std::string_view::npos ? s.size() : nl;
+            auto line = collapse(s.substr(i, end - i));
+            if (!line.empty()) {
+                if (!out.empty()) {
+                    out += '\n';
+                }
+                out += line;
+            }
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            i = nl + 1;
+        }
+        return out;
+    }
+
+    std::string href(std::string_view raw) const {
+        if (raw.empty() || raw.front() == '#' || lower(raw).starts_with("javascript:")) {
+            return {};
+        }
+        auto r = resolve_url(base_, raw);
+        return r ? *r : std::string(raw);
+    }
+
+    std::string inline_text(const Node& n) {
+        if (n.is_text()) {
+            std::string out;
+            if (!n.text.empty() && is_space(n.text.front())) {
+                out += ' ';
+            }
+            out += collapse(n.text);
+            if (!n.text.empty() && is_space(n.text.back()) && !out.ends_with(' ')) {
+                out += ' ';
+            }
+            return out;
+        }
+        if (boilerplate(n)) {
+            return {};
+        }
+        if (in(n.tag, kBlock)) {
+            return "\n" + block(n) + "\n";
+        }
+        if (n.tag == "br") {
+            return "\n";
+        }
+        if (n.tag == "img") {
+            const auto alt = collapse(n.attr("alt"));
+            const auto src = href(n.attr("src"));
+            return alt.empty() || src.empty() ? std::string() : std::format("![{}]({})", alt, src);
+        }
+        std::string inner;
+        for (const auto& c : n.children) {
+            inner += inline_text(*c);
+        }
+        const auto trimmed = collapse(inner);
+        if (n.tag == "a") {
+            const auto url = href(n.attr("href"));
+            if (trimmed.empty()) {
+                return {};
+            }
+            return url.empty() ? inner : std::format("[{}]({})", trimmed, url);
+        }
+        if (trimmed.empty()) {
+            return inner;
+        }
+        if (n.tag == "strong" || n.tag == "b") {
+            return std::format("**{}**", trimmed);
+        }
+        if (n.tag == "em" || n.tag == "i") {
+            return std::format("*{}*", trimmed);
+        }
+        if (n.tag == "code" || n.tag == "kbd" || n.tag == "samp" || n.tag == "tt") {
+            std::string raw;
+            raw_text(n, raw);
+            return std::format("`{}`", collapse(raw));
+        }
+        return inner;
+    }
+
+    std::string list(const Node& n) {
+        std::string out;
+        int index = 1;
+        const bool ordered = n.tag == "ol";
+        for (const auto& c : n.children) {
+            if (c->is_text() || c->tag != "li") {
+                continue;
+            }
+            const auto marker = ordered ? std::format("{}. ", index++) : std::string("- ");
+            const auto body = blocks(*c, "\n");
+            if (body.empty()) {
+                continue;
+            }
+            const std::string indent(marker.size(), ' ');
+            bool first = true;
+            std::size_t i = 0;
+            while (i <= body.size()) {
+                const auto nl = body.find('\n', i);
+                const auto line = std::string_view(body).substr(
+                    i, nl == std::string::npos ? std::string::npos : nl - i);
+                if (!out.empty()) {
+                    out += '\n';
+                }
+                out += first ? marker : indent;
+                out += line;
+                first = false;
+                if (nl == std::string::npos) {
+                    break;
+                }
+                i = nl + 1;
+            }
+        }
+        return out;
+    }
+
+    std::string table(const Node& n) {
+        std::vector<std::vector<std::string>> rows;
+        std::vector<const Node*> trs;
+        for (const auto& c : n.children) {
+            if (c->tag == "tr") {
+                trs.push_back(c.get());
+            } else if (c->tag == "thead" || c->tag == "tbody" || c->tag == "tfoot") {
+                for (const auto& r : c->children) {
+                    if (r->tag == "tr") {
+                        trs.push_back(r.get());
+                    }
+                }
+            }
+        }
+        std::size_t width = 0;
+        for (const auto* tr : trs) {
+            std::vector<std::string> cells;
+            for (const auto& td : tr->children) {
+                if (td->tag != "td" && td->tag != "th") {
+                    continue;
+                }
+                std::string cell;
+                for (const auto& k : td->children) {
+                    cell += inline_text(*k);
+                }
+                cell = collapse(cell);
+                std::string escaped;
+                for (const char ch : cell) {
+                    if (ch == '|') {
+                        escaped += '\\';
+                    }
+                    escaped += ch;
+                }
+                cells.push_back(std::move(escaped));
+            }
+            if (!cells.empty()) {
+                width = std::max(width, cells.size());
+                rows.push_back(std::move(cells));
+            }
+        }
+        if (rows.empty()) {
+            return {};
+        }
+        std::string out;
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            rows[r].resize(width);
+            out += '|';
+            for (const auto& c : rows[r]) {
+                out += ' ';
+                out += c;
+                out += " |";
+            }
+            out += '\n';
+            if (r == 0) {
+                out += '|';
+                for (std::size_t k = 0; k < width; ++k) {
+                    out += " --- |";
+                }
+                out += '\n';
+            }
+        }
+        out.pop_back();
+        return out;
+    }
+
+    static std::string code_language(const Node& n) {
+        const std::array<const Node*, 2> candidates{
+            &n, n.children.empty() ? nullptr : n.children.front().get()};
+        for (const Node* x : candidates) {
+            if (x == nullptr) {
+                continue;
+            }
+            const auto cls = x->attr("class");
+            for (const std::string_view prefix : {"language-", "lang-"}) {
+                if (const auto at = cls.find(prefix); at != std::string_view::npos) {
+                    auto rest = cls.substr(at + prefix.size());
+                    return std::string(rest.substr(0, rest.find(' ')));
+                }
+            }
+        }
+        return {};
+    }
+
+    std::string block(const Node& n) {
+        const auto& t = n.tag;
+        if (t.size() == 2 && t[0] == 'h' && t[1] >= '1' && t[1] <= '6') {
+            const auto text = tidy(blocks(n, " "));
+            return text.empty() ? std::string()
+                                : std::string(static_cast<std::size_t>(t[1] - '0'), '#') + " " +
+                                      collapse(text);
+        }
+        if (t == "ul" || t == "ol") {
+            return list(n);
+        }
+        if (t == "pre") {
+            std::string raw;
+            raw_text(n, raw);
+            while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
+                raw.pop_back();
+            }
+            while (!raw.empty() && raw.front() == '\n') {
+                raw.erase(0, 1);
+            }
+            return raw.empty() ? std::string()
+                               : std::format("```{}\n{}\n```", code_language(n), raw);
+        }
+        if (t == "blockquote") {
+            const auto inner = blocks(n);
+            std::string out;
+            std::size_t i = 0;
+            while (i <= inner.size()) {
+                const auto nl = inner.find('\n', i);
+                const auto line = std::string_view(inner).substr(
+                    i, nl == std::string::npos ? std::string::npos : nl - i);
+                if (!out.empty()) {
+                    out += '\n';
+                }
+                out += line.empty() ? std::string(">") : "> " + std::string(line);
+                if (nl == std::string::npos) {
+                    break;
+                }
+                i = nl + 1;
+            }
+            return inner.empty() ? std::string() : out;
+        }
+        if (t == "table") {
+            return table(n);
+        }
+        if (t == "hr") {
+            return "---";
+        }
+        if (t == "dt") {
+            const auto text = collapse(blocks(n, " "));
+            return text.empty() ? text : std::format("**{}**", text);
+        }
+        if (t == "dl") {
+            return blocks(n, "\n");
+        }
+        return blocks(n);
+    }
+
+    std::string base_;
+};
+
+std::string squeeze_blank_lines(std::string s) {
+    std::string out;
+    int newlines = 0;
+    for (const char c : s) {
+        if (c == '\n') {
+            if (++newlines > 2) {
+                continue;
+            }
+        } else {
+            newlines = 0;
+        }
+        out.push_back(c);
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+} // namespace
+
+std::string_view Node::attr(std::string_view name) const noexcept {
+    for (const auto& [k, v] : attrs) {
+        if (k == name) {
+            return v;
+        }
+    }
+    return {};
+}
+
+bool Node::has_attr(std::string_view name) const noexcept {
+    return std::ranges::any_of(attrs, [name](const auto& kv) { return kv.first == name; });
+}
+
+bool Node::has_class(std::string_view cls) const noexcept {
+    auto c = attr("class");
+    while (!c.empty()) {
+        const auto sp = c.find_first_of(" \t\n");
+        if (c.substr(0, sp) == cls) {
+            return true;
+        }
+        if (sp == std::string_view::npos) {
+            break;
+        }
+        c.remove_prefix(sp + 1);
+    }
+    return false;
+}
+
+std::unique_ptr<Node> parse_html(std::string_view html) {
+    return Builder(html).run();
+}
+
+std::vector<const Node*> find_all(const Node& root, std::string_view tag) {
+    std::vector<const Node*> out;
+    collect(root, tag, out);
+    return out;
+}
+
+std::string text_of(const Node& node) {
+    std::string raw;
+    raw_text(node, raw);
+    return collapse(raw);
+}
+
+std::string decode_entities(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto amp = text.find('&', i);
+        if (amp == std::string_view::npos) {
+            out.append(text.substr(i));
+            break;
+        }
+        out.append(text.substr(i, amp - i));
+        const auto semi = text.find(';', amp);
+        if (semi == std::string_view::npos || semi - amp > 32) {
+            out.push_back('&');
+            i = amp + 1;
+            continue;
+        }
+        const auto name = text.substr(amp + 1, semi - amp - 1);
+        bool done = false;
+        if (!name.empty() && name.front() == '#') {
+            unsigned cp = 0;
+            const bool hex = name.size() > 1 && (name[1] == 'x' || name[1] == 'X');
+            const auto digits = name.substr(hex ? 2 : 1);
+            const auto r =
+                std::from_chars(digits.data(), digits.data() + digits.size(), cp, hex ? 16 : 10);
+            if (!digits.empty() && r.ec == std::errc{} && r.ptr == digits.data() + digits.size()) {
+                append_utf8(out, cp);
+                done = true;
+            }
+        } else {
+            for (const auto& e : kEntities) {
+                if (e.name == name) {
+                    out.append(e.utf8);
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (done) {
+            i = semi + 1;
+        } else {
+            out.push_back('&');
+            i = amp + 1;
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> resolve_url(std::string_view base, std::string_view ref) {
+    auto b = boost::urls::parse_uri(base);
+    std::string trimmed(ref);
+    while (!trimmed.empty() && is_space(trimmed.front())) {
+        trimmed.erase(0, 1);
+    }
+    while (!trimmed.empty() && is_space(trimmed.back())) {
+        trimmed.pop_back();
+    }
+    auto r = boost::urls::parse_uri_reference(trimmed);
+    if (!r) {
+        return std::nullopt;
+    }
+    if (r->has_scheme()) {
+        return std::string(r->buffer());
+    }
+    if (!b) {
+        return std::nullopt;
+    }
+    boost::urls::url dest;
+    if (auto ok = boost::urls::resolve(*b, *r, dest); !ok) {
+        return std::nullopt;
+    }
+    return std::string(dest.buffer());
+}
+
+Page extract(std::string_view html, std::string_view base_url, bool main_only) {
+    const auto doc = parse_html(html);
+    Page page;
+    std::string base(base_url);
+    for (const auto* b : find_all(*doc, "base")) {
+        if (const auto h = b->attr("href"); !h.empty()) {
+            if (auto r = resolve_url(base_url, h)) {
+                base = *r;
+            }
+            break;
+        }
+    }
+    if (const auto titles = find_all(*doc, "title"); !titles.empty()) {
+        page.title = text_of(*titles.front());
+    }
+    if (page.title.empty()) {
+        for (const auto* m : find_all(*doc, "meta")) {
+            if (m->attr("property") == "og:title") {
+                page.title = collapse(m->attr("content"));
+                break;
+            }
+        }
+    }
+    if (page.title.empty()) {
+        if (const auto h1 = find_all(*doc, "h1"); !h1.empty()) {
+            page.title = text_of(*h1.front());
+        }
+    }
+    const Node* root = nullptr;
+    if (main_only) {
+        root = first_or_largest(*doc, "article");
+        if (root == nullptr) {
+            root = first_or_largest(*doc, "main");
+        }
+        if (root == nullptr) {
+            for (const auto* n : find_all(*doc, "")) {
+                if (n->attr("role") == "main") {
+                    root = n;
+                    break;
+                }
+            }
+        }
+        if (root == nullptr) {
+            root = densest(*doc);
+        }
+    }
+    if (root == nullptr) {
+        const auto bodies = find_all(*doc, "body");
+        root = bodies.empty() ? doc.get() : bodies.front();
+    }
+    Markdown md(base);
+    page.markdown = squeeze_blank_lines(md.blocks(*root));
+    return page;
+}
+
+std::optional<std::string> meta_refresh(std::string_view html) {
+    const auto doc = parse_html(html);
+    for (const auto* m : find_all(*doc, "meta")) {
+        if (lower(m->attr("http-equiv")) != "refresh") {
+            continue;
+        }
+        const auto content = m->attr("content");
+        const auto low = lower(content);
+        const auto at = low.find("url");
+        if (at == std::string::npos) {
+            continue;
+        }
+        auto rest = std::string_view(content).substr(at + 3);
+        while (!rest.empty() && (is_space(rest.front()) || rest.front() == '=')) {
+            rest.remove_prefix(1);
+        }
+        if (!rest.empty() && (rest.front() == '\'' || rest.front() == '"')) {
+            const char q = rest.front();
+            rest.remove_prefix(1);
+            rest = rest.substr(0, rest.find(q));
+        }
+        while (!rest.empty() && is_space(rest.back())) {
+            rest.remove_suffix(1);
+        }
+        if (!rest.empty()) {
+            return std::string(rest);
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace lol::tools::web

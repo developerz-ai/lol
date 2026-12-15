@@ -1,0 +1,3 @@
+{"requestId": "r1", "results": [
+  {"id": "https://example.com/ring", "title": "Ring buffers", "url": "https://example.com/ring", "highlights": ["Fixed memory, last N items."], "score": 0.4}
+]}

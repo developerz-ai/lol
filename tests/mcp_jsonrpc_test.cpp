@@ -1,0 +1,105 @@
+#include "lol/tools/mcp/client.hpp"
+#include "lol/tools/mcp/http.hpp"
+#include "lol/tools/mcp/jsonrpc.hpp"
+
+#include <boost/json/parse.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+#include <vector>
+
+using namespace lol::tools::mcp;
+namespace json = boost::json;
+
+TEST_CASE("mcp jsonrpc: a line past the cap fails the stream for good", "[tools][mcp]") {
+    LineFramer f(16);
+    std::vector<std::string> lines;
+    const auto collect = [&lines](std::string_view l) { lines.emplace_back(l); };
+    REQUIRE(f.feed("0123456789", collect));
+    const auto r = f.feed("0123456789", collect); // 20 bytes, no newline
+    REQUIRE_FALSE(r);
+    CHECK(r.error().find("not framing its stream") != std::string::npos);
+    CHECK(lines.empty());
+}
+
+TEST_CASE("mcp jsonrpc: lines split at any byte are reassembled", "[tools][mcp]") {
+    const std::string stream = "{\"a\":1}\n\n{\"b\":2}\n";
+    for (std::size_t cut = 0; cut <= stream.size(); ++cut) {
+        LineFramer f;
+        std::vector<std::string> lines;
+        const auto collect = [&lines](std::string_view l) { lines.emplace_back(l); };
+        REQUIRE(f.feed(std::string_view(stream).substr(0, cut), collect));
+        REQUIRE(f.feed(std::string_view(stream).substr(cut), collect));
+        CHECK(lines == std::vector<std::string>{"{\"a\":1}", "", "{\"b\":2}"});
+    }
+}
+
+TEST_CASE("mcp jsonrpc: classify tells responses, errors, notifications and requests apart",
+          "[tools][mcp]") {
+    CHECK_FALSE(classify(json::parse("42")));
+    CHECK_FALSE(classify(json::parse(R"({"jsonrpc":"2.0"})")));
+    const auto resp = classify(json::parse(R"({"jsonrpc":"2.0","id":3,"result":{"ok":true}})"));
+    REQUIRE(resp);
+    CHECK(resp->kind == Incoming::Kind::response);
+    CHECK(id_of(resp->id) == 3);
+    const auto err =
+        classify(json::parse(R"({"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"no"}})"));
+    REQUIRE(err);
+    REQUIRE(err->error);
+    CHECK(err->error->code == -32601);
+    const auto note =
+        classify(json::parse(R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})"));
+    REQUIRE(note);
+    CHECK(note->kind == Incoming::Kind::notification);
+    const auto req = classify(json::parse(R"({"jsonrpc":"2.0","id":"x","method":"ping"})"));
+    REQUIRE(req);
+    CHECK(req->kind == Incoming::Kind::request);
+    CHECK_FALSE(id_of(req->id)); // lol only issues integer ids
+}
+
+TEST_CASE("mcp jsonrpc: SSE bodies yield their data payloads", "[tools][mcp]") {
+    const auto d =
+        sse_data("event: message\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\n: comment\n\ndata: two\n");
+    CHECK(d == std::vector<std::string>{"{\"a\":\n1}", "two"});
+}
+
+TEST_CASE("mcp client: one bad tool is dropped, the rest kept", "[tools][mcp]") {
+    std::vector<std::string> dropped;
+    const auto tools = parse_tools(json::parse(R"([
+        {"name": "ok", "description": "d", "inputSchema": {"properties": {}}, "annotations": {"readOnlyHint": true}},
+        {"name": "bad", "inputSchema": "nope"},
+        {"description": "no name"},
+        {"name": "noschema"}
+    ])")
+                                       .as_array(),
+                                   dropped);
+    REQUIRE(tools.size() == 2);
+    CHECK(tools[0].read_only);
+    CHECK(tools[0].input_schema.at("type") == "object");
+    CHECK(tools[1].name == "noschema");
+    CHECK(dropped.size() == 2);
+    const auto round = deserialize_tools(serialize_tools(tools));
+    REQUIRE(round);
+    CHECK(serialize_tools(*round) ==
+          serialize_tools(tools)); // cache and live serialise identically
+}
+
+TEST_CASE("mcp client: results keep one image and flag errors", "[tools][mcp]") {
+    const auto r = convert_result(json::parse(R"({
+        "isError": true,
+        "content": [
+            {"type": "text", "text": "a"},
+            {"type": "image", "data": "aGk=", "mimeType": "image/jpeg"},
+            {"type": "image", "data": "aGk=", "mimeType": "image/jpeg"},
+            {"type": "resource", "resource": {"uri": "file:///x", "text": "body"}},
+            {"type": "resource_link", "uri": "file:///y"}
+        ]})"));
+    CHECK(r.is_error);
+    REQUIRE(r.image);
+    CHECK(r.image->media_type == "image/jpeg");
+    CHECK(r.image->base64 == "aGk=");
+    CHECK(r.content == "a\n[image omitted: one image per result]\nbody\n[resource file:///y]");
+    const auto structured =
+        convert_result(json::parse(R"({"content": [], "structuredContent": {"n": 1}})"));
+    CHECK(structured.content == R"({"n":1})");
+}

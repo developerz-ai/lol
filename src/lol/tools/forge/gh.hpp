@@ -1,0 +1,147 @@
+#pragma once
+
+// The forge tools' only way out (contracts § 3b): `gh` with the user's existing login. Injected
+// through Services so every forge tool runs offline in tests against recorded JSON. The runner
+// also carries the session's forge state (last green head sha per PR, infra re-runs done, live
+// pr_wait tasks), so that state lives exactly as long as the session.
+
+#include <boost/asio/awaitable.hpp>
+#include <boost/json/value.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <initializer_list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::tools::forge {
+
+struct GhOutput {
+    int exit_code = 0;
+    std::string out;
+    std::string err;
+};
+
+// One pr_wait in flight. The coroutine holds it; the session's ForgeState holds it too and sets
+// `stop` when the session ends, so a wait never touches a runner that is gone.
+struct WaitHandle {
+    std::string id;
+    std::atomic<bool> stop = false;
+    std::atomic<bool> done = false;
+};
+
+class ForgeState {
+public:
+    ForgeState() = default;
+    ForgeState(const ForgeState&) = delete;
+    ForgeState& operator=(const ForgeState&) = delete;
+    ForgeState(ForgeState&&) = delete;
+    ForgeState& operator=(ForgeState&&) = delete;
+    ~ForgeState();
+
+    // pr_status saw this head green: pr_merge may merge exactly this sha.
+    void set_green(std::int64_t pr, std::string sha);
+    void clear_green(std::int64_t pr);
+    [[nodiscard]] std::optional<std::string> green(std::int64_t pr) const;
+
+    // infra verdict: failed jobs are re-run once per head sha, never twice.
+    [[nodiscard]] bool mark_rerun(const std::string& sha); // false: already done for this sha
+
+    [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
+    [[nodiscard]] std::size_t live_waits() const;
+    // Tells every pr_wait to stop at its next wake (session end).
+    void stop_waits() noexcept;
+
+    // Injectable for tests; defaults to the system clock and 30 s → 60 s re-checks.
+    std::function<std::chrono::system_clock::time_point()> now = [] {
+        return std::chrono::system_clock::now();
+    };
+    std::chrono::milliseconds wait_first{30'000};
+    std::chrono::milliseconds wait_max{60'000};
+    int wait_error_limit = 5; // consecutive failed re-checks before the wait wakes with the error
+
+private:
+    mutable std::mutex mutex_;
+    std::map<std::int64_t, std::string> green_;
+    std::set<std::string> reran_;
+    std::vector<std::shared_ptr<WaitHandle>> waits_;
+};
+
+class GhRunner {
+public:
+    GhRunner() = default;
+    GhRunner(const GhRunner&) = delete;
+    GhRunner& operator=(const GhRunner&) = delete;
+    GhRunner(GhRunner&&) = delete;
+    GhRunner& operator=(GhRunner&&) = delete;
+    virtual ~GhRunner() = default;
+
+    // Runs `gh <args>` in cwd. stdin_data (when non-empty) is the request body of `gh api`.
+    // A non-zero exit is NOT an error here: the caller decides; spawn failures are.
+    [[nodiscard]] virtual boost::asio::awaitable<std::expected<GhOutput, std::string>>
+    run(std::vector<std::string> args,
+        std::string_view stdin_data,
+        const std::filesystem::path& cwd) = 0;
+
+    [[nodiscard]] ForgeState& state() noexcept { return state_; }
+
+private:
+    ForgeState state_;
+};
+
+// The real runner: `gh` on PATH via run_command (own process group, stdin /dev/null, killed on
+// cancel or after the deadline). stdin_data goes through a temp file and `--input`.
+class ProcessGhRunner final : public GhRunner {
+public:
+    explicit ProcessGhRunner(
+        std::filesystem::path scratch_dir,
+        std::chrono::milliseconds deadline = std::chrono::milliseconds(120'000));
+    ProcessGhRunner(const ProcessGhRunner&) = delete;
+    ProcessGhRunner& operator=(const ProcessGhRunner&) = delete;
+    ProcessGhRunner(ProcessGhRunner&&) = delete;
+    ProcessGhRunner& operator=(ProcessGhRunner&&) = delete;
+    ~ProcessGhRunner() override;
+
+    [[nodiscard]] boost::asio::awaitable<std::expected<GhOutput, std::string>>
+    run(std::vector<std::string> args,
+        std::string_view stdin_data,
+        const std::filesystem::path& cwd) override;
+
+private:
+    std::filesystem::path scratch_dir_;
+    std::chrono::milliseconds deadline_;
+};
+
+// "gh api graphql …" style label for errors: the first words, never the query or a body.
+[[nodiscard]] std::string describe(const std::vector<std::string>& args);
+
+// Runs gh and parses stdout as JSON. Non-zero exit → error with the stderr tail; non-JSON → error
+// naming the command and an excerpt (gh printed a page, not data).
+[[nodiscard]] boost::asio::awaitable<std::expected<boost::json::value, std::string>>
+run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd);
+
+// Same, keeping stdout as text (logs, URLs).
+[[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
+run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd);
+
+// The PR the tool targets: `pr` when given, else the current branch's PR (`gh pr view`).
+[[nodiscard]] boost::asio::awaitable<std::expected<std::int64_t, std::string>>
+resolve_pr(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem::path& cwd);
+
+// The text of a JSON value at a path of keys, or "" (GitHub omits null branches freely).
+[[nodiscard]] std::string str_at(const boost::json::value& v,
+                                 std::initializer_list<std::string_view> path);
+[[nodiscard]] const boost::json::value* at(const boost::json::value& v,
+                                           std::initializer_list<std::string_view> path);
+
+} // namespace lol::tools::forge
