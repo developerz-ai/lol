@@ -46,8 +46,9 @@ for m in "${mutants[@]}"; do
     echo "FAIL: mutation '$m' did not apply"
     exit 1
   fi
-  run >"$log" 2>&1  # to a file: a verbose run is never held in memory
-  rc=$?
+  # Only the last MiB is kept (the summary is at the end): a noisy mutant cannot fill the disk.
+  run 2>&1 | tail -c 1048576 >"$log"
+  rc=${PIPESTATUS[0]}
   # A kill is a test-unit summary with failures or errors in tests; a load error before the
   # runner starts prints no summary and is not a kill.
   summary=$(grep -E '^[0-9]+ tests, [0-9]+ assertions, [0-9]+ failures, [0-9]+ errors' "$log" | tail -1)

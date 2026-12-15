@@ -9,7 +9,8 @@ tool calls answered by six concurrent subagent streams, and the judge.
 Negative controls for the selftest (set by a wrapper script, since lol-bench gives lol a clean
 environment): FAKE_LOL_SERIAL=1 runs the subagents one after another, FAKE_LOL_HANG=1 makes
 `-v` hang, FAKE_LOL_SPACED=1 prints events with spaces after separators, FAKE_LOL_NESTED=1
-prints text only nested inside another event ({"t":"status","detail":{"t":"text"}}).
+prints text only nested inside another event ({"t":"status","detail":{"t":"text"}}),
+FAKE_LOL_ARRAY=1 prints text events wrapped in an array ([{"t":"text"}]).
 """
 
 import json
@@ -24,6 +25,7 @@ SERIAL = os.environ.get("FAKE_LOL_SERIAL") == "1"
 HANG = os.environ.get("FAKE_LOL_HANG") == "1"
 SPACED = os.environ.get("FAKE_LOL_SPACED") == "1"
 NESTED = os.environ.get("FAKE_LOL_NESTED") == "1"
+ARRAY = os.environ.get("FAKE_LOL_ARRAY") == "1"
 
 
 def emit(event):
@@ -64,6 +66,8 @@ def headless(prompt):
     def show(delta):
         if NESTED:
             emit({"t": "status", "detail": {"t": "text", "delta": delta}})
+        elif ARRAY:
+            emit([{"t": "text", "agent": "main", "delta": delta}])
         else:
             emit({"t": "text", "agent": "main", "delta": delta})
 

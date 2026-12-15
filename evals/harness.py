@@ -34,7 +34,8 @@ Isolation: setup and checker commands get an allowlisted environment, no credent
 upstream and agent-written code). Each run works in its own dir outside this repo, with a
 private copy of the clone cache that is chmod 0 while an agent runs. This keeps an honest agent
 from stumbling on the answer; it is not a sandbox against an adversarial one (the upstream fix
-is public on GitHub).
+is public on GitHub). Checkers keep HOME, where the toolchains live: run the eval as a dedicated
+user whose HOME holds no credentials (no ~/.netrc, ~/.git-credentials, cloud configs).
 """
 
 from __future__ import annotations
@@ -157,10 +158,13 @@ def load_tasks(tasks_dir: Path, only: list[str] | None = None) -> list[Task]:
 
 # Setup and checker commands run upstream and agent-written code: they get an allowlisted
 # environment (what toolchains need to find themselves), never the caller's credentials.
+# Explicit names only, no wildcard (a tool's FOO_TOKEN could match one). HOME stays: the
+# toolchains live under it. Running checkers as another user is the deployment's choice.
 ENV_ALLOW = re.compile(
-    r"^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|TERM|TMPDIR|TZ|LC_[A-Z]+|XDG_[A-Z_]+"
+    r"^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LANGUAGE|TERM|TMPDIR|TZ|LC_[A-Z]+"
+    r"|XDG_CACHE_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_RUNTIME_DIR"
     r"|CARGO_HOME|RUSTUP_HOME|RUSTUP_TOOLCHAIN|UV_CACHE_DIR|UV_PYTHON_INSTALL_DIR|RBENV_ROOT"
-    r"|RBENV_VERSION|GEM_HOME|GEM_PATH|NVM_DIR|NPM_CONFIG_CACHE|MISE_[A-Z_]+|PYENV_ROOT)$"
+    r"|RBENV_VERSION|GEM_HOME|GEM_PATH|NVM_DIR|NPM_CONFIG_CACHE|PYENV_ROOT)$"
 )
 MAX_CAPTURE = 64 << 20  # a command's stdout kept whole (git diffs); larger is an error
 MAX_SPOOL = 256 << 20  # stdout + stderr on disk; a command writing more is stopped
@@ -270,6 +274,8 @@ def run_cmd(cmd, cwd: Path, env=None, timeout: float | None = None) -> Ran:
         finally:
             kill_tree(proc.pid)
             code = proc.wait()
+        # Measured again once everything is dead: a command can exit between two polls.
+        over = over or os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size > MAX_SPOOL
         err.seek(0, os.SEEK_END)
         err.seek(max(0, err.tell() - TAIL))
         return Ran(code if finished else None, out, err.read().decode(errors="replace"), over)
@@ -318,8 +324,18 @@ class Workspace:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", task.repo.removesuffix(".git").split("://")[-1])
         shared = self.shared / f"{name}.git"
         if not shared.exists():
+            # Cloned under a private name and published by rename: a concurrent run sees either
+            # no mirror or a complete one, never a half-written clone.
             self.shared.mkdir(parents=True, exist_ok=True)
-            sh(["git", "clone", "--bare", "--quiet", task.repo, str(shared)], cwd=self.shared)
+            staging = self.shared / f".{name}.{os.getpid()}.tmp"
+            shutil.rmtree(staging, ignore_errors=True)
+            sh(["git", "clone", "--bare", "--quiet", task.repo, str(staging)], cwd=self.shared)
+            try:
+                staging.rename(shared)
+            except OSError:
+                if not shared.exists():
+                    raise
+                shutil.rmtree(staging, ignore_errors=True)  # another run published it first
         for sha in (task.base, task.gold):
             if run_cmd(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=shared).returncode != 0:
                 git("fetch", "--quiet", "origin", sha, cwd=shared)
@@ -412,8 +428,9 @@ def grade(ws: Workspace, task: Task, work: Path, timeout_s: float) -> tuple[bool
             raise EvalError(f"checker wrote over {MAX_SPOOL >> 20} MiB")
         if r.returncode is None:
             raise EvalError(f"checker timed out after {timeout_s:.0f} s\n{r.out_tail()}")
-        if r.returncode in (126, 127) or r.returncode > 128:
-            # bash: not executable, not found, killed by a signal: the checker did not run.
+        if r.returncode < 0 or r.returncode in (126, 127) or r.returncode > 128:
+            # A signal (negative from Popen, 128+n from bash), not executable, not found: the
+            # checker did not reach a verdict.
             raise EvalError(f"checker could not run (exit {r.returncode})\n{r.err_tail or r.out_tail()}")
         return r.returncode == 0, (r.out_tail() + r.err_tail)[-3000:]
     finally:
@@ -657,9 +674,12 @@ class Spend:
         if self.cap is None:
             return None
         spent = self.spent()
-        if spent >= self.cap:
+        # Rounded down to the 4 decimals agents are given, so no attempt is offered more than
+        # what is left.
+        left = math.floor((self.cap - spent) * 10_000 + 1e-9) / 10_000  # 1e-9: float noise
+        if left <= 0:
             raise SpendCapError(f"spend cap ${self.cap:.2f} reached (spent ${spent:.4f}): run stopped")
-        return self.cap - spent
+        return left
 
     def reconcile(self) -> None:
         """After every attempt, the last one included: the spend must be known and within cap."""

@@ -220,6 +220,23 @@ class TestHarness(unittest.TestCase):
             [json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0.1}), None])
         self.assertIsNone(usage.cost_usd)
 
+    def test_the_budget_offered_is_rounded_down(self):
+        self.assertEqual(harness.Spend(1.00006).remaining(), 1.0)
+        spend = harness.Spend(0.00009)
+        with self.assertRaisesRegex(harness.SpendCapError, "reached"):
+            spend.remaining()
+
+    def test_a_command_that_exits_after_writing_past_the_limit_is_still_stopped(self):
+        with mock.patch.object(harness, "MAX_SPOOL", 100):
+            with self.assertRaisesRegex(harness.EvalError, "wrote over"):
+                harness.sh("head -c 1000 /dev/zero", cwd=self.fx.tmp, timeout=30)
+
+    def test_a_checker_killed_by_a_signal_is_an_error_not_a_verdict(self):
+        self.fx.add_task("02-killed", check="kill -TERM $$")
+        task = harness.load_tasks(self.fx.tasks, ["02-killed"])[0]
+        row = harness.run_task(self.ws, task, harness.NullAgent(), 1, 0, harness.Spend(None), 60, "t")
+        self.assertIn("could not run", row["error"])
+
     def test_a_timed_out_attempt_is_still_charged(self):
         agent = self.fake_lol("""
             import time

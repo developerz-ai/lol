@@ -44,8 +44,9 @@ for m in "${mutants[@]}"; do
     echo "FAIL: mutation '$m' did not apply"
     exit 1
   fi
-  run >"$log" 2>&1  # to a file: a verbose run is never held in memory
-  rc=$?
+  # Only the last MiB is kept (the summary is at the end): a noisy mutant cannot fill the disk.
+  run 2>&1 | tail -c 1048576 >"$log"
+  rc=${PIPESTATUS[0]}
   # A kill is a reported test failure; a crash, a type error or a collection error is not.
   if [ $rc -eq 0 ]; then
     echo "FAIL: tests still pass with mutation '$m'"

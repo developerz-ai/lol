@@ -51,6 +51,7 @@ wrapper serial FAKE_LOL_SERIAL=1
 wrapper hang FAKE_LOL_HANG=1
 wrapper spaced FAKE_LOL_SPACED=1
 wrapper nested FAKE_LOL_NESTED=1
+wrapper array FAKE_LOL_ARRAY=1
 if "$bench_harness" run --lol "$tmp/serial" --only stream_rss_mb --runs 1 --out "$tmp/s.json" 2>"$tmp/serial.log"; then
   fail "six subagents streamed one after another passed as six concurrent streams"
 fi
@@ -59,6 +60,9 @@ if "$bench_harness" run --lol "$tmp/hang" --only startup_ms --runs 1 --slow 0.2 
   fail "a hanging lol -v was measured as a success"
 fi
 grep -q "still running" "$tmp/hang.log" || { cat "$tmp/hang.log" >&2; fail "a hang not reported as such"; }
+if "$bench_harness" run --lol "$tmp/array" --only first_token_ms --runs 3 --out "$tmp/a.json" 2>/dev/null; then
+  fail "a text event inside a JSON array counted as the first token"
+fi
 if "$bench_harness" run --lol "$tmp/nested" --only first_token_ms --runs 3 --out "$tmp/n.json" 2>/dev/null; then
   fail "a text event nested inside another event counted as the first token"
 fi

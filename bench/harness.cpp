@@ -1224,9 +1224,9 @@ Result<double> measure_stream_rss(const Options& o) {
 // The value of the top-level "t" key of one JSON object line, if it is a string. Nested
 // objects and strings are skipped, so {"t":"done","detail":{"t":"text"}} yields "done".
 std::optional<std::string_view> top_level_t(std::string_view line) {
-    size_t i = line.find('{');
-    if (i == std::string_view::npos) {
-        return std::nullopt;
+    size_t i = line.find_first_not_of(" \t\r");
+    if (i == std::string_view::npos || line[i] != '{') {
+        return std::nullopt; // the root must be an object, not an array holding one
     }
     int depth = 0;
     bool expect_key = false;
