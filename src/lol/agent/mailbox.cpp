@@ -1,0 +1,109 @@
+#include "lol/agent/mailbox.hpp"
+
+#include "lol/agent/ports.hpp"
+
+#include <format>
+
+namespace lol::agent {
+
+void Mailbox::post(Mail mail) {
+    std::scoped_lock lock(mu_);
+    queue_.push_back(std::move(mail));
+}
+
+std::vector<Mail> Mailbox::drain() {
+    std::scoped_lock lock(mu_);
+    std::vector<Mail> out(std::make_move_iterator(queue_.begin()),
+                          std::make_move_iterator(queue_.end()));
+    queue_.clear();
+    return out;
+}
+
+bool Mailbox::empty() const {
+    std::scoped_lock lock(mu_);
+    return queue_.empty();
+}
+
+std::shared_ptr<Mailbox> PostOffice::join(std::string name) {
+    std::scoped_lock lock(mu_);
+    auto& box = boxes_[std::move(name)];
+    if (!box) {
+        box = std::make_shared<Mailbox>();
+    }
+    return box;
+}
+
+void PostOffice::attach(std::string name, std::shared_ptr<Mailbox> box) {
+    std::scoped_lock lock(mu_);
+    boxes_[std::move(name)] = std::move(box);
+}
+
+void PostOffice::leave(std::string_view name) {
+    std::scoped_lock lock(mu_);
+    if (auto it = boxes_.find(name); it != boxes_.end()) {
+        boxes_.erase(it);
+    }
+}
+
+std::vector<std::string> PostOffice::names() const {
+    std::scoped_lock lock(mu_);
+    std::vector<std::string> out;
+    for (const auto& [name, box] : boxes_) {
+        out.push_back(name);
+    }
+    return out;
+}
+
+std::expected<std::string, std::string>
+PostOffice::send(std::string_view from, std::string_view to, std::string_view text) {
+    if (text.empty()) {
+        return std::unexpected("empty message: nothing sent");
+    }
+    std::vector<std::pair<std::string, std::shared_ptr<Mailbox>>> targets;
+    {
+        std::scoped_lock lock(mu_);
+        if (to == "all") {
+            for (const auto& [name, box] : boxes_) {
+                if (name != from) {
+                    targets.emplace_back(name, box);
+                }
+            }
+        } else if (auto it = boxes_.find(to); it != boxes_.end()) {
+            targets.emplace_back(it->first, it->second);
+        } else {
+            std::string live;
+            for (const auto& [name, box] : boxes_) {
+                live += live.empty() ? name : ", " + name;
+            }
+            return std::unexpected(
+                std::format("no agent named {}; live: {}", to, live.empty() ? "none" : live));
+        }
+    }
+    if (targets.empty()) {
+        return std::unexpected("no other agent is live: nothing sent");
+    }
+    for (const auto& [name, box] : targets) {
+        box->post(Mail{std::string(from), std::string(text)});
+    }
+    observer_.on_mail(from, to, text);
+    if (to == "all") {
+        return std::format("delivered to {} agents at their next tool boundary", targets.size());
+    }
+    return std::format("delivered at {}'s next tool boundary", to);
+}
+
+std::expected<std::string, std::string> PostOffice::route_user(std::string_view line) {
+    if (line.starts_with('@')) {
+        auto space = line.find(' ');
+        if (space != std::string_view::npos && space > 1) {
+            return send("you", line.substr(1, space - 1), line.substr(space + 1));
+        }
+    }
+    return send("you", "main", line);
+}
+
+std::string render_mail(const Mail& mail) {
+    return std::format("<lol-reminder>✉ from {}: {}</lol-reminder>", mail.from, mail.text);
+}
+
+} // namespace lol::agent

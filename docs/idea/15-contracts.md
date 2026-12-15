@@ -44,7 +44,7 @@ All paths absolute or relative to the session cwd. Every result is text; errors 
 | `write` | `{path, content}` | `wrote N lines`; rejects omission placeholders (`... rest of code`) |
 | `grep` | `{pattern, path?, glob?, context?: int, case_insensitive?: bool, max?: int (default 200)}` | `path:line:text`; via `rg --json` when present |
 | `glob` | `{pattern, path?}` | paths, mtime-desc, max 500 |
-| `task` | `{role: string, prompt: string, files_owned?: [glob], model?: ref, background?: bool, id?: string (follow-up to a live agent)}` | the subagent's final message, prefixed `agent <name> · <tokens> tok · <dur>` |
+| `task` | `{role: string, prompt: string, why?: string (what the answer feeds; fills the brief's "Why"), files_owned?: [glob], model?: ref, background?: bool, id?: string (follow-up to a live agent)}` | the subagent's final message, prefixed `agent <name> · <tokens> tok · <dur>` |
 | `todo` | `{items: [{text, status: pending|in_progress|done}]}` (full list replace) | the rendered list |
 | `send` | `{to: "main" \| "<agent name>" \| "all", text: string}` | `delivered at <agent>'s next tool boundary`; inbound mail arrives as `<lol-reminder>✉ from <sender>: …</lol-reminder>` ([05](05-subagents.md) § Mailbox) |
 | `fetch` | `{urls: [string] (1–20), raw?: bool, question?: string}` | per URL: final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path. `question` → a cheap-model pass keeps only what answers it (raw page never enters the main context) |
@@ -89,14 +89,14 @@ Rules: every call is one `gh api` (REST or GraphQL) batch, never one call per ch
 
 **File-state contract** (per agent run, `tools/file_state`): a map `abs path → (content hash, last op)`. `write` over an existing file the agent never read → error "read it first". `edit` when the on-disk hash differs from the last read/write → error "changed on disk since you read it (by: user / another agent / a command); re-read". Paths changed on disk are reported to the model through a reminder (below), not discovered by surprise.
 
-**Per-step output budget**: one model step may fire many tool calls in parallel; their model-visible output together is capped at 60 KB. Past the cap, each further result in that step is spilled whole to `tmp/lol/out/<id>.txt` and replaced by `output saved: <path> (<lines> lines) — page it with read/grep`. The first results are always shown verbatim.
+**Per-step output budget**: one model step may fire many tool calls in parallel; their model-visible output together is capped at 60 KB. Results are shown verbatim while they fit; any result that would pass the cap (a single oversized one included) is spilled whole to `tmp/lol/out/<id>.txt` and replaced by its first 2 KB plus `[… output saved: <path> (<lines> lines, <bytes> bytes) — page it with read/grep]`.
 
 **Reminders channel**: things lol learns between steps (a file changed on disk, a background task finished, a queued user message arrived, an MCP server came online, context is at 75 %) are appended as `<lol-reminder>…</lol-reminder>` to the **next tool result's text** (or to the next user turn when no tool result is pending). Never a new system message, never a rewrite of earlier history: the cached prefix stays byte-stable.
 
 Tool-call repair before validation: names matched by alias, then case-, then separator-insensitive (`read_file`, `ReadFile`, `read-file` → `read`) when unambiguous; an unknown name returns `unknown tool <x>; available: …`. Alias table: (`Bash|shell|run_shell_command→bash`, `Read|read_file|view→read`, `Edit|str_replace|replace→edit`, `Write|write_file→write`); args: stringified JSON → object, `"20"`→20, `"true"`→true, `null` → omitted. Unrepairable → error result with the schema.
 
 ## 4. Done-when and the judge
-- `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → lol derives items with one `judge`-role call from the goal.
+- `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → the judge derives the items from the goal inside its own verdict call (no extra round trip).
 - Evidence bundle sent to the judge after each `end_turn`: goal; items; the final assistant text; every `bash` call this run as `cmd → exit code` (last 40); `git diff --stat` vs the run's start commit; PR states (`gh pr list --author @me --json number,state,mergedAt,statusCheckRollup` when `gh` exists); `status.yml` of a plan in the goal.
 - Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` → climb one rung of the escalation ladder ([03](03-agent-loop.md)); progress resets it; stop a thread only after rung 4 also makes no progress, with what was tried in Deferred.
 

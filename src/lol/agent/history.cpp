@@ -1,0 +1,78 @@
+#include "lol/agent/history.hpp"
+
+#include <boost/json/serialize.hpp>
+
+#include <algorithm>
+
+namespace lol::agent {
+
+provider::Message user_message(std::string text) {
+    provider::Message m;
+    m.role = provider::Role::user;
+    m.parts.emplace_back(provider::Text{std::move(text)});
+    return m;
+}
+
+std::vector<const provider::ToolCall*> tool_calls_of(const provider::Message& message) {
+    std::vector<const provider::ToolCall*> out;
+    for (const auto& part : message.parts) {
+        if (const auto* c = std::get_if<provider::ToolCall>(&part)) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+bool is_tool_result_turn(const provider::Message& message) {
+    return !message.parts.empty() &&
+           std::ranges::all_of(message.parts, [](const provider::Part& p) {
+               return std::holds_alternative<provider::ToolResult>(p);
+           });
+}
+
+std::size_t wire_bytes(const provider::Message& message) {
+    std::size_t n = 0;
+    for (const auto& part : message.parts) {
+        if (const auto* t = std::get_if<provider::Text>(&part)) {
+            n += t->text.size();
+        } else if (const auto* th = std::get_if<provider::Thinking>(&part)) {
+            n += th->text.size();
+        } else if (const auto* c = std::get_if<provider::ToolCall>(&part)) {
+            n += c->name.size() + boost::json::serialize(c->args).size();
+        } else if (const auto* r = std::get_if<provider::ToolResult>(&part)) {
+            n += r->content.size();
+        } else if (const auto* img = std::get_if<provider::Image>(&part)) {
+            n += img->base64.size() / 4; // images bill far below their base64 size
+        }
+    }
+    return n;
+}
+
+std::string_view utf8_prefix(std::string_view text, std::size_t max) {
+    if (text.size() <= max) {
+        return text;
+    }
+    auto end = max;
+    // Back off continuation bytes (10xxxxxx): the cut lands before the character they belong to.
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) {
+        --end;
+    }
+    return text.substr(0, end);
+}
+
+std::string_view first_line(std::string_view text, std::size_t max) {
+    return utf8_prefix(text.substr(0, text.find('\n')), max);
+}
+
+bool append_to_last_result(provider::Message& message, std::string_view text) {
+    for (auto it = message.parts.rbegin(); it != message.parts.rend(); ++it) {
+        if (auto* r = std::get_if<provider::ToolResult>(&*it)) {
+            r->content += '\n';
+            r->content += text;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace lol::agent

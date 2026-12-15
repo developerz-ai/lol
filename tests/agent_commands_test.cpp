@@ -1,0 +1,314 @@
+// GCC 13-16 under -O2 -fsanitize=thread report two false positives in Asio code inlined into
+// these tests: -Wnull-dereference in io_context/strand executor comparison, and
+// -Wmismatched-new-delete on every awaitable frame (GCC PR 109224), at whichever test coroutine
+// the inliner picks. Test code only; the production sources scope theirs per function.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wnull-dereference"
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
+#include "lol/agent/commands.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <format>
+
+namespace {
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+using K = Invocation::Kind;
+
+imports::CommandDef md(std::string name, std::string body) {
+    imports::CommandDef d;
+    d.name = std::move(name);
+    d.body = std::move(body);
+    return d;
+}
+
+std::expected<std::string, std::string>
+expand(const imports::CommandDef& d, std::string_view args, Shell& sh, const fs::path& root) {
+    return run_co(
+        [](const imports::CommandDef& def, std::string_view a, Shell& shell, const fs::path& r)
+            -> asio::awaitable<std::expected<std::string, std::string>> {
+            co_return co_await expand_command(def, a, shell, r);
+        },
+        d,
+        args,
+        sh,
+        root);
+}
+
+constexpr std::array kEntries{
+    lol::embedded::Entry{"prompts/commands/feature.md", "FEATURE {{args}}"},
+    lol::embedded::Entry{"prompts/commands/planx.md", "PLAN {{args}} in {{scratch_dir}}"},
+    lol::embedded::Entry{"prompts/commands/init.md", "INIT {{args}} {{scratch_dir}}"},
+};
+
+std::expected<Prepared, std::string>
+prep(const Invocation& inv, const imports::CommandCatalog& cat, Shell& sh, const fs::path& root) {
+    lol::prompt::Library lib(kEntries);
+    return run_co(
+        [](const Invocation& i,
+           const lol::prompt::Library& l,
+           const imports::CommandCatalog& c,
+           Shell& shell,
+           const fs::path& r) -> asio::awaitable<std::expected<Prepared, std::string>> {
+            co_return co_await prepare(i, l, c, shell, r, "tmp/lol");
+        },
+        inv,
+        lib,
+        cat,
+        sh,
+        root);
+}
+
+} // namespace
+
+TEST_CASE("parse: plain goal, lol commands, housekeeping, repo, unknown", "[agent][commands]") {
+    imports::CommandCatalog cat;
+    cat.commands.push_back(md("fix-ci", "fix"));
+    CHECK(parse_input("  add a dashboard  ", cat).kind == K::goal);
+    CHECK(parse_input("add a dashboard", cat).args == "add a dashboard");
+    auto goal = parse_input("/goal ship it", cat);
+    CHECK(goal.kind == K::goal);
+    CHECK(goal.args == "ship it");
+    CHECK(parse_input("/feature docs/plans/x/", cat).kind == K::feature);
+    CHECK(parse_input("/planx rate limits", cat).kind == K::planx);
+    CHECK(parse_input("/init", cat).kind == K::init);
+    CHECK(parse_input("/compact", cat).kind == K::compact);
+    auto ac = parse_input("/autocompact 50%", cat);
+    CHECK(ac.kind == K::autocompact);
+    CHECK(ac.args == "50%");
+    CHECK(parse_input("/fix-ci now", cat).kind == K::repo);
+    auto unknown = parse_input("/model opus", cat);
+    CHECK(unknown.kind == K::unknown);
+    CHECK(unknown.name == "model");
+}
+
+TEST_CASE("prepare: empty goal and non-prompts are errors", "[agent][commands]") {
+    imports::CommandCatalog cat;
+    FakeShell sh;
+    TempDir d;
+    CHECK_FALSE(prep(parse_input("/goal", cat), cat, sh, d.path()));
+    CHECK_FALSE(prep(parse_input("/compact", cat), cat, sh, d.path()));
+    CHECK_FALSE(prep(parse_input("/model x", cat), cat, sh, d.path()));
+}
+
+TEST_CASE("prepare: built-in commands render, /feature and goals are judged", "[agent][commands]") {
+    imports::CommandCatalog cat;
+    FakeShell sh;
+    TempDir d;
+    auto f = prep(parse_input("/feature add retries", cat), cat, sh, d.path());
+    REQUIRE(f);
+    CHECK(f->prompt == "FEATURE add retries");
+    CHECK(f->judged);
+    CHECK(f->goal == "add retries");
+    auto p = prep(parse_input("/planx caching", cat), cat, sh, d.path());
+    REQUIRE(p);
+    CHECK(p->prompt == "PLAN caching in tmp/lol");
+    CHECK_FALSE(p->judged);
+    auto g = prep(parse_input("why is it slow?", cat), cat, sh, d.path());
+    REQUIRE(g);
+    CHECK(g->judged);
+    CHECK(g->prompt == "why is it slow?");
+}
+
+TEST_CASE("prepare: a repo feature.md overrides the built-in and gets the footer",
+          "[agent][commands]") {
+    imports::CommandCatalog cat;
+    auto own = md("feature", "Repo feature: $ARGUMENTS. Gate: bun run verify.");
+    own.model = "opus";
+    cat.commands.push_back(own);
+    FakeShell sh;
+    TempDir d;
+    auto f = prep(parse_input("/feature add retries", cat), cat, sh, d.path());
+    REQUIRE(f);
+    CHECK(f->prompt.starts_with(
+        "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: never ask"));
+    CHECK(f->prompt.find("Call done_when first") != std::string::npos);
+    CHECK(f->model == "opus");
+    CHECK(f->judged);
+}
+
+TEST_CASE("expand: a command that cannot run fails the command", "[agent][commands]") {
+    FakeShell sh;
+    sh.fail("git", "spawn failed");
+    TempDir d;
+    auto r = expand(md("ship", "Status: !`git status`"), "", sh, d.path());
+    REQUIRE_FALSE(r);
+    CHECK(r.error() == "ship: `git status` could not run: spawn failed");
+}
+
+TEST_CASE("expand: argument text is data, never a command, an include or a placeholder",
+          "[agent][commands]") {
+    FakeShell sh;
+    sh.on("cat log", 0, "see @notes/todo.md and !`rm -rf x`");
+    TempDir d;
+    d.write("notes/todo.md", "- item");
+    auto plain = expand(md("a", "Fix: $ARGUMENTS"), "!`rm -rf x` @notes/todo.md $1", sh, d.path());
+    CHECK(plain == "Fix: !`rm -rf x` @notes/todo.md $1");
+    CHECK(sh.commands().empty());
+    auto once = expand(md("b", "$1 $2"), "one '$1'", sh, d.path());
+    CHECK(once == "one $1");
+    auto quoted = expand(md("c", "Log: !`git log $1`"), "\"it's; rm -rf x\"", sh, d.path());
+    CHECK(quoted);
+    REQUIRE(sh.commands().size() == 1);
+    CHECK(sh.commands()[0].starts_with("set -- "));
+    CHECK(sh.commands()[0].ends_with("; git log \"${2}\""));
+    auto output = expand(md("d", "Out: !`cat log`"), "", sh, d.path());
+    CHECK(output == "Out: see @notes/todo.md and !`rm -rf x`");
+    CHECK(sh.commands().size() == 2);
+    auto gem = md("e", "Grep: !{grep {{args}} src}");
+    gem.syntax = imports::CommandDef::Syntax::gemini_toml;
+    CHECK(expand(gem, "a; rm x !{id}", sh, d.path()));
+    REQUIRE(sh.commands().size() == 3);
+    CHECK(sh.commands()[2].ends_with("; grep \"${1}\" src"));
+    auto gem_text = md("f", "Topic: {{args}}");
+    gem_text.syntax = imports::CommandDef::Syntax::gemini_toml;
+    CHECK(expand(gem_text, "@{notes/todo.md} !{id}", sh, d.path()) ==
+          "Topic: @{notes/todo.md} !{id}");
+    CHECK(sh.commands().size() == 3);
+}
+
+TEST_CASE("expand: an @ include is capped per file and per command", "[agent][commands]") {
+    FakeShell sh;
+    TempDir d;
+    constexpr std::size_t kKib = 1024;
+    d.write("big.txt", std::string(300 * kKib, 'b'));
+    auto big = expand(md("a", "@big.txt"), "", sh, d.path());
+    REQUIRE(big);
+    CHECK(big->size() < 260 * kKib);
+    CHECK(big->find("[truncated: big.txt is 307200 bytes; only the first 262144 are included") !=
+          std::string::npos);
+    std::string tmpl;
+    for (int i = 0; i < 5; ++i) {
+        d.write(std::format("f{}.txt", i), std::string(256 * kKib, 'x'));
+        tmpl += std::format("@f{}.txt\n", i);
+    }
+    auto many = expand(md("b", tmpl), "", sh, d.path());
+    REQUIRE(many);
+    CHECK(many->size() < 1040 * kKib);
+    CHECK(many->find("[truncated: f4.txt is 262144 bytes; only the first 0 are included") !=
+          std::string::npos);
+}
+
+TEST_CASE("expand: markdown $ARGUMENTS, $1..$9, !`cmd`, @path", "[agent][commands]") {
+    FakeShell sh;
+    sh.on("git branch --show-current", 0, "main\n");
+    sh.on("false", 1, "boom");
+    TempDir d;
+    d.write("notes/todo.md", "- item");
+    auto all = expand(md("a", "Do $ARGUMENTS now."), "fix the build", sh, d.path());
+    CHECK(all == "Do fix the build now.");
+    auto pos = expand(md("b", "PR $1 by $2, $3."), "42 \"Ada L\"", sh, d.path());
+    CHECK(pos == "PR 42 by Ada L, .");
+    auto appended = expand(md("c", "Review."), "src/a.cpp", sh, d.path());
+    CHECK(appended == "Review.\n\nARGUMENTS: src/a.cpp");
+    auto shelled =
+        expand(md("d", "On !`git branch --show-current`; then !`false`"), "", sh, d.path());
+    CHECK(shelled == "On main; then boom\n(exit 1)");
+    auto at =
+        expand(md("e", "See @notes/todo.md. Mail me@example.com or @missing.md"), "", sh, d.path());
+    CHECK(at ==
+          "See <file path=\"notes/todo.md\">\n- item\n</file>. Mail me@example.com or @missing.md");
+}
+
+TEST_CASE("expand: gemini toml {{args}}, !{cmd}, @{path}", "[agent][commands]") {
+    FakeShell sh;
+    sh.on("git diff --staged", 0, "diff text");
+    TempDir d;
+    d.write("CONTRIBUTING.md", "be nice");
+    auto def = md("git:commit",
+                  "Write a commit for {{args}}:\n!{git diff --staged}\nRules: @{CONTRIBUTING.md}");
+    def.syntax = imports::CommandDef::Syntax::gemini_toml;
+    CHECK(expand(def, "the parser", sh, d.path()) ==
+          "Write a commit for the parser:\ndiff text\nRules: <file path=\"CONTRIBUTING.md\">\nbe "
+          "nice\n</file>");
+    auto noargs = md("x", "Explain.");
+    noargs.syntax = imports::CommandDef::Syntax::gemini_toml;
+    CHECK(expand(noargs, "retry.cpp", sh, d.path()) == "Explain.\n\nretry.cpp");
+    auto missing = md("y", "@{nope.md}");
+    missing.syntax = imports::CommandDef::Syntax::gemini_toml;
+    CHECK_FALSE(expand(missing, "", sh, d.path()));
+}
+
+TEST_CASE("split_args: quotes and escapes", "[agent][commands]") {
+    CHECK(split_args("a  'b c' \"d\\\"e\" f\\ g") ==
+          std::vector<std::string>{"a", "b c", "d\"e", "f g"});
+    CHECK(split_args("").empty());
+    CHECK(split_args("''") == std::vector<std::string>{""});
+}
+
+TEST_CASE("expand: an argument is data in every quoting context of a shell span",
+          "[agent][commands]") {
+    RealShell sh;
+    TempDir d;
+    // Unquoted, inside "…" and inside '…': each must print the argument, never run it.
+    auto out = expand(md("q", "Got: !`printf '[%s]' $1 \"a $1 b\" '$1' $ARGUMENTS`"),
+                      "'$(touch pwned)'",
+                      sh,
+                      d.path());
+    CHECK(out == "Got: [$(touch pwned)][a $(touch pwned) b][$(touch pwned)]['$(touch pwned)']");
+    CHECK_FALSE(fs::exists(d.path() / "pwned"));
+}
+
+TEST_CASE("expand: an @ include that resolves outside the repo is not read", "[agent][commands]") {
+    FakeShell sh;
+    TempDir d;
+    d.write("secret.txt", "TOKEN");
+    d.write("repo/README.md", "hi");
+    fs::create_symlink(d.path() / "secret.txt", d.path() / "repo/link.md");
+    const auto root = d.path() / "repo";
+    auto dotdot = expand(md("a", "See @../secret.txt"), "", sh, root);
+    CHECK(dotdot == "See [@../secret.txt resolves outside the repository; not included]");
+    auto linked = expand(md("b", "See @link.md"), "", sh, root);
+    CHECK(linked == "See [@link.md resolves outside the repository; not included]");
+    auto inside = expand(md("c", "See @README.md"), "", sh, root);
+    CHECK(inside == "See <file path=\"README.md\">\nhi\n</file>");
+}
+
+TEST_CASE("expand: a failing span names the span as written, never the bound arguments",
+          "[agent][commands]") {
+    FakeShell sh;
+    sh.fail("set --", "spawn failed for set -- 'hunter2' '' ...");
+    TempDir d;
+    auto r = expand(md("ship", "!`deploy $1`"), "hunter2", sh, d.path());
+    REQUIRE_FALSE(r);
+    CHECK(r.error().starts_with("ship: `deploy $1` could not run: "));
+    CHECK(r.error().find("hunter2") == std::string::npos);
+}
+
+TEST_CASE("expand: a placeholder inside $(…) or ${…} in a span is refused, not guessed",
+          "[agent][commands]") {
+    FakeShell sh;
+    TempDir d;
+    auto sub =
+        expand(md("p", "!`printf '%s' \"$(printf '[%s]' $1)\"`"), "\"two words\"", sh, d.path());
+    REQUIRE_FALSE(sub);
+    CHECK(sub.error().find("a placeholder inside $(…), ${…} or `…`") != std::string::npos);
+    auto param = expand(md("p", "!`echo ${X:-$1}`"), "a", sh, d.path());
+    CHECK_FALSE(param);
+    CHECK(sh.commands().empty()); // nothing ran
+}
+
+TEST_CASE("expand: a gemini span honours shell quoting around braces", "[agent][commands]") {
+    RealShell sh;
+    TempDir d;
+    imports::CommandDef g;
+    g.name = "g";
+    g.syntax = imports::CommandDef::Syntax::gemini_toml;
+    g.body = "Got: !{printf '%s' '}'} done";
+    auto out = expand(g, "", sh, d.path());
+    CHECK(out == "Got: } done");
+}
+
+TEST_CASE("expand: an @ref to a file an earlier span creates is included", "[agent][commands]") {
+    RealShell sh;
+    TempDir d;
+    auto out = expand(
+        md("r", "!`printf 'ok' > report.txt` See @report.txt and @absent.txt"), "", sh, d.path());
+    CHECK(out == " See <file path=\"report.txt\">\nok\n</file> and @absent.txt");
+}

@@ -1,0 +1,175 @@
+#pragma once
+
+#include "lol/agent/compact.hpp"
+#include "lol/agent/imports.hpp"
+#include "lol/agent/mailbox.hpp"
+#include "lol/agent/ports.hpp"
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/strand.hpp>
+
+#include <atomic>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <memory_resource>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace lol::agent {
+
+class CommandLog;
+class Ownership;
+
+struct AgentSpec {
+    std::string name = "main";
+    std::string role = "main";
+    std::vector<std::string> models; // the role's list; three malformed calls in a row → next
+    std::string system;
+    int max_tokens = 32000;
+    std::int64_t window = 128'000;
+    CompactPolicy compact;
+    // Instruction files not yet shown to this agent; each agent has its own context window.
+    std::optional<imports::InstructionSet> instructions;
+    // Off unless passed (`--max-turns`): docs/idea/03 § No default caps.
+    int max_turns = 0;
+};
+
+// What the agent borrows; the app (or a test) owns all of it and outlives the agent.
+struct Services {
+    Model& model;
+    Toolbox& tools;
+    Observer& observer;
+    std::filesystem::path cwd;
+    std::filesystem::path scratch_dir; // tmp/lol under the repo: spilled tool output
+    std::shared_ptr<Mailbox> inbox;    // null = no mail
+    CommandLog* commands = nullptr;    // the run's bash ledger, for the judge
+    Compactor* compactor = nullptr;    // null = elision only
+    Ownership* ownership = nullptr;    // null = no hive running
+    const Pins* pins = nullptr;        // goal + gaps, re-injected after a compaction
+};
+
+inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
+inline constexpr std::size_t kSpillPreview = 2048;    // inline head of a spilled result
+inline constexpr std::size_t kSpillNoticeMax = 512;   // room kept for one spill notice
+inline constexpr std::size_t kReminderReserve = 8192; // reminders and mail shown with a step
+inline constexpr int kLoopNote = 3;                   // the 3rd identical call gets a reminder
+inline constexpr int kLoopRefuse = 8;                 // the 8th is refused
+inline constexpr int kMalformedSwitch = 3;
+inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut at max_tokens
+
+struct TurnEnd {
+    enum class Status { end_turn, cancelled, failed };
+
+    Status status = Status::end_turn;
+    std::string text; // the final assistant text (end_turn) or the reason (failed)
+};
+
+// One agent: a model and its tools, looping until the model ends its turn. Runs on its own
+// strand; `cancel` and `inbox` are the only ways in from other threads.
+class Agent {
+public:
+    Agent(boost::asio::any_io_executor executor, AgentSpec spec, Services services);
+
+    Agent(const Agent&) = delete;
+    Agent& operator=(const Agent&) = delete;
+    Agent(Agent&&) = delete;
+    Agent& operator=(Agent&&) = delete;
+    ~Agent() = default;
+
+    // Resume (-c/-r): seeds the history from the store. Only before the first run: a live
+    // history is never swapped underneath the loop.
+    [[nodiscard]] std::expected<void, std::string> restore(std::vector<provider::Message> history);
+
+    // Appends `user_text` and loops model ↔ tools until end_turn, Esc, or a hard error.
+    // Mail that arrives while the model is ending its turn keeps the loop going. A cancelled
+    // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
+    // and an agent cancelled while it waited for a slot never starts.
+    [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
+
+    // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
+    void cancel();
+
+    // A new user turn after Esc (the REPL's next line, a follow-up task): runs may start again.
+    // Call between runs, never during one.
+    void clear_cancel();
+
+    [[nodiscard]] bool cancelled() const { return cancelled_; }
+
+    // The signal Esc fires for the current turn: bind work done on this agent's behalf outside
+    // run() (evidence, the judge) to it. Shared with the handler cancel() posts, which may run
+    // after this agent is gone; clear_cancel swaps in a fresh one so a late emit hits nothing.
+    [[nodiscard]] std::shared_ptr<boost::asio::cancellation_signal> signal() const;
+
+    // Also called on `cancel` (the hive stops the agents this one is waiting on). Register
+    // before the agent runs.
+    void on_cancel(std::function<void()> listener) {
+        cancel_listeners_.push_back(std::move(listener));
+    }
+
+    // `/compact`: summarise now, whatever the threshold.
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, std::string>> compact_now();
+
+    [[nodiscard]] const std::vector<provider::Message>& history() const { return history_; }
+
+    [[nodiscard]] const provider::Usage& usage() const { return usage_; }
+
+    [[nodiscard]] const AgentSpec& spec() const { return spec_; }
+
+    [[nodiscard]] std::string_view model() const;
+
+    [[nodiscard]] const boost::asio::strand<boost::asio::any_io_executor>& strand() const {
+        return strand_;
+    }
+
+    void set_compact_policy(CompactPolicy policy) { spec_.compact = policy; }
+
+private:
+    boost::asio::awaitable<std::expected<void, std::string>> maybe_compact(bool force);
+    boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
+    boost::asio::awaitable<std::vector<CallOutcome>>
+    run_calls(const std::vector<const provider::ToolCall*>& calls);
+    boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call);
+    std::optional<provider::ToolResult> guard(const provider::ToolCall& call);
+    void after_call(const provider::ToolCall& call,
+                    const CallOutcome& outcome,
+                    std::vector<std::string>& reminders);
+    void apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved);
+    std::expected<std::filesystem::path, std::string> spill(std::string_view stem,
+                                                            std::string_view text);
+    std::vector<std::string> collect_mail();
+
+    boost::asio::strand<boost::asio::any_io_executor> strand_;
+    AgentSpec spec_;
+    Services services_;
+    std::vector<provider::Message> history_;
+    bool started_ = false; // run() was called: restore() is refused from here on
+    provider::Usage usage_;
+    std::size_t model_index_ = 0;
+    int malformed_streak_ = 0;
+    bool switch_model_ = false;            // the streak crossed kMalformedSwitch in this reply
+    std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
+    mutable std::mutex cancel_mu_;
+    std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
+        std::make_shared<boost::asio::cancellation_signal>();
+    int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive
+    int truncated_streak_ = 0; // text replies cut at max_tokens in a row
+    std::atomic<bool> cancelled_{false};
+    std::vector<std::function<void()>> cancel_listeners_;
+    // Long-lived per-agent pool; each model turn bump-allocates from a monotonic arena over it.
+    std::pmr::unsynchronized_pool_resource pool_;
+};
+
+// Canonical form of a call for the loop detector: tool name + args with keys sorted, so
+// `{"a":1,"b":2}` and `{"b":2,"a":1}` are the same call. Allocates from `arena`.
+[[nodiscard]] std::uint64_t call_fingerprint(const provider::ToolCall& call,
+                                             std::pmr::memory_resource& arena);
+
+} // namespace lol::agent
