@@ -12,7 +12,7 @@ namespace lol::e2e {
 
 // A recorded model behind FakeProvider. Requests are routed by what lol's own prompts put in
 // them, so the script does not depend on how many calls lol makes or in which order:
-// - GET …/models                           → the one model id
+// - GET …/models                           → the model ids
 // - the judge prompt (prompts/judge.md)    → the next verdict
 // - compact / pulse prompts                → a short canned summary
 // - a subagent (prompts/subagent.md) whose task carries an agent marker → that agent's turns
@@ -25,6 +25,8 @@ public:
 
     explicit ScriptedModel(std::string model_id);
 
+    // Another id GET …/models lists after the first; the same script answers for it.
+    ScriptedModel& also_lists(std::string model_id);
     ScriptedModel& main(std::vector<Turn> turns);
     ScriptedModel& agent(std::string marker, std::vector<Turn> turns);
     // Raw judge JSON answers, in order; the last one repeats.
@@ -49,6 +51,7 @@ private:
 
     struct State {
         std::string model_id;
+        std::vector<std::string> listed;
         std::vector<Turn> main;
         std::vector<Agent> agents;
         std::vector<std::string> verdicts;

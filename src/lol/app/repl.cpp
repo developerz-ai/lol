@@ -133,10 +133,11 @@ private:
 // line entered while a run works is queued for its next tool boundary; Esc cancels.
 class Handler final : public ui::ReplHandler {
 public:
-    Handler(Session& session, ScreenObserver& out, ui::Screen& screen)
+    Handler(Session& session, ScreenObserver& out, ui::Screen& screen, const ui::Style& style)
         : session_(session)
         , out_(out)
         , screen_(screen)
+        , style_(style)
         , worker_([this](const std::stop_token& stop) { work(stop); }) {}
 
     ~Handler() override {
@@ -167,8 +168,11 @@ public:
             return;
         }
         if (input.kind == K::command && input.name == "model") {
-            out_.say(std::format("model: {} (change it with lol -m, or ask: \"use <model> for …\")",
-                                 session_.model()));
+            if (busy_) {
+                out_.say("/model runs between turns: wait for this one, or Esc");
+                return;
+            }
+            choose_model(input.text);
             return;
         }
         std::string line;
@@ -244,7 +248,69 @@ public:
 
     [[nodiscard]] bool busy() const override { return busy_; }
 
+    // A picker owns the frame rows: the status ticker leaves them alone.
+    [[nodiscard]] bool picking() const { return picking_; }
+
 private:
+    // `/model` (the picker) and `/model <ref>`. On the REPL thread between two prompts, so the
+    // editor is not reading the keyboard, and no run is using the model.
+    void choose_model(const std::string& text) {
+        const auto listing = session_.list_models();
+        for (const auto& why : listing.failed) {
+            out_.say("no model list from " + why);
+        }
+        std::expected<std::string, Error> ref;
+        if (text.empty()) {
+            auto picked = pick_model(listing);
+            if (!picked && picked.error().code == ui::Code::cancelled) {
+                out_.say("model: " + session_.model() + " (unchanged)");
+                return;
+            }
+            if (picked) {
+                ref = picked->provider + "/" + picked->model;
+            } else {
+                ref = std::unexpected(Error{.exit = Exit::stopped,
+                                            .message = std::move(picked.error().message),
+                                            .fix = std::move(picked.error().fix)});
+            }
+        } else {
+            ref = session_.match_model(text, listing);
+        }
+        if (ref) {
+            if (auto ok = session_.switch_model(*ref); !ok) {
+                ref = std::unexpected(std::move(ok.error()));
+            }
+        }
+        if (!ref) {
+            const auto& e = ref.error();
+            out_.say("/model: " + e.message + (e.fix.empty() ? "" : " (fix: " + e.fix + ")"));
+            return;
+        }
+        out_.say(std::format("model: {}{} · saved as the default",
+                             text.empty() || text == *ref ? "" : text + " → ",
+                             *ref));
+    }
+
+    std::expected<ui::ModelChoice, ui::Error> pick_model(const ModelListing& listing) {
+        std::vector<ui::ModelChoice> choices;
+        for (const auto& p : listing.providers) {
+            for (const auto& m : p.models) {
+                choices.push_back({.profile = p.profile.empty() ? "default" : p.profile,
+                                   .provider = p.name,
+                                   .model = m.id});
+            }
+        }
+        auto keys = ui::TtyKeys::open(STDIN_FILENO);
+        if (!keys) {
+            return std::unexpected(std::move(keys.error()));
+        }
+        picking_ = true;
+        auto picked = ui::run_model_picker(screen_, **keys, choices, style_);
+        screen_.set_frame({});
+        picking_ = false;
+        return picked;
+    }
+
     static std::string typed(const ui::Input& input) {
         using K = ui::Input::Kind;
         switch (input.kind) {
@@ -339,6 +405,8 @@ private:
     Session& session_;
     ScreenObserver& out_;
     ui::Screen& screen_;
+    ui::Style style_;
+    std::atomic<bool> picking_{false};
     RunState last_ = RunState::idle;
     mutable std::mutex mutex_;
     std::condition_variable_any wake_;
@@ -440,7 +508,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
 
     int exit_code = 0;
     {
-        Handler handler(**session, out, screen);
+        Handler handler(**session, out, screen, style);
         auto repl =
             ui::Repl::create(screen,
                              handler,
@@ -481,7 +549,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                     run_view.tokens = static_cast<std::uint64_t>(totals.tokens);
                     run_view.cost.usd = totals.cost_usd;
                     screen.set_frame({ui::status_line(run_view, cols, style)});
-                } else {
+                } else if (!handler.picking()) {
                     screen.set_frame({});
                 }
                 if (auto painted = screen.tick(std::chrono::steady_clock::now()); !painted) {

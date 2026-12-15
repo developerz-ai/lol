@@ -23,6 +23,7 @@
 #include "lol/cli.hpp"
 #include "lol/config/config.hpp"
 #include "lol/config/keys.hpp"
+#include "lol/config/refs.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/prompt/library.hpp"
@@ -78,6 +79,12 @@ struct Outcome {
     std::string report;
 };
 
+// What the configured providers serve now (cached 24 h).
+struct ModelListing {
+    std::vector<config::CatalogProvider> providers; // those that answered, in configured order
+    std::vector<std::string> failed;                // `name: why` for the others
+};
+
 // The composition root of one lol session: config, keys, lol.db, the network, the model hub,
 // the tools (built-ins + MCP), the agent and its judge, compactor and hive. Everything here is
 // owned by the session and released in reverse order; the io threads stop before anything they
@@ -116,7 +123,17 @@ public:
 
     [[nodiscard]] std::int64_t id() const { return session_id_; }
 
-    [[nodiscard]] const std::string& model() const { return main_model_; }
+    // The main model's ref. Any thread.
+    [[nodiscard]] std::string model() const;
+
+    // `/model`, between runs only, on the thread that calls run_line or while it is idle.
+    [[nodiscard]] ModelListing list_models();
+    // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
+    [[nodiscard]] std::expected<std::string, Error> match_model(std::string_view text,
+                                                                const ModelListing& listing) const;
+    // Every role runs on `ref` from the next line on, and it becomes the default of later
+    // sessions (lol.db). On an error the session keeps its model.
+    [[nodiscard]] std::expected<void, Error> switch_model(const std::string& ref);
 
     [[nodiscard]] const std::filesystem::path& cwd() const { return cwd_; }
 
@@ -157,6 +174,19 @@ private:
     [[nodiscard]] std::expected<void, Error> choose_models();
     [[nodiscard]] std::expected<void, Error> open_tools();
     [[nodiscard]] std::expected<void, Error> open_agent(agent::Observer* ui);
+    // Refuses `model` under --max-cost when its price is unknown.
+    [[nodiscard]] std::expected<void, Error> check_price(const std::string& model);
+
+    // What is built for one staff, and rebuilt when /model changes it.
+    struct Crew {
+        std::string system;
+        std::unique_ptr<agent::Judge> judge;
+        std::unique_ptr<agent::Compactor> compactor;
+        std::shared_ptr<agent::Hive> hive; // uses the compactor: released first
+    };
+
+    [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff);
+    void take(Crew crew);
     [[nodiscard]] std::expected<void, Error> open_record();
     // The session `-c` / `-r` names here.
     [[nodiscard]] std::expected<std::int64_t, Error> choose_resumed();
@@ -240,7 +270,8 @@ private:
     // The conversation so far; each run builds a fresh Agent (its Goal and done_when are per
     // run) and restores this into it.
     std::vector<provider::Message> history_;
-    std::mutex agent_mutex_; // guards agent_ for cancel() from the UI thread
+    // Guards agent_ for cancel() from the UI thread, and main_model_ once the session is open.
+    mutable std::mutex agent_mutex_;
     agent::Agent* agent_ = nullptr;
     std::mutex db_mutex_; // lol.db is one thread at a time; usage arrives from io threads
 

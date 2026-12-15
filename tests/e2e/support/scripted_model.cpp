@@ -45,7 +45,14 @@ std::size_t assistant_turns(std::string_view body) {
 }
 
 ScriptedModel::ScriptedModel(std::string model_id) : state_(std::make_shared<State>()) {
+    state_->listed.push_back(model_id);
     state_->model_id = std::move(model_id);
+}
+
+ScriptedModel& ScriptedModel::also_lists(std::string model_id) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->listed.push_back(std::move(model_id));
+    return *this;
 }
 
 ScriptedModel& ScriptedModel::main(std::vector<Turn> turns) {
@@ -99,7 +106,7 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
     if (request.method == "GET" && request.target.contains("/models")) {
         return HttpResponse{.status = 200,
                             .content_type = "application/json",
-                            .body = models_json(std::vector<std::string>{state.model_id}),
+                            .body = models_json(state.listed),
                             .event_gap = {}};
     }
     if (request.method != "POST" || !request.target.contains("/messages")) {

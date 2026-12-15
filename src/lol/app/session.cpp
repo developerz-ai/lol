@@ -77,6 +77,12 @@ std::expected<CommandResult, std::string> run_git(std::span<const std::string> a
     return run_command(argv, cwd);
 }
 
+// Every role follows the main model.
+agent::Staff staff_of(const std::string& model) {
+    return agent::Staff{
+        .main = model, .worker = {model}, .explore = model, .judge = model, .compact = model};
+}
+
 store::Tokens tokens_of(const provider::Usage& u) {
     return store::Tokens{.in = u.in, .out = u.out, .cached = u.cache_read};
 }
@@ -440,6 +446,35 @@ std::expected<void, Error> Session::open_net() {
     return {};
 }
 
+// Every provider is asked at once (one request each), so slow ones do not stack; the answers are
+// read back in configured order, which is the selection order.
+ModelListing Session::list_models() {
+    using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
+    std::vector<std::future<Listing>> pending;
+    pending.reserve(providers_.size());
+    for (const auto& p : providers_) {
+        pending.push_back(asio::co_spawn(io_, hub_->models(p.name), asio::use_future));
+    }
+    ModelListing out;
+    for (std::size_t i = 0; i < providers_.size(); ++i) {
+        const auto& p = providers_[i];
+        auto models = pending[i].get();
+        if (!models) {
+            out.failed.push_back(scrubber_->scrub(
+                std::format("{}: {}", p.name, provider::describe(models.error()))));
+            log::warn("listing {}", out.failed.back());
+            continue;
+        }
+        config::CatalogProvider cp{
+            .name = p.name, .profile = p.profile, .url = p.url, .models = {}};
+        for (const auto& m : *models) {
+            cp.models.push_back(config::CatalogModel{.id = m.id, .created = m.created});
+        }
+        out.providers.push_back(std::move(cp));
+    }
+    return out;
+}
+
 std::expected<void, Error> Session::choose_models() {
     std::string wanted = launch_.run.model;
     if (wanted.empty()) {
@@ -455,34 +490,13 @@ std::expected<void, Error> Session::choose_models() {
         main_model_ = wanted;
     } else {
         // Fuzzy `-m opus`, or no default yet: match against what the providers list.
-        // Every provider is asked at once (one request each), so slow ones do not stack; the
-        // answers are read back in configured order, which is the selection order.
-        using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
-        std::vector<std::future<Listing>> pending;
-        pending.reserve(providers_.size());
-        for (const auto& p : providers_) {
-            pending.push_back(asio::co_spawn(io_, hub_->models(p.name), asio::use_future));
-        }
-        std::vector<config::CatalogProvider> listed;
-        std::string last_error;
-        for (std::size_t i = 0; i < providers_.size(); ++i) {
-            const auto& p = providers_[i];
-            auto models = pending[i].get();
-            if (!models) {
-                last_error = provider::describe(models.error());
-                log::warn("listing {}: {}", p.name, last_error);
-                continue;
-            }
-            config::CatalogProvider cp{
-                .name = p.name, .profile = p.profile, .url = p.url, .models = {}};
-            for (const auto& m : *models) {
-                cp.models.push_back(config::CatalogModel{.id = m.id, .created = m.created});
-            }
-            listed.push_back(std::move(cp));
-        }
+        const auto listing = list_models();
+        const auto& listed = listing.providers;
         if (listed.empty()) {
-            return std::unexpected(setup_error(std::format("no provider answered: {}", last_error),
-                                               "check the key, or run: lol init"));
+            return std::unexpected(setup_error(
+                std::format("no provider answered: {}",
+                            listing.failed.empty() ? std::string{} : listing.failed.back()),
+                "check the key, or run: lol init"));
         }
         if (!wanted.empty()) {
             auto found = config::resolve(wanted, listed, "");
@@ -505,9 +519,17 @@ std::expected<void, Error> Session::choose_models() {
             main_model_ = first->name + "/" + suggest_default(ids);
         }
     }
-    // --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.
+    if (auto ok = check_price(main_model_); !ok) {
+        return ok;
+    }
+    staff_ = staff_of(main_model_);
+    return {};
+}
+
+// --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.
+std::expected<void, Error> Session::check_price(const std::string& model) {
     if (launch_.run.max_cost_usd) {
-        const auto ref = split_ref(main_model_);
+        const auto ref = split_ref(model);
         if (ref && !catalog_->find(ref->provider, ref->model)) {
             // Fills the catalog; a model that is still unknown is refused just below.
             if (auto listed = block_on(hub_->models(ref->provider)); !listed) {
@@ -521,15 +543,10 @@ std::expected<void, Error> Session::choose_models() {
                 .exit = Exit::config,
                 .message = std::format("--max-cost needs a priced model, and the price of {} is "
                                        "unknown, so the cap could not be enforced",
-                                       main_model_),
+                                       model),
                 .fix = "pick a model with a known price (lol models), or cap with --max-turns"});
         }
     }
-    staff_ = agent::Staff{.main = main_model_,
-                          .worker = {main_model_},
-                          .explore = main_model_,
-                          .judge = main_model_,
-                          .compact = main_model_};
     return {};
 }
 
@@ -741,7 +758,28 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     const auto roots = agent::imports::find_roots(cwd_, home_dir());
     project_ =
         std::make_unique<agent::ProjectContext>(agent::ProjectContext::discover(roots, library_));
-    auto env = block_on(agent::probe_environment(*shell_, cwd_, main_model_, staff_.line()));
+    resolver_ = std::make_unique<Resolver>(providers_);
+    staff_board_ = std::make_unique<agent::StaffBoard>(
+        staff_, *resolver_, [this](const agent::Staff& s) -> std::expected<void, std::string> {
+            const std::scoped_lock lock(db_mutex_);
+            if (auto ok = store::kv::set(*db_, kDefaultModelKey, s.main); !ok) {
+                return std::unexpected(ok.error().message);
+            }
+            return {};
+        });
+    post_ = std::make_unique<agent::PostOffice>(fanout_);
+    inbox_ = post_->join("main");
+    ownership_ = std::make_unique<agent::Ownership>(repo_root_.empty() ? cwd_ : repo_root_);
+    auto crew = crew_for(staff_);
+    if (!crew) {
+        return std::unexpected(std::move(crew.error()));
+    }
+    take(std::move(*crew));
+    return {};
+}
+
+std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff) {
+    auto env = block_on(agent::probe_environment(*shell_, cwd_, staff.main, staff.line()));
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
     auto system = agent::system_prompt(library_, env, *project_, scratch_rel.string());
@@ -749,7 +787,6 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         return std::unexpected(
             setup_error(std::format("system prompt: {}", system.error().message)));
     }
-    system_ = std::move(*system);
 
     auto prompt_of = [&](std::string_view path) -> std::expected<std::string, Error> {
         auto text = library_.get(path);
@@ -766,31 +803,19 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
             return std::unexpected(p->error());
         }
     }
-    judge_ = std::make_unique<agent::Judge>(*hub_, staff_.judge, std::move(*judge_md));
+    auto judge = std::make_unique<agent::Judge>(*hub_, staff.judge, std::move(*judge_md));
     // The compact model's input: its window minus its output, from the catalog; 0 = unknown, no
     // limit (the provider's context error then teaches it, 15-contracts § 2).
     std::int64_t compact_input = 0;
-    if (const auto ref = split_ref(staff_.compact)) {
+    if (const auto ref = split_ref(staff.compact)) {
         if (const auto info = catalog_->find(ref->provider, ref->model);
             info && info->context > 0) {
             compact_input = std::max<std::int64_t>(0, info->context - info->max_output);
         }
     }
-    compactor_ = std::make_unique<agent::Compactor>(
-        *hub_, staff_.compact, std::move(*compact_md), compact_input);
-    resolver_ = std::make_unique<Resolver>(providers_);
-    staff_board_ = std::make_unique<agent::StaffBoard>(
-        staff_, *resolver_, [this](const agent::Staff& s) -> std::expected<void, std::string> {
-            const std::scoped_lock lock(db_mutex_);
-            if (auto ok = store::kv::set(*db_, kDefaultModelKey, s.main); !ok) {
-                return std::unexpected(ok.error().message);
-            }
-            return {};
-        });
-    post_ = std::make_unique<agent::PostOffice>(fanout_);
-    inbox_ = post_->join("main");
-    ownership_ = std::make_unique<agent::Ownership>(repo_root_.empty() ? cwd_ : repo_root_);
-    hive_ = agent::Hive::create(
+    auto compactor = std::make_unique<agent::Compactor>(
+        *hub_, staff.compact, std::move(*compact_md), compact_input);
+    auto hive = agent::Hive::create(
         io_.get_executor(),
         agent::HiveDeps{.model = *hub_,
                         .tools = *toolbox_,
@@ -804,16 +829,84 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                         .cwd = cwd_,
                         .scratch_dir = scratch_dir_,
                         .commands = &commands_,
-                        .compactor = compactor_.get()},
+                        .compactor = compactor.get()},
         agent::HiveSetup{.width = launch_.run.width ? static_cast<std::size_t>(*launch_.run.width)
                                                     : agent::kDefaultWidth,
-                         .system = system_,
+                         .system = *system,
                          .brief_template = std::move(*subagent_md),
                          .max_tokens = 32000,
                          .window = 128'000,
                          .compact = {},
                          .instructions = project_->instructions});
+    return Crew{.system = std::move(*system),
+                .judge = std::move(judge),
+                .compactor = std::move(compactor),
+                .hive = std::move(hive)};
+}
+
+void Session::take(Crew crew) {
+    hive_ = std::move(crew.hive); // first: the old one points at the old compactor
+    compactor_ = std::move(crew.compactor);
+    judge_ = std::move(crew.judge);
+    system_ = std::move(crew.system);
+}
+
+std::expected<std::string, Error> Session::match_model(std::string_view text,
+                                                       const ModelListing& listing) const {
+    // An endpoint that lists nothing still serves models: a full ref to it is taken as typed.
+    const auto ref = split_ref(text);
+    const auto named = [&](const auto& p) { return ref && p.name == ref->provider; };
+    const auto listed = std::ranges::find_if(listing.providers, named);
+    if (std::ranges::any_of(providers_, named) &&
+        (listed == listing.providers.end() || listed->models.empty())) {
+        return ref->str();
+    }
+    const auto current = split_ref(main_model_);
+    const auto in_use = std::ranges::find_if(
+        providers_, [&](const auto& p) { return current && p.name == current->provider; });
+    auto found = config::resolve(
+        text, listing.providers, in_use == providers_.end() ? std::string{} : in_use->profile);
+    if (!found) {
+        return std::unexpected(setup_error(found.error().message, found.error().fix));
+    }
+    return found->ref();
+}
+
+std::expected<void, Error> Session::switch_model(const std::string& ref) {
+    if (hive_->running() > 0) {
+        return std::unexpected(Error{.exit = Exit::stopped,
+                                     .message = "background agents are still working",
+                                     .fix = "wait for them, then: /model"});
+    }
+    if (auto ok = check_price(ref); !ok) {
+        return ok;
+    }
+    auto staff = staff_of(ref);
+    auto crew = crew_for(staff);
+    if (!crew) {
+        return std::unexpected(scrubbed(std::move(crew.error())));
+    }
+    // Saves the default and moves every role, or changes nothing.
+    if (auto ok = staff_board_->apply({{"only", ref}, {"scope", "persist"}}); !ok) {
+        return std::unexpected(Error{.exit = Exit::stopped, .message = ok.error(), .fix = {}});
+    }
+    block_on([](agent::Hive& old) -> asio::awaitable<void> { co_await old.shutdown(); }(*hive_));
+    take(std::move(*crew));
+    staff_ = std::move(staff);
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        main_model_ = ref;
+    }
+    const std::scoped_lock lock(db_mutex_);
+    if (auto ok = store::sessions::set_model(*db_, session_id_, ref, "[]"); !ok) {
+        log::warn("session model: {}", ok.error().message);
+    }
     return {};
+}
+
+std::string Session::model() const {
+    const std::scoped_lock lock(agent_mutex_);
+    return main_model_;
 }
 
 void Session::start_background() {

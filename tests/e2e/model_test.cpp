@@ -1,0 +1,157 @@
+// `/model` on a terminal: the picker, a typed name, and the choice as the default of later runs.
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/scripted_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+#include <string_view>
+#include <thread>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+Say report(std::string_view first) {
+    return Say{std::string{first} + "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                                    "nothing.\nNext: nothing."};
+}
+
+ScriptedModel two_models() {
+    ScriptedModel model{"claude-e2e-one"};
+    model.also_lists("claude-e2e-two");
+    model.main({{report("first answer")}, {report("second answer")}});
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+// Every model request from `from` on whose body holds `needle` ran on `model`, and there is one.
+bool ran_on(const FakeProvider& provider,
+            std::size_t from,
+            std::string_view needle,
+            std::string_view model) {
+    const auto requests = provider.requests();
+    const auto field = "\"model\":\"" + std::string{model} + "\"";
+    bool seen = false;
+    for (std::size_t i = from; i < requests.size(); ++i) {
+        const auto& r = requests[i];
+        if (r.method != "POST" || !r.body.contains(needle)) {
+            continue;
+        }
+        if (!r.body.contains(field)) {
+            return false;
+        }
+        seen = true;
+    }
+    return seen;
+}
+
+std::size_t count(std::string_view text, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string_view::npos;
+         at = text.find(needle, at + needle.size())) {
+        ++n;
+    }
+    return n;
+}
+
+// Types `line` until `effect` has shown up `times` times. The editor flushes what was typed before
+// it took the terminal back, and a run that is winding down refuses /model: both just need the
+// line again.
+bool enter(Child& lol, std::string_view line, std::string_view effect, std::size_t times = 1) {
+    for (int i = 0; i < 6; ++i) {
+        std::this_thread::sleep_for(300ms);
+        if (!lol.write(std::string{line} + "\r")) {
+            return false;
+        }
+        if (lol.wait_for_output(effect, 10s, times)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("e2e: /model opens the picker, switches the session and becomes the default", "[e2e]") {
+    const auto model = two_models();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
+    REQUIRE(lol->write("BEFORE-SWITCH say hello\r"));
+    const bool first = lol->wait_for_output("judge: met", 30s);
+    INFO(lol->out());
+    REQUIRE(first);
+    // Nothing saved yet: the first model listed.
+    CHECK(ran_on(**provider, 0, "BEFORE-SWITCH", "claude-e2e-one"));
+
+    // Esc keeps the model.
+    const bool listed = enter(*lol, "/model", "claude-e2e-two");
+    INFO(lol->out());
+    REQUIRE(listed);
+    REQUIRE(lol->write("\x1b"));
+    REQUIRE(lol->wait_for_output("claude-e2e-one (unchanged)", 10s));
+
+    REQUIRE(enter(*lol, "/model", "claude-e2e-two", count(lol->out(), "claude-e2e-two") + 1));
+    REQUIRE(lol->write("two\r")); // filter, Enter
+    const bool switched = lol->wait_for_output("claude-e2e-two · saved as the default", 30s);
+    INFO(lol->out());
+    REQUIRE(switched);
+
+    const auto before = (*provider)->requests().size();
+    const bool second = enter(*lol, "AFTER-SWITCH go on", "second answer");
+    INFO(lol->out());
+    REQUIRE(second);
+    REQUIRE(lol->wait_for_output("judge: met", 30s, 2));
+    CHECK(ran_on(**provider, before, "AFTER-SWITCH", "claude-e2e-two")); // the judge included
+    REQUIRE(lol->write("/exit\r"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+
+    const auto from = (*provider)->requests().size();
+    const auto later = world.run(repo->root(), {"-p", "LATER-RUN say hello"});
+    REQUIRE(later.has_value());
+    INFO(show(*later));
+    CHECK(later->exit.code == 0);
+    CHECK(ran_on(**provider, from, "LATER-RUN", "claude-e2e-two"));
+}
+
+TEST_CASE("e2e: /model <name> takes a fuzzy or exact ref and refuses an unknown one", "[e2e]") {
+    const auto model = two_models();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2));
+    const bool refused = enter(*lol, "/model no-such-model", "/model: ");
+    INFO(lol->out());
+    REQUIRE(refused);
+    CHECK_FALSE(lol->out().contains("saved as the default"));
+
+    REQUIRE(enter(*lol, "/model e2e two", "e2e two → env.anthropic/claude-e2e-two · saved"));
+    REQUIRE(enter(*lol,
+                  "/model env.anthropic/claude-e2e-one",
+                  "model: env.anthropic/claude-e2e-one · saved"));
+    const bool answered = enter(*lol, "ON-ONE say hello", "first answer");
+    INFO(lol->out());
+    REQUIRE(answered);
+    CHECK(ran_on(**provider, 0, "ON-ONE", "claude-e2e-one"));
+    REQUIRE(lol->write("/exit\r"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+}
