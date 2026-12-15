@@ -93,7 +93,7 @@ Result<std::vector<std::int64_t>> remove_in_txn(Db& db, std::int64_t id) {
 }
 
 Result<std::vector<std::int64_t>>
-prune_in_txn(Db& db, std::string_view scope, int keep, const IsLive& live) {
+prune_in_txn(Db& db, std::string_view scope, int keep, const sessions::IsLive& live) {
     auto victims = guard([&] {
         auto q = db.stmt("SELECT id FROM sessions WHERE scope = ? AND parent_id IS NULL"
                          " ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?");
