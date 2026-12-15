@@ -73,6 +73,7 @@ using TlsStream = ssl::stream<beast::tcp_stream>;
 constexpr auto kTuple = asio::as_tuple(asio::use_awaitable);
 constexpr std::size_t kReadBuffer = std::size_t{64} << 10U;
 constexpr std::size_t kHeaderLimit = std::size_t{64} << 10U;
+constexpr std::size_t kHeadRead = std::size_t{4} << 10U; // one raw read while awaiting the head
 constexpr std::size_t kErrorBodyLimit = std::size_t{1} << 20U;
 constexpr int kKeepAliveIdleSeconds = 30;
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
@@ -829,21 +830,34 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         auto [wec, wn] = co_await c.with_stream(
             [&](auto& stream) { return http::async_write(stream, req, kTuple); });
         boost::system::error_code ec = wec;
-        // The head, read piece by piece so the idle timeout restarts whenever bytes arrive.
-        // Interim responses (100 Continue, 103 Early Hints) are skipped.
+        // The head, read in raw pieces and fed to the parser, so the idle timeout restarts
+        // whenever bytes arrive (Beast's own reads wait for the whole head under one
+        // deadline). Interim responses (100 Continue, 103 Early Hints) are skipped.
         while (!ec) {
-            if (impl->parser->is_header_done()) {
-                const unsigned status = impl->parser->get().result_int();
+            Stream::Impl::Parser& parser = *impl->parser;
+            if (parser.is_header_done()) {
+                const unsigned status = parser.get().result_int();
                 if (status / 100 != 1 || status == 101) {
                     break;
                 }
                 impl->reset_parser();
+                continue;
+            }
+            if (c.buffer.size() > 0) {
+                const std::size_t used = parser.put(c.buffer.data(), ec);
+                c.buffer.consume(used);
+                if (ec == http::error::need_more) {
+                    ec = {};
+                } else if (ec || used > 0) {
+                    continue;
+                }
             }
             c.tcp().expires_after(request.idle_timeout);
             auto [rec, rn] = co_await c.with_stream([&](auto& stream) {
-                return http::async_read_some(stream, c.buffer, *impl->parser, kTuple);
+                return stream.async_read_some(c.buffer.prepare(kHeadRead), kTuple);
             });
-            ec = rec == http::error::need_buffer ? boost::system::error_code{} : rec;
+            c.buffer.commit(rn);
+            ec = rec;
             if ((co_await asio::this_coro::cancellation_state).cancelled() !=
                 asio::cancellation_type::none) {
                 break;
