@@ -49,6 +49,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -350,7 +351,7 @@ bool append(const std::string& path, std::string_view text) {
         std::println(stderr,
                      "lol_bench_kernels: cannot write the summary to {}: {}",
                      path,
-                     std::strerror(err));
+                     std::generic_category().message(err));
         return false;
     };
 
