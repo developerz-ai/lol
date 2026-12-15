@@ -198,7 +198,7 @@ TEST_CASE("redaction: every secret an endpoint carries, short keys as whole toke
         .key = R"(k\ey"0123456)"};
     CHECK(redact("token a+b/c12345 and a%2Bb%2Fc12345, secret xyzxyzxyz1", encoded) ==
           "token [redacted] and [redacted], secret [redacted]");
-    CHECK(redact(R"({"error":"bad key k\\ey"0123456"})", encoded) ==
+    CHECK(redact(R"({"error":"bad key k\\ey\"0123456"})", encoded) ==
           R"({"error":"bad key [redacted]"})");
     // Linear in the number of matches.
     std::string many{};
