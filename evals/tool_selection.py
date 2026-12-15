@@ -2,8 +2,8 @@
 """Tool selection: given a goal in a dev's own words, does the model reach for the right tool,
 with plausible arguments, on its FIRST call?
 
-It gates tool renames and consolidations (forge -> pr/pr_write, fetch + web_search -> web, the
-MCP lazy gateway): a rename that leaves models reaching for the old verb, or a merged tool whose
+It gates tool renames and consolidations (as forge -> pr/pr_write, fetch + web_search -> web and
+the MCP gateway were): a rename that leaves models reaching for the old verb, or a merged tool whose
 description no longer wins its goals, shows here before it ships.
 
 Usage (through evals/run.sh):
@@ -21,7 +21,7 @@ regex}, must_not?: [target, ...]}. A target is a tool, or "tool:action" for a to
 verbs into one tool keeps every goal scored. Passing = the first tool call hits one of `expect`
 (expect [] = no tool call at all), every `args` regex matches the JSON of that argument (a key
 "a|b" accepts either argument), and the call hits nothing in `must_not`. Hard negatives live in `must_not`: a read goal
-must never pick a write verb (pr_merge, pr_reply, write). Only the first call is scored: a model
+must never pick a write verb (pr_write:merge, pr_write:reply, write). Only the first call is scored: a model
 that looks around first and then picks right still pays the turn, and that is the judgement.
 
 --dry-run calls no model. It validates every case against the surface (each named tool exists,
@@ -119,9 +119,23 @@ def split_target(target: str) -> tuple[str, str | None]:
     return name, action or None
 
 
+def action_of(call: Call) -> str | None:
+    """The action a call runs, with the tool's own default when it is left out (contracts § 3a,
+    § 3b): `pr {}` is status, `web {urls}` fetches, `web {queries}` searches. A test pins these
+    to the defaults the surface states."""
+    action = call.args.get("action")
+    if action is not None:
+        return action if isinstance(action, str) else None
+    if call.name == "pr":
+        return "status"
+    if call.name == "web":
+        return "fetch" if call.args.get("urls") else "search" if call.args.get("queries") else None
+    return None
+
+
 def hits(target: str, call: Call) -> bool:
     name, action = split_target(target)
-    return call.name == name and (action is None or call.args.get("action") == action)
+    return call.name == name and (action is None or action_of(call) == action)
 
 
 def validate(cases: list[Case], surface: dict) -> list[str]:
@@ -158,7 +172,7 @@ def score(case: Case, call: Call) -> tuple[bool, str]:
                 else f"called {call.name} where no tool was needed")
     if call.name is None:
         return False, "no tool call"
-    shown = call.name + (f":{call.args['action']}" if isinstance(call.args.get("action"), str) else "")
+    shown = call.name + (f":{action}" if (action := action_of(call)) else "")
     if any(hits(t, call) for t in case.must_not):
         return False, f"called forbidden {shown}"
     if not any(hits(t, call) for t in case.expect):

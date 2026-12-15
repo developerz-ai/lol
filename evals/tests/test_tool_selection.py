@@ -88,6 +88,13 @@ class TestScore(unittest.TestCase):
         c = case(expect=["pr_write:reply"], must_not=["pr_write:merge"])
         self.assertTrue(ts.score(c, ts.Call("pr_write", {"action": "reply", "text": "done"}))[0])
 
+    def test_a_left_out_action_is_the_tools_default(self):
+        self.assertTrue(ts.score(case(expect=["pr:status"]), ts.Call("pr", {}))[0])
+        self.assertFalse(ts.score(case(expect=["pr:threads"]), ts.Call("pr", {}))[0])
+        self.assertTrue(ts.score(case(expect=["web:fetch"]), ts.Call("web", {"urls": ["u"]}))[0])
+        self.assertFalse(ts.score(case(expect=["web:fetch"]), ts.Call("web", {"queries": ["q"]}))[0])
+        self.assertFalse(ts.score(case(expect=["pr_write:merge"]), ts.Call("pr_write", {}))[0])
+
     def test_answering_without_a_tool_passes_when_none_is_needed(self):
         self.assertTrue(ts.score(case(expect=[]), ts.Call(None, {}))[0])
 
@@ -162,6 +169,14 @@ class TestCasesAndSurface(unittest.TestCase):
 
 
 class TestCommittedSuite(unittest.TestCase):
+    def test_the_default_actions_are_the_ones_the_surface_states(self):
+        """ts.action_of copies these defaults: a changed one fails here, not as a silent mis-score."""
+        stated = {t["name"]: t["input_schema"]["properties"]["action"].get("description")
+                  for t in ts.load_surface()["tools"]
+                  if "action" in t["input_schema"].get("properties", {})}
+        self.assertEqual(stated, {"pr": "default status", "pr_write": None,
+                                  "web": "default: fetch for urls, search for queries"})
+
     def test_the_committed_cases_validate_and_the_scorer_discriminates(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
