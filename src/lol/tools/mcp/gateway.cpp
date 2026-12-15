@@ -94,27 +94,20 @@ constexpr std::string_view kFetchSchema = R"json({
   "additionalProperties": false
 })json";
 
-// Calls and pages counted per agent, reset when its turn changes (AgentState::turn).
-struct TurnCounts {
-    std::uint64_t turn = 0;
-    std::map<std::string, int, std::less<>> calls;
-    std::map<std::string, int, std::less<>> pages;
-};
-
 struct Gateway {
     Manager& manager;
     Tier tier = Tier::main;
-    std::mutex mu;
-    std::map<const AgentState*, TurnCounts> turns;
+    std::mutex mu; // one step may run several gateway calls in parallel
 
-    // The count of `key` this turn, including this one.
-    int bump(const AgentState& agent, bool page, const std::string& key) {
+    // The count of `key` this turn for this agent, including this one. The counts live in the
+    // agent's own state, so they are per agent and freed with it.
+    int bump(AgentState& agent, bool page, const std::string& key) {
         const std::scoped_lock lock(mu);
-        auto& t = turns[&agent];
+        auto& t = agent.turn_counts;
         if (t.turn != agent.turn) {
-            t = TurnCounts{.turn = agent.turn, .calls = {}, .pages = {}};
+            t = AgentState::TurnCounts{.turn = agent.turn, .seen = {}};
         }
-        return ++(page ? t.pages : t.calls)[key];
+        return ++t.seen[(page ? "page:" : "call:") + key];
     }
 };
 
