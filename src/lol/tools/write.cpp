@@ -40,8 +40,8 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
         co_return fail(target.error());
     }
     if (ctx.may_write) {
-        for (const auto& target : edit::write_targets(path)) {
-            if (auto allowed = ctx.may_write(target); !allowed) {
+        for (const auto& each : edit::write_targets(path)) {
+            if (auto allowed = ctx.may_write(each); !allowed) {
                 co_return fail(allowed.error());
             }
         }
