@@ -40,25 +40,27 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 
 ## Commands
 ```bash
-bin/setup                                  # toolchain check + vcpkg bootstrap (exit 75 + the fix line when a precondition is missing)
+bin/setup                                  # toolchain + bun check, vcpkg bootstrap, bun install (exit 75 + the fix line when a precondition is missing)
 bin/doctor [--prune]                       # after a reboot or a weird failure: toolchain, caches, stale build dirs and worktrees
 bin/dev -v                                 # debug build + run with args
-bin/test [--changed] [ctest args]          # inner loop: debug build (PCH, shared ccache), fast tests; --changed = touched modules only
+bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests; --changed = touched modules only
 bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
-heavy bin/check                            # THE gate: public-tree scan, clang-format, ASan+UBSan+LSan -Werror, all tests, clang-tidy, TSan concurrency
-heavy bin/ci <leg>                         # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard
-heavy bin/integrate [branches|PRs]         # do the open PRs build and pass together? conflicts and breaking merges, per branch
-bin/pr-wait <pr> [--timeout 30m]           # wait for CI + the developerz.ai review without polling; 0 merge-ready, 1 red, 2 timeout
+bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan
+bin/ci <leg>                               # one CI leg locally, exactly (bin/ci --list): same compiler, stages, tidy shard
+bin/integrate [branches|PRs]               # do the open PRs build and pass together? conflicts and breaking merges, per branch
+bin/pr-wait <pr> [--timeout 30m]           # wait for the verdict (pr_status vocabulary) without polling; 0 green, 1 other, 2 timeout
+bin/pr-resolve <pr> [--list]               # resolve the review threads you already replied to
 bin/tidy [--preset p] <files>              # clang-tidy, one process per file in parallel, over a preset's compile database
 bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
 ```
+The scripts' logic is Bun TypeScript in `scripts/` (tests beside each module, `bun test scripts`); `bin/*` are thin entry points ([decision 008](docs/decisions/008-dev-scripts-in-bun.md)).
 Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.
 Tag every Catch2 test case with its module (`[net]`, `[store]`, …) and `[slow]`/`[e2e]`/`[concurrency]` where it applies: the scoped gate and the inner loop select by tag.
 Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja; the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
 
 ## Preventive rules
 - **`bin/check` is the only gate**: CI runs exactly it, split into legs `bin/ci <leg>` reproduces. No git hooks.
-- **Never poll CI in a loop**: `bin/pr-wait <pr>` sleeps on GitHub's event stream and prints one summary.
+- **Never poll CI in a loop**: `bin/pr-wait <pr>` sleeps on GitHub's event stream and prints one summary; merge with the `--match-head-commit` line it prints.
 - **Don't add a dependency outside `vcpkg.json`** (from M1). M0 has none on purpose; the stack is in `docs/idea/12-architecture.md`.
 - **Never log to stdout/stderr in REPL mode**: it corrupts the status line. Logs go to `~/.lol/logs/`.
 - **Never write a `.lol/` dir into a repo**: project state is `.claude/`, scratch is `tmp/lol/` ([decision 004](docs/decisions/004-claude-dir-is-home.md)).

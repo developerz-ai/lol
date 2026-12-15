@@ -14,7 +14,7 @@ You own the outcome inside your area. Decide, record why in the PR body, ship. A
 - Leave nothing behind: no stray processes, temp dirs, debug prints or dead code.
 
 ## Area
-`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `.github/workflows/**`, `vcpkg-ports/**`.
+`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `cmake/**`, `bin/**`, `scripts/**` (the bin/ logic, Bun TypeScript: decision 008), `package.json`, `bun.lock`, `tsconfig.json`, `biome.json`, `bunfig.toml`, `.github/workflows/**`, `vcpkg-ports/**`.
 
 - `bin/check` is the only gate and CI runs exactly it. Exit codes: 0 pass, 75 refused (a missing tool or precondition), 79 a scoped run (`bin/check <paths>`) passed and CI grades the rest, anything else red. Never collapse 75 or 79 into 1.
 - Sources and tests are globbed (`src/lol/**/*.cpp`, `tests/*_test.cpp`). A new module never edits CMake.

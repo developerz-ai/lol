@@ -11,3 +11,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [005](005-linux-first.md) | Linux first; macOS after v1 |
 | [006](006-site-generator.md) | The Pages site is a dependency-free Bun script, not an Ultimate app |
 | [007](007-admin-merge-opt-in.md) | Admin/force merge is opt-in (CLAUDE.md or the ask), never the default |
+| [008](008-dev-scripts-in-bun.md) | The bin/ scripts' logic is Bun TypeScript (scripts/), tested and type-checked; bin/ stays thin |

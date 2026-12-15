@@ -13,7 +13,7 @@ option(LOL_WERROR "Treat warnings as errors (CI)" OFF)
 option(LOL_USE_MOLD "Link with mold, else lld, when installed (Linux dev builds)" OFF)
 option(LOL_SPLIT_DWARF "Debug info in .dwo files beside the objects (Debug)" OFF)
 option(LOL_FULLY_STATIC "Fully static binary (musl/Alpine only)" OFF)
-option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; the debug preset)" OFF)
+option(LOL_PCH "Precompile heavy third-party headers (cmake/pch.cmake; measured, off by default)" OFF)
 set(LOL_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
 set(LOL_VERSION_STRING "${PROJECT_VERSION}-dev" CACHE STRING "Version baked into the binary (CI passes the tag)")
 

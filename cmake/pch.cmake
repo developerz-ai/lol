@@ -1,11 +1,17 @@
-# Precompiled headers for the inner loop (LOL_PCH, on in the debug preset).
+# Precompiled headers (LOL_PCH, off by default: -DLOL_PCH=ON to try them).
+#
+# Measured on this tree (December 2026, GCC 16, 8 cores): a loss, so off. A cold debug build took
+# 230 s with the PCH against 162 s without, and a ccache-warm clean build 38 s against 11 s: every
+# translation unit loads the whole Boost.Asio/Beast/JSON image whether it uses it or not, and the
+# .gch embeds absolute paths, so a sibling worktree's ccache hits stop. Re-measure once most of
+# lol includes Asio (agent, provider, net) before turning it on.
 #
 # lol_core and lol_tests each precompile one header of the heavy, stable headers their sources
 # include most: the standard library, Boost.Asio/Beast/JSON, fmt, spdlog and (tests) Catch2.
 # Those headers change only when vcpkg.json does, so the PCH is built once per configure and every
 # translation unit skips re-parsing them.
 #
-# The gate presets (asan, tsan) leave it off on purpose: a PCH is force-included into every
+# The gate presets (asan, tsan) must stay without it: a PCH is force-included into every
 # translation unit, so a missing #include compiles with it and fails without it. The gate builds
 # every file from its own includes, so a header that is not self-contained stays red.
 #

@@ -10,13 +10,18 @@ This repository is built by agents. This directory is their toolbox. It is not l
 | `worktrees/` | a second branch in flight (gitignored) | `git worktree add .claude/worktrees/<slug>` |
 
 ## The loop, in scripts
+The logic is Bun TypeScript in `scripts/` (tests beside each module); `bin/*` are the entry points.
+
 | When | Run |
 |---|---|
-| a session starts, or a build fails for no reason in the diff | `bin/doctor` (`--prune` drops worktrees whose PR merged) |
+| a session starts, or a build fails for no reason in the diff | `bin/doctor` (`--prune` drops worktrees whose PR merged, keeping any branch whose commits are nowhere else) |
 | while editing | `bin/test --changed` (or `bin/test -R <name>`) |
 | before pushing | `bin/check <paths you touched>` (79 = pass) |
-| CI red on one leg | `heavy bin/ci <leg>` reproduces it exactly; the job's last lines list every failing file |
-| after pushing | `bin/pr-wait <pr>`: one call, no `until gh pr checks; sleep` loops; 0 merge-ready, 1 red (fix and push), 2 timeout (call again) |
-| several PRs in flight that depend on each other | `heavy bin/integrate` (or `bin/integrate <branches>`) before merging any |
+| CI red on one leg | `bin/ci <leg>` reproduces it exactly; the job's last lines list every failing file |
+| after pushing | `bin/pr-wait <pr>`: one call, no `until gh pr checks; sleep` loops; prints a `pr_status` verdict (green · pending · failing · infra · threads · unmergeable · stalled) |
+| replied to every review thread | `bin/pr-resolve <pr>` (`--list` shows the open ones) |
+| several PRs in flight that depend on each other | `bin/integrate` (or `bin/integrate <branches>`) before merging any |
+
+`bin/pr-wait` and `bin/pr-resolve` are small bootstrap helpers for building lol before it exists. Once v0.1.0 ships, this repo's PR loop dogfoods lol's own forge tools (`pr_status`, `pr_wait`, `pr_threads`, `pr_reply`, `pr_merge`, `ci_logs`; docs/idea/15-contracts.md § 3b) and these two scripts are deleted.
 
 Rules: `CLAUDE.md` wins. A skill is the "how", and a rule that repeats in two skills moves to `CLAUDE.md`. Correct a definition in place when the code moves.
