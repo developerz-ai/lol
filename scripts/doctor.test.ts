@@ -18,10 +18,15 @@ const env = {
   GIT_COMMITTER_NAME: 't',
   GIT_COMMITTER_EMAIL: 't@example.com',
 };
+const answer = (code: number, stderr = '') =>
+  Promise.resolve({ code, stdout: '', stderr, timedOut: false, ms: 0 });
+// gh is logged out; the compiler probe answers at once (doctor's toolchain check is not the test).
 const withEnv: Runner = (argv, options = {}) =>
   argv[0] === 'gh'
-    ? Promise.resolve({ code: 1, stdout: '', stderr: 'not logged in', timedOut: false, ms: 0 })
-    : run(argv, { ...options, env: { ...env, ...options.env } });
+    ? answer(1, 'not logged in')
+    : argv.includes('-fsyntax-only')
+      ? answer(0)
+      : run(argv, { ...options, env: { ...env, ...options.env } });
 const git = async (cwd: string, ...args: string[]): Promise<void> => {
   const r = await run(['git', ...args], { cwd, env });
   if (r.code !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
