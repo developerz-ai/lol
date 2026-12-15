@@ -1,0 +1,12 @@
+width 200
+ spec \e[32m✓\e[39m\e[2m ── \e[22mplan \e[32m✓\e[39m\e[2m ── \e[22mmerged \e[32m✓\e[39m\e[2m ── \e[22mbuild \e[36m━━━━━━\e[39m\e[2m░░░\e[22m\e[2m ── \e[22mship \e[2m○\e[22m   ETA ~40m\e[2m · \e[22mPRs 3 left\e[2m · \e[22m2.4M tok\e[2m · \e[22m~$3.10 → ~$7
+ \e[1m/goal MCP + web search\e[22m\e[2m · \e[22mopus + glm\e[2m · \e[22m28m\e[2m · \e[22mETA ~40m\e[2m · \e[22mPRs 1/4\e[2m · \e[22m6/9 done\e[2m · \e[22m2.4M tok (subs 860k)\e[2m · \e[22m$3.10
+width 100
+ spec \e[32m✓\e[39m\e[2m ── \e[22mplan \e[32m✓\e[39m\e[2m ── \e[22mmerged \e[32m✓\e[39m\e[2m ── \e[22mbuild \e[36m━━━━━━\e[39m\e[2m░░░\e[22m\e[2m ── \e[22mship \e[2m○\e[22m   ETA ~40m\e[2m · \e[22mPRs 3 left\e[2m · \e[22m2.4M tok
+ \e[1m/goal MCP + web…\e[22m\e[2m · \e[22mopus + glm\e[2m · \e[22m28m\e[2m · \e[22mETA ~40m\e[2m · \e[22mPRs 1/4\e[2m · \e[22m6/9 done\e[2m · \e[22m2.4M tok (subs 860k)\e[2m · \e[22m$3.10
+width 60
+ spec \e[32m✓\e[39m\e[2m ─ \e[22mplan \e[32m✓\e[39m\e[2m ─ \e[22mmerged \e[32m✓\e[39m\e[2m ─ \e[22mbuild \e[36m━━━\e[39m\e[2m░\e[22m\e[2m ─ \e[22mship \e[2m○\e[22m   2.4M tok
+ 28m\e[2m · \e[22mETA ~40m\e[2m · \e[22mPRs 1/4\e[2m · \e[22m6/9 done\e[2m · \e[22m2.4M tok (subs 860k)
+width 30
+ spec ✓ ─ plan ✓ ─ merged ✓ ─…
+ 2.4M tok (subs 860k)

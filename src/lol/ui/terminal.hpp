@@ -1,0 +1,103 @@
+#pragma once
+
+#include "lol/ui/error.hpp"
+#include "lol/ui/keys.hpp"
+#include "lol/ui/screen.hpp"
+
+#include <termios.h>
+
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <vector>
+
+// The tty itself: size, raw mode, restoring it on every exit (RAII, atexit, fatal signals), and
+// reading keys. Linux only (decision 005).
+namespace lol::ui {
+
+// Writes to a file descriptor, whole buffers, retrying short writes and EINTR.
+class FdSink final : public Sink {
+public:
+    explicit FdSink(int fd) noexcept : fd_(fd) {}
+
+    [[nodiscard]] std::expected<void, Error> write(std::string_view bytes) override;
+
+private:
+    int fd_;
+};
+
+// Rows × columns of the terminal on `fd`; nullopt when it is not a terminal.
+[[nodiscard]] std::optional<Size> terminal_size(int fd) noexcept;
+
+// Raw input mode for the lifetime of the object: no echo, no line buffering, no signal keys
+// (Ctrl-C arrives as a byte). Output processing stays on, so "\n" still returns the carriage.
+class RawMode {
+public:
+    [[nodiscard]] static std::expected<RawMode, Error> enter(int fd);
+
+    RawMode(const RawMode&) = delete;
+    RawMode& operator=(const RawMode&) = delete;
+    RawMode(RawMode&& other) noexcept;
+    RawMode& operator=(RawMode&&) = delete;
+    ~RawMode();
+
+private:
+    RawMode(int fd, const termios& saved) noexcept : fd_(fd), saved_(saved) {}
+
+    int fd_;
+    termios saved_;
+};
+
+// While alive, a fatal signal (TERM, HUP, INT, QUIT, SEGV, BUS, FPE, ILL, ABRT) or exit() first
+// puts the terminal back as it was when the guard was made: termios, scrolling, cursor, colours.
+// Then the signal does what it would have done. SIGWINCH is recorded for take_resize(). One
+// guard per process; a second one fails with Code::busy.
+class TerminalGuard {
+public:
+    [[nodiscard]] static std::expected<TerminalGuard, Error> install(int fd);
+
+    TerminalGuard(const TerminalGuard&) = delete;
+    TerminalGuard& operator=(const TerminalGuard&) = delete;
+    TerminalGuard(TerminalGuard&& other) noexcept;
+    TerminalGuard& operator=(TerminalGuard&&) = delete;
+    // Restores the terminal and the previous signal handlers.
+    ~TerminalGuard();
+
+    // True once per SIGWINCH since the last call.
+    [[nodiscard]] static bool take_resize() noexcept;
+
+private:
+    TerminalGuard() noexcept = default;
+
+    bool owner_ = true;
+};
+
+// Asks the terminal where the cursor is (DSR 6) and waits up to `timeout` for the answer on
+// `in`. Needs raw mode. Returns the 1-based row.
+[[nodiscard]] std::expected<std::size_t, Error>
+cursor_row(int in, Sink& out, std::chrono::milliseconds timeout);
+
+// Waits up to `timeout` for input on `fd` and decodes what arrived; empty on timeout.
+[[nodiscard]] std::expected<std::vector<Key>, Error> read_keys(int fd,
+                                                               std::chrono::milliseconds timeout);
+
+// Keys from the tty, in raw mode for as long as it lives.
+class TtyKeys final : public KeySource {
+public:
+    explicit TtyKeys(int fd, RawMode raw) noexcept : fd_(fd), raw_(std::move(raw)) {}
+
+    [[nodiscard]] static std::expected<std::unique_ptr<TtyKeys>, Error> open(int fd);
+
+    [[nodiscard]] std::expected<std::vector<Key>, Error>
+    read(std::chrono::milliseconds timeout) override {
+        return read_keys(fd_, timeout);
+    }
+
+private:
+    int fd_;
+    RawMode raw_;
+};
+
+} // namespace lol::ui

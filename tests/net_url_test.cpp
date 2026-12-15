@@ -29,12 +29,14 @@ TEST_CASE("url: rejects what a connection can't use", "[net][url]") {
 TEST_CASE("url: an error never repeats the URL's credentials", "[net][url]") {
     for (const std::string_view bad : {"http://user:secret@proxy:99999",
                                        "http://user:secret@proxy:nope/x",
-                                       "user:secret@proxy:99999"}) {
+                                       "user:secret@proxy:99999",
+                                       "http://kb:secret/pr-17@proxy:3128",
+                                       "http://kb:sec?ret#x@proxy:nope"}) {
         INFO(bad);
         auto url = lol::net::parse_url(bad);
         REQUIRE_FALSE(url.has_value());
         CHECK(url.error().message.find("secret") == std::string::npos);
-        CHECK(url.error().message.find("***") != std::string::npos);
+        CHECK(url.error().message.find("proxy") == std::string::npos); // no part of the URL
     }
 }
 

@@ -3,13 +3,13 @@
 ## Built-in prompts (embedded in the binary, from `prompts/`)
 | File | Used for |
 |---|---|
-| [`prompts/system.md`](../../prompts/system.md) | every main session: autonomy, done-means, root cause, how to work, git, hygiene, subagents, report shape |
+| [`prompts/system.md`](../../prompts/system.md) | every main session: the big-vague-ask path (explore, infer scope, assume, decompose), autonomy, done-means, root cause, how to work, git, hygiene, subagents, report shape |
 | [`prompts/commands/feature.md`](../../prompts/commands/feature.md) | `/feature`: idea → merged, with the judge loop |
 | [`prompts/commands/planx.md`](../../prompts/commands/planx.md) | `/planx`: plan dir + status.yml |
 | [`prompts/commands/init.md`](../../prompts/commands/init.md) | `/init`: new project vs existing project |
 | [`prompts/subagent.md`](../../prompts/subagent.md) | every `task` brief wrapper |
 | [`prompts/judge.md`](../../prompts/judge.md) | the "is it done" check after each turn in `/feature` / `-p` |
-| [`prompts/compact.md`](../../prompts/compact.md) | compaction summary (same fields as status.yml) |
+| [`prompts/compact.md`](../../prompts/compact.md) | compaction summary (status.yml fields + inferred scope, assumptions, slice status) |
 | [`prompts/pulse.md`](../../prompts/pulse.md) | the ~10-minute progress pulse: done · now · next · ETA · PRs ([10](10-ui.md)) |
 
 Where it comes from: the owner's doctrine (75 rules mined from ~9k real prompts, 166 feedback memories, ~90 `/feature` variants) plus the best passages of 8 open agents ([14](14-inspirations.md), [../research/coding-agents.md](../research/coding-agents.md)).
@@ -81,9 +81,9 @@ Everything that configures *behaviour* rather than *knowledge*: permissions and 
 |---|---|
 | [root-cause](../../skills/root-cause/SKILL.md) | any bug, failing run, flaky test |
 | [verify](../../skills/verify/SKILL.md) | before any "done" |
-| [pr-land](../../skills/pr-land/SKILL.md) | merge it, red CI, review threads |
+| [pr-land](../../skills/pr-land/SKILL.md) | merge it, red CI, review threads, every PR of a big task |
 | [deep-dive](../../skills/deep-dive/SKILL.md) | bug sweep, audit |
-| [hive](../../skills/hive/SKILL.md) | "use up to N subagents", big path-separable work |
+| [hive](../../skills/hive/SKILL.md) | a big or vague ask, "use up to N subagents", path-separable work |
 | [hygiene](../../skills/hygiene/SKILL.md) | clean up; end of every run |
 | [status-report](../../skills/status-report/SKILL.md) | "how many PRs left", "all done?" |
 | [ops-safe](../../skills/ops-safe/SKILL.md) | migrations, backfills, prod data, infra |

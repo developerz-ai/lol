@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Terminal text geometry: how many columns a UTF-8 string takes, and how to cut it to fit.
+// Every width in the UI goes through here, so a CJK goal or an emoji never breaks a row.
+namespace lol::ui::text {
+
+// Columns one code point takes: 0 (combining, zero-width), 1, or 2 (East Asian wide, emoji).
+[[nodiscard]] int codepoint_width(char32_t cp) noexcept;
+
+// Columns of `s`, skipping ANSI escape sequences (CSI and OSC). Invalid UTF-8 bytes count 1.
+[[nodiscard]] std::size_t width(std::string_view s) noexcept;
+
+// `s` cut to at most `max` columns; a cut ends in `…`. Plain text only (no escapes).
+[[nodiscard]] std::string truncate(std::string_view s, std::size_t max);
+
+// `s` padded with spaces to exactly `cols` columns (truncated first when wider).
+[[nodiscard]] std::string fit(std::string_view s, std::size_t cols);
+
+// `s` right-aligned in `cols` columns (truncated first when wider).
+[[nodiscard]] std::string fit_right(std::string_view s, std::size_t cols);
+
+// `n` copies of `s` (for rules and bars made of multi-byte glyphs).
+[[nodiscard]] std::string repeat(std::string_view s, std::size_t n);
+
+// Greedy word wrap of plain text to `cols` columns; a word longer than a line is split.
+[[nodiscard]] std::vector<std::string> wrap(std::string_view s, std::size_t cols);
+
+// Hard-splits a line (escapes allowed) into rows of at most `cols` columns, the way the terminal
+// would wrap it; escape sequences stay with the text that follows them.
+[[nodiscard]] std::vector<std::string> split_cols(std::string_view s, std::size_t cols);
+
+// Splits on '\n'; a trailing newline does not add an empty last line.
+[[nodiscard]] std::vector<std::string_view> lines(std::string_view s);
+
+// Text from a model, a tool or a file made safe to print: escape sequences dropped, a tab expanded
+// to four spaces (so measured width is drawn width), other control characters (except newline) and
+// C1 controls replaced with U+FFFD, so nothing it says can move the cursor, retitle the window or
+// rewrite the screen.
+[[nodiscard]] std::string sanitize(std::string_view s);
+
+// Drops ANSI escape sequences (CSI and OSC) from `s`.
+[[nodiscard]] std::string strip_ansi(std::string_view s);
+
+} // namespace lol::ui::text

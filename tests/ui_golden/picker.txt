@@ -1,0 +1,7 @@
+ /model  ❯ kim
+   kimik3-lookalike/x
+ ▸ moonshotai/kimi-k3
+   moonshotai/kimi-k2-thinking
+ \e[1m/model\e[22m  \e[32m❯\e[39m kim
+   kimik3-lookalike/x
+ \e[36m▸\e[39m \e[1mmoonshotai/kimi-k3\e[22m

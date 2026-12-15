@@ -1,0 +1,375 @@
+#include "lol/ui/repl.hpp"
+
+#include "lol/ui/text.hpp"
+
+#include <isocline.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstddef>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace lol::ui {
+
+namespace {
+
+// isocline's state is process-wide: one Repl owns it at a time.
+std::atomic<bool> g_repl_live{false}; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+constexpr long kCtrlC = 3;
+constexpr long kEnter = 13;
+constexpr long kCtrlO = 15;
+constexpr long kCtrlS = 19;
+constexpr long kCtrlT = 20;
+constexpr long kEsc = 27;
+constexpr long kUp = IC_KEY_UP;
+
+std::string_view trim_left(std::string_view s) noexcept {
+    const auto b = s.find_first_not_of(" \t");
+    return b == std::string_view::npos ? std::string_view{} : s.substr(b);
+}
+
+std::string_view trim(std::string_view s) noexcept {
+    s = trim_left(s);
+    const auto e = s.find_last_not_of(" \t\r\n");
+    return e == std::string_view::npos ? std::string_view{} : s.substr(0, e + 1);
+}
+
+bool command_char(char c) noexcept {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '_' || c == ':';
+}
+
+// The first word and the rest, trimmed.
+std::pair<std::string_view, std::string_view> split_word(std::string_view s) noexcept {
+    const auto end = std::min(s.find_first_of(" \t\n"), s.size());
+    return {s.substr(0, end), trim(s.substr(end))};
+}
+
+bool starts_with_icase(std::string_view s, std::string_view prefix) noexcept {
+    return s.size() >= prefix.size() &&
+           std::ranges::equal(s.substr(0, prefix.size()), prefix, [](char a, char b) {
+               return std::tolower(static_cast<unsigned char>(a)) ==
+                      std::tolower(static_cast<unsigned char>(b));
+           });
+}
+
+bool contains_icase(std::string_view s, std::string_view part) noexcept {
+    if (part.empty()) {
+        return true;
+    }
+    for (std::size_t i = 0; i + part.size() <= s.size(); ++i) {
+        if (starts_with_icase(s.substr(i), part)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void add_paths(std::vector<Completion>& out,
+               std::string_view token,
+               std::string_view query,
+               const std::filesystem::path& root) {
+    const auto slash = query.rfind('/');
+    const auto dir =
+        slash == std::string_view::npos ? std::string_view{} : query.substr(0, slash + 1);
+    const auto base = slash == std::string_view::npos ? query : query.substr(slash + 1);
+    const bool show_hidden = base.starts_with('.');
+
+    const auto slots = kMaxCompletions - std::min(out.size(), kMaxCompletions);
+    if (slots == 0) {
+        return;
+    }
+    std::error_code ec;
+    const auto folder = root / std::filesystem::path{dir};
+    std::filesystem::directory_iterator it{folder, ec};
+    // Only the `slots` smallest names are kept (a max-heap), and only they are stat'ed: Tab in a
+    // huge directory stays fast and small.
+    std::vector<std::string> names;
+    for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        auto name = it->path().filename().string();
+        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden)) {
+            continue;
+        }
+        if (names.size() == slots) {
+            if (name >= names.front()) {
+                continue;
+            }
+            std::ranges::pop_heap(names);
+            names.back() = std::move(name);
+        } else {
+            names.push_back(std::move(name));
+        }
+        std::ranges::push_heap(names);
+    }
+    if (ec) {
+        return; // an unreadable directory has nothing to offer: not an error to report
+    }
+    std::ranges::sort_heap(names);
+    for (const auto& name : names) {
+        std::error_code kind_ec;
+        const auto shown =
+            name + (std::filesystem::is_directory(folder / name, kind_ec) ? "/" : "");
+        out.push_back({"@" + std::string{dir} + shown, shown, token.size()});
+    }
+}
+
+} // namespace
+
+Input classify(std::string_view line, std::span<const std::string> agents) {
+    const auto body = trim(line);
+    if (body.starts_with('/')) {
+        const auto [word, rest] = split_word(body.substr(1));
+        if (!word.empty() && std::ranges::all_of(word, command_char)) {
+            return {
+                .kind = Input::Kind::command, .name = std::string{word}, .text = std::string{rest}};
+        }
+    } else if (body.starts_with('!') && body.size() > 1) {
+        return {.kind = Input::Kind::shell, .name = {}, .text = std::string{trim(body.substr(1))}};
+    } else if (body.starts_with('@')) {
+        const auto [word, rest] = split_word(body.substr(1));
+        if (!rest.empty() && std::ranges::find(agents, word) != agents.end()) {
+            return {
+                .kind = Input::Kind::mention, .name = std::string{word}, .text = std::string{rest}};
+        }
+    }
+    return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{body}};
+}
+
+std::vector<Completion> complete(std::string_view before_cursor, const CompletionSource& source) {
+    std::vector<Completion> out;
+    const auto lead = trim_left(before_cursor);
+    if (lead.starts_with('/') && lead.find_first_of(" \t") == std::string_view::npos) {
+        const auto prefix = lead.substr(1);
+        auto commands = source.commands;
+        std::ranges::sort(commands);
+        for (const auto& c : commands) {
+            if (c.starts_with(prefix) && out.size() < kMaxCompletions) {
+                out.push_back({"/" + c + " ", "/" + c, lead.size()});
+            }
+        }
+        return out;
+    }
+    const auto space = before_cursor.find_last_of(" \t\n");
+    const auto token =
+        space == std::string_view::npos ? before_cursor : before_cursor.substr(space + 1);
+    static constexpr std::string_view kModel = "@model:";
+    if (token.starts_with(kModel)) {
+        const auto query = token.substr(kModel.size());
+        for (const auto& m : source.models) {
+            if (contains_icase(m, query) && out.size() < kMaxCompletions) {
+                out.push_back({std::string{kModel} + m + " ", m, token.size()});
+            }
+        }
+        return out;
+    }
+    if (token.starts_with('@')) {
+        const auto query = token.substr(1);
+        for (const auto& a : source.agents) {
+            if (a.starts_with(query) && out.size() < kMaxCompletions) {
+                out.push_back({"@" + a + " ", "@" + a, token.size()});
+            }
+        }
+        add_paths(out, token, query, source.root);
+    }
+    return out;
+}
+
+namespace {
+
+void complete_hook(ic_completion_env_t* cenv, const char* prefix) {
+    const auto* repl = static_cast<const Repl*>(ic_completion_arg(cenv));
+    for (const auto& c : repl->completions_for(prefix)) {
+        if (!ic_add_completion_prim(cenv,
+                                    c.replacement.c_str(),
+                                    c.display.c_str(),
+                                    nullptr,
+                                    static_cast<long>(c.delete_before),
+                                    0)) {
+            return; // isocline asked to stop (enough completions)
+        }
+    }
+}
+
+void highlight_hook(ic_highlight_env_t* /*henv*/, const char* input, void* arg) {
+    static_cast<Repl*>(arg)->on_input(input);
+}
+
+ic_key_action_t key_hook(long key, const char* input, void* arg) {
+    auto* repl = static_cast<Repl*>(arg);
+    switch (repl->on_key(key, input, std::chrono::steady_clock::now())) {
+    case Repl::KeyAction::pass:
+        return IC_KEY_DEFAULT;
+    case Repl::KeyAction::handled:
+        return IC_KEY_HANDLED;
+    case Repl::KeyAction::replace:
+        ic_set_input(repl->replacement().c_str());
+        return IC_KEY_HANDLED;
+    case Repl::KeyAction::quit:
+        return IC_KEY_STOP;
+    }
+    return IC_KEY_DEFAULT;
+}
+
+} // namespace
+
+Repl::Repl(Screen& screen, ReplHandler& handler, ReplOptions options)
+    : screen_(screen), handler_(handler), options_(std::move(options)) {
+}
+
+std::expected<std::unique_ptr<Repl>, Error>
+Repl::create(Screen& screen, ReplHandler& handler, ReplOptions options) {
+    if (g_repl_live.exchange(true)) {
+        return std::unexpected(
+            Error{.code = Code::busy, .message = "a prompt is already running", .fix = ""});
+    }
+    std::unique_ptr<Repl> repl{new Repl{screen, handler, std::move(options)}};
+    ic_set_prompt_marker("❯ ", "  ");
+    ic_enable_color(repl->options_.color);
+    ic_enable_hint(false); // hints and inline help draw rows the Screen does not track
+    ic_enable_inline_help(false);
+    ic_enable_brace_matching(false);
+    ic_enable_brace_insertion(false); // a prompt is prose: `(` must not grow a `)`
+    ic_enable_beep(false);
+    ic_enable_multiline(true);
+    if (!repl->options_.history.empty()) {
+        ic_set_history(repl->options_.history.c_str(), repl->options_.history_max);
+    }
+    ic_set_default_completer(&complete_hook, repl.get());
+    ic_set_default_highlighter(&highlight_hook, repl.get());
+    ic_set_key_handler(&key_hook, repl.get());
+    return repl;
+}
+
+Repl::~Repl() {
+    ic_set_key_handler(nullptr, nullptr);
+    ic_set_default_highlighter(nullptr, nullptr);
+    ic_set_default_completer(nullptr, nullptr);
+    g_repl_live.store(false);
+}
+
+void Repl::set_completions(CompletionSource source) {
+    const std::scoped_lock lock{mutex_};
+    source_ = std::move(source);
+}
+
+std::vector<Completion> Repl::completions_for(std::string_view before_cursor) const {
+    const std::scoped_lock lock{mutex_};
+    return complete(before_cursor, source_);
+}
+
+void Repl::on_input(std::string_view input) {
+    if (auto r = screen_.input_changed(input); !r) {
+        const std::scoped_lock lock{mutex_};
+        screen_error_ = std::move(r.error());
+    }
+}
+
+void Repl::note(std::string_view text) {
+    const std::vector<std::string> line{"  " + std::string{text}};
+    if (auto r = screen_.print(line); !r) {
+        const std::scoped_lock lock{mutex_};
+        screen_error_ = std::move(r.error());
+    }
+}
+
+Repl::KeyAction
+Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_point now) {
+    const bool empty = trim(input).empty() && input.find('\n') == std::string_view::npos;
+    switch (key) {
+    case kEsc:
+        if (!input.empty()) {
+            return KeyAction::pass; // the editor clears the text
+        }
+        if (handler_.busy()) {
+            handler_.interrupt();
+        }
+        return KeyAction::handled;
+    case kCtrlC:
+        if (!input.empty()) {
+            return KeyAction::pass; // the editor clears the text (and returns an empty line)
+        }
+        if (quit_armed_ && now - *quit_armed_ <= options_.quit_window) {
+            return KeyAction::quit;
+        }
+        quit_armed_ = now;
+        if (handler_.busy()) {
+            handler_.interrupt();
+        }
+        note("Ctrl-C again to quit");
+        return KeyAction::handled;
+    case kEnter:
+        return empty ? KeyAction::handled : KeyAction::pass;
+    case kUp:
+        if (input.empty()) {
+            if (auto back = handler_.recall()) {
+                replacement_ = std::move(*back);
+                return KeyAction::replace;
+            }
+        }
+        return KeyAction::pass; // the editor walks the history
+    case kCtrlO:
+        handler_.key(ReplKey::expand_tool);
+        return KeyAction::handled;
+    case kCtrlT:
+        handler_.key(ReplKey::agent_table);
+        return KeyAction::handled;
+    case kCtrlS:
+        handler_.key(ReplKey::pulse);
+        return KeyAction::handled;
+    default:
+        return KeyAction::pass;
+    }
+}
+
+std::expected<void, Error> Repl::run() {
+    const auto style = Style{.color = options_.color};
+    while (true) {
+        if (auto r = screen_.begin_input(); !r) {
+            return r;
+        }
+        char* raw = ic_readline("");
+        const bool closed = raw == nullptr;
+        const std::string line = closed ? std::string{} : std::string{raw};
+        ic_free(raw);
+        if (auto r = screen_.end_input(); !r) {
+            return r;
+        }
+        {
+            const std::scoped_lock lock{mutex_};
+            if (screen_error_) {
+                return std::unexpected(*screen_error_);
+            }
+        }
+        if (closed) {
+            return {}; // Ctrl-D on an empty prompt, Ctrl-C twice, or input closed
+        }
+        if (trim(line).empty()) {
+            continue; // Ctrl-C cleared the text
+        }
+        quit_armed_.reset();
+        std::vector<std::string> agents;
+        {
+            const std::scoped_lock lock{mutex_};
+            agents = source_.agents;
+        }
+        auto input = classify(line, agents);
+        if (input.kind == Input::Kind::command && input.name == "exit") {
+            return {};
+        }
+        std::vector<std::string> echo;
+        const auto shown = text::sanitize(line); // outlives the views lines() returns
+        for (const auto l : text::lines(shown)) {
+            echo.push_back(style.paint(Tone::dim, echo.empty() ? "❯ " : "  ") + std::string{l});
+        }
+        if (auto r = screen_.print(echo); !r) {
+            return r;
+        }
+        handler_.submit(std::move(input));
+    }
+}
+
+} // namespace lol::ui

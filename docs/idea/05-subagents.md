@@ -30,7 +30,7 @@ Auto staff from your `/model` pick ([04](04-commands.md) § `/model`), changed p
 Default max 6 concurrent; `--width N`. Machine load is the real limit: heavy commands queue ([06](06-worktrees-and-queues.md)), and each worker runs its **own** files' tests only, at concurrency 1. The repo-wide gate runs once, by the coordinator, at the end.
 
 ## Rules lol puts in every brief (from the hive doctrine)
-1. Why: what the answer feeds.
+1. Why: what the answer feeds, and the slice's own done-criteria (its share of the whole ask).
 2. Exclusive file set + who else is live on which paths.
 3. Findings as `file:line` + defect + concrete failure scenario.
 4. Permission to drop findings the code contradicts.
@@ -38,7 +38,7 @@ Default max 6 concurrent; `--width N`. Machine load is the real limit: heavy com
 6. No worktrees, no copies of the repo.
 7. Own tests only, concurrency 1; no "affected" commands that diff the whole tree.
 8. Stop and report a collision; never edit across the line.
-9. Final message is the report; never end on "waiting".
+9. Final message is the report, in a fixed shape (status · findings · changed · ran · assumed · not done · collisions); never end on "waiting".
 
 ## When to hive
 Only for **searching** (broad sweep, you want conclusions not dumps) or **scale** (path-separable work that would take hours serially). A one-file fix is one worker, or the coordinator itself in `-p` small mode.

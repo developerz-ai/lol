@@ -1,0 +1,240 @@
+#include "lol/ui/terminal.hpp"
+
+#include "ui_pty.hpp"
+#include <fcntl.h>
+#include <pty.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <string_view>
+
+using namespace lol::ui;
+using namespace std::chrono_literals;
+
+namespace {
+
+// Both ends of a pipe, closed on scope exit.
+struct Pipe {
+    int r = -1;
+    int w = -1;
+
+    Pipe() {
+        std::array<int, 2> fds{};
+        REQUIRE(::pipe(fds.data()) == 0);
+        r = fds[0];
+        w = fds[1];
+    }
+
+    Pipe(const Pipe&) = delete;
+    Pipe& operator=(const Pipe&) = delete;
+    Pipe(Pipe&&) = delete;
+    Pipe& operator=(Pipe&&) = delete;
+
+    ~Pipe() {
+        close_write();
+        ::close(r);
+    }
+
+    void close_write() {
+        if (w >= 0) {
+            ::close(w);
+            w = -1;
+        }
+    }
+};
+
+// A pty pair, closed on scope exit.
+struct Pty {
+    int master = -1;
+    int slave = -1;
+
+    Pty() { REQUIRE(::openpty(&master, &slave, nullptr, nullptr, nullptr) == 0); }
+
+    Pty(const Pty&) = delete;
+    Pty& operator=(const Pty&) = delete;
+    Pty(Pty&&) = delete;
+    Pty& operator=(Pty&&) = delete;
+
+    ~Pty() {
+        ::close(master);
+        ::close(slave);
+    }
+};
+
+bool echo_on(int fd) {
+    termios t{};
+    REQUIRE(::tcgetattr(fd, &t) == 0);
+    return (t.c_lflag & ECHO) != 0;
+}
+
+} // namespace
+
+TEST_CASE("ui terminal: not a terminal is an error", "[ui]") {
+    const Pipe p;
+    const auto raw = RawMode::enter(p.r);
+    REQUIRE_FALSE(raw.has_value());
+    CHECK(raw.error().code == Code::not_tty);
+    const auto guard = TerminalGuard::install(p.r);
+    REQUIRE_FALSE(guard.has_value());
+    CHECK(guard.error().code == Code::not_tty);
+    CHECK_FALSE(terminal_size(p.r).has_value());
+}
+
+TEST_CASE("ui terminal: a failed write is reported", "[ui]") {
+    const int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+    REQUIRE(full >= 0);
+    FdSink sink{full};
+    const auto r = sink.write("x");
+    ::close(full);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::io);
+}
+
+TEST_CASE("ui terminal: FdSink writes everything", "[ui]") {
+    const Pipe p;
+    FdSink sink{p.w};
+    REQUIRE(sink.write("hello"));
+    std::array<char, 8> buf{};
+    CHECK(::read(p.r, buf.data(), buf.size()) == 5);
+    CHECK(std::string_view{buf.data(), 5} == "hello");
+}
+
+TEST_CASE("ui terminal: raw mode is undone by its destructor, also after a move", "[ui]") {
+    const Pty pty;
+    REQUIRE(echo_on(pty.slave));
+    {
+        auto raw = RawMode::enter(pty.slave);
+        REQUIRE(raw.has_value());
+        CHECK_FALSE(echo_on(pty.slave));
+        const RawMode moved{std::move(*raw)};
+        CHECK_FALSE(echo_on(pty.slave));
+    }
+    CHECK(echo_on(pty.slave));
+}
+
+TEST_CASE("ui terminal: one guard at a time, restored on destruction", "[ui]") {
+    const Pty pty;
+    {
+        auto guard = TerminalGuard::install(pty.slave);
+        REQUIRE(guard.has_value());
+        const auto second = TerminalGuard::install(pty.slave);
+        REQUIRE_FALSE(second.has_value());
+        CHECK(second.error().code == Code::busy);
+        const TerminalGuard moved{std::move(*guard)};
+        REQUIRE(::raise(SIGWINCH) == 0);
+        CHECK(TerminalGuard::take_resize());
+        CHECK_FALSE(TerminalGuard::take_resize());
+    }
+    auto again = TerminalGuard::install(pty.slave);
+    CHECK(again.has_value());
+}
+
+TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "[ui][pty]") {
+    test::PtyChild child{24, 80, [] {
+                             auto guard = TerminalGuard::install(STDIN_FILENO);
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             if (!guard || !raw) {
+                                 return 3;
+                             }
+                             static constexpr std::string_view kReady = "raw\n";
+                             if (::write(STDOUT_FILENO, kReady.data(), kReady.size()) < 0) {
+                                 return 5;
+                             }
+                             if (::raise(SIGTERM) != 0) {
+                                 return 6;
+                             }
+                             return 4; // not reached: SIGTERM's default action ends the process
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("raw"));
+    CHECK(child.wait_exit() == 128 + SIGTERM);
+    CHECK(child.output().find("\x1b[?25h") != std::string::npos); // cursor shown again
+    CHECK(echo_on(child.slave()));
+}
+
+TEST_CASE("ui terminal: exit() restores the terminal too", "[ui][pty]") {
+    test::PtyChild child{24, 80, [] {
+                             auto guard = TerminalGuard::install(STDIN_FILENO);
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             if (!guard || !raw) {
+                                 return 3;
+                             }
+                             // Destructors do not run; the atexit hook does. The forked child
+                             // has one thread, so exit() cannot race another.
+                             std::exit(5); // NOLINT(concurrency-mt-unsafe)
+                         }};
+    REQUIRE(child.ok());
+    CHECK(child.wait_exit() == 5);
+    CHECK(echo_on(child.slave()));
+}
+
+TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
+    test::PtyChild child{24, 80, [] {
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             if (!raw) {
+                                 return 90;
+                             }
+                             FdSink out{STDOUT_FILENO};
+                             const auto row = cursor_row(STDIN_FILENO, out, 5s);
+                             const auto none = cursor_row(STDIN_FILENO, out, 50ms);
+                             if (!row || none.has_value() || none.error().code != Code::io) {
+                                 return 91;
+                             }
+                             return static_cast<int>(*row);
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("\x1b[6n"));
+    child.type("xR"); // stray keys before the report, even an `R`, are skipped
+    child.type("\x1b[7;12R");
+    CHECK(child.wait_exit() == 7);
+    const auto size = terminal_size(child.slave());
+    REQUIRE(size.has_value());
+    CHECK(size.value_or(Size{}).cols == 80);
+}
+
+TEST_CASE("ui terminal: read_keys decodes, times out, and reports a closed input", "[ui]") {
+    Pipe p;
+    REQUIRE(::write(p.w, "\x1b[Aq", 4) == 4);
+    const auto keys = read_keys(p.r, 100ms);
+    REQUIRE(keys.has_value());
+    CHECK(*keys == std::vector<Key>{Key{KeyKind::up}, Key{KeyKind::text, 'q'}});
+    const auto none = read_keys(p.r, 10ms);
+    REQUIRE(none.has_value());
+    CHECK(none->empty());
+    p.close_write();
+    const auto closed = read_keys(p.r, 10ms);
+    REQUIRE_FALSE(closed.has_value());
+    CHECK(closed.error().code == Code::io);
+}
+
+TEST_CASE("ui terminal: a key split across reads is joined, a lone Esc is Esc", "[ui]") {
+    const Pipe p;
+    // 255 text bytes then an arrow: the 256-byte read ends after its ESC, the next takes `[A`.
+    // Everything is in the pipe up front, so no thread timing is involved.
+    const auto bytes = std::string(255, 'a') + "\x1b[A";
+    REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
+    const auto keys = read_keys(p.r, 100ms);
+    REQUIRE(keys.has_value());
+    using V = std::vector<Key>;
+    auto want = V(255, Key{.kind = KeyKind::text, .ch = 'a'});
+    want.push_back(Key{.kind = KeyKind::up, .ch = 0});
+    CHECK(keys.value_or(V{}) == want);
+
+    REQUIRE(::write(p.w, "\x1b", 1) == 1);
+    const auto esc = read_keys(p.r, 100ms);
+    CHECK(esc.value_or(V{}) == V{Key{.kind = KeyKind::esc, .ch = 0}});
+}
+
+TEST_CASE("ui terminal: a sequence that never ends does not hold read_keys", "[ui]") {
+    const Pipe p;
+    // An unterminated CSI longer than any key: decoded at once rather than waited on.
+    const auto bytes = "\x1b[" + std::string(100, '1');
+    REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
+    const auto keys = read_keys(p.r, 100ms);
+    REQUIRE(keys.has_value());
+    CHECK(keys.value_or(std::vector<Key>{}) ==
+          std::vector<Key>{Key{.kind = KeyKind::other, .ch = 0}});
+}

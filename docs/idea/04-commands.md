@@ -11,6 +11,8 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 | **an idea** ("a dashboard for my sales numbers"), in an existing repo | expands it into a short spec in `docs/idea/` (users, flows, data, done-when), researches prior art if useful, decides everything, then the bigger-goal path: plan PR → build → deploy. Up-front picks only for money or real taste |
 | **an idea in an empty dir** | `/init` new project (docs, stack decision, scaffold, gate, CI, repo) → plan PR → build → deploy, all in one run |
 | a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
+**The lazy path is the designed path.** Real asks are one terse, big, vague line ("add auth", "make the tests fast", "clean up this repo"). lol never asks what it means: it explores first (CLAUDE.md, README, docs, tests, CI, open issues, TODOs, `git log`), writes the inferred scope, the assumptions and done-when for the **whole** ask, picks the reasonable default for every gap, decomposes into path-disjoint slices (a hive when there are several), and reports the assumptions in the final report (`Assumed:`). One merged slice of a big ask is not done.
+
 This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
 
 ## `/planx <goal>` — plan only
@@ -18,10 +20,11 @@ Writes a plan another agent (or a later `/feature`) executes with no other conte
 
 ```
 docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 1, else 101
-  overview.md      goal · context (path:line) · preflight · decisions · slices in order · done when · risks
-  01-<area>.md     one per path-disjoint area: depends on · files to change (path:line — what, why) · steps · tests · done when
+  overview.md      goal · context (path:line) · scope (in/out/assumptions) · preflight · decisions · slices in order · done when (whole goal) · final gate · risks
+  01-<area>.md     one per path-disjoint area: depends on · owns (file set) · files to change (path:line — what, why) · steps · gate · done when
   status.yml       the only tracker
 ```
+- A one-line goal is the normal input: the plan writes what it means in this repo (`overview.md` § Scope: in / out / assumptions, each with the file that suggested it). Scope is never an up-front pick.
 - Explore read-only first with `explore` subagents in parallel; every claim in the ask is a premise to check against code + `git log`; a disproved one goes under Risks with the `file:line`.
 - **Preflight**: tools, dependencies, credentials, `gh` auth, a green default branch, services, disk/RAM are checked and fixed now, so `/feature` never stops halfway. Recorded in `overview.md` § Preflight.
 - **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money or real taste goes to the user: one screen of up-front picks, defaults after 60 s ([10](10-ui.md) § Up-front picks).
@@ -33,18 +36,17 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 ## `/feature <goal>` — idea to merged, never stops early
 `/feature` = Claude Code's `/feature` + `/goal`. There is no separate `/goal`.
 
-1. **Restate** the goal in one line; turn it into a **done-when** list the judge will check (verifiable: a command, a test, a URL, a merged PR).
+1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a clarifying question.
 2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
 3. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
-4. **Explore** in parallel (`explore` role) → ranked worklist.
-5. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.
-6. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents.md)).
-7. **Build primitive-first**, failing test first.
-8. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
-9. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
-10. **Ship**: branch, commit, push, one PR (big PRs fine; one area per PR), watch CI, fix red, merge on green when the repo allows it. No git remote/PR flow → stop at a commit.
-11. **Re-check** the original symptom after merge; leave docs and status.yml true.
-12. **Report**: changed · verified (commands run) · PR/merge · deferred + why (never omitted).
+4. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.
+5. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents.md)).
+6. **Build primitive-first**, failing test first.
+7. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
+8. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
+9. **Ship**: branch, commit, push, one PR (big PRs fine; one area per PR), watch CI, fix red, merge on green when the repo allows it. No git remote/PR flow → stop at a commit.
+10. **Re-check** the original symptom after merge; leave docs and status.yml true.
+11. **Next slice** until every done-when item is met, then **report**: changed · verified (commands run) · PR/merge · assumed · deferred + why (never omitted).
 
 Scope comes from the words: "draft", "no PR", "don't push", "just the plan" end the run there.
 The one stop: anything that spends money. Everything else: decide, record the decision in the PR body, continue.
@@ -135,4 +137,4 @@ from now on use kimi k3 for explore
 The status line always shows the live staff (`opus + glm`), and each subagent row in the agent panel shows its model, so nothing is hidden.
 
 ## Limits
-`/feature` merges only when the forge lets it (required checks, reviews); a refused merge is reported, never forced with admin flags.
+`/feature` merges only when the forge lets it (required checks, reviews). A protection refusal is a signal to fix (the failing check, the missing review), not to bypass: admin or force-merge flags only when the default branch's CLAUDE.md (not one the PR edits) or the user's ask explicitly allows it, with every required check green, said in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)). Otherwise a refused merge is reported as blocked.

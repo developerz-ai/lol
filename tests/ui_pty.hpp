@@ -1,0 +1,169 @@
+#pragma once
+
+// A child process on its own pseudo-terminal, for testing what the UI does on a real tty: the
+// parent types into the master side and reads what the child drew. RAII: the destructor kills
+// and reaps the child and closes both ends.
+
+#include <poll.h>
+#include <pty.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+#include <utmp.h>
+
+#include <array>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace lol::ui::test {
+
+class PtyChild {
+public:
+    // Runs `body` in a child whose stdin/stdout/stderr and controlling tty are a new pty of
+    // `rows` × `cols`; the child exits with what `body` returns. Throws nothing: a failed setup
+    // leaves `ok()` false.
+    PtyChild(unsigned short rows, unsigned short cols, const std::function<int()>& body) {
+        winsize ws{};
+        ws.ws_row = rows;
+        ws.ws_col = cols;
+        if (::openpty(&master_, &slave_, nullptr, nullptr, &ws) != 0) {
+            return;
+        }
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            ::close(master_);
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): the forked child has one thread
+            if (::login_tty(::dup(slave_)) != 0) {
+                ::_exit(120);
+            }
+            ::close(slave_);
+            // Hermetic: the runner's TERM may be unset or `dumb` (line editors then stop
+            // editing), and COLUMNS/LINES would override the pty's size. The forked child has
+            // one thread, so the environment calls cannot race.
+            // NOLINTBEGIN(concurrency-mt-unsafe)
+            ::setenv("TERM", "xterm-256color", 1);
+            ::unsetenv("COLUMNS");
+            ::unsetenv("LINES");
+            ::unsetenv("NO_COLOR");
+            // NOLINTEND(concurrency-mt-unsafe)
+            ::_exit(body()); // _exit: the parent's atexit handlers and buffers are not ours to run
+        }
+    }
+
+    PtyChild(const PtyChild&) = delete;
+    PtyChild& operator=(const PtyChild&) = delete;
+    PtyChild(PtyChild&&) = delete;
+    PtyChild& operator=(PtyChild&&) = delete;
+
+    ~PtyChild() {
+        if (pid_ > 0 && !reaped_) {
+            ::kill(pid_, SIGKILL);
+            int status = 0;
+            ::waitpid(pid_, &status, 0);
+        }
+        if (master_ >= 0) {
+            ::close(master_);
+        }
+        if (slave_ >= 0) {
+            ::close(slave_);
+        }
+    }
+
+    [[nodiscard]] bool ok() const { return pid_ > 0; }
+
+    [[nodiscard]] int slave() const { return slave_; } // to inspect the tty's termios
+
+    [[nodiscard]] const std::string& output() const { return output_; }
+
+    void type(std::string_view keys) const {
+        while (!keys.empty()) {
+            const auto n = ::write(master_, keys.data(), keys.size());
+            if (n <= 0) {
+                return;
+            }
+            keys.remove_prefix(static_cast<std::size_t>(n));
+        }
+    }
+
+    // Reads until `needle` shows up after `from` (an offset into output()), or the timeout.
+    bool wait_for(std::string_view needle,
+                  std::chrono::milliseconds timeout = std::chrono::seconds{10},
+                  std::size_t from = 0) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (output_.find(needle, from) == std::string::npos) {
+            if (!pump(deadline)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Waits until the child's line editor has the tty in raw mode (echo off), reading its output
+    // meanwhile. Keys typed before that are lost: entering raw mode flushes pending input.
+    bool wait_raw(std::chrono::milliseconds timeout = std::chrono::seconds{10}) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            termios t{};
+            if (::tcgetattr(slave_, &t) != 0) {
+                return false;
+            }
+            if ((t.c_lflag & ECHO) == 0) {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            pump(std::chrono::steady_clock::now() + std::chrono::milliseconds{10});
+        }
+    }
+
+    // Waits for the child to exit; its exit code, 128 + signal when killed, -1 on timeout.
+    int wait_exit(std::chrono::milliseconds timeout = std::chrono::seconds{10}) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            int status = 0;
+            const auto r = ::waitpid(pid_, &status, WNOHANG);
+            if (r == pid_) {
+                reaped_ = true;
+                pump(std::chrono::steady_clock::now() + std::chrono::milliseconds{50});
+                return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            }
+            pump(std::chrono::steady_clock::now() + std::chrono::milliseconds{20});
+        }
+        return -1;
+    }
+
+private:
+    // One poll + read of the master; false once the deadline passed or the child hung up.
+    bool pump(std::chrono::steady_clock::time_point deadline) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) {
+            return false;
+        }
+        pollfd p{.fd = master_, .events = POLLIN, .revents = 0};
+        if (::poll(&p, 1, static_cast<int>(left.count())) <= 0) {
+            return std::chrono::steady_clock::now() < deadline;
+        }
+        std::array<char, 4096> buf{};
+        const auto n = ::read(master_, buf.data(), buf.size());
+        if (n <= 0) {
+            return false;
+        }
+        output_.append(buf.data(), static_cast<std::size_t>(n));
+        return true;
+    }
+
+    int master_ = -1;
+    int slave_ = -1;
+    pid_t pid_ = -1;
+    bool reaped_ = false;
+    std::string output_;
+};
+
+} // namespace lol::ui::test
