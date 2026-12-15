@@ -8,7 +8,7 @@
 - `CMakePresets.json` — research § 9 presets minus `dist-macos` (debug/mold, release/LTO, asan, tsan, dist-linux); toolchain from `$env{VCPKG_ROOT}`.
 - `cmake/embed.cmake` (new) — generate `build/generated/lol/embedded.{hpp,cpp}` from `prompts/**/*.md` + `skills/*/SKILL.md`.
 - `src/boost_impl.cpp` (new) — the 3 Boost src includes (research § 9).
-- `third_party/isocline/` — vendor v1.1.0 + LICENSE.
+- `vcpkg-ports/isocline/` — overlay port pinned by commit + SHA512, registered in `vcpkg-configuration.json` (no library source in git).
 - `bin/setup` — bootstrap vcpkg (`git clone --filter=blob:none` + `bootstrap-vcpkg.sh -disableMetrics`) into `${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}`; check cmake ≥ 3.28, ninja, a compiler (GCC 14+/Clang 19+).
 - `bin/check` — format → configure asan → build → ctest → `run-clang-tidy -p build/asan src` (changed files on PRs, all on main) → tsan build + `ctest -L concurrency`.
 - `.github/workflows/ci.yml` — add vcpkg binary cache (`VCPKG_BINARY_SOURCES=clear;x-gha,readwrite`), keep ccache, path filter. Linux only.

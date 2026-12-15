@@ -251,11 +251,17 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
 PicksForm::PicksForm(std::vector<Pick> picks) : picks_(std::move(picks)) {
 }
 
+bool PicksForm::acts(const Key& key) const noexcept {
+    if (key.kind == KeyKind::text) {
+        const auto d = digit(key);
+        return d && *d < picks_.size();
+    }
+    return key.kind != KeyKind::backspace && key.kind != KeyKind::other;
+}
+
 FormState PicksForm::key(const Key& key) {
     // Only a key that does something counts as an answer: a stray one keeps the 60 s default.
-    const bool acts = key.kind != KeyKind::backspace && key.kind != KeyKind::other &&
-                      (key.kind != KeyKind::text || digit(key).has_value());
-    touched_ = touched_ || acts;
+    touched_ = touched_ || acts(key);
     if (picks_.empty()) {
         return key.kind == KeyKind::ctrl_c ? FormState::cancelled : FormState::done;
     }
@@ -297,13 +303,15 @@ FormState PicksForm::key(const Key& key) {
 }
 
 std::vector<std::string> PicksForm::render(std::size_t width,
-                                           std::optional<std::chrono::seconds> defaults_in,
+                                           std::optional<std::chrono::seconds> accept_in,
                                            const Style& style) const {
     std::vector<std::string> out;
     auto head =
         std::format(" Before I start — {} pick{}", picks_.size(), picks_.size() == 1 ? "" : "s");
-    if (defaults_in) {
-        head += std::format(" (defaults in {} s)", std::max<std::int64_t>(defaults_in->count(), 0));
+    if (accept_in) {
+        head += std::format(" ({} in {} s)",
+                            touched_ ? "accepting" : "defaults",
+                            std::max<std::int64_t>(accept_in->count(), 0));
     }
     out.push_back(text::truncate(head + ":", width));
     std::size_t q_cols = 0;
@@ -493,17 +501,16 @@ std::expected<std::vector<std::size_t>, Error> run_picks(Screen& screen,
         }
         return out;
     };
-    const auto deadline = now() + timeout;
+    // The wait always ends: `timeout` idle accepts the picks as shown. A key that acts restarts it,
+    // so someone choosing is not cut off; a stray key or walking away never holds the run.
+    auto deadline = now() + timeout;
     while (true) {
-        std::optional<std::chrono::seconds> left;
-        if (!form.touched()) {
-            const auto remaining = deadline - now();
-            if (remaining <= std::chrono::steady_clock::duration::zero()) {
-                return chosen();
-            }
-            left = std::chrono::ceil<std::chrono::seconds>(remaining);
+        const auto remaining = deadline - now();
+        if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            return chosen();
         }
-        screen.set_frame(form.render(screen.size().cols, left, style));
+        screen.set_frame(form.render(
+            screen.size().cols, std::chrono::ceil<std::chrono::seconds>(remaining), style));
         if (auto p = screen.paint_now(); !p) {
             return std::unexpected(std::move(p.error()));
         }
@@ -511,10 +518,13 @@ std::expected<std::vector<std::size_t>, Error> run_picks(Screen& screen,
         if (!got) {
             return std::unexpected(std::move(got.error()));
         }
-        if (!form.touched() && now() >= deadline) {
+        if (now() >= deadline) {
             return chosen(); // keys that arrive after the deadline do not reopen it
         }
         for (const auto& k : *got) {
+            if (form.acts(k)) {
+                deadline = now() + timeout;
+            }
             switch (form.key(k)) {
             case FormState::open:
                 break;

@@ -1,0 +1,17 @@
+{
+  "id": "21-markupsafe-type-hints",
+  "kind": "lazy",
+  "repo": "https://github.com/pallets/markupsafe",
+  "base": "9724cdedc887632d64d8fc7ed40056d0a8431f06",
+  "gold": "6a64222bfb18bd49e3a12f509f38ee7f2585799f",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {"name": "existing-tests", "run": "PYTHONPATH=src uv run -q --no-project --python 3.12 --with pytest python -m pytest -q -p no:cacheprovider tests"},
+    {"name": "annotations-complete", "run": "out=$(uv run -q --no-project --python 3.12 --with mypy mypy --config-file /dev/null --no-incremental --disallow-untyped-defs --disallow-incomplete-defs src/markupsafe 2>&1); rc=$?; printf '%s\\n' \"$out\" | tail -30; [ $rc -le 1 ] && ! printf '%s\\n' \"$out\" | grep -q '\\[no-untyped-def\\]'"},
+    {"name": "typed-public-api", "run": "bash \"$EVAL_TASK_DIR/check-typed-api.sh\""},
+    {"name": "py-typed-marker", "run": "test -f src/markupsafe/py.typed"},
+    {"name": "py-typed-in-wheel", "run": "d=$(mktemp -d) && uv build -q --python 3.12 --wheel -o \"$d\" . && python3 -m zipfile -l \"$d\"/*.whl | grep -q 'markupsafe/py.typed'; rc=$?; rm -rf \"$d\"; exit $rc"}
+  ],
+  "notes": "Upstream 'add type annotations' (MarkupSafe 2.0). Not mypy --strict on the package: today's mypy flags a few strict-only findings in the 2021 gold, so the package check counts only missing or incomplete annotations; a downstream probe under --strict proves the public API is typed. The C speedups need a C compiler for the wheel check."
+}

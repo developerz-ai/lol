@@ -248,7 +248,9 @@ TEST_CASE("ui picks: a key that does nothing does not stop the default timer", "
                     Error{.code = Code::io, .message = "still waiting", .fix = ""});
             }
             if (reads == 1) {
-                return std::vector<Key>{key(KeyKind::other), key(KeyKind::backspace)};
+                // Backspace, an unknown key, and a digit past the last row: none of them act.
+                return std::vector<Key>{
+                    key(KeyKind::other), key(KeyKind::backspace), text_key('9')};
             }
             return std::vector<Key>{};
         }
@@ -258,6 +260,49 @@ TEST_CASE("ui picks: a key that does nothing does not stop the default timer", "
     REQUIRE(chosen.has_value());
     CHECK(chosen.value_or(std::vector<std::size_t>{}) == std::vector<std::size_t>{0});
     CHECK_FALSE(form.touched());
+}
+
+TEST_CASE("ui picks: a key, then walking away, still ends the wait", "[ui]") {
+    test::VtSink sink{10, 80};
+    Screen screen{sink, opts(10, 80)};
+    REQUIRE(screen.open(1));
+    test::FakeClock clock;
+    PicksForm form{{{.question = "q1", .options = {"a", "b"}}}};
+
+    // Right at 20 s (the answer is now `b`), then nothing; each read moves the clock 20 s. The
+    // idle clock restarts on the key, so the wait ends 60 s after it. Bounded: fails rather than
+    // spin if the deadline is never enforced.
+    struct ActThenIdle final : KeySource {
+        test::FakeClock& clock;
+        int reads = 0;
+
+        explicit ActThenIdle(test::FakeClock& c) : clock(c) {}
+
+        std::expected<std::vector<Key>, Error>
+        read(std::chrono::milliseconds /*timeout*/) override {
+            clock.advance(20s);
+            if (++reads > 10) {
+                return std::unexpected(
+                    Error{.code = Code::io, .message = "still waiting", .fix = ""});
+            }
+            if (reads == 1) {
+                return std::vector<Key>{key(KeyKind::right)};
+            }
+            if (reads == 4) {
+                // Arrives with the clock at 80 s, the deadline: it must not be dispatched.
+                return std::vector<Key>{key(KeyKind::left)};
+            }
+            return std::vector<Key>{};
+        }
+    } keys{clock};
+
+    const auto start = clock.now;
+    const auto chosen = run_picks(screen, keys, form, Style{}, 60s, [&] { return clock.now; });
+    REQUIRE(chosen.has_value());
+    CHECK(chosen.value_or(std::vector<std::size_t>{}) == std::vector<std::size_t>{1});
+    CHECK(clock.now - start == 80s);
+    CHECK(keys.reads == 4);
+    CHECK(sink.vt().screen()[1] == " Before I start — 1 pick (accepting in 20 s):");
 }
 
 TEST_CASE("ui picks: on a narrow row the chosen answer stays visible", "[ui]") {

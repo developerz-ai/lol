@@ -1,0 +1,40 @@
+{
+  "id": "26-markdownlint-cli-json-output",
+  "kind": "lazy",
+  "repo": "https://github.com/igorshubovych/markdownlint-cli",
+  "base": "a350678f1c3fe6d47bca30db689418f9c640e23e",
+  "gold": "4a7f1396e3c25d10cd547b0071a6efd5018499d3",
+  "hidden": [],
+  "setup": "npm ci --ignore-scripts --no-audit --no-fund",
+  "checks": [
+    {
+      "name": "suite",
+      "run": "npx ava --timeout=5m"
+    },
+    {
+      "name": "json-issues",
+      "run": "node \"$EVAL_TASK_DIR/probe.js\" issues"
+    },
+    {
+      "name": "json-multiple-files",
+      "run": "node \"$EVAL_TASK_DIR/probe.js\" multiple"
+    },
+    {
+      "name": "json-clean-file",
+      "run": "node \"$EVAL_TASK_DIR/probe.js\" clean"
+    },
+    {
+      "name": "json-to-output-file",
+      "run": "node \"$EVAL_TASK_DIR/probe.js\" output-file"
+    },
+    {
+      "name": "help-lists-json",
+      "run": "node \"$EVAL_TASK_DIR/probe.js\" help"
+    },
+    {
+      "name": "readme-documents-json",
+      "run": "grep -q -- --json README.md"
+    }
+  ],
+  "notes": "Gold is upstream #195 (-j/--json: issues as a JSON array, also through --output). No hidden tests: upstream's test pins gold's exact issue shape (fileName plus markdownlint's resultVersion 3 fields). probe.js runs the package bin on fixtures in a temp dir and accepts any JSON shape on stdout or stderr, as long as each issue object carries the rule id and line and the file is named. xo (the repo's lint) crashes on current Node, so it is not a check. ava runs with a 5 min inactivity timeout: every test spawns the CLI, and on a loaded machine the default 10 s trips with all tests pending."
+}
