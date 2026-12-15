@@ -1,0 +1,131 @@
+#include "lol/config/env_profile.hpp"
+#include "lol/config/keys.hpp"
+
+#include "support/config_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include <thread>
+#include <vector>
+
+using Catch::Matchers::ContainsSubstring;
+using lol::config::Code;
+using lol::config::KeyResolver;
+using lol::config::test::FakeEnv;
+using lol::config::test::FakeRunner;
+
+TEST_CASE("keys: an unset $VAR is an error naming the variable and the fix", "[config][keys]") {
+    KeyResolver keys{FakeEnv{}.lookup(), FakeRunner{}.runner()};
+    const auto key = keys.resolve("$MAR_KEY");
+    REQUIRE_FALSE(key.has_value());
+    CHECK(key.error().code == Code::missing_key);
+    CHECK_THAT(key.error().message, ContainsSubstring("$MAR_KEY"));
+    CHECK(key.error().fix == "export MAR_KEY=…");
+}
+
+TEST_CASE("keys: a failing or silent !command is an error", "[config][keys]") {
+    FakeRunner runner;
+    runner.on("echo", "  \n");
+    KeyResolver keys{FakeEnv{}.lookup(), runner.runner()};
+    CHECK(keys.resolve("!missing").error().code == Code::command_failed);
+    const auto silent = keys.resolve("!echo");
+    REQUIRE_FALSE(silent.has_value());
+    CHECK_THAT(silent.error().message, ContainsSubstring("printed nothing"));
+    CHECK(keys.resolved_values().empty());
+}
+
+TEST_CASE("keys: literal, env and command keys resolve; commands run once", "[config][keys]") {
+    FakeEnv env;
+    env.set("MAR_KEY", "mar_live_from_env");
+    FakeRunner runner;
+    runner.on("pass show mar", "secret-from-pass\n");
+    KeyResolver keys{env.lookup(), runner.runner()};
+
+    CHECK(keys.resolve("literal-key").value() == "literal-key");
+    CHECK(keys.resolve("$MAR_KEY").value() == "mar_live_from_env");
+    CHECK(keys.resolve("!pass show mar").value() == "secret-from-pass");
+    CHECK(keys.resolve("! pass show mar ").value() == "secret-from-pass");
+    CHECK(runner.runs() == 1);
+    CHECK(keys.resolved_values() ==
+          std::vector<std::string>{"literal-key", "mar_live_from_env", "secret-from-pass"});
+}
+
+TEST_CASE("keys: concurrent resolves run a command once", "[config][keys][concurrency]") {
+    FakeRunner runner;
+    runner.on("pass show mar", "s3cret");
+    KeyResolver keys{FakeEnv{}.lookup(), runner.runner()};
+    std::vector<std::jthread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&] { CHECK(keys.resolve("!pass show mar").value() == "s3cret"); });
+    }
+    threads.clear();
+    CHECK(runner.runs() == 1);
+}
+
+TEST_CASE("keys: the real shell runner reports exit codes and captures stdout", "[config][keys]") {
+    const auto run = lol::config::shell_runner();
+    const auto failed = run("exit 3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK_THAT(failed.error().message, ContainsSubstring("exited 3"));
+
+    const auto killed = run("kill -9 $$");
+    REQUIRE_FALSE(killed.has_value());
+    CHECK_THAT(killed.error().message, ContainsSubstring("signal 9"));
+
+    const auto noisy = run("head -c 70000 /dev/zero");
+    REQUIRE_FALSE(noisy.has_value());
+    CHECK_THAT(noisy.error().message, ContainsSubstring("64 KiB"));
+
+    CHECK(run("printf 'k-1\\n'; echo oops >&2").value() == "k-1\n");
+}
+
+TEST_CASE("env profile: nothing set means no providers", "[config][env]") {
+    CHECK(lol::config::env_providers(FakeEnv{}.lookup()).empty());
+    // A base URL or token alone is not a provider.
+    FakeEnv partial;
+    partial.set("ANTHROPIC_BASE_URL", "https://proxy.example.com").set("OPENAI_BASE_URL", "x");
+    CHECK(lol::config::env_providers(partial.lookup()).empty());
+}
+
+TEST_CASE("env profile: each known variable becomes an env.<name> provider", "[config][env]") {
+    FakeEnv env;
+    env.set("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+        .set("ANTHROPIC_AUTH_TOKEN", "t")
+        .set("OPENAI_API_KEY", "o")
+        .set("OPENAI_BASE_URL", "http://localhost:8000/v1")
+        .set("OPENROUTER_API_KEY", "r")
+        .set("ZAI_API_KEY", "z");
+    const auto providers = lol::config::env_providers(env.lookup());
+    REQUIRE(providers.size() == 4);
+    CHECK(providers[0].name == "env.anthropic");
+    CHECK(providers[0].profile == "env");
+    CHECK(providers[0].url == "https://proxy.example.com");
+    CHECK(providers[0].key == "$ANTHROPIC_AUTH_TOKEN");
+    CHECK(providers[1].name == "env.openai");
+    CHECK(providers[1].url == "http://localhost:8000/v1");
+    CHECK(providers[2].name == "env.openrouter");
+    CHECK(providers[2].key == "$OPENROUTER_API_KEY");
+    CHECK(providers[3].name == "env.zai");
+
+    FakeEnv api_key;
+    api_key.set("ANTHROPIC_API_KEY", "a").set("ANTHROPIC_AUTH_TOKEN", "t");
+    const auto anthropic = lol::config::env_providers(api_key.lookup());
+    REQUIRE(anthropic.size() == 1);
+    CHECK(anthropic[0].url == "https://api.anthropic.com");
+    CHECK(anthropic[0].key == "$ANTHROPIC_API_KEY");
+}
+
+TEST_CASE("env profile: a variable the config already uses adds no duplicate", "[config][env]") {
+    FakeEnv env;
+    env.set("OPENROUTER_API_KEY", "r").set("ZAI_API_KEY", "z");
+    lol::config::Config config;
+    config.providers.push_back({.name = "openrouter",
+                                .profile = "",
+                                .url = "https://openrouter.ai/api/v1",
+                                .key = "$OPENROUTER_API_KEY"});
+    const auto all = lol::config::all_providers(config, env.lookup());
+    REQUIRE(all.size() == 2);
+    CHECK(all[0].name == "openrouter");
+    CHECK(all[1].name == "env.zai");
+}

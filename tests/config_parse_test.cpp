@@ -1,0 +1,202 @@
+#include "lol/config/config.hpp"
+
+#include "support/config_fakes.hpp"
+#include "support/temp_dir.hpp"
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include <fstream>
+
+using Catch::Matchers::ContainsSubstring;
+using Catch::Matchers::Equals;
+using lol::config::Code;
+using lol::config::Config;
+using lol::config::parse;
+
+namespace {
+
+std::string error_of(std::string_view text) {
+    auto parsed = parse(text, "config.toml");
+    REQUIRE_FALSE(parsed.has_value());
+    CHECK(parsed.error().code == Code::invalid);
+    return parsed.error().message;
+}
+
+} // namespace
+
+TEST_CASE("config: an unknown key names its line and column", "[config]") {
+    const auto message = error_of("[mar]\n"
+                                  "url = \"https://router.example.com\"\n"
+                                  "key = \"k\"\n"
+                                  "dialect = \"anthropic\"\n");
+    CHECK_THAT(
+        message,
+        Equals("config.toml:4:1: unknown key \"dialect\" in [mar] — only url and key are read"));
+}
+
+TEST_CASE("config: malformed toml carries the parser's position", "[config]") {
+    CHECK_THAT(error_of("[mar\nurl = 1\n"), ContainsSubstring("config.toml:1:"));
+}
+
+TEST_CASE("config: every rule fails with a positioned message", "[config]") {
+    CHECK_THAT(error_of("model = \"opus\"\n"),
+               ContainsSubstring("config.toml:1:1: \"model\" is not a provider table"));
+    CHECK_THAT(error_of("[mar]\nkey = \"k\"\n"), ContainsSubstring("[mar] needs url"));
+    CHECK_THAT(error_of("[mar]\nurl = \"https://x\"\n"), ContainsSubstring("[mar] needs key"));
+    CHECK_THAT(error_of("[mar]\nurl = 3\nkey = \"k\"\n"),
+               ContainsSubstring("config.toml:2:7: url must be a string"));
+    CHECK_THAT(error_of("[mar]\nurl = \"ftp://x\"\nkey = \"k\"\n"),
+               ContainsSubstring("must start with https:// or http://"));
+    CHECK_THAT(error_of("[mar]\nurl = \"https://x\"\nkey = \"\"\n"),
+               ContainsSubstring("key is empty"));
+    CHECK_THAT(error_of("[mar]\nurl = \"https://x\"\nkey = \"$1BAD\"\n"),
+               ContainsSubstring("must name an environment variable"));
+    CHECK_THAT(error_of("[mar]\nurl = \"https://x\"\nkey = \"!  \"\n"),
+               ContainsSubstring("must be followed by a command"));
+    CHECK_THAT(error_of("[\"my provider\"]\nurl = \"https://x\"\nkey = \"k\"\n"),
+               ContainsSubstring("may only use letters"));
+    CHECK_THAT(error_of("[a.b.c]\nurl = \"https://x\"\nkey = \"k\"\n"),
+               ContainsSubstring("nests too deep"));
+    CHECK_THAT(error_of("[env.x]\nurl = \"https://x\"\nkey = \"k\"\n"),
+               ContainsSubstring("profile \"env\" is reserved"));
+    CHECK_THAT(
+        error_of("[mar]\nurl = \"https://x\"\nkey = \"k\"\n[Mar]\nurl = \"https://y\"\nkey = "
+                 "\"k\"\n"),
+        ContainsSubstring("config.toml:4:2: provider \"Mar\" clashes with \"mar\""));
+    CHECK_THAT(error_of("[empty]\n"), ContainsSubstring("[empty] needs url"));
+    CHECK_THAT(error_of("[search]\nurl = \"https://s\"\nbrave = \"$B\"\n"),
+               ContainsSubstring("exactly one of url"));
+    CHECK_THAT(error_of("[search]\nengine = \"x\"\n"), ContainsSubstring("unknown key \"engine\""));
+}
+
+TEST_CASE("config: an error never echoes a literal key", "[config]") {
+    const auto message = error_of("[mar]\nurl = \"https://x\"\nkey = \"sk-secret\"\nextra = 1\n");
+    CHECK_THAT(message, !ContainsSubstring("sk-secret"));
+}
+
+TEST_CASE("config: the README example loads, in file order, with profiles", "[config]") {
+    const auto parsed = parse(R"(# ~/.lol/config.toml — only where your tokens come from
+[router]
+url = "https://router.example.com"
+key = "…"
+
+[zai]
+url = "https://api.z.ai/api/coding/paas/v4"
+key = "$ZAI_API_KEY"
+
+[personal.zai]
+url = "https://api.z.ai/api/coding/paas/v4"
+key = "!pass show zai"
+
+[search]
+url = "https://searx.example.com"
+)",
+                              "config.toml");
+    REQUIRE(parsed.has_value());
+    const auto& providers = parsed->providers;
+    REQUIRE(providers.size() == 3);
+    CHECK(providers[0].name == "router");
+    CHECK(providers[0].profile.empty());
+    CHECK(providers[0].url == "https://router.example.com");
+    CHECK(providers[1].name == "zai");
+    CHECK(providers[1].key == "$ZAI_API_KEY");
+    CHECK(providers[2].name == "personal.zai");
+    CHECK(providers[2].profile == "personal");
+    CHECK(providers[2].key == "!pass show zai");
+    REQUIRE(parsed->search.has_value());
+    CHECK(parsed->search->url == "https://searx.example.com");
+}
+
+TEST_CASE("config: an empty file is an empty config", "[config]") {
+    const auto parsed = parse("", "config.toml");
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->providers.empty());
+    CHECK_FALSE(parsed->search.has_value());
+}
+
+TEST_CASE("config: load reports unreadable files and treats a missing one as empty", "[config]") {
+    const lol::test::TempDir home;
+    const auto missing = lol::config::load(home.path() / ".lol" / "config.toml");
+    REQUIRE(missing.has_value());
+    CHECK(missing->providers.empty());
+
+    const auto dir_instead = lol::config::load(home.path());
+    REQUIRE_FALSE(dir_instead.has_value());
+    CHECK_THAT(dir_instead.error().message, ContainsSubstring("not a regular file"));
+
+    const auto locked = home.path() / "locked.toml";
+    std::ofstream{locked} << "[mar]\n";
+    std::filesystem::permissions(locked, std::filesystem::perms::none);
+    if (::geteuid() != 0) { // root reads anything
+        const auto unreadable = lol::config::load(locked);
+        REQUIRE_FALSE(unreadable.has_value());
+        CHECK(unreadable.error().code == Code::io);
+    }
+
+    const auto file = home.path() / "config.toml";
+    std::ofstream{file} << "[mar]\nurl = \"https://x\"\nkey = \"k\"\nnope = 1\n";
+    const auto bad = lol::config::load(file);
+    REQUIRE_FALSE(bad.has_value());
+    CHECK_THAT(bad.error().message, ContainsSubstring(file.string() + ":4:1:"));
+}
+
+TEST_CASE("config: save writes 0600 in a 0700 dir and round-trips", "[config]") {
+    const lol::test::TempDir home;
+    lol::config::test::FakeEnv env;
+    env.set("HOME", home.path().string());
+    const auto path = lol::config::default_path(env.lookup());
+    REQUIRE(path.has_value());
+    CHECK(*path == home.path() / ".lol" / "config.toml");
+
+    Config config;
+    config.providers = {
+        {.name = "mar", .profile = "", .url = "https://router.example.com", .key = "mar_live_x"},
+        {.name = "personal.zai", .profile = "personal", .url = "https://api.z.ai/v4", .key = "$Z"},
+    };
+    config.search = lol::config::Search{.url = {}, .brave = "$BRAVE_KEY"};
+    REQUIRE(lol::config::save(*path, config).has_value());
+
+    struct stat file_stat{};
+    REQUIRE(::stat(path->c_str(), &file_stat) == 0);
+    CHECK((file_stat.st_mode & 0777) == 0600);
+    struct stat dir_stat{};
+    REQUIRE(::stat(path->parent_path().c_str(), &dir_stat) == 0);
+    CHECK((dir_stat.st_mode & 0777) == 0700);
+
+    const auto loaded = lol::config::load(*path);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->providers.size() == 2);
+    CHECK(loaded->providers[0].name == "mar");
+    CHECK(loaded->providers[0].key == "mar_live_x");
+    CHECK(loaded->providers[1].name == "personal.zai");
+    CHECK(loaded->providers[1].profile == "personal");
+    REQUIRE(loaded->search.has_value());
+    CHECK(loaded->search->brave == "$BRAVE_KEY");
+
+    // No temp file is left beside it.
+    std::size_t entries = 0;
+    for ([[maybe_unused]] const auto& entry :
+         std::filesystem::directory_iterator{path->parent_path()}) {
+        ++entries;
+    }
+    CHECK(entries == 1);
+}
+
+TEST_CASE("config: save into an unwritable place fails and leaves nothing", "[config]") {
+    const lol::test::TempDir home;
+    const auto blocker = home.path() / "file";
+    std::ofstream{blocker} << "x";
+    const auto saved = lol::config::save(blocker / "config.toml", Config{});
+    REQUIRE_FALSE(saved.has_value());
+    CHECK(saved.error().code == Code::io);
+}
+
+TEST_CASE("config: no HOME is an error with a fix", "[config]") {
+    const lol::config::test::FakeEnv env;
+    const auto path = lol::config::default_path(env.lookup());
+    REQUIRE_FALSE(path.has_value());
+    CHECK_FALSE(path.error().fix.empty());
+}

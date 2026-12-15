@@ -1,0 +1,53 @@
+#pragma once
+
+#include "lol/config/env.hpp"
+#include "lol/config/error.hpp"
+
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::config {
+
+// One `[name]` or `[profile.name]` table of ~/.lol/config.toml (02 § Config).
+struct Provider {
+    std::string name;    // as written: "mar", "personal.zai"; unique, used in refs (`mar/<model>`)
+    std::string profile; // the part before the dot; "" = the unnamed profile
+    std::string url;
+    std::string key; // the key spec: a literal, "$ENV_VAR" or "!command"; resolve with KeyResolver
+};
+
+// Optional `[search]`: a SearXNG url or a Brave key spec, one of the two (15 § 3a).
+struct Search {
+    std::string url;
+    std::string brave;
+};
+
+struct Config {
+    std::vector<Provider> providers; // file order
+    std::optional<Search> search;
+};
+
+// Profile name reserved for providers implied by the environment (env_profile.hpp).
+inline constexpr std::string_view kEnvProfile = "env";
+
+// Parses config text. `source` names the file in errors: `<source>:4:1: unknown key "dialect" —
+// only url and key are read`. Anything but providers and [search] is an error.
+[[nodiscard]] std::expected<Config, Error> parse(std::string_view text, std::string_view source);
+
+// Loads a config file. A missing file is an empty config (no file at all is a valid setup).
+[[nodiscard]] std::expected<Config, Error> load(const std::filesystem::path& file);
+
+// Writes the config atomically (temp file + rename), mode 0600, creating the parent dir 0700.
+[[nodiscard]] std::expected<void, Error> save(const std::filesystem::path& file,
+                                              const Config& config);
+
+// ~/.lol (from $HOME), and ~/.lol/config.toml.
+[[nodiscard]] std::expected<std::filesystem::path, Error> lol_home(const EnvLookup& env);
+
+[[nodiscard]] std::expected<std::filesystem::path, Error> default_path(const EnvLookup& env);
+
+} // namespace lol::config
