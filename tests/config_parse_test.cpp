@@ -10,6 +10,7 @@
 
 #include <fstream>
 #include <iterator>
+#include <string>
 
 using Catch::Matchers::ContainsSubstring;
 using Catch::Matchers::Equals;
@@ -235,8 +236,9 @@ TEST_CASE("config: save refuses a config that would not load back", "[config]") 
     REQUIRE_FALSE(saved.has_value());
     CHECK(saved.error().code == Code::invalid);
     // The old file is untouched, and no temp file is left beside it.
-    std::ifstream in{path};
-    const std::string after{std::istreambuf_iterator<char>{in}, {}};
+    std::string after(std::filesystem::file_size(path), '\0');
+    std::ifstream{path, std::ios::binary}.read(after.data(),
+                                               static_cast<std::streamsize>(after.size()));
     CHECK(after == existing);
     CHECK(std::distance(std::filesystem::directory_iterator{home.path()},
                         std::filesystem::directory_iterator{}) == 1);
