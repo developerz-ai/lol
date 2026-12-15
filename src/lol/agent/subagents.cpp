@@ -271,6 +271,14 @@ asio::awaitable<std::vector<std::string>> Hive::changed_paths() {
     co_return out;
 }
 
+// GCC 14 (PR 109224) inlines Asio's awaitable frame operator new down to aligned_alloc in this
+// coroutine's ramp under -O2 and then reports the frame's own operator delete as a mismatch. It
+// is the pair Asio declares; the false positive is scoped to this one function, as in
+// src/lol/provider/fuel.cpp.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 asio::awaitable<std::expected<std::shared_ptr<Hive::Member>, std::string>>
 Hive::spawn(const boost::json::object& args) {
     auto role = arg_string(args, "role");
@@ -369,6 +377,9 @@ Hive::spawn(const boost::json::object& args) {
     }
     co_return member;
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 asio::awaitable<std::string> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
     co_await gate_.async_send(boost::system::error_code{}, asio::as_tuple(asio::use_awaitable));
