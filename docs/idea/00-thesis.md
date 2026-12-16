@@ -39,4 +39,15 @@ A `/feature` run on a real repo goes from prompt to merged PR **without a single
 GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI.
 
 ## Limits
-Design stage `As of 2026-12-14`. Only the M0 skeleton runs: `lol -v`, `lol -h`, argument parsing; everything else prints "not built yet".
+`As of 2026-12-16`, v0.1. Linux only.
+
+Planned, not built:
+- Auto model staff: every role runs on your `/model` pick ([04](04-commands.md)).
+- Naming or removing merged worktrees ([07](07-storage.md)).
+- Reloading MCP config while lol runs: it is read once, at start ([15 § 9](15-contracts.md)).
+
+Known gaps:
+- Tool output reaches the model's provider as it is: a command that prints a key shows it to that provider ([02](02-providers-and-profiles.md)).
+- `lol -w <name>` names the branch after `<name>`: a key in the name is published when the branch is pushed.
+- Keys typed before the prompt appears can be lost. So can an Esc in the instant between Enter and the run starting; a second one works.
+- First token costs more than the 10 ms budget of [12](12-architecture.md).

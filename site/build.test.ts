@@ -77,6 +77,12 @@ describe("rendering", () => {
   test("landing never claims the installer before install.sh exists", () => {
     const t = "{{status}}|{{site}}install.sh|{{install_note}}";
     expect(landing(t, "**Status:** M0.", false)).toContain("Not live yet");
+    // The README's links are written for the repo root; as they are, they 404 on the site.
+    const linked = landing(t, "[a](docs/idea/00-thesis.md#limits) [b](docs/idea/README.md) [c](LICENSE) [d](https://example.com/x.md)", true, new Set(["00-thesis.md", "README.md"]));
+    expect(linked).toContain('href="docs/00-thesis.html#limits"');
+    expect(linked).toContain('href="docs/index.html"');
+    expect(linked).toContain('href="https://github.com/developerz-ai/lol/blob/main/LICENSE"');
+    expect(linked).toContain('href="https://example.com/x.md"');
     expect(landing(t, "**Status:** M0.", true)).not.toContain("Not live yet");
     expect(landing(t, "**Status:** M0.", true)).toStartWith("<strong>Status:</strong> M0.|https://developerz-ai.github.io/lol/install.sh");
   });
