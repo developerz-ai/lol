@@ -593,7 +593,9 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             co_return TurnEnd{TurnEnd::Status::cancelled, {}};
         }
         if (!streamed) {
-            co_return TurnEnd{TurnEnd::Status::failed, "provider stream threw: " + internal_error};
+            co_return TurnEnd{TurnEnd::Status::failed,
+                              "provider stream threw: " + internal_error,
+                              Failure::Cause::provider};
         }
         auto& reply = *streamed;
         if (!reply) {
@@ -621,7 +623,8 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             auto said = provider::text_of(*reply);
             co_return TurnEnd{TurnEnd::Status::failed,
                               "the provider ended the reply with an error" +
-                                  (said.empty() ? std::string{} : ": " + said)};
+                                  (said.empty() ? std::string{} : ": " + said),
+                              cause_of(reply->stop)};
         }
         reply->role = provider::Role::assistant;
         if (reply->model.empty()) {

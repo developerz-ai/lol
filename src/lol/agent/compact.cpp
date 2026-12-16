@@ -287,7 +287,8 @@ boost::asio::awaitable<std::expected<void, Failure>> Compactor::summarise(
             Failure{.message = std::format("compaction failed: the compact model's reply {}",
                                            reply->stop == provider::StopReason::error
                                                ? "ended with an error"
-                                               : "was cut at its output limit")});
+                                               : "was cut at its output limit"),
+                    .cause = cause_of(reply->stop)});
     }
     auto summary = provider::text_of(*reply);
     if (summary.empty()) {

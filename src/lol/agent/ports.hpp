@@ -47,6 +47,11 @@ struct Failure {
 // `what` in front of the provider's own words.
 [[nodiscard]] Failure failure_of(const provider::Error& error, std::string_view what);
 
+// Why a reply that stopped like this is no use: the provider broke it off, or it was cut.
+[[nodiscard]] constexpr Failure::Cause cause_of(provider::StopReason stop) {
+    return stop == provider::StopReason::error ? Failure::Cause::provider : Failure::Cause::other;
+}
+
 // One role's model (main, judge, compact, subagent). The app adapts slice 05's provider::Router
 // (retry and failover inside) to it; tests script it. An error here is final for the turn.
 class Model {

@@ -726,6 +726,7 @@ TEST_CASE("loop: a reply the provider ended with an error is a failure", "[agent
     });
     CHECK(end.status == TurnEnd::Status::failed);
     CHECK(end.text == "the provider ended the reply with an error: overloaded");
+    CHECK(end.cause == lol::agent::Failure::Cause::provider); // exit 2, not 1
 }
 
 TEST_CASE("loop: many malformed calls in one reply switch the model once", "[agent][loop]") {

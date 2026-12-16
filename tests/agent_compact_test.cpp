@@ -5,6 +5,7 @@
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 namespace {
 
@@ -361,8 +362,10 @@ TEST_CASE("summary: a last tool result that alone overflows is sent as text, nev
 TEST_CASE("summary: a reply cut at max_tokens or failed never replaces the history",
           "[agent][compact]") {
     FakeProvider p;
+    const bool broken_off = GENERATE(false, true);
     auto cut = say("## Goal\nhalf");
-    cut.stop = lol::provider::StopReason::max_tokens;
+    cut.stop =
+        broken_off ? lol::provider::StopReason::error : lol::provider::StopReason::max_tokens;
     p.push(cut);
     auto h = rounds(3, "z");
     const auto before = h;
@@ -375,6 +378,8 @@ TEST_CASE("summary: a reply cut at max_tokens or failed never replaces the histo
         p,
         h);
     REQUIRE_FALSE(r);
-    CHECK(r.error().message.find("cut at its output limit") != std::string::npos);
+    CHECK(
+        r.error().message.contains(broken_off ? "ended with an error" : "cut at its output limit"));
+    CHECK(r.error().cause == (broken_off ? Failure::Cause::provider : Failure::Cause::other));
     CHECK(h == before);
 }

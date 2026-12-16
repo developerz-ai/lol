@@ -606,6 +606,9 @@ TEST_CASE("judge: a verdict cut at max_tokens or failed is no verdict", "[agent]
             model);
         REQUIRE_FALSE(v);
         CHECK(v.error().message.starts_with("judge reply ended with"));
+        CHECK(v.error().cause == (stop == lol::provider::StopReason::error
+                                      ? Failure::Cause::provider
+                                      : Failure::Cause::other));
     }
 }
 

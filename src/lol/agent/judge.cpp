@@ -410,7 +410,8 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
         reply->stop == provider::StopReason::error) {
         // A cut or failed reply is no verdict, whatever object it got as far as writing.
         co_return std::unexpected(Failure{
-            .message = std::format("judge reply ended with {}", provider::to_string(reply->stop))});
+            .message = std::format("judge reply ended with {}", provider::to_string(reply->stop)),
+            .cause = cause_of(reply->stop)});
     }
     co_return parse_verdict(provider::text_of(*reply)).transform_error([](std::string why) {
         return Failure{.message = std::move(why)};
