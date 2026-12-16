@@ -104,6 +104,7 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
             return std::unexpected(std::move(ran.error()));
         }
     }
+    desk.leave();
     w.screen.set_frame({});
     return desk.take_next();
 }
@@ -192,7 +193,6 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     update_check.request_stop(); // cancels a check still in flight
     update_check.join();         // its banner line needs the screen still open
-    screen.set_title("");
     (*session)->finish_background();
     if (auto closed = screen.close(); !closed) {
         log::warn("screen close: {}", closed.error().message);

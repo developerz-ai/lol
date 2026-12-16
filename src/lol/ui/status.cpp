@@ -168,7 +168,7 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
     drop_to_fit(fields, room);
     const auto rest = joined_width(fields);
     if (!run.goal.empty() && rest + 3 + kGoalMin <= room) {
-        const auto goal = text::truncate(run.goal, room - rest - 3);
+        const auto goal = text::truncate(text::sanitize(run.goal), room - rest - 3);
         fields.insert(fields.begin(), Field{.text = style.paint(Tone::bold, goal), .priority = 0});
     }
     auto line = " " + join(fields, style);
@@ -216,7 +216,7 @@ std::string paused_line(std::string_view goal, std::size_t width, const Style& s
     const auto fixed = text::width(kHead) + text::width(kHint);
     std::string line = style.paint(Tone::yellow, kHead);
     if (fixed + 3 + kGoalMin <= width) {
-        line += " · " + text::truncate(goal, width - fixed - 3);
+        line += " · " + text::truncate(text::sanitize(goal), width - fixed - 3);
     }
     if (fixed > width) {
         return text::truncate(text::strip_ansi(line) + std::string{kHint}, width);

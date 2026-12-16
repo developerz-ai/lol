@@ -66,6 +66,12 @@ public:
     [[nodiscard]] bool shows(std::string_view text,
                              std::chrono::milliseconds limit = std::chrono::seconds{60});
 
+    // The run is over, so the REPL takes what runs between two: "judge: met" and the report come
+    // a moment before that.
+    [[nodiscard]] bool done() { return shows("\x1b]2;✓ lol"); }
+
+    [[nodiscard]] bool stopped() { return shows("\x1b]2;✗ lol"); }
+
     // Only what comes from here on counts for shows() and since().
     void mark() { mark_ = child().out().size(); }
 

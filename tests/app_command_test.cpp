@@ -185,8 +185,7 @@ TEST_CASE("run_command: a stop with a grace lets the command end, and keeps its 
     const std::vector<std::string> argv{
         "sh", "-c", "trap 'echo asked; exit 0' TERM; echo before; touch up; sleep 1000 & wait"};
     const auto begun = std::chrono::steady_clock::now();
-    const auto ran =
-        run_command(argv, dir.path(), 60s, {.stop = source.get_token(), .grace = 20s});
+    const auto ran = run_command(argv, dir.path(), 60s, {.stop = source.get_token(), .grace = 20s});
     REQUIRE(ran.has_value());
     CHECK(ran->stopped);
     CHECK(ran->exit == -1);

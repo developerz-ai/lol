@@ -71,6 +71,10 @@ public:
 
     [[nodiscard]] bool leaving() const override { return next_ != nullptr; }
 
+    // Ends what this session still does and waits for it, then keeps what the user typed and no
+    // run read: it is said, and lines are stored for `lol -c`. Once the REPL returned.
+    void leave();
+
     // Where /resume or /clear goes on: the session, and the flags as they now are (--max-cost is
     // what is left of it).
     struct Next {
@@ -101,7 +105,7 @@ private:
     };
 
     struct Job {
-        enum class Kind : std::uint8_t { line, go_on, wake };
+        enum class Kind : std::uint8_t { line, go_on, wake, compact };
         Kind kind = Kind::line;
         std::string line{};
         std::string command{}; // the slash command's name, empty for plain text
@@ -129,6 +133,7 @@ private:
 
     void work(const std::stop_token& stop);
     void run(const Job& job);
+    void compact();
     void say_end(const Job& job, const Outcome& outcome);
     void say_paused(const std::string& goal);
     void finish_run();
@@ -166,8 +171,15 @@ private:
 
     [[nodiscard]] std::size_t width() const { return screen_.size().cols; }
 
-    // What the user typed or a provider answered can hold a key.
-    void say(const std::string& line) { out_.say(session_.scrubber().scrub(line)); }
+    // What the user typed, a model wrote or a provider answered, safe to show: no escape codes,
+    // and then no keys, for a code inside a key would hide it. Before any cut: half a key is no
+    // longer one the scrubber knows.
+    [[nodiscard]] std::string clean(std::string_view text) const;
+    // The first line of it.
+    [[nodiscard]] std::string brief(std::string_view text) const;
+
+    // Plain text only: a styled line goes to out_ with its parts cleaned.
+    void say(std::string_view line) { out_.say(clean(line)); }
 
     void set_picking(bool on);
 
@@ -197,10 +209,14 @@ private:
     std::condition_variable_any tick_;
     std::deque<Job> jobs_;           // accepted, the worker has not taken it yet
     std::deque<Queued> queued_;      // typed while a run works
+    std::deque<Queued> read_;        // taken by that run; an Esc can make it put some back
     std::vector<std::string> notes_; // `!cmd` output that came while the session was claimed
     bool running_ = false;
-    bool ending_ = false; // the run is over, its report is being printed
+    bool ending_ = false;     // the run is over, its report is being printed
+    bool compacting_ = false; // what runs is a /compact
     bool claimed_ = false;
+    bool leaving_ = false;              // no run starts here any more
+    bool quiet_ = false;                // Esc: news waits for the user's next line
     bool picking_ = false;              // a picker owns the frame rows
     bool poked_ = false;                // something changed: the next tick is due now
     std::optional<std::string> paused_; // the goal Esc paused

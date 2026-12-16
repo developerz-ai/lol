@@ -53,7 +53,14 @@ private:
     const config::Scrubber* scrubber_ = nullptr;
     std::vector<agent::Observer*> sinks_;
     std::mutex mutex_; // guards held_: agents stream from their own strands
-    std::map<std::string, config::ScrubStream, std::less<>> held_; // agent → its open text
+
+    // An agent's open text: what may be the start of a key, and of an escape code.
+    struct Held {
+        config::ScrubStream keys;
+        std::string code;
+    };
+
+    std::map<std::string, Held, std::less<>> held_;
 };
 
 // Tokens and money of the session. Fed by the router (cost, known only there) and checked

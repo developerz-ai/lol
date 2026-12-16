@@ -130,6 +130,9 @@ public:
 
     [[nodiscard]] const std::vector<provider::Message>& history() const { return history_; }
 
+    // Did run() take its text into the history? Not when an Esc came first.
+    [[nodiscard]] bool heard() const { return heard_; }
+
     [[nodiscard]] const provider::Usage& usage() const { return usage_; }
 
     [[nodiscard]] const AgentSpec& spec() const { return spec_; }
@@ -174,6 +177,7 @@ private:
     Services services_;
     std::vector<provider::Message> history_;
     bool started_ = false; // run() was called: restore() is refused from here on
+    bool heard_ = false;
     provider::Usage usage_;
     std::size_t model_index_ = 0;
     int malformed_streak_ = 0;

@@ -90,13 +90,13 @@ TEST_CASE("e2e: /clear starts a new session, /resume goes back to the old one", 
     Repl repl{model};
     repl.start();
     repl.type("OLD-GOAL say hello");
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     repl.mark();
     repl.type("/clear");
     REQUIRE(repl.shows("· session "));
     repl.mark();
     repl.type("NEW-GOAL say hello");
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     // main's request for the new goal carries nothing of the old conversation.
     std::size_t fresh = 0;
     for (const auto& body : repl.asked()) {
@@ -157,7 +157,7 @@ TEST_CASE("e2e: /undo takes back lol's edit, never the user's", "[e2e]") {
     Repl repl{model};
     repl.start();
     repl.type("take notes");
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     const auto notes = repl.root() / "notes.txt";
     std::ofstream(notes, std::ios::app) << "by the user\n";
     repl.mark();
@@ -184,13 +184,14 @@ TEST_CASE("e2e: /clear does not give --max-cost back", "[e2e]") {
     Repl repl{model};
     repl.start({"--max-cost", "0.7"});
     repl.type("say hello"); // the reply and the judge: $0.524
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     repl.type("/clear");
     REQUIRE(repl.shows("· session "));
     const auto before = repl.asked().size();
     repl.mark();
     repl.type("say hello again"); // the first reply crosses what is left
     REQUIRE(repl.shows("stopped: budget"));
+    REQUIRE(repl.stopped());
     CHECK(repl.asked().size() == before + 1);
     repl.mark();
     repl.type("/clear");

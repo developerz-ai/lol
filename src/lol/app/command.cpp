@@ -160,11 +160,8 @@ void keep(CommandResult& result, bool is_out, std::string_view chunk) {
 
 // Reads both pipes to EOF. An error is a deadline or a stop request (""), or a failed poll (its
 // text).
-std::expected<void, std::string> drain(int out_fd,
-                                       int err_fd,
-                                       pid_t group,
-                                       Deadline& deadline,
-                                       CommandResult& result) {
+std::expected<void, std::string>
+drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, CommandResult& result) {
     std::array<char, 16384> buf{};
     std::array<pollfd, 2> fds{pollfd{.fd = out_fd, .events = POLLIN, .revents = 0},
                               pollfd{.fd = err_fd, .events = POLLIN, .revents = 0}};

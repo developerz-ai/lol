@@ -3,6 +3,8 @@
 #include "anthropic_sse.hpp"
 #include "fake_provider.hpp"
 
+#include <chrono>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,6 +43,11 @@ public:
     ScriptedModel& priced(double usd_per_million);
     // Every reply also read this many cached tokens; priced() lists no price for those.
     ScriptedModel& cached(int tokens);
+    // Main's first request with `turn` assistant turns is refused (a 400 that says `why`); the
+    // next one gets that turn's reply.
+    ScriptedModel& refuses_once(std::size_t turn, std::string why);
+    // The pause between the pieces of a compaction's summary.
+    ScriptedModel& compact_gap(std::chrono::milliseconds gap);
 
     // Shares the script's state; safe to hand to FakeProvider::start.
     [[nodiscard]] Responder responder() const;
@@ -68,6 +75,9 @@ private:
         std::string pulse = "done nothing yet\nnow e2e run\nnext the rest\nETA ~30 min (±5)";
         std::optional<double> usd_per_million;
         int cached_tokens = 0;
+        std::size_t refused_turn = 0;
+        std::string refusal; // empty: none, or said already
+        std::chrono::milliseconds compact_gap{2};
         mutable std::mutex mutex;
         int judge_calls = 0;
         std::vector<std::string> misses;

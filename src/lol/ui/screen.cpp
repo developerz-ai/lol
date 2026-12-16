@@ -65,8 +65,9 @@ std::vector<std::string> Screen::input_rows(std::string_view input) const {
     const auto marker_cols = text::width(options_.prompt_marker);
     const auto marker = options_.style.paint(Tone::green, options_.prompt_marker);
     const auto cont = std::string(marker_cols, ' ');
-    auto segments = text::lines(input);
-    if (segments.empty() || input.ends_with('\n')) {
+    const auto safe = text::sanitize(input);
+    auto segments = text::lines(safe);
+    if (segments.empty() || safe.ends_with('\n')) {
         segments.emplace_back();
     }
     for (std::size_t i = 0; i < segments.size(); ++i) {
@@ -216,7 +217,9 @@ std::expected<void, Error> Screen::close() {
     const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_);
     blank_below_ += drawn_height_;
     drawn_height_ = 0;
-    return emit(cup(top, 1) + std::string{kEraseBelow} + "\x1b[?25h");
+    const std::string title = drawn_title_.empty() ? "" : "\x1b]2;\x07"; // the shell's again
+    drawn_title_.clear();
+    return emit(title + cup(top, 1) + std::string{kEraseBelow} + "\x1b[?25h");
 }
 
 std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
@@ -224,7 +227,10 @@ std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
     if (!open_ || lines.empty()) {
         return {};
     }
-    return redraw(lines, input_active_ ? Cursor::keep : Cursor::end);
+    std::vector<std::string> safe;
+    safe.reserve(lines.size());
+    std::ranges::transform(lines, std::back_inserter(safe), text::printable);
+    return redraw(safe, input_active_ ? Cursor::keep : Cursor::end);
 }
 
 void Screen::set_preview(std::span<const std::string> lines) {
@@ -246,6 +252,7 @@ void Screen::set_preview(std::span<const std::string> lines) {
 }
 
 void Screen::set_frame(std::vector<std::string> lines) {
+    std::ranges::transform(lines, lines.begin(), text::printable);
     const std::scoped_lock lock{mutex_};
     if (lines.size() != frame_.size()) {
         layout_dirty_ = true;

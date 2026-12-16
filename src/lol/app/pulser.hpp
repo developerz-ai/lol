@@ -54,7 +54,9 @@ private:
     std::condition_variable ended_;
     bool running_ = false;
     bool dropped_ = false;
-    boost::asio::cancellation_signal signal_; // strand_ only
+    // strand_ only. Shared: the emit cancel() posts may run after this is gone.
+    std::shared_ptr<boost::asio::cancellation_signal> signal_ =
+        std::make_shared<boost::asio::cancellation_signal>();
 };
 
 // How often a run pulses: 10 minutes. LOL_TEST_PULSE_S shortens it, for the e2e tests alone.

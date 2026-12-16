@@ -49,6 +49,11 @@ std::pair<std::string_view, std::string_view> split_word(std::string_view s) noe
     return {s.substr(0, end), trim(s.substr(end))};
 }
 
+// The editor writes what Tab offers to the terminal as it is.
+bool plain(std::string_view name) {
+    return !name.contains('\n') && text::sanitize(name) == name;
+}
+
 void add_paths(std::vector<Completion>& out,
                std::string_view token,
                std::string_view query,
@@ -71,7 +76,7 @@ void add_paths(std::vector<Completion>& out,
     std::vector<std::string> names;
     for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
         auto name = it->path().filename().string();
-        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden)) {
+        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden) || !plain(name)) {
             continue;
         }
         if (names.size() == slots) {
@@ -145,17 +150,30 @@ std::vector<Completion> complete(std::string_view before_cursor, const Completio
         }
         add_paths(out, token, query, source.root);
     }
+    std::erase_if(out, [](const Completion& c) { return !plain(c.replacement); });
     return out;
 }
 
 namespace {
+
+// `[` starts markup in the editor's menu.
+std::string unmarked(std::string_view display) {
+    std::string out;
+    for (const char c : display) {
+        if (c == '[' || c == '\\') {
+            out += '\\';
+        }
+        out += c;
+    }
+    return out;
+}
 
 void complete_hook(ic_completion_env_t* cenv, const char* prefix) {
     const auto* repl = static_cast<const Repl*>(ic_completion_arg(cenv));
     for (const auto& c : repl->completions_for(prefix)) {
         if (!ic_add_completion_prim(cenv,
                                     c.replacement.c_str(),
-                                    c.display.c_str(),
+                                    unmarked(c.display).c_str(),
                                     nullptr,
                                     static_cast<long>(c.delete_before),
                                     0)) {

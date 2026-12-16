@@ -121,7 +121,7 @@ bool Pulser::start(std::string model_ref,
                    asio::co_spawn(
                        strand_,
                        write_pulse(model_, std::move(model_ref), std::move(prompt), pace),
-                       asio::bind_cancellation_slot(signal_.slot(), std::move(finish)));
+                       asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
                });
     return true;
 }
@@ -133,7 +133,7 @@ void Pulser::cancel() {
     }
     dropped_ = true;
     // After the spawn start() posted: the strand runs them in order.
-    asio::post(strand_, [this] { signal_.emit(asio::cancellation_type::terminal); });
+    asio::post(strand_, [signal = signal_] { signal->emit(asio::cancellation_type::terminal); });
     ended_.wait(lock, [this] { return !running_; });
 }
 

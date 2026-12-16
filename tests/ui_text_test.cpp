@@ -66,6 +66,25 @@ TEST_CASE("ui text: lines and strip_ansi", "[ui]") {
     CHECK(text::strip_ansi("\x1b[31mred\x1b[39m") == "red");
 }
 
+TEST_CASE("ui text: printable keeps colours and nothing else that drives the terminal", "[ui]") {
+    CHECK(text::printable("\x1b[1;31mred\x1b[0m \x1b[38:5:9mx\x1b[m") ==
+          "\x1b[1;31mred\x1b[0m \x1b[38:5:9mx\x1b[m");
+    CHECK(text::printable("a\x1b]52;c;QUJD\ab\x1b[2Jc\x1b[>4md\x1b[?25le\x1b") == "abcde");
+    CHECK(text::printable("bell\a") == "bell\uFFFD");
+}
+
+TEST_CASE("ui text: open_escape finds a sequence that a chunk cuts", "[ui]") {
+    for (const std::string_view whole :
+         {"", "plain", "\x1b[31mred", "a\x1b[0m", "\x1b]2;t\a", "\x1b]2;t\x1b\\"}) {
+        CHECK(text::open_escape(whole) == whole.size());
+    }
+    for (const std::string_view cut :
+         {"ab\x1b", "ab\x1b[", "ab\x1b[3", "ab\x1b]2;title", "ab\x1b]2;t\x1b"}) {
+        CHECK(text::open_escape(cut) == 2);
+    }
+    CHECK(text::open_escape("\x1b]" + std::string(9000, 'x')) == 9002); // never waits for ever
+}
+
 TEST_CASE("ui text: sanitize keeps untrusted text from driving the terminal", "[ui]") {
     CHECK(text::sanitize("ok\x1b]2;pwned\a then \x1b[2J") == "ok then ");
     CHECK(text::sanitize("tab\tand\nnewline") == "tab    and\nnewline");
