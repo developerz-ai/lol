@@ -15,7 +15,8 @@ class Scrubber;
 // (CLAUDE.md § Preventive rules). Before open() (and when it failed) lines are dropped.
 namespace lol::app::log {
 
-// Opens the log under `dir`, with a copy of the scrubber; when it is open, only that changes.
+// Opens the log under `dir`. When it is open, the file stays and the scrubber joins the earlier
+// ones: every key any session of this process had is redacted.
 [[nodiscard]] std::expected<void, std::string> open(const std::filesystem::path& dir,
                                                     const config::Scrubber& scrubber);
 // Flushes and stops the writer thread. Idempotent.

@@ -536,12 +536,10 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
         (co_await asio::this_coro::cancellation_state).cancelled() != asio::cancellation_type::none;
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     std::string body;
-    if (!finished && cancelled) {
+    if (finished ? finished->status == TurnEnd::Status::cancelled : cancelled) {
         body = "cancelled before it finished";
     } else if (!finished) {
         body = std::format("failed: internal error: {}", internal_error);
-    } else if (finished->status == TurnEnd::Status::cancelled) {
-        body = "cancelled before it finished";
     } else if (finished->status == TurnEnd::Status::failed) {
         body = "failed: " + finished->text;
     } else {

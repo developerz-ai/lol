@@ -272,6 +272,7 @@ TEST_CASE("snapshots: undo and an edit of the same file at once never deadlock",
           "[tools][undo][concurrency]") {
     Store s;
     const auto path = put(s.dir, "f", "0");
+    int edits = 0; // the editor's until it is joined
     std::jthread editor([&] {
         for (std::uint64_t step = 1; step <= 200; ++step) {
             const auto guard = s.locks.lock(path); // as edit holds it around its write
@@ -279,14 +280,17 @@ TEST_CASE("snapshots: undo and an edit of the same file at once never deadlock",
             const auto text = std::to_string(step);
             const auto record = s.snaps.before_write("main", step, path, old.value_or(""));
             if (record && lol::tools::write_atomic(path, text)) {
-                (void)s.snaps.written(*record, text);
+                edits += s.snaps.written(*record, text).has_value() ? 1 : 0;
             }
         }
     });
+    int undos = 0;
     for (int i = 0; i < 200; ++i) {
-        (void)s.snaps.restore(1, "main");
+        undos += s.snaps.restore(1, "main").has_value() ? 1 : 0;
     }
     editor.join();
+    CHECK(edits == 200);
+    CHECK(undos == 200); // under the file's lock, it is always as the last edit left it
     CHECK(s.snaps.restore(200, "main").has_value()); // the chain is whole
     CHECK(slurp(s.dir, "f") == "0");
 }

@@ -217,7 +217,8 @@ void FileSnapshots::ran_command(std::string_view agent, std::uint64_t step) {
     for (auto& e : entries_) {
         if (e.agent == agent && e.step == name && !e.commands) {
             e.commands = true;
-            (void)save(e); // only a hint: lost, a later process does not print it
+            // Only a hint: when it cannot be saved, a later process does not print it.
+            [[maybe_unused]] const auto saved = save(e);
         }
     }
     commands_.insert_or_assign(std::string(agent), std::move(name));

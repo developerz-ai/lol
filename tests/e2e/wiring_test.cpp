@@ -232,9 +232,11 @@ TEST_CASE("e2e: without one, a heavy command waits for a slot of lol's own queue
         REQUIRE(ticket.has_value());
         auto slot = ticket->try_take(now);
         REQUIRE(slot.has_value());
-        REQUIRE(slot->has_value());
-        held.push_back(std::move(**slot));
+        if (auto& got = *slot; got) {
+            held.push_back(std::move(*got));
+        }
     }
+    REQUIRE(held.size() == static_cast<std::size_t>(heavy::machine_slots()));
     auto lol = r.world.start(r.repo.root(), {"-p", "--json", "build"}, /*pty=*/false);
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output(R"("t":"tool",)", 30s));

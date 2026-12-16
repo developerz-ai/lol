@@ -55,6 +55,11 @@ public:
     // Bytes a stream must hold back so a literal or a shape prefix split across chunks is caught.
     [[nodiscard]] std::size_t longest_pattern() const { return longest_; }
 
+    // Whether both redact the same: the automaton holds everything the secrets decide.
+    bool operator==(const Scrubber& other) const {
+        return nodes_ == other.nodes_ && patterns_ == other.patterns_;
+    }
+
 private:
     enum class Kind : std::uint8_t { literal, shape, pem };
 
@@ -63,6 +68,8 @@ private:
         Kind kind;
         std::size_t min_tail; // shapes: chars of [A-Za-z0-9_-] after the prefix
         bool mixed;           // shapes: the tail must hold a digit and a letter
+
+        bool operator==(const Pattern&) const = default;
     };
 
     struct Node {
@@ -73,6 +80,8 @@ private:
         std::uint32_t special_link = 0;      // nearest node (self or fail chain) with specials
         std::uint32_t depth = 0;             // bytes from the root
         bool starts_literal = false;         // some configured literal starts with this node's text
+
+        bool operator==(const Node&) const = default;
     };
 
     void add(std::string_view text, Pattern pattern);

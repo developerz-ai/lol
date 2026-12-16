@@ -6,8 +6,12 @@
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace lol::app::log {
 
@@ -16,19 +20,48 @@ namespace {
 constexpr std::size_t kFileBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kFiles = 5;
 
+using Scrubbers = std::vector<config::Scrubber>;
+
 std::mutex g_mutex;
-std::shared_ptr<spdlog::logger> g_logger;           // guarded by g_mutex
-std::shared_ptr<const config::Scrubber> g_scrubber; // guarded by g_mutex
+std::shared_ptr<spdlog::logger> g_logger;     // guarded by g_mutex
+std::shared_ptr<const Scrubbers> g_scrubbers; // guarded by g_mutex; replaced, never changed
+
+// Every scrubber sees the original line: after another one's cut, a longer key that holds a
+// shorter one would no longer be recognised.
+std::string scrub(const Scrubbers& scrubbers, std::string_view line) {
+    std::vector<config::Scrubber::Span> spans;
+    for (const auto& scrubber : scrubbers) {
+        const auto found = scrubber.find(line);
+        spans.insert(spans.end(), found.spans.begin(), found.spans.end());
+    }
+    std::ranges::sort(spans, {}, &config::Scrubber::Span::begin);
+    std::string out;
+    std::size_t at = 0; // everything before it is written or redacted
+    for (const auto& span : spans) {
+        if (span.begin >= at) {
+            out.append(line.substr(at, span.begin - at));
+            out.append(config::kRedacted);
+        }
+        at = std::max(at, span.end);
+    }
+    out.append(line.substr(at));
+    return out;
+}
 
 } // namespace
 
 std::expected<void, std::string> open(const std::filesystem::path& dir,
                                       const config::Scrubber& scrubber) {
     const std::lock_guard lock(g_mutex);
-    // A copy: /resume opens a session beside the one that opened the log, and outlives it.
-    auto copy = std::make_shared<const config::Scrubber>(scrubber);
+    // Copies, and all of them: /resume opens a session beside the one that opened the log, and
+    // either may outlive the other or still log the other's key.
+    auto all = g_scrubbers ? *g_scrubbers : Scrubbers{};
+    if (!std::ranges::contains(all, scrubber)) {
+        all.push_back(scrubber);
+    }
+    auto shared = std::make_shared<const Scrubbers>(std::move(all));
     if (g_logger) {
-        g_scrubber = std::move(copy);
+        g_scrubbers = std::move(shared);
         return {};
     }
     std::error_code ec;
@@ -53,7 +86,7 @@ std::expected<void, std::string> open(const std::filesystem::path& dir,
         return std::unexpected(
             std::format("cannot open the log in {}: {}", dir.string(), e.what()));
     }
-    g_scrubber = std::move(copy);
+    g_scrubbers = std::move(shared);
     return {};
 }
 
@@ -64,22 +97,22 @@ void close() {
     }
     g_logger->flush();
     g_logger.reset();
-    g_scrubber.reset();
+    g_scrubbers.reset();
     spdlog::shutdown();
 }
 
 void write(std::string_view level, std::string_view line) {
     std::shared_ptr<spdlog::logger> logger;
-    std::shared_ptr<const config::Scrubber> scrubber;
+    std::shared_ptr<const Scrubbers> scrubbers;
     {
         const std::lock_guard lock(g_mutex);
         logger = g_logger;
-        scrubber = g_scrubber;
+        scrubbers = g_scrubbers;
     }
-    if (!logger || !scrubber) {
+    if (!logger || !scrubbers) {
         return;
     }
-    logger->info("{} {}", level, scrubber->scrub(line));
+    logger->info("{} {}", level, scrub(*scrubbers, line));
 }
 
 } // namespace lol::app::log
