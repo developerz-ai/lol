@@ -344,8 +344,10 @@ private:
     // extended last message changed that prefix, the stored messages are replaced (any thread;
     // under db_mutex_). `work` (work_json()) goes into the same transaction: a crash never leaves
     // a todo or done-when call in the transcript without what it set.
-    void save_messages(const std::vector<provider::Message>& history,
-                       const std::optional<std::string>& work = {});
+    // So does `status`, when given. False = nothing was saved, and the log says why.
+    bool save_messages(const std::vector<provider::Message>& history,
+                       const std::optional<std::string>& work = {},
+                       std::string_view status = {});
 
     // A context that can let go of its coroutines before it goes itself.
     struct Io : boost::asio::io_context { // not final: asio derives from it

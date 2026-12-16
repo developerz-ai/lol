@@ -7,6 +7,7 @@
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <format>
@@ -145,11 +146,28 @@ TEST_CASE("maintenance: a directory with a record nobody can read is left alone"
     const auto dir = f.paths.snapshots() / "900";
     write_file(dir / "1", "old bytes");
     write_file(dir / "1.json", kChanged);
+    bool theirs = false; // the user also has a file where that record's copy would be
     SECTION("damaged") {
         write_file(dir / "2.json", "{\"agent\":\"main\",");
     }
     SECTION("the user's own") {
         write_file(dir / "2.json", "{\"mine\":1}");
+    }
+    SECTION("undo's keys with other values") {
+        write_file(dir / "2.json",
+                   GENERATE(R"({"agent":"main","step":"1.1","path":"/r/a","mode":null})",
+                            R"({"agent":null,"step":null,"path":null,"mode":null})",
+                            R"({"agent":"main","step":"1.1","path":"notes","mode":420})",
+                            R"({"agent":"main","step":"1.1","path":"/r/a","mode":420,"mine":1})"));
+        write_file(dir / "2", "theirs");
+        theirs = true;
+    }
+    SECTION("too large to be one") {
+        write_file(dir / "2.json",
+                   std::format(R"({{"agent":"main","step":"1.1","path":"/{}","mode":420}})",
+                               std::string(70'000, 'a')));
+        write_file(dir / "2", "theirs");
+        theirs = true;
     }
     SECTION("a link") {
         fs::create_symlink(dir / "1.json", dir / "2.json");
@@ -158,6 +176,7 @@ TEST_CASE("maintenance: a directory with a record nobody can read is left alone"
     for (const auto* left : {"1", "1.json", "2.json"}) {
         CHECK(fs::exists(dir / left));
     }
+    CHECK(fs::exists(dir / "2") == theirs);
 }
 
 TEST_CASE("maintenance: a link with a deleted session's name is not followed", "[store]") {

@@ -1,6 +1,8 @@
 // The Session as the REPL uses it: Esc pauses a run and the next line goes on with it, news wakes
 // main between runs, /undo, what a resume brings back.
 #include "lol/app/session.hpp"
+#include "lol/store/db.hpp"
+#include "lol/store/sessions.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/services.hpp"
 
@@ -539,4 +541,20 @@ TEST_CASE("session: pruning an old session takes its snapshots and nothing else"
     }
     CHECK_FALSE(std::filesystem::exists(snapshots / "1" / "1.json"));
     CHECK_FALSE(std::filesystem::exists(snapshots / "2"));
+}
+
+TEST_CASE("session: a run whose end cannot be saved is not marked done", "[app][e2e]") {
+    const Rig r({{Call{"a", "read", R"({"path":"calc.sh"})"}}, {report("THE-END")}});
+    const auto session = open_session(r.repo.root());
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    // As a full disk does: the last message does not fit, a smaller write still would.
+    REQUIRE(db->exec("CREATE TRIGGER full BEFORE INSERT ON messages "
+                     "WHEN NEW.content_json LIKE '%THE-END%' "
+                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
+    CHECK(session->run_line("THE-GOAL").exit == app::Exit::done);
+    const auto stored = store::sessions::get(*db, session->id());
+    REQUIRE(stored.has_value());
+    CHECK(stored->run_json.contains("THE-GOAL")); // a resume goes on with it
+    CHECK(stored->status == "active");
 }

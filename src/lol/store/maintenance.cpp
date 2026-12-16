@@ -98,18 +98,43 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
     return removed;
 }
 
-// What one of undo's records names in its directory (contracts § 12): itself, and the copy of the
-// old bytes when the file existed. nullopt = not a record of undo's, or unreadable.
+// Exactly what undo writes (FileSnapshots::save, contracts § 12): these keys with these types, and
+// no other. Anything else is someone else's file.
+bool is_undo_record(const boost::json::object& o) {
+    const auto* agent = o.if_contains("agent");
+    const auto* step = o.if_contains("step");
+    const auto* path = o.if_contains("path");
+    if (agent == nullptr || !agent->is_string() || step == nullptr || !step->is_string() ||
+        path == nullptr || !path->is_string() || !path->get_string().starts_with('/')) {
+        return false;
+    }
+    return std::ranges::all_of(o, [](const auto& member) {
+        const auto key = member.key();
+        const auto& value = member.value();
+        return key == "agent" || key == "step" || key == "path" ||
+               (key == "mode" && value.is_int64()) || (key == "after" && value.is_string()) ||
+               (key == "bash" && value.is_bool());
+    });
+}
+
+// What one of undo's records names in its directory: itself, and the copy of the old bytes when
+// the file existed. nullopt = not a record of undo's, or unreadable.
 std::optional<std::vector<fs::path>> named_by(const fs::path& record) {
+    constexpr std::size_t kLargest = std::size_t{64} << 10U; // a path and a few short fields
     std::error_code ec;
     if (!fs::is_regular_file(fs::symlink_status(record, ec))) {
         return std::nullopt;
     }
     std::ifstream in(record, std::ios::binary);
-    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    std::string text(kLargest + 1, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+    if (text.size() > kLargest) {
+        return std::nullopt;
+    }
     const auto json = boost::json::parse(text, ec);
     const auto* o = ec ? nullptr : json.if_object();
-    if (o == nullptr || !o->contains("agent") || !o->contains("step") || !o->contains("path")) {
+    if (o == nullptr || !is_undo_record(*o)) {
         return std::nullopt;
     }
     std::vector<fs::path> names;

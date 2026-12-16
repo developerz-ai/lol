@@ -1721,7 +1721,7 @@ Outcome Session::run(Work work) {
         fanout_,
         [&](const std::vector<provider::Message>& history) {
             mark(goal.pins().gaps);
-            save_messages(history, work_json());
+            (void)save_messages(history, work_json()); // logged; the next one saves it too
         },
         [this] { compacted_ = true; },
         [&](const agent::Verdict& verdict) {
@@ -1846,8 +1846,11 @@ Outcome Session::run(Work work) {
             set_unfinished(std::move(left));
         }
     }
-    save_messages(history_, work_json());
-    save_work(status);
+    // Together or not at all: a run whose last messages did not fit on the disk is not done.
+    if (!save_messages(history_, work_json(), status)) {
+        fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
+                          "step that was (see ~/.lol/logs/)");
+    }
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (before.loosened && !closing) {
@@ -1983,8 +1986,9 @@ void Session::save_history() {
     save_messages(history_);
 }
 
-void Session::save_messages(const std::vector<provider::Message>& history,
-                            const std::optional<std::string>& work) {
+bool Session::save_messages(const std::vector<provider::Message>& history,
+                            const std::optional<std::string>& work,
+                            std::string_view status) {
     const std::scoped_lock lock(db_mutex_);
     const auto now = std::chrono::system_clock::now();
     auto last_id = saved_last_id_;
@@ -2035,16 +2039,23 @@ void Session::save_messages(const std::vector<provider::Message>& history,
                 return ok;
             }
         }
+        if (!status.empty()) {
+            if (auto ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
+                !ok) {
+                return ok;
+            }
+        }
         return txn->commit();
     };
     if (auto ok = save(); !ok) {
         log::warn("saving messages: {}", ok.error().message);
-        return; // the next save retries from the same place
+        return false; // the next save retries from the same place
     }
     saved_last_id_ = last_id;
     saved_messages_ = history.size();
     saved_last_ = history.empty() ? provider::Message{} : history.back();
     compacted_ = false;
+    return true;
 }
 
 } // namespace lol::app
