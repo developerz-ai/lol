@@ -111,6 +111,7 @@ void add_values(std::vector<std::string>& secrets, std::string_view toml) {
 struct Setup {
     std::string config; // the state of config.toml
     std::vector<config::Provider> providers;
+    int unread_keys = 0; // the variable is not set, or the command failed
     config::Scrubber scrubber{std::span<const std::string>{}};
 };
 
@@ -138,9 +139,8 @@ Setup read_setup(const std::optional<store::Paths>& paths, const config::Scrubbe
     }
     config::KeyResolver keys(lookup, config::shell_runner(kAskLimit));
     const auto resolve = [&](const std::string& spec) {
-        // One that does not resolve is the bug, maybe: never a reason to write no report.
-        if (!spec.empty()) {
-            (void)keys.resolve(spec);
+        if (!spec.empty() && !keys.resolve(spec)) {
+            ++setup.unread_keys;
         }
     };
     for (const auto& p : setup.providers) {
@@ -244,19 +244,20 @@ std::string db_problem(const store::Error& error) {
 // The API format lol speaks to `ref`, from the probe that lol.db keeps.
 std::string dialect_of(store::Db& db, const Setup& setup, std::string_view ref) {
     const auto parts = split_ref(ref);
+    if (!parts) {
+        return "unknown";
+    }
     const auto provider =
-        parts ? std::ranges::find(setup.providers, parts->provider, &config::Provider::name)
-              : setup.providers.end();
+        std::ranges::find(setup.providers, parts->provider, &config::Provider::name);
     if (provider == setup.providers.end()) {
         return "unknown";
     }
     const auto cached =
         store::kv::get(db, provider::probe_cache_key(provider->name, provider->url));
-    if (!cached || !*cached) {
-        return "unknown";
-    }
+    // No probe yet, or not readable: no JSON either way.
+    const auto probe = cached ? cached->value_or("") : std::string{};
     boost::system::error_code ec;
-    const auto json = boost::json::parse(**cached, ec);
+    const auto json = boost::json::parse(probe, ec);
     const auto* o = ec ? nullptr : json.if_object();
     if (o == nullptr) {
         return "unknown";
@@ -285,8 +286,8 @@ std::string ending(const store::Session& s, const fs::path& locks) {
         return "paused with Esc";
     }
     if (status == "active") {
-        return stopped_unexpectedly(s, locks) ? "cut off: that lol ended without saying so"
-                                              : "still working";
+        return store::SessionLock::held(locks, s.id) ? "still working"
+                                                     : "cut off: that lol ended without saying so";
     }
     if (status.starts_with("stopped: --max-")) {
         return public_error(status) + " (exit 3)";
@@ -612,30 +613,33 @@ BugReport make_bug_report(const BugInput& input) {
 
     BugReport report;
     report.link = issue_link(text, system);
-    const auto body = std::format("{}\n\n"
-                                  "## System\n\n"
-                                  "- lol {} ({})\n"
-                                  "- {} · kernel {} · {}\n"
-                                  "- terminal: {}\n"
-                                  "- git {} · gh {}\n"
-                                  "- config.toml: {} · providers: {}\n"
-                                  "- lol.db: {}\n"
-                                  "\n## Models\n\n{}{}{}",
-                                  text.empty() ? "(no description)"sv : std::string_view{text},
-                                  kVersion,
-                                  libc(),
-                                  system.distro,
-                                  system.kernel,
-                                  system.arch,
-                                  terminal(),
-                                  tool_version("git", input.owner),
-                                  tool_version("gh", input.owner),
-                                  setup.config,
-                                  setup.providers.size(),
-                                  stored.state,
-                                  stored.models,
-                                  stored.runs,
-                                  paths ? log_section(paths->logs()) : std::string{});
+    const auto body = std::format(
+        "{}\n\n"
+        "## System\n\n"
+        "- lol {} ({})\n"
+        "- {} · kernel {} · {}\n"
+        "- terminal: {}\n"
+        "- git {} · gh {}\n"
+        "- config.toml: {} · providers: {}{}\n"
+        "- lol.db: {}\n"
+        "\n## Models\n\n{}{}{}",
+        text.empty() ? "(no description)"sv : std::string_view{text},
+        kVersion,
+        libc(),
+        system.distro,
+        system.kernel,
+        system.arch,
+        terminal(),
+        tool_version("git", input.owner),
+        tool_version("gh", input.owner),
+        setup.config,
+        setup.providers.size(),
+        setup.unread_keys == 0 ? ""
+                               : std::format(" · keys that cannot be read: {}", setup.unread_keys),
+        stored.state,
+        stored.models,
+        stored.runs,
+        paths ? log_section(paths->logs()) : std::string{});
     // The link is not scrubbed again: its parts are, and a cut inside it would break it.
     report.markdown = std::format("# lol bug report\n\nLook through this file, then attach it to a "
                                   "new issue. Issues are public.\n{}\n\n## What went wrong\n\n{}",

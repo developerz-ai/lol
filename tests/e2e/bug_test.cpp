@@ -250,6 +250,15 @@ TEST_CASE("e2e: lol bug with a config.toml that does not parse shows none of it"
     CHECK(report.contains("bash  exit 3"));
 }
 
+TEST_CASE("e2e: lol bug says that a key cannot be read, not which", "[e2e]") {
+    const Bench b;
+    write(b.lol_dir() / "config.toml",
+          "[acme-router]\nurl = \"https://intern.test\"\nkey = \"$ACME_UNSET\"\n");
+    (void)b.bug();
+    CHECK(b.only().contains("keys that cannot be read: 1"));
+    CHECK_FALSE(b.only().contains("ACME"));
+}
+
 TEST_CASE("e2e: lol bug with a damaged or a locked lol.db still reports", "[e2e]") {
     const Bench b;
     seed_private(b);

@@ -403,8 +403,8 @@ private:
     std::int64_t session_id_ = 0;
     std::size_t saved_messages_ = 0;
     provider::Message saved_last_{}; // the last of them, as it was then
+    std::string cut_off_;            // names the run stopped_unexpectedly() tells of; empty = none
     bool titled_ = false;
-    std::string cut_off_; // names the run stopped_unexpectedly() tells of; empty = none
     std::atomic<bool> compacted_{false}; // the history shrank: saved_messages_ no longer counts it
 
     config::Config config_{};
