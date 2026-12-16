@@ -59,6 +59,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -270,6 +271,7 @@ private:
 
     [[nodiscard]] std::expected<void, Error> open_store();
     [[nodiscard]] std::expected<void, Error> open_config();
+    [[nodiscard]] CommandOwner command_owner(); // of every command this session runs itself
     void probe_repo();
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();
@@ -415,6 +417,7 @@ private:
     ToolTier read_only_tools_;
     std::unique_ptr<ProcessShell> shell_;
     std::unique_ptr<ProcessShell> probe_shell_; // repo_probe_'s: gives up on a hung git soon
+    std::stop_source stop_commands_;            // ends what command_owner() runs
 
     // Started by probe_repo(); each is taken once, a later need probes again.
     struct RepoProbe {
