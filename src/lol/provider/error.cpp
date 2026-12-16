@@ -1,5 +1,9 @@
 #include "lol/provider/error.hpp"
 
+#include "lol/provider/json_util.hpp"
+
+#include <boost/json/parse.hpp>
+
 #include <array>
 #include <cctype>
 #include <format>
@@ -87,8 +91,112 @@ std::string redact(std::string text, std::string_view secret) {
     return out;
 }
 
+namespace {
+
+struct Said {
+    std::string message{};
+    std::string code{};
+};
+
+// The message and code of the error shapes providers and gateways use: {"error": {"message",
+// "code" | "type" | "status"}}, {"error": "text"}, {"message"}, {"detail"}, the same inside a
+// one-element array or a Responses `response`. Nothing found: an empty message.
+Said said_by(const boost::json::value& v, int status) {
+    if (const auto* a = v.if_array(); a != nullptr && a->size() == 1 && a->front().is_object()) {
+        return said_by(a->front(), status);
+    }
+    const auto* o = v.if_object();
+    if (o == nullptr) {
+        return {};
+    }
+    for (const auto* wrapper : {"error", "response"}) {
+        if (const auto* inner = o->if_contains(wrapper); inner != nullptr && inner->is_object()) {
+            if (auto said = said_by(*inner, status); !said.message.empty()) {
+                return said;
+            }
+        }
+    }
+    Said said{};
+    for (const auto* key : {"message", "error", "detail"}) {
+        if (said.message = json::string_at(*o, key); !said.message.empty()) {
+            break;
+        }
+    }
+    for (const auto* key : {"code", "type", "status"}) {
+        if (said.code = json::string_at(*o, key); !said.code.empty()) {
+            break;
+        }
+    }
+    if (const auto code = json::int_at(*o, "code"); said.code.empty() && code && *code != status) {
+        said.code = std::format("{}", *code);
+    }
+    // OpenRouter: "Provider returned error", with the upstream's own words beside it. They are
+    // JSON inside a string; unescaping a \u there could spell out a key that redact() did not
+    // recognise, so such a text is shown as it is.
+    if (const auto* meta = json::object_at(*o, "metadata")) {
+        if (const auto raw = json::string_at(*meta, "raw"); !raw.empty()) {
+            boost::system::error_code ec{};
+            const auto inner =
+                raw.contains("\\u") ? boost::json::value{} : boost::json::parse(raw, ec);
+            const auto upstream = ec ? Said{} : said_by(inner, status);
+            said.message += said.message.empty() ? "" : ": ";
+            said.message += upstream.message.empty() ? std::string{raw} : upstream.message;
+        }
+    }
+    return said;
+}
+
+// One line that cannot move the cursor: control characters (C0, DEL, C1) become spaces, runs of
+// spaces one.
+std::string one_line(std::string_view text) {
+    std::string out{};
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        const bool c1 = c == 0xC2 && i + 1 < text.size() &&
+                        static_cast<unsigned char>(text[i + 1]) >= 0x80 &&
+                        static_cast<unsigned char>(text[i + 1]) < 0xA0;
+        if (c1) {
+            ++i;
+        }
+        if (c1 || c <= 0x20 || c == 0x7F) {
+            if (!out.empty() && out.back() != ' ') {
+                out += ' ';
+            }
+        } else {
+            out += text[i];
+        }
+    }
+    if (out.ends_with(' ')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::string body_line(const Error& error) {
+    constexpr std::size_t kCut = 300;
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(error.body, ec);
+    const auto said = ec ? Said{} : said_by(v, error.status);
+    auto line = one_line(said.message.empty() ? error.body : said.message);
+    if (line.size() > kCut) {
+        auto end = kCut; // back to a character boundary
+        while (end > 0 && (static_cast<unsigned char>(line[end]) & 0xC0U) == 0x80U) {
+            --end;
+        }
+        line.resize(end);
+        line += "…";
+    }
+    if (const auto code = one_line(said.code);
+        !said.message.empty() && !code.empty() && code.size() <= kCut && !line.contains(code)) {
+        line += std::format(" ({})", code);
+    }
+    return line;
+}
+
+} // namespace
+
 std::string describe(const Error& error) {
-    constexpr std::size_t kBodyCut = 300;
     std::string out = error.provider.empty() ? std::string{}
                                              : std::format("{}/{}: ", error.provider, error.model);
     if (error.status != 0) {
@@ -96,7 +204,7 @@ std::string describe(const Error& error) {
     }
     out += error.message.empty() ? std::string{to_string(error.kind)} : error.message;
     if (!error.body.empty()) {
-        out += std::format(" — {}", std::string_view{error.body}.substr(0, kBodyCut));
+        out += std::format(" — {}", body_line(error));
     }
     return out;
 }

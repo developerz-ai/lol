@@ -216,7 +216,7 @@ CMake `file(GLOB prompts/**/*.md skills/*/SKILL.md)` → `cmake/embed.cmake` gen
 lol keeps no copies of the files it edits ([decision 010](../decisions/010-no-undo.md)). A `~/.lol/snap` from an earlier build is neither read nor deleted.
 
 ## 13. Exit and error codes
-CLI exits: [01 § Exit codes](01-cli.md). Internal errors: `struct Error { Code code; std::string message; std::string fix; }`; every user-facing error prints `lol: <message>` and, when known, `fix: <command or config line>`.
+CLI exits: [01 § Exit codes](01-cli.md). Internal errors: `struct Error { Code code; std::string message; std::string fix; }`; every user-facing error prints `lol: <message>` and, when known, `fix: <command or config line>`. A provider's refusal shows the provider's own message and error code, on one line, cut at 300 bytes, control characters removed and keys redacted, never its JSON: `provider error: mar/glm-5.4: 402 http — out of credits (credits_exhausted)`.
 
 ## Limits
 Shapes are v1; changing one is a doc change in the same PR as the code.
