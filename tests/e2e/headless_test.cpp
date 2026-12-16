@@ -128,6 +128,8 @@ TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {
                                       "status",
                                       "pulse",
                                       "judge",
+                                      "park",
+                                      "notice",
                                       "done"};
     std::vector<boost::json::object> events;
     std::istringstream lines(result->out);
@@ -285,14 +287,17 @@ TEST_CASE("e2e: the provider key never reaches lol.db, whoever wrote it", "[e2e]
 TEST_CASE("e2e: the search key is redacted like a provider's, and `done` ends --json", "[e2e]") {
     const std::string key = "brave-search-key-value";
     ScriptedModel model{kModel};
+    const ScriptedModel::Turn report{Say{"it is " + key +
+                                         "\nChanged: nothing.\nVerified: nothing to run."
+                                         "\nDeferred: nothing.\nNext: nothing."}};
     model.main({
         {Call{"t0", "task", R"({"prompt":"SLOW-WORKER wait","background":true})"}},
         {Call{"t1", "bash", std::format(R"({{"command":"echo MARK-ARG {}"}})", key)}},
-        {Say{"it is " + key +
-             "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
-             "nothing.\nNext: nothing."}},
+        report, // the worker still runs: it holds the run, and its news gets one more turn
+        report,
     });
-    model.agent("SLOW-WORKER", {{Call{"w0", "bash", R"({"command":"exec tail -f /dev/null"})"}}});
+    model.agent("SLOW-WORKER",
+                {{Call{"w0", "bash", R"({"command":"sleep 1"})"}}, {Say{"Status: done"}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
     std::filesystem::create_directories(r.world.home() / ".lol");

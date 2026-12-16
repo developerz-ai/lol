@@ -311,6 +311,13 @@ Session::~Session() {
                    std::chrono::steady_clock::now() - t0)
             .count();
     };
+    // A wait still pending dies with io_, after the members news() reads: it must not call back.
+    if (inbox_) {
+        inbox_->on_post({});
+    }
+    if (main_tools_.toolbox) {
+        main_tools_.toolbox->reminders("main")->on_push({});
+    }
     tasks_.kill_all();
     log::info("exit: tasks stopped after {} ms", ms());
     if (hive_) {
@@ -1460,6 +1467,8 @@ Outcome Session::run_line(const std::string& line) {
     if (auto open = unfinished();
         open && invocation.kind == agent::Invocation::Kind::goal && invocation.name.empty()) {
         auto prompt = resumed_ ? after_resume(*open, line) : after_stop(*open, line);
+        // The judge reads the goal, not the conversation: what the user adds belongs to it.
+        open->goal += std::format("\nThe user added: {}", line);
         return run({.prompt = std::move(prompt), .run = std::move(*open), .model = {}});
     }
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;

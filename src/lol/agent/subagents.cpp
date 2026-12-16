@@ -517,20 +517,28 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     deps_.observer.on_agent(
         member->name, member->role, AgentPhase::start, member->agent->model(), member->files);
     // `bash` can write anywhere (read-only roles too): snapshot the tree to audit after.
-    const auto before = co_await tree_state();
+    std::optional<TreeState> before;
     const auto t0 = std::chrono::steady_clock::now();
     const auto usage_before = member->agent->usage();
 
     std::optional<TurnEnd> finished;
     std::string internal_error;
     try {
+        before = co_await tree_state();
         finished = co_await asio::co_spawn(
             member->agent->strand(), member->agent->run(std::move(brief)), asio::use_awaitable);
     } catch (const std::exception& e) {
         internal_error = e.what();
     }
+    // An Esc reached this coroutine too: every await below would throw, and the member would keep
+    // its files and its place on the roster. It has stopped; what is left is its cleanup.
+    const bool cancelled =
+        (co_await asio::this_coro::cancellation_state).cancelled() != asio::cancellation_type::none;
+    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     std::string body;
-    if (!finished) {
+    if (!finished && cancelled) {
+        body = "cancelled before it finished";
+    } else if (!finished) {
         body = std::format("failed: internal error: {}", internal_error);
     } else if (finished->status == TurnEnd::Status::cancelled) {
         body = "cancelled before it finished";
@@ -544,6 +552,9 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     // counts when its content changed; one that became clean counts too.
     // Commits it made count too: a clean tree after a commit hides nothing.
     const auto after = co_await tree_state();
+    if (!before) {
+        before = after; // stopped before it ran: nothing to blame it for
+    }
     auto owned = [&](std::string_view p) {
         // The live claim decides, as it did for each write: aliases resolve the same way.
         return !member->files.empty() &&
@@ -551,17 +562,17 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     };
     std::set<std::string, std::less<>> outside;
     for (const auto& [p, hash] : after.files) {
-        auto was = before.files.find(p);
-        if (!owned(p) && (was == before.files.end() || was->second != hash)) {
+        auto was = before->files.find(p);
+        if (!owned(p) && (was == before->files.end() || was->second != hash)) {
             outside.insert(p);
         }
     }
-    for (const auto& [p, hash] : before.files) {
+    for (const auto& [p, hash] : before->files) {
         if (!owned(p) && !after.files.contains(p)) {
             outside.insert(p);
         }
     }
-    for (const auto& p : co_await committed_between(before, after)) {
+    for (const auto& p : co_await committed_between(*before, after)) {
         if (!owned(p)) {
             outside.insert(p);
         }
@@ -671,7 +682,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     }
 
     if (!background) {
-        auto report = co_await run_member(member, std::move(brief));
+        // Its own coroutine: an Esc reaches it, and it can still clean up after one.
+        auto report = co_await asio::co_spawn(
+            executor_, run_member(member, std::move(brief)), asio::use_awaitable);
         co_return CallOutcome{provider::ToolResult{call.id, std::move(report.text), !report.ok}};
     }
     {

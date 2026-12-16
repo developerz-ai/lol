@@ -1043,3 +1043,57 @@ TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][
     }
     CHECK(bytes <= kStepOutputBudget);
 }
+
+TEST_CASE("loop: a line the user queued stays unread when Esc ends the step", "[agent][loop]") {
+    // Esc while the call runs, or a moment after the mail was taken: no request carried the line.
+    struct EscOnExchange final : Observer {
+        Agent* agent = nullptr;
+
+        void on_exchange(std::string_view /*agent*/,
+                         const std::vector<Message>& /*history*/) override {
+            agent->cancel();
+        }
+    };
+
+    for (const bool late : {false, true}) {
+        INFO("late " << late);
+        Rig rig;
+        EscOnExchange esc;
+        auto inbox = std::make_shared<Mailbox>();
+        Agent* running = nullptr;
+        rig.tools.add("bash", [&](const auto& c, const auto&) {
+            inbox->post(Mail{"user", "use the pool"});
+            if (!late) {
+                running->cancel();
+            }
+            return ok(c, "exit=0 (1 ms)");
+        });
+        rig.provider.push(calls({call("b", "bash", {{"command", "x"}})}));
+        const auto end = run_async([&](auto ex) {
+            return [](auto ex2, Rig& r, EscOnExchange& o, auto box, Agent*& out, bool hook)
+                       -> asio::awaitable<TurnEnd> {
+                auto services = r.services(std::move(box));
+                Agent agent(ex2,
+                            r.spec(),
+                            Services{services.model,
+                                     services.tools,
+                                     hook ? static_cast<Observer&>(o) : services.observer,
+                                     services.cwd,
+                                     services.scratch_dir,
+                                     services.inbox,
+                                     services.commands,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr});
+                o.agent = &agent;
+                out = &agent;
+                co_return co_await agent.run("go");
+            }(ex, rig, esc, inbox, running, late);
+        });
+        CHECK(end.status == TurnEnd::Status::cancelled);
+        CHECK(rig.provider.requests().size() == 1);
+        const auto unread = inbox->drain();
+        REQUIRE(unread.size() == 1);
+        CHECK(unread[0].text == "use the pool");
+    }
+}

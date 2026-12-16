@@ -26,6 +26,8 @@ class Mailbox {
 public:
     void post(Mail mail);
     [[nodiscard]] std::vector<Mail> drain();
+    // Unread again, before what came since.
+    void put_back(std::vector<Mail> mail);
     [[nodiscard]] bool empty() const;
     // Unread mail, all of it or from `sender`.
     [[nodiscard]] std::size_t count() const;

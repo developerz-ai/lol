@@ -119,14 +119,14 @@ TEST_CASE("summary: a failing compact call is an error, history untouched", "[ag
     auto before = h.size();
     auto r = run_co(
         [](FakeProvider& model,
-           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
             Compactor c(model, "cheap", "SUMMARISE", 0);
             co_return co_await c.summarise(history, "sys", Pins{});
         },
         p,
         h);
     REQUIRE_FALSE(r);
-    CHECK(r.error() == "compaction failed: 429 http — slow down");
+    CHECK(r.error().message == "compaction failed: 429 http — slow down");
     CHECK(h.size() == before);
 }
 
@@ -140,7 +140,7 @@ TEST_CASE("summary: compact prompt last, summary + pins + verbatim tail", "[agen
     auto r = run_co(
         [](FakeProvider& model,
            std::vector<Message>& history,
-           const Pins& pn) -> asio::awaitable<std::expected<void, std::string>> {
+           const Pins& pn) -> asio::awaitable<std::expected<void, Failure>> {
             Compactor c(model, "cheap", "SUMMARISE", 0);
             co_return co_await c.summarise(history, "sys", pn);
         },
@@ -175,7 +175,7 @@ TEST_CASE("summary: input past the compact model's budget sends the newest part 
     h[h.size() - 2].usage = {40'000, 10, 0, 0};
     auto r = run_co(
         [](FakeProvider& model,
-           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
             Compactor c(model, "cheap", "SUMMARISE", 8'000);
             co_return co_await c.summarise(history, "sys", Pins{});
         },
@@ -227,7 +227,9 @@ TEST_CASE("agent: compacts before the request that would not fit, and /compact n
             Agent agent(
                 ex2,
                 spec,
-                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr, &pn});
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr, [&pn] {
+                             return pn;
+                         }});
             auto end = co_await agent.run("read a and b");
             CHECK(end.text == "done");
             auto first_pass = c.requests().size();
@@ -260,7 +262,7 @@ TEST_CASE("agent: /compact without a compact model says so and changes nothing",
                   RecordingObserver& o,
                   TempDir& d,
                   const std::vector<Message>& seed,
-                  std::vector<Message>& out) -> asio::awaitable<std::expected<void, std::string>> {
+                  std::vector<Message>& out) -> asio::awaitable<std::expected<void, Failure>> {
             AgentSpec spec;
             Agent agent(
                 ex2,
@@ -273,7 +275,7 @@ TEST_CASE("agent: /compact without a compact model says so and changes nothing",
         }(ex, model, tools, obs, dir, before, after);
     });
     REQUIRE_FALSE(r);
-    CHECK(r.error() == "no compact model configured: cannot summarise");
+    CHECK(r.error().message == "no compact model configured: cannot summarise");
     CHECK(after == before); // no tool output elided by the failed command
 }
 
@@ -288,7 +290,7 @@ TEST_CASE("summary: a cut message never ends inside a UTF-8 character", "[agent]
     std::vector<Message> h{user_message(text)};
     auto r = run_co(
         [](FakeProvider& model,
-           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
             Compactor c(model, "cheap", "SUMMARISE", 8'001);
             co_return co_await c.summarise(history, "sys", Pins{});
         },
@@ -317,7 +319,7 @@ TEST_CASE("summary: a last message larger than the compact budget is cut, not se
     std::vector<Message> h{user_message(std::string(100'000, 'v'))}; // ~25k tokens
     auto r = run_co(
         [](FakeProvider& model,
-           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
             Compactor c(model, "cheap", "SUMMARISE", 8'000);
             co_return co_await c.summarise(history, "sys", Pins{});
         },
@@ -341,7 +343,7 @@ TEST_CASE("summary: a last tool result that alone overflows is sent as text, nev
     auto h = rounds(1, std::string(100'000, 't')); // start, call, huge result
     auto r = run_co(
         [](FakeProvider& model,
-           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
             Compactor c(model, "cheap", "SUMMARISE", 4'000);
             co_return co_await c.summarise(history, "sys", Pins{});
         },
@@ -366,13 +368,13 @@ TEST_CASE("summary: a reply cut at max_tokens or failed never replaces the histo
     const auto before = h;
     auto r = run_co(
         [](FakeProvider& model,
-           std::vector<Message>& history) -> asio::awaitable<std::expected<void, std::string>> {
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
             Compactor c(model, "cheap", "SUMMARISE", 0);
             co_return co_await c.summarise(history, "sys", Pins{});
         },
         p,
         h);
     REQUIRE_FALSE(r);
-    CHECK(r.error().find("cut at its output limit") != std::string::npos);
+    CHECK(r.error().message.find("cut at its output limit") != std::string::npos);
     CHECK(h == before);
 }

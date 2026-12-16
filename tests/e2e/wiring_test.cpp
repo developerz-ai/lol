@@ -65,7 +65,7 @@ struct Rig {
     [[nodiscard]] std::size_t requests_with(std::string_view needle) const {
         std::size_t n = 0;
         for (const auto& r : provider->requests()) {
-            n += r.method == "POST" && r.body.contains(needle) ? 1 : 0;
+            n += r.method == "POST" && r.body.contains(needle) ? 1U : 0U;
         }
         return n;
     }
@@ -136,6 +136,18 @@ std::string reporting(std::string sse, std::int64_t tokens) {
     return sse.replace(at, fixed.size(), std::format(R"("input_tokens":{})", tokens));
 }
 
+// A logged-in `gh`, first on PATH, that answers a status query with `status` (a shell command).
+void add_gh(Rig& r, std::string_view status) {
+    const auto bin = r.world.home() / "bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "gh") << std::format("#!/bin/sh\ncase \"$*\" in\n*graphql*) {} ;;\n*) echo "
+                                             "'Logged in to github.com as e2e' ;;\nesac\n",
+                                             status);
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    r.world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+}
+
 } // namespace
 
 TEST_CASE("e2e: a tool loads a skill the prompt lists", "[e2e]") {
@@ -154,7 +166,8 @@ TEST_CASE("e2e: /<skill> runs it, the repo's own before a built-in", "[e2e]") {
     const auto result = r.run({"-p", "/verify the adder"});
     INFO(show(result));
     CHECK(result.exit.code == 0);
-    CHECK(r.requests_with("OUR-OWN-CHECK in tmp/lol") == 1);
+    CHECK(r.requests_with("OUR-OWN-CHECK in ") == 1);
+    CHECK(r.requests_with("{{scratch_dir}}") == 0);
     CHECK(r.requests_with("the adder") == 1);
     CHECK(r.requests_with("is not a prompt") == 0);
 }
@@ -246,7 +259,8 @@ TEST_CASE("e2e: a history compacts at the model's own window, not at a fixed one
         const auto list = listing(row.window);
         const std::vector<Block> call{Call{"t", "bash", R"({"command":"true"})"}};
         const auto r =
-            rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}},
+            // Compacting adds an acknowledgement to the history: one turn further on.
+            rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}, {report("done")}},
                 [&, list](const HttpRequest& q) -> std::optional<HttpResponse> {
                     if (auto models = list(q)) {
                         return models;
@@ -294,19 +308,21 @@ TEST_CASE("e2e: a subagent compacts at its model's window too", "[e2e]") {
 TEST_CASE("e2e: a context overflow teaches the window, compacts and goes on", "[e2e]") {
     const auto refused = std::make_shared<std::atomic<int>>(0);
     const auto list = listing(1'000'000); // the list is wrong
+    // Compacted, the history holds the summary and its acknowledgement: the retry is turn 1.
     const auto r =
-        rig({{report("done")}}, [=](const HttpRequest& q) -> std::optional<HttpResponse> {
-            if (auto models = list(q)) {
-                return models;
-            }
-            if (q.body.contains("BIG-ASK") && !q.body.contains(kCompactPrompt) &&
-                !q.body.contains("You are the judge") && refused->fetch_add(1) == 0) {
-                return error_of(400,
-                                "invalid_request_error",
-                                "prompt is too long: 210000 tokens > 200000 maximum");
-            }
-            return std::nullopt;
-        });
+        rig({{report("unused")}, {report("done")}},
+            [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                if (auto models = list(q)) {
+                    return models;
+                }
+                if (q.body.contains("BIG-ASK") && !q.body.contains(kCompactPrompt) &&
+                    !q.body.contains("You are the judge") && refused->fetch_add(1) == 0) {
+                    return error_of(400,
+                                    "invalid_request_error",
+                                    "prompt is too long: 210000 tokens > 200000 maximum");
+                }
+                return std::nullopt;
+            });
     const auto result = r.run({"-p", "BIG-ASK"});
     INFO(show(result));
     CHECK(result.exit.code == 0);
@@ -361,6 +377,47 @@ TEST_CASE("e2e: lol -p waits for a background subagent, report or not", "[e2e]")
     INFO(r.model.misses_text());
     CHECK(result.exit.code == 0);
     CHECK(result.out.contains("the worker is in"));
+}
+
+TEST_CASE("e2e: lol -p waits for the verdict a `pr` wait brings", "[e2e]") {
+    auto r = rig({
+        {Call{"w", "pr", R"({"action":"wait","pr":12})"}},
+        {Say{"Waiting for the checks."}}, // no report: the turn ends, the run does not
+        {report("merged view")},
+    });
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    add_gh(r, "sleep 2; cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json'");
+    const auto result = r.run({"-p", "wait for the PR"});
+    INFO(show(result));
+    INFO(r.model.misses_text());
+    CHECK(result.exit.code == 0);
+    CHECK(result.out.contains("merged view"));
+    CHECK(r.requests_with("PR #12 is no longer pending") >= 1);
+}
+
+TEST_CASE("e2e: a `pr` wait nobody waits for does not break the exit", "[e2e]") {
+    auto r = rig({{Call{"w", "pr", R"({"action":"wait","pr":12})"}}, {report("opened it")}});
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    add_gh(r, "echo 'HTTP 502' >&2; exit 1"); // checked again in 30 s
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = r.run({"-p", "open the PR"});
+    INFO(show(result)); // its timer is still pending when the session closes
+    CHECK(result.exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < 25s);
+}
+
+TEST_CASE("e2e: a command sees the id of the session it runs in", "[e2e]") {
+    const auto r = rig(
+        {{Call{"s", "bash", R"({"command":"echo \"sid=$LOL_SESSION_ID.\""})"}}, {report("ok")}});
+    const auto result = r.run({"-p", "--json", "who am I"});
+    INFO(show(result));
+    const std::string_view key = R"("id":")";
+    const auto at = result.out.find(key);
+    REQUIRE(at != std::string::npos);
+    const auto from = at + key.size();
+    const auto id = result.out.substr(from, result.out.find('"', from) - from);
+    REQUIRE_FALSE(id.empty());
+    CHECK(r.result_of("s").text.contains(std::format("sid={}.", id)));
 }
 
 TEST_CASE("e2e: a command's model: is resolved like any other name", "[e2e]") {

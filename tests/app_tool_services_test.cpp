@@ -7,6 +7,7 @@
 #include "support/temp_dir.hpp"
 #include "support/tools_fakes.hpp"
 
+#include <SQLiteCpp/SQLiteCpp.h>
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <catch2/catch_test_macros.hpp>

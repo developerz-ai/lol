@@ -69,6 +69,16 @@ std::vector<Mail> Mailbox::drain() {
     return out;
 }
 
+void Mailbox::put_back(std::vector<Mail> mail) {
+    {
+        std::scoped_lock lock(mu_);
+        queue_.insert(queue_.begin(),
+                      std::make_move_iterator(mail.begin()),
+                      std::make_move_iterator(mail.end()));
+    }
+    wake();
+}
+
 bool Mailbox::empty() const {
     std::scoped_lock lock(mu_);
     return queue_.empty();

@@ -2,6 +2,7 @@
 // main between runs, /undo, what a resume brings back.
 #include "lol/app/session.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/services.hpp"
 
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
@@ -13,10 +14,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
-#include <future>
+#include <format>
+#include <fstream>
 #include <memory>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -90,7 +94,7 @@ struct Rig {
     [[nodiscard]] std::size_t requests_with(std::string_view needle) const {
         std::size_t n = 0;
         for (const auto& r : provider->requests()) {
-            n += r.method == "POST" && r.body.contains(needle) ? 1 : 0;
+            n += r.method == "POST" && r.body.contains(needle) ? 1U : 0U;
         }
         return n;
     }
@@ -149,6 +153,7 @@ TEST_CASE("session: Esc pauses the run; the next plain line goes on with the sam
         if (q.body.contains("You are the judge")) {
             CHECK(q.body.contains("THE-GOAL"));
             CHECK(q.body.contains("- DONE-WHEN-ONE"));
+            CHECK(q.body.contains("The user added: use the pool instead"));
         }
     }
 }
@@ -215,6 +220,7 @@ TEST_CASE("session: Esc stops a foreground subagent and its command", "[app][e2e
     CHECK(std::chrono::steady_clock::now() - start < 30s);
     session->stop_agents();
     CHECK(esc.failed.starts_with("worker"));
+    CHECK(session->agents().empty()); // off the roster: the run that goes on is alone
 }
 
 TEST_CASE("session: Esc stops a background subagent, a background command goes on", "[app][e2e]") {
@@ -242,14 +248,15 @@ TEST_CASE("session: a command that ends between runs wakes main", "[app][e2e]") 
                  {report("started it")},
                  {report("heard it")}});
     const auto session = open_session(r.repo.root());
-    std::promise<void> woken;
-    session->on_wake([&woken, done = false]() mutable {
-        if (!std::exchange(done, true)) {
-            woken.set_value();
+    std::binary_semaphore woken{0};
+    std::atomic_flag once; // it may be called more than once
+    session->on_wake([&] {
+        if (!once.test_and_set()) {
+            woken.release();
         }
     });
     REQUIRE(session->run_line("start it").exit == app::Exit::done);
-    REQUIRE(woken.get_future().wait_for(20s) == std::future_status::ready);
+    REQUIRE(woken.try_acquire_for(20s));
     CHECK(session->run_wake().exit == app::Exit::done);
     CHECK(r.requests_with("IT-ENDED\\n") == 1);
     CHECK_FALSE(session->unfinished().has_value());
@@ -288,6 +295,22 @@ TEST_CASE("session: a resume brings the todo list back", "[app][e2e]") {
     REQUIRE(todo.size() == 1);
     CHECK(todo.front().text == "TODO-ONE");
     CHECK(todo.front().status == tools::TodoStatus::in_progress);
+}
+
+TEST_CASE("session: an MCP server added between runs is there in the next one", "[app][e2e]") {
+    const Rig r({{report("first")},
+                 {Call{"m", "mcp_call", R"({"server":"fake","tool":"ping"})"}},
+                 {report("second")}});
+    const auto session = open_session(r.repo.root());
+    REQUIRE(session->run_line("look").exit == app::Exit::done);
+    std::ofstream(r.repo.root() / ".mcp.json")
+        << std::format(R"({{"mcpServers":{{"fake":{{"command":"{}"}}}}}})", LOL_E2E_FAKE_MCP);
+    REQUIRE(session->run_line("ping it").exit == app::Exit::done);
+    const auto sent = sent_tool_result(r.provider->requests(), "m");
+    REQUIRE(sent.has_value());
+    INFO(sent->text);
+    CHECK_FALSE(sent->is_error);
+    CHECK(sent->text.contains("pong"));
 }
 
 TEST_CASE("session: /autocompact is kept for later sessions", "[app][e2e]") {

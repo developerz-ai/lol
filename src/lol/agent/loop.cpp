@@ -235,9 +235,17 @@ void Agent::cancel() {
 
 std::vector<std::string> Agent::collect_mail() {
     std::vector<std::string> out;
-    if (services_.inbox) {
-        for (const auto& mail : services_.inbox->drain()) {
-            out.push_back(render_mail(mail));
+    std::vector<Mail> taken;
+    {
+        const std::scoped_lock lock(cancel_mu_); // an Esc comes before this or after it
+        if (services_.inbox && !cancelled_) {
+            taken = services_.inbox->drain();
+        }
+    }
+    for (auto& mail : taken) {
+        out.push_back(render_mail(mail));
+        if (mail.from == "user") {
+            unsent_.push_back(std::move(mail));
         }
     }
     return out;
@@ -245,7 +253,7 @@ std::vector<std::string> Agent::collect_mail() {
 
 std::vector<std::string> Agent::collect_news() {
     auto news = collect_mail();
-    if (const auto reminders = services_.tools.reminders(spec_.name)) {
+    if (const auto reminders = services_.tools.reminders(spec_.name); reminders && !cancelled_) {
         for (const auto& text : reminders->drain()) {
             news.push_back(std::format("<lol-reminder>{}</lol-reminder>", text));
         }
@@ -520,8 +528,14 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     // The turn runs on the strand cancel() emits on, so a cancellation check and the slot a
     // stream or tool call installs can never race the emit (from any thread).
-    co_return co_await asio::co_spawn(
-        strand_, run_on_strand(std::move(user_text)), asio::use_awaitable);
+    auto end =
+        co_await asio::co_spawn(strand_, run_on_strand(std::move(user_text)), asio::use_awaitable);
+    if (end.status == TurnEnd::Status::cancelled && !unsent_.empty()) {
+        // Taken a moment before the Esc, and no request carried them: the history has them, but
+        // the user is owed the turn they asked for, so they count as unread.
+        services_.inbox->put_back(std::exchange(unsent_, {}));
+    }
+    co_return end;
 }
 
 asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
@@ -566,6 +580,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         std::optional<std::expected<provider::Message, provider::Error>> streamed;
         std::string internal_error;
         const auto sig = signal();
+        unsent_.clear();
         try {
             streamed = co_await asio::co_spawn(
                 strand_,
@@ -641,11 +656,9 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (calls.empty()) {
             const auto said = provider::text_of(history_.back());
             auto mail = co_await wait_for_news(said);
-            if (cancelled_) {
-                co_return TurnEnd{TurnEnd::Status::cancelled, {}};
-            }
             if (mail.empty()) {
-                co_return TurnEnd{TurnEnd::Status::end_turn, said};
+                co_return cancelled_ ? TurnEnd{TurnEnd::Status::cancelled, {}}
+                                     : TurnEnd{TurnEnd::Status::end_turn, said};
             }
             std::string text;
             for (const auto& m : mail) {

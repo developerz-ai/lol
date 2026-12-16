@@ -11,25 +11,11 @@ namespace {
 
 // Every {{name}} a built-in prompt or skill may use; lol::prompt::render fills them at runtime.
 // A name outside this set would reach the model as literal text, so it fails here instead.
-constexpr std::array<std::string_view, 19> kAllowedPlaceholders{"agents",
-                                                                "args",
-                                                                "done_when",
-                                                                "elapsed",
-                                                                "environment",
-                                                                "evidence",
-                                                                "files_owned",
-                                                                "goal",
-                                                                "pace",
-                                                                "project_instructions",
-                                                                "prs",
-                                                                "recent",
-                                                                "role",
-                                                                "roster",
-                                                                "scratch_dir",
-                                                                "skills_index",
-                                                                "slices",
-                                                                "task",
-                                                                "why"};
+constexpr std::array<std::string_view, 21> kAllowedPlaceholders{
+    "agents",      "args",   "done_when", "elapsed", "environment",          "evidence",
+    "files_owned", "goal",   "pace",      "page",    "project_instructions", "prs",
+    "question",    "recent", "role",      "roster",  "scratch_dir",          "skills_index",
+    "slices",      "task",   "why"};
 
 } // namespace
 

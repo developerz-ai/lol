@@ -32,7 +32,8 @@ tools::TodoStatus status_of(std::string_view name) {
 }
 
 json::array array_of(const std::vector<std::string>& items) {
-    return {items.begin(), items.end()};
+    // Parentheses: braces would make an array of the two iterators.
+    return json::array(items.begin(), items.end());
 }
 
 std::string text_at(const json::object& o, std::string_view key) {

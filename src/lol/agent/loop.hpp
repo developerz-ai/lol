@@ -163,6 +163,7 @@ private:
     void apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved);
     std::expected<std::filesystem::path, std::string> spill(std::string_view stem,
                                                             std::string_view text);
+    // Both take nothing once cancelled: what is unread is for the line that goes on.
     std::vector<std::string> collect_mail();
 
     boost::asio::strand<boost::asio::any_io_executor> strand_;
@@ -184,6 +185,7 @@ private:
     int turns_ = 0;               // model requests over the agent's life: --max-turns spans a drive
     bool overflow_tried_ = false; // compacted once for a request the window refused
     int truncated_streak_ = 0;    // text replies cut at max_tokens in a row
+    std::vector<Mail> unsent_;    // the user's lines taken since the last request, on the strand
     std::atomic<bool> cancelled_{false};
     std::vector<std::function<void()>> cancel_listeners_;
     // Long-lived per-agent pool; each model turn bump-allocates from a monotonic arena over it.
