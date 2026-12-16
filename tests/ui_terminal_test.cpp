@@ -153,6 +153,9 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
     REQUIRE(child.wait_for("raw"));
     CHECK(child.wait_exit() == 128 + SIGTERM);
     CHECK(child.output().find("\x1b[?25h") != std::string::npos); // cursor shown again
+    // The shell goes on below what was on the screen, and nothing moved the cursor to its top.
+    CHECK(child.output().contains("\r\n\x1b[J"));
+    CHECK_FALSE(child.output().contains("\x1b[r"));
     CHECK(echo_on(child.slave()));
 }
 

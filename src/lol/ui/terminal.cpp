@@ -45,28 +45,33 @@ std::atomic<bool> g_atexit_registered{false};
 
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
-// Async-signal-safe: tcsetattr(3), fcntl(2) and write(2) only.
-void restore_terminal() noexcept {
+// Async-signal-safe: tcsetattr(3), fcntl(2) and write(2) only. `cut_off`: nobody closed the screen,
+// so the cursor is in the middle of it.
+void restore_terminal(bool cut_off) noexcept {
     if (!g_restore.armed.exchange(false)) {
         return;
     }
     // The mode first: it cannot block. The reset bytes are best effort and written non-blocking,
     // so a terminal that stopped reading cannot hang the exit.
     ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
-    // End a synchronized update, reset scroll margins and colours, show the cursor.
-    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[r\x1b[0m\x1b[?25h";
+    // End a synchronized update, reset colours, show the cursor. Not the scroll margins: lol sets
+    // none, and resetting them moves the cursor to the top of the window, over what is there.
+    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[0m\x1b[?25h";
+    // On a line of its own, with the rows that were below it gone: the shell goes on there.
+    static constexpr std::string_view kCutOff = "\x1b[?2026l\x1b[0m\r\n\x1b[J\x1b[?25h";
+    const auto reset = cut_off ? kCutOff : kReset;
     const int flags = ::fcntl(g_restore.fd, F_GETFL);
     if (flags < 0) {
         return;
     }
     if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
-        [[maybe_unused]] const auto written = ::write(g_restore.fd, kReset.data(), kReset.size());
+        [[maybe_unused]] const auto written = ::write(g_restore.fd, reset.data(), reset.size());
         ::fcntl(g_restore.fd, F_SETFL, flags);
     }
 }
 
 void on_fatal(int sig, siginfo_t* /*info*/, void* /*context*/) {
-    restore_terminal();
+    restore_terminal(/*cut_off=*/true);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         if (kFatalSignals.at(i) == sig) {
             ::sigaction(sig, &g_restore.previous.at(i), nullptr);
@@ -83,7 +88,7 @@ void on_winch(int /*sig*/) {
 }
 
 void restore_at_exit() {
-    restore_terminal();
+    restore_terminal(/*cut_off=*/true); // the guard's destructor did not run
 }
 
 Error io_error(std::string_view what) {
@@ -213,7 +218,7 @@ TerminalGuard::~TerminalGuard() {
     if (!owner_) {
         return;
     }
-    restore_terminal();
+    restore_terminal(/*cut_off=*/false);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
     }

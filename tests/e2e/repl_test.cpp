@@ -65,6 +65,7 @@ TEST_CASE("e2e: the REPL starts where the cursor is, and the terminal's answer n
         CHECK_FALSE(lol->out().contains("^[["));
         at_cursor = lol->out().contains("\x1b[5;1H");
         CHECK(quit(*lol).has_value());
+        CHECK_FALSE(lol->out().contains("\x1b[r")); // leaves the shell's cursor where lol ended
     }
     CHECK(at_cursor);
 }

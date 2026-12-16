@@ -57,7 +57,7 @@ private:
 };
 
 // While alive, a fatal signal (TERM, HUP, INT, QUIT, SEGV, BUS, FPE, ILL, ABRT) or exit() first
-// puts the terminal back as it was when the guard was made: termios, scrolling, cursor, colours.
+// puts the terminal back as it was when the guard was made: termios, cursor, colours.
 // Then the signal does what it would have done. SIGWINCH is recorded for take_resize(). One
 // guard per process; a second one fails with Code::busy.
 class TerminalGuard {
