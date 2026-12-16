@@ -177,6 +177,40 @@ TEST_CASE("catalog: fetch, enrich, cache 24 h, learn limits", "[provider][catalo
     CHECK(fresh->models[0].context == 272000); // the learned limit outlives the list cache
 }
 
+TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expires with it",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    const auto second = ep("second", "https://api.openai.com/v1");
+    {
+        Catalog catalog(t, kv, clock);
+        t.push(ok(kOpenAiList));
+        t.push(ok(kModelsDev));
+        REQUIRE(run(catalog.models(openai)).has_value());
+    }
+    clock.advance(std::chrono::hours{20});
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList)); // a list fetched 20 h after the models.dev that enriches it
+    REQUIRE(run(catalog.models(second)).has_value());
+    REQUIRE(t.requests.size() == 3);
+
+    const auto dev = kv.values.extract("models.dev:v2"); // reading it now would mean a fetch
+    REQUIRE_FALSE(dev.empty());
+    const auto warm = run(catalog.models(second));
+    REQUIRE(warm.has_value());
+    CHECK(warm->models[0].context == 400000);
+    CHECK(must(catalog.find("second", "gpt-test")).context == 400000);
+    CHECK(t.requests.size() == 3);
+
+    clock.advance(std::chrono::hours{5}); // models.dev is 25 h old, the list 5 h
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(second)).has_value());
+    REQUIRE(t.requests.size() == 4);
+    CHECK(t.requests[3].url == Catalog::kModelsDevUrl);
+}
+
 TEST_CASE("catalog: Anthropic lists are paged", "[provider][catalog]") {
     FakeTransport t;
     MemoryKv kv;

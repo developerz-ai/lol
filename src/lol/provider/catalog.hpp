@@ -101,6 +101,7 @@ public:
         : transport_(transport), cache_(cache), clock_(clock) {}
 
     // The provider's models, enriched and with learned limits applied; from cache when fresh.
+    // The enriched list is cached too, so a warm start never parses models.dev (megabytes).
     // Caches are keyed by provider name and endpoint_identity(): a changed URL refetches.
     [[nodiscard]] boost::asio::awaitable<std::expected<CatalogResult, Error>>
     models(const Endpoint& endpoint);
@@ -117,7 +118,18 @@ public:
                                                 std::string_view model) const;
 
 private:
-    [[nodiscard]] std::optional<std::vector<ModelInfo>> cached_list(std::string_view key) const;
+    // A catalog and when it was fetched: what is derived from it expires with it.
+    template <class T>
+    struct Stamped {
+        T value;
+        SystemTime fetched;
+    };
+
+    [[nodiscard]] std::optional<Stamped<std::vector<ModelInfo>>>
+    cached_list(std::string_view key) const;
+    void cache_list(std::string_view key, const Stamped<std::vector<ModelInfo>>& list);
+    [[nodiscard]] boost::asio::awaitable<std::expected<Stamped<ModelsDev>, Error>>
+    stamped_models_dev();
     void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
     fetch_list(const Endpoint& endpoint);
