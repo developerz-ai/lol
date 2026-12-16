@@ -106,8 +106,8 @@ void expect_usual_reviewers(PrFacts& facts, const boost::json::value& merged, bo
 // One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.
 [[nodiscard]] Check check_from_json(const boost::json::value& node);
 
-// What a user agrees to when they ask to merge without the missing reviews: "<head sha> <bots>".
-// Empty unless the verdict is stalled on them.
+// What a user agrees to when they ask to merge without the missing reviews:
+// "#<PR> <head sha> <bots>". Empty unless the verdict is stalled on them.
 [[nodiscard]] std::string waiver(const PrFacts& facts, const Decision& decision);
 
 // The pr status block: verdict · head · checks · failed jobs · mergeable · review · threads · url.

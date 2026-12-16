@@ -37,7 +37,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     }
     const auto sha = s->facts.head_sha;
     // The user agreed to merge what they were shown: not a head pushed since, nor without the
-    // review of a bot that was not missing then.
+    // review of a bot that was not missing then. A green head needs no waiver.
     if (waivable && opt_str(args, "waiver") != waiver(s->facts, s->decision)) {
         co_return fail(
             std::format("not merged: admin needs `waiver`, the waiver line of the status "

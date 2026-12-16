@@ -803,7 +803,7 @@ public:
 
 constexpr std::string_view kOldHead = "0123456789abcdef0123456789abcdef01234567";
 constexpr std::string_view kHead = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
-constexpr std::string_view kWaiver = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 revue";
+constexpr std::string_view kWaiver = "#12 a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 revue";
 
 // A review bot's latest review: of commit `oid`, where its app ran `runs` checks of its own.
 boost::json::object
@@ -934,6 +934,36 @@ TEST_CASE("a bot's review of the head counts before its check registers there", 
     CHECK(has(s, "verdict: green"));
 }
 
+TEST_CASE("a bot is the same with or without GitHub's [bot] suffix", "[tools][forge]") {
+    const auto suffixed = [](std::string_view oid, int runs) {
+        auto r = bot_review(oid, runs);
+        r.at("author").at("login") = "revue[bot]"; // the app's slug stays "revue"
+        return r;
+    };
+    const auto waiting = status_of({.here = {suffixed(kOldHead, 1)}, .merged = {}, .check = {}});
+    CHECK(has(waiting, "verdict: pending"));
+    CHECK(has(
+        status_of({.here = {suffixed(kOldHead, 1)}, .merged = {}, .check = bot_check("SUCCESS")}),
+        "verdict: green"));
+    CHECK(has(
+        status_of({.here = {suffixed(kHead, 0)}, .merged = {{bot_review(kOldHead)}}, .check = {}}),
+        "verdict: green"));
+}
+
+TEST_CASE("a bot's earlier review with its check still counts after one without",
+          "[tools][forge]") {
+    auto v = boost::json::parse(
+        ReviewCase{.here = {bot_review("feed", 0)}, .merged = {}, .check = {}}.json());
+    auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+    pr["reviews"] = boost::json::object{
+        {"nodes", boost::json::array{bot_review(kOldHead), bot_review("feed", 0)}}};
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+    const auto s = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    CHECK(has(s, "verdict: pending"));
+    CHECK(has(s, "revue"));
+}
+
 TEST_CASE("the review history is the five PRs merged last, whatever their order",
           "[tools][forge]") {
     const boost::json::array reviewed{bot_review(kOldHead)};
@@ -1057,6 +1087,12 @@ TEST_CASE("evidence cut short never reads as green while a review bot may be in 
                merged({}, false),
                merged({}, false)};
         CHECK(has(verdict(), "verdict: green")); // no bot can have one
+        prs = {merged(seen, true),
+               merged({}, true),
+               merged({}, false),
+               merged({}, false),
+               merged({}, false)};
+        CHECK(has(verdict(), "verdict: green")); // seen on a cut list: still one PR, not two
     }
     SECTION("the commit a bot reviewed has more check suites than were read") {
         auto review = bot_review(kOldHead, 0);
@@ -1145,12 +1181,13 @@ TEST_CASE("a queued merge without the bot's review is not reported as merged", "
 
 TEST_CASE("pr_merge admin covers only what the user was shown", "[tools][forge]") {
     const ReviewCase missing{.here = {bot_review(kOldHead)}, .merged = {}, .check = {}};
-    CHECK(has(status_of(missing, kLater), std::format("waiver: {} revue", kHead)));
+    CHECK(has(status_of(missing, kLater), std::format("waiver: {}", kWaiver)));
     CHECK_FALSE(has(status_of(missing), "waiver:")); // still pending: nothing to waive yet
     for (const auto& agreed : {std::string(),        // never shown
-                               std::format("{} revue", kOldHead),           // the head moved since
-                               std::format("{} revue", kHead.substr(0, 8)), // not one commit
-                               std::format("{}", kHead)}) { // not told who is missing
+                               std::format("#12 {} revue", kOldHead), // the head moved since
+                               std::format("#13 {} revue", kHead),
+                               std::format("#12 {} revue", kHead.substr(0, 8)), // not one commit
+                               std::format("#12 {}", kHead)}) { // not told who is missing
         CAPTURE(agreed);
         const auto r = admin_merge(missing.json(), kLater, agreed);
         CHECK(r.is_error);
@@ -1161,6 +1198,11 @@ TEST_CASE("pr_merge admin covers only what the user was shown", "[tools][forge]"
     two.merged = {{bot_review(kOldHead, 1, "second-eye")}};
     CHECK(admin_merge(two.json(), kLater).is_error);
     CHECK_FALSE(admin_merge(missing.json(), kLater).is_error);
+    // a green head needs no waiver, and the result does not claim one
+    const ReviewCase green{.here = {bot_review(kHead)}, .merged = {}, .check = {}};
+    const auto r = admin_merge(green.json(), kLater);
+    CHECK_FALSE(r.is_error);
+    CHECK_FALSE(has(r.content, "without the review"));
 }
 
 TEST_CASE("every missing review bot is named, in the verdict and after the merge",

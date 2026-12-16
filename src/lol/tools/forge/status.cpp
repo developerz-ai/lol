@@ -35,9 +35,12 @@ constexpr std::string_view kContextFields = R"(
 // (every workflow run is a suite of its own, so a commit easily has dozens).
 constexpr std::string_view kReviewsFragment = R"(
 fragment reviews on PullRequest {
-  latestReviews(first: 50) { pageInfo { hasNextPage } nodes {
-    author { __typename login }
-    commit { oid checkSuites(first: 100) { pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } } } }
+  latestReviews(first: 50) { pageInfo { hasNextPage } nodes { ...reviewed } }
+}
+fragment reviewed on PullRequestReview {
+  author { __typename login }
+  commit { oid checkSuites(first: 100) {
+    pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } }
   } }
 })";
 
@@ -58,6 +61,7 @@ std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
   number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
+  reviews(last: 100) {{ nodes {{ ...reviewed }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
