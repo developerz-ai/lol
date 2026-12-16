@@ -7,7 +7,7 @@
 
 ## Stack
 
-lol is a coding agent CLI: one static C++23 binary, Linux first (`docs/decisions/005-linux-first.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, CLI11, fmt, spdlog, toml++, md4c, Catch2 v3; isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
+lol is a coding agent CLI: one static C++23 binary, Linux first (`docs/decisions/005-linux-first.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, CLI11, toml++, md4c, Catch2 v3; isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
 
 The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change that does not pass it is not proven, whatever its description says.
 
@@ -40,7 +40,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 
 **Layering**
 - A dependency against the rule `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config`. Nothing below `agent` includes a `ui` header.
-- Logging to stdout/stderr from REPL code paths: it corrupts the status line. Logs go to `~/.lol/logs/` via spdlog.
+- Logging to stdout/stderr from REPL code paths: it corrupts the status line. Logs go to `~/.lol/logs/` (`app/log.hpp`).
 - Writing a `.lol/` directory into a repo. Project state is `.claude/`, scratch is `tmp/lol/` (decision 004).
 - A dependency added outside `vcpkg.json`, or a FetchContent/CPM download.
 - Third-party source in git: a `third_party/` or `vendor/` dir, copied library files, a tracked `.tar`/`.zip`/`.a`/`.so`. vcpkg downloads everything, pinned by baseline or SHA512; a library not in the registry becomes an overlay port under `vcpkg-ports/` (recipe only).

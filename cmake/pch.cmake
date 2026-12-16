@@ -7,7 +7,7 @@
 # lol includes Asio (agent, provider, net) before turning it on.
 #
 # lol_core and lol_tests each precompile one header of the heavy, stable headers their sources
-# include most: the standard library, Boost.Asio/Beast/JSON, fmt, spdlog and (tests) Catch2.
+# include most: the standard library, Boost.Asio/Beast/JSON and (tests) Catch2.
 # Those headers change only when vcpkg.json does, so the PCH is built once per configure and every
 # translation unit skips re-parsing them.
 #

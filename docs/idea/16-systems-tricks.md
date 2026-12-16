@@ -14,7 +14,7 @@ How lol stays small and fast. Each trick: what Â· why. Budgets they serve: [12 Â
 | **`malloc_trim(0)` after a compaction and when the REPL goes idle 30 s** (glibc builds; musl has no equivalent and returns large blocks on free) | return freed pages to the OS so idle RSS really drops |
 | **`reserve` from known sizes** (Content-Length, file size, tool count) | avoids realloc-copy chains on big payloads |
 | **SSO-friendly small types; `std::string_view` in signatures; `std::span` for buffers** | no accidental copies across module boundaries |
-| **No static constructors doing work, no `<iostream>`** (fmt/`std::print` only) | startup < 5 ms; iostream init and locale cost ms |
+| **No static constructors doing work, no `<iostream>`** (`std::print` only) | startup < 5 ms; iostream init and locale cost ms |
 | **Lazy everything**: OpenSSL, SQLite, catalog, MCP, skills index built on first use | `lol -v` and `lol -h` touch none of it |
 | **ASan + LSan in `bin/check`; `bench/` tracks RSS** | leaks and regressions fail the gate, not a user's box |
 
