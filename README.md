@@ -27,6 +27,7 @@ curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 lol init        # providers: url + key, checked live
 lol             # in any repo
 ```
+The installer verifies the release signature, which needs OpenSSL 3 (`apk add openssl`, `apt-get install openssl`, `dnf install openssl`); without it, it installs nothing.
 
 ## Providers
 ```toml
