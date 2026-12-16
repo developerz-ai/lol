@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from './exec';
-import { guard, parseBlame, parseNumstat, parseRemovals, revertOk } from './revert-guard';
+import {
+  guard,
+  localRefs,
+  parseBlame,
+  parseNumstat,
+  parseRemovals,
+  revertOk,
+} from './revert-guard';
 
 describe('parsers', () => {
   test('parseRemovals: old-side ranges from hunk headers only; a removed "-- " line is content', () => {
@@ -161,5 +168,22 @@ describe('guard', () => {
     await git('switch', '-q', 'main');
     const findings = await guard(run, scratch, { main: 'main', head: 'stale', merged: 'merged' });
     expect(findings.length).toBe(2);
+  }, 30_000);
+});
+
+describe('localRefs', () => {
+  const clone = mkdtempSync(join(tmpdir(), 'lol-revert-clone-'));
+  afterAll(() => rmSync(clone, { recursive: true, force: true }));
+
+  test('a named PR is graded by its own head, not by what is checked out', async () => {
+    await git('update-ref', 'refs/pull/7/head', 'stale');
+    await git('clone', '-q', '--branch', 'clean', scratch, clone);
+    const missing = await localRefs(run, clone, '9').catch((e: unknown) => e);
+    expect(String(missing)).toContain('cannot fetch PR #9');
+
+    expect(await guard(run, clone, await localRefs(run, clone, undefined))).toEqual([]);
+    const refs = await localRefs(run, clone, '7');
+    expect(refs.head).toBe(await git('rev-parse', 'stale'));
+    expect((await guard(run, clone, refs)).map((f) => f.file)).toEqual(['a.txt', 'b.txt']);
   }, 30_000);
 });
