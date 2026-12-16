@@ -30,7 +30,7 @@ Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave 
 |---|---|
 | API format (Anthropic Messages / OpenAI Chat / OpenAI Responses) | probed once per provider (`/v1/models` shape, then a 1-token request), cached in `lol.db`; routers that speak both → Anthropic format for Claude-family models, OpenAI for the rest |
 | Endpoint quirks | from the host ([15 § 2](15-contracts.md)); learned and cached on the first 400 that names a parameter |
-| **Models** | `GET /v1/models` per provider, cached 24 h. **Names are never hard-coded**: whatever a provider lists today is usable the day it ships |
+| **Models** | `GET /v1/models` per provider, cached 24 h. **Names are never hard-coded**: whatever a provider lists today is usable the day it ships: a model the cached list lacks, or a changed URL or key, refetches at once |
 | Context size, max output, pricing, tool support, reasoning | 1) the provider's own model list (`context_length`, `max_completion_tokens`, OpenRouter `pricing`, `supported_parameters`); 2) else the public [models.dev](https://models.dev) catalog, matched by model id, fetched and cached 24 h; 3) else learned: a context-overflow error records the real limit for that model. Unknown cost → blank, never `$0` |
 | Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency, informed by models.dev metadata) |
 | Subagent models | the main model, for every role; auto staff from the same profile is planned ([04](04-commands.md) § `/model`) |

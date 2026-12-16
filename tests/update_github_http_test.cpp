@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <format>
 #include <optional>
 #include <string>
@@ -120,9 +121,8 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
     }
     SECTION("body over the limit stops reading at once") {
         // The head promises 1 MiB but only 4 KiB ever comes; the server then waits for the
-        // client to close. get() can only return the limit error by stopping at the cap: a
-        // client that kept reading would hang until net's idle timeout (the watchdog), and that
-        // error is a timeout, not the limit.
+        // client to close. A client that stops at the cap returns at once; one that kept reading
+        // would sit until the 10 s idle timeout, so get() must return well before it.
         const FakeServer cdn(
             [](const Received&) {
                 return Script{Send{std::format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
@@ -131,10 +131,14 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
                               AwaitClose{}};
             },
             &f.ca);
-        GithubHttp http(f.options, std::nullopt, "https://api.invalid");
+        const auto idle = std::chrono::seconds{10};
+        GithubHttp http(f.options, std::nullopt, "https://api.invalid", idle);
+        const auto start = std::chrono::steady_clock::now();
         const auto r = http.get(cdn.url("/big"), 1024);
+        const auto took = std::chrono::steady_clock::now() - start;
         REQUIRE(!r.has_value());
         CHECK(r.error().message.contains("over 1024 bytes"));
+        CHECK(took < idle / 2);
     }
     SECTION("nothing listening") {
         std::string url;

@@ -11,7 +11,7 @@ How lol stays small and fast. Each trick: what Â· why. Budgets they serve: [12 Â
 | **History as `std::vector<Message>` + interned strings** (model ids, tool names, paths in one `boost::unordered_flat_set<std::string>` pool, parts hold `string_view`) | repeated names cost one copy per session |
 | **Tool output never fully in RAM**: stream child stdout through a 64 KB ring; keep head 8 KB + tail ring 50 KB; write everything to `tmp/lol/<id>.log` with `O_APPEND` | a 2 GB build log costs 58 KB |
 | **mmap for `read`/grep fallback** (`MAP_PRIVATE`, `madvise(MADV_SEQUENTIAL)`), `munmap` via RAII | no `std::string` copy of big files; the kernel pages it |
-| **`malloc_trim(0)` after a compaction and when the REPL goes idle 30 s** (glibc builds); mimalloc `mi_collect(true)` on musl builds | return freed pages to the OS so idle RSS really drops |
+| **`malloc_trim(0)` after a compaction and when the REPL goes idle 30 s** (glibc builds; musl has no equivalent and returns large blocks on free) | return freed pages to the OS so idle RSS really drops |
 | **`reserve` from known sizes** (Content-Length, file size, tool count) | avoids realloc-copy chains on big payloads |
 | **SSO-friendly small types; `std::string_view` in signatures; `std::span` for buffers** | no accidental copies across module boundaries |
 | **No static constructors doing work, no `<iostream>`** (fmt/`std::print` only) | startup < 5 ms; iostream init and locale cost ms |
