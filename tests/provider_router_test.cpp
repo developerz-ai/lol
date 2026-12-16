@@ -226,6 +226,11 @@ TEST_CASE("router: cost from catalog prices", "[provider][router]") {
     // Cached tokens with no published cache price: unknown, not free.
     CHECK_FALSE(cost_of(Usage{.in = 0, .out = 0, .cache_read = 100}, Pricing{.in = 3, .out = 15}));
     CHECK(cost_of(Usage{.in = 10}, Pricing{.in = 3, .out = 15}).has_value());
+    // The cap counts them at their upper bound: reads at 3, writes at 3.75 a million.
+    CHECK_THAT(
+        cost_ceiling(Usage{.in = 0, .out = 0, .cache_read = 1'000'000, .cache_write = 1'000'000},
+                     Pricing{.in = 3, .out = 15}),
+        Catch::Matchers::WithinAbs(6.75, 1e-9));
 
     World w;
     MemoryKv kv;

@@ -104,7 +104,9 @@ bool is_message(std::string_view body) {
 } // namespace
 
 std::string probe_cache_key(std::string_view name, std::string_view base_url) {
-    return std::format("probe:{}:{}", name, endpoint_identity(base_url));
+    // v2: a v1 answer may come from a router's Anthropic view of its list (see probe), so it is
+    // simply not read and the provider is asked once more.
+    return std::format("probe:v2:{}:{}", name, endpoint_identity(base_url));
 }
 
 boost::asio::awaitable<std::expected<Capabilities, Error>>
@@ -123,14 +125,26 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
         }
     }
 
-    // Both auth styles at once: the list endpoint accepts whichever it understands.
-    auto headers = auth_headers(Dialect::anthropic, endpoint.key);
-    std::ranges::move(auth_headers(Dialect::openai_chat, endpoint.key),
-                      std::back_inserter(headers));
+    // The OpenAI way first, without a trace of Anthropic: a router that speaks both (OpenRouter)
+    // answers a request with an `anthropic-version` header in Anthropic's shape, which hides that
+    // it speaks Chat, and its prices. Anthropic itself refuses a Bearer key, so a refusal is asked
+    // again its way.
+    const auto url = api_url(endpoint.base_url, "/models");
     auto list =
-        co_await transport.request(http_get(api_url(endpoint.base_url, "/models"), headers));
+        co_await transport.request(http_get(url, auth_headers(Dialect::openai_chat, endpoint.key)));
     if (!list) {
         co_return std::unexpected(transport_error(list.error(), endpoint));
+    }
+    if (list->status == 400 || list->status == 401 || list->status == 403) {
+        auto other = co_await transport.request(
+            http_get(url, auth_headers(Dialect::anthropic, endpoint.key)));
+        if (!other) {
+            co_return std::unexpected(transport_error(other.error(), endpoint));
+        }
+        // "No such path" to the second way does not take back that the first was refused.
+        if (other->status != 404 && other->status != 405) {
+            list = std::move(other);
+        }
     }
     if (list->status == 401 || list->status == 403) {
         co_return std::unexpected(Error{.kind = ErrorKind::http,

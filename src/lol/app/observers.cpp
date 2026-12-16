@@ -129,22 +129,23 @@ Ledger::Ledger(std::optional<double> max_cost_usd, OverBudget over_budget, Recor
 }
 
 void Ledger::on_usage(const provider::UsageRecord& record) {
-    std::optional<double> spent;
+    double spent = 0;
     {
         const std::scoped_lock lock(mutex_);
         totals_.tokens +=
             record.usage.in + record.usage.out + record.usage.cache_read + record.usage.cache_write;
-        if (record.cost_usd) {
-            totals_.cost_usd = totals_.cost_usd.value_or(0.0) + *record.cost_usd;
-        }
-        spent = totals_.cost_usd;
+        unpriced_ = unpriced_ || !record.cost_usd;
+        totals_.cost_usd =
+            unpriced_ ? std::nullopt
+                      : std::optional{totals_.cost_usd.value_or(0) + record.cost_usd.value_or(0)};
+        ceiling_usd_ += record.ceiling_usd.value_or(0);
+        spent = ceiling_usd_;
     }
     if (record_) {
         record_(record);
     }
-    if (max_cost_usd_ && spent && *spent >= *max_cost_usd_ && !tripped_.exchange(true) &&
-        over_budget_) {
-        over_budget_(*spent);
+    if (max_cost_usd_ && spent >= *max_cost_usd_ && !tripped_.exchange(true) && over_budget_) {
+        over_budget_(spent);
     }
 }
 

@@ -204,12 +204,6 @@ public:
         return found->ref();
     }
 
-    [[nodiscard]] bool mentions_model(std::string_view text) const override {
-        return std::ranges::any_of(providers_,
-                                   [&](const auto& p) { return text.contains(p.name); }) ||
-               text.contains("model");
-    }
-
 private:
     [[nodiscard]] bool known(std::string_view name) const {
         return std::ranges::any_of(providers_, [&](const auto& p) { return p.name == name; });

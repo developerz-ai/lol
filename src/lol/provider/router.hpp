@@ -36,6 +36,8 @@ struct UsageRecord {
     std::string model{};
     Usage usage{};
     std::optional<double> cost_usd{}; // unknown price → nullopt, never 0
+    // What --max-cost counts: the cost, or the most it can be when only a cache price is unknown.
+    std::optional<double> ceiling_usd{};
 };
 
 // What the router tells the agent/UI besides the stream itself.
@@ -65,6 +67,11 @@ struct RouterDeps {
 // Cost of one call from per-million prices; nullopt when the call used a token class (cache
 // read or write) whose price is unknown.
 [[nodiscard]] std::optional<double> cost_of(const Usage& usage, const Pricing& pricing);
+
+// The same, with a cache price the list leaves out taken at its upper bound: a cached token read
+// for the full input price, a written one for 1.25 times it (Anthropic's five-minute cache, the
+// only kind lol asks for). For a spending cap, never for display.
+[[nodiscard]] double cost_ceiling(const Usage& usage, const Pricing& pricing);
 
 class Router {
 public:
