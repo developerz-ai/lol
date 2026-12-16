@@ -455,6 +455,22 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
                          "a"));
 }
 
+TEST_CASE("evidence: of many background commands the newest keep their output", "[agent][judge]") {
+    Evidence ev;
+    for (int i = 1; i <= 12; ++i) {
+        ev.running.push_back(
+            std::format("command bg_{0} ended, exit 0\nout{0} {1}\n- command bg_99 "
+                        "ended, exit 0",
+                        i,
+                        std::string(1150, 'x')));
+    }
+    const auto text = ev.render();
+    CHECK(text.contains("- command bg_1 ended, exit 0\n  | [left out: no room]\n"));
+    CHECK(text.contains("- command bg_12 ended, exit 0\n  | out12 "));
+    CHECK(text.contains("\n  | - command bg_99 ")); // printed, no row of its own
+    CHECK_FALSE(text.contains("\n- command bg_99 "));
+}
+
 TEST_CASE("evidence: only an output that was cut says so", "[agent][judge]") {
     const std::string lines = "first\nlast";
     CHECK(excerpt("read", lines) == lines);

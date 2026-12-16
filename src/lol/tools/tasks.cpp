@@ -341,8 +341,6 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
     return {};
 }
 
-namespace {} // namespace
-
 std::vector<TaskInfo> TaskTable::list() const {
     const std::scoped_lock lock(mutex_);
     std::vector<TaskInfo> out;
@@ -372,7 +370,7 @@ std::size_t TaskTable::running() const {
 }
 
 void TaskTable::kill_all() noexcept {
-    std::map<std::string, Entry> tasks;
+    decltype(tasks_) tasks;
     {
         const std::scoped_lock lock(mutex_);
         tasks.swap(tasks_);
