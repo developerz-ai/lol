@@ -92,8 +92,24 @@ TEST_CASE("maintenance: snapshots of deleted sessions go, live ones stay", "[sto
     const auto live = f.session_in(make_repo(f.dir.path() / "repo"));
     const auto kept = f.paths.snapshots() / std::to_string(live);
     const auto gone = f.paths.snapshots() / std::to_string(live + 100);
-    write_file(kept / "1", "old bytes");
-    write_file(gone / "1", "old bytes");
+    const std::string record = R"({"agent":"main","step":"1.1","path":"/r/a","mode":420})";
+    for (const auto& dir : {kept, gone}) {
+        write_file(dir / "1", "old bytes");
+        write_file(dir / "1.json", record);
+    }
+    // A session's name is no proof: the user keeps something in these.
+    const auto root = f.paths.snapshots();
+    const std::vector<fs::path> mixed{root / std::to_string(live + 101) / "notes.txt",
+                                      root / std::to_string(live + 102) / "7",
+                                      root / std::to_string(live + 103) / "1.json",
+                                      root / std::to_string(live + 104) / "1" / "deep"};
+    for (const auto& file : mixed) {
+        write_file(file, "{\"mine\":1}");
+    }
+    write_file(mixed[0].parent_path() / "1.json", record); // beside a real one
+    const auto elsewhere = f.dir.path() / "elsewhere";
+    write_file(elsewhere / "1.json", record);
+    fs::create_directory_symlink(elsewhere, root / std::to_string(live + 105));
     // Not names lol gives a session's directory: the user's.
     const std::vector<std::string> theirs{
         std::to_string(live + 100) + ".bak", "backup", "0" + std::to_string(live + 100), "-7"};
@@ -109,6 +125,11 @@ TEST_CASE("maintenance: snapshots of deleted sessions go, live ones stay", "[sto
         }
         CHECK(fs::exists(kept / "1"));
         CHECK_FALSE(fs::exists(gone));
+        for (const auto& file : mixed) {
+            INFO(file);
+            CHECK(fs::exists(file));
+        }
+        CHECK(fs::exists(elsewhere / "1.json"));
     }
 }
 

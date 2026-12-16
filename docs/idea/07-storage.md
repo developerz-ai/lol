@@ -49,7 +49,7 @@ Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is >
 | db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % |
 | logs | rotate `~/.lol/logs/` (5 × 5 MB) |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/` |
-| snapshots | delete `~/.lol/snap/<session>/` of pruned sessions. Anything else there stays, the `*.git` stores of an earlier lol included: nothing proves it is ours to delete, and you can remove those by hand |
+| snapshots | delete `~/.lol/snap/<session>/` of pruned sessions, when it holds only undo's records and their copies. Anything else there stays, the `*.git` stores of an earlier lol included: nothing proves it is ours to delete, and you can remove those by hand |
 | worktrees | planned, not built: naming the merged ones in `.claude/worktrees/`, and removing them. Startup never deletes a worktree or a branch; removing first needs a quarantine, because a process still inside a checkout can save there at any moment |
 | heavy | delete `heavy_slots` rows whose pid is dead |
 | catalog | refetch model lists older than 24 h, lazily on next `/model` |

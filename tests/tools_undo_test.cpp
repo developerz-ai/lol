@@ -357,3 +357,48 @@ TEST_CASE("snapshots: a write that failed after the file changed stays on record
     s.snaps.not_written(*record);
     CHECK_FALSE(s.snaps.restore(1, "main")); // refused, not "nothing to undo"
 }
+
+TEST_CASE("snapshots: the same bytes written back by another agent are still its step",
+          "[tools][undo]") {
+    Store s;
+    put(s.dir, "f", "0");
+    s.write("worker:a", 1, "f", "1");
+    s.write("worker:b", 1, "f", "2");
+    s.write("worker:b", 2, "f", "1");
+    s.write("worker:a", 1, "f", "3");
+    CHECK(undone(s.snaps, 3, "") == Paths{s.dir / "f"});
+    CHECK(slurp(s.dir, "f") == "0");
+}
+
+TEST_CASE("snapshots: a link put where lol's new file was is the user's", "[tools][undo]") {
+    Store s;
+    s.write("main", 1, "new", "by lol");
+    const auto path = s.dir / "new";
+    std::filesystem::remove(path);
+    std::filesystem::create_symlink(s.dir / "not-there-yet", path);
+    CHECK(s.snaps.restore(1, "main").has_value()); // there is nothing of lol's left to remove
+    CHECK(std::filesystem::is_symlink(path));
+}
+
+TEST_CASE("snapshots: an undo that fails halfway puts everything back, and can be repeated",
+          "[tools][undo]") {
+    Store s;
+    const auto first = put(s.dir, "sub/first", "one");
+    s.write("main", 1, "sub/first", "two");
+    s.write("main", 1, "made", "by lol");
+    s.write("main", 1, "last", "by lol too");
+    // Its restore is the last one, and write_atomic refuses a second link, also as root.
+    std::filesystem::create_hard_link(first, s.dir / "sub/link");
+    const auto failed = s.snaps.restore(1, "main");
+    REQUIRE_FALSE(failed);
+    CHECK(failed.error().starts_with("nothing was undone"));
+    CHECK_FALSE(failed.error().contains("could not be left"));
+    CHECK(slurp(s.dir, "sub/first") == "two");
+    CHECK(slurp(s.dir, "made") == "by lol");
+    CHECK(slurp(s.dir, "last") == "by lol too");
+
+    std::filesystem::remove(s.dir / "sub/link");
+    CHECK(undone(s.snaps, 1, "main") == Paths{s.dir / "last", s.dir / "made", first});
+    CHECK(slurp(s.dir, "sub/first") == "one");
+    CHECK_FALSE(std::filesystem::exists(s.dir / "made"));
+}

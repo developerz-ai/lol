@@ -107,6 +107,9 @@ private:
     [[nodiscard]] std::string step_name(std::uint64_t step) const;
     [[nodiscard]] std::expected<void, std::string> save(const Entry& e) const;
     [[nodiscard]] std::expected<void, std::string> put_back(const Entry& e) const;
+    // put_back() for every file of `entries`, newest first. All or nothing.
+    [[nodiscard]] std::expected<void, std::string>
+    put_back_all(const std::vector<Entry>& entries) const;
     // Every entry of the last `steps` steps, newest first.
     [[nodiscard]] std::vector<Entry> last(int steps, std::string_view agent) const;
     // The files undoing `entries` would lose a change of, a line each; empty = none.
@@ -116,8 +119,9 @@ private:
     PathLocks& locks_;
     std::mutex mutex_; // after a path's lock, never before it
     std::map<std::uint64_t, Entry> entries_;
-    std::vector<std::uint64_t> earlier_;             // an earlier lol's, not read yet
-    std::map<std::string, Step, std::less<>> steps_; // agent → its step
+    std::vector<std::uint64_t> earlier_;                    // an earlier lol's, not read yet
+    std::map<std::filesystem::path, std::uint64_t> newest_; // file → its last record, any agent's
+    std::map<std::string, Step, std::less<>> steps_;        // agent → its step
     std::uint64_t next_ = 1;
     std::uint64_t first_ = 1; // next_ when this process opened the session
 };

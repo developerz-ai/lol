@@ -156,6 +156,9 @@ void FileSnapshots::forget(std::uint64_t id) {
             records.erase(at);
         }
     }
+    if (const auto at = newest_.find(e.path); at != newest_.end() && at->second == id) {
+        at->second = 0; // nobody's: the next write starts a record
+    }
     std::error_code ec; // a record left behind would only undo the same step again
     fs::remove(record_of(e), ec);
     fs::remove(bytes_of(e), ec);
@@ -202,9 +205,11 @@ FileSnapshots::before_write(std::string_view agent,
             .existed = old.has_value(),
             .commands = now.commands};
     // A second write in one step goes back to before the first, unless someone else changed the
-    // file in between: that change gets a record of its own, so that undo sees it.
+    // file in between, even back to the same bytes: then it gets a record of its own, so that
+    // undo sees the order.
     if (const auto kept = now.records.find(path);
-        kept != now.records.end() && old && entries_.at(kept->second).after == hash_bytes(*old)) {
+        kept != now.records.end() && old && newest_.at(path) == kept->second &&
+        entries_.at(kept->second).after == hash_bytes(*old)) {
         return kept->second;
     }
     std::error_code ec;
@@ -233,6 +238,7 @@ FileSnapshots::before_write(std::string_view agent,
     }
     const auto id = next_++;
     now.records.insert_or_assign(path, id);
+    newest_.insert_or_assign(path, id);
     entries_.emplace(id, std::move(e));
     return id;
 }
@@ -285,7 +291,8 @@ void FileSnapshots::ran_command(std::string_view agent, std::uint64_t step) {
 std::expected<void, std::string> FileSnapshots::put_back(const Entry& e) const {
     std::error_code ec;
     if (!e.existed) {
-        fs::remove(e.path, ec);
+        // What lol made, not a link that now has its name.
+        fs::remove(write_target(e.path).value_or(e.path), ec);
         return ec ? std::unexpected(std::format("{}: {}", e.path.string(), ec.message()))
                   : std::expected<void, std::string>{};
     }
@@ -303,6 +310,69 @@ std::expected<void, std::string> FileSnapshots::put_back(const Entry& e) const {
     fs::permissions(e.path, static_cast<fs::perms>(e.mode), ec);
     return ec ? std::unexpected(std::format("{}: {}", e.path.string(), ec.message()))
               : std::expected<void, std::string>{};
+}
+
+std::expected<void, std::string>
+FileSnapshots::put_back_all(const std::vector<Entry>& entries) const {
+    struct Was {
+        fs::path file;
+        std::optional<std::string> bytes; // nullopt: there was no file
+        fs::perms mode{};
+    };
+
+    std::vector<Was> was;
+    const auto change = [&](const Entry& e) -> std::expected<void, std::string> {
+        const auto file = write_target(e.path).value_or(e.path);
+        std::error_code ec;
+        const auto status = fs::status(file, ec);
+        if (status.type() == fs::file_type::not_found) {
+            was.push_back({.file = file, .bytes = {}});
+        } else {
+            auto bytes = read_file(file);
+            if (!bytes) {
+                return std::unexpected(std::move(bytes.error()));
+            }
+            was.push_back({.file = file, .bytes = std::move(*bytes), .mode = status.permissions()});
+        }
+        return put_back(e);
+    };
+    // As it was before `w`'s change; nothing to do when that change never happened.
+    const auto revert = [](const Was& w) -> std::expected<void, std::string> {
+        std::error_code ec;
+        if (!w.bytes) {
+            fs::remove(w.file, ec);
+        } else {
+            if (const auto now = content_of(w.file); !now || *now != hash_bytes(*w.bytes)) {
+                if (auto ok = write_atomic(w.file, *w.bytes); !ok) {
+                    return ok;
+                }
+            }
+            fs::permissions(w.file, w.mode, ec);
+        }
+        return ec ? std::unexpected(std::format("{}: {}", w.file.string(), ec.message()))
+                  : std::expected<void, std::string>{};
+    };
+
+    std::map<fs::path, std::uint64_t> oldest; // a file goes straight to its oldest state
+    for (const auto& e : entries) {
+        oldest.insert_or_assign(e.path, e.id);
+    }
+    for (const auto& e : entries) {
+        if (oldest.at(e.path) != e.id) {
+            continue;
+        }
+        if (const auto changed = change(e); !changed) {
+            std::string why = std::format("nothing was undone: {}", changed.error());
+            for (const auto& w : std::views::reverse(was)) {
+                if (const auto back = revert(w); !back) {
+                    why += std::format("\nand this file could not be left as it was: {}",
+                                       back.error());
+                }
+            }
+            return std::unexpected(std::move(why));
+        }
+    }
+    return {};
 }
 
 std::vector<FileSnapshots::Entry> FileSnapshots::last(int steps, std::string_view agent) const {
@@ -387,13 +457,10 @@ std::expected<Restored, std::string> FileSnapshots::restore(int steps, std::stri
                 changed));
         }
         Restored out{.files = std::move(paths)};
-        std::size_t done = 0;
-        for (const auto& e : entries) { // newest first: the oldest state wins
-            if (auto ok = put_back(e); !ok) {
-                return std::unexpected(std::format(
-                    "{} ({} of {} edits were undone before it)", ok.error(), done, entries.size()));
-            }
-            ++done;
+        if (auto ok = put_back_all(entries); !ok) {
+            return std::unexpected(std::move(ok.error()));
+        }
+        for (const auto& e : entries) {
             out.ran_commands = out.ran_commands || e.commands;
             forget(e.id);
         }

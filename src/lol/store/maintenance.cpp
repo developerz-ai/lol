@@ -11,9 +11,13 @@
 #include <array>
 #include <charconv>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <set>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::store {
 
@@ -87,6 +91,41 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
         ec.clear();
     }
     return removed;
+}
+
+// The files of a directory that holds only what undo writes (contracts § 12): `<n>.json` records
+// and their `<n>` copies. Empty when anything else is in it: the directory is not provably lol's.
+std::vector<fs::path> snapshot_files(const fs::path& dir) {
+    if (!real_dir(dir)) {
+        return {};
+    }
+    std::vector<fs::path> files;
+    std::set<std::string> records;
+    std::set<std::string> copies;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const auto& path = entry.path();
+        const auto number = path.stem().string();
+        if (!fs::is_regular_file(entry.symlink_status(ec)) || number.empty() ||
+            !std::ranges::all_of(number, [](char c) { return c >= '0' && c <= '9'; })) {
+            return {};
+        }
+        if (path.extension() == ".json") {
+            std::ifstream in(path, std::ios::binary);
+            const std::string text{std::istreambuf_iterator<char>(in), {}};
+            if (!text.starts_with("{\"agent\":") || !text.contains("\"step\":") ||
+                !text.contains("\"path\":")) {
+                return {};
+            }
+            records.insert(number);
+        } else if (path.extension().empty()) {
+            copies.insert(number);
+        } else {
+            return {};
+        }
+        files.push_back(path);
+    }
+    return !ec && std::ranges::includes(records, copies) ? files : std::vector<fs::path>{};
 }
 
 } // namespace
@@ -210,11 +249,21 @@ Result<std::string> Maintenance::snapshots() {
         if (session.error().code != Code::not_found) {
             return std::unexpected(session.error());
         }
-        fs::remove_all(dir, ec);
-        if (ec) {
-            return fail(Code::io, std::format("cannot remove {}: {}", dir.string(), ec.message()));
+        const auto files = snapshot_files(dir);
+        if (files.empty()) {
+            continue; // holds something lol did not write
         }
-        ++dropped;
+        for (const fs::path& file : files) {
+            fs::remove(file, ec);
+            if (ec) {
+                return fail(Code::io,
+                            std::format("cannot remove {}: {}", file.string(), ec.message()));
+            }
+        }
+        fs::remove(dir, ec); // stays when something was put there meanwhile
+        if (!ec) {
+            ++dropped;
+        }
     }
     return std::format("dropped the snapshots of {} deleted sessions", dropped);
 }
