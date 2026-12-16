@@ -8,7 +8,6 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
-#include "lol/tools/undo.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -190,8 +189,12 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         co_return fail("command is empty");
     }
     auto& svc = ctx.services;
-    const auto verdict =
-        guards::inspect_command(command, {.repo_root = ctx.repo_root, .cwd = ctx.cwd});
+    const auto user_work = svc.user_work ? svc.user_work() : nullptr;
+    const auto verdict = guards::inspect_command(command,
+                                                 {.repo_root = ctx.repo_root,
+                                                  .cwd = ctx.cwd,
+                                                  .scratch = ctx.scratch_dir,
+                                                  .user_work = user_work.get()});
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return fail(r->message);
     }
@@ -236,9 +239,6 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         .pipe_drain = svc.bash.pipe_drain,
         .heavy = std::move(lease),
     };
-    if (svc.snapshots != nullptr) {
-        svc.snapshots->ran_command(ctx.agent.name, ctx.agent.step);
-    }
     auto job = Job::start(svc.executor, std::move(spec));
     if (!job) {
         co_return fail(job.error());
@@ -289,8 +289,7 @@ Tool bash_tool() {
         .description =
             "Run a shell command (bash -c) in the session cwd: builds, tests, git (status, diff, "
             "commit, push) and other programs. Not for GitHub (pr, pr_write), files (read, grep, "
-            "glob, edit, write), the web (web) or undoing your edits (undo). cd persists. stdin is "
-            "/dev/null, so "
+            "glob, edit, write) or the web (web). cd persists. stdin is /dev/null, so "
             "prompting commands fail fast. Never killed by a wall clock: only after silence_ms "
             "without new output (default 120000). Still running at 10 min → moved to the "
             "background, not killed. background:true for servers and watchers: returns a task id "

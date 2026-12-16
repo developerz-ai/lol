@@ -52,16 +52,14 @@ Planned, not built:
 Known gaps:
 - `--max-cost` can't count a reply that comes without token usage, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list expires, within 24 h. If the cost of any reply is unknown, the total stays blank.
 - `--json`: the `usage` events add up to less than the run cost ([15 § 6](15-contracts.md)).
-- `undo` covers what lol's `edit` and `write` changed, not what a command changed.
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.
 - A lol that is killed in the instant after it starts a command can leave that command running.
 - Signed URLs in tool output and logs are not recognised as secrets.
-- The first use of a provider loads its model list, up to 5 s; a git that hangs can hold the REPL's start for 10 s. Opening a session also clears the undo copies of old ones, which can take a moment.
+- The first use of a provider loads its model list, up to 5 s; a git that hangs can hold the REPL's start for 10 s.
 - Tool output reaches the model's provider as it is: a command that prints a key shows it to that provider ([02](02-providers-and-profiles.md)).
 - `lol -w <name>` names the branch after `<name>`: a key in the name is published when the branch is pushed.
 - Keys typed before the prompt appears can be lost. When git is slow to answer as a run starts, Esc takes effect only once it has. A line typed just before an Esc can reach the model twice.
 - The report can miss or misname a check or a PR when a shell line hides it: `make test | tail`, `make test || true`, `gh pr merge` without a number, `NOTE="gh pr merge 7" true`. It can also miss a coverage floor the run lowered when you had already changed it without committing.
-- `~/.lol/snap`: an undo copy stays for good if lol is killed while writing it. If you replace the folder with a link, cleanup works in the folder it points to, so don't link it to a backup of another lol's snapshots.
 - A loosely written `model:` in a `.claude/agents` file falls back to the default model.
 - The ETA is a rough estimate.
 - First token is over the 10 ms budget of [12](12-architecture.md): on a busy 8-core box, the median from launch to the first text event, against a local provider that answers at once and with model lists cached, was 33 to 112 ms with no programs on PATH and 43 to 105 ms with git; the fastest single runs took 27 and 28 ms.

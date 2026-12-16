@@ -3,6 +3,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <cstdint>
 #include <format>
 #include <utility>
 
@@ -58,6 +59,49 @@ std::vector<std::string> list_at(const json::object& o, std::string_view key) {
     return out;
 }
 
+json::object json_of(const guards::UserWork& work) {
+    json::array files;
+    for (const auto& file : work.files) {
+        json::object o{{"path", file.path}};
+        if (file.hash) {
+            o["hash"] = *file.hash;
+        }
+        if (file.untracked) {
+            o["untracked"] = true;
+        }
+        files.push_back(std::move(o));
+    }
+    return {
+        {"root", work.root.string()}, {"files", std::move(files)}, {"incomplete", work.incomplete}};
+}
+
+std::optional<guards::UserWork> user_work_at(const json::object& run) {
+    const auto* v = run.if_contains("user_work");
+    const auto* o = v != nullptr ? v->if_object() : nullptr;
+    const auto* listed = o != nullptr ? o->if_contains("files") : nullptr;
+    const auto* files = listed != nullptr ? listed->if_array() : nullptr;
+    if (files == nullptr) {
+        return std::nullopt;
+    }
+    guards::UserWork work{
+        .root = text_at(*o, "root"), .files = {}, .incomplete = text_at(*o, "incomplete")};
+    for (const auto& entry : *files) {
+        const auto* file = entry.if_object();
+        if (file == nullptr) {
+            return std::nullopt;
+        }
+        guards::UserFile out{
+            .path = text_at(*file, "path"), .hash = {}, .untracked = flag_at(*file, "untracked")};
+        if (const auto* hash = file->if_contains("hash"); hash != nullptr && hash->is_number()) {
+            // The parser reads what fits an int64 as one.
+            out.hash = hash->is_uint64() ? hash->get_uint64()
+                                         : static_cast<std::uint64_t>(hash->as_int64());
+        }
+        work.files.push_back(std::move(out));
+    }
+    return work;
+}
+
 } // namespace
 
 std::string to_json(const WorkState& state) {
@@ -69,6 +113,9 @@ std::string to_json(const WorkState& state) {
                                 {"model", run->model},
                                 {"judged", run->judged},
                                 {"paused", run->paused}};
+        if (run->user_work) {
+            o["run"].as_object()["user_work"] = json_of(*run->user_work);
+        }
     }
     json::array todo;
     for (const auto& item : state.todo) {
@@ -94,7 +141,8 @@ WorkState work_state_from(std::string_view text) {
                                    .gaps = list_at(run, "gaps"),
                                    .model = text_at(run, "model"),
                                    .judged = flag_at(run, "judged"),
-                                   .paused = flag_at(run, "paused")};
+                                   .paused = flag_at(run, "paused"),
+                                   .user_work = user_work_at(run)};
         }
     }
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {

@@ -51,11 +51,13 @@ jobs:
     strategy:
       fail-fast: false
       # One leg per line, each a flow map: bin/ci reads these lines to run a leg locally, exactly.
-      # The legs together run every stage of bin/check once per compiler, clang-tidy split in four.
+      # The legs together run every stage of bin/check once per compiler; clang-tidy (split in four)
+      # and TSan run with Clang only, beside the compiler legs instead of inside them.
       matrix:
         include:
-          - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy" }
-          - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--skip tidy" }
+          - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy,tsan" }
+          - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--skip tidy,tsan" }
+          - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
           - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
           - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/4 }
           - { name: tidy-3, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 3/4 }
@@ -66,7 +68,7 @@ jobs:
       LOL_TIDY_SHARD: ${{ matrix.shard || '1/1' }}
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
-      CCACHE_MAXSIZE: 800M # the asan and tsan objects of one compiler, with room to grow
+      CCACHE_MAXSIZE: 800M # one leg's sanitizer objects, with room to grow
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
       COMPILES: ${{ !startsWith(matrix.name, 'tidy') }}
     steps:
@@ -88,7 +90,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold shellcheck clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19
+          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold shellcheck clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19 llvm-19
           for tool in clang-format clang-tidy; do sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; done
           # TSan maps fixed shadow ranges; the runner's 32-bit mmap ASLR entropy breaks older runtimes.
           sudo sysctl -q vm.mmap_rnd_bits=28
@@ -115,7 +117,9 @@ jobs:
             ccache-${{ matrix.name }}-${{ steps.keys.outputs.deps }}-main-
             ccache-${{ matrix.name }}-
       - run: bin/setup
-      - run: ccache --zero-stats
+      - run: |
+          ccache --zero-stats
+          echo "CCACHE_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Job summary header
         run: printf '### bin/check (%s) %s\n\n| stage | result | time |\n| --- | --- | --- |\n' "${{ matrix.name }}" "${{ matrix.args }}" >> "$GITHUB_STEP_SUMMARY"
       - run: bin/check ${{ matrix.args }}
@@ -125,7 +129,7 @@ jobs:
       # summary. The strict budgets are bench/run.sh's, on a quiet box. A release build (sanitizers
       # would distort the ratio), on one compiler (the kernels are the same code).
       - name: Kernel bench
-        if: matrix.name == 'gcc-14'
+        if: matrix.name == 'clang-19' # the faster compiler leg; its LTO link needs llvm-19
         run: |
           source bench/lib.sh
           kernels=$(build_release_target lol_bench_kernels)
@@ -163,6 +167,11 @@ jobs:
         id: ccache-misses
         if: always() && env.COMPILES == 'true'
         run: echo "misses=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')" >> "$GITHUB_OUTPUT"
+      # A green run used every object it needs, so the rest is from older commits: without this an
+      # entry grows to CCACHE_MAXSIZE, and a dozen of those push main's out of GitHub's 10 GB.
+      - name: Drop objects this run did not use
+        if: env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
+        run: ccache --evict-older-than "$(($(date +%s) - CCACHE_START))s"
       - name: Save ccache
         if: always() && env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
         uses: actions/cache/save@v6

@@ -12,6 +12,7 @@ lol asks nothing. The few brakes it has exist to keep **repos** clean, and each 
 | Public text is scanned before it leaves | `pr_write` create (title + body) and reply bodies, and a commit message (`-m` texts, the `-F` file or here-document, never path arguments), checked for secret shapes, `/home/<user>/` or `/Users/<user>/`, and agent scratch paths; a commit command where the shell would expand `$(…)`, backticks, `${…}` or `$NAME` in the message (literal in single quotes: fine), or a `-F` file lol cannot read | refuse with the line number and what was found (never a secret's value) |
 | No root clutter | `write` of a scratch-looking file at repo root (`*.log`, `notes*.md`, `test_*.py` one-offs, `out.*`) | write it to `tmp/lol/` instead, tell the model the real path |
 | No `git stash` | any `git stash` | refuse: agents share the checkout; the stash is one global stack |
+| The user's uncommitted work | `rm`, `unlink`, `shred`, `git restore`, `git checkout -- <path>` (also `.`, a directory, a glob), `git checkout -f`, `git switch -f`, `git reset --hard`, `git clean`, `git rm`, `git show …:x > x`, `find … -delete` or `-exec rm`, when they hit a file that was modified, staged or untracked before the request ([15](15-contracts.md) § 4); also when lol cannot see what they hit (`$f`, `$(…)`, `xargs rm`), or had to give up on the list. `git clean -x` over the checkout: it deletes an ignored `.env` too | refuse, naming the files, also when the judge asked for it. The run's own files go as ever. If the user's words ask for the removal, the model moves the file to `<scratch>/kept/` first, which the weekly sweep leaves alone: lol does not guess from the wording, since a wrong guess costs the only copy and a move costs one call |
 | No force-push to default branch | `git push -f` / `--force` to `main`/`master` | refuse |
 | No gate loosening | diff disables a lint rule, adds `skip`/`only`/`xfail`, lowers a coverage floor | allowed, but the final report gets a **Gate loosened by this run** section with file:line; what was already in the tree when the run started (the same line in the same file) is not in it, and files git does not track yet are (up to 1 MiB each, not ignored ones). When git does not answer before the run, there is no section |
 | No poll loops | `bash` with `sleep N` in a loop / `watch` | rewritten advice: use `background` + wake ([03](03-agent-loop.md)) |
@@ -33,4 +34,6 @@ On first use in a repo, lol adds `tmp/lol/` and `.claude/worktrees/` to `.git/in
 `tmp/` and `.claude/worktrees/` to `.gitignore`; an `.editorconfig`; the `AGENTS.md -> CLAUDE.md` symlink.
 
 ## Limits
+The guard on the user's uncommitted work reads the command, not what programs do: a script, `make clean`, an overwrite with `>`, `cp` or `mv`, or the edit tools get past it. Ignored files are only protected from `git clean -x`.
+
 Pattern guards catch the common cases, not every case. Secret detection is a pre-commit backstop, not a scanner.

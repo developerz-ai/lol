@@ -37,7 +37,7 @@ TEST_CASE("ui screen: a dead terminal is an error, not a crash", "[ui]") {
     CHECK_FALSE(screen.bell().has_value());
 }
 
-TEST_CASE("ui screen: nothing is written before open or after close", "[ui]") {
+TEST_CASE("ui screen: nothing is written before open; what was printed comes with it", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
     const V line{"x"};
@@ -45,6 +45,12 @@ TEST_CASE("ui screen: nothing is written before open or after close", "[ui]") {
     screen.set_frame({"status"});
     CHECK(screen.tick(std::chrono::steady_clock::now()) == false);
     CHECK(sink.writes() == 0);
+    REQUIRE(screen.open(1));
+    CHECK(sink.vt().screen().front() == "x");
+    REQUIRE(screen.close());
+    const auto writes = sink.writes();
+    REQUIRE(screen.print(line));
+    CHECK(sink.writes() == writes);
 }
 
 TEST_CASE("ui screen: the live area sits under the scrollback and stays at the bottom", "[ui]") {

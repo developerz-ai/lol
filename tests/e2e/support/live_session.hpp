@@ -29,7 +29,7 @@ private:
 };
 
 // The app's composition root in this process, as the REPL opens it: for what only its callers see
-// (Esc, /undo, a wake between runs). Fails the test when it does not open.
+// (Esc, a wake between runs). Fails the test when it does not open.
 [[nodiscard]] std::unique_ptr<app::Session>
 open_session(const std::filesystem::path& cwd, agent::Observer* ui = nullptr, cli::Run run = {});
 

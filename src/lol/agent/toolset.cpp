@@ -71,7 +71,7 @@ boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& call
 }
 
 bool is_edit_tool(std::string_view name) {
-    return name == "edit" || name == "write" || name == "undo";
+    return name == "edit" || name == "write";
 }
 
 } // namespace lol::agent

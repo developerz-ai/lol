@@ -1,6 +1,7 @@
 #include "lol/app/session.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/agent/user_work.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/reaper.hpp"
@@ -845,14 +846,14 @@ std::expected<void, Error> Session::open_tools() {
         .bash = {.external_heavy = !tools::find_program("heavy").empty()},
         .secret_env = secret_env_names(providers_, config_.search),
         .heavy = heavy_.get(),
-        .skills = nullptr, // these three need the project and the session: open_agent()
-        .snapshots = nullptr,
+        .skills = nullptr, // these two need the project and the session: open_agent()
         .summarizer = nullptr,
         .http = web_http_.get(),
         .search = search_.get(),
         .gh = gh_.get(),
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
-        .on_exit = [this](std::uint64_t token) { on_exit(token); }});
+        .on_exit = [this](std::uint64_t token) { on_exit(token); },
+        .user_work = [this] { return user_work(); }});
 
     const bool forge = repo_probe_.forge.get();
     log::info("forge tools {}", forge ? "on" : "off");
@@ -971,12 +972,6 @@ std::expected<void, Error> Session::open_record() {
             return std::unexpected(setup_error(created.error().message, created.error().fix));
         }
         session_id_ = created->id;
-        for (const auto gone : created->pruned) {
-            const auto removed = store::remove_snapshots(paths_.snapshots() / std::to_string(gone));
-            if (!removed) { // the daily maintenance tries again
-                log::warn("snapshots of session {}: {}", gone, removed.error().message);
-            }
-        }
     }
     auto held = store::SessionLock::acquire(locks_dir, session_id_);
     if (!held) {
@@ -1046,12 +1041,9 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         return std::unexpected(setup_error("prompts/web.md is not embedded"));
     }
     skills_ = std::make_unique<SkillIndex>(project_->skills, library_);
-    snapshots_ = std::make_unique<tools::FileSnapshots>(
-        paths_.snapshots() / std::to_string(session_id_), locks_);
     page_reader_ = std::make_unique<PageReader>(
         *hub_, [this] { return staff_board_->current().explore; }, std::string{*reader_md});
     tool_services_->skills = skills_.get();
-    tool_services_->snapshots = snapshots_.get();
     tool_services_->summarizer = page_reader_.get();
     for (const auto& file : project_->instructions.always()) {
         std::ranges::move(gate_commands(file.body),
@@ -1415,19 +1407,6 @@ bool Session::open_elsewhere(std::int64_t id) const {
     return store::SessionLock::held(paths_.locks(), id);
 }
 
-std::expected<tools::Restored, std::string> Session::undo(int steps) {
-    auto restored = snapshots_->restore(steps, {});
-    if (restored && !restored->files.empty()) {
-        std::string note = "The user undid your last edit. Restored, so read them again before "
-                           "you edit them:";
-        for (const auto& path : restored->files) {
-            note += "\n- " + path.string();
-        }
-        add_context(std::move(note));
-    }
-    return restored;
-}
-
 std::expected<std::string, std::string> Session::set_autocompact(std::string_view arg) {
     const auto policy = agent::CompactPolicy::parse(arg);
     if (!policy) {
@@ -1660,10 +1639,18 @@ std::expected<void, std::string> Session::compact_now() {
     return done;
 }
 
+std::shared_ptr<const guards::UserWork> Session::user_work() const {
+    const std::scoped_lock lock(agent_mutex_);
+    return user_work_;
+}
+
 asio::awaitable<Session::Baseline> Session::baseline(agent::Shell& shell, fs::path cwd) {
+    auto user_work = co_await agent::record_user_work(shell, cwd);
     auto commit = co_await agent::EvidenceCollector::start_commit(shell, cwd);
     auto loosened = co_await loosened_since(shell, std::move(cwd), commit);
-    co_return Baseline{.commit = std::move(commit), .loosened = std::move(loosened)};
+    co_return Baseline{.commit = std::move(commit),
+                       .loosened = std::move(loosened),
+                       .user_work = std::move(user_work)};
 }
 
 std::optional<Outcome> Session::refuse_run() {
@@ -1802,7 +1789,8 @@ Outcome Session::run(Work work) {
                                   .done_when = std::move(pins.done_when),
                                   .gaps = gaps,
                                   .model = own_model,
-                                  .judged = judged});
+                                  .judged = judged,
+                                  .user_work = work.run.user_work});
     };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (judged) {
@@ -1886,8 +1874,26 @@ Outcome Session::run(Work work) {
     save_work(aside ? "" : "active");
 
     // A headless run asked while lol opened. Complete before the model can edit anything.
-    const auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
-                                                     : block_on(baseline(*shell_, cwd_));
+    auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
+                                               : block_on(baseline(*shell_, cwd_));
+    // A run that goes on keeps its own record, or its changes so far would pass for the user's;
+    // so does news about one.
+    if (work.wake && before_run) {
+        work.run.user_work = before_run->user_work;
+    }
+    if (const auto last = user_work(); work.wake && !work.run.user_work && last) {
+        work.run.user_work = *last;
+    }
+    if (!work.run.user_work) {
+        work.run.user_work = std::move(before.user_work);
+        mark(work.run.gaps);
+        save_work();
+    }
+    {
+        auto shared = std::make_shared<const guards::UserWork>(*work.run.user_work);
+        const std::scoped_lock lock(agent_mutex_);
+        user_work_ = std::move(shared);
+    }
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
                               agent::Agent& a,
@@ -1895,14 +1901,22 @@ Outcome Session::run(Work work) {
                               agent::Observer& o,
                               std::string prompt,
                               bool with_judge,
-                              std::string start) -> asio::awaitable<agent::RunResult> {
+                              std::string start,
+                              guards::UserWork mine) -> asio::awaitable<agent::RunResult> {
         if (!with_judge) {
             co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
         }
-        agent::EvidenceCollector evidence(*s.shell_, s.cwd_, std::move(start));
+        agent::EvidenceCollector evidence(*s.shell_, s.cwd_, std::move(start), std::move(mine));
         agent::Judging judging{*s.judge_, evidence, s.commands_, [&s] { return s.at_work(); }};
         co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
-    }(*this, agent, goal, observer, std::move(work.prompt), judged, before.commit));
+    }(*this,
+                                                     agent,
+                                                     goal,
+                                                     observer,
+                                                     std::move(work.prompt),
+                                                     judged,
+                                                     before.commit,
+                                                     *work.run.user_work));
 
     bool closing = false;
     {
@@ -1954,7 +1968,8 @@ Outcome Session::run(Work work) {
                         .model = own_model,
                         .judged = judged,
                         // A cap is the user's: a resume must not spend past it by itself.
-                        .paused = out.paused || out.exit == Exit::budget};
+                        .paused = out.paused || out.exit == Exit::budget,
+                        .user_work = work.run.user_work};
         if (!work.wake) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {

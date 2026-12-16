@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // What a finished tool call means to someone watching: its one line, whether the scrollback shows
 // it, and the facts the status line counts. Read from the call and its result text alone, so a
@@ -15,7 +16,13 @@ namespace lol::app {
 // The call in a few words: `make test`, `src/x.cpp`. One line, as given.
 [[nodiscard]] std::string call_summary(const provider::ToolCall& call);
 
-// `edit src/x.cpp +12 −3`, `bash make test (exit 2)`, `PR #12 merged`, with the full output.
+// The commands of a `bash` call that delete, restore over, or publish something, as written:
+// `git restore calc.py`, `rm -rf build`. It reads the command, not what a script in it does, and
+// rather names one too many.
+[[nodiscard]] std::vector<std::string> final_commands(const provider::ToolCall& call);
+
+// `edit src/x.cpp +12 −3`, `bash make test (exit 2)`, `PR #12 merged`, with the full output. Of a
+// longer command that worked, only its final_commands().
 [[nodiscard]] ui::ToolLine tool_line_of(const provider::ToolCall& call,
                                         const provider::ToolResult& result);
 

@@ -201,25 +201,6 @@ TEST_CASE("e2e: /<skill> runs it, the repo's own before a built-in", "[e2e]") {
     CHECK(r.requests_with("is not a prompt") == 0);
 }
 
-TEST_CASE("e2e: undo takes back the last editing step, a created file included", "[e2e]") {
-    const auto r = rig({
-        {Call{"a", "read", R"({"path":"calc.sh"})"}},
-        {Call{"b", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 - $2","new":"$1 + $2"}]})j"}},
-        {Call{"c", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 + $2","new":"$1 * $2"}]})j"},
-         Call{"d", "write", R"({"path":"new.sh","content":"echo new\n"})"}},
-        {Call{"u", "undo", "{}"}},
-        {report("done")},
-    });
-    const auto result = r.run({"-p", "change it"});
-    INFO(show(result));
-    const auto undone = r.result_of("u");
-    INFO(undone.text);
-    CHECK_FALSE(undone.is_error);
-    CHECK(undone.text.contains("restored 2 files"));
-    CHECK(r.repo.read("calc.sh").value_or("").contains("$1 + $2")); // the step before stays
-    CHECK_FALSE(std::filesystem::exists(r.repo.root() / "new.sh"));
-}
-
 TEST_CASE("e2e: cd in bash persists, and the file tools follow it", "[e2e]") {
     const auto r = rig({
         {Call{"a", "bash", R"({"command":"mkdir -p sub && cd sub"})"}},

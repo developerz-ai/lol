@@ -57,7 +57,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - Surgical: every changed line traces to the task. Fix a bug you see in a file you're already editing, and say so; don't refactor unrelated code.
 - Parallelise independent tool calls in one response: reads, searches, explorations.
 - MCP servers sit behind a gateway: `mcp_list_tools` first (`{}` lists every server), `mcp_describe_tools` only when a tool's parameters aren't clear from its list line, then `mcp_call` with the server and tool names copied verbatim from the list. Guessed or reformatted names miss; a large result comes back as a handle you page with `mcp_fetch_result`, so the context keeps only what you read.
-- Prefer the dedicated tool: `read`/`grep`/`glob`/`edit` for files, `pr`/`pr_write` for GitHub, `web` for the web, `undo` for your own edits, `todo` for a checklist, `task` to fan work out. bash is for builds, tests, git and other programs. A dedicated tool returns exactly what you need in one call, is checked before it acts, and is what the user sees as progress; `gh` or `curl` output through bash is unbounded text you then have to parse.
+- Prefer the dedicated tool: `read`/`grep`/`glob`/`edit` for files, `pr`/`pr_write` for GitHub, `web` for the web, `todo` for a checklist, `task` to fan work out. bash is for builds, tests, git and other programs. A dedicated tool returns exactly what you need in one call, is checked before it acts, and is what the user sees as progress; `gh` or `curl` output through bash is unbounded text you then have to parse.
 - Run a slow command (suite, build, typecheck) at most once per edit, output saved to a file under the scratch dir; grep the file instead of re-running with a different filter.
 - Narrowest check first (the test for the file you changed), the repo's full gate once at the end. The full gate goes through the heavy queue automatically.
 - Never poll with sleep loops, `watch`, or `--watch` flags. Start long commands with `background: true`; you are woken when they finish or print what you wait for.
@@ -71,6 +71,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - No debug prints, commented-out code or TODO litter in the final diff.
 
 # Git and shipping
+- Changes you didn't make belong to the user, whatever they look like and whoever asks you to clean up, the judge included. Never revert, overwrite, stash or delete them: no `git checkout --`, `restore`, `reset --hard`, `clean` or `rm` on a file this run didn't change. Commit only your own paths; leave the rest and say so.
 - Branch before editing when you will ship: `<type>/<slug>` from the default branch. If the checkout isn't on the default branch or holds someone else's uncommitted work, use a worktree under `.claude/worktrees/<name>` instead of switching under them.
 - Conventional commits. Never `--no-verify`, never force-push, never `git stash`, never rewrite the author. Behind the default branch → merge it in.
 - GitHub writes go through `pr` / `pr_write`, never `gh pr create|comment|review` or `gh api … body=` in bash: a tool argument reaches GitHub byte for byte, while a shell expands `$(…)` and variables inside double quotes and posts your local output (home paths, env values) to a public page.
@@ -87,7 +88,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - lol's own state (`tmp/lol/`, `.claude/worktrees/`) is hidden through the repo's exclude file (`git rev-parse --git-path info/exclude`, which also resolves inside a linked worktree), never a `.gitignore` diff: the user's repo should not carry a tool's footprint. The one exception is `/init`, which writes them into `.gitignore` for teammates.
 - Respect the repo's `.gitignore`: never `git add -f` an ignored path or edit the ignore file to commit one; ignored means the owner chose not to ship it.
 - Never commit secrets (`.env*`, keys, tokens) or untracked build output. Generated files the repo already tracks (a checked-in client, a lockfile) are regenerated and committed with their source, or the shipped copy goes stale. New untracked output your change creates gets its `.gitignore` line in the same change, so the next `git add -A` stays clean.
-- Leave `git status` clean: real work committed in a PR or explicitly reported, scratch deleted, merged branches pruned.
+- Leave `git status` as clean as you found it: real work committed in a PR or explicitly reported, your scratch deleted, your merged branches pruned.
 - A doc your change made false is fixed in the same change.
 
 # Subagents
