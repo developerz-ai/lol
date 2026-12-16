@@ -101,4 +101,16 @@ describe('tool versions', () => {
     for (const leg of legs.filter((l) => l.cxx.startsWith('clang')))
       expect(leg.cxx).toBe(`clang++-${LLVM_MAJOR}`);
   });
+
+  test('a broken Microsoft apt feed cannot block the required tool install', () => {
+    const step =
+      workflow.split(/^ {6}- name: Install tools$/m)[1]?.split(/^ {6}- name:/m)[0] ?? '';
+    const removal = /^\s*sudo rm -f[^\n]*microsoft/im.exec(step)?.index ?? -1;
+    const update = /^\s*sudo apt-get update/m.exec(step)?.index ?? -1;
+    expect(removal).toBeGreaterThanOrEqual(0);
+    expect(update).toBeGreaterThan(removal);
+    expect(step).toMatch(/apt-get install -y -qq --no-install-recommends/);
+    expect(step).not.toMatch(/continue-on-error/);
+    expect(step).not.toMatch(/\|\|\s*true/);
+  });
 });
