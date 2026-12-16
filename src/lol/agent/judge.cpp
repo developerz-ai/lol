@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cstddef>
 #include <format>
+#include <ranges>
 #include <set>
 
 namespace lol::agent {
@@ -35,6 +36,53 @@ std::string one_line(std::string_view command) {
         }
     }
     return out;
+}
+
+constexpr std::size_t kCommandMax = 1000;
+constexpr std::size_t kArgsMax = 300;
+
+// A cut goes where a word ends, when one does nearby: half a key is one no redaction knows.
+constexpr std::size_t kWordMax = 200;
+
+std::string_view head_of(std::string_view text, std::size_t max) {
+    const auto head = utf8_prefix(text, max);
+    const auto gap = head.find_last_of(" \t\n");
+    return gap != std::string_view::npos && head.size() - gap <= kWordMax ? head.substr(0, gap)
+                                                                          : head;
+}
+
+std::string_view tail_of(std::string_view text, std::size_t max) {
+    auto tail = text.substr(text.size() - max);
+    if (const auto gap = tail.find_first_of(" \t\n"); gap < kWordMax) {
+        return tail.substr(gap + 1);
+    }
+    while (!tail.empty() && (static_cast<unsigned char>(tail.front()) & 0xC0U) == 0x80U) {
+        tail.remove_prefix(1);
+    }
+    return tail;
+}
+
+std::string middle_cut(std::string text, std::size_t max) {
+    if (text.size() <= max) {
+        return text;
+    }
+    return std::format("{} … {}", head_of(text, max - max / 3), tail_of(text, max / 3));
+}
+
+// Which outputs fit kEvidenceOutput: of failed calls first, then of the others, newest first.
+std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls) {
+    std::vector<bool> shown(calls.size(), false);
+    std::size_t left = kEvidenceOutput;
+    for (const bool failed : {true, false}) {
+        for (std::size_t i = calls.size(); i-- > 0;) {
+            const auto size = calls[i].output.size();
+            if ((calls[i].exit_code != 0) == failed && size > 0 && size <= left) {
+                left -= size;
+                shown[i] = true;
+            }
+        }
+    }
+    return shown;
 }
 
 // A plan's status.yml is a few hundred bytes; more is shown cut, never loaded whole.
@@ -212,9 +260,35 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
 
 // ---- command log -----------------------------------------------------------------------------
 
+std::string excerpt(std::string_view tool, std::string_view result) {
+    if (result.size() <= kExcerptMax) {
+        return std::string(result);
+    }
+    if (tool != "bash" && tool != "task") {
+        return std::format("{}\n[… {} bytes in all]", head_of(result, kExcerptMax), result.size());
+    }
+    return std::format(
+        "[{} bytes in all, the end of them: …]\n{}", result.size(), tail_of(result, kExcerptMax));
+}
+
 void CommandLog::record(CommandRecord record) {
     std::scoped_lock lock(mu_);
     records_.push_back(std::move(record));
+    if (records_.size() > kEvidenceCommands) { // never shown again
+        auto& old = records_[records_.size() - kEvidenceCommands - 1];
+        old.output.clear();
+        old.output.shrink_to_fit();
+    }
+}
+
+void CommandLog::begin_request() {
+    std::scoped_lock lock(mu_);
+    earlier_ = records_.size();
+}
+
+std::size_t CommandLog::earlier() const {
+    std::scoped_lock lock(mu_);
+    return earlier_;
 }
 
 void CommandLog::note_change() {
@@ -267,17 +341,47 @@ std::string Evidence::render() const {
         out += line;
         out += rest.empty() ? "" : "\n";
     }
-    out += "\n\nCommands run this session (cmd → exit code, last 40):\n";
+    if (!conversation.empty()) {
+        out += "\n\nSaid before this request (quoted, the newest last):\n" + conversation;
+    }
+    out += std::format("\n\nCommands run this session, and every other tool call (the last {}; "
+                       "their output below them, cut):\n",
+                       kEvidenceCommands);
     if (commands.empty()) {
         out += "(none: no command was run in this session)\n";
     }
-    for (const auto& c : commands) {
+    if (left_out > 0) {
+        out += std::format("({} older calls are not listed)\n", left_out);
+    }
+    const auto shown = outputs_shown(commands);
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const auto& c = commands[i];
+        if (earlier > 0 && i == 0) {
+            out += "From earlier requests:\n";
+        }
+        if (earlier > 0 && i == earlier) {
+            out += "From this request:\n";
+        }
         // One line per record: a multi-line command (a heredoc) cannot fake a row of its own.
-        out += std::format("- [{}] {} → exit {}{}\n",
+        const bool bash = c.tool == "bash";
+        out += std::format("- [{}] {}{}{} → {}{}\n",
                            c.agent,
-                           one_line(c.command),
-                           c.exit_code,
+                           bash ? "" : c.tool,
+                           bash ? "" : " ",
+                           middle_cut(one_line(c.command), bash ? kCommandMax : kArgsMax),
+                           bash               ? std::format("exit {}", c.exit_code)
+                           : c.exit_code == 0 ? "ok"
+                                              : "failed",
                            c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+        if (!shown[i]) {
+            out += c.output.empty() ? "" : "  | [output not shown: no room]\n";
+            continue;
+        }
+        for (std::string_view rest = c.output; !rest.empty();) {
+            const auto line = rest.substr(0, rest.find('\n'));
+            rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+            out += std::format("  | {}\n", line);
+        }
     }
     out += "\nDiff vs the run's start commit:\n";
     out += diff_stat.empty() ? "(no changes)\n" : diff_stat + "\n";
@@ -290,7 +394,7 @@ std::string Evidence::render() const {
         out += "\nstatus.yml:\n" + status_yml + "\n";
     }
     if (!running.empty()) {
-        out += "\nStill running in the background:\n";
+        out += "\nIn the background:\n";
         for (const auto& what : running) {
             out += std::format("- {}\n", one_line(what));
         }
@@ -308,8 +412,8 @@ std::uint64_t Evidence::fingerprint() const {
     // new evidence.
     std::set<std::string> outcomes;
     for (const auto& c : commands) {
-        outcomes.insert(
-            std::format("{}\x1f{}\x1f{}\x1f{}", c.agent, c.command, c.exit_code, c.epoch));
+        outcomes.insert(std::format(
+            "{}\x1f{}\x1f{}\x1f{}\x1f{}", c.agent, c.tool, c.command, c.exit_code, c.epoch));
     }
     for (const auto& o : outcomes) {
         h = fnv1a(o, h);
@@ -365,6 +469,8 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     Evidence ev;
     ev.final_text = std::move(final_text);
     ev.commands = log.last(kEvidenceCommands);
+    ev.left_out = log.size() - ev.commands.size();
+    ev.earlier = log.earlier() - std::min(log.earlier(), ev.left_out);
 
     auto describe = [](const std::expected<ShellResult, std::string>& r) -> std::string {
         if (!r) {
@@ -483,6 +589,9 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
                 "against them; name each missing one as a gap)";
     }
     auto ev = evidence.render();
+    if (redact_) {
+        ev = redact_(ev);
+    }
     std::array vars{
         prompt::Var{"goal", goal}, prompt::Var{"done_when", items}, prompt::Var{"evidence", ev}};
     auto text = prompt::render(prompt_, vars);
@@ -493,7 +602,7 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     provider::Request req;
     req.model = model_;
     req.messages = messages;
-    req.max_tokens = 4096;
+    req.max_tokens = 8192; // a reasoning model thinks in them first
     provider::NullSink sink;
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
@@ -517,6 +626,47 @@ std::string gaps_turn(const std::vector<std::string>& gaps) {
         out += std::format("- {}\n", g);
     }
     out += "Continue.";
+    return out;
+}
+
+std::string not_proven(const std::vector<std::string>& gaps) {
+    std::string out =
+        "Not proven: the judge asked twice for the same and nothing new came of it, so "
+        "the run ends here. Open:\n";
+    for (const auto& g : gaps) {
+        out += std::format("- {}\n", g);
+    }
+    out.pop_back();
+    return out;
+}
+
+std::string said_before(std::span<const provider::Message> history) {
+    constexpr std::size_t kAll = 6000;
+    constexpr std::size_t kEach = 1500;
+    std::vector<std::string> newest;
+    std::size_t size = 0;
+    for (const auto& message : history | std::views::reverse) {
+        const auto all = provider::text_of(message);
+        const auto text = trim(all);
+        const bool user = message.role == provider::Role::user;
+        if (text.empty() || (!user && message.role != provider::Role::assistant)) {
+            continue;
+        }
+        std::string said = user ? "> user: " : "> agent: ";
+        for (const char c : middle_cut(std::string(text), kEach)) {
+            said += c == '\n' ? std::string("\n>   ") : std::string(1, c);
+        }
+        size += said.size();
+        if (size > kAll) {
+            newest.emplace_back("> [… older messages are not shown]");
+            break;
+        }
+        newest.push_back(std::move(said));
+    }
+    std::string out;
+    for (const auto& said : newest | std::views::reverse) {
+        out += (out.empty() ? "" : "\n") + said;
+    }
     return out;
 }
 

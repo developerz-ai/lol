@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,15 +29,23 @@ struct Verdict {
 // The judge's JSON, tolerant of prose or a code fence around it.
 [[nodiscard]] std::expected<Verdict, std::string> parse_verdict(std::string_view text);
 
+// One tool call of the run and what came back: a fact the judge can hold a claim against.
 struct CommandRecord {
     std::string agent;
-    std::string command;
-    int exit_code = 0;
+    std::string command;     // of bash; of any other tool its arguments
+    int exit_code = 0;       // of bash; of any other tool 1 = it failed
     std::uint64_t epoch = 0; // the change epoch when it started; an edit after it → stale
+    std::string tool = "bash";
+    std::string output{}; // bounded (excerpt())
 };
 
-// Every `bash` call of the run, from every agent, with the exit code its result reported, and every
-// `task` call (0 = it was not refused).
+inline constexpr std::size_t kExcerptMax = 1200;
+
+// What the judge is shown of a result: the end of what a command or an agent printed, where the
+// verdict is, and the start of anything else.
+[[nodiscard]] std::string excerpt(std::string_view tool, std::string_view result);
+
+// Every tool call of the session, from every agent.
 class CommandLog {
 public:
     void record(CommandRecord record);
@@ -44,10 +54,15 @@ public:
     [[nodiscard]] std::uint64_t epoch() const;
     [[nodiscard]] std::vector<CommandRecord> last(std::size_t n) const;
     [[nodiscard]] std::size_t size() const;
+    // What was recorded so far belongs to earlier requests of the session.
+    void begin_request();
+    // How many of the records are from before the current request.
+    [[nodiscard]] std::size_t earlier() const;
 
 private:
     mutable std::mutex mu_;
     std::vector<CommandRecord> records_;
+    std::size_t earlier_ = 0;
     std::uint64_t epoch_ = 0;
 };
 
@@ -55,17 +70,21 @@ private:
 // (a background task id, an error before the command ran).
 [[nodiscard]] std::optional<int> bash_exit_code(std::string_view result);
 
-inline constexpr std::size_t kEvidenceCommands = 40;
+inline constexpr std::size_t kEvidenceCommands = 80;
+inline constexpr std::size_t kEvidenceOutput = std::size_t{24} * 1024; // of all of them together
 
 struct Evidence {
     std::string final_text;
-    std::vector<CommandRecord> commands; // last 40
+    std::vector<CommandRecord> commands; // the last 80 calls
+    std::size_t earlier = 0;             // how many of them are from earlier requests
+    std::size_t left_out = 0;            // older calls that are not shown
+    std::string conversation;            // what was said before this request, bounded
     std::string diff_stat;               // what changed since the request started, or since the
                                          // start commit when nobody knows what was there before
     std::string user_work;               // what was uncommitted before it, and what became of it
     std::string pr_states;               // `gh pr list --author @me …`, or why it is missing
     std::string status_yml;              // of a plan named in the goal
-    std::vector<std::string> running;    // background commands and agents still at work
+    std::vector<std::string> running;    // background commands and agents, at work or ended
     std::uint64_t epoch = 0;             // the log's change epoch at collection
     std::uint64_t diff_hash = 0;         // of the full diff: a new attempt the stat cannot show
 
@@ -110,8 +129,15 @@ private:
 class Judge {
 public:
     // `prompt` = prompts/judge.md; `model` = the judge role's model.
-    Judge(Model& provider, std::string model, std::string prompt)
-        : provider_(provider), model_(std::move(model)), prompt_(std::move(prompt)) {}
+    // `redact`: what every piece of evidence goes through, since tool output may hold a key and
+    // the judge may be another provider than the one that saw it.
+    using Redact = std::function<std::string(std::string_view)>;
+
+    Judge(Model& provider, std::string model, std::string prompt, Redact redact = {})
+        : provider_(provider)
+        , model_(std::move(model))
+        , prompt_(std::move(prompt))
+        , redact_(std::move(redact)) {}
 
     [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, Failure>> judge(
         std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence);
@@ -120,10 +146,19 @@ private:
     Model& provider_;
     std::string model_;
     std::string prompt_;
+    Redact redact_;
 };
 
 // `Not done yet. Gaps:\n- …\nContinue.` (contracts § 4)
 [[nodiscard]] std::string gaps_turn(const std::vector<std::string>& gaps);
+
+// What a run ends with when a verdict's gaps brought no new fact: asking again would cost a round
+// and bring the same.
+[[nodiscard]] std::string not_proven(const std::vector<std::string>& gaps);
+
+// What the user and the agent said so far, the newest of it, without tool calls: a question about
+// the conversation can only be judged by it.
+[[nodiscard]] std::string said_before(std::span<const provider::Message> history);
 
 // The escalation ladder: each judge round without progress climbs one rung; progress resets
 // it; no progress after rung 4 stops the thread with what was tried.

@@ -60,7 +60,7 @@ struct Services {
     std::filesystem::path cwd;
     std::filesystem::path scratch_dir; // tmp/lol under the repo: spilled tool output
     std::shared_ptr<Mailbox> inbox;    // null = no mail
-    CommandLog* commands = nullptr;    // the run's bash ledger, for the judge
+    CommandLog* commands = nullptr;    // every tool call, for the judge
     Compactor* compactor = nullptr;    // null = elision only
     Ownership* ownership = nullptr;    // null = no hive running
     std::function<Pins()> pins{};      // goal + gaps, re-injected after a compaction
@@ -158,6 +158,9 @@ private:
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>
     run_calls(const std::vector<const provider::ToolCall*>& calls);
+    // For the judge: every call is a fact, whatever the tool.
+    void
+    record_call(const provider::ToolCall& call, const CallOutcome& outcome, std::uint64_t started);
     boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call);
     std::optional<provider::ToolResult> guard(const provider::ToolCall& call);
     void after_call(const provider::ToolCall& call,

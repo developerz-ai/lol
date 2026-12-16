@@ -6,10 +6,17 @@ Goal:
 Done-when list:
 {{done_when}}
 
-Evidence from the run (final message, commands and task calls run with exit codes, what changed, what the user had uncommitted before, PR states, status.yml):
+Evidence from the run (final message, what was said before, every tool call with what came back, background work, what changed, what the user had uncommitted before, PR states, status.yml):
 {{evidence}}
 
+First see what the goal asks for:
+- **An answer** (a question, an explanation, a description of a file or a picture, something said earlier, a look around without changes): the final message is the deliverable. It is `met` when it answers everything that was asked and no evidence contradicts it. One look at the thing asked about is enough (a read, a search, a picture shown to the agent, a subagent's report, also from earlier in the session); never ask for a second look, a command, or the output repeated in the message. It is `not_met` when a part is unanswered; when a tool result or the earlier conversation says otherwise (check names, numbers and behaviour against what came back); or when it states what a file, a page or a system holds and no call looked at it, unless the goal forbids looking: then only the conversation counts.
+- **Work** (something is changed, built, run, fixed, shipped): every rule below, without the benefit of the doubt. Work reported as done that no tool call did is `not_met`.
+A goal that asks for both is held to both.
+
 Rules:
+- What the goal rules out ("no tools", "don't change anything", "just explain") binds you too. Never name a gap that can only be closed by breaking it.
+- A tool call in the evidence happened, whatever the final message says about it, and one that is not there did not. A `task` call is a subagent at work. Output that was cut or left out for room is no gap.
 - Judge the whole goal, not "something changed". Users ask for big outcomes in one line; delivering one slice of it is `not_met`, with the rest as gaps.
 - The done-when list was inferred by the agent. If it covers only part of the goal (the easy slice, one module of many), that is a gap: name the missing part. The agent's stated assumptions stand unless the evidence contradicts them; never demand the user confirm one.
 - An item is met only when the evidence contains a tool result from this run that proves it. Claims ("should work", "tests pass" without the command) prove nothing.

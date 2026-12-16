@@ -371,6 +371,29 @@ std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call)
     return std::nullopt;
 }
 
+void Agent::record_call(const provider::ToolCall& call,
+                        const CallOutcome& outcome,
+                        std::uint64_t started) {
+    const bool bash = call.name == "bash";
+    auto output = excerpt(call.name, outcome.result.content);
+    if (outcome.image) {
+        output += limits_.images == false ? "\n[the model cannot see pictures: not shown to it]"
+                                          : "\n[the picture itself was shown to the model]";
+    }
+    const auto code = bash ? bash_exit_code(outcome.result.content) : std::nullopt;
+    services_.commands->record(CommandRecord{
+        .agent = spec_.name,
+        .command = bash ? string_arg(call, "command") : boost::json::serialize(call.args),
+        .exit_code = code.value_or(outcome.result.is_error ? 1 : 0),
+        // Only what was looked up in the tree can be out of date.
+        .epoch = is_edit_tool(call.name) || call.name == "task" || call.name == "web"
+                     ? std::numeric_limits<std::uint64_t>::max()
+                     : started,
+        // A command that went to the background has no exit code yet.
+        .tool = bash && !code ? "bash (no exit code)" : call.name,
+        .output = std::move(output)});
+}
+
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
     services_.observer.on_tool(spec_.name, call);
     CallOutcome outcome;
@@ -382,18 +405,8 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
         const auto started_epoch = services_.commands != nullptr ? services_.commands->epoch() : 0;
         outcome = co_await services_.tools.call(call, CallContext{spec_.name, services_.cwd});
         outcome.result.call_id = call.id;
-        if (call.name == "bash" && services_.commands != nullptr) {
-            if (auto code = bash_exit_code(outcome.result.content)) {
-                services_.commands->record(
-                    CommandRecord{spec_.name, string_arg(call, "command"), *code, started_epoch});
-            }
-        } else if (call.name == "task" && services_.commands != nullptr) {
-            // What it reports is not a check of the tree, so no later edit makes it stale.
-            services_.commands->record(CommandRecord{
-                .agent = spec_.name,
-                .command = std::format("task: {}", first_line(string_arg(call, "prompt"))),
-                .exit_code = outcome.result.is_error ? 1 : 0,
-                .epoch = std::numeric_limits<std::uint64_t>::max()});
+        if (services_.commands != nullptr) {
+            record_call(call, outcome, started_epoch);
         }
         // A successful state-changing call starts a new situation at once: identical reads or
         // test runs after it, even later in the same reply, are not a loop.

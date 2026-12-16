@@ -141,6 +141,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     Ladder ladder;
     std::optional<std::uint64_t> last_fingerprint;
     int shape_nudges = 0;
+    const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
     for (;;) {
         auto end = co_await agent.run(std::move(prompt));
         if (end.status == TurnEnd::Status::cancelled) {
@@ -192,6 +193,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (judging->running) {
             collected->running = judging->running();
         }
+        collected->conversation = conversation;
         const auto& evidence = *collected;
         std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
         for (int attempt = 0; attempt < 2 && !verdict && !agent.cancelled(); ++attempt) {
@@ -222,9 +224,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             co_return result;
         }
         const auto fp = evidence.fingerprint();
-        const bool progress = verdict->progress && (!last_fingerprint || *last_fingerprint != fp);
-        last_fingerprint = fp;
         goal.set_gaps(verdict->gaps);
+        if (last_fingerprint == fp) {
+            result.status = RunResult::Status::deferred;
+            result.report = end.text + "\n\n" + not_proven(verdict->gaps);
+            co_return result;
+        }
+        last_fingerprint = fp;
+        const bool progress = verdict->progress;
         auto climb = ladder.next(*verdict, progress, end.text);
         if (climb.exhausted) {
             result.status = RunResult::Status::deferred;

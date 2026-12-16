@@ -1156,7 +1156,10 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff)
             return std::unexpected(p->error());
         }
     }
-    auto judge = std::make_unique<agent::Judge>(*hub_, staff.judge, std::move(*judge_md));
+    auto judge = std::make_unique<agent::Judge>(
+        *hub_, staff.judge, std::move(*judge_md), [this](std::string_view text) {
+            return scrubber_->scrub(text);
+        });
     auto compactor =
         std::make_unique<agent::Compactor>(*hub_, staff.compact, std::move(*compact_md));
     return Crew{
@@ -1891,6 +1894,9 @@ Outcome Session::run(Work work) {
         return std::move(*refused);
     }
     resumed_ = false;
+    if (!work.wake && !work.run.user_work) {
+        commands_.begin_request(); // a run that goes on counts what it did so far as its own
+    }
     mark(work.run.gaps);
     // News about a run that stopped does not end that run: its status stays what it was.
     const bool aside = work.wake && before_run;
@@ -1930,7 +1936,8 @@ Outcome Session::run(Work work) {
             co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
         }
         agent::EvidenceCollector evidence(*s.shell_, s.cwd_, std::move(start), std::move(mine));
-        agent::Judging judging{*s.judge_, evidence, s.commands_, [&s] { return s.at_work(); }};
+        agent::Judging judging{
+            *s.judge_, evidence, s.commands_, [&s] { return s.background_work(); }};
         co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
     }(*this,
                                                      agent,
@@ -2021,11 +2028,25 @@ Outcome Session::run(Work work) {
 std::vector<std::string> Session::at_work() const {
     std::vector<std::string> out;
     for (const auto& name : agents()) {
-        out.push_back("agent " + name);
+        out.push_back(std::format("agent {} still works", name));
     }
     for (const auto& task : tasks_.list()) {
         if (task.running) {
-            out.push_back(std::format("command {} {}", task.id, task.description));
+            out.push_back(std::format("command {} {} still runs", task.id, task.description));
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> Session::background_work() const {
+    auto out = at_work();
+    for (const auto& task : tasks_.list()) {
+        if (!task.running) {
+            out.push_back(std::format("command {} {} ended, exit {}: {}",
+                                      task.id,
+                                      task.description,
+                                      task.exit_code,
+                                      task.tail));
         }
     }
     return out;
