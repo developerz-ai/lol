@@ -247,13 +247,18 @@ public:
 
     [[nodiscard]] bool busy() const override { return busy_; }
 
-    // No run: no status line. A picker owns the frame rows while it is open, so they are cleared
-    // under the lock that opening one takes.
-    void clear_idle_frame() {
+    // Shows `line` while a run works, nothing otherwise. A picker owns the frame rows while it is
+    // open: drawn under the lock that opening one takes, so a tick that is late never covers it.
+    void set_status(std::string line) {
         const std::scoped_lock lock(mutex_);
-        if (!picking_) {
-            screen_.set_frame({});
+        if (picking_) {
+            return;
         }
+        std::vector<std::string> frame;
+        if (busy_ && !line.empty()) {
+            frame.push_back(std::move(line));
+        }
+        screen_.set_frame(std::move(frame));
     }
 
 private:
@@ -553,8 +558,8 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                         }
                     }
                 }
-                const auto v = handler.view();
-                if (v.busy) {
+                std::string status;
+                if (const auto v = handler.view(); v.busy) {
                     const auto totals = live.ledger().totals();
                     ui::RunView run_view{};
                     run_view.project = live.cwd().filename().string();
@@ -564,10 +569,9 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                         std::chrono::steady_clock::now() - v.started);
                     run_view.tokens = static_cast<std::uint64_t>(totals.tokens);
                     run_view.cost.usd = totals.cost_usd;
-                    screen.set_frame({ui::status_line(run_view, cols, style)});
-                } else {
-                    handler.clear_idle_frame();
+                    status = ui::status_line(run_view, cols, style);
                 }
+                handler.set_status(std::move(status));
                 if (auto painted = screen.tick(std::chrono::steady_clock::now()); !painted) {
                     log::warn("screen: {}", painted.error().message);
                 }

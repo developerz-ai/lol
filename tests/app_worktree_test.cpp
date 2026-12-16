@@ -338,15 +338,28 @@ TEST_CASE("app: a setup line keeps its quoted arguments", "[app]") {
     CHECK(ran->out == "1|build #2");
 }
 
-TEST_CASE("app: a setup line in a bash fence runs in bash", "[app]") {
+TEST_CASE("app: a setup line in a bash fence runs in bash, and so does the printed retry",
+          "[app]") {
     const TempDir dir;
     GitRunner git{dir.path()};
     const auto root = make_repo(git, dir.path(), false);
     write_file(root / "CLAUDE.md", "## Commands\n```bash\n./setup.sh <(echo fed)\n```\n");
-    write_file(root / "setup.sh", "#!/bin/sh\ncat \"$1\" > ran\n");
+    const auto deps = dir.path() / "deps-reachable";
+    write_file(root / "setup.sh",
+               std::format("#!/bin/sh\ntest -f '{}' || exit 1\ncat \"$1\" > ran\n", deps.string()));
     std::filesystem::permissions(root / "setup.sh", std::filesystem::perms::owner_all);
     git.git(root, {"add", "-A"});
     git.git(root, {"commit", "-q", "-m", "setup"});
+    const auto failed = ensure_worktree(root, "demo", git.runner());
+    REQUIRE(!failed.has_value());
+    write_file(deps, "");
+    // The printed retry, pasted into a POSIX shell, runs the same line in the same shell.
+    const std::vector<std::string> retry{"sh", "-c", failed.error().fix};
+    const auto retried = git.runner()(retry, dir.path());
+    REQUIRE(retried.has_value());
+    INFO(failed.error().fix << "\n" << retried->err);
+    CHECK(retried->exit == 0);
+
     const auto wt = ensure_worktree(root, "demo", git.runner());
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());

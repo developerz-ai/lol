@@ -94,3 +94,39 @@ TEST_CASE("e2e: a key in a directory's name is not in the prompt sent to a provi
         CHECK_FALSE(r.body.contains(key));
     }
 }
+
+TEST_CASE("e2e: a start leaves a merged worktree and its branch alone", "[e2e]") {
+    auto model = pwd_script();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = true});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    REQUIRE(world.run(repo->root(), {"-w", "done1", "-p", "where am I"})->exit.code == 0);
+    const auto wt = repo->root() / ".claude" / "worktrees" / "done1";
+    std::ofstream(wt / "NOTES") << "merged work\n";
+    // Merged into origin/main, its remote branch deleted: what a cleanup would look for.
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"-C", wt.string(), "add", "NOTES"},
+             {"-C", wt.string(), "commit", "-q", "-m", "work"},
+             {"-C", wt.string(), "push", "-q", "-u", "origin", "lol/done1"},
+             {"-C", wt.string(), "push", "-q", "origin", "lol/done1:main"},
+             {"push", "-q", "origin", "--delete", "lol/done1"},
+         }) {
+        const auto r = repo->git(args);
+        INFO(r.error_or(""));
+        REQUIRE(r.has_value());
+    }
+    // The second start has a HOME of its own: its daily maintenance has not run yet.
+    const LolWorld fresh{(*provider)->base_url()};
+    for (const auto* from : {&world, &fresh}) {
+        const auto ran = from->run(repo->root(), {"-p", "where am I"});
+        REQUIRE(ran.has_value());
+        INFO(show(*ran));
+        REQUIRE(ran->exit.code == 0);
+        CHECK(std::filesystem::exists(wt / "NOTES"));
+        const auto branches = repo->git({"branch", "--list", "lol/done1"});
+        REQUIRE(branches.has_value());
+        CHECK(branches->contains("lol/done1"));
+    }
+}
