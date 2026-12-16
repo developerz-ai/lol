@@ -467,6 +467,31 @@ TEST_CASE("evidence: the proof stays listed however much was read after it", "[a
     CHECK(shown.back().command == "f99");
 }
 
+TEST_CASE("evidence: after many commands, what this request read is listed and a new fact",
+          "[agent][judge]") {
+    const auto commands = [](CommandLog& log, int n) {
+        for (int i = 0; i < n; ++i) {
+            log.record({.agent = "main", .command = std::format("c{}", i)});
+        }
+    };
+    CommandLog log;
+    commands(log, 90);
+    const bool same_request = GENERATE(false, true);
+    if (!same_request) {
+        log.begin_request();
+    }
+    const auto before = log.facts();
+    log.record({.agent = "main", .command = "calc.py", .tool = "read", .output = "def clamp"});
+    CHECK(log.facts() != before);
+    const auto shown = log.shown(kEvidenceCommands);
+    REQUIRE(shown.size() == kEvidenceCommands);
+    CHECK(shown.back().command == "calc.py");
+    CHECK_FALSE(shown.back().earlier);
+    const auto now = log.facts();
+    log.record({.agent = "main", .command = "calc.py", .tool = "read", .output = "def clamp"});
+    CHECK(log.facts() == now); // the same once more is none
+}
+
 TEST_CASE("evidence: old failures do not hide what this request read", "[agent][judge]") {
     CommandLog log;
     for (int i = 0; i < 40; ++i) {

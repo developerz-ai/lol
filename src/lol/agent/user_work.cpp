@@ -39,23 +39,27 @@ std::vector<guards::UserFile> listed(std::string_view status) {
 void every_file(guards::UserWork& work, std::size_t limit) {
     std::error_code ec;
     const auto options = fs::directory_options::skip_permission_denied;
+    const auto too_many = [&work, limit] {
+        work.files.clear();
+        work.incomplete =
+            std::format("git lists nothing here, and there are more than {} files", limit);
+    };
     std::size_t seen = 0; // directories too: a tree of empty ones is walked no further
     for (fs::recursive_directory_iterator it(work.root, options, ec), end; !ec && it != end;
          it.increment(ec)) {
         std::error_code unknown;
         if (it->symlink_status(unknown).type() == fs::file_type::directory) {
             if (++seen > 10 * limit) {
-                break;
+                too_many();
+                return;
             }
             if (it->path() == work.root / "tmp" / "lol") {
                 it.disable_recursion_pending(); // lol's own scratch
             }
             continue;
         }
-        if (work.files.size() == limit || ++seen > 10 * limit) {
-            work.files.clear();
-            work.incomplete =
-                std::format("git lists nothing here, and there are more than {} files", limit);
+        if (work.files.size() == limit) {
+            too_many();
             return;
         }
         work.files.push_back({.path = it->path().lexically_relative(work.root).string(),

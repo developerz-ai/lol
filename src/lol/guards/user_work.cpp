@@ -109,8 +109,8 @@ bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
                                  static_cast<unsigned char>(text[end]) >= 0x80)) {
         ++end;
     }
-    if ((stem == "rm" || stem == "undo") && end != at + stem.size()) {
-        return false; // not "rmdir", not "undocumented"
+    if ((stem == "rm" || stem == "undo" || stem == "drop") && end != at + stem.size()) {
+        return false; // not "rmdir", "undocumented" or "dropdown"
     }
     const auto rest = text.substr(end);
     return rest.empty() || !(rest[0] == '_' || rest[0] == '(' ||
@@ -177,7 +177,7 @@ bool holds(std::string_view part, std::span<const std::string_view> words, bool 
 bool asks_to_remove(std::string_view words) {
     static constexpr std::array<std::string_view, 37> kStems{
         "delet",   "remov",   "rm",      "clean",      "clear", "reset",   "revert", "restor",
-        "discard", "undo",    "wipe",    "drop ",      "purge", "erase",   "trash",  "prune",
+        "discard", "undo",    "wipe",    "drop",       "purge", "erase",   "trash",  "prune",
         "get rid", "throw",   "nuke",    "start over", "lösch", "entfern", "räum",   "aufräum",
         "verwirf", "zurücks", "wegwerf", "rückgängig", "borra", "elimin",  "limpi",  "descart",
         "supprim", "efface",  "nettoi",  "annul",      "réinit"};
@@ -204,10 +204,29 @@ bool asks_to_remove(std::string_view words) {
                                                            "no",
                                                            "sans",
                                                            "sin"};
+    // "Don't move, rename or delete them" forbids all three.
+    static constexpr std::array<std::string_view, 8> kForbid{"don't",
+                                                             "dont",
+                                                             "don’t",
+                                                             "do not",
+                                                             "never",
+                                                             "please don't",
+                                                             "please do not",
+                                                             "please never"};
+    static constexpr std::array<std::string_view, 2> kOr{"or", "oder"};
     const auto text = lower(words);
+    bool forbidding = false; // the part before was, and its list goes on
     for (std::string_view rest = text; !rest.empty();) {
+        const auto from_here = rest;
         auto part = next_part(rest);
+        const bool goes_on = from_here.substr(part.size()).starts_with(", ");
         part.remove_prefix(std::min(part.size(), part.find_first_not_of(" \t")));
+        const bool forbidden =
+            holds(part, kForbid, true) || (forbidding && holds(part, kOr, false));
+        forbidding = (forbidden || forbidding) && goes_on;
+        if (forbidden) {
+            continue;
+        }
         if (holds(part, kAsking, true)) {
             continue;
         }

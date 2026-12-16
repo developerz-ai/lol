@@ -152,7 +152,8 @@ std::string to_json(const WorkState& state) {
                                 {"model", run->model},
                                 {"judged", run->judged},
                                 {"paused", run->paused},
-                                {"start_commit", run->start_commit}};
+                                {"start_commit", run->start_commit},
+                                {"stop_commit", run->stop_commit}};
         if (run->user_work) {
             o["run"].as_object()["user_work"] = json_of(*run->user_work);
         }
@@ -183,7 +184,8 @@ WorkState work_state_from(std::string_view text) {
                                    .judged = flag_at(run, "judged"),
                                    .paused = flag_at(run, "paused"),
                                    .user_work = user_work_at(run),
-                                   .start_commit = text_at(run, "start_commit")};
+                                   .start_commit = text_at(run, "start_commit"),
+                                   .stop_commit = text_at(run, "stop_commit")};
         }
     }
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {

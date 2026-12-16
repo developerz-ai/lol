@@ -1832,7 +1832,8 @@ Outcome Session::run(Work work) {
                                   .model = own_model,
                                   .judged = judged,
                                   .user_work = work.run.user_work,
-                                  .start_commit = work.run.start_commit});
+                                  .start_commit = work.run.start_commit,
+                                  .stop_commit = work.run.stop_commit});
     };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (judged) {
@@ -1934,10 +1935,12 @@ Outcome Session::run(Work work) {
     } else {
         work.run.user_work = std::move(before.user_work);
     }
-    // What it committed before it stopped is its work, too.
-    if (work.run.start_commit.empty()) {
+    // What it committed before it stopped is its work, too. Commits since then are not, and a
+    // rebase may have dropped the old start: then it counts from here.
+    if (work.run.start_commit.empty() || work.run.stop_commit != before.commit) {
         work.run.start_commit = before.commit;
     }
+    work.run.stop_commit.clear();
     share_user_work(*work.run.user_work,
                     work.wake && before_run ? before_run->goal : work.run.goal);
     at_work = true;
@@ -2034,8 +2037,11 @@ Outcome Session::run(Work work) {
             set_unfinished(std::move(open));
         }
     }
-    if (auto open = unfinished(); work.wake && open) {
-        open->user_work = work.run.user_work; // what this one changed is not the user's
+    if (auto open = unfinished(); open && !closing) {
+        if (work.wake) {
+            open->user_work = work.run.user_work; // what this one changed is not the user's
+        }
+        open->stop_commit = block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
         set_unfinished(std::move(open));
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
@@ -2057,8 +2063,15 @@ Outcome Session::run(Work work) {
 }
 
 std::vector<std::string> Session::at_work() const {
-    auto out = background_work();
-    std::erase_if(out, [](const std::string& line) { return !line.contains(" still "); });
+    std::vector<std::string> out;
+    for (const auto& name : agents()) {
+        out.push_back(std::format("agent {} still works", name));
+    }
+    for (const auto& task : tasks_.list()) {
+        if (task.running) {
+            out.push_back(std::format("command {} {} still runs", task.id, task.description));
+        }
+    }
     return out;
 }
 

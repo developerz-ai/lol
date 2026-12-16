@@ -55,10 +55,13 @@ public:
     void note_change();
     [[nodiscard]] std::uint64_t epoch() const;
     [[nodiscard]] std::vector<CommandRecord> last(std::size_t n) const;
-    // At most `n`, in order. What proves work (commands, edits, agents, PRs) goes before what only
-    // looked; of either the newest.
+    // At most `n`, in order. This request's go before earlier ones, and what proves work (commands,
+    // edits, agents, PRs) before what only looked, except for this request's newest looks: an
+    // answer rests on them. Of each kind the newest.
     [[nodiscard]] std::vector<CommandRecord> shown(std::size_t n) const;
     [[nodiscard]] std::size_t size() const;
+    // Hash of what this request's calls came to, shown or not.
+    [[nodiscard]] std::uint64_t facts() const;
     // What was recorded so far belongs to earlier requests of the session.
     void begin_request();
     // How many of the records are from before the current request.
@@ -80,18 +83,19 @@ inline constexpr std::size_t kEvidenceOutput = std::size_t{24} * 1024; // of all
 
 struct Evidence {
     std::string final_text;
-    std::vector<CommandRecord> commands; // the last 80 calls
-    std::size_t earlier = 0;             // how many of them are from earlier requests
-    std::size_t left_out = 0;            // older calls that are not shown
-    std::string conversation;            // what was said before this request, bounded
-    std::string diff_stat;               // what changed since the request started, or since the
-                                         // start commit when nobody knows what was there before
-    std::string user_work;               // what was uncommitted before it, and what became of it
-    std::string pr_states;               // `gh pr list --author @me …`, or why it is missing
-    std::string status_yml;              // of a plan named in the goal
-    std::vector<std::string> running;    // background commands and agents, at work or ended
-    std::uint64_t epoch = 0;             // the log's change epoch at collection
-    std::uint64_t diff_hash = 0;         // of the full diff: a new attempt the stat cannot show
+    std::vector<CommandRecord> commands;  // the last 80 calls
+    std::size_t earlier = 0;              // how many of them are from earlier requests
+    std::size_t left_out = 0;             // calls that are not shown
+    std::optional<std::uint64_t> facts{}; // CommandLog::facts(); unset: those of `commands`
+    std::string conversation;             // what was said before this request, bounded
+    std::string diff_stat;                // what changed since the request started, or since the
+                                          // start commit when nobody knows what was there before
+    std::string user_work;                // what was uncommitted before it, and what became of it
+    std::string pr_states;                // `gh pr list --author @me …`, or why it is missing
+    std::string status_yml;               // of a plan named in the goal
+    std::vector<std::string> running;     // background commands and agents, at work or ended
+    std::uint64_t epoch = 0;              // the log's change epoch at collection
+    std::uint64_t diff_hash = 0;          // of the full diff: a new attempt the stat cannot show
 
     [[nodiscard]] std::string render() const;
     // Over everything but the final text and what was said before: a new fact, or none.

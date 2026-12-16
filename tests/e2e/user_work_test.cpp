@@ -301,6 +301,31 @@ TEST_CASE("e2e: what the user edits while a run stands still is the user's when 
     CHECK(user_part(judged.front()).contains("test.sh"));
 }
 
+TEST_CASE("e2e: what a run committed before it stopped is its work, later commits are not",
+          "[e2e]") {
+    const Rig r = rig({{bash("w",
+                             "echo made > made.txt && git add made.txt && "
+                             "git -c user.name=t -c user.email=t@example.com commit -qm made")},
+                       {bash("look", "cat made.txt")},
+                       {report("Done.")}},
+                      {ScriptedModel::met()});
+    REQUIRE(r.run({"-p", "--max-turns", "1", "make made.txt"}).exit.code != 0);
+    const bool pulled = GENERATE(false, true);
+    if (pulled) {
+        r.put("theirs.txt", kMine);
+        REQUIRE(r.repo.git({"add", "theirs.txt"}).has_value());
+        REQUIRE(r.repo.git({"commit", "-qm", "theirs"}).has_value());
+    }
+    const auto again = r.run({"-c", "-p", "go on"});
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    const auto judged = r.judged();
+    REQUIRE(judged.size() == 1);
+    INFO(judged.front());
+    CHECK(run_part(judged.front()).contains("made.txt | +1 -0") == !pulled);
+    CHECK_FALSE(run_part(judged.front()).contains("theirs.txt"));
+}
+
 TEST_CASE("e2e: what the user asks to be deleted or reset is, at once", "[e2e]") {
     const Rig r = rig({{bash("a", "rm notes.txt")},
                        {bash("b", "git checkout -- calc.sh")},

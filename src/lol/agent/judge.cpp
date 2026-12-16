@@ -15,6 +15,7 @@
 #include <map>
 #include <ranges>
 #include <set>
+#include <span>
 
 namespace lol::agent {
 
@@ -95,6 +96,26 @@ std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls, std::si
     serve(0, earlier, true, kEvidenceOutput);
     serve(0, earlier, false, kEvidenceOutput);
     return shown;
+}
+
+// The set of outcomes, not their order: re-running the same failing checks in turn is no new
+// evidence.
+std::uint64_t facts_of(std::span<const CommandRecord> calls) {
+    std::set<std::string> outcomes;
+    for (const auto& c : calls) {
+        outcomes.insert(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                                    c.agent,
+                                    c.tool,
+                                    c.command,
+                                    c.exit_code,
+                                    c.epoch,
+                                    c.result));
+    }
+    auto h = fnv1a("");
+    for (const auto& o : outcomes) {
+        h = fnv1a(o, h);
+    }
+    return h;
 }
 
 // Reading and searching; everything else did something.
@@ -312,8 +333,7 @@ void CommandLog::record(CommandRecord record) {
     records_.push_back(std::move(record));
     if (records_.size() > kOutputsKept) {
         auto& old = records_[records_.size() - kOutputsKept - 1];
-        old.output.clear();
-        old.output.shrink_to_fit();
+        old.output = old.output.empty() ? std::string{} : std::string("[output no longer kept]");
     }
 }
 
@@ -347,14 +367,20 @@ std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
     std::scoped_lock lock(mu_);
     std::vector<bool> keep(records_.size(), false);
     auto left = n;
-    for (const bool looked : {false, true}) {
-        for (std::size_t i = records_.size(); i-- > 0 && left > 0;) {
-            if (only_looked(records_[i].tool) == looked) {
+    const auto take = [&](std::size_t from, std::size_t to, bool looked, std::size_t most) {
+        for (std::size_t i = to; i-- > from && left > 0 && most > 0;) {
+            if (!keep[i] && only_looked(records_[i].tool) == looked) {
                 keep[i] = true;
                 --left;
+                --most;
             }
         }
-    }
+    };
+    take(earlier_, records_.size(), true, n / 4);
+    take(earlier_, records_.size(), false, n);
+    take(earlier_, records_.size(), true, n);
+    take(0, earlier_, false, n);
+    take(0, earlier_, true, n);
     std::vector<CommandRecord> out;
     for (std::size_t i = 0; i < records_.size(); ++i) {
         if (keep[i]) {
@@ -363,6 +389,11 @@ std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
         }
     }
     return out;
+}
+
+std::uint64_t CommandLog::facts() const {
+    std::scoped_lock lock(mu_);
+    return facts_of(std::span(records_).subspan(earlier_));
 }
 
 std::size_t CommandLog::size() const {
@@ -410,8 +441,7 @@ std::string Evidence::render() const {
         out += "(none: no command was run in this session)\n";
     }
     if (left_out > 0) {
-        out += std::format(
-            "({} more calls were made and are not listed, mostly reads and searches)\n", left_out);
+        out += std::format("({} more calls were made and are not listed)\n", left_out);
     }
     const auto shown = outputs_shown(commands, earlier);
     for (std::size_t i = 0; i < commands.size(); ++i) {
@@ -473,21 +503,7 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(std::to_string(diff_hash), h);
     h = fnv1a(pr_states, h);
     h = fnv1a(status_yml, h);
-    // The set of outcomes, not their order: re-running the same failing checks in turn is no
-    // new evidence.
-    std::set<std::string> outcomes;
-    for (const auto& c : commands) {
-        outcomes.insert(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
-                                    c.agent,
-                                    c.tool,
-                                    c.command,
-                                    c.exit_code,
-                                    c.epoch,
-                                    c.result));
-    }
-    for (const auto& o : outcomes) {
-        h = fnv1a(o, h);
-    }
+    h = fnv1a(std::to_string(facts.value_or(facts_of(commands))), h);
     for (const auto& what : running) { // a command that ended is news
         h = fnv1a(what, h);
     }
@@ -543,6 +559,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.final_text = std::move(final_text);
     ev.commands = log.shown(kEvidenceCommands);
     ev.left_out = log.size() - ev.commands.size();
+    ev.facts = log.facts();
     ev.earlier = static_cast<std::size_t>(
         std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 

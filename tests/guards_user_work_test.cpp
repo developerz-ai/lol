@@ -246,7 +246,10 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                              "/cleanup",
                              "delete the files that are not needed",
                              "remove what nobody uses, no questions",
-                             "don't touch calc.py, but delete notes.txt"}) {
+                             "don't touch calc.py, but delete notes.txt",
+                             "drop notes.txt",
+                             "drop calc.py and test.sh",
+                             "if you don't need it, delete it"}) {
         INFO(asks);
         CHECK(asks_to_remove(asks));
     }
@@ -266,6 +269,9 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                                "/feature speed up src/clean/all.ts",
                                "look around without removing anything",
                                "fix the dropdown menu",
+                               "Don't delete or revert my uncommitted changes",
+                               "Do not modify, move or delete files",
+                               "Please don't touch or remove my files",
                                "document the undocumented flags",
                                ""}) {
         INFO(not_so);
