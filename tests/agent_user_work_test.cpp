@@ -196,7 +196,7 @@ TEST_CASE("evidence: long lists are cut and say how much is missing", "[agent][j
     shell.on("command -v gh", 127, "");
     const auto ev = collect(shell, dir.path(), work);
     CHECK(ev.diff_stat.ends_with("run199 | +1 -0\n… and 100 more"));
-    CHECK(ev.user_work.ends_with("- user049\n… and 250 more"));
+    CHECK(ev.user_work.ends_with("- user049 (committed since)\n… and 250 more"));
 }
 
 TEST_CASE("user work: what changed while the run stood still joins its record",
