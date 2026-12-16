@@ -88,6 +88,29 @@ TEST_CASE("e2e: a cursor answer that comes too late is no input", "[e2e]") {
     CHECK(quit(*lol).has_value());
 }
 
+TEST_CASE("e2e: without a line editor the terminal still echoes and edits what is typed", "[e2e]") {
+    for (const auto* const term : {"TERM=dumb", "TERM="}) {
+        INFO(term);
+        ScriptedModel model{"claude-e2e-1"};
+        auto provider = FakeProvider::start(model.responder());
+        REQUIRE(provider.has_value());
+        auto repo = FixtureRepo::create("calc", {.with_origin = false});
+        REQUIRE(repo.has_value());
+        LolWorld world{(*provider)->base_url()};
+        world.set(term);
+        auto lol = world.start(repo->root(), {}, /*pty=*/true);
+        REQUIRE(lol.has_value());
+        REQUIRE(lol->wait_for_output("claude-e2e-1 · ", 60s));
+        REQUIRE(lol->write("/statuX\x7fs\r"));
+        const bool answered = lol->wait_for_output("idle · ", 30s);
+        INFO(lol->out());
+        CHECK(answered);
+        CHECK(lol->out().contains("/statuX"));
+        CHECK_FALSE(lol->out().contains("\x1b[6n"));
+        CHECK(quit(*lol).has_value());
+    }
+}
+
 TEST_CASE("e2e: Enter while the agent works queues the message for the next tool boundary",
           "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};

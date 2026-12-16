@@ -130,14 +130,21 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         std::println(stderr, "lol: {}", guard.error().message);
         return code(Exit::config);
     }
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
+    const char* const term = std::getenv("TERM");
+    const bool edits = ui::can_edit(term);
     // Until lol leaves: between two prompts nothing typed or answered is echoed into the screen.
-    const auto quiet = ui::RawMode::quiet(STDIN_FILENO);
-    if (!quiet) {
-        std::println(stderr, "lol: {}", quiet.error().message);
-        return code(Exit::config);
+    // Without a line editor the terminal's own echo and Backspace are all there is.
+    std::optional<std::expected<ui::RawMode, ui::Error>> quiet;
+    if (edits) {
+        quiet.emplace(ui::RawMode::quiet(STDIN_FILENO));
+        if (!*quiet) {
+            std::println(stderr, "lol: {}", quiet->error().message);
+            return code(Exit::config);
+        }
     }
     ui::FdSink sink(STDOUT_FILENO);
-    const auto asked = ui::ask_cursor(sink);
+    const bool asked = edits && ui::ask_cursor(sink).has_value();
     const auto answer_by = std::chrono::steady_clock::now() + kCursorAnswer;
     const auto size = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{});
     // --width is the subagent cap (docs/idea/05-subagents.md), the session's business; the
@@ -145,8 +152,6 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     const auto width = size.cols;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
     const char* const no_color = std::getenv("NO_COLOR");
-    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
-    const char* const term = std::getenv("TERM");
     const ui::Style style{.color = ui::color_enabled(true, no_color, term)};
     ui::Screen screen(sink,
                       ui::Screen::Options{.size = size,

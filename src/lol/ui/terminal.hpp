@@ -36,8 +36,8 @@ private:
 class RawMode {
 public:
     [[nodiscard]] static std::expected<RawMode, Error> enter(int fd);
-    // Only no echo and no line buffering, for around the prompt: Ctrl-C still ends lol there, and
-    // what the terminal answers never shows up on the screen.
+    // Only no echo, no line buffering and no Ctrl-Z, for around the prompt: Ctrl-C still ends lol
+    // there, and what the terminal answers never shows up on the screen.
     [[nodiscard]] static std::expected<RawMode, Error> quiet(int fd);
 
     RawMode(const RawMode&) = delete;

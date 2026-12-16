@@ -220,6 +220,7 @@ TEST_CASE("ui terminal: quiet mode drops the echo and keeps Ctrl-C", "[ui]") {
         REQUIRE(::tcgetattr(pty.slave, &t) == 0);
         CHECK((t.c_lflag & (ECHO | ICANON)) == 0);
         CHECK((t.c_lflag & ISIG) != 0);
+        CHECK(t.c_cc[VSUSP] == _POSIX_VDISABLE);
     }
     CHECK(echo_on(pty.slave));
 }

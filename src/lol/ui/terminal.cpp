@@ -122,7 +122,15 @@ std::expected<RawMode, Error> RawMode::enter(int fd) {
 }
 
 std::expected<RawMode, Error> RawMode::quiet(int fd) {
-    return change(fd, 0, ECHO | ICANON);
+    auto mode = change(fd, 0, ECHO | ICANON);
+    // Ctrl-Z would hand the shell a terminal without echo.
+    if (termios now{}; mode && ::tcgetattr(fd, &now) == 0) {
+        now.c_cc[VSUSP] = _POSIX_VDISABLE;
+        if (::tcsetattr(fd, TCSANOW, &now) != 0) {
+            return std::unexpected(io_error("could not turn off the suspend key"));
+        }
+    }
+    return mode;
 }
 
 // Turns those flags off.
@@ -268,12 +276,14 @@ std::expected<std::size_t, Error> cursor_row(int in,
         }
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
+        // Past the deadline only what is there already counts, and no more than a few answers long.
+        static constexpr std::size_t kMaxReply = 4096;
         const auto ready = wait_readable(in, left);
         if (!ready) {
             return std::unexpected(ready.error());
         }
-        if (!*ready) {
-            if (left.count() > 0) {
+        if (!*ready || reply.size() > kMaxReply) {
+            if (left.count() > 0 && reply.size() <= kMaxReply) {
                 continue;
             }
             return std::unexpected(Error{
