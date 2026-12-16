@@ -60,7 +60,8 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 | **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms, **not met yet**. `bench/` runs them; CI fails on regression > 20 % |
 
 **First token**, two numbers, both from launch to the first text event of `lol -p --json`, against a provider that answers at once, with the model lists cached as on every start but the first:
-- `first_token_ms`, lol's own overhead: no program on `PATH`, so there is none to wait for. That is easier than what a user gets in a repo, and than what this metric measured before #52. Budget 10 ms. Missed: medians of 33 ms and up, the fastest run 27 ms, on a busy 8-core box.
+- `first_token_ms`, lol's own overhead: no program on `PATH`, so there is none to wait for. Budget 10 ms. Missed: medians of 33 ms and up, the fastest run 27 ms, on a busy 8-core box.
+  - Without git it is easier than what a user gets in a repo, and than what this metric measured before #52: do not compare it with older numbers.
 - `first_token_repo_ms`, what a user waits: the same with git on `PATH`. Reported without a budget, so a regression in it fails nothing, until a quiet box gives a number to set one from. On the busy box its median was usually 10 to 30 ms higher, although the git calls run beside lol's own start.
 
 A syscall trace of lol's own part shows no single large wait: the process and its threads, opening `lol.db` and writing the session row (two fsyncs), TLS setup, then the request.
