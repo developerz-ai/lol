@@ -15,7 +15,7 @@ constexpr std::array<std::string_view, 21> kAllowedPlaceholders{
     "agents",      "args",   "done_when", "elapsed", "environment",          "evidence",
     "files_owned", "goal",   "pace",      "page",    "project_instructions", "prs",
     "question",    "recent", "role",      "roster",  "scratch_dir",          "skills_index",
-    "slices",      "task",   "why"};
+    "task",        "todo",   "why"};
 
 } // namespace
 

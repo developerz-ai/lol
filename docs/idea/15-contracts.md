@@ -50,7 +50,7 @@ Every tool definition is re-sent on every model step, so the tool block is a sta
 | `send` | `{to: "main" \| "<agent name>" \| "all", text: string}` | `delivered at <agent>'s next tool boundary`; inbound mail arrives as `<lol-reminder>✉ from <sender>: …</lol-reminder>` ([05](05-subagents.md) § Mailbox) |
 | `web` | `{action?: fetch\|search, urls?: [string] (1–20), queries?: [string] (1–10), raw?: bool, question?: string, max?: int (default 8)}` — read-only; `action` defaults from what is given (`urls` → fetch, `queries` → search) | fetch: per URL final url, status, title, main content as markdown (JSON pretty); 100 KB each to the model, full saved to `tmp/lol/web/` + path; `question` → a cheap-model pass keeps only what answers it (the raw page never enters the main context). search: per query ranked `title · url · snippet`; then `web {urls}` what it needs ([§ 3a](#3a-web-the-web-tool)) |
 | `skill` | `{name}` | the skill body with `{{scratch_dir}}` filled |
-| `ask` | `{questions: [{q: string, options: [string] (2–4, recommended first), why?: string}]}` (max 4; once, only during `/planx`) | `{answers: [string]}`; unanswered after 60 s, or headless → the recommended options |
+| `ask` (planned, not built) | `{questions: [{q: string, options: [string] (2–4, recommended first), why?: string}]}` (max 4; once, only during `/planx`) | `{answers: [string]}`; unanswered after 60 s, or headless → the recommended options |
 | `done_when` | `{items: [string]}` (`/feature` and `-p` only; call once at the start, may call again to refine) | `recorded N items` |
 | `undo` | `{steps?: int (default 1)}` | files restored |
 | `mcp_list_tools` `mcp_describe_tools` `mcp_call` `mcp_fetch_result` | the MCP gateway ([§ 9](#9-mcp)) | four constant tools, however many servers and tools are connected |
@@ -141,13 +141,14 @@ The `main` model always gets a `set_models` tool, and its description says to ca
 {"t":"agent","id":"…","role":"worker","state":"start|done","files":[…],"model":"…"}
 {"t":"usage","agent":"…","model":"…","in":0,"out":0,"cache_read":0,"cost_usd":null}
 {"t":"status","tokens":0,"tokens_subs":0,"cost_usd":null,"eta_s":null,"prs":[0,0],"progress":[0,0]}
-{"t":"pulse","done":[…],"now":[…],"next":[…],"eta_s":2700,"eta_range_s":900,"prs":{"merged":1,"open":0,"planned":3}}
+{"t":"pulse","done":[…],"now":[…],"next":[…],"eta_s":2700,"eta_range_s":900,"prs":{"merged":1,"open":0}}
 {"t":"judge","verdict":"not_met","gaps":[…]}
 {"t":"park","until":"2026-12-15T14:05:00Z"}
 {"t":"notice","text":"…"}
 {"t":"done","exit":0,"report":"…"}
 ```
-`usage` events cover the agents only (main and subagents), one per reply; the reply that reaches `--max-cost` ends the run without one. The judge and the compactor spend too and send none, so the events add up to less than the run cost; the status line and `--max-cost` count every call. `cost_usd` is null when the price is unknown.
+`usage` events cover the agents only (main and subagents), one per reply; the reply that reaches `--max-cost` ends the run without one. The judge, the compactor and the pulse spend too and send none, so the events add up to less than the run cost; the status line and `--max-cost` count every call. `cost_usd` is null when the price is unknown.
+`status` comes every 30 s and once before `done`; `prs` is `[merged, opened]`, `progress` the todo list's `[done, total]`. `pulse` comes every 10 minutes when something changed. A number lol does not know is `null`.
 
 ## 7. Pricing
 From the provider's model list when it publishes prices (OpenRouter `pricing`, routers that pass them through), else unknown: the status line shows blank, never `$0`, also when the cost of only some replies is unknown. `--max-cost` refuses a model without a price. When only a cache price is missing, the cap counts the most those tokens can cost: a cached read at the input price, a cache write at 1.25 times it (the five-minute cache, the only kind lol asks for). Limit: a reply for which the provider reports no token usage cannot be counted; `--max-turns` bounds that. A router that reports usage as subscription shows `sub`.
@@ -171,7 +172,7 @@ Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for
 - **Spilled results.** A result over 50 KB (the per-result cap) is kept for the session under a handle (`r1`, `r2`, …), on disk in an unnamed file that goes with the session, never in RAM, and returned as the handle, an outline (JSON type, keys or array length and element field names, or the line count) and a 2 KB preview; `mcp_fetch_result` pages it on any later turn.
 - **Loop guards, per turn.** The same `mcp_call` (server, tool, args) a 3rd time in one turn gets a warning appended; a 5th is refused. More than 20 `mcp_fetch_result` pages of one handle in one turn get a warning; more than 40 are refused. A turn is one user (or judge) message to the next.
 - **Lazy dial.** Nothing connects at startup: a server is dialled on the first gateway call that needs it, off the prompt path, with a 30 s deadline for the whole handshake; its `tools/list` is cached for the session (single-flight: two agents asking at once share one fetch), and `notifications/tools/list_changed` refreshes it. A server that's down is listed as `down: <reason>`.
-- **Live, no restart**: config files are re-`stat`ed at each turn boundary; added / removed / changed servers are reconciled; a changed server is dialled only after its old process has closed. `/mcp add …` writes `.mcp.json` (or `~/.lol/mcp.json` with `--global`) and the next turn picks it up.
+- **Live, no restart**: config files are re-`stat`ed at each turn boundary; added / removed / changed servers are reconciled; a changed server is dialled only after its old process has closed. Planned: `/mcp add …` writes `.mcp.json` (or `~/.lol/mcp.json` with `--global`) and the next turn picks it up.
 - **Reconnect lazily** with backoff (1 s → 10 s) when a call needs a dead server. Handshakes may retry; `tools/call` never auto-retries.
 - MCP output is labelled with its source and passed through as is: no filtering ([decision 002](../decisions/002-yolo-only.md)).
 - stdio servers: own process group, stdin/stdout pipes, stderr drained to the log, killed with the same ladder as `bash`; one server process per (config, cwd), shared by subagents.

@@ -50,7 +50,7 @@ TEST_CASE("ui repl: completion of a missing directory offers nothing", "[ui]") {
     CHECK(complete("plain words", source).empty());
 }
 
-TEST_CASE("ui repl: completion for /commands, @model:, @agents and @paths", "[ui]") {
+TEST_CASE("ui repl: completion for /commands, @agents and @paths", "[ui]") {
     const lol::test::TempDir dir;
     test::touch(dir.path(), "src/lol/ui/repl.cpp");
     test::touch(dir.path(), "src/main.cpp");
@@ -58,13 +58,9 @@ TEST_CASE("ui repl: completion for /commands, @model:, @agents and @paths", "[ui
     test::touch(dir.path(), "README.md");
     const CompletionSource source{.commands = {"planx", "feature", "model", "fix-ci"},
                                   .agents = {"engine", "src-worker"},
-                                  .models = {"moonshotai/kimi-k3", "z-ai/glm-5.4"},
                                   .root = dir.path()};
     using C = std::vector<Completion>;
     CHECK(complete("/f", source) == C{{"/feature ", "/feature", 2}, {"/fix-ci ", "/fix-ci", 2}});
-    CHECK(complete("/feature @mo", source).empty() == true);
-    CHECK(complete("use @model:KIMI", source) ==
-          C{{"@model:moonshotai/kimi-k3 ", "moonshotai/kimi-k3", 11}});
     CHECK(complete("@s", source) == C{{"@src-worker ", "@src-worker", 2}, {"@src/", "src/", 2}});
     CHECK(complete("see @src/", source) ==
           C{{"@src/lol/", "lol/", 5}, {"@src/main.cpp", "main.cpp", 5}});

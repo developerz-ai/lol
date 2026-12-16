@@ -275,3 +275,11 @@ TEST_CASE("ledger: a reply of unknown cost blanks the total and still counts tow
     CHECK_FALSE(ledger.totals().cost_usd.has_value()); // a part never passes for the whole
     CHECK(tripped == 1);
 }
+
+TEST_CASE("ledger: what is left of the cap goes by what the cap counts", "[app]") {
+    app::Ledger ledger{1.0, {}, {}};
+    CHECK(ledger.left_usd() == 1.0);
+    ledger.on_usage({.usage = {.cache_read = 10}, .cost_usd = {}, .ceiling_usd = 0.75});
+    CHECK(ledger.left_usd() == 0.25);
+    CHECK_FALSE(app::Ledger{{}, {}, {}}.left_usd());
+}

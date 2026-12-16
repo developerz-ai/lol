@@ -49,26 +49,6 @@ std::pair<std::string_view, std::string_view> split_word(std::string_view s) noe
     return {s.substr(0, end), trim(s.substr(end))};
 }
 
-bool starts_with_icase(std::string_view s, std::string_view prefix) noexcept {
-    return s.size() >= prefix.size() &&
-           std::ranges::equal(s.substr(0, prefix.size()), prefix, [](char a, char b) {
-               return std::tolower(static_cast<unsigned char>(a)) ==
-                      std::tolower(static_cast<unsigned char>(b));
-           });
-}
-
-bool contains_icase(std::string_view s, std::string_view part) noexcept {
-    if (part.empty()) {
-        return true;
-    }
-    for (std::size_t i = 0; i + part.size() <= s.size(); ++i) {
-        if (starts_with_icase(s.substr(i), part)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void add_paths(std::vector<Completion>& out,
                std::string_view token,
                std::string_view query,
@@ -156,16 +136,6 @@ std::vector<Completion> complete(std::string_view before_cursor, const Completio
     const auto space = before_cursor.find_last_of(" \t\n");
     const auto token =
         space == std::string_view::npos ? before_cursor : before_cursor.substr(space + 1);
-    static constexpr std::string_view kModel = "@model:";
-    if (token.starts_with(kModel)) {
-        const auto query = token.substr(kModel.size());
-        for (const auto& m : source.models) {
-            if (contains_icase(m, query) && out.size() < kMaxCompletions) {
-                out.push_back({std::string{kModel} + m + " ", m, token.size()});
-            }
-        }
-        return out;
-    }
     if (token.starts_with('@')) {
         const auto query = token.substr(1);
         for (const auto& a : source.agents) {
@@ -369,6 +339,9 @@ std::expected<void, Error> Repl::run() {
             return r;
         }
         handler_.submit(std::move(input));
+        if (handler_.leaving()) {
+            return {};
+        }
     }
 }
 

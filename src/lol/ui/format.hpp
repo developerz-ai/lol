@@ -1,7 +1,5 @@
 #pragma once
 
-#include "lol/ui/style.hpp"
-
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -29,25 +27,7 @@ namespace lol::ui::show {
 // How long ago, for pickers: `just now` · `12 min ago` · `3 h ago` · `yesterday` · `5 days ago`.
 [[nodiscard]] std::string ago(std::chrono::seconds d);
 
-// Wall-clock `hh:mm` (and `hh:mm:ss`) of a system time, local zone.
+// Wall-clock `hh:mm` of a system time, local zone.
 [[nodiscard]] std::string clock_hm(std::chrono::system_clock::time_point t);
-[[nodiscard]] std::string clock_hms(std::chrono::system_clock::time_point t);
-
-// One log line (10-ui § Log line anatomy): `[<model> <agent> <step> <hh:mm:ss>] <text>`,
-// agent coloured, step magenta, time dim. `step` may be empty.
-// `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
-// leave fields out; clang-tidy calls it redundant.
-// NOLINTBEGIN(readability-redundant-member-init)
-struct LogLine {
-    std::string_view model{};
-    std::string_view agent{};
-    std::string_view step{};
-    std::string_view time{};
-    std::string_view text{};
-};
-
-// NOLINTEND(readability-redundant-member-init)
-
-[[nodiscard]] std::string log_line(const LogLine& line, const Style& style);
 
 } // namespace lol::ui::show

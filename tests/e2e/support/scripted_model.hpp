@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,14 @@ public:
     // Raw judge JSON answers, in order; the last one repeats.
     ScriptedModel& judge(std::vector<std::string> verdicts);
 
+    // What a progress pulse is answered with (the four lines of prompts/pulse.md).
+    ScriptedModel& pulse(std::string reply);
+    // USD per million tokens, in and out alike, that GET …/models lists for every model; without
+    // it the price is unknown.
+    ScriptedModel& priced(double usd_per_million);
+    // Every reply also read this many cached tokens; priced() lists no price for those.
+    ScriptedModel& cached(int tokens);
+
     // Shares the script's state; safe to hand to FakeProvider::start.
     [[nodiscard]] Responder responder() const;
 
@@ -56,6 +65,9 @@ private:
         std::vector<Turn> main;
         std::vector<Agent> agents;
         std::vector<std::string> verdicts;
+        std::string pulse = "done nothing yet\nnow e2e run\nnext the rest\nETA ~30 min (±5)";
+        std::optional<double> usd_per_million;
+        int cached_tokens = 0;
         mutable std::mutex mutex;
         int judge_calls = 0;
         std::vector<std::string> misses;

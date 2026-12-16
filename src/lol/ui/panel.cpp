@@ -252,7 +252,11 @@ std::string tool_line(const ToolLine& tool, std::size_t width, const Style& styl
         plain += " " + text::sanitize(tool.summary);
     }
     std::ranges::replace(plain, '\n', ' ');
-    const auto body = text::truncate(plain, width > 4 ? width - 4 : 0);
+    const auto room = width > 4 ? width - 4 : 0;
+    const auto note = tool.note.empty() ? std::string{} : " " + text::sanitize(tool.note);
+    const auto note_w = text::width(note);
+    const auto body = note_w < room ? text::truncate(plain, room - note_w) + note
+                                    : text::truncate(plain + note, room);
     const auto mark = tool.ok ? style.paint(Tone::green, "✓") : style.paint(Tone::red, "✗");
     return "  " + mark + " " + (tool.ok ? style.paint(Tone::dim, body) : body);
 }

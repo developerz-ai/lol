@@ -248,10 +248,8 @@ public:
     // Waits for the startup tasks (maintenance) before exit.
     void finish_background();
 
-    // tools::Services hooks: every process group a tool (or the REPL's `!cmd`) starts, recorded in
-    // lol.db (the next start reaps it after a crash) and told to the guard (kill -9 of this lol).
-    std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
-    void on_exit(std::uint64_t token) noexcept;
+    // Of every command this session runs itself, the REPL's `!cmd` included.
+    [[nodiscard]] CommandOwner command_owner();
 
     // On a strand of its own: several threads run io_. Where `task` races two waits (`||`,
     // cancel_after), both can end on other threads, and the task resume, while this thread is
@@ -272,7 +270,10 @@ private:
 
     [[nodiscard]] std::expected<void, Error> open_store();
     [[nodiscard]] std::expected<void, Error> open_config();
-    [[nodiscard]] CommandOwner command_owner(); // of every command this session runs itself
+    // tools::Services hooks: every process group a tool starts, recorded in lol.db (the next start
+    // reaps it after a crash) and told to the guard (kill -9 of this lol).
+    std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
+    void on_exit(std::uint64_t token) noexcept;
     void probe_repo();
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();

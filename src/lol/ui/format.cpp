@@ -121,25 +121,4 @@ std::string clock_hm(std::chrono::system_clock::time_point t) {
     return std::format("{:02}:{:02}", tm.tm_hour, tm.tm_min);
 }
 
-std::string clock_hms(std::chrono::system_clock::time_point t) {
-    const auto tm = local_tm(t);
-    return std::format("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
-}
-
-std::string log_line(const LogLine& line, const Style& style) {
-    std::string head = "[";
-    head += line.model;
-    head += ' ';
-    head += style.paint(Tone::cyan, line.agent);
-    if (!line.step.empty()) {
-        head += ' ';
-        head += style.paint(Tone::magenta, line.step);
-    }
-    head += ' ';
-    head += style.paint(Tone::dim, line.time);
-    head += "] ";
-    head += line.text;
-    return head;
-}
-
 } // namespace lol::ui::show

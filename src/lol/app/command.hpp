@@ -19,10 +19,12 @@ inline constexpr std::size_t kErrorTail = 64UZ * 1024;
 class ProcessGuard;
 
 // Who a command belongs to. `guard`, when there is one, kills its process group should lol die
-// before it; a stop request ends it.
+// before it; a stop request ends it. With a `grace` the stop asks the group to end first (TERM),
+// and what it printed until then is the result; without one it is killed at once.
 struct CommandOwner {
     std::stop_token stop{};
     ProcessGuard* guard = nullptr;
+    std::chrono::milliseconds grace{};
 };
 
 struct CommandResult {
@@ -30,6 +32,7 @@ struct CommandResult {
     std::string out;
     std::string err;
     bool truncated = false; // a stream went past its cap
+    bool stopped = false;   // a stop request ended it, within the owner's grace
 };
 
 // Runs argv[0] (PATH lookup) in `cwd` with stdin from /dev/null, the child in its own process
@@ -37,7 +40,8 @@ struct CommandResult {
 // outlives the call); stdout and stderr are captured within kOutputCap / kErrorTail. Errors
 // are spawn failures and timeouts only: a non-zero exit is a result, for the caller to judge.
 // `timeout` bounds the whole run, output and exit: past it the group is killed (SIGKILL) and
-// reaped, and the run is an error. A stop request ends it the same way, within kStopPoll.
+// reaped, and the run is an error. A stop request ends it the same way, within kStopPoll, when the
+// owner gives no grace.
 using RunCommand = std::function<std::expected<CommandResult, std::string>(
     std::span<const std::string> argv, const std::filesystem::path& cwd)>;
 

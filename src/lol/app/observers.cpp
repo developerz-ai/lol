@@ -183,6 +183,11 @@ Ledger::Totals Ledger::totals() const {
     return totals_;
 }
 
+std::optional<double> Ledger::left_usd() const {
+    const std::scoped_lock lock(mutex_);
+    return max_cost_usd_.transform([this](double cap) { return cap - ceiling_usd_; });
+}
+
 void JsonObserver::on_text(std::string_view agent, std::string_view delta) {
     const std::scoped_lock lock(mutex_);
     events_.text(agent, delta);
@@ -246,6 +251,16 @@ void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
 
 void StderrObserver::on_notice(std::string_view text) {
     std::println(stderr, "lol: {}", text);
+}
+
+void JsonObserver::status(const JsonEvents::Status& status) {
+    const std::scoped_lock lock(mutex_);
+    events_.status(status);
+}
+
+void JsonObserver::pulse(const JsonEvents::Pulse& pulse) {
+    const std::scoped_lock lock(mutex_);
+    events_.pulse(pulse);
 }
 
 } // namespace lol::app

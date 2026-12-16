@@ -30,20 +30,22 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default; every role follows it ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit`, `/clear`, `/compact` (now), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add [--global] <name> <command…|url>` → `.mcp.json` or `~/.lol/mcp.json`, live, no restart). Tab completes all of them.
+Housekeeping, not features: `/exit`, `/clear`, `/compact` (now), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/undo`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state). Tab completes all of them. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact`, `/undo` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. `--max-cost` covers the whole lol, across both.
+
+**Planned, not built:** `/mcp add [--global] <name> <command…|url>` (today: edit `.mcp.json` or `~/.lol/mcp.json` and start lol again).
 
 ## Keys
 | Key | Does |
 |---|---|
 | Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
-| Esc | interrupt the current step; the agent sees "interrupted by user" and replans |
+| Esc | interrupt the current step and **pause** the run: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent sees "interrupted by user" and your line, and replans. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one |
 | Ctrl-C ×2 | quit (session is saved continuously) |
-| `@path` | attach a file |
+| `@path` | attach a file (relative to the repo root); anything that is no file there stays a plain word |
 | `@<agent> text` | message one running subagent directly (e.g. `@worker:src/net use the pool`) |
-| `!cmd` | run a shell command, output into context |
+| `!cmd` | run a shell command and show its output; the model sees it with whatever it reads next. No model call by itself; Esc stops it |
 
 ## Output
-Streamed markdown, tool calls collapsed to one line each (`✓ edit src/x.cpp +12 −3`, `✓ bash make test (4.1 s)`), expand with `Ctrl-O`. Final report always ends with: what changed, what was verified (the commands), what was deferred and why.
+Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). Final report always ends with: what changed, what was verified (the commands), what was deferred and why.
 
 ## Install and first run
 ```

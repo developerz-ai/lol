@@ -69,7 +69,8 @@ queued_rows(std::span<const std::string> queued, std::size_t width, const Style&
 struct ToolLine {
     bool ok = true;
     std::string name{};    // `edit`, `bash`, `PR`
-    std::string summary{}; // `src/x.cpp +12 −3`, `make test (exit 2)`, `#12 merged`
+    std::string summary{}; // `src/x.cpp`, `make test`, `#12 merged`: cut when the row is short
+    std::string note{};    // `+12 −3`, `(exit 2)`: how it went, kept whole
     std::string output{};  // full output, shown only expanded (Ctrl-O)
 };
 

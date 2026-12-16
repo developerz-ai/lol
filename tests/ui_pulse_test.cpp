@@ -15,10 +15,8 @@ PulseSnapshot sample() {
     PulseSnapshot s;
     s.goal = "lol v1";
     s.done_when = {{"net merged", true}, {"provider green", false}};
-    s.slices = {{"net", "merged"}, {"provider", "in progress"}};
-    s.prs = {{.number = 12, .state = "merged", .ci = ""},
-             {.number = 13, .state = "open", .ci = "green"}};
-    s.prs_planned = 3;
+    s.todo = {{"net", "done"}, {"provider", "in_progress"}};
+    s.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "open"}};
     s.agents = {{"worker:provider", "openai-chat tool-call assembly"}};
     s.recent = {"✓ bash ctest -R provider (4.1 s)"};
     s.elapsed = 32min;
@@ -83,7 +81,8 @@ TEST_CASE("ui pulse: prompt variables are one line each, from state", "[ui]") {
     };
     CHECK(vars.size() == 8);
     CHECK(get("done_when") == "met: net merged · open: provider green");
-    CHECK(get("prs") == "#12 merged · #13 open (CI green) · 3 planned");
+    CHECK(get("prs") == "#12 merged · #13 open");
+    CHECK(get("todo") == "done: net · in_progress: provider");
     CHECK(get("pace") == "net client 12 min, config 8 min");
     CHECK(get("elapsed") == "32 min");
     PulseSnapshot empty;
@@ -117,6 +116,8 @@ TEST_CASE("ui pulse: rendered block", "[ui]") {
     std::string out = test::joined(render_pulse(p, sample(), totals, "21:40", 100, Style{}));
     out += test::joined(render_pulse(p, sample(), totals, "21:40", 60, Style{.color = true}));
     test::check_golden("pulse", out);
+    PulseSnapshot none; // no PR opened: no count of them
+    CHECK_FALSE(test::joined(render_pulse(p, none, totals, "21:40", 100, Style{})).contains("PR"));
 }
 
 TEST_CASE("ui pulse: ETA numbers of any length, never an overflow", "[ui]") {

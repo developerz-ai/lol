@@ -15,7 +15,7 @@
 
 ## Queues
 ### 1. Message queue (the REPL)
-Typing while the agent works never interrupts it; it's mail to `main` ([05](05-subagents.md) § Mailbox), and `@<agent> …` mails one subagent directly. Enter **queues** the message; lol delivers queued messages at the next tool boundary, as a user turn the model sees immediately (Claude Code's best UX trick, kept). `Esc` instead interrupts now. The queue is visible under the prompt; `↑` edits the last queued one.
+Typing while the agent works never interrupts it; it's mail to `main` ([05](05-subagents.md) § Mailbox), and `@<agent> …` mails one subagent directly. Enter **queues** the message; lol delivers queued messages at the next tool boundary, as a user turn the model sees immediately (Claude Code's best UX trick, kept). `Esc` instead interrupts now and pauses the run ([01](01-cli.md) § Keys); a queued line then continues it at once. A queued command that starts a run (`/feature …`) is not mail: it runs after the current one. The queue is visible under the prompt; `↑` edits the last queued one.
 
 ### 2. Heavy queue (machine-wide)
 Full test suites, typechecks, builds: one box, many repos, many agents. Without a queue they all run at once and time out as fake failures.

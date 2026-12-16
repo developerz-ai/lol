@@ -43,12 +43,12 @@ Model names come live from each provider. `/model opus` picks the orchestrator; 
 
 ## What you see
 ```
- spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 3 left · 2.4M tok · ~$3.10 → ~$7
- /goal sales dashboard · opus + glm · 28m
- ● api        adding /metrics/sales endpoint            12m   180k
- ● web        building the chart page                   9m    140k
+ spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10 → ~$7
+ /goal sales dashboard · opus + glm · 28m · ETA ~40m · PRs 1/4 · 6/9 done · 2.4M tok (subs 320k) · $3.10
+ ● worker:src/api   edit src/api/sales.ts               12m   180k
+ ● worker:src/web   bash bun test chart                  9m   140k
 ```
-Like a flight map: stage, ETA, PRs left, tokens and cost so far → at landing. Then results and decisions. Nothing else. The terminal title shows the same, so 40 windows stay readable.
+Like a flight map: stage, ETA, PRs merged of those opened, tokens and cost so far → at landing. Then results and decisions. Nothing else. The terminal title shows the same, so 40 windows stay readable.
 
 ## What it is
 - **Yolo only.** No permissions, no prompts, no settings.

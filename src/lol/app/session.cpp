@@ -1599,15 +1599,19 @@ Outcome Session::run_line(const std::string& line) {
         return std::move(*refused);
     }
     const auto invocation = agent::parse_input(line, project_->commands, skills_.get());
+    const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     // `/goal x` is a new goal; the same words without it are part of the one that is open.
     if (auto open = unfinished();
         open && invocation.kind == agent::Invocation::Kind::goal && invocation.name.empty()) {
-        auto prompt = resumed_ ? after_resume(*open, line) : after_stop(*open, line);
+        const auto said = agent::attach_files(line, root);
+        if (!said) {
+            return Outcome{.exit = Exit::stopped, .report = said.error()};
+        }
+        auto prompt = resumed_ ? after_resume(*open, *said) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
         open->goal += std::format("\nThe user added: {}", line);
         return run({.prompt = std::move(prompt), .run = std::move(*open)});
     }
-    const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     auto prepared = block_on(agent::prepare(invocation,
                                             library_,
                                             project_->commands,

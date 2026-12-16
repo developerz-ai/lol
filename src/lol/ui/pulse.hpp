@@ -24,8 +24,7 @@ namespace lol::ui {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct PrState {
     int number = 0;
-    std::string state{}; // open · merged · closed
-    std::string ci{};    // red · green · pending · "" (unknown)
+    std::string state{}; // open · merged
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -33,24 +32,23 @@ struct PrState {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct PulseSnapshot {
     std::string goal{};
-    std::vector<std::pair<std::string, bool>> done_when{};     // item, met
-    std::vector<std::pair<std::string, std::string>> slices{}; // name, status (status.yml)
-    std::vector<PrState> prs{};                                // PRs this run opened
-    int prs_planned = 0;                                       // from the plan's slice → PR map
-    std::vector<std::pair<std::string, std::string>> agents{}; // name, current action
-    std::vector<std::string> recent{};                         // recent tool lines
-    std::chrono::seconds elapsed{};                            // since the run started
+    std::vector<std::pair<std::string, bool>> done_when{};                // item, met
+    std::vector<std::pair<std::string, std::string>> todo{};              // item, status
+    std::vector<PrState> prs{};                                           // PRs this run opened
+    std::vector<std::pair<std::string, std::string>> agents{};            // name, current action
+    std::vector<std::string> recent{};                                    // recent tool lines
+    std::chrono::seconds elapsed{};                                       // since the run started
     std::vector<std::pair<std::string, std::chrono::seconds>> finished{}; // item, how long it took
 };
 
 // NOLINTEND(readability-redundant-member-init)
 
-// The `{{placeholder}}` values for prompts/pulse.md: goal, done_when, slices, prs, agents, recent,
+// The `{{placeholder}}` values for prompts/pulse.md: goal, done_when, todo, prs, agents, recent,
 // elapsed, pace. Every value is one line of plain text.
 using PromptVars = std::vector<std::pair<std::string, std::string>>;
 [[nodiscard]] PromptVars pulse_vars(const PulseSnapshot& snapshot);
 
-// What changed since the last pulse is judged on this: done-when, slices, PRs, finished items.
+// What changed since the last pulse is judged on this: done-when, todo, PRs, finished items.
 [[nodiscard]] std::uint64_t fingerprint(const PulseSnapshot& snapshot) noexcept;
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -85,7 +83,7 @@ struct PulseTotals {
 // done    net client + SSE parser merged (#12)
 // now     provider: openai-chat tool-call assembly
 // next    agent loop, then UI
-// ETA     ~45 min (±15) · PRs 1 merged / 3 planned · 214k tok (subs 52k) · $0.84
+// ETA     ~45 min (±15) · PRs 1 merged / 3 opened · 214k tok (subs 52k) · $0.84
 // ```
 // PR counts come from the snapshot (the truth), not from the model's line.
 [[nodiscard]] std::vector<std::string> render_pulse(const Pulse& pulse,
