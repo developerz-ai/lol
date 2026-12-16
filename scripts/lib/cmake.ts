@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Steps } from './log';
+import { vcpkgRoot } from './toolchain';
 
 /** The C++ (or C) compiler a build dir was configured with, or undefined. */
 export function cachedCompiler(
@@ -36,11 +37,11 @@ const real = (path: string): string => {
 
 /**
  * Configure build/<preset> when it has no build files (or always), and from scratch (--fresh)
- * when it was configured with another compiler than `cxx`, or when its cached toolchain file has
- * vanished: CMake would otherwise keep the old compiler silently (bin/ci gcc-14 grading with
- * whatever came first), or re-include a toolchain file from another box's deleted temp HOME and
- * fail at configure. Fleet boxes keep build/ but give each run a fresh vcpkg root. CC and CXX are
- * the pair the probe picked.
+ * when it was configured with another compiler than `cxx`, or with a vcpkg toolchain file that
+ * belongs to another VCPKG_ROOT or has vanished. Fleet boxes keep build/ but give each run a
+ * fresh ephemeral home, so CMake would otherwise keep the old compiler silently (bin/ci gcc-14
+ * grading with whatever came first) or re-include a stale toolchain and fail at configure. CC
+ * and CXX are the pair the probe picked.
  */
 export async function configure(
   steps: Steps,
@@ -48,6 +49,7 @@ export async function configure(
   preset: string,
   compiler: { readonly cxx: string; readonly cc: string },
   always = false,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<void> {
   const { cxx, cc } = compiler;
   // Either half of the pair differing means another toolchain: CMake would keep the cached one.
@@ -57,9 +59,13 @@ export async function configure(
     // and picks the compiler by the name it was called with.
     return have !== undefined && have !== (Bun.which(want) ?? want);
   };
-  const toolchain = cachedToolchain(root, preset);
-  const toolchainGone = toolchain !== undefined && toolchain !== '' && !existsSync(toolchain);
-  const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || toolchainGone;
+  // An ephemeral fleet home gives each box a different VCPKG_ROOT. A persisted toolchain from a
+  // previous one (or one that no longer exists) must not be reused: CMake keeps it even when the
+  // compiler matches, and the sanitizer gate configures against a toolchain that is not there.
+  const want = join(vcpkgRoot(env), 'scripts', 'buildsystems', 'vcpkg.cmake');
+  const have = cachedToolchain(root, preset);
+  const staleToolchain = have !== undefined && (have !== want || !existsSync(have));
+  const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || staleToolchain;
   if (!always && !fresh && existsSync(join(root, 'build', preset, 'build.ninja'))) return;
   await steps.step(
     `${preset} configure`,
