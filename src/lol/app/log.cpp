@@ -1,6 +1,7 @@
 #include "lol/app/log.hpp"
 
 #include "lol/config/fd.hpp"
+#include "lol/config/private_dir.hpp"
 #include "lol/config/scrub.hpp"
 
 #include <fcntl.h>
@@ -257,9 +258,7 @@ std::string scrub(const Scrubbers& scrubbers, std::string_view line) {
 std::expected<void, std::string> open(const fs::path& dir, const config::Scrubber& scrubber) {
     const std::scoped_lock lock(g_mutex);
     if (!g_file) {
-        std::error_code ec;
-        fs::create_directories(dir, ec);
-        if (ec) {
+        if (const auto ec = config::create_private_dir(dir)) {
             return std::unexpected(std::format("cannot create {}: {}", dir.string(), ec.message()));
         }
         auto file = File::open(dir);

@@ -264,7 +264,7 @@ void OutputCapture::overflow_to_disk() {
     // check: a symlink or a FIFO planted at the path is reported, never followed or waited on.
     spill_ = UniqueFd(::open(spill_path_.c_str(),
                              O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                             0644));
+                             0600));
     if (!spill_) {
         spill_error_ =
             std::format("{}: {}", spill_path_.string(), std::generic_category().message(errno));
@@ -275,6 +275,10 @@ void OutputCapture::overflow_to_disk() {
         spill_error_ = std::format("{}: not a regular file", spill_path_.string());
         spill_.reset();
         return;
+    }
+    if ((st.st_mode & 077) != 0) {
+        // A log an older lol left open. Best effort: a file system without modes still gets it.
+        static_cast<void>(::fchmod(spill_.get(), 0600));
     }
     for (const auto& l : head_) {
         write_spill(l);

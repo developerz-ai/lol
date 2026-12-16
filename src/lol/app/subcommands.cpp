@@ -5,6 +5,7 @@
 #include "lol/app/run.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/config/private_dir.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/proxy.hpp"
 #include "lol/provider/net_transport.hpp"
@@ -56,12 +57,14 @@ public:
         if (!paths) {
             return std::unexpected(paths.error().message);
         }
-        std::error_code ec;
-        std::filesystem::create_directories(paths->lol_dir(), ec);
-        if (ec) {
-            return std::unexpected(ec.message());
+        if (const auto failed = config::close_to_others(paths->lol_dir())) {
+            // These commands keep no log.
+            print_error(std::format("{} stays open to other users: {}",
+                                    paths->lol_dir().string(),
+                                    failed.message()),
+                        "");
         }
-        auto cache_db = store::Db::open(paths->db());
+        auto cache_db = store::Db::open(paths->db()); // creates ~/.lol when it is not there
         auto kv_db = store::Db::open(paths->db());
         if (!cache_db || !kv_db) {
             return std::unexpected(!cache_db ? cache_db.error().message : kv_db.error().message);

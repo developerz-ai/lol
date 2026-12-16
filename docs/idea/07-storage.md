@@ -12,6 +12,8 @@
 | `<repo>/tmp/lol/` | scratch: full tool logs, clones for research, downloaded files. **Used when the repo has `tmp/`**; else `$XDG_CACHE_HOME/lol/<repo-hash>/` | no (`tmp/` ignored) |
 | `<repo>/docs/plans/` | plans from `/planx` | yes |
 
+`~/.lol/` and every directory in it are 0700, whatever the umask: they hold keys and transcripts. A `~/.lol/` of yours that is open to group or others is closed at the next start (the target, when it is a symlink); where that fails, lol logs it and goes on. Files lol saves in the scratch are 0600; the scratch directories, and what a command or the model writes there, follow your umask, which lol never changes.
+
 lol never creates `.lol/` inside a repo. It reads `.opencode/`, `.codex/`, `.cursor/rules` if they exist; it writes to `.claude/`.
 
 ## `lol.db` schema (sketch)

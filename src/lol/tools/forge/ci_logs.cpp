@@ -239,7 +239,7 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
             dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
         if (ec) {
             out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
-        } else if (auto w = write_atomic(path, *log); !w) {
+        } else if (auto w = write_private(path, *log); !w) {
             out += "\nfull log not saved: " + w.error();
         } else {
             out += "\nfull log: " + path.string();

@@ -38,7 +38,7 @@ spill_text(const std::filesystem::path& dir, std::string_view id, std::string_vi
         return std::unexpected(std::format("{}: {}", dir.string(), ec.message()));
     }
     auto path = dir / std::format("{}.txt", safe_stem(id));
-    if (auto w = write_atomic(path, text); !w) {
+    if (auto w = write_private(path, text); !w) {
         return std::unexpected(w.error());
     }
     return path;

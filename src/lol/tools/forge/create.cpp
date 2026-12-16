@@ -84,7 +84,7 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     // scratch dir, so two calls could write one file and post each other's text.
     static std::atomic<unsigned> seq{0};
     const TempBody body(dir / std::format("pr-body-{}-{}.md", ::getpid(), ++seq));
-    if (auto w = write_atomic(body.path(), opt_str(args, "body")); !w) {
+    if (auto w = write_private(body.path(), opt_str(args, "body")); !w) {
         co_return fail(w.error());
     }
     std::vector<std::string> argv{
