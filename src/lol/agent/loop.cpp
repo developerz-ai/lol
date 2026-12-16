@@ -491,7 +491,9 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         usage_.out += reply->usage.out;
         usage_.cache_read += reply->usage.cache_read;
         usage_.cache_write += reply->usage.cache_write;
-        services_.observer.on_usage(spec_.name, reply->model, reply->usage);
+        // The ref that was asked for, not the id the provider answers with (a bare or dated one):
+        // the ref is what has a price.
+        services_.observer.on_usage(spec_.name, model(), reply->usage);
         history_.push_back(std::move(*reply));
 
         std::vector<provider::ToolCall> calls;
