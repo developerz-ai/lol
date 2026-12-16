@@ -3,6 +3,12 @@
 # Groups the subjects since the previous tag by type; other types and merges are left out.
 set -eu
 tag=${1:?usage: ci/release-notes.sh <tag>}
+case $tag in # it goes into a command readers paste into a shell
+*[!0-9A-Za-z.-]*)
+    echo "release-notes: refusing tag '$tag'" >&2
+    exit 1
+    ;;
+esac
 # A pre-release compares with the tag before it; a release with the last release, so its notes
 # include what its own release candidates brought.
 case $tag in

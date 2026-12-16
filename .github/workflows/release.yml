@@ -1,9 +1,9 @@
 # Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
 # linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
 # install.sh + `lol update` checked against the published release on four distros per arch.
-# Pull requests and pushes to main that touch what the binary is built with run the `build` job
-# alone: a broken release build shows before a tag, and main's run warms the vcpkg cache a tag
-# restores. Only a tag signs and publishes; no other run reaches the key or a write token.
+# Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
+# the `build` job alone: a broken or oversized release build shows before a tag, and main's run
+# warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
 # Spec: docs/idea/11-release-and-site.md. Secret: LOL_RELEASE_SIGNING_KEY (Ed25519 private PEM).
 name: release
 
@@ -14,6 +14,10 @@ on:
     paths: &build-inputs # not evaluated for tags: every release tag runs
       - .github/workflows/release.yml
       - ci/build-musl.sh
+      - bench/budgets.json
+      - src/**
+      - prompts/**
+      - skills/**
       - vcpkg.json
       - vcpkg-configuration.json
       - vcpkg-ports/**
@@ -42,7 +46,8 @@ jobs:
     timeout-minutes: 120 # a cold vcpkg cache builds Boost and OpenSSL
     steps:
       - uses: actions/checkout@v7
-      # restore/save are split so a red build still saves its packages (as in ci.yml).
+      # restore/save are split so a red build still saves the packages it finished, under a key of
+      # its own: caches are immutable, so the real key is kept for a complete set.
       - name: Restore vcpkg packages
         id: vcpkg-cache
         uses: actions/cache/restore@v6
@@ -68,7 +73,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: .vcpkg-cache
-          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
       - name: Package
         run: |
           name="lol-${{ matrix.target }}"
@@ -121,6 +126,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A tag whose run failed was never published: its changes belong in these notes.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft \
+            --jq '.[] | select(.isDraft | not) | .tagName' > "$RUNNER_TEMP/published"
+          git tag -l | grep -vxF -e "$GITHUB_REF_NAME" -f "$RUNNER_TEMP/published" | xargs -r git tag -d
           sh ci/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac

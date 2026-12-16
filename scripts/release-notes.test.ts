@@ -10,7 +10,13 @@ import { run } from './lib/exec';
 const script = join(import.meta.dir, '..', 'ci', 'release-notes.sh');
 const scratch = mkdtempSync(join(tmpdir(), 'lol-release-notes-'));
 const env = {
-  ...process.env,
+  // run() adds to the inherited environment: undefined removes the caller's GIT_DIR and friends,
+  // which would aim the fixture's commits and tags at the caller's repo.
+  ...Object.fromEntries(
+    Object.keys(process.env)
+      .filter((name) => name.startsWith('GIT_'))
+      .map((name) => [name, undefined]),
+  ),
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_AUTHOR_NAME: 't',
   GIT_AUTHOR_EMAIL: 't@example.com',
@@ -45,6 +51,15 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 test('an unknown tag fails instead of printing empty notes', async () => {
   expect((await run(['sh', script, 'v9.9.9'], { cwd: scratch, env })).code).not.toBe(0);
+});
+
+test('a tag that would be shell syntax in the install line is refused', async () => {
+  const tag = 'v0.3.0-rc.1;id';
+  await git('tag', tag);
+  const r = await run(['sh', script, tag], { cwd: scratch, env });
+  await git('tag', '-d', tag);
+  expect(r.code).toBe(1);
+  expect(r.stdout).toBe('');
 });
 
 test('a release covers everything since the last release, its candidates included', async () => {
