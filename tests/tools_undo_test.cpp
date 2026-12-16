@@ -8,6 +8,10 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <string>
+#include <thread>
+#include <utility>
+
 namespace json = boost::json;
 
 TEST_CASE("undo: no snapshot store is an error", "[tools][undo]") {
@@ -51,20 +55,21 @@ TEST_CASE("undo: restores, lists the files and makes the agent re-read them", "[
     lol::test::ToolHarness h;
     lol::test::FakeSnapshots snaps;
     const auto a = put(h.dir, "a.txt", "restored");
-    snaps.next = std::vector<std::filesystem::path>{a};
+    snaps.next = lol::tools::Restored{.files = {a}, .ran_commands = true};
     h.services.snapshots = &snaps;
     h.agent.files.record(a, "edited", lol::tools::FileOp::write);
     const auto r = h.call(lol::tools::undo_tool(), json::object{{"steps", 2}});
     REQUIRE_FALSE(r.is_error);
     CHECK(snaps.calls == std::vector<int>{2});
-    CHECK(r.content == "restored 1 files:\n- " + a.string());
+    CHECK(r.content ==
+          "restored 1 files:\n- " + a.string() + "\n" + std::string(lol::tools::kCommandsStay));
     CHECK_FALSE(h.agent.files.seen(a));
 }
 
 TEST_CASE("undo: default is one step", "[tools][undo]") {
     lol::test::ToolHarness h;
     lol::test::FakeSnapshots snaps;
-    snaps.next = std::vector<std::filesystem::path>{};
+    snaps.next = lol::tools::Restored{};
     h.services.snapshots = &snaps;
     const auto r = h.call(lol::tools::undo_tool(), json::object{});
     CHECK_FALSE(r.is_error);
@@ -86,11 +91,20 @@ struct Store {
     void write(std::string_view agent, std::uint64_t step, std::string_view rel, std::string text) {
         const auto path = dir.path() / rel;
         const auto old = lol::tools::read_file(path);
-        REQUIRE(snaps.before_write(
-            agent, step, path, old ? std::optional<std::string_view>{*old} : std::nullopt));
+        const auto record = snaps.before_write(
+            agent, step, path, old ? std::optional<std::string_view>{*old} : std::nullopt);
+        REQUIRE(record);
         put(dir, rel, text);
+        REQUIRE(snaps.written(*record, text));
     }
 };
+
+Paths undone(lol::tools::FileSnapshots& snaps, int steps, std::string_view agent) {
+    auto restored = snaps.restore(steps, agent);
+    INFO(restored.error_or(""));
+    REQUIRE(restored);
+    return std::move(restored->files);
+}
 
 } // namespace
 
@@ -101,21 +115,21 @@ TEST_CASE("snapshots: a step goes back whole, to before its first write", "[tool
     s.write("main", 2, "a", "three");
     s.write("main", 2, "a", "four");
     s.write("main", 2, "new/b", "made");
-    CHECK(s.snaps.restore(1, "main") == Paths{s.dir / "a", s.dir / "new/b"});
+    CHECK(undone(s.snaps, 1, "main") == Paths{s.dir / "a", s.dir / "new/b"});
     CHECK(slurp(s.dir, "a") == "two");
     CHECK_FALSE(std::filesystem::exists(s.dir / "new/b"));
-    CHECK(s.snaps.restore(5, "main") == Paths{s.dir / "a"});
+    CHECK(undone(s.snaps, 5, "main") == Paths{s.dir / "a"});
     CHECK(slurp(s.dir, "a") == "one");
-    CHECK(s.snaps.restore(1, "main") == Paths{});
+    CHECK(undone(s.snaps, 1, "main") == Paths{});
 }
 
 TEST_CASE("snapshots: an agent undoes its own steps, the user anyone's", "[tools][undo]") {
     Store s;
     s.write("worker:a", 1, "a", "by a");
     s.write("worker:b", 1, "b", "by b");
-    CHECK(s.snaps.restore(1, "worker:a") == Paths{s.dir / "a"});
+    CHECK(undone(s.snaps, 1, "worker:a") == Paths{s.dir / "a"});
     CHECK(slurp(s.dir, "b") == "by b");
-    CHECK(s.snaps.restore(1, "") == Paths{s.dir / "b"});
+    CHECK(undone(s.snaps, 1, "") == Paths{s.dir / "b"});
 }
 
 TEST_CASE("snapshots: a later process undoes what an earlier one did, mode included",
@@ -130,13 +144,149 @@ TEST_CASE("snapshots: a later process undoes what an earlier one did, mode inclu
 
     lol::tools::FileSnapshots later{s.dir.path() / "snap", s.locks};
     // Its first step has the number of the earlier one's, and is another step.
-    REQUIRE(later.before_write("main", 1, path, "new"));
+    const auto record = later.before_write("main", 1, path, "new");
+    REQUIRE(record);
     put(s.dir, "run.sh", "newer");
-    CHECK(later.restore(1, "main") == Paths{path});
+    REQUIRE(later.written(*record, "newer"));
+    CHECK(undone(later, 1, "main") == Paths{path});
     CHECK(slurp(s.dir, "run.sh") == "new");
-    CHECK(later.restore(1, "main") == Paths{path});
+    CHECK(undone(later, 1, "main") == Paths{path});
     CHECK(slurp(s.dir, "run.sh") == "old");
     CHECK(std::filesystem::status(path).permissions() == std::filesystem::perms::owner_all);
     CHECK(std::filesystem::status(s.dir.path() / "snap").permissions() ==
           std::filesystem::perms::owner_all);
+}
+
+TEST_CASE("snapshots: what changed after lol's edit is never undone over", "[tools][undo]") {
+    Store s;
+    put(s.dir, "a", "one");
+    s.write("main", 1, "a", "two");
+    s.write("main", 1, "made", "by lol");
+    s.write("main", 1, "same", "untouched");
+
+    SECTION("the user's edit") {
+        put(s.dir, "a", "two, and the user's line");
+    }
+    SECTION("what the user added to a file lol created") {
+        put(s.dir, "made", "by lol, and the user's notes");
+    }
+    SECTION("a file deleted since") {
+        std::filesystem::remove(s.dir / "a");
+    }
+    const auto a = slurp(s.dir, "a");
+    const auto made = slurp(s.dir, "made");
+    const auto undone = s.snaps.restore(1, "main");
+    REQUIRE_FALSE(undone);
+    CHECK(undone.error().contains("nothing was undone"));
+    CHECK(undone.error().contains((s.dir / (a == "two" ? "made" : "a")).string()));
+    CHECK_FALSE(undone.error().contains((s.dir / "same").string()));
+    // One changed file stops the whole step.
+    CHECK(slurp(s.dir, "a") == a);
+    CHECK(slurp(s.dir, "made") == made);
+    CHECK(slurp(s.dir, "same") == "untouched");
+    // Put back as lol left it, the step undoes.
+    put(s.dir, "a", "two");
+    put(s.dir, "made", "by lol");
+    CHECK(s.snaps.restore(1, "main").has_value());
+    CHECK(slurp(s.dir, "a") == "one");
+    CHECK_FALSE(std::filesystem::exists(s.dir / "made"));
+}
+
+TEST_CASE("snapshots: an agent cannot take back another one's later edit of the file",
+          "[tools][undo]") {
+    Store s;
+    put(s.dir, "f", "base");
+    s.write("worker:a", 1, "f", "base a");
+    s.write("worker:b", 1, "f", "base a b");
+    CHECK_FALSE(s.snaps.restore(1, "worker:a"));
+    CHECK(slurp(s.dir, "f") == "base a b");
+    CHECK(s.snaps.restore(1, "worker:b").has_value());
+    CHECK(s.snaps.restore(1, "worker:a").has_value());
+    CHECK(slurp(s.dir, "f") == "base");
+}
+
+TEST_CASE("snapshots: a change between two writes of one step is not lost either",
+          "[tools][undo]") {
+    Store s;
+    put(s.dir, "f", "one");
+    s.write("main", 1, "f", "two");
+    put(s.dir, "f", "two, by a command");
+    s.write("main", 1, "f", "three");
+    CHECK_FALSE(s.snaps.restore(1, "main"));
+    CHECK(slurp(s.dir, "f") == "three");
+}
+
+TEST_CASE("snapshots: several steps on one file undo together, also after a resume",
+          "[tools][undo]") {
+    Store s;
+    put(s.dir, "f", "0");
+    for (const auto* text : {"1", "2", "3"}) {
+        s.write("main", static_cast<std::uint64_t>(*text - '0'), "f", text);
+    }
+    lol::tools::FileSnapshots later{s.dir.path() / "snap", s.locks};
+    CHECK(later.restore(2, "main").has_value());
+    CHECK(slurp(s.dir, "f") == "1");
+    CHECK(later.restore(1, "main").has_value());
+    CHECK(slurp(s.dir, "f") == "0");
+}
+
+TEST_CASE("snapshots: a step lol died in the middle of cannot be checked", "[tools][undo]") {
+    Store s;
+    const auto path = put(s.dir, "f", "one");
+    REQUIRE(s.snaps.before_write("main", 1, path, "one"));
+    SECTION("before the write there is nothing to lose") {
+        CHECK(s.snaps.restore(1, "main").has_value());
+        CHECK(slurp(s.dir, "f") == "one");
+    }
+    SECTION("after it, nobody knows whose bytes these are") {
+        put(s.dir, "f", "two");
+        CHECK_FALSE(s.snaps.restore(1, "main"));
+        CHECK(slurp(s.dir, "f") == "two");
+    }
+}
+
+TEST_CASE("snapshots: a step that also ran bash says so, before or after the edit",
+          "[tools][undo]") {
+    for (const bool before : {true, false}) {
+        Store s;
+        put(s.dir, "f", "one");
+        s.write("main", 1, "f", "two");
+        if (before) {
+            s.snaps.ran_command("main", 2);
+        }
+        s.write("main", 2, "f", "three");
+        if (!before) {
+            s.snaps.ran_command("main", 2);
+        }
+        lol::tools::FileSnapshots later{s.dir.path() / "snap", s.locks};
+        const auto newest = later.restore(1, "main");
+        REQUIRE(newest);
+        CHECK(newest->ran_commands);
+        const auto older = later.restore(1, "main");
+        REQUIRE(older);
+        CHECK_FALSE(older->ran_commands);
+    }
+}
+
+TEST_CASE("snapshots: undo and an edit of the same file at once never deadlock",
+          "[tools][undo][concurrency]") {
+    Store s;
+    const auto path = put(s.dir, "f", "0");
+    std::jthread editor([&] {
+        for (std::uint64_t step = 1; step <= 200; ++step) {
+            const auto guard = s.locks.lock(path); // as edit holds it around its write
+            const auto old = lol::tools::read_file(path);
+            const auto text = std::to_string(step);
+            const auto record = s.snaps.before_write("main", step, path, old.value_or(""));
+            if (record && lol::tools::write_atomic(path, text)) {
+                (void)s.snaps.written(*record, text);
+            }
+        }
+    });
+    for (int i = 0; i < 200; ++i) {
+        (void)s.snaps.restore(1, "main");
+    }
+    editor.join();
+    CHECK(s.snaps.restore(200, "main").has_value()); // the chain is whole
+    CHECK(slurp(s.dir, "f") == "0");
 }

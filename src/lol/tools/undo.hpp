@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -16,6 +18,15 @@
 namespace lol::tools {
 
 struct Ctx;
+
+struct Restored {
+    std::vector<std::filesystem::path> files;
+    bool ran_commands = false; // a step also ran bash: what that changed stays
+};
+
+// The line to show under what was undone, when a step ran commands.
+inline constexpr std::string_view kCommandsStay =
+    "a step also ran commands (bash): what they changed is not undone";
 
 class Snapshots {
 public:
@@ -27,17 +38,23 @@ public:
     virtual ~Snapshots() = default;
 
     // `path` is about to change in `agent`'s step `step`; `old` = its bytes, nullopt when it does
-    // not exist yet. The first call for a path in a step is the one that counts.
-    [[nodiscard]] virtual std::expected<void, std::string>
+    // not exist yet. The answer names the record for written().
+    [[nodiscard]] virtual std::expected<std::uint64_t, std::string>
     before_write(std::string_view agent,
                  std::uint64_t step,
                  const std::filesystem::path& path,
                  std::optional<std::string_view> old) = 0;
+    // The file now holds `bytes`: undo only touches it while it still does.
+    [[nodiscard]] virtual std::expected<void, std::string> written(std::uint64_t record,
+                                                                   std::string_view bytes) = 0;
+    // `agent`'s step runs a command, whose changes are not kept.
+    virtual void ran_command(std::string_view agent, std::uint64_t step) = 0;
 
     // Puts back what the last `steps` steps that edited files changed, `agent`'s own ones or, when
-    // it is empty, anyone's; a file they created is removed. Returns the restored paths.
-    [[nodiscard]] virtual std::expected<std::vector<std::filesystem::path>, std::string>
-    restore(int steps, std::string_view agent) = 0;
+    // it is empty, anyone's; a file they created is removed. All or nothing: when a file is not as
+    // lol left it, nothing changes and the error names it.
+    [[nodiscard]] virtual std::expected<Restored, std::string> restore(int steps,
+                                                                       std::string_view agent) = 0;
 };
 
 class PathLocks;
@@ -48,12 +65,14 @@ public:
     // `locks` = the edit tools' own, so a restore never interleaves with an edit.
     FileSnapshots(std::filesystem::path dir, PathLocks& locks);
 
-    std::expected<void, std::string> before_write(std::string_view agent,
-                                                  std::uint64_t step,
-                                                  const std::filesystem::path& path,
-                                                  std::optional<std::string_view> old) override;
-    std::expected<std::vector<std::filesystem::path>, std::string>
-    restore(int steps, std::string_view agent) override;
+    std::expected<std::uint64_t, std::string>
+    before_write(std::string_view agent,
+                 std::uint64_t step,
+                 const std::filesystem::path& path,
+                 std::optional<std::string_view> old) override;
+    std::expected<void, std::string> written(std::uint64_t record, std::string_view bytes) override;
+    void ran_command(std::string_view agent, std::uint64_t step) override;
+    std::expected<Restored, std::string> restore(int steps, std::string_view agent) override;
 
 private:
     // One file before one step: `<id>.json` says which, `<id>` holds the old bytes.
@@ -64,23 +83,40 @@ private:
         std::filesystem::path path;
         bool existed = false;
         unsigned mode = 0;
+        std::optional<std::uint64_t> after{}; // hash of what lol wrote; none = it never said
+        bool commands = false;                // the step also ran bash
     };
 
     [[nodiscard]] std::filesystem::path bytes_of(const Entry& e) const;
     [[nodiscard]] std::filesystem::path record_of(const Entry& e) const;
+    [[nodiscard]] std::string step_name(std::uint64_t step) const;
+    [[nodiscard]] std::expected<void, std::string> save(const Entry& e) const;
     [[nodiscard]] std::expected<void, std::string> put_back(const Entry& e) const;
+    // The entries of the last `steps` steps, newest first.
+    [[nodiscard]] std::vector<Entry> last(int steps, std::string_view agent) const;
+    // The files undoing `entries` would lose a change of, a line each; empty = none.
+    [[nodiscard]] std::string changed_since(const std::vector<Entry>& entries) const;
 
     std::filesystem::path dir_;
     PathLocks& locks_;
-    std::mutex mutex_;
+    std::mutex mutex_;           // after a path's lock, never before it
     std::vector<Entry> entries_; // oldest first
+    std::map<std::string, std::string, std::less<>> commands_; // agent → last step that ran bash
     std::uint64_t next_ = 1;
     std::uint64_t first_ = 1; // next_ when this process opened the session
 };
 
-// Called by edit and write right before they change `path`. An error is the line the model reads:
-// the edit goes ahead, it just cannot be undone.
-[[nodiscard]] std::expected<void, std::string>
-keep_for_undo(Ctx& ctx, const std::filesystem::path& path, std::optional<std::string_view> old);
+// Around one write of `path` by edit or write, under its lock. The edit goes ahead whatever
+// happens here; it just cannot be undone then, and the model is told.
+class UndoNote {
+public:
+    UndoNote(Ctx& ctx, const std::filesystem::path& path, std::optional<std::string_view> old);
+    // After the write: the line for the model, empty when undo can take the edit back.
+    [[nodiscard]] std::string written(std::string_view bytes) const;
+
+private:
+    Snapshots* snapshots_; // null when the session keeps none
+    std::expected<std::uint64_t, std::string> record_ = 0;
+};
 
 } // namespace lol::tools

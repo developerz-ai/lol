@@ -15,6 +15,7 @@
 #include <charconv>
 #include <format>
 #include <limits>
+#include <map>
 #include <set>
 #include <system_error>
 #include <utility>
@@ -44,15 +45,34 @@ boost::asio::awaitable<ToolResult> run_undo(const Args& args, Ctx& ctx) {
     if (!restored) {
         co_return fail(std::format("undo failed: {}", restored.error()));
     }
-    if (restored->empty()) {
+    if (restored->files.empty()) {
         co_return ok("restored 0 files: you have no edit to undo");
     }
-    std::string out = std::format("restored {} files:", restored->size());
-    for (const auto& p : *restored) {
+    std::string out = std::format("restored {} files:", restored->files.size());
+    for (const auto& p : restored->files) {
         out += std::format("\n- {}", p.string());
         ctx.agent.files.forget(p); // changed under the agent: it must read again before editing
     }
+    if (restored->ran_commands) {
+        out += std::format("\n{}", kCommandsStay);
+    }
     co_return ok(std::move(out));
+}
+
+// What undo compares: the hash of a file's bytes, nullopt when there is no file.
+using Content = std::optional<std::uint64_t>;
+
+std::expected<Content, std::string> content_of(const fs::path& path) {
+    std::error_code ec;
+    const auto status = fs::status(path, ec);
+    if (status.type() == fs::file_type::not_found) {
+        return Content{};
+    }
+    auto bytes = read_file(path);
+    if (!bytes) {
+        return std::unexpected(std::move(bytes.error()));
+    }
+    return hash_bytes(*bytes);
 }
 
 } // namespace
@@ -83,6 +103,15 @@ FileSnapshots::FileSnapshots(fs::path dir, PathLocks& locks) : dir_(std::move(di
             e.existed = true;
             e.mode = static_cast<unsigned>(mode->get_int64());
         }
+        if (const auto after = text_at(*o, "after"); !after.empty()) {
+            std::uint64_t hash = 0;
+            const auto* last = after.data() + after.size();
+            if (const auto got = std::from_chars(after.data(), last, hash, 16);
+                got.ec == std::errc{} && got.ptr == last) {
+                e.after = hash;
+            }
+        }
+        e.commands = o->contains("bash");
         next_ = std::max(next_, e.id + 1);
         entries_.push_back(std::move(e));
     }
@@ -98,22 +127,42 @@ fs::path FileSnapshots::record_of(const Entry& e) const {
     return dir_ / std::format("{}.json", e.id);
 }
 
-std::expected<void, std::string> FileSnapshots::before_write(std::string_view agent,
-                                                             std::uint64_t step,
-                                                             const fs::path& path,
-                                                             std::optional<std::string_view> old) {
+std::string FileSnapshots::step_name(std::uint64_t step) const {
+    return std::format("{}.{}", first_, step);
+}
+
+std::expected<void, std::string> FileSnapshots::save(const Entry& e) const {
+    boost::json::object record{{"agent", e.agent}, {"step", e.step}, {"path", e.path.string()}};
+    if (e.existed) {
+        record["mode"] = static_cast<std::int64_t>(e.mode);
+    }
+    if (e.after) {
+        record["after"] = std::format("{:016x}", *e.after);
+    }
+    if (e.commands) {
+        record["bash"] = true;
+    }
+    return write_atomic(record_of(e), boost::json::serialize(record));
+}
+
+std::expected<std::uint64_t, std::string>
+FileSnapshots::before_write(std::string_view agent,
+                            std::uint64_t step,
+                            const fs::path& path,
+                            std::optional<std::string_view> old) {
     const std::scoped_lock lock(mutex_);
     Entry e{.id = next_,
             .agent = std::string(agent),
-            .step = std::format("{}.{}", first_, step),
+            .step = step_name(step),
             .path = path,
-            .existed = old.has_value(),
-            .mode = 0};
-    const bool kept = std::ranges::any_of(entries_, [&](const Entry& other) {
+            .existed = old.has_value()};
+    // A second write in one step goes back to before the first, unless someone else changed the
+    // file in between: that change gets a record of its own, so that undo sees it.
+    const auto kept = std::ranges::find_last_if(entries_, [&](const Entry& other) {
         return other.agent == e.agent && other.step == e.step && other.path == e.path;
     });
-    if (kept) {
-        return {};
+    if (!kept.empty() && old && kept.front().after == hash_bytes(*old)) {
+        return kept.front().id;
     }
     std::error_code ec;
     if (!fs::exists(dir_, ec)) {
@@ -125,29 +174,56 @@ std::expected<void, std::string> FileSnapshots::before_write(std::string_view ag
             return std::unexpected(std::format("{}: {}", dir_.string(), ec.message()));
         }
     }
-    boost::json::object record{{"agent", e.agent}, {"step", e.step}, {"path", e.path.string()}};
+    if (const auto ran = commands_.find(e.agent); ran != commands_.end()) {
+        e.commands = ran->second == e.step;
+    }
     if (old) {
         const auto status = fs::status(path, ec);
         if (ec) {
             return std::unexpected(std::format("{}: {}", path.string(), ec.message()));
         }
         e.mode = static_cast<unsigned>(status.permissions());
-        record["mode"] = static_cast<std::int64_t>(e.mode);
         if (auto ok = write_atomic(bytes_of(e), *old); !ok) {
-            return ok;
+            return std::unexpected(std::move(ok.error()));
         }
     }
     // Last: a crash in between leaves bytes nothing names, never a record without its bytes.
-    if (auto ok = write_atomic(record_of(e), boost::json::serialize(record)); !ok) {
-        return ok;
+    if (auto ok = save(e); !ok) {
+        return std::unexpected(std::move(ok.error()));
     }
     ++next_;
     entries_.push_back(std::move(e));
+    return entries_.back().id;
+}
+
+std::expected<void, std::string> FileSnapshots::written(std::uint64_t record,
+                                                        std::string_view bytes) {
+    const std::scoped_lock lock(mutex_);
+    const auto it = std::ranges::find(entries_, record, &Entry::id);
+    if (it == entries_.end()) {
+        return std::unexpected(std::string("its record is gone"));
+    }
+    it->after = hash_bytes(bytes);
+    if (auto ok = save(*it); !ok) {
+        it->after.reset(); // what the disk says: this step cannot be checked
+        return ok;
+    }
     return {};
 }
 
+void FileSnapshots::ran_command(std::string_view agent, std::uint64_t step) {
+    const std::scoped_lock lock(mutex_);
+    auto name = step_name(step);
+    for (auto& e : entries_) {
+        if (e.agent == agent && e.step == name && !e.commands) {
+            e.commands = true;
+            (void)save(e); // only a hint: lost, a later process does not print it
+        }
+    }
+    commands_.insert_or_assign(std::string(agent), std::move(name));
+}
+
 std::expected<void, std::string> FileSnapshots::put_back(const Entry& e) const {
-    const auto guard = locks_.lock(e.path);
     std::error_code ec;
     if (!e.existed) {
         fs::remove(e.path, ec);
@@ -170,47 +246,119 @@ std::expected<void, std::string> FileSnapshots::put_back(const Entry& e) const {
               : std::expected<void, std::string>{};
 }
 
-std::expected<std::vector<fs::path>, std::string> FileSnapshots::restore(int steps,
-                                                                         std::string_view agent) {
-    const std::scoped_lock lock(mutex_);
-    std::set<std::pair<std::string, std::string>> undone; // (agent, step)
-    std::set<fs::path> restored;
-    for (auto i = entries_.size(); i-- > 0;) { // newest first: the oldest state wins
-        const Entry e = entries_[i];
+std::vector<FileSnapshots::Entry> FileSnapshots::last(int steps, std::string_view agent) const {
+    std::vector<Entry> out;
+    std::set<std::pair<std::string, std::string>> seen; // (agent, step)
+    for (auto i = entries_.size(); i-- > 0;) {
+        const auto& e = entries_[i];
         if (!agent.empty() && e.agent != agent) {
             continue;
         }
         const std::pair step{e.agent, e.step};
-        if (!undone.contains(step)) {
-            if (undone.size() == static_cast<std::size_t>(steps)) {
+        if (!seen.contains(step)) {
+            if (seen.size() == static_cast<std::size_t>(steps)) {
                 break;
             }
-            undone.insert(step);
+            seen.insert(step);
         }
-        if (auto ok = put_back(e); !ok) {
-            return std::unexpected(
-                std::format("{} ({} files were restored before it)", ok.error(), restored.size()));
-        }
-        restored.insert(e.path);
-        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
-        std::error_code ec; // a record left behind would only undo the same step again
-        fs::remove(record_of(e), ec);
-        fs::remove(bytes_of(e), ec);
+        out.push_back(e);
     }
-    return std::vector<fs::path>(restored.begin(), restored.end());
+    return out;
 }
 
-std::expected<void, std::string>
-keep_for_undo(Ctx& ctx, const fs::path& path, std::optional<std::string_view> old) {
-    if (ctx.services.snapshots == nullptr) {
+std::string FileSnapshots::changed_since(const std::vector<Entry>& entries) const {
+    std::map<fs::path, std::expected<Content, std::string>> now; // as the newer entries leave it
+    std::map<fs::path, std::string> changed;
+    for (const auto& e : entries) {
+        const auto file = write_target(e.path).value_or(e.path); // two names, one file
+        auto at = now.find(file);
+        if (at == now.end()) {
+            at = now.emplace(file, content_of(file)).first;
+        }
+        const auto before = e.existed ? content_of(bytes_of(e)) : Content{};
+        std::string why;
+        if (!at->second) {
+            why = at->second.error();
+        } else if (!before || (e.existed && !*before)) {
+            why = "lol's copy of it is gone";
+        } else if (*at->second != *before && *at->second != e.after) {
+            // (Already as undo would leave it, there is nothing to lose.)
+            why = !*at->second ? "deleted since"
+                  : e.after    ? "changed since"
+                               : "lol stopped before it noted what it wrote";
+        }
+        if (!why.empty()) {
+            changed.try_emplace(e.path, std::move(why));
+        }
+        at->second = before;
+    }
+    std::string out;
+    for (const auto& [path, why] : changed) {
+        out += std::format("\n- {}: {}", path.string(), why);
+    }
+    return out;
+}
+
+std::expected<Restored, std::string> FileSnapshots::restore(int steps, std::string_view agent) {
+    const auto paths_of = [](const std::vector<Entry>& entries) {
+        std::set<fs::path> paths;
+        for (const auto& e : entries) {
+            paths.insert(e.path);
+        }
+        return std::vector<fs::path>(paths.begin(), paths.end());
+    };
+    for (;;) {
+        std::vector<fs::path> paths;
+        {
+            const std::scoped_lock lock(mutex_);
+            paths = paths_of(last(steps, agent));
+        }
+        // The edit tools hold a path's lock when they take mutex_, so it is the same order here.
+        const auto held = locks_.lock(paths);
+        const std::scoped_lock lock(mutex_);
+        const auto entries = last(steps, agent);
+        if (paths_of(entries) != paths) {
+            continue; // an edit came in between
+        }
+        if (const auto changed = changed_since(entries); !changed.empty()) {
+            return std::unexpected(std::format(
+                "nothing was undone: these files are not as lol left them, and undoing would lose "
+                "that change:{}",
+                changed));
+        }
+        Restored out{.files = std::move(paths)};
+        std::size_t done = 0;
+        for (const auto& e : entries) { // newest first: the oldest state wins
+            if (auto ok = put_back(e); !ok) {
+                return std::unexpected(std::format(
+                    "{} ({} of {} edits were undone before it)", ok.error(), done, entries.size()));
+            }
+            ++done;
+            out.ran_commands = out.ran_commands || e.commands;
+            std::erase_if(entries_, [&](const Entry& other) { return other.id == e.id; });
+            std::error_code ec; // a record left behind would only undo the same step again
+            fs::remove(record_of(e), ec);
+            fs::remove(bytes_of(e), ec);
+        }
+        return out;
+    }
+}
+
+UndoNote::UndoNote(Ctx& ctx, const fs::path& path, std::optional<std::string_view> old)
+    : snapshots_(ctx.services.snapshots) {
+    if (snapshots_ != nullptr) {
+        record_ = snapshots_->before_write(ctx.agent.name, ctx.agent.step, path, old);
+    }
+}
+
+std::string UndoNote::written(std::string_view bytes) const {
+    if (snapshots_ == nullptr) {
         return {};
     }
-    auto kept = ctx.services.snapshots->before_write(ctx.agent.name, ctx.agent.step, path, old);
-    if (!kept) {
-        return std::unexpected(
-            std::format("note: undo cannot take this edit back ({})", kept.error()));
-    }
-    return {};
+    const auto noted =
+        record_.and_then([&](std::uint64_t record) { return snapshots_->written(record, bytes); });
+    return noted ? std::string{}
+                 : std::format("note: undo cannot take this edit back ({})", noted.error());
 }
 
 Tool undo_tool() {
@@ -219,8 +367,8 @@ Tool undo_tool() {
         .description =
             "Undo your own last edit(s), instead of git checkout in bash: restore files to how "
             "they were before the last step(s) that edited them, from lol's "
-            "private snapshots (the repo's git is untouched). Re-read restored files before "
-            "editing.",
+            "private snapshots (the repo's git is untouched). Refused when a file changed since. "
+            "Re-read restored files before editing.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {

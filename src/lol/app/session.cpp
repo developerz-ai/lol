@@ -1242,12 +1242,12 @@ void Session::add_context(std::string text) {
     save_history();
 }
 
-std::expected<std::vector<fs::path>, std::string> Session::undo(int steps) {
+std::expected<tools::Restored, std::string> Session::undo(int steps) {
     auto restored = snapshots_->restore(steps, {});
-    if (restored && !restored->empty()) {
+    if (restored && !restored->files.empty()) {
         std::string note = "The user undid your last edit. Restored, so read them again before "
                            "you edit them:";
-        for (const auto& path : *restored) {
+        for (const auto& path : restored->files) {
             note += "\n- " + path.string();
         }
         add_context(std::move(note));

@@ -154,9 +154,9 @@ public:
     void add_context(std::string text);
 
     // `/undo`, between runs: what the last `steps` editing steps of any agent changed goes back.
-    // The restored paths; empty = nothing to undo.
-    [[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
-    undo(int steps = 1);
+    // No files = nothing to undo. When a file is not as lol left it, nothing
+    // changes and the error names it.
+    [[nodiscard]] std::expected<tools::Restored, std::string> undo(int steps = 1);
 
     // The sessions `/resume` offers here, newest first.
     [[nodiscard]] std::expected<std::vector<store::Session>, Error> recent();

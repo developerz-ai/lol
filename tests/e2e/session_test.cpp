@@ -277,11 +277,35 @@ TEST_CASE("session: /undo restores the last step, also after a resume, and tells
     const auto session = open_session(r.repo.root(), nullptr, again);
     const auto undone = session->undo();
     REQUIRE(undone.has_value());
-    CHECK(undone->size() == 1);
+    CHECK(undone->files.size() == 1);
+    CHECK_FALSE(undone->ran_commands);
     CHECK(r.repo.read("calc.sh").value_or("").contains("$1 - $2"));
-    CHECK(session->undo().value_or(std::vector<std::filesystem::path>{"x"}).empty());
+    const auto again_undone = session->undo();
+    REQUIRE(again_undone.has_value());
+    CHECK(again_undone->files.empty());
     REQUIRE(session->run_line("go on").exit == app::Exit::done);
     CHECK(r.requests_with("The user undid your last edit") >= 1);
+}
+
+TEST_CASE("session: /undo keeps what the user changed after lol, and names the file",
+          "[app][e2e]") {
+    const Rig r({{Call{"w", "write", R"({"path":"src/new.sh","content":"by lol\n"})"},
+                  Call{"b", "bash", R"({"command":"true"})"}},
+                 {report("noted")}});
+    const auto session = open_session(r.repo.root());
+    REQUIRE(session->run_line("take notes").exit == app::Exit::done);
+    const auto notes = r.repo.root() / "src/new.sh";
+    std::ofstream(notes, std::ios::app) << "by the user\n";
+    const auto refused = session->undo();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().contains("src/new.sh: changed since"));
+    CHECK(r.repo.read("src/new.sh").value_or("") == "by lol\nby the user\n");
+
+    std::ofstream(notes) << "by lol\n";
+    const auto undone = session->undo();
+    REQUIRE(undone.has_value());
+    CHECK(undone->ran_commands);
+    CHECK_FALSE(std::filesystem::exists(notes));
 }
 
 TEST_CASE("session: a resume brings the todo list back", "[app][e2e]") {
