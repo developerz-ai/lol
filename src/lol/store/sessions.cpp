@@ -1,11 +1,15 @@
 #include "lol/store/sessions.hpp"
 
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sql.hpp"
 
+#include <filesystem>
 #include <format>
 #include <string>
 
 namespace lol::store {
+
+namespace fs = std::filesystem;
 
 using detail::guard;
 
@@ -92,7 +96,12 @@ Result<std::vector<std::int64_t>> remove_in_txn(Db& db, std::int64_t id) {
     return ids;
 }
 
-Result<std::vector<std::int64_t>> prune_in_txn(Db& db, std::string_view scope, int keep) {
+// `claims` keeps every candidate's lock until the caller commits.
+Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
+                                               std::string_view scope,
+                                               int keep,
+                                               const fs::path& locks_dir,
+                                               std::vector<SessionLock>& claims) {
     auto victims = guard([&] {
         auto q = db.stmt("SELECT id FROM sessions WHERE scope = ? AND parent_id IS NULL"
                          " ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?");
@@ -109,6 +118,13 @@ Result<std::vector<std::int64_t>> prune_in_txn(Db& db, std::string_view scope, i
     }
     std::vector<std::int64_t> pruned;
     for (const std::int64_t id : *victims) {
+        if (!locks_dir.empty()) {
+            auto claim = SessionLock::acquire(locks_dir, id);
+            if (!claim) {
+                continue; // open in another window (or a doubt): deleting it would lose its work
+            }
+            claims.push_back(std::move(*claim));
+        }
         auto removed = remove_in_txn(db, id);
         if (!removed) {
             return removed;
@@ -140,7 +156,9 @@ Result<void> update_column(Db& db, std::string_view sql, std::int64_t id, std::s
 
 namespace lol::store::sessions {
 
-Result<Created> create(Db& db, const NewSession& session, TimePoint now) {
+Result<Created>
+create(Db& db, const NewSession& session, TimePoint now, const fs::path& locks_dir) {
+    std::vector<SessionLock> claims; // released after the commit (or the rollback)
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
@@ -172,7 +190,7 @@ Result<Created> create(Db& db, const NewSession& session, TimePoint now) {
     }
     Created created{.id = *id, .pruned = {}};
     if (!session.parent_id) {
-        auto pruned = prune_in_txn(db, scope, kSessionsKept);
+        auto pruned = prune_in_txn(db, scope, kSessionsKept, locks_dir, claims);
         if (!pruned) {
             return std::unexpected(pruned.error());
         }
@@ -265,12 +283,14 @@ set_model(Db& db, std::int64_t id, std::string_view model, std::string_view mode
     return txn->commit();
 }
 
-Result<std::vector<std::int64_t>> prune(Db& db, std::string_view scope, int keep) {
+Result<std::vector<std::int64_t>>
+prune(Db& db, std::string_view scope, int keep, const fs::path& locks_dir) {
+    std::vector<SessionLock> claims; // released after the commit (or the rollback)
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
     }
-    auto pruned = prune_in_txn(db, scope, keep);
+    auto pruned = prune_in_txn(db, scope, keep, locks_dir, claims);
     if (!pruned) {
         return pruned;
     }
@@ -399,6 +419,26 @@ Result<void> set_snapshot(Db& db, std::int64_t message_id, std::string_view tree
         return fail(Code::not_found, std::format("message {} does not exist", message_id));
     }
     return {};
+}
+
+Result<void> clear(Db& db, std::int64_t session_id) {
+    auto txn = Txn::begin(db);
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    auto done = guard([&]() -> Result<void> {
+        auto gone = db.stmt("DELETE FROM messages WHERE session_id = ?");
+        gone->bind(1, session_id);
+        gone->exec();
+        auto count = db.stmt("UPDATE sessions SET message_count = 0 WHERE id = ?");
+        count->bind(1, session_id);
+        count->exec();
+        return {};
+    });
+    if (!done) {
+        return done;
+    }
+    return txn->commit();
 }
 
 Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {

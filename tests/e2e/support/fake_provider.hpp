@@ -1,0 +1,77 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace lol::e2e {
+
+struct HttpRequest {
+    std::string method;
+    std::string target;
+    std::vector<std::pair<std::string, std::string>> headers; // names lower-cased
+    std::string body;
+
+    [[nodiscard]] std::string header(std::string_view name) const;
+};
+
+struct HttpResponse {
+    int status = 200;
+    std::string content_type = "application/json";
+    std::string body;
+    // For SSE: the body is sent in pieces split at blank lines, with this pause between them,
+    // so the client really streams. Zero sends it in one write.
+    std::chrono::milliseconds event_gap{0};
+};
+
+using Responder = std::function<HttpResponse(const HttpRequest&)>;
+
+// A model provider on 127.0.0.1:<ephemeral port>, plain HTTP/1.1 with keep-alive. Every
+// request is recorded and answered by the responder (called on the connection's thread,
+// serialised by a mutex, so a scripted responder needs no locking of its own). The
+// destructor closes the listener and every connection and joins all threads.
+class FakeProvider {
+public:
+    [[nodiscard]] static std::expected<std::unique_ptr<FakeProvider>, std::string>
+    start(Responder responder);
+
+    ~FakeProvider();
+    FakeProvider(const FakeProvider&) = delete;
+    FakeProvider& operator=(const FakeProvider&) = delete;
+    FakeProvider(FakeProvider&&) = delete;
+    FakeProvider& operator=(FakeProvider&&) = delete;
+
+    [[nodiscard]] std::uint16_t port() const { return port_; }
+
+    [[nodiscard]] std::string base_url() const;
+
+    // A copy of every request so far, in arrival order.
+    [[nodiscard]] std::vector<HttpRequest> requests() const;
+
+private:
+    FakeProvider(int listen_fd, int wake_fd, std::uint16_t port, Responder responder);
+    void accept_loop();
+    void serve(int fd);          // one connection; closes fd when done
+    void serve_requests(int fd); // the request loop; returns when the connection is over
+
+    int listen_fd_;
+    int wake_fd_; // eventfd: written once by the destructor to stop every loop
+    std::uint16_t port_;
+    Responder responder_;
+    mutable std::mutex mutex_; // guards requests_, conns_ (open sockets only), responder_ calls
+    std::vector<HttpRequest> requests_;
+    std::vector<int> conns_;
+    std::vector<std::thread> threads_;
+    std::atomic<bool> stopping_{false};
+    std::thread acceptor_;
+};
+
+} // namespace lol::e2e

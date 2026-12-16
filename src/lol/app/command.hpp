@@ -1,0 +1,41 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <span>
+#include <string>
+
+namespace lol::app {
+
+// What run_command keeps of a child's output: stdout from its start, stderr from its end (the
+// diagnostics are last). The rest is read and dropped, so a verbose child cannot grow lol.
+inline constexpr std::size_t kOutputCap = 4UZ * 1024 * 1024;
+inline constexpr std::size_t kErrorTail = 64UZ * 1024;
+
+struct CommandResult {
+    int exit = -1; // exit status; -1 when killed by a signal
+    std::string out;
+    std::string err;
+    bool truncated = false; // a stream went past its cap
+};
+
+// Runs argv[0] (PATH lookup) in `cwd` with stdin from /dev/null, the child in its own process
+// group, and waits for it, then kills what it left in that group (a background helper never
+// outlives the call); stdout and stderr are captured within kOutputCap / kErrorTail. Errors
+// are spawn failures and timeouts only: a non-zero exit is a result, for the caller to judge.
+// `timeout` bounds the whole run, output and exit: past it the group is killed (SIGKILL) and
+// reaped, and the run is an error.
+using RunCommand = std::function<std::expected<CommandResult, std::string>(
+    std::span<const std::string> argv, const std::filesystem::path& cwd)>;
+
+inline constexpr std::chrono::milliseconds kCommandTimeout{std::chrono::minutes{2}};
+
+[[nodiscard]] std::expected<CommandResult, std::string>
+run_command(std::span<const std::string> argv,
+            const std::filesystem::path& cwd,
+            std::chrono::milliseconds timeout = kCommandTimeout);
+
+} // namespace lol::app

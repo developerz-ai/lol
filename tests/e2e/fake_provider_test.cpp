@@ -1,0 +1,124 @@
+// The harness's own contract: a fake provider that keeps a closed connection open would make a
+// client waiting for EOF hang until teardown.
+#include "support/fake_provider.hpp"
+#include "support/requests.hpp"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace lol::e2e;
+
+namespace {
+
+// Connected TCP socket to 127.0.0.1:port; closed on destruction.
+class Conn {
+public:
+    explicit Conn(std::uint16_t port) : fd_(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
+        REQUIRE(fd_ >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        // sockaddr_in → sockaddr is the documented BSD sockets idiom.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        REQUIRE(::connect(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0);
+    }
+
+    Conn(const Conn&) = delete;
+    Conn& operator=(const Conn&) = delete;
+    Conn(Conn&&) = delete;
+    Conn& operator=(Conn&&) = delete;
+
+    ~Conn() { ::close(fd_); }
+
+    void send(std::string_view bytes) const {
+        REQUIRE(::send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL) ==
+                static_cast<ssize_t>(bytes.size()));
+    }
+
+    // Everything until EOF; false when no EOF came within `timeout`.
+    bool read_to_eof(std::string& out, std::chrono::milliseconds timeout) const {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::array<char, 4096> buf{};
+        for (;;) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0) {
+                return false;
+            }
+            pollfd p{.fd = fd_, .events = POLLIN, .revents = 0};
+            if (::poll(&p, 1, static_cast<int>(left.count())) <= 0) {
+                return false;
+            }
+            const auto n = ::recv(fd_, buf.data(), buf.size(), 0);
+            if (n <= 0) {
+                return n == 0;
+            }
+            out.append(buf.data(), static_cast<std::size_t>(n));
+        }
+    }
+
+private:
+    int fd_;
+};
+
+} // namespace
+
+TEST_CASE("e2e: the fake provider closes a Connection: close socket after answering", "[e2e]") {
+    auto provider = FakeProvider::start([](const HttpRequest&) {
+        return HttpResponse{.status = 200, .content_type = "text/plain", .body = "hi"};
+    });
+    REQUIRE(provider.has_value());
+    const Conn conn((*provider)->port());
+    conn.send("GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    std::string response;
+    CHECK(conn.read_to_eof(response, std::chrono::seconds{2}));
+    CHECK(response.starts_with("HTTP/1.1 200"));
+    CHECK(response.ends_with("\r\n\r\nhi"));
+    CHECK(response.contains("Connection: close"));
+}
+
+TEST_CASE("e2e: the fake provider keeps a keep-alive socket for the next request", "[e2e]") {
+    auto provider = FakeProvider::start([](const HttpRequest&) {
+        return HttpResponse{.status = 200, .content_type = "text/plain", .body = "hi"};
+    });
+    REQUIRE(provider.has_value());
+    const Conn conn((*provider)->port());
+    conn.send("GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\nConnection: "
+              "close\r\n\r\n");
+    std::string response;
+    CHECK(conn.read_to_eof(response, std::chrono::seconds{2}));
+    REQUIRE((*provider)->requests().size() == 2);
+    CHECK((*provider)->requests()[1].target == "/b");
+}
+
+TEST_CASE("e2e: sent_tool_result finds the result lol sent for one call, and only that one",
+          "[e2e]") {
+    const std::vector<HttpRequest> requests{
+        {.method = "POST", .target = "/v1/messages", .headers = {}, .body = "not json"},
+        {.method = "POST",
+         .target = "/v1/messages",
+         .headers = {},
+         .body = R"({"messages":[{"role":"user","content":[{"type":"tool_result",)"
+                 R"("tool_use_id":"t0","is_error":true,"content":[{"type":"text","text":"a"},)"
+                 R"({"type":"text","text":"b"}]}]}]})"},
+    };
+    CHECK_FALSE(sent_tool_result(requests, "t1").has_value());
+    const auto found = sent_tool_result(requests, "t0");
+    REQUIRE(found.has_value());
+    // A sentinel that fails every check below, so the value is read without an unchecked access.
+    const auto sent = found.value_or(SentToolResult{.request = 99, .is_error = false, .text = {}});
+    CHECK(sent.request == 1);
+    CHECK(sent.is_error);
+    CHECK(sent.text == "ab");
+}

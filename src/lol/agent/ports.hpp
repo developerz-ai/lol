@@ -110,6 +110,11 @@ public:
 
     virtual void
     on_compact(std::string_view /*agent*/, std::int64_t /*before*/, std::int64_t /*after*/) {}
+
+    // A tool exchange completed (every call has its result), so `history` is a point a resume
+    // can continue from. The session checkpoints it: a kill mid-run loses only the step in flight.
+    virtual void on_exchange(std::string_view /*agent*/,
+                             const std::vector<provider::Message>& /*history*/) {}
 };
 
 } // namespace lol::agent
