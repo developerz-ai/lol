@@ -117,7 +117,8 @@ void add_later(guards::UserWork& record, const guards::UserWork& now) {
         if (changed_ns(now.root / file.path) <= record.as_of) {
             continue;
         }
-        const auto at = std::ranges::lower_bound(record.files, file.path, {}, &guards::UserFile::path);
+        const auto at =
+            std::ranges::lower_bound(record.files, file.path, {}, &guards::UserFile::path);
         if (at != record.files.end() && at->path == file.path) {
             *at = file;
         } else {
