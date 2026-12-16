@@ -854,11 +854,14 @@ ClientCore::connect(const Url& url,
     ++connects;
     tune_socket(*socket);
     beast::tcp_stream stream(std::move(*socket));
-    const auto first_deadline = Clock::now() + options.connect_timeout; // the tunnel's, at most
+    bool late = false; // see Connection::late: each step has its own deadline
+    auto deadline = Clock::now() + options.connect_timeout;
     if (proxy && url.tls) {
         if (auto ok = co_await tunnel(stream, url, *proxy); !ok) {
             co_return std::unexpected(std::move(ok.error()));
         }
+        late = Clock::now() >= deadline;
+        deadline = Clock::now() + options.connect_timeout;
     }
     if (url.tls) {
         auto tls = co_await handshake(std::move(stream), url);
@@ -866,7 +869,7 @@ ClientCore::connect(const Url& url,
             co_return std::unexpected(std::move(tls.error()));
         }
         auto conn = std::make_unique<Connection>(std::move(key), url.host, owner, std::move(*tls));
-        conn->late = Clock::now() >= first_deadline; // see Connection::late
+        conn->late = late || Clock::now() >= deadline;
         co_return conn;
     }
     co_return std::make_unique<Connection>(std::move(key), url.host, owner, std::move(stream));
