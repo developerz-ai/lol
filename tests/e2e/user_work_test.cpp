@@ -304,13 +304,12 @@ TEST_CASE("e2e: what the user edits while a run stands still is the user's when 
 
 TEST_CASE("e2e: what a run committed before it stopped is its work, later commits are not",
           "[e2e]") {
-    const Rig r = rig({{bash("w",
-                             "echo made > made.txt && git add made.txt && "
-                             "git -c user.name=t -c user.email=t@example.com commit -qm made")},
+    const Rig r = rig({{bash("add", "echo made > made.txt && git add made.txt")},
+                       {bash("w", "git commit -qm made")},
                        {bash("look", "cat made.txt")},
                        {report("Done.")}},
                       {ScriptedModel::met()});
-    REQUIRE(r.run({"-p", "--max-turns", "1", "make made.txt"}).exit.code != 0);
+    REQUIRE(r.run({"-p", "--max-turns", "2", "make made.txt"}).exit.code != 0);
     const bool pulled = GENERATE(false, true);
     if (pulled) {
         r.put("theirs.txt", kMine);
@@ -322,7 +321,8 @@ TEST_CASE("e2e: what a run committed before it stopped is its work, later commit
     CHECK(again.exit.code == 0);
     const auto judged = r.judged();
     REQUIRE(judged.size() == 1);
-    INFO(judged.front());
+    INFO(r.result_of("w"));
+    REQUIRE(r.result_of("w").starts_with("exit=0"));
     CHECK(run_part(judged.front()).contains("made.txt | +1 -0") == !pulled);
     CHECK_FALSE(run_part(judged.front()).contains("theirs.txt"));
 }
