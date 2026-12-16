@@ -2,6 +2,7 @@
 
 #include "lol/agent/history.hpp"
 #include "lol/agent/user_work.hpp"
+#include "lol/app/bug_report.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/reaper.hpp"
@@ -967,7 +968,18 @@ std::expected<void, Error> Session::open_record() {
     const bool resuming = this->resuming();
     const std::scoped_lock lock(db_mutex_);
     const auto locks_dir = paths_.locks();
+    const auto look_back = [&](const store::Session& before) {
+        if (app::stopped_unexpectedly(before, locks_dir)) {
+            cut_off_ = std::format(
+                "cut-off:{}:{}", before.id, before.updated_at.time_since_epoch().count());
+        }
+    };
     if (!resuming) {
+        const auto previous =
+            store::sessions::latest(*db_, store::scope_of(cwd_.string(), repo_root_.string()), 1);
+        if (previous && !previous->empty()) { // an unreadable lol.db fails create() below
+            look_back(previous->front());
+        }
         auto created = store::sessions::create(*db_,
                                                store::NewSession{.parent_id = std::nullopt,
                                                                  .cwd = cwd_.string(),
@@ -986,6 +998,11 @@ std::expected<void, Error> Session::open_record() {
             lock_.emplace(std::move(*mine));
         }
         return {};
+    }
+    if (resuming) { // before this lol holds its lock
+        if (const auto before = store::sessions::get(*db_, session_id_)) {
+            look_back(*before);
+        }
     }
     auto held = store::SessionLock::acquire(locks_dir, session_id_);
     if (!held) {
@@ -1471,6 +1488,10 @@ bool Session::once(std::string_view key) {
         log::warn("once {}: {}", key, first.error().message);
     }
     return first.value_or(false);
+}
+
+bool Session::stopped_unexpectedly() {
+    return !cut_off_.empty() && once(cut_off_);
 }
 
 std::expected<std::vector<store::UsageTotal>, std::string>

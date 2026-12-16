@@ -198,6 +198,10 @@ public:
     // True the first time `key` is asked about on this machine.
     [[nodiscard]] bool once(std::string_view key);
 
+    // True once for a run here that a lol left without an end: the previous session's, or that of
+    // the one resumed.
+    [[nodiscard]] bool stopped_unexpectedly();
+
     // Totals per model since `since`, deleted sessions included. Any thread.
     [[nodiscard]] std::expected<std::vector<store::UsageTotal>, std::string>
     usage_since(store::TimePoint since);
@@ -207,6 +211,9 @@ public:
 
     // The compact role's model. Any thread.
     [[nodiscard]] std::string compact_model() const { return staff_board_->base().compact; }
+
+    // Every role's model. Any thread.
+    [[nodiscard]] agent::Staff staff_now() const { return staff_board_->current(); }
 
     [[nodiscard]] std::int64_t id() const { return session_id_; }
 
@@ -397,6 +404,7 @@ private:
     std::size_t saved_messages_ = 0;
     provider::Message saved_last_{}; // the last of them, as it was then
     bool titled_ = false;
+    std::string cut_off_; // names the run stopped_unexpectedly() tells of; empty = none
     std::atomic<bool> compacted_{false}; // the history shrank: saved_messages_ no longer counts it
 
     config::Config config_{};

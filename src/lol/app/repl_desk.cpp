@@ -2,6 +2,7 @@
 
 #include "lol/agent/commands.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/app/bug_report.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/log.hpp"
 #include "lol/ui/format.hpp"
@@ -617,6 +618,8 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
         usage();
     } else if (name == "mcp") {
         mcp(args);
+    } else if (name == "bug") {
+        bug(args);
     } else if (name == "model") {
         if (const auto mine = claim(name)) {
             choose_model(args);
@@ -810,6 +813,23 @@ void ReplDesk::usage() {
     for (auto& l : lines) {
         l = session_.scrubber().scrub(l);
     }
+    out_.say_all(lines);
+}
+
+void ReplDesk::bug(const std::string& text) {
+    const auto staff = session_.staff_now();
+    auto lines = file_bug_report(
+        {.text = text,
+         .cwd = session_.repo_root().empty() ? session_.cwd() : session_.repo_root(),
+         .owner = session_.command_owner(),
+         .session = session_.id(),
+         .models = {{"main", staff.main},
+                    {"worker", staff.worker.empty() ? staff.main : staff.worker.front()},
+                    {"explore", staff.explore},
+                    {"judge", staff.judge},
+                    {"compact", staff.compact}},
+         .scrubber = &session_.scrubber()});
+    std::ranges::transform(lines, lines.begin(), [this](const auto& l) { return clean(l); });
     out_.say_all(lines);
 }
 

@@ -2,6 +2,7 @@
 
 #include "lol/store/error.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <string_view>
@@ -41,6 +42,11 @@ private:
 class Db {
 public:
     [[nodiscard]] static Result<Db> open(const std::filesystem::path& path);
+
+    // For a look at a lol.db that may be in any state: changes nothing (no migration, no new file),
+    // works on a full disk, and waits at most `wait` for another process. Reads only.
+    [[nodiscard]] static Result<Db> open_to_read(const std::filesystem::path& path,
+                                                 std::chrono::milliseconds wait);
 
     Db(Db&& other) noexcept;
     Db& operator=(Db&& other) noexcept;

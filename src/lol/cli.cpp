@@ -57,6 +57,16 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
         if (first == "models") {
             return Models{.profile = args.size() > 1 ? std::string{args[1]} : std::string{}};
         }
+        if (first == "bug") {
+            if (args.size() == 2 && (args[1] == "-h" || args[1] == "--help")) {
+                return Help{};
+            }
+            Bug bug;
+            for (const auto word : args.subspan(1)) { // `lol bug -p hangs`: flags are words here
+                append_word(bug.text, word);
+            }
+            return bug;
+        }
     }
 
     Run run;
@@ -150,6 +160,7 @@ std::string_view help_text() {
   lol init                add providers (url + key), pick the default model
   lol models [profile]    list models each provider serves
   lol update [--pre]      self-update from GitHub Releases (--pre: include pre-releases)
+  lol bug [text]          write a bug report for a GitHub issue (sends nothing)
   lol -v                  version
 
 In the REPL: /planx  /feature  /init  /resume  /model

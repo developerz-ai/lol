@@ -7,6 +7,7 @@
 | `~/.lol/lol.db` | SQLite (WAL): sessions, messages, usage, model catalog cache, default model, heavy slots | n/a |
 | `~/.lol/mcp.json` | global MCP servers (Claude Code `.mcp.json` format) | n/a |
 | `~/.lol/AGENTS.md` | the user's global instructions (also reads `~/.claude/CLAUDE.md`) | n/a |
+| `~/.lol/reports/` | bug reports written by `/bug` and `lol bug` ([01](01-cli.md) § Bug reports), 0600; yours to delete | n/a |
 | `~/.lol/skills/` | the user's own skills | n/a |
 | `<repo>/.claude/` | project commands, skills, agents, worktrees: **lol's default project dir**, so Claude Code and lol share one | yes (minus worktrees) |
 | `<repo>/tmp/lol/` | scratch: full tool logs, clones for research, downloaded files. **Used when the repo has `tmp/`**; else `$XDG_CACHE_HOME/lol/<repo-hash>/` | no (`tmp/` ignored) |

@@ -14,3 +14,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [008](008-dev-scripts-in-bun.md) | The bin/ scripts' logic is Bun TypeScript (scripts/), tested and type-checked; bin/ stays thin |
 | [009](009-few-parameterized-tools.md) | Few parameterized tools split by effect (`pr`/`pr_write`, `web`, a 4-tool MCP gateway) behind a byte budget |
 | [010](010-no-undo.md) | No `/undo` and no copies of edited files: git, branches and PRs protect the work |
+| [011](011-bug-report.md) | `/bug` and `lol bug` write a report from an allowlist; the user sends it, lol never does |
