@@ -1,6 +1,7 @@
 #include "lol/app/shell.hpp"
 
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <string>
@@ -29,7 +30,9 @@ ProcessShell::run(std::string command, std::filesystem::path cwd) {
     // co_spawn runs the blocking call on the pool and resumes this coroutine on its own
     // executor with the result. (co_await post(blocking_, use_awaitable) would not move it:
     // the completion is dispatched back to the awaiting coroutine's executor.)
-    auto ran = co_await asio::co_spawn(blocking_,
+    // On a strand: an Esc is delivered to the spawned coroutine on the pool, and without one that
+    // is another of its threads, while the coroutine runs.
+    auto ran = co_await asio::co_spawn(asio::make_strand(blocking_),
                                        run_sh(std::move(command), std::move(cwd), timeout_, owner_),
                                        asio::use_awaitable);
     if (!ran) {

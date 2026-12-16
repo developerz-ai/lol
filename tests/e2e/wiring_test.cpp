@@ -1,0 +1,788 @@
+// What the tools and the loop need from the app, through the real binary: a feature that works in
+// its own harness and is never wired up fails here.
+#include "lol/store/db.hpp"
+#include "lol/store/heavy.hpp"
+
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/requests.hpp"
+#include "support/scripted_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr auto kModel = "claude-e2e-1";
+constexpr std::string_view kCompactPrompt = "Summarise this session so an agent";
+
+Say report(std::string_view first) {
+    return Say{std::format(
+        "{}\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.",
+        first)};
+}
+
+// Answers before the script does; nullopt = the script's turn.
+using Before = std::function<std::optional<HttpResponse>(const HttpRequest&)>;
+
+struct Rig {
+    ScriptedModel model;
+    std::unique_ptr<FakeProvider> provider;
+    FixtureRepo repo;
+    LolWorld world;
+
+    [[nodiscard]] Captured run(std::vector<std::string> args) const {
+        auto result = world.run(repo.root(), std::move(args));
+        if (!result) {
+            FAIL(result.error());
+        }
+        return std::move(*result);
+    }
+
+    [[nodiscard]] SentToolResult result_of(std::string_view call) const {
+        auto sent = sent_tool_result(provider->requests(), call);
+        if (!sent) {
+            FAIL("no result was sent for " << call);
+        }
+        return std::move(*sent);
+    }
+
+    [[nodiscard]] std::size_t requests_with(std::string_view needle) const {
+        std::size_t n = 0;
+        for (const auto& r : provider->requests()) {
+            n += r.method == "POST" && r.body.contains(needle) ? 1U : 0U;
+        }
+        return n;
+    }
+
+    // What the model is told before it has said anything.
+    [[nodiscard]] std::string first_main_request() const {
+        for (const auto& q : provider->requests()) {
+            if (q.method == "POST" && assistant_turns(q.body) == 0 &&
+                q.body.contains(R"("tools":)")) {
+                return q.body;
+            }
+        }
+        FAIL("the model was never asked");
+        return {};
+    }
+
+    void put(std::string_view rel, std::string_view text) const {
+        const auto path = repo.root() / rel;
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream(path, std::ios::binary) << text;
+    }
+};
+
+Rig rig(std::vector<ScriptedModel::Turn> turns, Before before = {}) {
+    ScriptedModel model{kModel};
+    model.main(std::move(turns));
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(
+        [script = model.responder(), before = std::move(before)](const HttpRequest& r) {
+            if (before) {
+                if (auto early = before(r)) {
+                    return std::move(*early);
+                }
+            }
+            return script(r);
+        });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const auto url = (*provider)->base_url();
+    return Rig{.model = std::move(model),
+               .provider = std::move(*provider),
+               .repo = std::move(*repo),
+               .world = LolWorld{url}};
+}
+
+HttpResponse error_of(int status, std::string_view type, std::string_view message) {
+    return HttpResponse{
+        .status = status,
+        .content_type = "application/json",
+        .body = std::format(
+            R"({{"type":"error","error":{{"type":"{}","message":"{}"}}}})", type, message),
+        .event_gap = {}};
+}
+
+// The model list as OpenRouter writes it: the window, and what the model takes in.
+Before listing(std::int64_t window, std::string inputs = R"("text")") {
+    return
+        [window, inputs = std::move(inputs)](const HttpRequest& r) -> std::optional<HttpResponse> {
+            if (r.method != "GET" || !r.target.contains("/models")) {
+                return std::nullopt;
+            }
+            return HttpResponse{
+                .status = 200,
+                .content_type = "application/json",
+                .body = std::format(R"({{"data":[{{"id":"{}","type":"model","context_length":{},)"
+                                    R"("architecture":{{"input_modalities":[{}]}}}}]}})",
+                                    kModel,
+                                    window,
+                                    inputs),
+                .event_gap = {}};
+        };
+}
+
+// Makes a reply report `tokens` of input, so the next request is judged by that size.
+std::string reporting(std::string sse, std::int64_t tokens) {
+    const std::string_view fixed = R"("input_tokens":120)";
+    const auto at = sse.find(fixed);
+    REQUIRE(at != std::string::npos);
+    return sse.replace(at, fixed.size(), std::format(R"("input_tokens":{})", tokens));
+}
+
+// The request's max_tokens.
+std::int64_t reply_room_of(std::string_view body) {
+    const std::string_view key = R"("max_tokens":)";
+    const auto at = body.find(key);
+    std::int64_t n = 0;
+    if (at != std::string_view::npos) {
+        const auto* from = body.data() + at + key.size();
+        std::from_chars(from, body.data() + body.size(), n);
+    }
+    return n;
+}
+
+// A logged-in `gh`, first on PATH, that answers a status query with `status` (a shell command).
+void add_gh(Rig& r, std::string_view status) {
+    const auto bin = r.world.home() / "bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "gh") << std::format("#!/bin/sh\ncase \"$*\" in\n*graphql*) {} ;;\n*) echo "
+                                             "'Logged in to github.com as e2e' ;;\nesac\n",
+                                             status);
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    r.world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+}
+
+} // namespace
+
+TEST_CASE("e2e: a tool loads a skill the prompt lists", "[e2e]") {
+    const auto r = rig({{Call{"k1", "skill", R"({"name":"verify"})"}}, {report("done")}});
+    const auto result = r.run({"-p", "check it"});
+    INFO(show(result));
+    const auto loaded = r.result_of("k1");
+    CHECK_FALSE(loaded.is_error);
+    CHECK(loaded.text.contains("name: verify"));
+    const auto first = r.first_main_request();
+    CHECK(first.contains("- verify: ")); // the index it picks from
+}
+
+TEST_CASE("e2e: /<skill> runs it, the repo's own before a built-in", "[e2e]") {
+    const auto r = rig({{report("done")}});
+    r.put(".claude/skills/verify/SKILL.md",
+          "---\nname: verify\ndescription: ours\n---\nOUR-OWN-CHECK in {{scratch_dir}}\n");
+    const auto result = r.run({"-p", "/verify the adder"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(r.requests_with("OUR-OWN-CHECK in ") == 1);
+    CHECK(r.requests_with("{{scratch_dir}}") == 0);
+    CHECK(r.requests_with("the adder") == 1);
+    CHECK(r.requests_with("is not a prompt") == 0);
+}
+
+TEST_CASE("e2e: undo takes back the last editing step, a created file included", "[e2e]") {
+    const auto r = rig({
+        {Call{"a", "read", R"({"path":"calc.sh"})"}},
+        {Call{"b", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 - $2","new":"$1 + $2"}]})j"}},
+        {Call{"c", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 + $2","new":"$1 * $2"}]})j"},
+         Call{"d", "write", R"({"path":"new.sh","content":"echo new\n"})"}},
+        {Call{"u", "undo", "{}"}},
+        {report("done")},
+    });
+    const auto result = r.run({"-p", "change it"});
+    INFO(show(result));
+    const auto undone = r.result_of("u");
+    INFO(undone.text);
+    CHECK_FALSE(undone.is_error);
+    CHECK(undone.text.contains("restored 2 files"));
+    CHECK(r.repo.read("calc.sh").value_or("").contains("$1 + $2")); // the step before stays
+    CHECK_FALSE(std::filesystem::exists(r.repo.root() / "new.sh"));
+}
+
+TEST_CASE("e2e: cd in bash persists, and the file tools follow it", "[e2e]") {
+    const auto r = rig({
+        {Call{"a", "bash", R"({"command":"mkdir -p sub && cd sub"})"}},
+        {Call{"b", "bash", R"({"command":"pwd"})"},
+         Call{"c", "write", R"({"path":"here","content":"x\n"})"}},
+        {report("done")},
+    });
+    const auto result = r.run({"-p", "move"});
+    INFO(show(result));
+    CHECK(r.result_of("b").text.ends_with("/repo/sub"));
+    CHECK(std::filesystem::exists(r.repo.root() / "sub" / "here"));
+}
+
+TEST_CASE("e2e: a heavy command goes through the box's own `heavy` when there is one", "[e2e]") {
+    auto r = rig({{Call{"h", "bash", R"({"command":"echo build"})"}}, {report("done")}});
+    const auto bin = r.world.home() / "bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "heavy") << "#!/bin/sh\necho \"QUEUED-AS $2\"\nshift 2\nexec \"$@\"\n";
+    std::filesystem::permissions(bin / "heavy", std::filesystem::perms::owner_all);
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    r.world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+    const auto result = r.run({"-p", "build"});
+    INFO(show(result));
+    CHECK(r.result_of("h").text.contains("QUEUED-AS lol"));
+}
+
+TEST_CASE("e2e: without one, a heavy command waits for a slot of lol's own queue", "[e2e]") {
+    const auto r = rig({{Call{"h", "bash", R"({"command":"echo build"})"}}, {report("done")}});
+    REQUIRE(r.run({"-p", "warm up"}).exit.code == 0); // makes lol.db
+
+    namespace heavy = lol::store::heavy;
+    auto db = lol::store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    std::vector<heavy::Slot> held; // every slot of this machine, by this (live) process
+    for (int i = 0; i < heavy::machine_slots(); ++i) {
+        const auto now = std::chrono::system_clock::now();
+        auto ticket = heavy::Ticket::enqueue(
+            *db, {.repo = "other", .cmd = "gate"}, heavy::machine_slots(), now);
+        REQUIRE(ticket.has_value());
+        auto slot = ticket->try_take(now);
+        REQUIRE(slot.has_value());
+        if (auto& got = *slot; got) {
+            held.push_back(std::move(*got));
+        }
+    }
+    REQUIRE(held.size() == static_cast<std::size_t>(heavy::machine_slots()));
+    auto lol = r.world.start(r.repo.root(), {"-p", "--json", "build"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output(R"("t":"tool",)", 30s));
+    CHECK_FALSE(lol->wait_for_output(R"("t":"tool_result")", 1500ms));
+    held.clear();
+    const bool ran = lol->wait_for_output(R"("summary":"exit=0)", 30s);
+    INFO(lol->out());
+    CHECK(ran);
+    const auto exit = lol->wait(30s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+}
+
+TEST_CASE("e2e: a history compacts at the model's own window, not at a fixed one", "[e2e]") {
+    struct Row {
+        std::int64_t window;
+        bool compacts;
+    };
+
+    // The first reply says the request held 150k tokens.
+    for (const auto& row : {Row{100'000, true}, Row{200'000, false}, Row{1'000'000, false}}) {
+        const auto list = listing(row.window);
+        const std::vector<Block> call{Call{"t", "bash", R"({"command":"true"})"}};
+        const auto r =
+            // Compacting adds an acknowledgement to the history: one turn further on.
+            rig({{Call{"t", "bash", R"({"command":"true"})"}}, {report("done")}, {report("done")}},
+                [&, list](const HttpRequest& q) -> std::optional<HttpResponse> {
+                    if (auto models = list(q)) {
+                        return models;
+                    }
+                    if (q.method == "POST" && assistant_turns(q.body) == 0 &&
+                        !q.body.contains("You are the judge") && !q.body.contains(kCompactPrompt)) {
+                        return HttpResponse{.status = 200,
+                                            .content_type = "text/event-stream",
+                                            .body = reporting(anthropic_sse(call, kModel), 150'000),
+                                            .event_gap = {}};
+                    }
+                    return std::nullopt;
+                });
+        const auto result = r.run({"-p", "go"});
+        INFO("window " << row.window << "\n" << show(result));
+        CHECK(result.exit.code == 0);
+        CHECK((r.requests_with(kCompactPrompt) > 0) == row.compacts);
+    }
+}
+
+TEST_CASE("e2e: a subagent compacts at its model's window too", "[e2e]") {
+    // Both report 150k tokens: past the worker's window, well inside main's.
+    const std::vector<Block> work{Call{"w", "bash", R"({"command":"true"})"}};
+    const std::vector<Block> hand_out{
+        Call{"t",
+             "task",
+             R"({"prompt":"WORKER-ONE","why":"test","model":"env.anthropic/claude-e2e-2"})"}};
+    auto r = rig({{}, {report("done")}}, [&](const HttpRequest& q) -> std::optional<HttpResponse> {
+        if (q.method == "GET" && q.target.contains("/models")) {
+            return HttpResponse{
+                .status = 200,
+                .content_type = "application/json",
+                .body = R"({"data":[{"id":"claude-e2e-1","type":"model","context_length":)"
+                        R"(1000000},{"id":"claude-e2e-2","type":"model",)"
+                        R"("context_length":100000}]})",
+                .event_gap = {}};
+        }
+        if (q.method != "POST" || q.body.contains(kCompactPrompt) ||
+            q.body.contains("You are the judge") || assistant_turns(q.body) != 0) {
+            return std::nullopt;
+        }
+        const bool worker = q.body.contains("agent on a team run by a coordinator");
+        return HttpResponse{.status = 200,
+                            .content_type = "text/event-stream",
+                            .body =
+                                reporting(anthropic_sse(worker ? work : hand_out, kModel), 150'000),
+                            .event_gap = {}};
+    });
+    r.model.agent("WORKER-ONE", {{}, {Say{"Status: done"}}, {Say{"Status: done"}}});
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    INFO(r.model.misses_text());
+    CHECK(result.exit.code == 0);
+    CHECK(r.requests_with(kCompactPrompt) == 1);
+    CHECK(r.requests_with(R"("model":"claude-e2e-2")") >= 2);
+    CHECK(r.result_of("t").text.contains("Status: done"));
+}
+
+TEST_CASE("e2e: a context overflow teaches the window, compacts and goes on", "[e2e]") {
+    const auto refused = std::make_shared<std::atomic<int>>(0);
+    const auto list = listing(1'000'000); // the list is wrong
+    // Compacted, the history holds the summary and its acknowledgement: the retry is turn 1.
+    const auto r =
+        rig({{report("unused")}, {report("done")}},
+            [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                if (auto models = list(q)) {
+                    return models;
+                }
+                if (q.method != "POST" || q.body.contains(kCompactPrompt) ||
+                    q.body.contains("You are the judge")) {
+                    return std::nullopt;
+                }
+                if (q.body.contains("BIG-ASK") && refused->fetch_add(1) == 0) {
+                    return error_of(400,
+                                    "invalid_request_error",
+                                    "prompt is too long: 110000 tokens > 80000 maximum");
+                }
+                // From here on it must plan with the real window: a reply gets a quarter of it.
+                if (reply_room_of(q.body) > 80'000 / 4) {
+                    return error_of(500, "api_error", "still planning with the old window");
+                }
+                return std::nullopt;
+            });
+    const auto result = r.run({"-p", "BIG-ASK"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(r.requests_with(kCompactPrompt) == 1);
+    std::string stored;
+    for (const auto* name : {"lol.db", "lol.db-wal"}) {
+        std::ifstream in(r.world.home() / ".lol" / name, std::ios::binary);
+        stored.append(std::istreambuf_iterator<char>(in), {});
+    }
+    CHECK(stored.contains(std::format(R"("{}":80000)", kModel)));
+}
+
+TEST_CASE("e2e: lol -p waits for a background command its agent waits for", "[e2e]") {
+    const auto r = rig({
+        {Call{"b", "bash", R"({"command":"sleep 2; echo CI-IS-GREEN","background":true})"}},
+        {Say{"Waiting for CI."}},
+        {report("CI passed")},
+    });
+    const auto result = r.run({"-p", "land it"});
+    INFO(show(result));
+    INFO(r.model.misses_text());
+    CHECK(result.exit.code == 0);
+    CHECK(result.out.contains("CI passed"));
+    CHECK(r.requests_with("CI-IS-GREEN\\n") > 0);
+    CHECK(r.model.judge_calls() == 1); // none while it waited
+}
+
+TEST_CASE("e2e: a server left running does not hold a finished lol -p", "[e2e]") {
+    const auto r = rig({
+        {Call{"b", "bash", R"({"command":"exec tail -f /dev/null","background":true})"}},
+        {report("the server is up")},
+    });
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = r.run({"-p", "start the server"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < 60s);
+    CHECK(r.requests_with("Still running in the background") == 1); // the judge knows
+}
+
+TEST_CASE("e2e: lol -p waits for a background subagent, report or not", "[e2e]") {
+    auto r = rig({
+        {Call{"t", "task", R"({"prompt":"SLOW-ONE","why":"test","background":true})"}},
+        {report("too early")},
+        {report("the worker is in")},
+    });
+    r.model.agent("SLOW-ONE",
+                  {{Call{"w", "bash", R"({"command":"sleep 1"})"}},
+                   {Say{"Status: done\nWORKER-SAYS all fine"}}});
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    INFO(r.model.misses_text());
+    CHECK(result.exit.code == 0);
+    CHECK(result.out.contains("the worker is in"));
+}
+
+TEST_CASE("e2e: lol -p waits for the verdict a `pr` wait brings", "[e2e]") {
+    auto r = rig({
+        {Call{"w", "pr", R"({"action":"wait","pr":12})"}},
+        {Say{"Waiting for the checks."}}, // no report: the turn ends, the run does not
+        {report("merged view")},
+    });
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    add_gh(r, "sleep 2; cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json'");
+    const auto result = r.run({"-p", "wait for the PR"});
+    INFO(show(result));
+    INFO(r.model.misses_text());
+    CHECK(result.exit.code == 0);
+    CHECK(result.out.contains("merged view"));
+    CHECK(r.requests_with("PR #12 is no longer pending") >= 1);
+}
+
+TEST_CASE("e2e: a `pr` wait nobody waits for does not break the exit", "[e2e]") {
+    auto r = rig({{Call{"w", "pr", R"({"action":"wait","pr":12})"}}, {report("opened it")}});
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+    add_gh(r, "echo 'HTTP 502' >&2; exit 1"); // checked again in 30 s
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = r.run({"-p", "open the PR"});
+    INFO(show(result)); // its timer is still pending when the session closes
+    CHECK(result.exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < 25s);
+}
+
+TEST_CASE("e2e: a command sees the id of the session it runs in", "[e2e]") {
+    const auto r = rig(
+        {{Call{"s", "bash", R"({"command":"echo \"sid=$LOL_SESSION_ID.\""})"}}, {report("ok")}});
+    const auto result = r.run({"-p", "--json", "who am I"});
+    INFO(show(result));
+    const std::string_view key = R"("id":")";
+    const auto at = result.out.find(key);
+    REQUIRE(at != std::string::npos);
+    const auto from = at + key.size();
+    const auto id = result.out.substr(from, result.out.find('"', from) - from);
+    REQUIRE_FALSE(id.empty());
+    CHECK(r.result_of("s").text.contains(std::format("sid={}.", id)));
+}
+
+TEST_CASE("e2e: a command's model: is resolved like any other name", "[e2e]") {
+    auto r = rig({{report("done")}});
+    r.model.also_lists("claude-e2e-2");
+    r.put(".claude/commands/ship.md", "---\nmodel: e2e 2\n---\nSHIP-IT\n");
+    r.put(".claude/commands/other.md", "---\nmodel: gpt-unknown\n---\nOTHER-ONE\n");
+    const auto shipped = r.run({"-m", "env.anthropic/claude-e2e-1", "-p", "/ship"});
+    INFO(show(shipped));
+    CHECK(shipped.exit.code == 0);
+    const auto other = r.run({"-m", "env.anthropic/claude-e2e-1", "-p", "/other"});
+    INFO(show(other));
+    CHECK(other.exit.code == 0);
+    CHECK(other.err.contains("gpt-unknown is not served here"));
+    CHECK(r.requests_with("SHIP-IT") > 0);
+    CHECK(r.requests_with("OTHER-ONE") > 0);
+    for (const auto& q : r.provider->requests()) {
+        if (q.body.contains("SHIP-IT")) {
+            CHECK(q.body.contains(R"("model":"claude-e2e-2")"));
+        }
+        if (q.body.contains("OTHER-ONE")) {
+            CHECK(q.body.contains(R"("model":"claude-e2e-1")"));
+        }
+    }
+}
+
+TEST_CASE("e2e: a command's full model ref that the provider no longer lists is not used",
+          "[e2e]") {
+    const auto r = rig({{report("done")}});
+    r.put(".claude/commands/old.md", "---\nmodel: env.anthropic/claude-retired\n---\nOLD-ONE\n");
+    const auto result = r.run({"-m", "env.anthropic/claude-e2e-1", "-p", "/old"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(result.err.contains("env.anthropic/claude-retired is not served here"));
+    CHECK(r.requests_with("OLD-ONE") > 0);
+    CHECK(r.requests_with(R"("model":"claude-retired")") == 0);
+}
+
+TEST_CASE("e2e: a run parked on a rate limit says until when", "[e2e]") {
+    const auto r = rig({}, [](const HttpRequest& q) -> std::optional<HttpResponse> {
+        if (q.method != "POST") {
+            return std::nullopt;
+        }
+        return error_of(
+            429, "rate_limit_error", "session limit reached, resets at 2099-01-01T00:00:00Z");
+    });
+    auto lol = r.world.start(r.repo.root(), {"-p", "--json", "go"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    const bool parked = lol->wait_for_output(R"({"t":"park","until":")", 30s);
+    INFO(lol->out() << "\n" << lol->err());
+    REQUIRE(parked);
+    (void)lol->wait_for_output("nothing more", 500ms); // reads stderr too
+    CHECK(lol->err().contains("rate limited; resumes "));
+}
+
+TEST_CASE("e2e: read shows a picture to a model that sees, and says so to one that does not",
+          "[e2e]") {
+    const std::string png("\x89PNG\r\n\x1a\n-not-really-", 20);
+    for (const bool sees : {true, false}) {
+        const auto r = rig({{Call{"i", "read", R"({"path":"shot.png"})"}}, {report("done")}},
+                           listing(200'000, sees ? R"("text","image")" : R"("text")"));
+        r.put("shot.png", png);
+        const auto result = r.run({"-p", "look"});
+        INFO("sees " << sees << "\n" << show(result));
+        CHECK(result.exit.code == 0);
+        CHECK((r.requests_with(R"("media_type":"image/png")") > 0) == sees);
+        CHECK(r.result_of("i").text.contains("cannot see images") == !sees);
+    }
+}
+
+TEST_CASE("e2e: a model nobody described that refuses a picture goes on without it", "[e2e]") {
+    const auto r =
+        rig({{Call{"i", "read", R"({"path":"shot.png"})"}}, {report("done")}},
+            [](const HttpRequest& q) -> std::optional<HttpResponse> {
+                return q.body.contains(R"("media_type":"image/png")")
+                           ? std::optional{error_of(
+                                 400, "invalid_request_error", "image input is not supported")}
+                           : std::nullopt;
+            });
+    r.put("shot.png", std::string("\x89PNG\r\n\x1a\n", 8));
+    const auto result = r.run({"-p", "look"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(r.requests_with(R"("media_type":"image/png")") == 1); // tried once
+    CHECK(r.requests_with("image left out: this model cannot see images") >= 1);
+}
+
+TEST_CASE("e2e: a context overflow does not cost the pictures in the history", "[e2e]") {
+    const auto refused = std::make_shared<std::atomic<int>>(0);
+    const auto r =
+        rig({{Call{"i", "read", R"({"path":"shot.png"})"}}, {report("done")}, {report("done")}},
+            [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                return q.method == "POST" && q.body.contains(R"("media_type":"image/png")") &&
+                               !q.body.contains(kCompactPrompt) && refused->fetch_add(1) == 0
+                           ? std::optional{error_of(
+                                 400,
+                                 "invalid_request_error",
+                                 "prompt is too long: 110000 tokens > 80000 maximum")}
+                           : std::nullopt;
+            });
+    r.put("shot.png", std::string("\x89PNG\r\n\x1a\n", 8));
+    const auto result = r.run({"-p", "look"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(refused->load() >= 2); // the retry still shows it
+    CHECK(r.requests_with("image left out: this model") == 0);
+}
+
+TEST_CASE("e2e: a model that is away for a moment does not cost the pictures", "[e2e]") {
+    const auto r =
+        rig({{Call{"i", "read", R"({"path":"shot.png"})"}}, {report("done")}},
+            [](const HttpRequest& q) -> std::optional<HttpResponse> {
+                return q.body.contains(R"("media_type":"image/png")")
+                           ? std::optional{error_of(
+                                 404, "not_found_error", "model temporarily unavailable")}
+                           : std::nullopt;
+            });
+    r.put("shot.png", std::string("\x89PNG\r\n\x1a\n", 8));
+    const auto result = r.run({"-p", "look"});
+    INFO(show(result));
+    CHECK(result.exit.code == 2); // the provider's doing, and said so
+    CHECK(r.requests_with("image left out: this model") == 0);
+}
+
+TEST_CASE("e2e: web answers a question from the page, the page stays out of the context", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start([=](const HttpRequest& q) {
+        if (q.target == "/page") {
+            return HttpResponse{.status = 200,
+                                .content_type = "text/html",
+                                .body = "<html><body><main><p>PAGE-NOISE the limit is 42 per "
+                                        "minute.</p></main></body></html>",
+                                .event_gap = {}};
+        }
+        if (q.body.contains("Answer the question from the page below")) {
+            CHECK(q.body.contains("PAGE-NOISE"));
+            const std::vector<Block> say{Say{"THE-ANSWER is 42"}};
+            return HttpResponse{.status = 200,
+                                .content_type = "text/event-stream",
+                                .body = anthropic_sse(say, kModel),
+                                .event_gap = {}};
+        }
+        return model.responder()(q);
+    });
+    REQUIRE(provider.has_value());
+    model.main({{Call{"w",
+                      "web",
+                      std::format(R"({{"urls":["{}/page"],"question":"what is the limit?"}})",
+                                  (*provider)->base_url())}},
+                {report("done")}});
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto result = world.run(repo->root(), {"-p", "look it up"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    const auto sent = sent_tool_result((*provider)->requests(), "w");
+    REQUIRE(sent.has_value());
+    const auto text = sent.value_or(SentToolResult{}).text;
+    INFO(text);
+    CHECK(text.contains("THE-ANSWER is 42"));
+    CHECK_FALSE(text.contains("PAGE-NOISE"));
+}
+
+TEST_CASE("e2e: a provider error in the middle of a run exits 2", "[e2e]") {
+    const auto r =
+        rig({{Call{"t", "bash", R"({"command":"true"})"}}},
+            [](const HttpRequest& q) -> std::optional<HttpResponse> {
+                return q.method == "POST" && assistant_turns(q.body) == 1
+                           ? std::optional{error_of(401, "authentication_error", "key revoked")}
+                           : std::nullopt;
+            });
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 2);
+    CHECK(result.out.contains("key revoked"));
+}
+
+TEST_CASE("e2e: the report names a gate the run loosened, not one that already was", "[e2e]") {
+    const auto r = rig({
+        {Call{"a", "read", R"({"path":"calc.sh"})"}},
+        {Call{
+            "b",
+            "edit",
+            R"j({"path":"calc.sh","edits":[{"old":"add \"$@\"","new":"add \"$@\" # NOLINT"}]})j"}},
+        {report("done")},
+    });
+    r.put("test.sh", "# NOLINT was here before\n"); // the user's own uncommitted change
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.out.contains("Gate loosened by this run:"));
+    CHECK(result.out.contains("calc.sh:"));
+    CHECK_FALSE(result.out.contains("- test.sh:"));
+}
+
+TEST_CASE("e2e: a check loosened in a new file nobody added to git is reported too", "[e2e]") {
+    const auto r = rig({
+        {Call{"w", "write", R"({"path":"new.test.js","content":"a();\nit.skip('adds')\n"})"}},
+        {report("done")},
+    });
+    r.put("mine.test.js", "it.skip('the user is at it')\n");
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.out.contains("- new.test.js:2 test skipped"));
+    CHECK_FALSE(result.out.contains("mine.test.js"));
+}
+
+TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2e]") {
+    const auto r = rig({
+        {Call{"w",
+              "bash",
+              R"j({"command":"printf \"it('one')\\nit.skip('two')\\n\" > mine.test.js"})j"}},
+        {report("done")},
+    });
+    r.put("mine.test.js", "it.skip('one')\nit('two')\n");
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.out.contains("- mine.test.js:2 test skipped"));
+}
+
+TEST_CASE("e2e: a finished run is not done again when lol dies in its last git call", "[e2e]") {
+    auto r = rig({{report("ALL-DONE")}, {report("hello to you")}});
+    const auto bin = r.world.home() / "bin";
+    std::filesystem::create_directories(bin);
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    const std::string real = path ? path : "/usr/bin:/bin";
+    const auto asked = bin / "asked"; // the gate check's diff: first the baseline, then the last
+    std::ofstream(bin / "git") << std::format("#!/bin/sh\n"
+                                              "if [ \"$2\" = --no-color ]; then\n"
+                                              "  [ -e '{0}' ] && touch '{0}.again' && sleep 20\n"
+                                              "  touch '{0}'\n"
+                                              "fi\n"
+                                              "PATH='{1}' exec git \"$@\"\n",
+                                              asked.string(),
+                                              real);
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    r.world.set(std::format("PATH={}:{}", bin.string(), real));
+    auto lol = r.world.start(r.repo.root(), {"-p", "THE-GOAL"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    const auto until = std::chrono::steady_clock::now() + 60s;
+    while (!std::filesystem::exists(asked.string() + ".again") &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(20ms);
+    }
+    REQUIRE(std::filesystem::exists(asked.string() + ".again"));
+    lol->signal(SIGKILL);
+    REQUIRE(lol->wait(10s).has_value());
+    std::filesystem::remove(asked);
+    std::filesystem::remove(asked.string() + ".again");
+    const auto again = r.run({"-c", "-p", "hello"});
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    CHECK(r.requests_with("lol was closed before this run was done") == 0);
+}
+
+TEST_CASE("e2e: a gate loosened by the first edit is reported however slow git is", "[e2e]") {
+    auto r = rig({
+        {Call{"b", "bash", R"({"command":"echo '# NOLINT' >> calc.sh"})"}},
+        {report("done")},
+    });
+    const auto bin = r.world.home() / "bin";
+    std::filesystem::create_directories(bin);
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    const std::string real = path ? path : "/usr/bin:/bin";
+    std::ofstream(bin / "git") << std::format("#!/bin/sh\n[ \"$2\" = --no-color ] && sleep 2\n"
+                                              "PATH='{}' exec git \"$@\"\n",
+                                              real);
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    r.world.set(std::format("PATH={}:{}", bin.string(), real));
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.out.contains("Gate loosened by this run:"));
+}
+
+TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and gaps", "[e2e]") {
+    const auto fail = std::make_shared<std::atomic<bool>>(true);
+    auto r = rig(
+        {
+            {Call{"d", "done_when", R"({"items":["DONE-WHEN-ONE"]})"},
+             Call{"l", "todo", R"({"items":[{"text":"TODO-ONE","status":"in_progress"}]})"}},
+            {report("first try")},
+            {report("second try")},
+            {report("third try")},
+        },
+        [fail](const HttpRequest& q) -> std::optional<HttpResponse> {
+            return *fail && q.method == "POST" && q.body.contains("Not done yet") &&
+                           !q.body.contains("You are the judge")
+                       ? std::optional{error_of(400, "invalid_request_error", "cut")}
+                       : std::nullopt;
+        });
+    r.model.judge({ScriptedModel::not_met("GAP-ONE"), ScriptedModel::met()});
+    const auto cut = r.run({"-p", "/feature THE-GOAL"});
+    INFO(show(cut));
+    REQUIRE(cut.exit.code == 2);
+
+    *fail = false;
+    const auto before = r.provider->requests().size();
+    const auto resumed = r.run({"-c", "-p", "and hurry"});
+    INFO(show(resumed));
+    INFO(r.model.misses_text());
+    CHECK(resumed.exit.code == 0);
+    bool told = false;
+    bool judged = false;
+    const auto requests = r.provider->requests();
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& body = requests[i].body;
+        told = told || (body.contains("lol was closed before this run was done") &&
+                        body.contains("DONE-WHEN-ONE") && body.contains("- GAP-ONE") &&
+                        body.contains("and hurry"));
+        judged = judged || (body.contains("You are the judge") && body.contains("THE-GOAL") &&
+                            body.contains("- DONE-WHEN-ONE"));
+    }
+    CHECK(told);
+    CHECK(judged);
+}

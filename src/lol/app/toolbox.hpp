@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace lol::app {
 
@@ -34,8 +35,15 @@ public:
     boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,
                                                     const agent::CallContext& ctx) override;
 
+    // Children see it as LOL_SESSION_ID. Before the first call.
+    void set_session(std::string id) { where_.session_id = std::move(id); }
+
     // The named agent's per-turn tool guards start over; every other agent's stay.
     void begin_turn(std::string_view agent) override;
+    void begin_step(std::string_view agent) override;
+    [[nodiscard]] std::filesystem::path cwd(std::string_view agent,
+                                            const std::filesystem::path& start) override;
+    [[nodiscard]] std::shared_ptr<tools::Reminders> reminders(std::string_view agent) override;
 
     // The state of one agent (main's reminders are drained by the REPL between turns too).
     [[nodiscard]] tools::AgentState& state(std::string_view agent);

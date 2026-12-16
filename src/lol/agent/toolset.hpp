@@ -36,6 +36,17 @@ public:
 
     void begin_turn(std::string_view agent) override { base_.begin_turn(agent); }
 
+    void begin_step(std::string_view agent) override { base_.begin_step(agent); }
+
+    [[nodiscard]] std::filesystem::path cwd(std::string_view agent,
+                                            const std::filesystem::path& start) override {
+        return base_.cwd(agent, start);
+    }
+
+    [[nodiscard]] std::shared_ptr<tools::Reminders> reminders(std::string_view agent) override {
+        return base_.reminders(agent);
+    }
+
     boost::asio::awaitable<CallOutcome> call(const provider::ToolCall& call,
                                              const CallContext& ctx) override;
 

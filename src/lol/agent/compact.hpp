@@ -5,6 +5,7 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -56,11 +57,17 @@ struct Pins {
     [[nodiscard]] std::string render() const;
 };
 
+// What a model with this window (0 = unknown) keeps verbatim: a quarter of it at most, so the
+// summary, the prompt and the reply fit beside it.
+[[nodiscard]] constexpr std::int64_t verbatim_budget(std::int64_t window) {
+    return window > 0 ? std::min(kKeepVerbatimTokens, window / 4) : kKeepVerbatimTokens;
+}
+
 class Compactor {
 public:
     // `prompt` = prompts/compact.md; `model` = the compact role's model; `input_budget` = the
-    // tokens that model takes in (its window minus its output), 0 = no limit.
-    Compactor(Model& provider, std::string model, std::string prompt, std::int64_t input_budget)
+    // tokens that model takes in, 0 = its window minus its output, when the model knows them.
+    Compactor(Model& provider, std::string model, std::string prompt, std::int64_t input_budget = 0)
         : provider_(provider)
         , model_(std::move(model))
         , prompt_(std::move(prompt))
@@ -68,9 +75,12 @@ public:
 
     // Step 2: the summary call, sent as the last message of the full history (a cache hit) or,
     // past the compact model's input budget, of the newest part that fits; then history =
-    // summary + pins + the last ~20k tokens verbatim, with their stale usage readings dropped.
-    [[nodiscard]] boost::asio::awaitable<std::expected<void, std::string>>
-    summarise(std::vector<provider::Message>& history, std::string_view system, const Pins& pins);
+    // summary + pins + the last `keep` tokens verbatim, with their stale usage readings dropped.
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
+    summarise(std::vector<provider::Message>& history,
+              std::string_view system,
+              const Pins& pins,
+              std::int64_t keep = kKeepVerbatimTokens);
 
 private:
     Model& provider_;

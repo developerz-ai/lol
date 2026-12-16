@@ -78,6 +78,11 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
         info.tools = contains(params, "tools");
         info.reasoning = contains(params, "reasoning") || contains(params, "include_reasoning");
     }
+    if (const auto* shape = json::object_at(m, "architecture")) { // OpenRouter
+        if (const auto* inputs = json::array_at(*shape, "input_modalities")) {
+            info.images = contains(inputs, "image");
+        }
+    }
     return info;
 }
 
@@ -290,6 +295,11 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
             if (const auto* r = m->if_contains("reasoning"); r != nullptr && r->is_bool()) {
                 info.reasoning = r->get_bool();
             }
+            if (const auto* shape = json::object_at(*m, "modalities")) {
+                if (const auto* inputs = json::array_at(*shape, "input")) {
+                    info.images = contains(inputs, "image");
+                }
+            }
             if (const auto date = json::string_at(*m, "release_date"); date.size() == 10) {
                 if (const auto t = parse_rfc3339(std::string{date} + "T00:00:00Z")) {
                     info.created = unix_seconds(*t);
@@ -385,6 +395,9 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
         }
         if (!m.reasoning) {
             m.reasoning = d.reasoning;
+        }
+        if (!m.images) {
+            m.images = d.images;
         }
         if (m.created == 0) {
             m.created = d.created;

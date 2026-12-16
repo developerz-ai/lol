@@ -3,6 +3,7 @@
 #include "lol/agent/imports.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/prompt/library.hpp"
+#include "lol/tools/skill.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -17,14 +18,17 @@
 namespace lol::agent {
 
 struct Invocation {
-    enum class Kind { goal, feature, planx, init, compact, autocompact, repo, unknown };
+    enum class Kind { goal, feature, planx, init, compact, autocompact, repo, skill, unknown };
 
     Kind kind = Kind::goal;
     std::string name; // without the slash
     std::string args;
 };
 
-[[nodiscard]] Invocation parse_input(std::string_view line, const imports::CommandCatalog& catalog);
+// A built-in wins over a repo command, which wins over a skill of the same name.
+[[nodiscard]] Invocation parse_input(std::string_view line,
+                                     const imports::CommandCatalog& catalog,
+                                     const tools::SkillSource* skills = nullptr);
 
 // A prompt-bearing invocation, ready to run.
 struct Prepared {
@@ -34,7 +38,7 @@ struct Prepared {
     std::string model; // a repo command's `model:`; empty = staff default
 };
 
-// goal / feature / planx / init / repo. A repo `feature`, `planx` or `init` overrides the
+// goal / feature / planx / init / repo / skill. A repo `feature`, `planx` or `init` overrides the
 // built-in and gets lol's footer.
 [[nodiscard]] boost::asio::awaitable<std::expected<Prepared, std::string>>
 prepare(const Invocation& inv,
@@ -42,7 +46,8 @@ prepare(const Invocation& inv,
         const imports::CommandCatalog& catalog,
         Shell& shell,
         std::filesystem::path root,
-        std::string_view scratch_dir);
+        std::string_view scratch_dir,
+        const tools::SkillSource* skills = nullptr);
 
 // Shell-like split: whitespace separates, quotes group, backslash escapes.
 [[nodiscard]] std::vector<std::string> split_args(std::string_view args);

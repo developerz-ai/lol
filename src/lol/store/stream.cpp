@@ -16,7 +16,6 @@ Result<StreamingMessage> StreamingMessage::begin(
                                           .content_json = "null",
                                           .model = std::move(model),
                                           .tokens = {},
-                                          .snapshot_tree = std::nullopt,
                                           .complete = false},
                                now());
     if (!id) {

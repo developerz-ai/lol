@@ -16,10 +16,10 @@ lol never creates `.lol/` inside a repo. It reads `.opencode/`, `.codex/`, `.cur
 
 ## `lol.db` schema (sketch)
 ```sql
-sessions   (id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, updated_at, status,
+sessions   (id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, updated_at, status, run_json,
             message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, cost_usd)   -- counter caches
 messages   (id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached,
-            snapshot_tree, complete, created_at)   -- complete = 0 while a streamed message is partial
+            complete, created_at)
 usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd, at)
 usage_daily(day, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd)  -- rollups of pruned sessions
 catalog    (profile, provider, model_id, context, price_in, price_out, fetched_at)
@@ -29,9 +29,10 @@ heavy_queue(id, pid, pid_start, host, repo, cmd, requested_at)   -- FIFO waiters
 procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started_at)  -- child groups to reap after a crash
 ```
 `scope` is the retention key (repo root, else cwd). `cost_usd` is NULL while no price is known (shown blank, never `$0`); on a session it includes its subagents, and `tokens_subs` is their tokens.
-- Messages are written as they stream: the row exists from the first delta and is checkpointed every 2 s, so a crash loses at most the last 2 s of a partial message. `lol -c` resumes from the DB.
+- `run_json` = the unfinished run (goal, done-when, gaps, its command's model, paused or not) and the todo list ([04](04-commands.md) § `/resume`).
+- Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned: the live stream writer, which stores a reply while it streams (checkpoint every 2 s; `complete` = 0 until it ends).
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
-- Migrations: `PRAGMA user_version`, forward-only, run on open.
+- Migrations: `PRAGMA user_version`, forward-only, run on open. One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused).
 
 ## One process per session
 Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover).
@@ -46,9 +47,9 @@ Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is >
 |---|---|
 | sessions | enforce the latest-4 rule across every repo seen; drop sessions whose repo dir no longer exists |
 | db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % |
-| logs | rotate `~/.lol/logs/` (5 × 5 MB) |
+| logs | no job: the logger itself keeps five files of 5 MB (`lol.log`, `lol.1.log` … `lol.4.log`) in `~/.lol/logs/`, and nothing else there is ever touched |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/` |
-| snapshots | delete snapshot stores of pruned sessions; `git gc --prune=now --quiet` on the rest |
+| snapshots | delete `~/.lol/snap/<session>/` of pruned sessions: only the files undo's records name, then the directory if that left it empty. Nothing under `~/.lol/snap/` is ever deleted recursively. Anything else stays: files of yours, a directory with a record that cannot be read, a copy no record names (lol died between writing the two; a known limit), the `*.git` stores of an earlier lol. Nothing proves those are ours to delete, and you can remove those by hand |
 | worktrees | planned, not built: naming the merged ones in `.claude/worktrees/`, and removing them. Startup never deletes a worktree or a branch; removing first needs a quarantine, because a process still inside a checkout can save there at any moment |
 | heavy | delete `heavy_slots` rows whose pid is dead |
 | catalog | refetch model lists older than 24 h, lazily on next `/model` |

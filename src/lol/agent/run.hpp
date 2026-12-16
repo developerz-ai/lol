@@ -7,6 +7,7 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -23,9 +24,6 @@ public:
     void set_done_when(std::vector<std::string> items);
     void set_gaps(std::vector<std::string> gaps);
     [[nodiscard]] Pins pins() const;
-
-    // The pins the agent's compactor reads; refreshed by `set_*`.
-    [[nodiscard]] const Pins& live_pins() const { return pins_; }
 
 private:
     mutable std::mutex mu_;
@@ -49,6 +47,7 @@ struct RunResult {
     };
 
     Status status = Status::done;
+    Failure::Cause cause = Failure::Cause::other; // of a failed run
     std::string report;
     std::vector<Verdict> verdicts;
 };
@@ -57,6 +56,8 @@ struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
     CommandLog& commands;
+    // What still works in the background when the agent reports; the judge is told.
+    std::function<std::vector<std::string>()> running{};
 };
 
 inline constexpr int kReportShapeNudges = 2;

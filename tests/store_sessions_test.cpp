@@ -288,24 +288,20 @@ TEST_CASE("messages: clear empties one session, and seq starts over", "[store]")
 TEST_CASE("messages: seq follows insertion, partial ones are listed as partial", "[store]") {
     Fixture f;
     const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
-    const auto m1 =
-        messages::append(f.db, id, {.role = "user", .content_json = R"({"t":1})"}, f.clock.at())
-            .value();
+    REQUIRE(
+        messages::append(f.db, id, {.role = "user", .content_json = R"({"t":1})"}, f.clock.at()));
     const auto m2 = messages::append(f.db,
                                      id,
                                      {.role = "assistant",
                                       .content_json = "null",
                                       .model = "m",
                                       .tokens = {},
-                                      .snapshot_tree = std::nullopt,
                                       .complete = false},
                                      f.clock.at())
                         .value();
-    REQUIRE(messages::set_snapshot(f.db, m1, "abc123"));
     auto list = messages::list(f.db, id).value();
     REQUIRE(list.size() == 2);
     CHECK(list[0].seq == 1);
-    CHECK(list[0].snapshot_tree == "abc123");
     CHECK(list[1].seq == 2);
     CHECK_FALSE(list[1].complete);
 

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <expected>
 #include <string>
+#include <vector>
 
 namespace lol::tools {
 
@@ -48,5 +49,10 @@ struct BuiltinOptions {
 // Registers the built-ins in their fixed order (part of the cached prompt prefix).
 [[nodiscard]] std::expected<void, std::string> register_builtins(Registry& registry,
                                                                  BuiltinOptions options);
+
+// "<tool> needs <service>" for every registered tool whose collaborator is missing. A null service
+// makes the tool answer "not available" for ever, so a session with one refuses to start.
+[[nodiscard]] std::vector<std::string> unmet_needs(const Registry& registry,
+                                                   const Services& services);
 
 } // namespace lol::tools

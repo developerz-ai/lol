@@ -1,0 +1,88 @@
+#pragma once
+
+// What the tools borrow from the app besides the network (tools::Services): the skills index, the
+// machine-wide heavy queue and the cheap-model pass over a web page.
+
+#include "lol/agent/imports.hpp"
+#include "lol/agent/ports.hpp"
+#include "lol/prompt/library.hpp"
+#include "lol/store/db.hpp"
+#include "lol/tools/heavy.hpp"
+#include "lol/tools/skill.hpp"
+#include "lol/tools/web/summarizer.hpp"
+
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::app {
+
+// The skills the prompt's index lists, project > user > built-in, read when asked for.
+class SkillIndex final : public tools::SkillSource {
+public:
+    // Both outlive the index.
+    SkillIndex(const agent::imports::SkillCatalog& skills, const prompt::Library& library)
+        : skills_(skills), library_(library) {}
+
+    [[nodiscard]] std::optional<tools::SkillBody> find(std::string_view name) const override;
+    [[nodiscard]] std::vector<std::string> names() const override;
+
+private:
+    const agent::imports::SkillCatalog& skills_;
+    const prompt::Library& library_;
+};
+
+// store::heavy as the bash tool sees it. A lease keeps the connection alive, so one a background
+// command still holds may outlive the gate.
+class HeavyQueue final : public tools::HeavyGate {
+public:
+    // `db`: a connection of its own. `slots`: how many heavy commands this machine runs at once.
+    HeavyQueue(store::Db db, std::string repo, int slots);
+
+    [[nodiscard]] boost::asio::awaitable<
+        std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
+    acquire(std::string label) override;
+
+private:
+    struct Ledger {
+        explicit Ledger(store::Db d) : db(std::move(d)) {}
+
+        std::mutex mutex; // a Db is one thread at a time
+        store::Db db;
+    };
+
+    class Lease;
+
+    std::shared_ptr<Ledger> ledger_;
+    std::string repo_;
+    int slots_;
+};
+
+// The commands a CLAUDE.md `## Commands` block calls the gate (`bin/check   # THE gate`): heavy
+// whatever their name says (contracts § 8).
+[[nodiscard]] std::vector<std::string> gate_commands(std::string_view instructions);
+
+// `web {question}`: the explore role's model reads the page, the main context only the answer.
+class PageReader final : public tools::Summarizer {
+public:
+    // `template_text` = prompts/web.md; `model` names the model at the time of each call.
+    PageReader(agent::Model& provider,
+               std::function<std::string()> model,
+               std::string template_text)
+        : provider_(provider), model_(std::move(model)), template_(std::move(template_text)) {}
+
+    [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
+    answer(std::string_view question, std::string_view page) override;
+
+private:
+    agent::Model& provider_;
+    std::function<std::string()> model_;
+    std::string template_;
+};
+
+} // namespace lol::app

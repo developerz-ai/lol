@@ -4,6 +4,7 @@
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 
+#include <format>
 #include <utility>
 
 namespace lol::app {
@@ -128,6 +129,15 @@ void JsonEvents::judge(bool met, const std::vector<std::string>& gaps) {
         list.emplace_back(clean(g));
     }
     emit({{"t", "judge"}, {"verdict", met ? "met" : "not_met"}, {"gaps", std::move(list)}});
+}
+
+void JsonEvents::park(std::chrono::system_clock::time_point until) {
+    emit({{"t", "park"},
+          {"until", std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(until))}});
+}
+
+void JsonEvents::notice(std::string_view text) {
+    emit({{"t", "notice"}, {"text", clean(text)}});
 }
 
 void JsonEvents::done(int exit, std::string_view report) {

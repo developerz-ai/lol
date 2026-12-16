@@ -61,6 +61,7 @@ struct Evidence {
     std::string diff_stat;               // `git diff --stat <start>` + untracked files
     std::string pr_states;               // `gh pr list --author @me …`, or why it is missing
     std::string status_yml;              // of a plan named in the goal
+    std::vector<std::string> running;    // background commands and agents still at work
     std::uint64_t epoch = 0;             // the log's change epoch at collection
     std::uint64_t diff_hash = 0;         // of the full diff: a new attempt the stat cannot show
 
@@ -99,7 +100,7 @@ public:
     Judge(Model& provider, std::string model, std::string prompt)
         : provider_(provider), model_(std::move(model)), prompt_(std::move(prompt)) {}
 
-    [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, std::string>> judge(
+    [[nodiscard]] boost::asio::awaitable<std::expected<Verdict, Failure>> judge(
         std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence);
 
 private:

@@ -1,0 +1,184 @@
+#include "lol/app/tool_services.hpp"
+
+#include "lol/agent/history.hpp"
+#include "lol/prompt/render.hpp"
+#include "lol/provider/events.hpp"
+#include "lol/store/clock.hpp"
+#include "lol/store/heavy.hpp"
+#include "lol/tools/fs.hpp"
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <optional>
+#include <utility>
+
+namespace lol::app {
+
+namespace asio = boost::asio;
+
+std::optional<tools::SkillBody> SkillIndex::find(std::string_view name) const {
+    const auto* skill = skills_.find(name);
+    if (skill == nullptr) {
+        return std::nullopt;
+    }
+    if (skill->builtin) {
+        const auto text = library_.get(skill->path);
+        return text ? std::optional{tools::SkillBody{.text = std::string{*text}, .dir = {}}}
+                    : std::nullopt;
+    }
+    auto text = tools::read_file(skill->path, agent::imports::kMaxInlineFile);
+    if (!text) {
+        return std::nullopt; // gone or too big since the index was built
+    }
+    return tools::SkillBody{.text = std::move(*text),
+                            .dir = std::filesystem::path{skill->path}.parent_path()};
+}
+
+std::vector<std::string> SkillIndex::names() const {
+    std::vector<std::string> out;
+    out.reserve(skills_.skills.size());
+    for (const auto& skill : skills_.skills) {
+        out.push_back(skill.name);
+    }
+    return out;
+}
+
+class HeavyQueue::Lease final : public tools::HeavyLease {
+public:
+    Lease(std::shared_ptr<Ledger> ledger, store::heavy::Slot slot)
+        : ledger_(std::move(ledger)), slot_(std::move(slot)) {}
+
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+    Lease(Lease&&) = delete;
+    Lease& operator=(Lease&&) = delete;
+
+    ~Lease() override {
+        const std::scoped_lock lock(ledger_->mutex);
+        slot_.reset();
+    }
+
+private:
+    std::shared_ptr<Ledger> ledger_;
+    std::optional<store::heavy::Slot> slot_;
+};
+
+HeavyQueue::HeavyQueue(store::Db db, std::string repo, int slots)
+    : ledger_(std::make_shared<Ledger>(std::move(db))), repo_(std::move(repo)), slots_(slots) {
+}
+
+asio::awaitable<std::expected<std::unique_ptr<tools::HeavyLease>, std::string>>
+HeavyQueue::acquire(std::string label) {
+    constexpr auto kRetry = std::chrono::seconds{2};
+
+    // The place in the queue, left under the lock however the wait ends (Esc included).
+    struct Place {
+        std::shared_ptr<Ledger> ledger;
+        std::optional<store::heavy::Ticket> ticket;
+
+        explicit Place(std::shared_ptr<Ledger> l) : ledger(std::move(l)) {}
+
+        Place(const Place&) = delete;
+        Place& operator=(const Place&) = delete;
+        Place(Place&&) = delete;
+        Place& operator=(Place&&) = delete;
+
+        ~Place() {
+            const std::scoped_lock lock(ledger->mutex);
+            ticket.reset();
+        }
+    } place{ledger_};
+
+    {
+        const std::scoped_lock lock(ledger_->mutex);
+        auto queued = store::heavy::Ticket::enqueue(ledger_->db,
+                                                    {.repo = repo_, .cmd = std::move(label)},
+                                                    slots_,
+                                                    std::chrono::system_clock::now());
+        if (!queued) {
+            co_return std::unexpected(queued.error().message);
+        }
+        place.ticket.emplace(std::move(*queued));
+    }
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (;;) {
+        {
+            const std::scoped_lock lock(ledger_->mutex);
+            auto taken = place.ticket->try_take(std::chrono::system_clock::now());
+            if (!taken) {
+                co_return std::unexpected(taken.error().message);
+            }
+            if (auto& slot = *taken; slot.has_value()) {
+                co_return std::make_unique<Lease>(ledger_, std::move(*slot));
+            }
+        }
+        timer.expires_after(kRetry);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+}
+
+std::vector<std::string> gate_commands(std::string_view instructions) {
+    const auto trim = [](std::string_view s) {
+        const auto from = s.find_first_not_of(" \t\r`");
+        return from == std::string_view::npos
+                   ? std::string_view{}
+                   : s.substr(from, s.find_last_not_of(" \t\r`") - from + 1);
+    };
+    std::vector<std::string> gates;
+    bool in_commands = false;
+    while (!instructions.empty()) {
+        const auto line = instructions.substr(0, instructions.find('\n'));
+        instructions.remove_prefix(std::min(instructions.size(), line.size() + 1));
+        if (line.starts_with("## ") || line.starts_with("# ")) {
+            in_commands = line.contains("Commands");
+            continue;
+        }
+        const auto hash = line.find(" #");
+        if (!in_commands || hash == std::string_view::npos) {
+            continue;
+        }
+        std::string note{line.substr(hash + 2)};
+        std::ranges::transform(
+            note, note.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!note.contains("gate")) {
+            continue;
+        }
+        auto command = line.substr(0, hash);
+        command = trim(command.substr(0, command.find_first_of("<["))); // `bin/check <paths>`
+        if (!command.empty() && !std::ranges::contains(gates, command)) {
+            gates.emplace_back(command);
+        }
+    }
+    return gates;
+}
+
+asio::awaitable<std::expected<std::string, std::string>>
+PageReader::answer(std::string_view question, std::string_view page) {
+    const std::array vars{prompt::Var{"question", question}, prompt::Var{"page", page}};
+    auto text = prompt::render(template_, vars);
+    if (!text) {
+        co_return std::unexpected("prompts/web.md: " + text.error().message);
+    }
+    provider::Request request;
+    request.model = model_();
+    request.messages.push_back(agent::user_message(std::move(*text)));
+    request.max_tokens = 4096;
+    provider::NullSink sink;
+    auto reply = co_await provider_.stream(request, sink);
+    if (!reply) {
+        co_return std::unexpected(provider::describe(reply.error()));
+    }
+    auto answer = provider::text_of(*reply);
+    if (answer.empty()) {
+        co_return std::unexpected("the model returned no text");
+    }
+    co_return answer;
+}
+
+} // namespace lol::app

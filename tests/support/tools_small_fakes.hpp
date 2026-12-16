@@ -41,13 +41,30 @@ private:
 
 class FakeSnapshots final : public tools::Snapshots {
 public:
-    std::expected<std::vector<std::filesystem::path>, std::string> next;
+    std::expected<tools::Restored, std::string> next;
     std::vector<int> calls;
 
-    boost::asio::awaitable<std::expected<std::vector<std::filesystem::path>, std::string>>
-    restore(int steps) override {
+    std::expected<std::uint64_t, std::string>
+    before_write(std::string_view /*agent*/,
+                 std::uint64_t /*step*/,
+                 const std::filesystem::path& /*path*/,
+                 std::optional<std::string_view> /*old*/) override {
+        return 0;
+    }
+
+    std::expected<void, std::string> written(std::uint64_t /*record*/,
+                                             std::string_view /*bytes*/) override {
+        return {};
+    }
+
+    void not_written(std::uint64_t /*record*/) override {}
+
+    void ran_command(std::string_view /*agent*/, std::uint64_t /*step*/) override {}
+
+    std::expected<tools::Restored, std::string> restore(int steps,
+                                                        std::string_view /*agent*/) override {
         calls.push_back(steps);
-        co_return next;
+        return next;
     }
 };
 
