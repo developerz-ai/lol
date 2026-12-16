@@ -53,7 +53,14 @@ private:
     const config::Scrubber* scrubber_ = nullptr;
     std::vector<agent::Observer*> sinks_;
     std::mutex mutex_; // guards held_: agents stream from their own strands
-    std::map<std::string, config::ScrubStream, std::less<>> held_; // agent → its open text
+
+    // An agent's open text: what may be the start of a key, and of an escape code.
+    struct Held {
+        config::ScrubStream keys;
+        std::string code;
+    };
+
+    std::map<std::string, Held, std::less<>> held_;
 };
 
 // Tokens and money of the session. Fed by the router (cost, known only there) and checked
@@ -83,6 +90,10 @@ public:
 
     [[nodiscard]] Totals totals() const;
 
+    // What --max-cost still allows; nullopt without a cap. It goes by what the cap counts, which
+    // is more than `cost_usd` says when a price is missing.
+    [[nodiscard]] std::optional<double> left_usd() const;
+
     [[nodiscard]] bool over_budget() const { return tripped_; }
 
 private:
@@ -96,6 +107,10 @@ private:
     double ceiling_usd_ = 0; // what the cap compares with
     std::atomic<bool> tripped_{false};
 };
+
+// Writes `text` to stderr in one piece. A stderr that takes nothing (its reader is gone, a full
+// disk) is no reason to end a run, so nothing is thrown, as std::print would.
+void tell_stderr(std::string_view text) noexcept;
 
 // `lol -p` on stderr: why the run stands still, and what the user should know. stdout stays the
 // report's, or the --json stream's.
@@ -128,8 +143,12 @@ public:
     void on_park(std::chrono::system_clock::time_point until) override;
     void on_notice(std::string_view text) override;
 
+    // The run's numbers and its pulse, between the agents' events.
+    void status(const JsonEvents::Status& status);
+    void pulse(const JsonEvents::Pulse& pulse);
+
 private:
-    std::mutex mutex_; // one line at a time from any agent's strand
+    std::mutex mutex_; // one line at a time from any thread
     JsonEvents& events_;
     Price price_;
 };

@@ -56,7 +56,7 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 - `bash background` + `wait` tool semantics: the agent never polls with `sleep` loops; lol wakes it when the task exits or prints a matched line.
 - Long CI/PR waits: `gh run watch`-style blocking calls in background, one wake on completion.
 - **What holds a run.** A turn that ends while something it started still works is a wait, not an end: no judge call, no nudge for the report, nothing spent until the news arrives as the next user turn. A background subagent always holds the run (it may be mid-edit). A background command or a `pr` wait holds it until the agent writes its final report: with the report, the command is a server it leaves behind, and the judge is told what still runs. `lol -p` exits under the same rule.
-- After a run has ended, what still reports (a server that died, a `pr` wait) wakes main for one unjudged turn. Nothing wakes a run that Esc paused; the next line brings the news.
+- After a run has ended, what still reports (a server that died, a `pr` wait) wakes main for one unjudged turn. Nothing wakes main after an Esc, whatever it stopped; the next line brings the news.
 
 ## Errors
 - Tool error → returned to the model verbatim (exit code, stderr tail). It fixes and retries; lol never retries a tool by itself.

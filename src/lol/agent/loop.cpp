@@ -563,6 +563,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         } else {
             history_.push_back(user_message(std::move(user_text)));
         }
+        heard_ = true;
     }
     for (;;) {
         if (cancelled_) {

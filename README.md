@@ -10,7 +10,7 @@ Give it a goal. It plans, builds, verifies, ships, and tells you what it did. It
 <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
 
-> **Status `As of 2026-12-14`:** design done ([`docs/idea/`](docs/idea/README.md)), skeleton builds (`lol -v`). The agent is next ([roadmap](docs/idea/13-roadmap.md)).
+> **Status `As of 2026-12-16`:** v0.1, the first version that works end to end, on Linux x86_64 and aarch64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
 
 ## `/goal` your idea
 ```
@@ -21,12 +21,13 @@ One run, no questions. Typing the idea without `/goal` works too. Small tasks go
 
 Overrides: `/planx` plan only · `/feature` build only · `/init` set up a repo · `/resume` latest 4 sessions · `/model` pick the model.
 
-## Install (from M6)
+## Install
 ```bash
 curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 lol init        # providers: url + key, checked live
 lol             # in any repo
 ```
+The installer verifies the release signature, which needs OpenSSL 3 (`apk add openssl`, `apt-get install openssl`, `dnf install openssl`); without it, it installs nothing.
 
 ## Providers
 ```toml
@@ -39,16 +40,16 @@ key = "…"
 url = "https://api.z.ai/api/coding/paas/v4"
 key = "$ZAI_API_KEY"
 ```
-Model names come live from each provider. `/model opus` picks the orchestrator; lol picks the subagents' models. "using glm 5.4" changes the workers for one command.
+Model names come live from each provider. `/model opus` picks the model, and every role follows it. "using glm 5.4" changes the workers for one command.
 
 ## What you see
 ```
- spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 3 left · 2.4M tok · ~$3.10 → ~$7
- /goal sales dashboard · opus + glm · 28m
- ● api        adding /metrics/sales endpoint            12m   180k
- ● web        building the chart page                   9m    140k
+ spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10 → ~$7
+ /goal sales dashboard · opus + glm · 28m · ETA ~40m · PRs 1/4 · 6/9 done · 2.4M tok (subs 320k) · $3.10
+ ● worker:src/api   edit src/api/sales.ts               12m   180k
+ ● worker:src/web   bash bun test chart                  9m   140k
 ```
-Like a flight map: stage, ETA, PRs left, tokens and cost so far → at landing. Then results and decisions. Nothing else. The terminal title shows the same, so 40 windows stay readable.
+Like a flight map: stage, ETA, PRs merged of those opened, tokens and cost so far → at landing. Then results and decisions. Nothing else. The terminal title shows the same, so 40 windows stay readable.
 
 ## What it is
 - **Yolo only.** No permissions, no prompts, no settings.

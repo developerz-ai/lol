@@ -17,7 +17,7 @@
 #include <vector>
 
 // The prompt: isocline line editing with history in ~/.lol/history and Tab completion for
-// `/commands`, `@path`, `@<agent>` and `@model:` (01-cli § Keys, 10-ui § Layout). The input is
+// `/commands`, `@path` and `@<agent>` (01-cli § Keys, 10-ui § Layout). The input is
 // always live: what is typed while the agent works is handed over at once and the app queues it.
 namespace lol::ui {
 
@@ -49,7 +49,6 @@ struct Input {
 struct CompletionSource {
     std::vector<std::string> commands{}; // without the slash: built-in and imported
     std::vector<std::string> agents{};   // live subagents
-    std::vector<std::string> models{};   // catalog refs for `@model:`
     std::filesystem::path root{};        // `@path` is relative to this
 };
 
@@ -69,7 +68,7 @@ struct Completion {
 inline constexpr std::size_t kMaxCompletions = 50;
 
 // Completions for the word before the cursor. A word at the start that begins with `/` completes
-// commands; `@model:` models; `@` agents, then files and directories under `root`.
+// commands; `@` agents, then files and directories under `root`.
 [[nodiscard]] std::vector<Completion> complete(std::string_view before_cursor,
                                                const CompletionSource& source);
 
@@ -99,8 +98,11 @@ public:
     // user typed; the prompt then holds it, ready to edit. nullopt when nothing is queued (the
     // editor walks the history instead).
     [[nodiscard]] virtual std::optional<std::string> recall() = 0;
-    // True while a turn runs.
+    // True while something runs that interrupt() stops.
     [[nodiscard]] virtual bool busy() const = 0;
+
+    // True once the app is done with this REPL (it goes on in another session): run() returns.
+    [[nodiscard]] virtual bool leaving() const { return false; }
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -129,10 +131,10 @@ public:
     void set_completions(CompletionSource source);
 
     // Reads lines on this thread until Ctrl-D on an empty prompt, Ctrl-C twice within the quit
-    // window, or `/exit`. Keys: Esc on an empty prompt interrupts a running turn (on text it
-    // clears it); Ctrl-C clears text, else interrupts and arms quit; Enter on an empty prompt does
-    // nothing; ↑ on an empty prompt recalls the last queued message; Ctrl-O, Ctrl-T, Ctrl-S go
-    // to the handler.
+    // window, `/exit`, or a handler that is leaving(). Keys: Esc on an empty prompt interrupts a
+    // running turn (on text it clears it); Ctrl-C clears text, else interrupts and arms quit; Enter
+    // on an empty prompt does nothing; ↑ on an empty prompt recalls the last queued message;
+    // Ctrl-O, Ctrl-T, Ctrl-S go to the handler.
     [[nodiscard]] std::expected<void, Error> run();
 
     // The key decision, separate from isocline so it is testable: what `key` (an ASCII code) does

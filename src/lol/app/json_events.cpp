@@ -119,16 +119,30 @@ void JsonEvents::status(const Status& s) {
           {"tokens_subs", s.tokens_subs},
           {"cost_usd", number_or_null(s.cost_usd)},
           {"eta_s", number_or_null(s.eta_s)},
-          {"prs", json::array{s.prs_merged, s.prs_planned}},
+          {"prs", json::array{s.prs_merged, s.prs_opened}},
           {"progress", json::array{s.done_items, s.total_items}}});
 }
 
-void JsonEvents::judge(bool met, const std::vector<std::string>& gaps) {
+json::array JsonEvents::strings(const std::vector<std::string>& items) const {
     json::array list;
-    for (const auto& g : gaps) {
-        list.emplace_back(clean(g));
+    for (const auto& item : items) {
+        list.emplace_back(clean(item));
     }
-    emit({{"t", "judge"}, {"verdict", met ? "met" : "not_met"}, {"gaps", std::move(list)}});
+    return list;
+}
+
+void JsonEvents::pulse(const Pulse& p) {
+    emit({{"t", "pulse"},
+          {"done", strings(p.done)},
+          {"now", strings(p.now)},
+          {"next", strings(p.next)},
+          {"eta_s", number_or_null(p.eta_s)},
+          {"eta_range_s", number_or_null(p.eta_range_s)},
+          {"prs", {{"merged", p.prs_merged}, {"open", p.prs_open}}}});
+}
+
+void JsonEvents::judge(bool met, const std::vector<std::string>& gaps) {
+    emit({{"t", "judge"}, {"verdict", met ? "met" : "not_met"}, {"gaps", strings(gaps)}});
 }
 
 void JsonEvents::park(std::chrono::system_clock::time_point until) {

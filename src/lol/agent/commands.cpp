@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <format>
 #include <optional>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -93,6 +94,44 @@ std::string shell_quote(std::string_view arg) {
 
 } // namespace
 
+std::expected<std::string, std::string> attach_files(std::string_view text, const fs::path& root) {
+    const auto typed = text.substr(0, text.find("<stdin>\n"));
+    std::string blocks;
+    std::set<std::string_view> seen;
+    std::size_t budget = kIncludeTotalCap;
+    const auto there = [&root](std::string_view rel) {
+        const auto head = read_head_inside(root, rel, 0);
+        return head || head.error().kind != ContainedError::Kind::missing;
+    };
+    for (std::size_t i = 0; i < typed.size(); ++i) {
+        const bool word_start = i == 0 || std::string_view{" \t\n"}.contains(typed[i - 1]);
+        if (typed[i] != '@' || !word_start) {
+            continue;
+        }
+        // The whole word (`@app/[id].tsx`), without the punctuation the sentence put after it, or
+        // else what it starts with (`@notes.txt's`).
+        const auto word = typed.substr(i + 1, typed.find_first_of(" \t\n", i) - i - 1);
+        auto rel = word;
+        while (!rel.empty() && std::string_view{".,;:!?)]}>'\""}.contains(rel.back()) &&
+               !there(rel)) {
+            rel.remove_suffix(1);
+        }
+        if (!there(rel)) {
+            const auto* const end = std::ranges::find_if_not(word, path_char);
+            rel = word.substr(0, static_cast<std::size_t>(end - word.begin()));
+        }
+        if (rel.empty() || !there(rel) || !seen.insert(rel).second) {
+            continue; // `@someone`, a decorator, a typo: a word
+        }
+        auto block = file_block(root, rel, budget, true);
+        if (!block) {
+            return std::unexpected(std::move(block.error()));
+        }
+        blocks += "\n" + *block;
+    }
+    return blocks.empty() ? std::string{text} : std::format("{}\n{}", text, blocks);
+}
+
 std::vector<std::string> split_args(std::string_view args) {
     std::vector<std::string> out;
     std::string cur;
@@ -154,11 +193,8 @@ Invocation parse_input(std::string_view line,
     if (name == "init") {
         return Invocation{K::init, name, args};
     }
-    if (name == "compact") {
-        return Invocation{K::compact, name, args};
-    }
-    if (name == "autocompact") {
-        return Invocation{K::autocompact, name, args};
+    if (std::ranges::contains(kHousekeeping, name)) {
+        return Invocation{K::housekeeping, name, args};
     }
     if (catalog.find(name) != nullptr) {
         return Invocation{K::repo, name, args};
@@ -535,7 +571,11 @@ prepare(const Invocation& inv,
         if (inv.args.empty()) {
             co_return std::unexpected("nothing to do: type a goal");
         }
-        p.prompt = inv.args;
+        if (auto prompt = attach_files(inv.args, root)) {
+            p.prompt = std::move(*prompt);
+        } else {
+            co_return std::unexpected(prompt.error());
+        }
         p.goal = inv.args;
         p.judged = true; // a plain goal is /goal: the judge keeps it going (docs/idea/04)
         co_return p;
@@ -562,7 +602,11 @@ prepare(const Invocation& inv,
             co_return std::unexpected(
                 std::format("prompts/commands/{}.md is not embedded", inv.name));
         }
-        std::array vars{prompt::Var{"args", inv.args}, prompt::Var{"scratch_dir", scratch_dir}};
+        const auto args = attach_files(inv.args, root);
+        if (!args) {
+            co_return std::unexpected(args.error());
+        }
+        std::array vars{prompt::Var{"args", *args}, prompt::Var{"scratch_dir", scratch_dir}};
         auto text = prompt::render(*tmpl, vars);
         if (!text) {
             co_return std::unexpected(text.error().message);
@@ -606,12 +650,13 @@ prepare(const Invocation& inv,
         p.goal = std::string(trim(std::format("/{} {}", inv.name, inv.args)));
         co_return p;
     }
-    case K::compact:
-    case K::autocompact:
+    case K::housekeeping:
+        co_return std::unexpected(
+            std::format("/{} is answered by the REPL: start lol without -p", inv.name));
     case K::unknown:
         break;
     }
-    co_return std::unexpected(std::format("/{} is not a prompt", inv.name));
+    co_return std::unexpected(std::format("/{}: no such command", inv.name));
 }
 
 } // namespace lol::agent

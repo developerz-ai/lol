@@ -106,6 +106,11 @@ Decoded decode(std::string_view s, std::size_t i) noexcept {
     return {.cp = cp, .len = len};
 }
 
+// `(` in `ESC ( B`: more of the sequence follows.
+bool intermediate(char c) noexcept {
+    return c >= 0x20 && c <= 0x2F;
+}
+
 // Length of the escape sequence starting at `s[i]` (s[i] == ESC).
 std::size_t escape_len(std::string_view s, std::size_t i) noexcept {
     if (i + 1 >= s.size()) {
@@ -135,6 +140,14 @@ std::size_t escape_len(std::string_view s, std::size_t i) noexcept {
             ++j;
         }
         return j - i;
+    }
+    if (intermediate(kind)) {
+        auto j = i + 2;
+        while (j < s.size() && intermediate(s[j])) {
+            ++j;
+        }
+        const bool ends = j < s.size() && s[j] >= 0x30 && s[j] < 0x7F;
+        return j + (ends ? 1 : 0) - i;
     }
     return 2;
 }
@@ -371,7 +384,16 @@ std::string strip_ansi(std::string_view s) {
     return out;
 }
 
-std::string sanitize(std::string_view s) {
+namespace {
+
+// `\x1b[…m` with nothing but numbers in it.
+bool is_sgr(std::string_view seq) noexcept {
+    return seq.size() >= 3 && seq[1] == '[' && seq.back() == 'm' &&
+           seq.substr(2, seq.size() - 3).find_first_not_of("0123456789;:") ==
+               std::string_view::npos;
+}
+
+std::string cleaned(std::string_view s, bool keep_sgr) {
     std::string out;
     out.reserve(s.size());
     std::size_t i = 0;
@@ -383,7 +405,11 @@ std::string sanitize(std::string_view s) {
             break;
         }
         if (s[i] == '\x1b') {
-            i += escape_len(s, i);
+            const auto seq = s.substr(i, escape_len(s, i));
+            if (keep_sgr && is_sgr(seq)) {
+                out += seq;
+            }
+            i += seq.size();
             continue;
         }
         const auto [cp, len] = decode(s, i);
@@ -398,6 +424,34 @@ std::string sanitize(std::string_view s) {
         i += len;
     }
     return out;
+}
+
+} // namespace
+
+std::size_t open_escape(std::string_view s) noexcept {
+    constexpr std::size_t kLongest = 4096; // one that never ends must not hold a stream back
+    for (auto i = s.find('\x1b'); i != std::string_view::npos;) {
+        const auto seq = s.substr(i, escape_len(s, i));
+        if (i + seq.size() < s.size()) {
+            i = s.find('\x1b', i + seq.size());
+            continue;
+        }
+        const char kind = seq.size() > 1 ? seq[1] : '\0';
+        const bool ended = kind == '['
+                               ? seq.size() > 2 && seq.back() >= '\x40' && seq.back() != '\x7f'
+                           : kind == ']' ? seq.back() == '\a' || seq.ends_with("\x1b\\")
+                                         : seq.size() > 1 && !intermediate(seq.back());
+        return ended || seq.size() > kLongest ? s.size() : i;
+    }
+    return s.size();
+}
+
+std::string sanitize(std::string_view s) {
+    return cleaned(s, false);
+}
+
+std::string printable(std::string_view s) {
+    return cleaned(s, true);
 }
 
 } // namespace lol::ui::text

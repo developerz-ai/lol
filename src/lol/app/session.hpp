@@ -131,9 +131,9 @@ public:
     void on_wake(std::function<void()> waker);
     [[nodiscard]] Outcome run_wake();
 
-    // Esc: aborts the running turn and stops its subagents (any thread). Background commands
-    // and `pr` waits go on. With no run in flight the next one starts cancelled, until
-    // clear_cancel(): the caller clears it when it accepts a line.
+    // Esc: aborts the running turn or /compact and stops every subagent, also one whose run is
+    // over (any thread). Background commands and `pr` waits go on. With no run in flight the next
+    // one starts cancelled, until clear_cancel(): the caller clears it when it accepts a line.
     void cancel();
     void clear_cancel();
 
@@ -155,7 +155,8 @@ public:
                                                                std::string_view text);
 
     // Between runs: text the next run's model reads, without a turn of its own (`!cmd`).
-    void add_context(std::string text);
+    // Whether lol.db has it too.
+    bool add_context(std::string text);
 
     // `/undo`, between runs: what the last `steps` editing steps of any agent changed goes back.
     // No files = nothing to undo. When a file is not as lol left it, nothing
@@ -165,7 +166,18 @@ public:
     // The sessions `/resume` offers here, newest first.
     [[nodiscard]] std::expected<std::vector<store::Session>, Error> recent();
 
-    // `/compact`.
+    // Between runs: an unfinished run waits for the user's next line, after a resume too.
+    void pause();
+    // Does another lol have that session open?
+    [[nodiscard]] bool open_elsewhere(std::int64_t id) const;
+    // Is a subagent running? Any thread.
+    [[nodiscard]] bool agents_at_work() const;
+    // Subagents and background commands still running, for the judge.
+    [[nodiscard]] std::vector<std::string> at_work() const;
+    // Between runs: stops the subagents and waits, at most `limit`, until they spend no more.
+    void halt_agents(std::chrono::milliseconds limit = std::chrono::seconds{5});
+
+    // `/compact`, between runs; cancel() ends it. Refused once --max-cost is spent.
     [[nodiscard]] std::expected<void, std::string> compact_now();
     // `/autocompact N% | auto | off`, between runs: saved in lol.db for every session. The policy
     // as it now is.
@@ -248,10 +260,8 @@ public:
     // Waits for the startup tasks (maintenance) before exit.
     void finish_background();
 
-    // tools::Services hooks: every process group a tool (or the REPL's `!cmd`) starts, recorded in
-    // lol.db (the next start reaps it after a crash) and told to the guard (kill -9 of this lol).
-    std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
-    void on_exit(std::uint64_t token) noexcept;
+    // Of every command this session runs itself, the REPL's `!cmd` included.
+    [[nodiscard]] CommandOwner command_owner();
 
     // On a strand of its own: several threads run io_. Where `task` races two waits (`||`,
     // cancel_after), both can end on other threads, and the task resume, while this thread is
@@ -272,7 +282,10 @@ private:
 
     [[nodiscard]] std::expected<void, Error> open_store();
     [[nodiscard]] std::expected<void, Error> open_config();
-    [[nodiscard]] CommandOwner command_owner(); // of every command this session runs itself
+    // tools::Services hooks: every process group a tool starts, recorded in lol.db (the next start
+    // reaps it after a crash) and told to the guard (kill -9 of this lol).
+    std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
+    void on_exit(std::uint64_t token) noexcept;
     void probe_repo();
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();
@@ -305,8 +318,6 @@ private:
     [[nodiscard]] std::string work_json();
     // Stores work_json() with the session, and its status when given.
     void save_work(std::string_view status = {});
-    // Subagents and background commands still running, for the judge.
-    [[nodiscard]] std::vector<std::string> at_work() const;
 
     [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
 
@@ -330,6 +341,8 @@ private:
     using ToolRun = decltype(agent::LocalTool::run);
     static boost::asio::awaitable<agent::CallOutcome>
     run_with_catalog(Session& s, ToolRun run, provider::ToolCall call, agent::CallContext ctx);
+    static boost::asio::awaitable<std::expected<void, std::string>>
+    compact_history(Session& s, std::vector<provider::Message>& history);
     static boost::asio::awaitable<ModelListing> list_on_pool(Session& s,
                                                              std::vector<std::string> wanted);
     [[nodiscard]] ModelListing list_once(std::string_view only);
@@ -338,7 +351,11 @@ private:
     void start_background();
     // The first line typed names the session in the `-r` picker.
     void title_session(std::string_view line);
-    void save_history();
+    // With the last run's end, when that could not be saved then. False = nothing was saved.
+    bool save_history();
+    // What a run leaves: the messages, the run state and its status, together. Says so if it
+    // cannot.
+    void save_end(std::string status);
     [[nodiscard]] Error scrubbed(Error error) const;
     // Appends what `history` holds past the saved prefix, keys scrubbed; when a compaction or an
     // extended last message changed that prefix, the stored messages are replaced (any thread;
@@ -464,9 +481,11 @@ private:
     std::vector<provider::Message> history_;
     // Guards agent_ for cancel() from the UI thread, and main_model_ once the session is open.
     mutable std::mutex agent_mutex_;
+    std::function<void()> stop_compacting_; // set while compact_now() waits
     agent::Agent* agent_ = nullptr;
     std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
     bool end_saved_ = true;                // the last run's end is in lol.db
+    std::string end_status_;               // what its status is to be, when it is not
     agent::CompactPolicy autocompact_;     // guarded by agent_mutex_
     std::function<void()> waker_;          // guarded by agent_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check

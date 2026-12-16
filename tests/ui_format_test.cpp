@@ -1,4 +1,5 @@
 #include "lol/ui/format.hpp"
+#include "lol/ui/style.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -11,6 +12,8 @@ TEST_CASE("ui format: unknown and zero values", "[ui]") {
     CHECK(show::duration(-5s) == "0s");
     CHECK(show::money(0.0) == "<$0.01");
     CHECK(show::money_short(0.2) == "<$1");
+    CHECK(show::money_short(0.5) == "<$1"); // never "$0"
+    CHECK(show::money_short(1.0) == "$1");
 }
 
 TEST_CASE("ui format: tokens keep at most 3 significant digits", "[ui]") {
@@ -44,23 +47,6 @@ TEST_CASE("ui format: durations, estimates, money, ago", "[ui]") {
     CHECK(show::ago(3h) == "3 h ago");
     CHECK(show::ago(30h) == "yesterday");
     CHECK(show::ago(50h) == "2 days ago");
-}
-
-TEST_CASE("ui format: log line anatomy", "[ui]") {
-    const show::LogLine line{.model = "kimi-k3",
-                             .agent = "worker:src/net",
-                             .step = "3/5",
-                             .time = "21:47:03",
-                             .text = "bash ctest -R sse"};
-    CHECK(show::log_line(line, Style{}) ==
-          "[kimi-k3 worker:src/net 3/5 21:47:03] bash ctest -R sse");
-    CHECK(show::log_line(line, Style{.color = true}) ==
-          "[kimi-k3 \x1b[36mworker:src/net\x1b[39m \x1b[35m3/5\x1b[39m \x1b[2m21:47:03\x1b[22m] "
-          "bash ctest -R sse");
-    auto no_step = line;
-    no_step.step = "";
-    CHECK(show::log_line(no_step, Style{}) ==
-          "[kimi-k3 worker:src/net 21:47:03] bash ctest -R sse");
 }
 
 TEST_CASE("ui style: colour follows the TTY, NO_COLOR and TERM", "[ui]") {

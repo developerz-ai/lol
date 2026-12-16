@@ -2,18 +2,20 @@
 
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
+#include "lol/app/redact.hpp"
+#include "lol/ui/text.hpp"
 
 #include <boost/json/value.hpp>
 
 #include <cstdio>
 #include <ctime>
-#include <print>
+#include <format>
 #include <utility>
 
 namespace lol::app {
 
 std::string Fanout::clean(std::string_view text) const {
-    return scrubber_ == nullptr ? std::string{text} : scrubber_->scrub(text);
+    return scrubber_ == nullptr ? std::string{text} : scrub_text(*scrubber_, text);
 }
 
 void Fanout::send_text(std::string_view agent, std::string_view text) {
@@ -33,7 +35,8 @@ void Fanout::finish_text(std::string_view agent) {
         if (it == held_.end()) {
             return;
         }
-        rest = it->second.finish();
+        rest =
+            it->second.keys.push(ui::text::strip_ansi(it->second.code)) + it->second.keys.finish();
         held_.erase(it);
     }
     send_text(agent, rest);
@@ -49,9 +52,14 @@ void Fanout::on_text(std::string_view agent, std::string_view delta) {
         const std::scoped_lock lock(mutex_);
         auto it = held_.find(agent);
         if (it == held_.end()) {
-            it = held_.emplace(std::string{agent}, config::ScrubStream{*scrubber_}).first;
+            it = held_.emplace(std::string{agent}, Held{config::ScrubStream{*scrubber_}, {}}).first;
         }
-        ready = it->second.push(delta);
+        // Escape codes out first: one inside a key hides it. One still arriving waits.
+        auto& [keys, code] = it->second;
+        code += delta;
+        const auto whole = ui::text::open_escape(code);
+        ready = keys.push(ui::text::strip_ansi(std::string_view{code}.substr(0, whole)));
+        code.erase(0, whole);
     }
     send_text(agent, ready);
 }
@@ -60,10 +68,7 @@ void Fanout::on_tool(std::string_view agent, const provider::ToolCall& call) {
     finish_text(agent);
     auto shown = call;
     if (scrubber_ != nullptr) {
-        shown.args = scrub_json(boost::json::value(call.args), [this](std::string_view s) {
-                         return clean(s);
-                     }).as_object();
-        shown.raw_args = clean(call.raw_args);
+        scrub_args(shown, [this](std::string_view s) { return clean(s); });
     }
     for (auto* s : sinks_) {
         s->on_tool(agent, shown);
@@ -183,6 +188,11 @@ Ledger::Totals Ledger::totals() const {
     return totals_;
 }
 
+std::optional<double> Ledger::left_usd() const {
+    const std::scoped_lock lock(mutex_);
+    return max_cost_usd_.transform([this](double cap) { return cap - ceiling_usd_; });
+}
+
 void JsonObserver::on_text(std::string_view agent, std::string_view delta) {
     const std::scoped_lock lock(mutex_);
     events_.text(agent, delta);
@@ -234,18 +244,35 @@ void JsonObserver::on_notice(std::string_view text) {
     events_.notice(text);
 }
 
+void tell_stderr(std::string_view text) noexcept {
+    if (std::fwrite(text.data(), 1, text.size(), stderr) != text.size()) {
+        std::clearerr(stderr); // nobody is left to tell
+    }
+}
+
 void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
     const auto at = std::chrono::system_clock::to_time_t(until);
     std::tm local{};
     if (::localtime_r(&at, &local) == nullptr) {
-        std::println(stderr, "lol: ⏸ rate limited; resumes by itself");
+        tell_stderr("lol: ⏸ rate limited; resumes by itself\n");
         return;
     }
-    std::println(stderr, "lol: ⏸ rate limited; resumes {:02}:{:02}", local.tm_hour, local.tm_min);
+    tell_stderr(
+        std::format("lol: ⏸ rate limited; resumes {:02}:{:02}\n", local.tm_hour, local.tm_min));
 }
 
 void StderrObserver::on_notice(std::string_view text) {
-    std::println(stderr, "lol: {}", text);
+    tell_stderr(std::format("lol: {}\n", text));
+}
+
+void JsonObserver::status(const JsonEvents::Status& status) {
+    const std::scoped_lock lock(mutex_);
+    events_.status(status);
+}
+
+void JsonObserver::pulse(const JsonEvents::Pulse& pulse) {
+    const std::scoped_lock lock(mutex_);
+    events_.pulse(pulse);
 }
 
 } // namespace lol::app

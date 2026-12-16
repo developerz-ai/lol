@@ -1,0 +1,65 @@
+#pragma once
+
+#include "lol/agent/ports.hpp"
+#include "lol/ui/pulse.hpp"
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/strand.hpp>
+
+#include <chrono>
+#include <condition_variable>
+#include <expected>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+
+namespace lol::app {
+
+// Writes the progress pulse (10-ui § Progress pulse): one small model call over the run's state,
+// beside the run it describes. It goes through the session's model hub like every other call, so
+// its cost is in the ledger and counts toward --max-cost.
+class Pulser {
+public:
+    struct Written {
+        ui::Pulse pulse;
+        ui::PulseSnapshot state; // what it was written from
+    };
+
+    // Called once per start() that was not cancelled, on an io thread.
+    using Done = std::function<void(std::expected<Written, std::string>)>;
+
+    // `model` and `done`'s captures outlive this; the executor's threads run until it is gone.
+    Pulser(const boost::asio::any_io_executor& executor, agent::Model& model, Done done);
+    Pulser(const Pulser&) = delete;
+    Pulser& operator=(const Pulser&) = delete;
+    Pulser(Pulser&&) = delete;
+    Pulser& operator=(Pulser&&) = delete;
+    // Cancels the call in flight and waits for it to end.
+    ~Pulser();
+
+    // False when one is already being written. `pace` bounds the model's estimate.
+    [[nodiscard]] bool
+    start(std::string model_ref, ui::PulseSnapshot state, std::optional<std::chrono::seconds> pace);
+
+    // Drops the call in flight, if any: `done` is not called for it. Waits for it to end.
+    void cancel();
+
+private:
+    boost::asio::strand<boost::asio::any_io_executor> strand_;
+    agent::Model& model_;
+    Done done_;
+    std::mutex mutex_;
+    std::condition_variable ended_;
+    bool running_ = false;
+    bool dropped_ = false;
+    // strand_ only. Shared: the emit cancel() posts may run after this is gone.
+    std::shared_ptr<boost::asio::cancellation_signal> signal_ =
+        std::make_shared<boost::asio::cancellation_signal>();
+};
+
+// How often a run pulses: 10 minutes. LOL_TEST_PULSE_S shortens it, for the e2e tests alone.
+[[nodiscard]] std::chrono::seconds pulse_interval();
+
+} // namespace lol::app

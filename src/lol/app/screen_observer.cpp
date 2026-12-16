@@ -1,0 +1,100 @@
+#include "lol/app/screen_observer.hpp"
+
+#include "lol/agent/history.hpp"
+#include "lol/agent/judge.hpp"
+#include "lol/app/log.hpp"
+#include "lol/app/tool_facts.hpp"
+#include "lol/ui/format.hpp"
+#include "lol/ui/panel.hpp"
+#include "lol/ui/text.hpp"
+
+#include <format>
+#include <utility>
+
+namespace lol::app {
+
+void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
+    if (agent != "main") {
+        return;
+    }
+    const std::scoped_lock lock(mutex_);
+    print(markdown_.feed(delta));
+    const std::vector<std::string> preview{std::string{markdown_.pending()}};
+    screen_.set_preview(preview);
+}
+
+void ScreenObserver::on_tool(std::string_view agent, const provider::ToolCall& call) {
+    if (agent != "main") {
+        return;
+    }
+    const std::scoped_lock lock(mutex_);
+    flush_text();
+    calls_.insert_or_assign(call.id, call);
+}
+
+void ScreenObserver::on_tool_result(std::string_view agent, const provider::ToolResult& result) {
+    if (agent != "main") {
+        return;
+    }
+    const std::scoped_lock lock(mutex_);
+    const auto it = calls_.find(result.call_id);
+    if (it == calls_.end()) {
+        return;
+    }
+    if (worth_showing(it->second, result)) {
+        print({ui::tool_line(tool_line_of(it->second, result), screen_.size().cols, style_)});
+    }
+    calls_.erase(it);
+}
+
+void ScreenObserver::on_judge(const agent::Verdict& verdict) {
+    const std::scoped_lock lock(mutex_);
+    flush_text();
+    std::string line = verdict.met ? "✓ judge: met" : "✗ judge: not met";
+    for (const auto& gap : verdict.gaps) {
+        line += " · " + ui::text::sanitize(gap);
+    }
+    print({line});
+}
+
+void ScreenObserver::on_mail(std::string_view from, std::string_view to, std::string_view text) {
+    const std::scoped_lock lock(mutex_);
+    print({std::format("✉ {} → {}: {}", from, to, ui::text::sanitize(agent::first_line(text)))});
+}
+
+void ScreenObserver::on_park(std::chrono::system_clock::time_point until) {
+    const std::scoped_lock lock(mutex_);
+    print({std::format("⏸ out of fuel: goes on by itself at {}", ui::show::clock_hm(until))});
+}
+
+void ScreenObserver::on_notice(std::string_view text) {
+    const std::scoped_lock lock(mutex_);
+    print({"  " + ui::text::sanitize(agent::first_line(text))});
+}
+
+void ScreenObserver::end_run() {
+    const std::scoped_lock lock(mutex_);
+    flush_text();
+    calls_.clear(); // a cancelled call has no result
+}
+
+void ScreenObserver::say_all(const std::vector<std::string>& lines) {
+    const std::scoped_lock lock(mutex_);
+    print(lines);
+}
+
+void ScreenObserver::flush_text() {
+    print(markdown_.finish());
+    screen_.set_preview({});
+}
+
+void ScreenObserver::print(const std::vector<std::string>& lines) {
+    if (lines.empty()) {
+        return;
+    }
+    if (auto ok = screen_.print(lines); !ok) {
+        log::warn("screen: {}", ok.error().message);
+    }
+}
+
+} // namespace lol::app

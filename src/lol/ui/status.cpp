@@ -73,15 +73,8 @@ std::string tokens_text(const RunView& run) {
     return out;
 }
 
-// The money field: `$3.10` priced, `sub ≈ $9 API` on a subscription, empty when unknown.
+// The money field: `$3.10`, approximate `~$3.10 → ~$7`; empty when the price is unknown.
 std::string cost_text(const Cost& cost, bool approximate) {
-    if (cost.subscription) {
-        std::string out = "sub";
-        if (cost.api_usd) {
-            out += " ≈ " + show::money_short(*cost.api_usd) + " API";
-        }
-        return out;
-    }
     if (!cost.usd) {
         return {};
     }
@@ -92,26 +85,13 @@ std::string cost_text(const Cost& cost, bool approximate) {
     return out;
 }
 
-std::string fuel_text(const Fuel& fuel) {
-    struct Visit {
-        std::string operator()(std::monostate /*none*/) const { return {}; }
+std::string prs_text(const RunView& run) {
+    return run.prs_opened > 0 ? std::format("PRs {}/{}", run.prs_merged, run.prs_opened) : "";
+}
 
-        std::string operator()(const PoolFuel& f) const {
-            return std::format("pool {}/{} ready", f.ready, f.total);
-        }
-
-        std::string operator()(const CreditFuel& f) const {
-            return "OR " + show::money_short(f.usd) + " left";
-        }
-
-        std::string operator()(const PercentFuel& f) const {
-            return std::format("{}% left", f.percent);
-        }
-
-        std::string operator()(const PausedFuel& f) const { return "⏸ resumes " + f.resumes_at; }
-    };
-
-    return std::visit(Visit{}, fuel);
+// Out of fuel beats what is left: nothing runs until then.
+std::string fuel_text(const RunView& run) {
+    return run.resumes_at.empty() ? run.fuel : "⏸ resumes " + run.resumes_at;
 }
 
 void add(std::vector<Field>& fields, std::string text, int priority) {
@@ -124,8 +104,6 @@ std::string stage_mark(const Stage& stage, std::size_t cells, const Style& style
     switch (stage.state) {
     case StageState::done:
         return style.paint(Tone::green, "✓");
-    case StageState::failed:
-        return style.paint(Tone::red, "✗");
     case StageState::ahead:
         return style.paint(Tone::dim, "○");
     case StageState::active:
@@ -173,16 +151,14 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
     add(fields, models_text(run.models), 6);
     add(fields, show::duration(run.elapsed), 4);
     add(fields, "ETA " + show::eta(run.eta), 1);
-    if (run.prs_planned > 0) {
-        add(fields, std::format("PRs {}/{}", run.prs_merged, run.prs_planned), 2);
-    }
+    add(fields, prs_text(run), 2);
     if (run.total > 0) {
         add(fields, std::format("{}/{} done", run.done, run.total), 3);
     }
     add(fields, tokens_text(run), 0);
     add(fields, cost_text(run.cost, false), 5);
-    if (const auto* paused = std::get_if<PausedFuel>(&run.fuel)) {
-        add(fields, "⏸ resumes " + paused->resumes_at, 0);
+    if (!run.resumes_at.empty()) {
+        add(fields, fuel_text(run), 0);
     }
     if (run.compacting) {
         add(fields, "ctx ↻", 1);
@@ -192,7 +168,7 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
     drop_to_fit(fields, room);
     const auto rest = joined_width(fields);
     if (!run.goal.empty() && rest + 3 + kGoalMin <= room) {
-        const auto goal = text::truncate(run.goal, room - rest - 3);
+        const auto goal = text::truncate(text::sanitize(run.goal), room - rest - 3);
         fields.insert(fields.begin(), Field{.text = style.paint(Tone::bold, goal), .priority = 0});
     }
     auto line = " " + join(fields, style);
@@ -208,12 +184,10 @@ std::string flight_map(const RunView& run, std::size_t width, const Style& style
     }
     std::vector<Field> right;
     add(right, "ETA " + show::eta(run.eta), 0);
-    if (run.prs_planned > 0) {
-        add(right, std::format("PRs {} left", std::max(0, run.prs_planned - run.prs_merged)), 1);
-    }
+    add(right, prs_text(run), 1);
     add(right, show::tokens(run.tokens) + " tok", 0);
     add(right, cost_text(run.cost, true), 3);
-    add(right, fuel_text(run.fuel), 2);
+    add(right, fuel_text(run), 2);
 
     for (const auto& [link, cells] : {std::pair{std::string_view{" ── "}, kBuildCells},
                                       std::pair{std::string_view{" ─ "}, kNarrowCells}}) {
@@ -236,44 +210,18 @@ std::string flight_map(const RunView& run, std::size_t width, const Style& style
     return text::truncate(" " + text::strip_ansi(left), width);
 }
 
-std::string title(const RunView& run) {
-    const std::string head = "lol · " + (run.project.empty() ? std::string{"lol"} : run.project);
-    switch (run.state) {
-    case RunState::done:
-        return "✓ " + head + " · done";
-    case RunState::failed:
-        return "✗ " + head + " · failed";
-    case RunState::blocked:
-        return "⏸ " + head + " · " +
-               (run.blocked_reason.empty() ? std::string{"blocked"} : run.blocked_reason);
-    case RunState::paused:
-        if (const auto* p = std::get_if<PausedFuel>(&run.fuel)) {
-            return "⏸ " + head + " · resumes " + p->resumes_at;
-        }
-        return "⏸ " + head + " · paused";
-    case RunState::running:
-        break;
+std::string paused_line(std::string_view goal, std::size_t width, const Style& style) {
+    constexpr std::string_view kHead = " ⏸ paused";
+    constexpr std::string_view kHint = " · your next line continues it, /clear drops it";
+    const auto fixed = text::width(kHead) + text::width(kHint);
+    std::string line = style.paint(Tone::yellow, kHead);
+    if (fixed + 3 + kGoalMin <= width) {
+        line += " · " + text::truncate(text::sanitize(goal), width - fixed - 3);
     }
-    std::string out = head;
-    const auto active = std::ranges::find(run.stages, StageState::active, &Stage::state);
-    if (active != run.stages.end()) {
-        out += " · " + active->name;
-        if (active->total > 0) {
-            out += std::format(" {}%",
-                               std::clamp(active->done, 0, active->total) * 100 / active->total);
-        }
+    if (fixed > width) {
+        return text::truncate(text::strip_ansi(line) + std::string{kHint}, width);
     }
-    if (run.eta) {
-        out += " · " + show::eta(run.eta);
-    }
-    const auto left = run.prs_planned - run.prs_merged;
-    if (run.prs_planned > 0 && left > 0) {
-        out += std::format(" · {} PR{}", left, left == 1 ? "" : "s");
-    }
-    if (!run.cost.subscription && run.cost.usd) {
-        out += " · ~" + show::money_short(*run.cost.usd);
-    }
-    return out;
+    return line + style.paint(Tone::dim, kHint);
 }
 
 void PaceEta::finished(std::chrono::seconds took) {
