@@ -34,6 +34,8 @@ evals/run.sh run lol --model env.openrouter/anthropic/z-ai/glm-5.1 --max-cost 3.
 
 ## Found on the way
 
+The first two are fixed on `main` by #49.
+
 | finding | effect |
 |---|---|
 | OpenRouter was probed as Anthropic-only, so models came back without prices and with ids like `anthropic/z-ai/glm-5.3[1m]` | `--max-cost` refused every model with a 1M context |

@@ -47,8 +47,6 @@ public:
     std::expected<std::string, std::string> resolve(std::string_view ref) const override {
         return std::string(ref);
     }
-
-    bool mentions_model(std::string_view) const override { return false; }
 };
 
 // The pieces a Hive borrows; only its tool definitions are read, no member ever runs.
