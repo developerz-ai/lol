@@ -54,10 +54,11 @@ public:
     // The picks once they are settled.
     [[nodiscard]] std::optional<std::vector<ui::Pick>> settled() const {
         const std::scoped_lock lock(screen_.mutex_);
-        if (!screen_.form_->accepted() && std::chrono::steady_clock::now() < screen_.until_) {
+        const auto& form = screen_.form_;
+        if (!form || (!form->accepted() && std::chrono::steady_clock::now() < screen_.until_)) {
             return std::nullopt;
         }
-        return screen_.form_->picks();
+        return form->picks();
     }
 
 private:

@@ -104,7 +104,8 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
     const auto back = work_state_from(to_json(state));
     CHECK(back.run == state.run);
     // A compaction may have dropped the answers: whoever goes on is told again.
-    CHECK(after_resume(*back.run, "").contains("- q?: yes\n- r?: no (default)"));
+    const auto told = back.run.transform([](const auto& run) { return after_resume(run, ""); });
+    CHECK(told.value_or("").contains("- q?: yes\n- r?: no (default)"));
     REQUIRE(back.todo.size() == 1);
     CHECK(back.todo.front().text == "t");
     CHECK(back.todo.front().status == tools::TodoStatus::done);
