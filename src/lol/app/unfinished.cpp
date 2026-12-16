@@ -3,7 +3,6 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
-#include <charconv>
 #include <cstdint>
 #include <format>
 #include <utility>
@@ -75,17 +74,18 @@ std::string escaped(std::string_view path) {
 }
 
 std::string unescaped(std::string_view text) {
+    const auto digit = [text](std::size_t at) {
+        return at < text.size() ? std::string_view("0123456789abcdef").find(text[at]) : text.npos;
+    };
     std::string out;
     for (std::size_t i = 0; i < text.size(); ++i) {
-        unsigned byte = 0;
-        const auto hex =
-            text.substr(i).starts_with('%') ? text.substr(i + 1, 2) : std::string_view{};
-        const auto* const end = hex.data() + hex.size();
-        if (hex.size() == 2 && std::from_chars(hex.data(), end, byte, 16).ptr == end) {
-            out += static_cast<char>(byte);
-            i += 2;
-        } else {
+        const auto high = text[i] == '%' ? digit(i + 1) : text.npos;
+        const auto low = high == text.npos ? text.npos : digit(i + 2);
+        if (low == text.npos) {
             out += text[i];
+        } else {
+            out += static_cast<char>(high * 16 + low);
+            i += 2;
         }
     }
     return out;
