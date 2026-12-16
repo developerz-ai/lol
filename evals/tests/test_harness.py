@@ -181,6 +181,14 @@ class TestHarness(unittest.TestCase):
                 with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
                     spend.remaining()
 
+    def test_a_usage_reading_that_is_no_amount_is_a_failed_reading(self):
+        for usage in ('"NaN"', "-1"):
+            body = f'{{"data": {{"usage": {usage}}}}}'.encode()
+            with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "k"}), \
+                    mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(body)), \
+                    mock.patch("time.sleep"), contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(harness.Spend._key_usage())
+
     def test_a_capped_lol_run_without_billing_is_refused(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             code = harness.main(["run", "lol", "--max-cost", "1",

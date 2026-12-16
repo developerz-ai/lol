@@ -37,6 +37,7 @@ pass^k per case and the overall first-call accuracy.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import importlib.util
 import json
@@ -165,8 +166,13 @@ def validate(cases: list[Case], surface: dict) -> list[str]:
     return problems
 
 
-def score(case: Case, call: Call) -> tuple[bool, str]:
-    """Pass/fail of one first call, with the reason."""
+def required_args(surface: dict) -> dict[str, list[str]]:
+    return {t["name"]: t["input_schema"].get("required", []) for t in surface["tools"]}
+
+
+def score(case: Case, call: Call, required: dict[str, list[str]]) -> tuple[bool, str]:
+    """Pass/fail of one first call, with the reason. `required`: each tool's required arguments;
+    a call without them is one the tool would refuse, so it did not do the job."""
     if not case.expect:
         return (call.name is None, "answered without a tool" if call.name is None
                 else f"called {call.name} where no tool was needed")
@@ -177,6 +183,8 @@ def score(case: Case, call: Call) -> tuple[bool, str]:
         return False, f"called forbidden {shown}"
     if not any(hits(t, call) for t in case.expect):
         return False, f"called {shown}, expected {'/'.join(case.expect)}"
+    if missing := [a for a in required.get(call.name, []) if a not in call.args]:
+        return False, f"{shown} without required {', '.join(missing)}"
     for keys, pattern in case.args.items():
         present = [k for k in keys.split("|") if k in call.args]
         if not present:
@@ -199,9 +207,14 @@ def openai_tools(surface: dict) -> list[dict]:
 
 
 def first_call_from(response: dict) -> tuple[Call, float | None, int, int]:
-    """(first call, cost in USD or None, prompt tokens, completion tokens) of a chat response."""
+    """(first call, cost in USD or None, prompt tokens, completion tokens) of a chat response.
+    OpenRouter reports an upstream failure inside a 200, on the response or on the choice: that is
+    no answer, and must not score as "called no tool"."""
     choices = response.get("choices") or []
-    message = choices[0].get("message", {}) if choices else {}
+    error = response.get("error") or (choices[0].get("error") if choices else "no choices")
+    if error:
+        raise EvalError(f"provider sent no completion: {str(error)[:300]}")
+    message = choices[0].get("message") or {}
     calls = message.get("tool_calls") or []
     usage = response.get("usage") or {}
     cost = usage.get("cost")
@@ -257,13 +270,15 @@ class Scripted:
         return self.answer(self.cases[prompt]), 0.0, 0, 0
 
 
-def oracle(case: Case) -> Call:
+def oracle(case: Case, required: dict[str, list[str]]) -> Call:
     if not case.expect:
         return Call(None, {})
     name, action = split_target(case.expect[0])
-    args = {} if action is None else {"action": action}
+    args = dict.fromkeys(required.get(name, []), "x")
+    if action is not None:
+        args["action"] = action
     for keys, pattern in case.args.items():
-        sample = re.sub(r"\\(.)", r"\1", pattern.split("|")[0])
+        sample = re.sub(r"\\(.)|[\^$\"]", r"\1", pattern.split("|")[0])
         args[keys.split("|")[0]] = sample
     return Call(name, args)
 
@@ -280,7 +295,9 @@ def contrarian(case: Case) -> Call:
 # ---------- runs ----------
 
 
-def run(cases: list[Case], model, k: int, spend) -> list[dict]:
+def run(cases: list[Case], model, k: int, spend, required: dict[str, list[str]],
+        save=lambda row: None) -> list[dict]:
+    """`save` gets each row as soon as it is paid for: a later failure must not lose it."""
     rows = []
     for c in cases:
         for sample in range(1, k + 1):
@@ -289,10 +306,12 @@ def run(cases: list[Case], model, k: int, spend) -> list[dict]:
             call, cost, tin, tout = model.first_call(c.prompt)
             if spend is not None:
                 spend.record(harness.Usage(tin, tout, 0, cost))
-                spend.reconcile()
-            ok, why = score(c, call)
+            ok, why = score(c, call, required)
             rows.append({"case": c.id, "sample": sample, "pass": ok, "why": why, "tool": call.name,
                          "args": call.args, "cost_usd": cost, "tokens_in": tin, "tokens_out": tout})
+            save(rows[-1])
+            if spend is not None:
+                spend.reconcile()
     return rows
 
 
@@ -323,10 +342,11 @@ def dry_run(cases: list[Case], surface: dict) -> int:
     for p in problems:
         print(f"FAIL {p}")
     verdicts = {}
-    for name, fn in (("oracle", oracle), ("contrarian", contrarian)):
+    required = required_args(surface)
+    for name, fn in (("oracle", lambda c: oracle(c, required)), ("contrarian", contrarian)):
         model = Scripted(fn)
         model.cases = {c.prompt: c for c in cases}
-        verdicts[name] = run(cases, model, 1, None)
+        verdicts[name] = run(cases, model, 1, None, required)
     oracle_misses = [r for r in verdicts["oracle"] if not r["pass"]]
     contrarian_hits = [r for r in verdicts["contrarian"] if r["pass"]]
     for r in oracle_misses:
@@ -366,12 +386,19 @@ def main(argv: list[str]) -> int:
         if problems:
             raise EvalError("cases do not match the surface:\n" + "\n".join(problems))
         spend = harness.Spend(args.max_cost, args.billing)
-        rows = run(cases, OpenRouter(args.model, surface), args.k, spend)
+        model = OpenRouter(args.model, surface)
+        samples = Path(args.out).with_suffix(".jsonl").open("w") if args.out else None
+        with samples or contextlib.nullcontext():
+            def save(row: dict) -> None:
+                if samples:
+                    samples.write(json.dumps(row) + "\n")
+                    samples.flush()
+            # A run that stops early leaves its samples and no report: a table over some of the
+            # cases would read like a score.
+            rows = run(cases, model, args.k, spend, required_args(surface), save)
         text = report(rows, args.model)
         if args.out:
             Path(args.out).write_text(text)
-            Path(args.out).with_suffix(".jsonl").write_text(
-                "".join(json.dumps(r) + "\n" for r in rows))
         sys.stdout.write(text)
         return 0
     except EvalError as e:

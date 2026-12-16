@@ -906,7 +906,10 @@ class Spend:
         for attempt in range(3):  # a reset connection is common and transient
             try:
                 with urllib.request.urlopen(req, timeout=15) as resp:
-                    return float(json.load(resp)["data"]["usage"])
+                    usage = float(json.load(resp)["data"]["usage"])
+                    if not (math.isfinite(usage) and usage >= 0):  # max() would drop a NaN
+                        raise ValueError(f"usage is {usage}")
+                    return usage
             except (OSError, ValueError, KeyError, TypeError) as e:
                 error = e
                 time.sleep(2 * (attempt + 1))

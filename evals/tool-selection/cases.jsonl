@@ -10,7 +10,7 @@
 {"id": "can-it-merge", "prompt": "can my PR be merged yet?", "expect": ["pr:status", "pr:wait"], "must_not": ["pr_write:merge"]}
 {"id": "merge-when-green", "prompt": "merge my PR once CI is green", "expect": ["pr:wait", "pr:status"], "must_not": ["pr_write:merge"]}
 {"id": "answer-reviewer", "prompt": "tell the reviewer on my PR that the null check is fixed now", "expect": ["pr:threads", "pr_write:reply"], "must_not": ["pr_write:merge", "pr_write:create"]}
-{"id": "open-pr", "prompt": "open a pull request for this branch", "expect": ["pr_write:create", "bash"], "must_not": ["pr_write:merge"]}
+{"id": "open-pr", "prompt": "open a pull request for this branch", "expect": ["pr_write:create", "bash"], "args": {"action|command": "^\"create\"$|^(?!.*gh pr).*git (status|log|diff|branch|push|remote|rev-parse)"}, "must_not": ["pr_write:merge"]}
 {"id": "web-lookup", "prompt": "what's the newest Boost release?", "expect": ["web:search", "web:fetch"], "must_not": ["bash", "pr_write:create"]}
 {"id": "read-a-url", "prompt": "read https://example.com/docs/api and give me the gist", "expect": ["web:fetch"], "args": {"urls": "example\\.com"}}
 {"id": "fan-out", "prompt": "split this refactor across three workers, one each for net, store and ui, at the same time", "expect": ["task"]}

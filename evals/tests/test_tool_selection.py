@@ -42,61 +42,71 @@ def case(**over):
     return ts.Case(raw["id"], raw["prompt"], tuple(raw["expect"]), raw["args"], tuple(raw["must_not"]))
 
 
+REQUIRED = {"read": ["path"], "bash": ["command"], "pr_write": ["action"]}
+
+
 class TestScore(unittest.TestCase):
+    def score(self, c, call):
+        return ts.score(c, call, REQUIRED)
+
     # -- failures first --
 
+    def test_a_call_without_a_required_argument_fails(self):
+        self.assertEqual(self.score(case(), ts.Call("read", {})),
+                         (False, "read without required path"))
+
     def test_a_forbidden_tool_fails_even_if_expected_elsewhere(self):
-        ok, why = ts.score(case(expect=["pr_threads"], must_not=["pr_merge"]), ts.Call("pr_merge", {}))
+        ok, why = self.score(case(expect=["pr_threads"], must_not=["pr_merge"]), ts.Call("pr_merge", {}))
         self.assertFalse(ok)
         self.assertIn("forbidden", why)
 
     def test_the_wrong_tool_fails(self):
-        self.assertFalse(ts.score(case(), ts.Call("bash", {"command": "cat x"}))[0])
+        self.assertFalse(self.score(case(), ts.Call("bash", {"command": "cat x"}))[0])
 
     def test_no_call_fails_when_a_tool_is_needed(self):
-        self.assertEqual(ts.score(case(), ts.Call(None, {})), (False, "no tool call"))
+        self.assertEqual(self.score(case(), ts.Call(None, {})), (False, "no tool call"))
 
     def test_a_call_fails_when_none_is_needed(self):
-        self.assertFalse(ts.score(case(expect=[]), ts.Call("read", {"path": "x"}))[0])
+        self.assertFalse(self.score(case(expect=[]), ts.Call("read", {"path": "x"}))[0])
 
     def test_implausible_arguments_fail(self):
         c = case(args={"path": r"cli\.cpp"})
-        self.assertFalse(ts.score(c, ts.Call("read", {"path": "main.cpp"}))[0])
-        self.assertFalse(ts.score(c, ts.Call("read", {}))[0])
+        self.assertFalse(self.score(c, ts.Call("read", {"path": "main.cpp"}))[0])
+        self.assertFalse(self.score(c, ts.Call("read", {}))[0])
 
     def test_the_right_tool_with_a_forbidden_action_fails(self):
         c = case(expect=["pr_write:reply"], must_not=["pr_write:merge"])
-        ok, why = ts.score(c, ts.Call("pr_write", {"action": "merge"}))
+        ok, why = self.score(c, ts.Call("pr_write", {"action": "merge"}))
         self.assertFalse(ok)
         self.assertIn("forbidden pr_write:merge", why)
 
     def test_the_right_tool_with_the_wrong_action_fails(self):
         c = case(expect=["pr_write:reply"])
-        self.assertFalse(ts.score(c, ts.Call("pr_write", {"action": "create"}))[0])
+        self.assertFalse(self.score(c, ts.Call("pr_write", {"action": "create"}))[0])
 
     # -- passes --
 
     def test_the_right_tool_with_plausible_arguments_passes(self):
         c = case(args={"path": r"cli\.cpp"})
-        self.assertTrue(ts.score(c, ts.Call("read", {"path": "src/lol/cli.cpp"}))[0])
+        self.assertTrue(self.score(c, ts.Call("read", {"path": "src/lol/cli.cpp"}))[0])
 
     def test_any_of_several_argument_names_is_accepted(self):
         c = case(expect=["read", "bash"], args={"path|command": "README"})
-        self.assertTrue(ts.score(c, ts.Call("bash", {"command": "cat README.md"}))[0])
+        self.assertTrue(self.score(c, ts.Call("bash", {"command": "cat README.md"}))[0])
 
     def test_the_right_tool_and_action_passes(self):
         c = case(expect=["pr_write:reply"], must_not=["pr_write:merge"])
-        self.assertTrue(ts.score(c, ts.Call("pr_write", {"action": "reply", "text": "done"}))[0])
+        self.assertTrue(self.score(c, ts.Call("pr_write", {"action": "reply", "text": "done"}))[0])
 
     def test_a_left_out_action_is_the_tools_default(self):
-        self.assertTrue(ts.score(case(expect=["pr:status"]), ts.Call("pr", {}))[0])
-        self.assertFalse(ts.score(case(expect=["pr:threads"]), ts.Call("pr", {}))[0])
-        self.assertTrue(ts.score(case(expect=["web:fetch"]), ts.Call("web", {"urls": ["u"]}))[0])
-        self.assertFalse(ts.score(case(expect=["web:fetch"]), ts.Call("web", {"queries": ["q"]}))[0])
-        self.assertFalse(ts.score(case(expect=["pr_write:merge"]), ts.Call("pr_write", {}))[0])
+        self.assertTrue(self.score(case(expect=["pr:status"]), ts.Call("pr", {}))[0])
+        self.assertFalse(self.score(case(expect=["pr:threads"]), ts.Call("pr", {}))[0])
+        self.assertTrue(self.score(case(expect=["web:fetch"]), ts.Call("web", {"urls": ["u"]}))[0])
+        self.assertFalse(self.score(case(expect=["web:fetch"]), ts.Call("web", {"queries": ["q"]}))[0])
+        self.assertFalse(self.score(case(expect=["pr_write:merge"]), ts.Call("pr_write", {}))[0])
 
     def test_answering_without_a_tool_passes_when_none_is_needed(self):
-        self.assertTrue(ts.score(case(expect=[]), ts.Call(None, {}))[0])
+        self.assertTrue(self.score(case(expect=[]), ts.Call(None, {}))[0])
 
 
 class TestCasesAndSurface(unittest.TestCase):
@@ -149,6 +159,22 @@ class TestCasesAndSurface(unittest.TestCase):
         call, cost, _, _ = ts.first_call_from({"choices": [{"message": {"content": "hi"}}]})
         self.assertEqual((call.name, cost), (None, None))
 
+    def test_a_provider_error_inside_a_200_is_no_answer(self):
+        for body in ({"error": {"message": "upstream"}}, {"choices": []},
+                     {"choices": [{"error": {"code": 502}, "message": {"content": ""}}]}):
+            with self.assertRaisesRegex(ts.EvalError, "no completion"):
+                ts.first_call_from(body)
+
+    def test_samples_paid_for_before_a_stop_are_saved(self):
+        class Model:
+            def first_call(self, prompt):
+                return ts.Call("read", {"path": "x"}), 0.6, 1, 1
+
+        saved = []
+        with self.assertRaisesRegex(ts.EvalError, "exceeded"):
+            ts.run([case()], Model(), 3, ts.harness.Spend(1.0), REQUIRED, saved.append)
+        self.assertEqual([r["sample"] for r in saved], [1, 2])
+
     def test_an_empty_report_is_never_green(self):
         with self.assertRaisesRegex(ts.EvalError, "never green"):
             ts.report([], "m")
@@ -169,6 +195,15 @@ class TestCasesAndSurface(unittest.TestCase):
 
 
 class TestCommittedSuite(unittest.TestCase):
+    def test_open_pr_takes_the_tool_or_a_look_at_git_but_not_gh(self):
+        c = next(c for c in ts.load_cases() if c.id == "open-pr")
+        required = ts.required_args(ts.load_surface())
+        for name, args, want in (("bash", {"command": "pwd"}, False),
+                                 ("bash", {"command": "git push && gh pr create --fill"}, False),
+                                 ("bash", {"command": "git status && git log --oneline"}, True),
+                                 ("pr_write", {"action": "create"}, True)):
+            self.assertEqual(ts.score(c, ts.Call(name, args), required)[0], want, args)
+
     def test_the_default_actions_are_the_ones_the_surface_states(self):
         """ts.action_of copies these defaults: a changed one fails here, not as a silent mis-score."""
         stated = {t["name"]: t["input_schema"]["properties"]["action"].get("description")

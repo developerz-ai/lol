@@ -3,7 +3,8 @@
 # Tool-selection suite (evals/tool_selection.py): the first tool call for a goal in plain words.
 #   evals/run.sh validate                          task files well-formed (no network)
 #   heavy evals/run.sh run --dry-run               gold passes, null fails, per task (no model)
-#   heavy evals/run.sh run lol --max-cost 5        paid: the owner's call
+#   heavy evals/run.sh run lol --max-cost 5 --billing openrouter
+#                                                  paid, on OPENROUTER_API_KEY: the owner's call
 #   evals/run.sh report <results.jsonl>… --out evals/results/<date>.md
 #   evals/run.sh tools --dry-run                   cases match the real surface; scorer discriminates
 #   evals/run.sh tools --model <ref> --max-cost 1  paid: first-call accuracy over OpenRouter

@@ -117,9 +117,13 @@ def main(argv):
             threading.Event().wait()
         print("lol 0.0.0-fake")
         return 0
+    warmed = os.path.join(os.environ["HOME"], ".fake-lol-warmed")
     if argv[:1] == ["models"]:
         urllib.request.urlopen(BASE + "/models", timeout=10).read()
+        open(warmed, "w").close()
         return 0
+    if not os.path.exists(warmed):
+        sys.exit("fake-lol: measured on a cold start: the harness did not run `lol models` first")
     if "-p" in argv:
         return headless(argv[-1])
     return repl()
