@@ -2,11 +2,15 @@
 // named job that grades nothing; each leg runs bin/check and nothing else builds; together the
 // legs run every bin/check stage once per compiler and every tidy shard once.
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HELP, STAGES } from './check';
+import { full, HELP, STAGES } from './check';
 import { CI_SCRIPT_JOBS, planFor, WORKFLOW } from './ci';
+import { fakeRunner } from './lib/fake-runner';
+import { Git } from './lib/git';
 import { LLVM_MAJOR } from './lib/llvm';
+import { Steps } from './lib/log';
 import { jobIds, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
@@ -14,7 +18,6 @@ const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
 const legs = parseLegs(workflow);
 const PAGES_WORKFLOW = '.github/workflows/pages.yml';
 const pages = readFileSync(join(root, PAGES_WORKFLOW), 'utf8');
-const check = readFileSync(join(root, 'scripts/check.ts'), 'utf8');
 
 /** Jobs that grade nothing, and why each may exist without a bin/ci leg. */
 const NOT_LEGS: Record<string, string> = {
@@ -95,14 +98,33 @@ describe('the legs', () => {
 describe('the pages workflow gates are run by bin/check', () => {
   test('bun test site is run by the gate', () => {
     expect(pages).toMatch(/^\s+- run: bun test site$/m);
-    expect(check).toContain("['bun', 'test', 'site']");
   });
 
   test('the site build is run by the gate, offline and still a single stage', () => {
     expect(pages).toMatch(/^\s+- run: bun site\/build\.ts$/m);
-    expect(check).toContain("['bun', 'site/build.ts', '--offline']");
-    // No new stage: every stage must still map to a ci.yml leg (asserted above).
     expect(HELP).not.toMatch(/^ {2}site\s/m);
+    expect(STAGES).not.toContain('site');
+  });
+
+  test('the scripts stage invokes both site gates', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lol-ci-parity-'));
+    try {
+      const fake = fakeRunner(() => ({}));
+      const steps = new Steps({
+        script: 'bin/check',
+        root: dir,
+        run: fake.run,
+        env: {},
+        write: () => {},
+      });
+      await full({ root: dir, run: fake.run, steps, git: new Git(fake.run, dir), env: {} }, [
+        'scripts',
+      ]);
+      expect(fake.calls).toContainEqual(['bun', 'test', 'site']);
+      expect(fake.calls).toContainEqual(['bun', 'site/build.ts', '--offline']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -136,7 +136,7 @@ async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
   return files.filter((f) => f !== 'src/boost_impl.cpp' && built.has(f));
 }
 
-async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
+export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   const shardText = c.env['LOL_TIDY_SHARD'] ?? '1/1';
   const shard = parseShard(shardText);
   if (shard === undefined)
