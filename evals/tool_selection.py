@@ -52,6 +52,7 @@ HERE = Path(__file__).resolve().parent
 SURFACE = HERE / "tool-selection" / "surface.json"
 CASES = HERE / "tool-selection" / "cases.jsonl"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+NO_ANSWER = "(no answer)"  # neither a call nor text: passes no case, not even "no tool needed"
 MAX_TOKENS = 512  # a first call needs no more; it also bounds the cost of a case
 
 _spec = importlib.util.spec_from_file_location("harness", HERE / "harness.py")
@@ -166,13 +167,27 @@ def validate(cases: list[Case], surface: dict) -> list[str]:
     return problems
 
 
-def required_args(surface: dict) -> dict[str, list[str]]:
-    return {t["name"]: t["input_schema"].get("required", []) for t in surface["tools"]}
+JSON_TYPES = {"string": str, "array": list, "object": dict, "boolean": bool, "integer": int}
 
 
-def score(case: Case, call: Call, required: dict[str, list[str]]) -> tuple[bool, str]:
-    """Pass/fail of one first call, with the reason. `required`: each tool's required arguments;
-    a call without them is one the tool would refuse, so it did not do the job."""
+def schemas_of(surface: dict) -> dict[str, dict]:
+    return {t["name"]: t["input_schema"] for t in surface["tools"]}
+
+
+def refused(call: Call, schema: dict) -> str | None:
+    """Why the tool would refuse the call: a required argument is missing, or one has the wrong
+    JSON type (cheap models send a list as a string)."""
+    if missing := [a for a in schema.get("required", []) if a not in call.args]:
+        return f"without required {', '.join(missing)}"
+    for key, value in call.args.items():
+        want = schema.get("properties", {}).get(key, {}).get("type")
+        if want in JSON_TYPES and not isinstance(value, JSON_TYPES[want]):
+            return f"with {key} not of type {want}"
+    return None
+
+
+def score(case: Case, call: Call, schemas: dict[str, dict]) -> tuple[bool, str]:
+    """Pass/fail of one first call, with the reason. `schemas`: each tool's input schema."""
     if not case.expect:
         return (call.name is None, "answered without a tool" if call.name is None
                 else f"called {call.name} where no tool was needed")
@@ -183,8 +198,8 @@ def score(case: Case, call: Call, required: dict[str, list[str]]) -> tuple[bool,
         return False, f"called forbidden {shown}"
     if not any(hits(t, call) for t in case.expect):
         return False, f"called {shown}, expected {'/'.join(case.expect)}"
-    if missing := [a for a in required.get(call.name, []) if a not in call.args]:
-        return False, f"{shown} without required {', '.join(missing)}"
+    if why := refused(call, schemas.get(call.name, {})):
+        return False, f"{shown} {why}"
     for keys, pattern in case.args.items():
         present = [k for k in keys.split("|") if k in call.args]
         if not present:
@@ -219,6 +234,8 @@ def first_call_from(response: dict) -> tuple[Call, float | None, int, int]:
     usage = response.get("usage") or {}
     cost = usage.get("cost")
     tokens = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+    if not calls and not message.get("content"):  # cut off while still reasoning, say
+        return Call(NO_ANSWER, {}), None if cost is None else float(cost), *tokens
     if not calls:
         return Call(None, {}), None if cost is None else float(cost), *tokens
     fn = calls[0].get("function", {})
@@ -270,16 +287,19 @@ class Scripted:
         return self.answer(self.cases[prompt]), 0.0, 0, 0
 
 
-def oracle(case: Case, required: dict[str, list[str]]) -> Call:
+def oracle(case: Case, schemas: dict[str, dict]) -> Call:
     if not case.expect:
         return Call(None, {})
     name, action = split_target(case.expect[0])
-    args = dict.fromkeys(required.get(name, []), "x")
+    schema = schemas.get(name, {})
+    args = {a: JSON_TYPES[schema["properties"][a]["type"]]() for a in schema.get("required", [])}
     if action is not None:
         args["action"] = action
     for keys, pattern in case.args.items():
         sample = re.sub(r"\\(.)|[\^$\"]", r"\1", pattern.split("|")[0])
-        args[keys.split("|")[0]] = sample
+        key = keys.split("|")[0]
+        is_list = schema.get("properties", {}).get(key, {}).get("type") == "array"
+        args[key] = [sample] if is_list else sample
     return Call(name, args)
 
 
@@ -295,18 +315,23 @@ def contrarian(case: Case) -> Call:
 # ---------- runs ----------
 
 
-def run(cases: list[Case], model, k: int, spend, required: dict[str, list[str]],
+def run(cases: list[Case], model, k: int, spend, schemas: dict[str, dict],
         save=lambda row: None) -> list[dict]:
     """`save` gets each row as soon as it is paid for: a later failure must not lose it."""
     rows = []
+    dearest = 0.0  # every call sends the same system prompt and tools, so costs are close
     for c in cases:
         for sample in range(1, k + 1):
             if spend is not None:
-                spend.remaining()
+                left = spend.remaining()
+                if left is not None and left < dearest:
+                    raise harness.SpendCapError(f"${left:.4f} left, and a call has cost "
+                                                f"${dearest:.4f}: run stopped before the cap")
             call, cost, tin, tout = model.first_call(c.prompt)
             if spend is not None:
                 spend.record(harness.Usage(tin, tout, 0, cost))
-            ok, why = score(c, call, required)
+            dearest = max(dearest, cost or 0.0)
+            ok, why = score(c, call, schemas)
             rows.append({"case": c.id, "sample": sample, "pass": ok, "why": why, "tool": call.name,
                          "args": call.args, "cost_usd": cost, "tokens_in": tin, "tokens_out": tout})
             save(rows[-1])
@@ -342,11 +367,11 @@ def dry_run(cases: list[Case], surface: dict) -> int:
     for p in problems:
         print(f"FAIL {p}")
     verdicts = {}
-    required = required_args(surface)
-    for name, fn in (("oracle", lambda c: oracle(c, required)), ("contrarian", contrarian)):
+    schemas = schemas_of(surface)
+    for name, fn in (("oracle", lambda c: oracle(c, schemas)), ("contrarian", contrarian)):
         model = Scripted(fn)
         model.cases = {c.prompt: c for c in cases}
-        verdicts[name] = run(cases, model, 1, None, required)
+        verdicts[name] = run(cases, model, 1, None, schemas)
     oracle_misses = [r for r in verdicts["oracle"] if not r["pass"]]
     contrarian_hits = [r for r in verdicts["contrarian"] if r["pass"]]
     for r in oracle_misses:
@@ -382,6 +407,8 @@ def main(argv: list[str]) -> int:
             raise EvalError("--k must be >= 1")
         if args.max_cost is None:
             raise EvalError("a paid run needs --max-cost")
+        if args.out and Path(args.out).suffix == ".jsonl":
+            raise EvalError("--out names the report (.md); the samples go to a .jsonl beside it")
         problems = validate(cases, surface)
         if problems:
             raise EvalError("cases do not match the surface:\n" + "\n".join(problems))
@@ -395,7 +422,7 @@ def main(argv: list[str]) -> int:
                     samples.flush()
             # A run that stops early leaves its samples and no report: a table over some of the
             # cases would read like a score.
-            rows = run(cases, model, args.k, spend, required_args(surface), save)
+            rows = run(cases, model, args.k, spend, schemas_of(surface), save)
         text = report(rows, args.model)
         if args.out:
             Path(args.out).write_text(text)

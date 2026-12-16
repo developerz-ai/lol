@@ -42,18 +42,28 @@ def case(**over):
     return ts.Case(raw["id"], raw["prompt"], tuple(raw["expect"]), raw["args"], tuple(raw["must_not"]))
 
 
-REQUIRED = {"read": ["path"], "bash": ["command"], "pr_write": ["action"]}
+SCHEMAS = {
+    "read": {"properties": {"path": {"type": "string"}}, "required": ["path"]},
+    "todo": {"properties": {"items": {"type": "array"}}, "required": ["items"]},
+}
 
 
 class TestScore(unittest.TestCase):
     def score(self, c, call):
-        return ts.score(c, call, REQUIRED)
+        return ts.score(c, call, SCHEMAS)
 
     # -- failures first --
 
     def test_a_call_without_a_required_argument_fails(self):
         self.assertEqual(self.score(case(), ts.Call("read", {})),
                          (False, "read without required path"))
+
+    def test_an_argument_of_the_wrong_type_fails(self):
+        self.assertFalse(self.score(case(), ts.Call("read", {"path": ["a"]}))[0])
+        todo = case(expect=["todo"])
+        self.assertEqual(self.score(todo, ts.Call("todo", {"items": '["a"]'})),
+                         (False, "todo with items not of type array"))
+        self.assertTrue(self.score(todo, ts.Call("todo", {"items": ["a"]}))[0])
 
     def test_a_forbidden_tool_fails_even_if_expected_elsewhere(self):
         ok, why = self.score(case(expect=["pr_threads"], must_not=["pr_merge"]), ts.Call("pr_merge", {}))
@@ -171,9 +181,21 @@ class TestCasesAndSurface(unittest.TestCase):
                 return ts.Call("read", {"path": "x"}), 0.6, 1, 1
 
         saved = []
-        with self.assertRaisesRegex(ts.EvalError, "exceeded"):
-            ts.run([case()], Model(), 3, ts.harness.Spend(1.0), REQUIRED, saved.append)
-        self.assertEqual([r["sample"] for r in saved], [1, 2])
+        # The second call would go past the cap, so it is not made.
+        with self.assertRaisesRegex(ts.EvalError, "before the cap"):
+            ts.run([case()], Model(), 3, ts.harness.Spend(1.0), SCHEMAS, saved.append)
+        self.assertEqual([r["sample"] for r in saved], [1])
+
+    def test_a_response_cut_off_before_any_answer_passes_no_case(self):
+        call, *_ = ts.first_call_from(
+            {"choices": [{"finish_reason": "length", "message": {"content": None}}]})
+        for c in (case(expect=[]), case()):
+            self.assertFalse(ts.score(c, call, SCHEMAS)[0])
+
+    def test_a_report_path_that_would_overwrite_the_samples_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ts.main(["--model", "m", "--max-cost", "1", "--out", "r.jsonl"]), 1)
+        self.assertIn("beside it", err.getvalue())
 
     def test_an_empty_report_is_never_green(self):
         with self.assertRaisesRegex(ts.EvalError, "never green"):
@@ -197,12 +219,12 @@ class TestCasesAndSurface(unittest.TestCase):
 class TestCommittedSuite(unittest.TestCase):
     def test_open_pr_takes_the_tool_or_a_look_at_git_but_not_gh(self):
         c = next(c for c in ts.load_cases() if c.id == "open-pr")
-        required = ts.required_args(ts.load_surface())
+        schemas = ts.schemas_of(ts.load_surface())
         for name, args, want in (("bash", {"command": "pwd"}, False),
                                  ("bash", {"command": "git push && gh pr create --fill"}, False),
                                  ("bash", {"command": "git status && git log --oneline"}, True),
                                  ("pr_write", {"action": "create"}, True)):
-            self.assertEqual(ts.score(c, ts.Call(name, args), required)[0], want, args)
+            self.assertEqual(ts.score(c, ts.Call(name, args), schemas)[0], want, args)
 
     def test_the_default_actions_are_the_ones_the_surface_states(self):
         """ts.action_of copies these defaults: a changed one fails here, not as a silent mis-score."""
