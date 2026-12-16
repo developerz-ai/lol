@@ -9,7 +9,7 @@ import { type Runner, run } from './lib/exec';
 import { EXIT, main, refuse, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { includers, isTooling, moduleOf } from './lib/includes';
-import { LLVM_MAJOR, llvmTool, shimDir } from './lib/llvm';
+import { LLVM_MAJOR, llvmTool } from './lib/llvm';
 import { Steps } from './lib/log';
 import { parseShard, shardOf, tidyScope } from './lib/scope';
 import { needCxx, needTools, needVcpkg } from './lib/toolchain';
@@ -98,21 +98,14 @@ async function scriptsStage(c: Ctx): Promise<void> {
     c.steps.note('shellcheck: not installed here (CI runs it)');
     return;
   }
-  const shell = (
-    await c.git.lines(['ls-files', '--cached', '--others', '--exclude-standard', '--', 'bin/*'])
-  ).filter(
-    (f) => f !== 'bin/tidy', // another PR in flight owns it; it joins once that lands
-  );
+  const listed = ['ls-files', '--cached', '--others', '--exclude-standard', '--', 'bin/*'];
+  const shell = await c.git.lines(listed);
   await c.steps.step('shellcheck', ['shellcheck', '-x', ...shell], { cwd: c.root });
 }
 
-/** bin/tidy runs `clang-tidy`: hand it the pinned major through PATH. */
 async function runTidy(c: Ctx, preset: string, files: readonly string[]): Promise<void> {
-  const clangTidy = await llvmTool(c.run, SCRIPT, 'clang-tidy');
-  const shim = shimDir(c.steps.logs, clangTidy);
   await c.steps.step(`clang-tidy ${LLVM_MAJOR}`, ['bin/tidy', '--preset', preset, ...files], {
     cwd: c.root,
-    env: { PATH: `${shim}:${c.env['PATH'] ?? ''}` },
     heavy: true,
   });
 }
