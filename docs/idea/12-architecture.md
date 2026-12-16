@@ -58,7 +58,7 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 | **No third-party source in git** | vcpkg downloads everything, pinned by baseline or SHA512; only port recipes (`vcpkg-ports/`) are tracked |
 | **No exceptions on hot paths** | `std::expected<T, Error>` for every fallible operation; exceptions only at the boundary (config parse, startup) |
 | **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; target binary < 15 MB |
-| **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms, **not met yet**. `bench/` runs them; CI fails on regression > 20 % |
+| **Budgets, measured** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms, **not met yet**. `bench/run.sh` checks them, by hand on a quiet box; CI checks only the SIMD kernels, for a clear regression |
 
 **First token**, two numbers, both from launch to the first text event of `lol -p --json`, against a provider that answers at once, with the model lists cached as on every start but the first:
 - `first_token_ms`, lol's own overhead: no program on `PATH`, so there is none to wait for. Budget 10 ms. Missed: medians of 33 ms and up, the fastest run 27 ms, on a busy 8-core box.
@@ -91,7 +91,7 @@ Every script exits 0 on pass, 75 when a precondition is missing (a tool, vcpkg, 
 | `bin/doctor [--prune]` | toolchain, vcpkg and its caches, ccache, build dirs left stale by a reboot or upgrade, stray build dirs, stale git locks, `.claude/worktrees` whose PR merged or branch is gone (`--prune` removes the clean ones, keeps a branch whose commits are nowhere else), disk |
 | `bin/dev [args]` | debug build + run: `bin/dev -v` |
 | `bin/test [--changed] [ctest args]` | the inner loop: debug build, `ctest -LE "slow\|e2e"`; `--changed` runs only the modules changed against `origin/main` and those including a changed header (every fast test when a change belongs to no module); `bin/test -R embed` for one area |
-| `bin/check [--only\|--skip <stages>]` | the gate, CI runs exactly it: stages `public-tree`, `format`, `scripts` (bun test, tsc, biome, shellcheck), `asan` (ASan+UBSan+LSan build with `-Werror`, every test), `tidy`, `tsan` (TSan test binaries, `ctest -L 'concurrency|e2e'`), `bench` |
+| `bin/check [--only\|--skip <stages>]` | the gate, CI runs exactly it: stages `public-tree`, `format`, `scripts` (bun test, tsc, biome, shellcheck), `asan` (ASan+UBSan+LSan build with `-Werror`, every test), `tidy`, `tsan` (TSan test binaries, `ctest -L 'concurrency\|e2e'`), `bench` |
 | `bin/check <paths>` | the scoped fast gate: public-tree scan, format + clang-tidy on those files (and the files including a touched header), the `scripts` stage for `bin/`/`scripts/`, debug build, the tests of the touched modules (ctest label `<module>`); exit 79 |
 | `bin/ci <leg>` | one CI leg locally, exactly: compiler, stages and tidy shard read from that leg's line in `ci.yml`; `bin/ci --list` |
 | `bin/tidy [--all] [files]` | clang-tidy, one process per file in parallel, over a preset's compile database (`bin/check` passes it the scope) |

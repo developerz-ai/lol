@@ -1,40 +1,26 @@
 name: cache-prune
 
-# Each CI run saves a ccache entry per leg; only the newest of a lineage (leg, deps, PR or branch)
-# is ever restored, so the older ones are deleted before they evict main's under the 10 GB quota.
-# Its own workflow on workflow_run: GitHub runs it from the default branch's definition, so a PR
-# cannot change what runs with the cache-write token. It never checks out or runs any code.
+# GitHub keeps 10 GB of caches and evicts the least recently used: main's, when PRs fill it up.
+# After each CI run this deletes what can never be restored again: every cache of a closed PR, and
+# every ccache entry but the newest of its lineage (leg, deps, PR or branch) on its ref.
+# On workflow_run: GitHub runs it from the default branch's definition, so a PR cannot change what
+# runs with the cache-write token. It never checks out or runs any code. Not on pull_request_target
+# (closed): GitHub blocks that event on public repositories, and a run can save after the close.
 on:
   workflow_run:
     workflows: [ci]
     types: [completed]
-  # A closed PR's caches can never be restored again, and they count against the same quota.
-  # pull_request_target: a fork's PR gets the write token too; the job runs no code of the PR.
-  pull_request_target:
-    types: [closed]
 
 permissions:
   actions: write
+  pull-requests: read # which PRs are closed
+
+# One sweep at a time. A waiting one is replaced by a newer one, which sweeps everything it would.
+concurrency:
+  group: cache-prune
 
 jobs:
-  drop:
-    if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    continue-on-error: true # housekeeping, never a verdict
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          REF: refs/pull/${{ github.event.pull_request.number }}/merge
-        run: |
-          set -euo pipefail
-          gh cache list -R "$REPO" --ref "$REF" --limit 100 --json id,ref |
-            jq -r --arg ref "$REF" 'map(select(.ref == $ref))[].id' |
-            while read -r id; do gh cache delete -R "$REPO" "$id"; done
-
   prune:
-    if: github.event_name == 'workflow_run'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true # housekeeping, never a verdict
@@ -42,28 +28,22 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
-          EVENT: ${{ github.event.workflow_run.event }}
-          BRANCH: ${{ github.event.workflow_run.head_branch }}
-          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          if [[ $EVENT == pull_request ]]; then
-            if [[ -z $PR ]]; then
-              # A fork's run lists no PR: find it by its head (owner:branch at this sha) on GitHub.
-              PR=$(gh api "repos/$REPO/pulls?state=all&head=$HEAD_OWNER:$BRANCH" \
-                --jq "map(select(.head.sha == \"$HEAD_SHA\")) | .[0].number // empty")
-            fi
-            [[ -n $PR ]] || { echo "no PR for $HEAD_OWNER:$BRANCH at $HEAD_SHA"; exit 0; }
-            ref="refs/pull/$PR/merge"
-          else
-            ref="refs/heads/$BRANCH"
-          fi
+          caches=$(gh cache list -R "$REPO" --limit 1000 --json id,key,ref,createdAt)
+          closed=
+          for pr in $(jq -r 'map(.ref | capture("^refs/pull/(?<n>[0-9]+)/merge$").n) | unique[]' <<< "$caches"); do
+            state=$(gh api "repos/$REPO/pulls/$pr" --jq .state)
+            [[ $state != closed ]] || closed+=" refs/pull/$pr/merge"
+          done
           # By cache id, never by key: a key can name a version on another ref (main's) too.
-          # jq with the ref bound as data (--arg), never spliced into the program.
-          gh cache list -R "$REPO" --ref "$ref" --key ccache- --limit 100 --json id,key,createdAt,ref |
-            jq -r --arg ref "$ref" '
-              map(select(.ref == $ref) | . + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))})
-              | group_by(.lineage)[] | sort_by(.createdAt) | reverse | .[1:][] | .id' |
-            while read -r id; do gh cache delete -R "$REPO" "$id"; done
+          ids=$(jq -r --arg closed "$closed" '
+            ($closed | split(" ")) as $gone
+            | (map(select(.ref | IN($gone[]))) +
+               (map(select(.key | startswith("ccache-")) | . + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))})
+                | group_by([.ref, .lineage]) | map(sort_by(.createdAt) | .[:-1][])))
+            | map(.id) | unique[]' <<< "$caches")
+          for id in $ids; do
+            # GitHub may have evicted it since the list: gone is what we want.
+            out=$(gh cache delete -R "$REPO" "$id" 2>&1) || [[ $out == *"Could not find a cache"* ]] || { echo "$out" >&2; exit 1; }
+          done
