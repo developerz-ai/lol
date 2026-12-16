@@ -353,6 +353,9 @@ private:
     void title_session(std::string_view line);
     // With the last run's end, when that could not be saved then. False = nothing was saved.
     bool save_history();
+    // What a run leaves: the messages, the run state and its status, together. Says so if it
+    // cannot.
+    void save_end(std::string status);
     [[nodiscard]] Error scrubbed(Error error) const;
     // Appends what `history` holds past the saved prefix, keys scrubbed; when a compaction or an
     // extended last message changed that prefix, the stored messages are replaced (any thread;

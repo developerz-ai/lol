@@ -9,7 +9,7 @@
 
 #include <cstdio>
 #include <ctime>
-#include <print>
+#include <format>
 #include <utility>
 
 namespace lol::app {
@@ -244,18 +244,25 @@ void JsonObserver::on_notice(std::string_view text) {
     events_.notice(text);
 }
 
+void tell_stderr(std::string_view text) noexcept {
+    if (std::fwrite(text.data(), 1, text.size(), stderr) != text.size()) {
+        std::clearerr(stderr); // nobody is left to tell
+    }
+}
+
 void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
     const auto at = std::chrono::system_clock::to_time_t(until);
     std::tm local{};
     if (::localtime_r(&at, &local) == nullptr) {
-        std::println(stderr, "lol: ⏸ rate limited; resumes by itself");
+        tell_stderr("lol: ⏸ rate limited; resumes by itself\n");
         return;
     }
-    std::println(stderr, "lol: ⏸ rate limited; resumes {:02}:{:02}", local.tm_hour, local.tm_min);
+    tell_stderr(
+        std::format("lol: ⏸ rate limited; resumes {:02}:{:02}\n", local.tm_hour, local.tm_min));
 }
 
 void StderrObserver::on_notice(std::string_view text) {
-    std::println(stderr, "lol: {}", text);
+    tell_stderr(std::format("lol: {}\n", text));
 }
 
 void JsonObserver::status(const JsonEvents::Status& status) {

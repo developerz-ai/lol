@@ -108,6 +108,10 @@ private:
     std::atomic<bool> tripped_{false};
 };
 
+// Writes `text` to stderr in one piece. A stderr that takes nothing (its reader is gone, a full
+// disk) is no reason to end a run, so nothing is thrown, as std::print would.
+void tell_stderr(std::string_view text) noexcept;
+
 // `lol -p` on stderr: why the run stands still, and what the user should know. stdout stays the
 // report's, or the --json stream's.
 class StderrObserver final : public agent::Observer {

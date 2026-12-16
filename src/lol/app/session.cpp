@@ -1854,10 +1854,8 @@ Outcome Session::run(Work work) {
             // Spent by a background agent since the check above: its cancel found no run to stop.
             refused = Outcome{.exit = Exit::budget, .report = "stopped: --max-cost reached"};
         } else if (cancelled_early_) {
-            // As an Esc a moment later ends, when what runs is the user's.
-            refused = Outcome{.exit = Exit::stopped,
-                              .report = {},
-                              .paused = !work.wake || (before_run && before_run->paused)};
+            // As an Esc a moment later ends.
+            refused = Outcome{.exit = Exit::stopped, .report = {}, .paused = true};
         }
         if (!refused) {
             agent_ = &agent;
@@ -1867,14 +1865,16 @@ Outcome Session::run(Work work) {
         staff_board_->end_command();
         if (work.wake) {
             add_context(std::move(work.prompt)); // the news left the mailbox: keep it
+            if (refused->paused) {
+                pause(); // the Esc holds for the run that waits, too
+            }
         } else if (refused->paused) {
             append_user(history_, work.prompt); // "the goal" that the next line speaks of
             work.run.model = own_model;
             work.run.paused = true;
             set_unfinished(std::move(work.run));
             resumed_ = false;
-            end_status_ = "paused";
-            end_saved_ = save_messages(history_, work_json(), end_status_);
+            save_end("paused");
         }
         listen_for_news(); // the agent had taken it over
         return std::move(*refused);
@@ -1964,12 +1964,7 @@ Outcome Session::run(Work work) {
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
     // An Esc on news paused the run beside it, and that is what its status says from now on.
-    end_status_ = aside && !out.paused ? std::string{} : status;
-    end_saved_ = save_messages(history_, work_json(), end_status_);
-    if (!end_saved_) {
-        fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
-                          "step that was (see ~/.lol/logs/)");
-    }
+    save_end(aside && !out.paused ? std::string{} : status);
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (before.loosened && !closing) {
@@ -2108,6 +2103,15 @@ bool Session::save_history() {
     // The last run's end did not fit then: with its messages alone, a resume would do it again.
     end_saved_ = save_messages(history_, work_json(), end_status_);
     return end_saved_;
+}
+
+void Session::save_end(std::string status) {
+    end_status_ = std::move(status);
+    end_saved_ = save_messages(history_, work_json(), end_status_);
+    if (!end_saved_) {
+        fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
+                          "step that was (see ~/.lol/logs/)");
+    }
 }
 
 bool Session::save_messages(const std::vector<provider::Message>& history,

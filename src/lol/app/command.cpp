@@ -172,8 +172,8 @@ std::expected<bool, std::string> has_exited(pid_t pid) {
 }
 
 // Reads both pipes to EOF, or until kLastOutput after `group`'s leader exited: a helper it left
-// running (`server &`) may hold them for ever. An error is a deadline or a stop request (""), or a
-// failed poll (its text).
+// running (`server &`) may hold them for ever; after a stop, until the deadline. An error is a
+// deadline or a stop request (""), or a failed poll (its text).
 std::expected<void, std::string>
 drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, CommandResult& result) {
     std::array<char, 16384> buf{};
@@ -191,8 +191,8 @@ drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, CommandResult& re
             if (*over) {
                 last = std::chrono::steady_clock::now() + kLastOutput;
             }
-        } else if (std::chrono::steady_clock::now() >= *last) {
-            return {};
+        } else if (!deadline.stopped() && std::chrono::steady_clock::now() >= *last) {
+            return {}; // a stopped one has the grace to write its last words
         }
         const auto left = deadline.left();
         if (left.count() <= 0) {

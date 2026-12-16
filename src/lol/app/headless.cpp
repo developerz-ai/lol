@@ -19,8 +19,8 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <format>
 #include <mutex>
-#include <print>
 #include <thread>
 
 namespace lol::app {
@@ -30,16 +30,16 @@ namespace {
 constexpr std::size_t kMaxStdin = 8UZ * 1024 * 1024;
 
 void print_error(const Error& e) {
-    std::println(stderr, "lol: {}", e.message);
+    tell_stderr(std::format("lol: {}\n", e.message));
     if (!e.fix.empty()) {
-        std::println(stderr, "fix: {}", e.fix);
+        tell_stderr(std::format("fix: {}\n", e.fix));
     }
 }
 
 // A run whose --json stream lost an event did not deliver its result: never exit 0 then.
 int finish(const JsonEvents& events, const cli::Run& run, Exit exit) {
     if (run.json && events.failed()) {
-        std::println(stderr, "lol: --json: an event could not be written to stdout");
+        tell_stderr("lol: --json: an event could not be written to stdout\n");
         return exit == Exit::done ? code(Exit::stopped) : code(exit);
     }
     return code(exit);
@@ -175,7 +175,7 @@ private:
         for (const auto& l : lines) {
             text += session_.scrubber().scrub(l) + "\n";
         }
-        std::print(stderr, "{}", text);
+        tell_stderr(text);
     }
 
     static constexpr int kStatusEvery = 30; // seconds
@@ -272,12 +272,12 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         delivered = std::fflush(stdout) == 0 && delivered;
     }
     if (outcome.exit == Exit::budget) {
-        std::println(stderr, "lol: stopped at a budget cap (--max-turns / --max-cost)");
+        tell_stderr("lol: stopped at a budget cap (--max-turns / --max-cost)\n");
     }
     session->reset();
     log::close();
     if (!delivered) {
-        std::println(stderr, "lol: the report could not be written to stdout");
+        tell_stderr("lol: the report could not be written to stdout\n");
         return outcome.exit == Exit::done ? code(Exit::stopped) : code(outcome.exit);
     }
     return finish(events, run, outcome.exit);

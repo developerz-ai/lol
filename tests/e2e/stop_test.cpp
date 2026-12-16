@@ -140,6 +140,26 @@ TEST_CASE("e2e: Esc while a command's template is prepared keeps its run for the
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: lol says so when the goal of an early Esc could not be saved", "[e2e]") {
+    ScriptedModel model{kModel};
+    Repl repl{model};
+    const Gate here{repl.root(), "prep"};
+    std::filesystem::create_directories(repl.root() / ".claude" / "commands");
+    std::ofstream(repl.root() / ".claude" / "commands" / "slow.md")
+        << "THE-TASK !`" << here.command() << "`\n";
+    repl.start();
+    auto db = open_db(repl);
+    REQUIRE(db.exec("CREATE TRIGGER full BEFORE INSERT ON messages "
+                    "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
+    repl.type("/slow");
+    REQUIRE(repl.reaches(here));
+    repl.esc();
+    here.open();
+    CHECK(repl.shows("could not be saved"));
+    CHECK(repl.shows("⏸ paused"));
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: a summary that cannot be saved changes nothing", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Say{report("first")}}, {Say{report("second")}}});

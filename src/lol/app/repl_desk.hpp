@@ -212,7 +212,7 @@ private:
     std::deque<Queued> read_;        // taken by that run; an Esc can make it put some back
     std::vector<std::string> notes_; // `!cmd` output that came while the session was claimed
     bool running_ = false;
-    bool ending_ = false;     // the run is over, its report is being printed
+    bool pulses_ = false;     // a run works, and the board is its own: a pulse may start
     bool compacting_ = false; // what runs is a /compact
     bool claimed_ = false;
     bool leaving_ = false;              // no run starts here any more

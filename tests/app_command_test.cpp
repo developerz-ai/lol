@@ -202,3 +202,21 @@ TEST_CASE("run_command: a helper that keeps the output open does not keep the ru
     CHECK(ran->out == "started\n");
     CHECK(std::chrono::steady_clock::now() - t0 < 10s);
 }
+
+TEST_CASE("run_command: what a stopped command's helper still writes is kept within the grace",
+          "[app]") {
+    const lol::app::test::TempDir dir;
+    std::stop_source source;
+    const std::jthread stopper([&](const std::stop_token& over) {
+        while (!std::filesystem::exists(dir.path() / "up") && !over.stop_requested()) {
+            std::this_thread::sleep_for(5ms);
+        }
+        source.request_stop();
+    });
+    const std::vector<std::string> argv{
+        "sh", "-c", "(trap '' TERM; touch up; sleep 1; echo flushed) & wait"};
+    const auto ran = run_command(argv, dir.path(), 60s, {.stop = source.get_token(), .grace = 20s});
+    REQUIRE(ran.has_value());
+    CHECK(ran->stopped);
+    CHECK(ran->out == "flushed\n");
+}

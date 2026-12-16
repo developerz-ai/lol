@@ -326,7 +326,7 @@ void ReplDesk::interrupt() {
                                               jobs_.front().kind == Job::Kind::compact);
         ends_run = has_run_locked() && !compacts;
         if (running_ && !compacts) {
-            ending_ = true; // no pulse from here on
+            pulses_ = false;
         }
         if (agents && !ends_run && !paused_) {
             session_.pause(); // the run they belong to is over, and waits too
@@ -405,7 +405,6 @@ void ReplDesk::work(const std::stop_token& stop) {
             if (!compacting_) {
                 woken_ = false; // this run reads what came in
                 quiet_ = false;
-                ending_ = false;
                 state_ = RunState::working;
             }
             poke_locked();
@@ -448,6 +447,10 @@ void ReplDesk::run(const Job& job) {
             paused_.reset(); // a new run replaces the paused one
         }
     }
+    {
+        const std::scoped_lock lock(mutex_);
+        pulses_ = !quiet_; // the board is this run's now; after an Esc there is nothing to tell
+    }
     log::info("repl: run starts");
     auto outcome = job.kind == Job::Kind::line    ? session_.run_line(job.line)
                    : job.kind == Job::Kind::go_on ? session_.continue_run()
@@ -457,7 +460,7 @@ void ReplDesk::run(const Job& job) {
     outcome.blocked = clean(outcome.blocked);
     {
         const std::scoped_lock lock(mutex_);
-        ending_ = true; // no pulse starts from here on
+        pulses_ = false;
     }
     board_.stop();
     pulser_.cancel(); // one of a run that is over says nothing
@@ -861,7 +864,7 @@ void ReplDesk::status() {
 }
 
 bool ReplDesk::start_pulse_locked() {
-    return running_ && !compacting_ && !ending_ && !session_.over_budget() &&
+    return pulses_ && !session_.over_budget() &&
            pulser_.start(session_.compact_model(), board_.pulse_state(), board_.pace());
 }
 
@@ -1015,9 +1018,10 @@ std::vector<std::string> ReplDesk::frame_locked(const ui::RunView& view) const {
 TitleState ReplDesk::title_locked(const ui::RunView& view) const {
     TitleState t;
     t.repo = brief(session_.cwd().filename().string());
-    t.state = state_;
+    // How a run ended shows, and rings, once the REPL takes what runs between two.
+    t.state = running_ && !compacting_ ? RunState::working : state_;
     t.reason = state_reason_;
-    if (state_ != RunState::working) {
+    if (t.state != RunState::working) {
         return t;
     }
     if (!view.resumes_at.empty()) {

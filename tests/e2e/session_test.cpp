@@ -567,6 +567,28 @@ TEST_CASE("session: a run whose end cannot be saved is not marked done", "[app][
     }
 }
 
+TEST_CASE("session: an Esc as news wakes main pauses the run that had stopped", "[app][e2e]") {
+    const Rig r({{Call{"b", "bash", R"({"command":"cat pipe","background":true})"}}});
+    const auto pipe = r.repo.root() / "pipe"; // the next request gets a 500
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    const auto session = open_session(r.repo.root());
+    REQUIRE(session->run_line("THE-GOAL").exit == app::Exit::config);
+    std::ofstream(pipe) << "LATE\n";
+    for (int i = 0; i < 2000 && !session->at_work().empty(); ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+    session->cancel();
+    CHECK(session->run_wake().paused);
+    const auto open = session->unfinished();
+    CHECK((open && open->paused));
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto stored = store::sessions::get(*db, session->id());
+    REQUIRE(stored.has_value());
+    CHECK(stored->status == "paused");
+    CHECK(stored->run_json.contains(R"("paused":true)"));
+}
+
 TEST_CASE("session: news after a run that stopped does not mark that run done", "[app][e2e]") {
     const ScriptedModel::Turn start{
         Call{"b", "bash", R"({"command":"cat pipe","background":true})"}};

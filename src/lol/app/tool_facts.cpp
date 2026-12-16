@@ -9,6 +9,7 @@
 #include <charconv>
 #include <format>
 #include <utility>
+#include <vector>
 
 namespace lol::app {
 
@@ -31,28 +32,34 @@ int number_after(std::string_view text, std::string_view mark) {
     return n;
 }
 
-// What follows `name` in a command line, when it is one of its commands.
-std::optional<std::string_view> command_args(std::string_view line, std::string_view name) {
-    const auto at = line.find(name);
-    if (at == std::string_view::npos ||
-        (at > 0 && !std::string_view{" ;&|(\n"}.contains(line[at - 1]))) {
-        return std::nullopt;
-    }
-    return line.substr(at + name.size());
-}
+// A shell line taken apart, as far as this needs it.
+struct ShellLine {
+    std::vector<std::string_view> commands; // each simple command, as written
+    // Exit 0 means that every one of them succeeded: it is one, or they are joined by `&&`. After
+    // `;`, `||`, `|`, `&` or a new line it can be another command's.
+    bool exits_as_one = true;
+};
 
-// Whether exit 0 of `line` means that every command in it succeeded: one command, or several
-// joined by `&&`. After `;`, `||`, `|`, `&` or a new line it can be another command's.
-bool exits_as_one(std::string_view line) {
+ShellLine shell_line(std::string_view line) {
+    constexpr std::string_view kBlank = " \t\n(";
     while (!line.empty() && std::string_view{" \t\n"}.contains(line.back())) {
         line.remove_suffix(1);
     }
+    ShellLine out;
+    std::size_t begin = 0;
+    const auto cut = [&](std::size_t end) {
+        auto command = line.substr(begin, end - begin);
+        command.remove_prefix(std::min(command.find_first_not_of(kBlank), command.size()));
+        if (!command.empty()) {
+            out.commands.push_back(command);
+        }
+    };
     char quote = 0;
     for (std::size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
         const char next = i + 1 < line.size() ? line[i + 1] : '\0';
-        if ((c == '\\' && quote != '\'') || (c == '&' && next == '&' && quote == 0)) {
-            ++i; // the next one is escaped, or the rest of `&&`
+        if (c == '\\' && quote != '\'') {
+            ++i;
         } else if (quote != 0) {
             quote = c == quote ? '\0' : quote;
         } else if (c == '"' || c == '\'') {
@@ -60,10 +67,34 @@ bool exits_as_one(std::string_view line) {
         } else if (c == '&' && (next == '>' || (i > 0 && line[i - 1] == '>'))) {
             continue; // `&>file`, `2>&1`
         } else if (std::string_view{";|&\n"}.contains(c)) {
-            return false;
+            cut(i);
+            const bool both = c == '&' && next == '&';
+            out.exits_as_one = out.exits_as_one && both;
+            i += both ? 1 : 0;
+            begin = i + 1;
         }
     }
-    return true;
+    cut(line.size());
+    return out;
+}
+
+// What follows `name` in the command of `line` that runs it.
+std::optional<std::string_view> command_args(const ShellLine& line, std::string_view name) {
+    for (auto command : line.commands) {
+        for (;;) { // `GH_HOST=h gh …`
+            const auto word = command.substr(0, command.find(' '));
+            if (!word.contains('=') || word.size() == command.size()) {
+                break;
+            }
+            command.remove_prefix(word.size() + 1);
+        }
+        if (command.starts_with(name) &&
+            (command.size() == name.size() ||
+             std::string_view{" \t)"}.contains(command[name.size()]))) {
+            return command.substr(name.size());
+        }
+    }
+    return std::nullopt;
 }
 
 bool edits(const provider::ToolCall& call) {
@@ -101,13 +132,14 @@ std::optional<PrEvent> pr_event(const provider::ToolCall& call,
     if (call.name != "bash") {
         return std::nullopt;
     }
-    const auto command = arg(call, "command");
+    const auto line = arg(call, "command");
+    const auto command = shell_line(line);
     if (command_args(command, "gh pr create")) {
         const auto n = number_after(said, "/pull/");
         return n > 0 ? std::optional{PrEvent{.number = n, .merged = false}} : std::nullopt;
     }
     if (const auto rest = command_args(command, "gh pr merge"); rest && !rest->contains("--auto") &&
-                                                                exits_as_one(command) &&
+                                                                command.exits_as_one &&
                                                                 agent::bash_exit_code(said) == 0) {
         return PrEvent{.number = number_after(*rest, " "), .merged = true};
     }
@@ -137,7 +169,7 @@ std::optional<std::string> check_fact(const provider::ToolCall& call,
         return std::nullopt;
     }
     const auto line = arg(call, "command");
-    if (!exits_as_one(line)) {
+    if (!shell_line(line).exits_as_one) {
         return std::nullopt;
     }
     auto command = std::string_view{line};

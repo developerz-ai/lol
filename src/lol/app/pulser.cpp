@@ -75,14 +75,6 @@ Pulser::~Pulser() {
 bool Pulser::start(std::string model_ref,
                    ui::PulseSnapshot state,
                    std::optional<std::chrono::seconds> pace) {
-    {
-        const std::scoped_lock lock(mutex_);
-        if (running_) {
-            return false;
-        }
-        running_ = true;
-        dropped_ = false;
-    }
     auto prompt = pulse_prompt(state);
     auto finish = [this, state = std::move(state)](const std::exception_ptr& thrown,
                                                    Reply reply) mutable {
@@ -108,21 +100,29 @@ bool Pulser::start(std::string model_ref,
         running_ = false;
         ended_.notify_all();
     };
-    if (!prompt) {
-        finish(nullptr, std::unexpected(std::move(prompt.error())));
-        return true;
+    {
+        const std::scoped_lock lock(mutex_);
+        if (running_) {
+            return false;
+        }
+        running_ = true;
+        dropped_ = false;
+        if (prompt) { // posted under the lock: a cancel() comes after it on the strand
+            asio::post(strand_,
+                       [this,
+                        model_ref = std::move(model_ref),
+                        prompt = std::move(*prompt),
+                        pace,
+                        finish = std::move(finish)]() mutable {
+                           asio::co_spawn(
+                               strand_,
+                               write_pulse(model_, std::move(model_ref), std::move(prompt), pace),
+                               asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
+                       });
+            return true;
+        }
     }
-    asio::post(strand_,
-               [this,
-                model_ref = std::move(model_ref),
-                prompt = std::move(*prompt),
-                pace,
-                finish = std::move(finish)]() mutable {
-                   asio::co_spawn(
-                       strand_,
-                       write_pulse(model_, std::move(model_ref), std::move(prompt), pace),
-                       asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
-               });
+    finish(nullptr, std::unexpected(std::move(prompt.error())));
     return true;
 }
 

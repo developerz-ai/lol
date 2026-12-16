@@ -185,6 +185,31 @@ TEST_CASE("e2e: -p writes its pulses to stderr, and stdout stays the report", "[
     CHECK(child->out().contains("REPORT-TEXT"));
 }
 
+TEST_CASE("e2e: -p goes on when its stderr takes nothing", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("REPORT-TEXT")}}});
+    model.judge({ScriptedModel::met()});
+    model.pulse("done a\nnow b\nnext c\nETA ~10 min (±5)");
+    Repl world{model};
+    world.world().set("LOL_TEST_PULSE_S=1");
+    const Gate here{world.root(), "step"};
+    auto child = Child::spawn(
+        {.argv = {"/bin/sh", "-c", R"(exec "$0" -p go 2>/dev/full)", lol_binary().string()},
+         .cwd = world.root(),
+         .env = world.world().env(),
+         .stdin_data = {}});
+    REQUIRE(child.has_value());
+    CHECK(within(60s, [&] {
+        (void)child->wait_for_output("\x01never\x01", 50ms);
+        return world.asked_with("Write a progress pulse") > 0;
+    }));
+    (void)child->wait_for_output("\x01never\x01", 1s); // the pulse is written meanwhile
+    here.open();
+    CHECK(child->wait(60s).transform([](const auto& e) { return e.code; }) == 0);
+    CHECK(child->out().contains("REPORT-TEXT"));
+}
+
 TEST_CASE("e2e: --json carries pulse and status events", "[e2e]") {
     ScriptedModel model{kModel};
     const Gate gate{"", "step"};

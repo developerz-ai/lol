@@ -51,6 +51,9 @@ TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[ap
     }
     CHECK_FALSE(pr_event(bash("gh pr merge 7 || gh pr view 7"), green));
     CHECK_FALSE(pr_event(bash("gh pr merge 7; gh pr view 7"), green));
+    CHECK_FALSE(pr_event(bash("echo 'to land: gh pr merge 7'"), green));
+    CHECK_FALSE(pr_event(bash("echo 'then; gh pr merge 7'"), green));
+    CHECK_FALSE(pr_event(bash("echo gh pr create"), result("exit=0 (3 ms)\nhttps://h/pull/3")));
     CHECK_FALSE(worth_showing(bash("make test"), result("exit=0 (3 ms)")));
     CHECK_FALSE(worth_showing(call("read", R"({"path":"a"})"), result("1 x")));
 }
@@ -67,6 +70,8 @@ TEST_CASE("app facts: PRs from pr_write and from gh in bash", "[app]") {
                    result("exit=0 (900 ms)\nhttps://github.com/o/r/pull/7\n")) ==
           PrEvent{.number = 7});
     CHECK(pr_event(call("bash", R"({"command":"gh pr merge 7 --squash"})"),
+                   result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
+    CHECK(pr_event(call("bash", R"({"command":"cd a && GH_HOST=h gh pr merge 7"})"),
                    result("exit=0 (9 ms)")) == PrEvent{.number = 7, .merged = true});
     // The command names none.
     CHECK(pr_event(call("bash", R"({"command":"gh pr merge --squash"})"),

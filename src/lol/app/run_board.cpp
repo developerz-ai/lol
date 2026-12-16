@@ -355,13 +355,10 @@ void RunBoard::set_todo_locked(const provider::ToolCall& call) {
 }
 
 void RunBoard::set_pr_locked(int number, bool merged) {
-    auto it = std::ranges::find(run_.prs, number, &ui::PrState::number);
-    if (number == 0) { // `gh pr merge` of the current branch: it names none
-        it = std::ranges::find(run_.prs, "open", &ui::PrState::state);
-        if (std::ranges::count(run_.prs, "open", &ui::PrState::state) != 1) {
-            return; // which one is a guess
-        }
+    if (number == 0) { // `gh pr merge` of the current branch names none: which one is a guess
+        return;
     }
+    auto it = std::ranges::find(run_.prs, number, &ui::PrState::number);
     if (it == run_.prs.end()) {
         it = run_.prs.insert(run_.prs.end(), ui::PrState{.number = number});
         if (run_.plan && !run_.built) {

@@ -87,7 +87,7 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan* build  ship  ");
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
     CHECK(r.stages() == "plan+ merged* build  ship  ");
-    r.bash("gh pr merge --squash", "exit=0 (9 ms)");
+    r.bash("gh pr merge 1 --squash", "exit=0 (9 ms)");
     CHECK(r.stages() == "plan+ merged+ build  ship  ");
     r.edit("src/auth.cpp");
     CHECK(r.stages() == "plan+ merged+ build* ship  ");
@@ -104,12 +104,11 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan* ");
 }
 
-TEST_CASE("app board: gh pr merge without a number is a guess when two PRs are open", "[app]") {
+TEST_CASE("app board: gh pr merge without a number says nothing about a PR", "[app]") {
     Rig r;
     r.board.begin("g", "feature", {});
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
-    r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/2");
-    r.bash("gh pr merge", "exit=0 (9 ms)");
+    r.bash("gh pr merge", "exit=0 (9 ms)"); // it may be another branch's
     CHECK(r.board.view({}, std::nullopt).prs_merged == 0);
 }
 
