@@ -26,7 +26,7 @@ Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
   infra        every failed job never ran: re-run it, there is nothing to fix
   threads      findings or unresolved review threads: fix, reply, bin/pr-resolve, push
   unmergeable  conflicts, or the PR is closed
-  stalled      no check registered for 15 minutes, or pending for 2 hours
+  stalled      no check registered for 15 minutes, or pending for 2 hours (a push restarts both)
 A failed check ends the wait at once: the fix is a push. That includes revert-guard (bin/revert-guard):
 the PR, merged, deletes lines main added since the branch forked; each file:line is listed with
 the commit that added it. Rebase and keep them, or add "revert-ok: <reason>" to the PR body.
@@ -143,8 +143,12 @@ export interface Deps {
   readonly requireDz: boolean;
 }
 
-async function facts(deps: Deps, pr: number, waitedMs: number, tries = 3): Promise<PrFacts> {
+/** How long this wait has watched the given head: a push starts the count again. */
+type Watched = (head: string) => number;
+
+async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promise<PrFacts> {
   const view = await deps.gh.prView(pr);
+  watched(view.head);
   const checks = await deps.gh.checks(pr);
   const runs = new Set(
     checks.filter((c) => c.bucket === 'fail').flatMap((c) => actionsJob(c.link)?.run ?? []),
@@ -155,8 +159,10 @@ async function facts(deps: Deps, pr: number, waitedMs: number, tries = 3): Promi
   const threads = await deps.gh.threads(pr);
   // A push while reading would pair one head's checks with another's review: read again.
   const after = await deps.gh.prView(pr);
+  // Both heads are counted, a retry or not: a push seen only here still starts the count again.
+  const waitedMs = watched(after.head);
   if (after.head !== view.head) {
-    if (tries > 1) return facts(deps, pr, waitedMs, tries - 1);
+    if (tries > 1) return facts(deps, pr, watched, tries - 1);
     return {
       pr: after,
       checks: [],
@@ -238,9 +244,15 @@ async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): P
 export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<number> {
   const start = deps.now();
   let eventsWork = true;
+  let current = { head: '', since: start };
+  const watched: Watched = (head) => {
+    // The first head counts from the start of the wait, a pushed one from when it was first seen.
+    if (head !== current.head) current = { head, since: current.head === '' ? start : deps.now() };
+    return deps.now() - current.since;
+  };
   for (;;) {
     const waited = deps.now() - start;
-    let f = await facts(deps, pr, waited);
+    let f = await facts(deps, pr, watched);
     let status = prStatus(f);
     if (status.verdict !== 'pending') {
       await summary(deps, f, status);
@@ -265,7 +277,7 @@ export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<
       await listening.attached;
       // Read again now that the stream is attached: an event between the read and the attach is
       // not replayed.
-      f = await facts(deps, pr, deps.now() - start);
+      f = await facts(deps, pr, watched);
       status = prStatus(f);
       if (status.verdict !== 'pending') continue;
       code = await listening.done;

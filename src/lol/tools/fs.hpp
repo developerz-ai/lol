@@ -10,7 +10,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -110,8 +109,6 @@ public:
     };
 
     [[nodiscard]] Held lock(const std::filesystem::path& path);
-    // All of them at once; two names of one file are one lock.
-    [[nodiscard]] Held lock(std::span<const std::filesystem::path> paths);
     [[nodiscard]] std::size_t size() const;
 
 private:

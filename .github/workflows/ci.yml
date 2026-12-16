@@ -117,7 +117,9 @@ jobs:
             ccache-${{ matrix.name }}-${{ steps.keys.outputs.deps }}-main-
             ccache-${{ matrix.name }}-
       - run: bin/setup
-      - run: ccache --zero-stats
+      - run: |
+          ccache --zero-stats
+          echo "CCACHE_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Job summary header
         run: printf '### bin/check (%s) %s\n\n| stage | result | time |\n| --- | --- | --- |\n' "${{ matrix.name }}" "${{ matrix.args }}" >> "$GITHUB_STEP_SUMMARY"
       - run: bin/check ${{ matrix.args }}
@@ -165,6 +167,11 @@ jobs:
         id: ccache-misses
         if: always() && env.COMPILES == 'true'
         run: echo "misses=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')" >> "$GITHUB_OUTPUT"
+      # A green run used every object it needs, so the rest is from older commits: without this an
+      # entry grows to CCACHE_MAXSIZE, and a dozen of those push main's out of GitHub's 10 GB.
+      - name: Drop objects this run did not use
+        if: env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
+        run: ccache --evict-older-than "$(($(date +%s) - CCACHE_START))s"
       - name: Save ccache
         if: always() && env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
         uses: actions/cache/save@v6

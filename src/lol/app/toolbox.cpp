@@ -43,9 +43,7 @@ tools::AgentState& RegistryToolbox::state(std::string_view agent) {
     const std::scoped_lock lock(mutex_);
     auto it = states_.find(agent);
     if (it == states_.end()) {
-        auto fresh = std::make_unique<tools::AgentState>();
-        fresh->name = std::string{agent};
-        it = states_.emplace(std::string{agent}, std::move(fresh)).first;
+        it = states_.emplace(std::string{agent}, std::make_unique<tools::AgentState>()).first;
     }
     return *it->second;
 }
@@ -53,10 +51,6 @@ tools::AgentState& RegistryToolbox::state(std::string_view agent) {
 // On the agent's own strand, before any tool call of the turn: nothing else touches its counter.
 void RegistryToolbox::begin_turn(std::string_view agent) {
     ++state(agent).turn;
-}
-
-void RegistryToolbox::begin_step(std::string_view agent) {
-    ++state(agent).step;
 }
 
 // A directory that is gone since (a removed worktree) is no place to run anything in.
