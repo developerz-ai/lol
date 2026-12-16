@@ -18,11 +18,9 @@ constexpr std::array<std::string_view, 21> kAllowedPlaceholders{
     "task",        "todo",   "why"};
 
 void contains(std::string_view path, std::string_view needle) {
-    const auto text = lol::embedded::get(path);
     INFO(path);
     INFO(needle);
-    REQUIRE(text.has_value());
-    CHECK(text->find(needle) != std::string_view::npos);
+    CHECK(lol::embedded::get(path).value_or("").find(needle) != std::string_view::npos);
 }
 
 } // namespace
@@ -76,6 +74,9 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/system.md", "`git rev-parse --git-path info/exclude`");
     contains("prompts/system.md", "never a `.gitignore` diff");
     contains("prompts/system.md", "Assumed:");
+    // The owner's own words.
+    contains("prompts/system.md",
+             "You are lol, an ELITE autonomous proactive software engineer working for the user");
     contains("prompts/system.md", "Never ask for approval or confirmation");
     contains("prompts/commands/feature.md", "Record it with `done_when`");
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
@@ -101,6 +102,11 @@ TEST_CASE("embed: confidence stops at results: evidence, the strict judge, hones
     contains("prompts/judge.md", "A question to the user in the final message is not a valid stop");
     contains("prompts/judge.md", "Be strict and brief.");
     contains("prompts/subagent.md", "what each attempt proved");
+    // system.md leaves these out of the briefs because the wrapper puts them in every one.
+    contains("prompts/subagent.md", "No git commands, no spawning agents");
+    contains("prompts/subagent.md", "at concurrency 1");
+    contains("prompts/subagent.md", "stop and report the collision");
+    contains("skills/hygiene/SKILL.md", "Anything this run didn't make is the user's");
 }
 
 // Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.
