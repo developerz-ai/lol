@@ -93,15 +93,11 @@ public:
 private:
     // The lock on the log directory that all lols share: held shared from checking the file to the
     // end of the append, exclusively to rotate, so no line goes to a file that is rotated away.
-    // Nobody waits long: a stopped lol may hold it. Past the wait the line is written without it,
-    // which is safe: only the one holder could still rotate, once, and that keeps the line.
+    // Nobody waits long: a stopped lol may hold it, and it must not silence the others. Past the
+    // wait the line is written without the lock; write() notices if its file was deleted meanwhile.
     class Shared {
     public:
-        explicit Shared(int fd) : fd_(fd) {
-            for (int i = 0; i < 20 && ::flock(fd_, LOCK_SH | LOCK_NB) != 0; ++i) {
-                std::this_thread::sleep_for(std::chrono::microseconds{500});
-            }
-        }
+        explicit Shared(int fd) : fd_(fd) { take(fd, LOCK_SH); }
 
         Shared(const Shared&) = delete;
         Shared& operator=(const Shared&) = delete;
@@ -114,6 +110,12 @@ private:
         int fd_;
     };
 
+    static void take(int fd, int operation) {
+        for (int i = 0; i < 20 && ::flock(fd, operation | LOCK_NB) != 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::microseconds{500});
+        }
+    }
+
     explicit File(fs::path dir) : dir_(std::move(dir)) {}
 
     [[nodiscard]] fs::path path(int index) const {
@@ -121,7 +123,7 @@ private:
     }
 
     int reopen() {
-        config::Fd fd{::open(path(0).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666)};
+        config::Fd fd{::open(path(0).c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0666)};
         if (!fd) {
             return errno;
         }
@@ -129,15 +131,35 @@ private:
         return 0;
     }
 
-    int write(std::string_view text) {
-        if (torn_) { // the last write stopped inside a line
-            const int err = write_all("\n");
-            if (err != 0) {
-                return err;
+    // One line, in one write. The file can end inside a line (a write cut short by a full disk,
+    // ours or another lol's): then a newline goes first.
+    int write(std::string text) {
+        // Another lol's write in progress looks the same, so look again once no one writes.
+        if (ends_torn()) {
+            take(lock_.get(), LOCK_EX);
+            if (ends_torn()) {
+                text.insert(0, 1, '\n');
             }
-            torn_ = false;
         }
-        return write_all(text);
+        const int err = write_all(text);
+        if (err != 0 || !deleted()) {
+            return err;
+        }
+        // Only possible without the lock: so many rotations since the check that the file is gone.
+        const int reopened = reopen();
+        return reopened != 0 ? reopened : write_all(text);
+    }
+
+    [[nodiscard]] bool ends_torn() const {
+        struct stat mine{};
+        char last = '\n';
+        return ::fstat(fd_.get(), &mine) == 0 && mine.st_size > 0 &&
+               ::pread(fd_.get(), &last, 1, mine.st_size - 1) == 1 && last != '\n';
+    }
+
+    [[nodiscard]] bool deleted() const {
+        struct stat mine{};
+        return ::fstat(fd_.get(), &mine) == 0 && mine.st_nlink == 0;
     }
 
     int write_all(std::string_view text) {
@@ -150,7 +172,6 @@ private:
                 return n < 0 ? errno : EIO;
             }
             text.remove_prefix(static_cast<std::size_t>(n));
-            torn_ = !text.empty();
         }
         return 0;
     }
@@ -199,7 +220,6 @@ private:
     fs::path dir_;
     config::Fd fd_;
     config::Fd lock_; // the directory, for flock
-    bool torn_ = false;
     std::size_t lost_ = 0;
     int why_ = 0;
 };
@@ -262,7 +282,7 @@ std::expected<void, std::string> open(const fs::path& dir, const config::Scrubbe
 void close() {
     const std::scoped_lock lock(g_mutex);
     g_file.reset();
-    g_scrubbers.reset();
+    // Not the scrubbers: a line on its way may hold an old key and meet a new open().
 }
 
 void write(std::string_view level, std::string_view line) {

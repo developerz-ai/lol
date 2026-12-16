@@ -230,6 +230,46 @@ TEST_CASE("log: once open() returned, a line already on its way hides the new ke
     }
 }
 
+TEST_CASE("log: a line that spans a close() and a new open() still hides the old key",
+          "[app][concurrency]") {
+    // As above: slow to scrub, and close() + open() come a little later each time.
+    const Scrubber old{std::vector<std::string>{std::string(64, 'x') + "y", "old-secret"}};
+    const std::string line = std::string(32UZ * 1024, 'x') + " old-secret";
+    for (int delay = 0; delay < 10; ++delay) {
+        const lol::test::TempDir dir;
+        const Closer closer;
+        REQUIRE(applog::open(dir.path(), old));
+        std::atomic<bool> started{false};
+        std::jthread writer([&] {
+            started = true;
+            applog::info("{}", line);
+        });
+        while (!started) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{delay});
+        applog::close();
+        REQUIRE(applog::open(dir.path(), Scrubber{std::vector<std::string>{"new-secret"}}));
+        writer.join();
+        INFO("delay " << delay << " ms");
+        CHECK_FALSE(slurp(dir / "lol.log").contains("old-secret"));
+    }
+}
+
+TEST_CASE("log: a line another lol left unfinished does not swallow the next one", "[app]") {
+    const lol::test::TempDir dir;
+    const Closer closer;
+    REQUIRE(applog::open(dir.path(), no_secrets()));
+    std::ofstream(dir / "lol.log", std::ios::app) << "cut sho";
+    applog::info("whole");
+    applog::info("next");
+    const auto lines = lines_of(dir / "lol.log");
+    REQUIRE(lines.size() == 3);
+    CHECK(lines[0] == "cut sho");
+    CHECK(lines[1].ends_with("info whole"));
+    CHECK(lines[2].ends_with("info next"));
+}
+
 TEST_CASE("log: several lols at the limit rotate once and lose nothing", "[app][concurrency]") {
     const lol::test::TempDir dir;
     fill(dir / "lol.log", kFileBytes - 64);
