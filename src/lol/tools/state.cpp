@@ -139,8 +139,4 @@ std::expected<void, std::string> FileState::check_fresh(const std::filesystem::p
     return {};
 }
 
-void FileState::forget(const std::filesystem::path& path) {
-    entries_.erase(path);
-}
-
 } // namespace lol::tools

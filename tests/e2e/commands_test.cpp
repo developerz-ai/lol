@@ -49,8 +49,6 @@ TEST_CASE("e2e: housekeeping commands answer without a model", "[e2e]") {
     CHECK(repl.shows("/autocompact: "));
     repl.type("/autocompact 400%");
     CHECK(repl.shows("takes a percentage"));
-    repl.type("/undo");
-    CHECK(repl.shows("/undo: "));
     repl.type("/resume");
     CHECK(repl.shows("no other session here"));
     repl.type("/nosuch thing");
@@ -71,7 +69,7 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
     repl.mark();
     repl.type("/usage");
     CHECK(repl.shows("(judge, compaction and pulses included)"));
-    for (const auto* command : {"clear", "resume", "compact", "autocompact off", "undo", "model"}) {
+    for (const auto* command : {"clear", "resume", "compact", "autocompact off", "model"}) {
         repl.mark();
         repl.type(std::format("/{}", command));
         CHECK(repl.shows("runs between turns"));
@@ -79,7 +77,7 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
     here.open();
     CHECK(repl.shows("judge: met"));
     CHECK(repl.quit());
-    for (const auto* text : {"/usage", "/clear", "/resume", "/compact", "/autocompact", "/undo"}) {
+    for (const auto* text : {"/usage", "/clear", "/resume", "/compact", "/autocompact"}) {
         INFO(text);
         CHECK(repl.asked_with(text) == 0);
     }
@@ -157,36 +155,7 @@ TEST_CASE("e2e: /resume shows the sessions and goes on in the picked one", "[e2e
     CHECK(repl.quit());
 }
 
-TEST_CASE("e2e: /undo takes back lol's edit, never the user's", "[e2e]") {
-    ScriptedModel model{kModel};
-    model.main({{Call{"w", "write", R"({"path":"notes.txt","content":"by lol\n"})"},
-                 Call{"b", "bash", R"({"command":"true"})"}},
-                {Say{report("noted")}}});
-    model.judge({ScriptedModel::met()});
-    Repl repl{model};
-    repl.start();
-    repl.type("take notes");
-    REQUIRE(repl.done());
-    const auto notes = repl.root() / "notes.txt";
-    std::ofstream(notes, std::ios::app) << "by the user\n";
-    repl.mark();
-    repl.type("/undo");
-    INFO(repl.out());
-    REQUIRE(repl.shows("notes.txt: changed since"));
-    CHECK(repl.since().contains("\n- ")); // a line per file
-    CHECK(std::filesystem::exists(notes));
-
-    std::ofstream(notes) << "by lol\n";
-    repl.mark();
-    repl.type("/undo");
-    CHECK(repl.shows("/undo: removed "));
-    CHECK(repl.shows("commands (bash) ran in that step or since"));
-    CHECK_FALSE(std::filesystem::exists(notes));
-    CHECK(repl.quit());
-}
-
-TEST_CASE("e2e: the REPL shows a command that deletes, and /undo claims nothing it did not do",
-          "[e2e]") {
+TEST_CASE("e2e: the REPL shows a command that deletes", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Call{"w", "write", R"({"path":"slept.txt","content":"by lol\n"})"}},
                 {Call{"b", "bash", R"({"command":"git status --short && rm -rf slept.txt"})"}},
@@ -198,14 +167,6 @@ TEST_CASE("e2e: the REPL shows a command that deletes, and /undo claims nothing 
     REQUIRE(repl.done());
     INFO(repl.out());
     CHECK(repl.out().contains("bash rm -rf slept.txt"));
-    repl.mark();
-    repl.type("/undo");
-    CHECK(repl.shows("nothing to undo, already gone: "));
-    CHECK(repl.shows("what they changed or deleted is not undone"));
-    CHECK_FALSE(repl.since().contains("removed "));
-    repl.mark();
-    repl.type("/undo");
-    CHECK(repl.shows("no edit left to undo"));
     CHECK(repl.quit());
 }
 

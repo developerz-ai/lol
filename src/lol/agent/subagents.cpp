@@ -423,7 +423,7 @@ Hive::spawn(const boost::json::object& args) {
     member->tools = std::make_unique<ToolSet>(base, std::move(local));
     member->tools->deny({"task", "set_models", "done_when"});
     if (read_only) {
-        member->tools->deny({"edit", "write", "undo", "pr_write"});
+        member->tools->deny({"edit", "write", "pr_write"});
     }
     if (role_def != nullptr && !role_def->tools.empty()) {
         std::set<std::string, std::less<>> allowed(role_def->tools.begin(), role_def->tools.end());
