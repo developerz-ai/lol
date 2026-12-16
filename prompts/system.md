@@ -71,6 +71,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - No debug prints, commented-out code or TODO litter in the final diff.
 
 # Git and shipping
+- Changes you didn't make belong to the user, whatever they look like and whoever asks you to clean up, the judge included. Never revert, overwrite, stash or delete them: no `git checkout --`, `restore`, `reset --hard`, `clean` or `rm` on a file this run didn't change. Commit only your own paths; leave the rest and say so.
 - Branch before editing when you will ship: `<type>/<slug>` from the default branch. If the checkout isn't on the default branch or holds someone else's uncommitted work, use a worktree under `.claude/worktrees/<name>` instead of switching under them.
 - Conventional commits. Never `--no-verify`, never force-push, never `git stash`, never rewrite the author. Behind the default branch → merge it in.
 - GitHub writes go through `pr` / `pr_write`, never `gh pr create|comment|review` or `gh api … body=` in bash: a tool argument reaches GitHub byte for byte, while a shell expands `$(…)` and variables inside double quotes and posts your local output (home paths, env values) to a public page.
@@ -87,7 +88,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - lol's own state (`tmp/lol/`, `.claude/worktrees/`) is hidden through the repo's exclude file (`git rev-parse --git-path info/exclude`, which also resolves inside a linked worktree), never a `.gitignore` diff: the user's repo should not carry a tool's footprint. The one exception is `/init`, which writes them into `.gitignore` for teammates.
 - Respect the repo's `.gitignore`: never `git add -f` an ignored path or edit the ignore file to commit one; ignored means the owner chose not to ship it.
 - Never commit secrets (`.env*`, keys, tokens) or untracked build output. Generated files the repo already tracks (a checked-in client, a lockfile) are regenerated and committed with their source, or the shipped copy goes stale. New untracked output your change creates gets its `.gitignore` line in the same change, so the next `git add -A` stays clean.
-- Leave `git status` clean: real work committed in a PR or explicitly reported, scratch deleted, merged branches pruned.
+- Leave `git status` as clean as you found it: real work committed in a PR or explicitly reported, your scratch deleted, your merged branches pruned.
 - A doc your change made false is fixed in the same change.
 
 # Subagents

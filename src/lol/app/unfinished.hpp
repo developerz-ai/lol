@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/guards/user_work.hpp"
 #include "lol/tools/state.hpp"
 
 #include <optional>
@@ -20,6 +21,8 @@ struct Unfinished {
     // Waits for a line: the user pressed Esc, or a cap was reached. Otherwise a resume goes on
     // by itself.
     bool paused = false;
+    // What was uncommitted when it first started, however often it stops; unset until it did.
+    std::optional<guards::UserWork> user_work{};
 
     bool operator==(const Unfinished&) const = default;
 };

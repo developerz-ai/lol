@@ -204,6 +204,7 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     write_file(scratch / "out" / "old.log", "x");
     write_file(scratch / "out" / "new.log", "x");
     write_file(scratch / "clones" / "a" / "old.txt", "x");
+    write_file(scratch / "kept" / "theirs.txt", "x"); // moved there instead of deleted (09)
     write_file(repo / "tmp" / "keep-me.txt", "x");    // tmp/ but not tmp/lol/
     write_file(repo / "src" / "old-source.cpp", "x"); // the repo itself
     write_file(f.dir.path() / "outside" / "old.txt", "x");
@@ -211,6 +212,7 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     write_file(f.paths.cache / "abc" / "old.bin", "x");
     for (const fs::path& p : {scratch / "out" / "old.log",
                               scratch / "clones" / "a" / "old.txt",
+                              scratch / "kept" / "theirs.txt",
                               repo / "tmp" / "keep-me.txt",
                               repo / "src" / "old-source.cpp",
                               f.dir.path() / "outside" / "old.txt",
@@ -226,6 +228,7 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK_FALSE(fs::exists(scratch / "out" / "old.log"));
     CHECK(fs::exists(scratch / "out" / "new.log"));
     CHECK_FALSE(fs::exists(scratch / "clones")); // emptied dirs go too
+    CHECK(fs::exists(scratch / "kept" / "theirs.txt"));
     CHECK(fs::exists(repo / "tmp" / "keep-me.txt"));
     CHECK(fs::exists(repo / "src" / "old-source.cpp"));
     CHECK(fs::exists(f.dir.path() / "outside" / "old.txt"));

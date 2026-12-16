@@ -48,6 +48,89 @@ std::string_view trim(std::string_view s) {
     return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
 }
 
+// One path that differs from the start commit, and its line in the evidence.
+struct Change {
+    std::string path;
+    std::string line;
+};
+
+constexpr std::size_t kChangesShown = 200;
+constexpr std::size_t kUserWorkShown = 50;
+
+// `git diff --numstat -z --no-renames`: `added\tremoved\tpath\0`, `-` for a binary file.
+std::vector<Change> changes_in(std::string_view numstat) {
+    std::vector<Change> out;
+    while (!numstat.empty()) {
+        const auto record = numstat.substr(0, numstat.find('\0'));
+        numstat.remove_prefix(std::min(numstat.size(), record.size() + 1));
+        const auto first = record.find('\t');
+        const auto second = first == record.npos ? first : record.find('\t', first + 1);
+        if (second == record.npos) {
+            continue;
+        }
+        const auto path = record.substr(second + 1);
+        out.push_back({.path = std::string(path),
+                       .line = std::format("{} | +{} -{}",
+                                           one_line(path),
+                                           record.substr(0, first),
+                                           record.substr(first + 1, second - first - 1))});
+    }
+    return out;
+}
+
+std::string lines_of(const std::vector<std::string>& lines, std::size_t limit) {
+    std::string out;
+    for (std::size_t i = 0; i < std::min(lines.size(), limit); ++i) {
+        out += (i == 0 ? "" : "\n") + lines[i];
+    }
+    if (lines.size() > limit) {
+        out += std::format("\n… and {} more", lines.size() - limit);
+    }
+    return out;
+}
+
+// The run's changes and the user's uncommitted work, told apart (contracts § 4). Nothing is said
+// about who changed a file when that is not known.
+void set_apart(Evidence& ev, const std::vector<Change>& changes, const guards::UserWork& mine) {
+    std::vector<std::string> run;
+    if (!mine.incomplete.empty()) {
+        for (const auto& c : changes) {
+            run.push_back(c.line);
+        }
+        ev.diff_stat = lines_of(run, kChangesShown);
+        ev.user_work = std::format("unknown ({}): who made which of these changes is not known",
+                                   mine.incomplete);
+        return;
+    }
+    const auto same = [&mine](const guards::UserFile& file) {
+        return file.hash == entry_fingerprint(mine.root / file.path);
+    };
+    std::set<std::string_view> changed;
+    for (const auto& c : changes) {
+        changed.insert(c.path);
+        const auto* file = mine.find(c.path);
+        if (file == nullptr) {
+            run.push_back(c.line);
+        } else if (file->hash && !same(*file)) {
+            run.push_back(c.line + " (the user's uncommitted work was in it before the request; "
+                                   "changed further since)");
+        }
+    }
+    ev.diff_stat = lines_of(run, kChangesShown);
+    std::vector<std::string> theirs;
+    for (const auto& file : mine.files) {
+        std::string line = "- " + one_line(file.path);
+        if (!file.hash) {
+            line += " (not read: whether it changed since is not known)";
+        } else if (!same(file)) {
+            line += changed.contains(file.path) ? " (changed further since)"
+                                                : " (no longer there as it was)";
+        }
+        theirs.push_back(std::move(line));
+    }
+    ev.user_work = lines_of(theirs, kUserWorkShown);
+}
+
 // docs/idea/03 § The escalation ladder, one instruction per rung.
 constexpr std::array<std::string_view, Ladder::kRungs> kRungText = {
     "Escalation rung 1 of 4: the last round made no progress. Change approach: restate the "
@@ -198,6 +281,10 @@ std::string Evidence::render() const {
     }
     out += "\nDiff vs the run's start commit:\n";
     out += diff_stat.empty() ? "(no changes)\n" : diff_stat + "\n";
+    if (!user_work.empty()) {
+        out += "\nUncommitted before the request started (the user's, no part of this run):\n";
+        out += user_work + "\n";
+    }
     out += "\nPR states:\n" + pr_states + "\n";
     if (!status_yml.empty()) {
         out += "\nstatus.yml:\n" + status_yml + "\n";
@@ -213,6 +300,7 @@ std::string Evidence::render() const {
 
 std::uint64_t Evidence::fingerprint() const {
     auto h = fnv1a(diff_stat);
+    h = fnv1a(user_work, h);
     h = fnv1a(std::to_string(diff_hash), h);
     h = fnv1a(pr_states, h);
     h = fnv1a(status_yml, h);
@@ -285,9 +373,9 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         return std::format("unavailable: exit {}: {}", r->exit_code, first_line(trim(r->output)));
     };
 
-    auto diff_cmd = start_commit_.empty() ? std::string("git diff --stat")
-                                          : std::format("git diff --stat {}", start_commit_);
-    auto diff = co_await shell_.run(diff_cmd, cwd_);
+    // Root-relative paths, whole (a `--stat` shortens them): they are looked up in the record.
+    auto diff = co_await shell_.run(
+        std::format("git diff --numstat -z --no-renames --no-relative {}", start_commit_), cwd_);
     // The content of the change, hashed: a different fix of the same line is a new attempt even
     // when its stat reads the same.
     auto full = co_await shell_.run(
@@ -297,10 +385,9 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.epoch = log.epoch();
     // -z: raw root-relative paths (no quoting of non-ASCII); a rename or copy is `XY to\0from\0`.
     auto untracked = co_await shell_.run("git status --porcelain -z --untracked-files=all", cwd_);
+    std::vector<Change> changes;
     if (diff && diff->exit_code == 0) {
-        ev.diff_stat = std::string(trim(diff->output));
-    } else {
-        ev.diff_stat = describe(diff);
+        changes = changes_in(diff->output);
     }
     if (untracked && untracked->exit_code == 0) {
         std::vector<std::string> fresh; // untracked paths, relative to the checkout's root
@@ -316,13 +403,13 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             }
             // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
             if (record.starts_with("?? ") || (start_commit_.empty() && record.starts_with("A"))) {
-                ev.diff_stat += std::format("\nnew file {}", one_line(record.substr(3)));
+                changes.push_back({.path = std::string(record.substr(3)),
+                                   .line = "new file " + one_line(record.substr(3))});
             }
             if (record.starts_with("?? ")) {
                 fresh.emplace_back(record.substr(3));
             }
         }
-        ev.diff_stat = std::string(trim(ev.diff_stat));
         if (!fresh.empty()) {
             // `git diff` leaves untracked files out: their contents join the hash, so editing a
             // new file is progress too. Porcelain paths are root-relative wherever lol runs.
@@ -339,6 +426,12 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
                 ev.diff_hash = fnv1a(f, ev.diff_hash);
             }
         }
+    }
+
+    if (diff && diff->exit_code == 0) {
+        set_apart(ev, changes, user_work_);
+    } else {
+        ev.diff_stat = describe(diff);
     }
 
     auto prs = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
