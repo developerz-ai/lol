@@ -2,6 +2,7 @@
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/procs.hpp"
 #include "support/scripted_model.hpp"
 
 #include <boost/json/parse.hpp>
@@ -9,6 +10,9 @@
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -16,6 +20,7 @@
 #include <iterator>
 #include <set>
 #include <sstream>
+#include <thread>
 
 using namespace lol::e2e;
 
@@ -337,7 +342,8 @@ std::filesystem::path fake_gh(const std::filesystem::path& home) {
     const auto bin = home / "fake-bin";
     std::filesystem::create_directories(bin);
     const auto gh = bin / "gh";
-    std::ofstream(gh) << "#!/bin/sh\necho 'Logged in to github.com as e2e'\nexit 0\n";
+    // `auth status` would ask GitHub on every start: only the local `auth token` answers.
+    std::ofstream(gh) << "#!/bin/sh\n[ \"$1 $2\" = 'auth token' ] && echo not-a-token\n";
     std::filesystem::permissions(gh, std::filesystem::perms::owner_all);
     return bin;
 }
@@ -390,4 +396,238 @@ TEST_CASE("e2e: forge tools are offered with a GitHub remote and gh logged in", 
         INFO(tool);
         CHECK(first_request_lists(*r.provider, tool));
     }
+}
+
+TEST_CASE("e2e: --json usage has the cost when the provider lists a price, for an exact -m too",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    const auto provider =
+        FakeProvider::start([answer = model.responder()](const HttpRequest& request) {
+            if (request.method == "GET") {
+                return HttpResponse{
+                    .status = 200,
+                    .content_type = "application/json",
+                    .body = R"({"data":[{"type":"model","id":"claude-e2e-1","pricing":)"
+                            R"({"prompt":"0.00001","completion":"0.00005"}}],"has_more":false})",
+                    .event_gap = {}};
+            }
+            return answer(request);
+        });
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto ran = world.run(repo->root(),
+                               {"--json", "-m", "env.anthropic/claude-e2e-1", "-p", "look around"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
+    int priced = 0;
+    std::istringstream lines(ran->out);
+    for (std::string line; std::getline(lines, line);) {
+        const auto event = boost::json::parse(line).as_object();
+        if (event.at("t").as_string() != "usage") {
+            continue;
+        }
+        INFO(line);
+        CHECK(event.at("model").as_string() == "env.anthropic/claude-e2e-1");
+        REQUIRE(event.at("cost_usd").is_double());
+        // 120 in at $10 and 42 out at $50 a million (support/anthropic_sse.cpp).
+        CHECK(std::abs(event.at("cost_usd").as_double() - 0.0033) < 1e-9);
+        ++priced;
+    }
+    CHECK(priced == 1);
+}
+
+TEST_CASE("e2e: --max-cost counts cached tokens whose price the provider does not list", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "bash", R"({"command":"echo one"})"}},
+        {Say{"Ran past the cap.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    const auto provider =
+        FakeProvider::start([answer = model.responder()](const HttpRequest& request) {
+            if (request.method == "GET") { // $100 a million in, no cache price
+                return HttpResponse{
+                    .status = 200,
+                    .content_type = "application/json",
+                    .body = R"({"data":[{"type":"model","id":"claude-e2e-1","pricing":)"
+                            R"({"prompt":"0.0001","completion":"0.0005"}}],"has_more":false})",
+                    .event_gap = {}};
+            }
+            auto reply = answer(request);
+            const std::string_view in = R"("input_tokens":120,)";
+            if (const auto at = reply.body.find(in); at != std::string::npos) {
+                reply.body.insert(at + in.size(), R"("cache_read_input_tokens":20000,)"); // ≤ $2
+            }
+            return reply;
+        });
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto ran =
+        world.run(repo->root(), {"--json", "--max-cost", "0.5", "-p", "run one command"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 3);
+    CHECK_FALSE(ran->out.contains("Ran past the cap"));
+}
+
+namespace {
+
+// A script called `name`, first on PATH: `body` runs before the real program of that name, if the
+// machine has one.
+void shadow(Rig& r, std::string_view name, std::string_view body) {
+    const auto bin = r.world.home() / "shadow-bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / name) << "#!/bin/sh\n"
+                              << body << "\nPATH=${PATH#*:} exec " << name << " \"$@\"\n";
+    std::filesystem::permissions(bin / name, std::filesystem::perms::owner_all);
+    r.world.set(path_with(bin));
+}
+
+// The time since `file` was written: how long ago a shadowed program started to hang.
+std::chrono::duration<double> age(const std::filesystem::path& file) {
+    return std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(file);
+}
+
+// Under the 10 s after which a start gives up on one git or gh call by itself.
+constexpr std::chrono::seconds kPrompt{7};
+
+bool appears(const std::filesystem::path& file) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    while (!std::filesystem::exists(file)) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return true;
+}
+
+ScriptedModel idle_script() {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+} // namespace
+
+TEST_CASE("e2e: a git that hangs costs the first request its answer, not the start",
+          "[e2e][slow]") {
+    auto r = rig(idle_script());
+    shadow(r, "git", "case \"$*\" in *--porcelain=v2*) exec sleep 30;; esac");
+    const auto start = std::chrono::steady_clock::now();
+    const auto ran = r.world.run(r.repo.root(), {"-p", "look around"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{25});
+    CHECK(any_request_contains(*r.provider, "unknown (git status:"));
+}
+
+TEST_CASE("e2e: the git calls a start needs run side by side", "[e2e]") {
+    auto r = rig(idle_script());
+    const auto met = r.world.home() / "met";
+    std::filesystem::create_directories(met);
+    // Each waits until all three run. One after another, the first would wait alone and say so.
+    shadow(r,
+           "git",
+           std::format(R"(case "$*" in
+*--porcelain=v2*) me=status ;;
+"remote get-url origin") me=remote ;;
+*"--verify -q HEAD"*) me=head ;;
+*) me= ;;
+esac
+if [ -n "$me" ]; then
+  dir='{0}'; touch "$dir/$me"; n=0
+  until [ -e "$dir/status" ] && [ -e "$dir/remote" ] && [ -e "$dir/head" ]; do
+    n=$((n + 1))
+    if [ $n -gt 100 ]; then touch "$dir/$me-alone"; break; fi
+    sleep 0.05
+  done
+fi)",
+                       met.string()));
+    const auto ran = r.world.run(r.repo.root(), {"-p", "look around"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    std::set<std::string> seen;
+    for (const auto& entry : std::filesystem::directory_iterator(met)) {
+        seen.insert(entry.path().filename().string());
+    }
+    CHECK(seen == std::set<std::string>{"head", "remote", "status"});
+}
+
+TEST_CASE("e2e: a setup error does not wait for a git or gh that hangs", "[e2e]") {
+    std::string hung;
+    SECTION("git") {
+        hung = "git";
+    }
+    SECTION("gh") {
+        hung = "gh";
+    }
+    INFO(hung);
+    const TempDir marks{"lol-e2e-marks"};
+    const auto hanging = marks.path() / "hanging";
+    auto model = idle_script();
+    // The model list, and with it the refusal, comes only once the program hangs.
+    auto provider =
+        FakeProvider::start([answer = model.responder(), hanging](const HttpRequest& request) {
+            return appears(hanging) ? answer(request)
+                                    : HttpResponse{.status = 500, .body = "nothing hung"};
+        });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/example/calc.git"}));
+    const auto url = (*provider)->base_url();
+    Rig r{.model = std::move(model),
+          .provider = std::move(*provider),
+          .repo = std::move(*repo),
+          .world = LolWorld{url}};
+    shadow(r, hung, std::format("touch '{}'; exec sleep 30", hanging.string()));
+
+    const auto ran = r.world.run(r.repo.root(), {"-m", "no-such-model", "-p", "hi"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(std::filesystem::exists(hanging));
+    CHECK(age(hanging) < kPrompt);
+    CHECK(ran->exit.code == 2);
+    CHECK(ran->err.contains("no-such-model"));
+}
+
+TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and that git", "[e2e]") {
+    auto r = rig(idle_script());
+    const auto hanging = r.world.home() / "hanging";
+    shadow(r,
+           "git",
+           std::format("case \"$*\" in *--porcelain=v2*) echo $$ > '{}'; exec sleep 30;; esac",
+                       hanging.string()));
+    auto repl = r.world.start(r.repo.root(), {"-m", kModel}, true);
+    REQUIRE(repl.has_value());
+    REQUIRE(appears(hanging));
+    REQUIRE(repl->write("\x03"));
+    REQUIRE(repl->wait(kPrompt).has_value());
+    CHECK(age(hanging) < kPrompt);
+    pid_t git = 0;
+    std::ifstream(hanging) >> git;
+    REQUIRE(git > 0);
+    // lol is gone: its process guard ends what it was still running.
+    const auto alive = [git] {
+        return std::ranges::any_of(
+            list_processes(), [git](const ProcInfo& p) { return p.pid == git && p.state != 'Z'; });
+    };
+    while (alive() && age(hanging) < std::chrono::seconds{20}) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    CHECK_FALSE(alive());
 }

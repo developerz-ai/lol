@@ -10,6 +10,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -160,11 +161,24 @@ is_ignored(const RunCommand& run, const fs::path& dir, const std::string& name) 
 } // namespace
 
 std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunCommand& run) {
-    auto common = rev_parse_path(run, root, "--git-common-dir");
-    if (!common) {
-        return std::unexpected(common.error());
+    // A main checkout's .git is its common dir: git has to say only for a linked worktree or a
+    // submodule, where .git is a file, and when the environment points git elsewhere. This runs on
+    // every start, before the first request.
+    // NOLINTBEGIN(concurrency-mt-unsafe): lol never calls setenv
+    const bool overridden =
+        std::getenv("GIT_DIR") != nullptr || std::getenv("GIT_COMMON_DIR") != nullptr;
+    // NOLINTEND(concurrency-mt-unsafe)
+    std::optional<fs::path> git_dir;
+    std::error_code ec;
+    if (!overridden && fs::is_regular_file(root / ".git" / "HEAD", ec)) {
+        git_dir = root / ".git";
+    } else {
+        auto common = rev_parse_path(run, root, "--git-common-dir");
+        if (!common) {
+            return std::unexpected(common.error());
+        }
+        git_dir = std::move(*common);
     }
-    const std::optional<fs::path> git_dir = std::move(*common);
     if (!git_dir) {
         return false; // not a git repository: nothing to hide, nothing written
     }

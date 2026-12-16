@@ -1,16 +1,37 @@
 # Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
 # linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
 # install.sh + `lol update` checked against the published release on four distros per arch.
+# Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
+# the `build` job alone: a broken or oversized release build shows before a tag, and main's run
+# warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
 # Spec: docs/idea/11-release-and-site.md. Secret: LOL_RELEASE_SIGNING_KEY (Ed25519 private PEM).
 name: release
 
 on:
   push:
     tags: ["v*.*.*"]
+    branches: [main]
+    paths: &build-inputs # not evaluated for tags: every release tag runs
+      - .github/workflows/release.yml
+      - ci/build-musl.sh
+      - ci/check-version.sh
+      - ci/triplets/**
+      - bench/budgets.json
+      - src/**
+      - prompts/**
+      - skills/**
+      - vcpkg.json
+      - vcpkg-configuration.json
+      - vcpkg-ports/**
+      - CMakeLists.txt
+      - CMakePresets.json
+      - cmake/**
+  pull_request:
+    paths: *build-inputs
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,21 +45,37 @@ jobs:
           - { target: linux-x86_64, runner: ubuntu-24.04 }
           - { target: linux-aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120 # a cold vcpkg cache builds Boost and OpenSSL
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v6
+      # restore/save are split so a red build still saves the packages it finished, under a key of
+      # its own: caches are immutable, so the real key is kept for a complete set.
+      - name: Restore vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
         with:
           path: .vcpkg-cache
-          key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/build-musl.sh', 'ci/triplets/**', '.github/workflows/release.yml') }}
           restore-keys: vcpkg-musl-${{ matrix.target }}-
       - name: Build (Alpine, musl, fully static)
         run: |
-          mkdir -p .vcpkg-cache
+          # A tag names the version; a PR's ref name ("12/merge") or "main" is not one.
+          case "$GITHUB_REF" in
+            refs/tags/v*) version=${GITHUB_REF_NAME#v} ;;
+            *) version=0.0.0-ci.$GITHUB_RUN_NUMBER ;;
+          esac
+          mkdir -p build .vcpkg-cache
+          trap 'sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache' EXIT # the container writes as root
           docker run --rm -v "$PWD:/src" -w /src \
-            -e LOL_VERSION="${GITHUB_REF_NAME#v}" \
+            -e LOL_VERSION="$version" \
             -e VCPKG_BINARY_SOURCES="clear;files,/src/.vcpkg-cache,readwrite" \
             alpine:3.23 sh ci/build-musl.sh
-          sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache
+      - name: Save vcpkg packages
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
       - name: Package
         run: |
           name="lol-${{ matrix.target }}"
@@ -55,6 +92,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/v') # the only job with the signing key and write access
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -90,6 +128,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A tag whose run failed was never published: its changes belong in these notes.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft \
+            --jq '.[] | select(.isDraft | not) | .tagName' > "$RUNNER_TEMP/published"
+          git tag -l | grep -vxF -e "$GITHUB_REF_NAME" -f "$RUNNER_TEMP/published" | xargs -r -d '\n' git tag -d --
           sh ci/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
@@ -102,24 +144,31 @@ jobs:
         run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   verify:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: publish
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        image: ["alpine:3.23", "debian:11", "ubuntu:24.04", "fedora:latest"]
+        image: ["alpine:3.23", "debian:12", "ubuntu:24.04", "fedora:latest"]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - name: install.sh + lol update on ${{ matrix.image }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
         run: |
-          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" "${{ matrix.image }}" sh -euc '
-            # Minimal images: give each the downloader install.sh needs (alpine: busybox wget).
+          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e GITHUB_TOKEN "${{ matrix.image }}" sh -euc '
+            # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3
+            # install.sh needs. Never LOL_SKIP_SIGNATURE: the signature is what this job proves.
             case "$(. /etc/os-release && echo "$ID")" in
-              debian) apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null ;;
-              ubuntu) apt-get update -qq && apt-get install -y -qq curl ca-certificates openssl >/dev/null ;;
+              alpine) apk add -q openssl ;;
+              fedora) dnf install -y -q openssl >/dev/null ;;
+              debian | ubuntu) apt-get update -qq && apt-get install -y -qq curl ca-certificates openssl >/dev/null ;;
             esac
-            LOL_VERSION="$TAG" sh /src/install.sh
+            LOL_VERSION="$TAG" sh /src/install.sh >/tmp/install.out 2>&1 || { cat /tmp/install.out; exit 1; }
+            cat /tmp/install.out
+            grep -q "signature ok" /tmp/install.out
             lol=$HOME/.local/bin/lol
             "$lol" -v
             test "$("$lol" -v)" = "lol ${TAG#v}"

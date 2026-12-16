@@ -111,7 +111,7 @@ export class Git {
     return dirname(common);
   }
 
-  /** src/ and tests/ C++ files (tracked and new) with their text, for the include graph. */
+  /** src/, tests/ and bench/ C++ files (tracked and new) with their text, for the include graph. */
   async sources(): Promise<Map<string, string>> {
     const files = await this.paths([
       'ls-files',
@@ -121,6 +121,7 @@ export class Git {
       '--',
       'src/*.[ch]pp',
       'tests/*.[ch]pp',
+      'bench/*.[ch]pp',
     ]);
     const map = new Map<string, string>();
     for (const file of files) {

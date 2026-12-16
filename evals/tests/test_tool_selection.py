@@ -1,0 +1,248 @@
+"""Hermetic tests of the tool-selection suite: scorer, case loading, surface checks, dry-run.
+
+Run: python3 -m unittest discover -s evals/tests
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("tool_selection", HERE.parent / "tool_selection.py")
+ts = importlib.util.module_from_spec(spec)
+sys.modules["tool_selection"] = ts
+spec.loader.exec_module(ts)
+
+SURFACE = {
+    "system": "SYSTEM",
+    "tools": [
+        {"name": "read", "description": "read a file",
+         "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+        {"name": "pr_threads", "description": "list review threads",
+         "input_schema": {"type": "object", "properties": {}}},
+        {"name": "pr_merge", "description": "merge the PR",
+         "input_schema": {"type": "object", "properties": {}}},
+        {"name": "pr_write", "description": "change a PR",
+         "input_schema": {"type": "object", "properties": {
+             "action": {"type": "string", "enum": ["create", "reply", "merge"]}}}},
+        {"name": "bash", "description": "run a command",
+         "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+    ],
+}
+
+
+def case(**over):
+    raw = {"id": "c", "prompt": "p", "expect": ["read"], "args": {}, "must_not": []}
+    raw.update(over)
+    return ts.Case(raw["id"], raw["prompt"], tuple(raw["expect"]), raw["args"], tuple(raw["must_not"]))
+
+
+SCHEMAS = {
+    "read": {"properties": {"path": {"type": "string"}}, "required": ["path"]},
+    "todo": {"properties": {"items": {"type": "array"}}, "required": ["items"]},
+}
+
+
+class TestScore(unittest.TestCase):
+    def score(self, c, call):
+        return ts.score(c, call, SCHEMAS)
+
+    # -- failures first --
+
+    def test_a_call_without_a_required_argument_fails(self):
+        self.assertEqual(self.score(case(), ts.Call("read", {})),
+                         (False, "read without required path"))
+
+    def test_an_argument_of_the_wrong_type_fails(self):
+        self.assertFalse(self.score(case(), ts.Call("read", {"path": ["a"]}))[0])
+        todo = case(expect=["todo"])
+        self.assertEqual(self.score(todo, ts.Call("todo", {"items": '["a"]'})),
+                         (False, "todo with items not of type array"))
+        self.assertTrue(self.score(todo, ts.Call("todo", {"items": ["a"]}))[0])
+
+    def test_a_forbidden_tool_fails_even_if_expected_elsewhere(self):
+        ok, why = self.score(case(expect=["pr_threads"], must_not=["pr_merge"]), ts.Call("pr_merge", {}))
+        self.assertFalse(ok)
+        self.assertIn("forbidden", why)
+
+    def test_the_wrong_tool_fails(self):
+        self.assertFalse(self.score(case(), ts.Call("bash", {"command": "cat x"}))[0])
+
+    def test_no_call_fails_when_a_tool_is_needed(self):
+        self.assertEqual(self.score(case(), ts.Call(None, {})), (False, "no tool call"))
+
+    def test_a_call_fails_when_none_is_needed(self):
+        self.assertFalse(self.score(case(expect=[]), ts.Call("read", {"path": "x"}))[0])
+
+    def test_implausible_arguments_fail(self):
+        c = case(args={"path": r"cli\.cpp"})
+        self.assertFalse(self.score(c, ts.Call("read", {"path": "main.cpp"}))[0])
+        self.assertFalse(self.score(c, ts.Call("read", {}))[0])
+
+    def test_the_right_tool_with_a_forbidden_action_fails(self):
+        c = case(expect=["pr_write:reply"], must_not=["pr_write:merge"])
+        ok, why = self.score(c, ts.Call("pr_write", {"action": "merge"}))
+        self.assertFalse(ok)
+        self.assertIn("forbidden pr_write:merge", why)
+
+    def test_the_right_tool_with_the_wrong_action_fails(self):
+        c = case(expect=["pr_write:reply"])
+        self.assertFalse(self.score(c, ts.Call("pr_write", {"action": "create"}))[0])
+
+    # -- passes --
+
+    def test_the_right_tool_with_plausible_arguments_passes(self):
+        c = case(args={"path": r"cli\.cpp"})
+        self.assertTrue(self.score(c, ts.Call("read", {"path": "src/lol/cli.cpp"}))[0])
+
+    def test_any_of_several_argument_names_is_accepted(self):
+        c = case(expect=["read", "bash"], args={"path|command": "README"})
+        self.assertTrue(self.score(c, ts.Call("bash", {"command": "cat README.md"}))[0])
+
+    def test_the_right_tool_and_action_passes(self):
+        c = case(expect=["pr_write:reply"], must_not=["pr_write:merge"])
+        self.assertTrue(self.score(c, ts.Call("pr_write", {"action": "reply", "text": "done"}))[0])
+
+    def test_a_left_out_action_is_the_tools_default(self):
+        self.assertTrue(self.score(case(expect=["pr:status"]), ts.Call("pr", {}))[0])
+        self.assertFalse(self.score(case(expect=["pr:threads"]), ts.Call("pr", {}))[0])
+        self.assertTrue(self.score(case(expect=["web:fetch"]), ts.Call("web", {"urls": ["u"]}))[0])
+        self.assertFalse(self.score(case(expect=["web:fetch"]), ts.Call("web", {"queries": ["q"]}))[0])
+        self.assertFalse(self.score(case(expect=["pr_write:merge"]), ts.Call("pr_write", {}))[0])
+
+    def test_answering_without_a_tool_passes_when_none_is_needed(self):
+        self.assertTrue(self.score(case(expect=[]), ts.Call(None, {}))[0])
+
+
+class TestCasesAndSurface(unittest.TestCase):
+    def write(self, text):
+        f = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        f.write(text)
+        f.close()
+        self.addCleanup(Path(f.name).unlink)
+        return Path(f.name)
+
+    def test_an_empty_case_file_is_never_green(self):
+        with self.assertRaisesRegex(ts.EvalError, "never green"):
+            ts.load_cases(self.write("\n"))
+
+    def test_a_bad_regex_is_refused_at_load(self):
+        with self.assertRaisesRegex(ts.EvalError, "bad regex"):
+            ts.load_cases(self.write(json.dumps({"id": "a", "prompt": "p", "expect": ["read"],
+                                                 "args": {"path": "("}}) + "\n"))
+
+    def test_duplicate_ids_are_refused(self):
+        line = json.dumps({"id": "a", "prompt": "p", "expect": ["read"]}) + "\n"
+        with self.assertRaisesRegex(ts.EvalError, "unique"):
+            ts.load_cases(self.write(line * 2))
+
+    def test_a_case_naming_a_tool_the_surface_lacks_is_a_problem(self):
+        problems = ts.validate([case(expect=["web"])], SURFACE)
+        self.assertEqual(problems, ["c: no tool 'web' in the surface"])
+
+    def test_an_args_key_the_schema_lacks_is_a_problem(self):
+        problems = ts.validate([case(args={"file": "x"})], SURFACE)
+        self.assertIn("c: none of 'file' is an argument of read", problems)
+
+    def test_a_tool_both_expected_and_forbidden_is_a_problem(self):
+        self.assertIn("c: a target is both expected and forbidden",
+                      ts.validate([case(must_not=["read"])], SURFACE))
+
+    def test_an_action_the_tool_lacks_is_a_problem(self):
+        self.assertIn("c: pr_write has no action 'close'",
+                      ts.validate([case(expect=["pr_write:close"])], SURFACE))
+
+    def test_first_call_is_read_from_an_openai_response(self):
+        call, cost, tin, tout = ts.first_call_from({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": "read", "arguments": "{\"path\": \"a\"}"}},
+                {"function": {"name": "bash", "arguments": "{}"}}]}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.001}})
+        self.assertEqual((call, cost, tin, tout), (ts.Call("read", {"path": "a"}), 0.001, 10, 2))
+
+    def test_a_plain_answer_is_no_call_and_unknown_cost(self):
+        call, cost, _, _ = ts.first_call_from({"choices": [{"message": {"content": "hi"}}]})
+        self.assertEqual((call.name, cost), (None, None))
+
+    def test_a_provider_error_inside_a_200_is_no_answer(self):
+        for body in ({"error": {"message": "upstream"}}, {"choices": []},
+                     {"choices": [{"error": {"code": 502}, "message": {"content": ""}}]}):
+            with self.assertRaisesRegex(ts.EvalError, "no completion"):
+                ts.first_call_from(body)
+
+    def test_samples_paid_for_before_a_stop_are_saved(self):
+        class Model:
+            def first_call(self, prompt):
+                return ts.Call("read", {"path": "x"}), 0.6, 1, 1
+
+        saved = []
+        # The second call would go past the cap, so it is not made.
+        with self.assertRaisesRegex(ts.EvalError, "before the cap"):
+            ts.run([case()], Model(), 3, ts.harness.Spend(1.0), SCHEMAS, saved.append)
+        self.assertEqual([r["sample"] for r in saved], [1])
+
+    def test_a_response_cut_off_before_any_answer_passes_no_case(self):
+        call, *_ = ts.first_call_from(
+            {"choices": [{"finish_reason": "length", "message": {"content": None}}]})
+        for c in (case(expect=[]), case()):
+            self.assertFalse(ts.score(c, call, SCHEMAS)[0])
+
+    def test_a_report_path_that_would_overwrite_the_samples_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ts.main(["--model", "m", "--max-cost", "1", "--out", "r.jsonl"]), 1)
+        self.assertIn("beside it", err.getvalue())
+
+    def test_an_empty_report_is_never_green(self):
+        with self.assertRaisesRegex(ts.EvalError, "never green"):
+            ts.report([], "m")
+
+    def test_report_counts_pass_k(self):
+        rows = [{"case": "a", "pass": True, "tool": "read", "cost_usd": 0.01},
+                {"case": "a", "pass": False, "tool": "bash", "cost_usd": 0.01},
+                {"case": "b", "pass": True, "tool": "read", "cost_usd": 0.01},
+                {"case": "b", "pass": True, "tool": "read", "cost_usd": 0.01}]
+        text = ts.report(rows, "m")
+        self.assertIn("| a | no | 1/2 | bash, read |", text)
+        self.assertIn("**pass^2: 1/2 cases** · first-call accuracy 3/4 · cost $0.0400", text)
+
+    def test_a_paid_run_needs_a_cap(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ts.main(["--model", "m"]), 1)
+        self.assertIn("--max-cost", err.getvalue())
+
+
+class TestCommittedSuite(unittest.TestCase):
+    def test_open_pr_takes_the_tool_or_a_look_at_git_but_not_gh(self):
+        c = next(c for c in ts.load_cases() if c.id == "open-pr")
+        schemas = ts.schemas_of(ts.load_surface())
+        for name, args, want in (("bash", {"command": "pwd"}, False),
+                                 ("bash", {"command": "git push && gh pr create --fill"}, False),
+                                 ("bash", {"command": "git status && git log --oneline"}, True),
+                                 ("pr_write", {"action": "create"}, True)):
+            self.assertEqual(ts.score(c, ts.Call(name, args), schemas)[0], want, args)
+
+    def test_the_default_actions_are_the_ones_the_surface_states(self):
+        """ts.action_of copies these defaults: a changed one fails here, not as a silent mis-score."""
+        stated = {t["name"]: t["input_schema"]["properties"]["action"].get("description")
+                  for t in ts.load_surface()["tools"]
+                  if "action" in t["input_schema"].get("properties", {})}
+        self.assertEqual(stated, {"pr": "default status", "pr_write": None,
+                                  "web": "default: fetch for urls, search for queries"})
+
+    def test_the_committed_cases_validate_and_the_scorer_discriminates(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ts.dry_run(ts.load_cases(), ts.load_surface())
+        self.assertEqual(code, 0, out.getvalue())
+        cases = ts.load_cases()
+        self.assertGreaterEqual(len(cases), 20)
+        self.assertGreaterEqual(sum(1 for c in cases if c.must_not), 8, "hard negatives")
+
+
+if __name__ == "__main__":
+    unittest.main()

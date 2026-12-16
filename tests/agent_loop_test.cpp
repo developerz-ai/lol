@@ -1043,3 +1043,39 @@ TEST_CASE("loop: a failed spill's notice counts against the step cap", "[agent][
     }
     CHECK(bytes <= kStepOutputBudget);
 }
+
+TEST_CASE("loop: usage names the ref that was asked for, not the provider's own id for it",
+          "[agent][loop]") {
+    struct Models final : Observer {
+        std::vector<std::string> seen;
+
+        void on_usage(std::string_view /*agent*/,
+                      std::string_view model,
+                      const lol::provider::Usage& /*usage*/) override {
+            seen.emplace_back(model);
+        }
+    } models;
+
+    Rig rig;
+    auto reply = say("done");
+    reply.model = "glm-test-20260816"; // a dated id, as OpenRouter answers: it has no price
+    rig.provider.push(std::move(reply));
+    const auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Observer& o) -> asio::awaitable<TurnEnd> {
+            auto spec = r.spec();
+            spec.models = {"openrouter/z-ai/glm-test"};
+            Agent agent(ex2,
+                        std::move(spec),
+                        Services{r.provider,
+                                 r.tools,
+                                 o,
+                                 r.dir.path(),
+                                 r.dir.path() / "tmp/lol",
+                                 {},
+                                 &r.commands});
+            co_return co_await agent.run("hi");
+        }(ex, rig, models);
+    });
+    REQUIRE(end.status == TurnEnd::Status::end_turn);
+    CHECK(models.seen == std::vector<std::string>{"openrouter/z-ai/glm-test"});
+}

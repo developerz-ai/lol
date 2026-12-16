@@ -9,6 +9,7 @@
 #include <charconv>
 #include <format>
 #include <unordered_map>
+#include <utility>
 
 namespace lol::tools::web {
 
@@ -63,8 +64,8 @@ constexpr std::array<std::string_view, 14> kVoid{"area",
                                                  "wbr"};
 
 // Content kept as text (title, textarea) or dropped (script, style …) without parsing tags inside.
-constexpr std::array<std::string_view, 7> kRaw{
-    "script", "style", "title", "textarea", "xmp", "noscript", "template"};
+constexpr std::array<std::string_view, 9> kRaw{
+    "script", "style", "title", "textarea", "xmp", "noscript", "iframe", "noembed", "noframes"};
 
 constexpr std::array<std::string_view, 41> kBlock{
     "address", "article", "aside", "blockquote", "body",     "center",     "dd",
@@ -154,16 +155,20 @@ public:
 
     std::unique_ptr<Node> run() {
         while (pos_ < html_.size()) {
-            if (html_[pos_] == '<') {
-                tag();
-            } else {
-                text();
-            }
+            next();
         }
         return std::move(root_);
     }
 
 private:
+    void next() {
+        if (html_[pos_] == '<') {
+            tag();
+        } else {
+            text();
+        }
+    }
+
     Node* top() { return stack_.back(); }
 
     void add_text(std::string s) {
@@ -338,31 +343,54 @@ private:
             }
             return;
         }
+        if (tag == "template") {
+            skip_template();
+            return;
+        }
         if (self_closing || in(tag, kVoid) || stack_.size() >= kMaxDepth) {
             return;
         }
         stack_.push_back(raw);
     }
 
+    // A template is inert: its content is parsed like any other, so that only real tags nest or
+    // end it, into a tree of its own that is dropped.
+    void skip_template() {
+        if (templates_++ > 0) {
+            return; // nested: the loop below is already running
+        }
+        Node inert;
+        auto outer = std::exchange(stack_, {&inert});
+        while (pos_ < html_.size() && templates_ > 0) {
+            next();
+        }
+        templates_ = 0;
+        stack_ = std::move(outer);
+    }
+
+    // `</script>` closes it; `</scripture>` or `</script-x>` inside a string does not: only a
+    // space, a slash or `>` ends the name.
+    [[nodiscard]] bool names_tag(std::size_t at, std::string_view tag) const {
+        const auto after = at + tag.size();
+        return ieq_prefix(html_, at, tag) && (after >= html_.size() || is_space(html_[after]) ||
+                                              html_[after] == '/' || html_[after] == '>');
+    }
+
     [[nodiscard]] std::size_t find_close(std::string_view tag) const {
-        auto at = pos_;
-        for (;;) {
-            at = html_.find("</", at);
-            if (at == std::string_view::npos) {
-                return html_.size();
-            }
-            // `</script>` closes it; `</scripture>` inside a string does not: the name must end.
-            const auto after = at + 2 + tag.size();
-            if (ieq_prefix(html_, at + 2, tag) &&
-                (after >= html_.size() ||
-                 std::isalnum(static_cast<unsigned char>(html_[after])) == 0)) {
+        for (auto at = html_.find("</", pos_); at != std::string_view::npos;
+             at = html_.find("</", at + 2)) {
+            if (names_tag(at + 2, tag)) {
                 return at;
             }
-            at += 2;
         }
+        return html_.size();
     }
 
     void close(std::string_view tag) {
+        if (tag == "template") {
+            templates_ -= templates_ > 0 ? 1 : 0;
+            return;
+        }
         for (auto i = stack_.size(); i-- > 1;) {
             if (stack_[i]->tag == tag) {
                 stack_.resize(i);
@@ -375,6 +403,7 @@ private:
     std::size_t pos_ = 0;
     std::unique_ptr<Node> root_;
     std::vector<Node*> stack_;
+    std::size_t templates_ = 0; // open templates around pos_
 };
 
 void collect(const Node& n, std::string_view tag, std::vector<const Node*>& out) {
@@ -463,19 +492,27 @@ bool content_header(const Node& n) {
     return false;
 }
 
+// Not laid out at all: it takes no space, not even a table column.
+bool not_rendered(const Node& n) {
+    const auto style = lower(n.attr("style"));
+    return n.has_attr("hidden") || style.find("display:none") != std::string::npos ||
+           style.find("display: none") != std::string::npos;
+}
+
+// Never shown, or page chrome by its tag alone: dropped inside lists, tables and code too, where a
+// class name says nothing (a highlighter's token, a menu-like list that is the content).
+bool unseen(const Node& n) {
+    return !n.is_text() && ((in(n.tag, kDrop) && !content_header(n)) ||
+                            n.attr("aria-hidden") == "true" || not_rendered(n));
+}
+
 bool boilerplate(const Node& n) {
-    if ((in(n.tag, kDrop) && !content_header(n)) || n.has_attr("hidden") ||
-        n.attr("aria-hidden") == "true") {
+    if (unseen(n)) {
         return true;
     }
     const auto role = n.attr("role");
     if (role == "navigation" || role == "banner" || role == "contentinfo" ||
         role == "complementary") {
-        return true;
-    }
-    const auto style = lower(n.attr("style"));
-    if (style.find("display:none") != std::string::npos ||
-        style.find("display: none") != std::string::npos) {
         return true;
     }
     for (const auto attr : {n.attr("class"), n.attr("id")}) {
@@ -516,9 +553,25 @@ std::size_t content_length(const Node& n) {
 std::size_t link_length(const Node& n) {
     std::size_t total = 0;
     for (const auto* a : find_all(n, "a")) {
-        total += text_of(*a).size();
+        if (!pruned(*a)) { // content_length leaves the same parts out
+            total += content_length(*a);
+        }
     }
     return total;
+}
+
+// The text of n without the parts `dropped` names.
+std::string kept_text(const Node& n, bool (*dropped)(const Node&)) {
+    if (n.is_text()) {
+        return n.text;
+    }
+    std::string out = n.tag == "br" ? "\n" : "";
+    for (const auto& c : n.children) {
+        if (!dropped(*c)) {
+            out += kept_text(*c, dropped);
+        }
+    }
+    return out;
 }
 
 // Readability-style: paragraphs vote for their parent (full) and grandparent (half).
@@ -536,8 +589,11 @@ const Node* densest(const Node& root) {
     };
     for (const auto* tag : {"p", "pre", "td", "li"}) {
         for (const auto* p : find_all(root, tag)) {
-            const auto text = text_of(*p);
-            if (text.size() < 25 || p->parent == nullptr) {
+            if (p->parent == nullptr || pruned(*p)) {
+                continue;
+            }
+            const auto text = collapse(kept_text(*p, boilerplate));
+            if (text.size() < 25) {
                 continue;
             }
             const double s = 1.0 + static_cast<double>(std::ranges::count(text, ',')) +
@@ -579,6 +635,11 @@ const Node* first_or_largest(const Node& root, std::string_view tag) {
         }
     }
     return best;
+}
+
+// The text of a code sample as shown: no copy button, no hidden line-number gutter.
+std::string code_text(const Node& n) {
+    return kept_text(n, unseen);
 }
 
 class Markdown {
@@ -699,8 +760,7 @@ private:
             return std::format("*{}*", trimmed);
         }
         if (n.tag == "code" || n.tag == "kbd" || n.tag == "samp" || n.tag == "tt") {
-            std::string raw;
-            raw_text(n, raw);
+            const auto raw = code_text(n);
             // A delimiter longer than any backtick run inside, padded when the code touches one.
             const auto code = collapse(raw);
             const std::string ticks(backtick_run(code) + 1, '`');
@@ -715,7 +775,7 @@ private:
         int index = 1;
         const bool ordered = n.tag == "ol";
         for (const auto& c : n.children) {
-            if (c->is_text() || c->tag != "li") {
+            if (c->is_text() || c->tag != "li" || unseen(*c)) {
                 continue;
             }
             const auto marker = ordered ? std::format("{}. ", index++) : std::string("- ");
@@ -751,7 +811,8 @@ private:
         for (const auto& c : n.children) {
             if (c->tag == "tr") {
                 trs.push_back(c.get());
-            } else if (c->tag == "thead" || c->tag == "tbody" || c->tag == "tfoot") {
+            } else if ((c->tag == "thead" || c->tag == "tbody" || c->tag == "tfoot") &&
+                       !unseen(*c)) {
                 for (const auto& r : c->children) {
                     if (r->tag == "tr") {
                         trs.push_back(r.get());
@@ -762,9 +823,12 @@ private:
         std::size_t width = 0;
         bool cut = false;
         for (const auto* tr : trs) {
+            if (unseen(*tr)) {
+                continue;
+            }
             std::vector<std::string> cells;
             for (const auto& td : tr->children) {
-                if (td->tag != "td" && td->tag != "th") {
+                if ((td->tag != "td" && td->tag != "th") || not_rendered(*td)) {
                     continue;
                 }
                 if (cells.size() >= kMaxTableColumns) {
@@ -772,8 +836,10 @@ private:
                     break;
                 }
                 std::string cell;
-                for (const auto& k : td->children) {
-                    cell += inline_text(*k);
+                if (!unseen(*td)) { // else (aria-hidden) it is blank but keeps its column
+                    for (const auto& k : td->children) {
+                        cell += inline_text(*k);
+                    }
                 }
                 cell = collapse(cell);
                 std::string escaped;
@@ -860,8 +926,7 @@ private:
             return list(n);
         }
         if (t == "pre") {
-            std::string raw;
-            raw_text(n, raw);
+            auto raw = code_text(n);
             while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
                 raw.pop_back();
             }

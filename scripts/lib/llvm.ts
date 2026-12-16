@@ -4,10 +4,8 @@
 // majors, so a local run with another version would be red where CI is green, or the reverse.
 // Never a silent fallback: the wrong major is refused (75) with the install line.
 
-import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
-import type { Runner } from './exec';
-import { refuse } from './exit';
+import { type Runner, run } from './exec';
+import { EXIT, main, refuse, usage } from './exit';
 
 export const LLVM_MAJOR = 19;
 
@@ -22,7 +20,7 @@ export const reportedMajor = (versionText: string): number | undefined => {
  * the apt line.
  */
 export async function llvmTool(
-  run: Runner,
+  runner: Runner,
   script: string,
   tool: 'clang-format' | 'clang-tidy',
   which: (name: string) => string | null = (name) => Bun.which(name),
@@ -30,7 +28,7 @@ export async function llvmTool(
   const pinned = which(`${tool}-${LLVM_MAJOR}`);
   if (pinned !== null) return pinned;
   const plain = which(tool);
-  if (plain !== null && reportedMajor((await run([plain, '--version'])).stdout) === LLVM_MAJOR)
+  if (plain !== null && reportedMajor((await runner([plain, '--version'])).stdout) === LLVM_MAJOR)
     return plain;
   const found = plain === null ? 'none on PATH' : `${tool} on PATH is another major`;
   throw refuse(
@@ -38,14 +36,13 @@ export async function llvmTool(
   );
 }
 
-/**
- * A directory whose `clang-tidy` is the pinned one, to put first on PATH for bin/tidy (which runs
- * `clang-tidy`). Recreated per run under the script's log dir.
- */
-export function shimDir(logs: string, clangTidy: string): string {
-  const dir = join(logs, `llvm-${LLVM_MAJOR}`);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  symlinkSync(clangTidy, join(dir, 'clang-tidy'));
-  return dir;
+// bun scripts/lib/llvm.ts <script> <tool>: print the pinned tool's path, for the shell scripts.
+if (import.meta.main) {
+  await main(async () => {
+    const [script, tool] = process.argv.slice(2);
+    if (script === undefined || (tool !== 'clang-format' && tool !== 'clang-tidy'))
+      throw usage('Usage: bun scripts/lib/llvm.ts <script> <clang-format|clang-tidy>');
+    process.stdout.write(`${await llvmTool(run, script, tool)}\n`);
+    return EXIT.ok;
+  });
 }

@@ -58,6 +58,8 @@ describe('Git on a throwaway repo', () => {
     mkdirSync(join(dir, 'src/lol/a'), { recursive: true });
     writeFileSync(join(dir, 'src/lol/a/a.cpp'), '#include "lol/a/a.hpp"\n');
     writeFileSync(join(dir, 'src/lol/a/a.hpp'), '#pragma once\n');
+    mkdirSync(join(dir, 'bench'));
+    writeFileSync(join(dir, 'bench/b.cpp'), '// bench\n');
     writeFileSync(join(dir, 'gone.txt'), 'x\n');
     await sh('add', '-A');
     await sh('commit', '-qm', 'base');
@@ -83,6 +85,7 @@ describe('Git on a throwaway repo', () => {
     expect(await git.changedFiles(base)).toEqual(['new.txt', 'src/lol/a/a.cpp']);
     expect(await git.deletedFiles(base)).toEqual(['gone.txt']);
     expect([...(await git.sources()).keys()].sort()).toEqual([
+      'bench/b.cpp',
       'src/lol/a/a.cpp',
       'src/lol/a/a.hpp',
     ]);

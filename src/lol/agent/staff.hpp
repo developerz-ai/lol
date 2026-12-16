@@ -50,8 +50,6 @@ public:
     virtual ~ModelResolver() = default;
     [[nodiscard]] virtual std::expected<std::string, std::string>
     resolve(std::string_view ref) const = 0;
-    // Does this message name a model or provider? Gates the set_models tool.
-    [[nodiscard]] virtual bool mentions_model(std::string_view text) const = 0;
 };
 
 // The live staff: the default plus an optional override for the current command. Read by
@@ -73,7 +71,7 @@ public:
     // The current command finished: a `command`-scoped override ends.
     void end_command();
 
-    // The `set_models` tool; offered only when the message mentions a model.
+    // The `set_models` tool. Always offered (contracts § 5 says why).
     [[nodiscard]] LocalTool tool();
 
     // Applies `set_models` args; the text is the tool's answer, resolution included.

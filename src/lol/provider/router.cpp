@@ -13,6 +13,7 @@ Error cancelled() {
 }
 
 constexpr double kPerMillion = 1'000'000.0;
+constexpr double kCacheWriteMarkup = 1.25;
 
 void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
     earliest = earliest ? std::min(*earliest, t) : t;
@@ -20,16 +21,21 @@ void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
 
 } // namespace
 
+double cost_ceiling(const Usage& usage, const Pricing& pricing) {
+    return (static_cast<double>(usage.in) * pricing.in +
+            static_cast<double>(usage.out) * pricing.out +
+            static_cast<double>(usage.cache_read) * pricing.cache_read.value_or(pricing.in) +
+            static_cast<double>(usage.cache_write) *
+                pricing.cache_write.value_or(pricing.in * kCacheWriteMarkup)) /
+           kPerMillion;
+}
+
 std::optional<double> cost_of(const Usage& usage, const Pricing& pricing) {
     if ((usage.cache_read > 0 && !pricing.cache_read) ||
         (usage.cache_write > 0 && !pricing.cache_write)) {
         return std::nullopt;
     }
-    return (static_cast<double>(usage.in) * pricing.in +
-            static_cast<double>(usage.out) * pricing.out +
-            static_cast<double>(usage.cache_read) * pricing.cache_read.value_or(0) +
-            static_cast<double>(usage.cache_write) * pricing.cache_write.value_or(0)) /
-           kPerMillion;
+    return cost_ceiling(usage, pricing); // every price that counts is known
 }
 
 std::expected<Router, Error> Router::create(std::vector<Target> targets, RouterDeps deps) {
@@ -68,6 +74,7 @@ void Router::report_usage(const Target& target, const Message& message) const {
         if (const auto info = deps_.catalog->find(target.provider->name(), target.model);
             info && info->pricing) {
             record.cost_usd = cost_of(message.usage, *info->pricing);
+            record.ceiling_usd = cost_ceiling(message.usage, *info->pricing);
         }
     }
     deps_.listener->on_usage(record);

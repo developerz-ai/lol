@@ -430,3 +430,15 @@ TEST_CASE("question goes through the summarizer; without an answer the page stay
     REQUIRE(s.questions.size() == 1);
     CHECK(s.questions[0] == "what is it?");
 }
+
+TEST_CASE("a question with neither an answer nor a saved page is a failure",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/", test::response(200, "<p>the page</p>"));
+    (void)test::put(f.h.dir, "tmp/lol/web", "a file where the directory belongs");
+    auto args = urls({"https://a.example/"});
+    args["question"] = "what is it?";
+    const auto r = f.fetch(args);
+    CHECK(r.is_error); // the page reached no one
+    CHECK(r.content.find("not saved") != std::string::npos);
+}

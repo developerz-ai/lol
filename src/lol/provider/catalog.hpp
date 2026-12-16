@@ -95,13 +95,24 @@ struct CatalogResult {
 class Catalog {
 public:
     static constexpr std::chrono::hours kTtl{24};
+    static constexpr std::chrono::hours kRetry{1}; // between looks for a missing price or exact id
+    static constexpr std::chrono::minutes kAbsent{1};
     static constexpr std::string_view kModelsDevUrl = "https://models.dev/api.json";
 
     Catalog(Transport& transport, KvCache& cache, const Clock& clock)
         : transport_(transport), cache_(cache), clock_(clock) {}
 
     // The provider's models, enriched and with learned limits applied; from cache when fresh.
-    // Caches are keyed by provider name and endpoint_identity(): a changed URL refetches.
+    // The enriched list is cached too, so a warm start never parses models.dev (megabytes).
+    // A cached list is refetched before its 24 h are up when the endpoint's URL, dialect or key
+    // changed, or when find() missed a model it does not have: a provider's new model is usable
+    // the day it ships. A listed model find() saw without a price has models.dev asked again, at
+    // most once per kRetry; a failed ask is a metadata_error, is not cached, and is retried. The
+    // list of a provider that prices its own models, or that models.dev does not know, is
+    // refetched for it too, as often; when that fails the cached list still answers. A model a
+    // fresh list lacked is taken as absent for kAbsent: repeating a wrong name does not ask again
+    // each time. Caches are keyed by provider name and endpoint_identity(): a changed URL
+    // refetches.
     [[nodiscard]] boost::asio::awaitable<std::expected<CatalogResult, Error>>
     models(const Endpoint& endpoint);
 
@@ -112,12 +123,39 @@ public:
     void learn_context(const Endpoint& endpoint, std::string_view model, std::int64_t context);
 
     // From the last models() result of that provider: the exact id, else the one entry with the
-    // same priced_id() (a dialect prefix on either side); nothing when that is ambiguous.
+    // same priced_id() (a dialect prefix on either side); nothing when that is ambiguous. A model
+    // that is absent or has no price is remembered for the next models() of that provider, so
+    // find, models, find sees the truth.
     [[nodiscard]] std::optional<ModelInfo> find(std::string_view provider,
                                                 std::string_view model) const;
 
 private:
-    [[nodiscard]] std::optional<std::vector<ModelInfo>> cached_list(std::string_view key) const;
+    // A catalog and when it was fetched: what is derived from it expires with it.
+    template <class T>
+    struct Stamped {
+        T value;
+        SystemTime fetched;
+    };
+
+    // What find() could not answer since the last models(), the latest of each kind.
+    struct Missed {
+        std::string unlisted{}; // absent, or an ambiguous alias
+        std::string unpriced{}; // listed without a price
+    };
+
+    // The cached list under `key`, when fresh, fetched with this endpoint's API key, and holding
+    // `wanted` (empty: any list will do).
+    [[nodiscard]] std::optional<Stamped<std::vector<ModelInfo>>>
+    cached_list(std::string_view key, const Endpoint& endpoint, std::string_view wanted) const;
+    void cache_list(std::string_view key,
+                    const Endpoint& endpoint,
+                    const Stamped<std::vector<ModelInfo>>& list);
+    [[nodiscard]] boost::asio::awaitable<std::expected<Stamped<ModelsDev>, Error>>
+    stamped_models_dev(bool refetch = false);
+    void put_back(std::string_view provider, const Missed& missed);
+    // Without the unlisted model when it is known absent.
+    [[nodiscard]] SystemTime relisted_at(const Endpoint& endpoint) const;
+    [[nodiscard]] Missed take_missed(std::string_view provider);
     void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
     fetch_list(const Endpoint& endpoint);
@@ -128,6 +166,9 @@ private:
     const Clock& clock_;
     mutable std::mutex mutex_;
     std::map<std::string, std::vector<ModelInfo>, std::less<>> known_{};
+    mutable std::map<std::string, Missed, std::less<>> missed_{}; // by provider
+    // {provider, model} a fetched list lacked, and when that was.
+    std::map<std::pair<std::string, std::string>, SystemTime> absent_{};
 };
 
 } // namespace lol::provider

@@ -34,14 +34,9 @@ find_package(Boost 1.92 CONFIG REQUIRED
 find_package(OpenSSL REQUIRED)
 find_package(SQLiteCpp CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
-find_package(fmt CONFIG REQUIRED)
-find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
 find_package(hwy CONFIG REQUIRED)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_package(mimalloc CONFIG REQUIRED)
-endif()
 
 # isocline is not in the vcpkg registry: vcpkg-ports/isocline is an overlay port pinned by SHA512.
 find_package(isocline CONFIG REQUIRED)
@@ -103,22 +98,18 @@ target_link_libraries(lol_core
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex
          Boost::container Boost::describe Boost::url
          OpenSSL::SSL OpenSSL::Crypto
-         SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
+         SQLiteCpp tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
          CLI11::CLI11 isocline::isocline)
 
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core)
-# mimalloc replaces malloc; sanitizers need their own allocator, so it is release-path only.
-if(TARGET mimalloc-static AND NOT LOL_SANITIZE)
-  target_link_libraries(lol PRIVATE mimalloc-static)
-endif()
-
 if(LOL_FULLY_STATIC)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "LOL_FULLY_STATIC is Linux/musl only")
   endif()
-  target_link_options(lol PRIVATE -static)
+  # A static PIE carries ~1 MB of relative relocations; RELR packs them (musl >= 1.2.4 applies it).
+  target_link_options(lol PRIVATE -static -Wl,-z,pack-relative-relocs)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(lol PRIVATE -static-libstdc++ -static-libgcc)
 endif()
@@ -131,6 +122,10 @@ endif()
 # preset so its own self-test runs under the sanitizers too.
 add_executable(lol_bench_kernels bench/kernels.cpp)
 target_link_libraries(lol_bench_kernels PRIVATE lol_core)
+
+# Here only for its compile database entry, so clang-tidy checks it: no build makes this target.
+# bench/lib.sh compiles the harness on its own, in seconds and without vcpkg.
+add_executable(lol_bench_harness EXCLUDE_FROM_ALL bench/harness.cpp)
 
 include(GNUInstallDirs)
 install(TARGETS lol RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

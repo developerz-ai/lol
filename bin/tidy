@@ -5,7 +5,7 @@
 #
 # Usage: bin/tidy [--preset <name>] [--all] [file...] | bin/tidy --self-test
 #   file...        exactly these files
-#   --all          every src/ and tests/ .cpp (the default on main)
+#   --all          every src/, tests/ and bench/ .cpp (the default on main)
 #   (neither)      the .cpp files changed against the base: the PR's base in CI, the merge base
 #                  with origin/main locally; a changed header widens the run to --all
 #   --preset       compile database to use (default: debug); configure it first
@@ -13,7 +13,7 @@
 #                  every check): a null dereference planted in a src/ file must stay red
 # Env:   LOL_TIDY=all|changed overrides the scope · LOL_JOBS parallel jobs (default 4)
 #
-# Exit codes: 0 clean · 75 no clang-tidy or compile database · other: findings
+# Exit codes: 0 clean · 75 no clang-tidy of CI's major, or no compile database · other: findings
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source bin/lib.sh
@@ -33,7 +33,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-need clang-tidy git
+need bun git
+# CI's major or a refusal (75): another one flags code that CI passes.
+tidy=$(bun scripts/lib/llvm.ts bin/tidy clang-tidy)
+export tidy
 
 # Two verified analyzer false positives inside third-party headers are still reported when their
 # path passes through our code (such a note overrides HeaderFilterRegex), and the header can be
@@ -74,7 +77,7 @@ self_test() {
     mkdir -p "$tmp/src"
     printf 'int read_it(int* p) { return *p; }\nint planted() { return read_it(nullptr); }\n' \
         >"$tmp/src/canary.cpp"
-    clang-tidy --checks='-*,clang-analyzer-core.NullDereference' --warnings-as-errors='clang-analyzer-*' \
+    "$tidy" --checks='-*,clang-analyzer-core.NullDereference' --warnings-as-errors='clang-analyzer-*' \
         "$tmp/src/canary.cpp" -- -std=c++23 >"$tmp/planted.log" 2>&1 || rc=$?
     read -r errors dropped <<<"$(root=$tmp filter "$tmp/planted.log" | tail -n 1)"
     if [[ $rc -ne 1 || $errors -eq 0 ]]; then
@@ -102,7 +105,7 @@ db=build/$preset
 [[ -f $db/compile_commands.json ]] || { echo "bin/tidy: no $db/compile_commands.json: cmake --preset $preset" >&2; exit 75; }
 
 # Our translation units; boost_impl.cpp only includes Boost's implementation.
-all_sources() { git ls-files -- 'src/*.cpp' 'tests/*.cpp' | grep -vxF src/boost_impl.cpp || true; }
+all_sources() { git ls-files -- 'src/*.cpp' 'tests/*.cpp' 'bench/*.cpp' | grep -vxF src/boost_impl.cpp || true; }
 
 if [[ ${#files[@]} -eq 0 ]]; then
     if [[ -z $scope ]]; then
@@ -119,8 +122,8 @@ if [[ ${#files[@]} -eq 0 ]]; then
             scope=all
         else
             mapfile -t changed < <({
-                git diff --name-only --diff-filter=d "$base" -- src tests .clang-tidy
-                git ls-files --others --exclude-standard -- src tests
+                git diff --name-only --diff-filter=d "$base" -- src tests bench .clang-tidy
+                git ls-files --others --exclude-standard -- src tests bench
             } | sort -u)
             # A header or the rules themselves reach every translation unit.
             if printf '%s\n' "${changed[@]}" | grep -qE '\.hpp$|^\.clang-tidy$'; then
@@ -161,9 +164,10 @@ self_test
 # GCC-only warning flags in a GCC database are unknown to clang: not a finding.
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+# shellcheck disable=SC2016 # the inner sh expands these, with $tidy from the environment
 for i in "${!targets[@]}"; do printf '%s\0%s\0' "$i" "${targets[$i]}"; done |
     xargs -0 -n 2 -P "${LOL_JOBS:-4}" sh -c \
-        'clang-tidy -p "$0" --quiet --extra-arg=-Wno-unknown-warning-option "$3" >"$1/$2.log" 2>&1
+        '"$tidy" -p "$0" --quiet --extra-arg=-Wno-unknown-warning-option "$3" >"$1/$2.log" 2>&1
          echo $? >"$1/$2.status"' "$db" "$out"
 
 status=0

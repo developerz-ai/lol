@@ -5,7 +5,9 @@
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/services.hpp"
 
+#include <algorithm>
 #include <format>
+#include <functional>
 #include <set>
 #include <string>
 #include <utility>
@@ -23,18 +25,43 @@ constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
-        checkSuite { workflowRun { databaseId } }
+        checkSuite { app { slug } workflowRun { databaseId } }
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
       ... on StatusContext { context state createdAt })";
+
+// The latest review of each reviewer, with the apps that ran checks on the commit it reviewed
+// (every workflow run is a suite of its own, so a commit easily has dozens).
+constexpr std::string_view kReviewsFragment = R"(
+fragment reviews on PullRequest {
+  latestReviews(first: 50) { pageInfo { hasNextPage } nodes { ...reviewed } }
+}
+fragment reviewed on PullRequestReview {
+  author { __typename login }
+  commit { oid checkSuites(first: 100) {
+    pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } }
+  } }
+})";
+
+// The repo's recent merged PRs: which review bot usually takes part (verdict.hpp, Reviewer).
+// GitHub cannot order by merge time, but a merge is an update, so the pages go by last update until
+// no unseen PR can have merged later (recent_merged).
+constexpr std::string_view kRecentMerged =
+    "recent: pullRequests(states: MERGED, first: 10, after: $cursor, orderBy: {field: UPDATED_AT, "
+    "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { mergedAt updatedAt headRefOid "
+    "...reviews } }";
+
+// Past this many pages (a bulk edit touched every old PR) the history counts as incomplete.
+constexpr int kMaxRecentPages = 5;
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
 
 std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
-  number url state headRefOid mergeable mergeStateStatus reviewDecision isDraft
+  number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
+  reviews(last: 100) {{ nodes {{ ...reviewed }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
@@ -106,19 +133,99 @@ page_contexts(GhRunner& gh, PrFacts& facts, const std::filesystem::path& cwd) {
     co_return std::expected<void, std::string>{};
 }
 
+// A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a verdict: a
+// missing thread list would read as "no open threads".
+std::expected<void, std::string> refuse_partial(const json::value& response) {
+    if (const auto* errors = at(response, {"errors"});
+        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
+        return std::unexpected(
+            std::format("GitHub returned partial data ({}); no verdict from it, try again",
+                        str_at(errors->as_array().front(), {"message"})));
+    }
+    return {};
+}
+
+// True when the kHistory PRs merged last are surely among `prs` (by last update, newest first): an
+// unseen one was updated, so merged, no later than the last one here.
+bool holds_last_merged(const json::array& prs) {
+    std::vector<std::string> merged; // ISO times sort as text
+    merged.reserve(prs.size());
+    for (const auto& pr : prs) {
+        merged.push_back(str_at(pr, {"mergedAt"}));
+    }
+    std::ranges::sort(merged, std::ranges::greater{});
+    return merged.size() >= kHistory && merged[kHistory - 1] >= str_at(prs.back(), {"updatedAt"});
+}
+
+// The merged PRs to judge the repo's review habits by.
+struct History {
+    json::value prs;
+    bool complete = false; // the kHistory PRs merged last are surely among them
+};
+
+// `first` is the page the status query read.
+asio::awaitable<std::expected<History, std::string>>
+recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd) {
+    json::array prs;
+    auto recent = std::move(first);
+    for (int page = 1;; ++page) {
+        const auto* nodes = at(recent, {"nodes"});
+        if (nodes == nullptr || !nodes->is_array()) {
+            co_return std::unexpected(std::string("the response has no list of merged PRs"));
+        }
+        prs.insert(prs.end(), nodes->as_array().begin(), nodes->as_array().end());
+        const auto* more = at(recent, {"pageInfo", "hasNextPage"});
+        const bool complete =
+            more == nullptr || !more->is_bool() || !more->as_bool() || holds_last_merged(prs);
+        if (complete || page == kMaxRecentPages) {
+            co_return History{.prs = std::move(prs), .complete = complete};
+        }
+        std::vector<std::string> argv{
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "name={repo}",
+            "-f",
+            "cursor=" + str_at(recent, {"pageInfo", "endCursor"}),
+            "-f",
+            std::format("query=query($owner: String!, $name: String!, $cursor: String) {{ "
+                        "repository(owner: $owner, name: $name) {{ {} }} }}{}",
+                        kRecentMerged,
+                        kReviewsFragment)};
+        auto v = co_await run_json(gh, std::move(argv), cwd);
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        if (auto whole = refuse_partial(*v); !whole) {
+            co_return std::unexpected(whole.error());
+        }
+        const auto* next = at(*v, {"data", "repository", "recent"});
+        recent = next != nullptr ? *next : json::value();
+    }
+}
+
 } // namespace
 
 std::string status_query(bool by_branch) {
     if (by_branch) {
         return std::format(
-            "query($owner: String!, $name: String!, $branch: String!) {{ repository(owner: $owner, "
+            "query($owner: String!, $name: String!, $branch: String!, $cursor: String) {{ "
+            "repository(owner: $owner, "
             "name: $name) {{ pullRequests(headRefName: $branch, first: 1, orderBy: {{field: "
-            "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} }} }}{}",
+            "CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} {} }} }}{}{}",
+            kRecentMerged,
+            kReviewsFragment,
             status_fragment());
     }
-    return std::format("query($owner: String!, $name: String!, $number: Int!) {{ repository(owner: "
-                       "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} }} }}{}",
-                       status_fragment());
+    return std::format(
+        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {{ "
+        "repository(owner: "
+        "$owner, name: $name) {{ pullRequest(number: $number) {{ ...pr }} {} }} }}{}{}",
+        kRecentMerged,
+        kReviewsFragment,
+        status_fragment());
 }
 
 asio::awaitable<std::expected<Status, std::string>>
@@ -145,13 +252,8 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
                : std::string(
                      "no PR for the current branch; open one with pr_write {action: \"create\"}"));
     }
-    // A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a
-    // verdict: a missing thread list would read as "no open threads".
-    if (const auto* errors = at(*v, {"errors"});
-        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
-        co_return std::unexpected(
-            std::format("GitHub returned partial data ({}); no verdict from it, try again",
-                        str_at(errors->as_array().front(), {"message"})));
+    if (auto whole = refuse_partial(*v); !whole) {
+        co_return std::unexpected(whole.error());
     }
     if (const auto* nodes = at(*node, {"reviewThreads", "nodes"});
         nodes == nullptr || !nodes->is_array()) {
@@ -163,6 +265,13 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         co_return std::unexpected(facts.error());
     }
     facts->head_seen = gh.state().first_seen(facts->number, facts->head_sha);
+    if (const auto* first = at(*v, {"data", "repository", "recent"}); first != nullptr) {
+        const auto history = co_await recent_merged(gh, *first, cwd);
+        if (!history) {
+            co_return std::unexpected(history.error());
+        }
+        expect_usual_reviewers(*facts, history->prs, history->complete);
+    }
     // Over 100 checks: page the rest, so a long check list can still be judged green.
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
         co_return std::unexpected(paged.error());
@@ -249,7 +358,7 @@ std::string opt_str(const Args& args, std::string_view key) {
 }
 
 ToolResult no_gh() {
-    return fail("gh is not available here (not installed, or `gh auth status` failed); run "
+    return fail("gh is not available here (not installed, or not logged in); run "
                 "`gh auth login`, or use bash with git");
 }
 

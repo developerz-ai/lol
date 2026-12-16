@@ -1,0 +1,8 @@
+{
+  "startup_ms": 4.539,
+  "binary_mb": 15.955,
+  "idle_rss_mb": 23.371,
+  "stream_rss_mb": 67.770,
+  "first_token_ms": 34.865,
+  "first_token_repo_ms": 35.318
+}

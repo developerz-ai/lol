@@ -29,7 +29,7 @@ IncludeBlocks: Regroup
 IncludeCategories:
   - Regex: '^"lol/'
     Priority: 1
-  - Regex: '^<(boost|fmt|spdlog|CLI|toml\+\+|SQLiteCpp|isocline|md4c|catch2)'
+  - Regex: '^<(boost|CLI|toml\+\+|SQLiteCpp|isocline|md4c|catch2)'
     Priority: 3
   - Regex: '^<[a-z_]+>$'
     Priority: 4

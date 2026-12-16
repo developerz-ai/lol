@@ -20,10 +20,6 @@ public:
         std::ranges::replace(id, ' ', '-');
         return "z-ai/" + id;
     }
-
-    bool mentions_model(std::string_view text) const override {
-        return text.find("glm") != std::string_view::npos;
-    }
 };
 
 struct Board {
@@ -128,7 +124,9 @@ TEST_CASE("staff: the set_models tool answers errors as tool errors", "[agent][s
         },
         tool);
     CHECK(out.result.is_error);
-    CHECK(b.resolver.mentions_model("using glm for workers"));
+    // Always offered, so the description is what keeps the model from calling it unasked.
+    CHECK(b.board.tool().def.description.contains(
+        "only when the user's message names a model or a provider"));
 }
 
 TEST_CASE("staff: a persisted change never carries a command-scoped override with it",

@@ -7,6 +7,8 @@
 #include <cctype>
 #include <chrono>
 #include <format>
+#include <ranges>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -59,14 +61,6 @@ std::string os_name() {
                        std::string_view(u.sysname),
                        std::string_view(u.release),
                        std::string_view(u.machine));
-}
-
-std::string_view trim(std::string_view s) {
-    auto b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string_view::npos) {
-        return {};
-    }
-    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
 }
 
 } // namespace
@@ -128,28 +122,32 @@ probe_environment(Shell& shell, fs::path cwd, std::string model, std::string sta
                            std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()));
     env.model = std::move(model);
     env.staff = std::move(staff);
-    auto branch = co_await shell.run("git rev-parse --abbrev-ref HEAD", cwd);
-    auto status = co_await shell.run("git status --porcelain", cwd);
-    if (!branch || branch->exit_code != 0) {
+    // One git process for the branch and the counts: the first request waits for it.
+    auto status = co_await shell.run("git status --porcelain=v2 --branch", cwd);
+    if (!status) {
+        env.git = std::format("unknown (git status: {})", status.error());
+        co_return env;
+    }
+    if (status->exit_code != 0) {
         env.git = "not a git repository";
         co_return env;
     }
+    constexpr std::string_view kHead = "# branch.head ";
+    std::string_view branch = "HEAD";
     std::size_t modified = 0;
     std::size_t untracked = 0;
-    if (status && status->exit_code == 0) {
-        std::string_view rest = status->output;
-        while (!rest.empty()) {
-            auto l = rest.substr(0, rest.find('\n'));
-            rest.remove_prefix(std::min(rest.size(), l.size() + 1));
-            if (l.starts_with("??")) {
-                ++untracked;
-            } else if (!l.empty()) {
-                ++modified;
-            }
+    for (const auto part : std::views::split(std::string_view{status->output}, '\n')) {
+        const std::string_view line{part};
+        if (line.starts_with(kHead)) {
+            const auto name = line.substr(kHead.size());
+            branch = name == "(detached)" ? "HEAD" : name;
+        } else if (line.starts_with("? ")) {
+            ++untracked;
+        } else if (line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ")) {
+            ++modified;
         }
     }
-    env.git = std::format(
-        "branch {}, {} changed, {} untracked", trim(branch->output), modified, untracked);
+    env.git = std::format("branch {}, {} changed, {} untracked", branch, modified, untracked);
     co_return env;
 }
 
