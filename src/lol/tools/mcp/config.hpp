@@ -60,8 +60,9 @@ parse(std::string_view json_text, const std::filesystem::path& source, const Env
 [[nodiscard]] std::vector<std::filesystem::path>
 default_files(const std::filesystem::path& project_root, const std::filesystem::path& home);
 
-// Cache key: only the fields that change which tools come back (kind, command, args, env names,
-// url). Timeouts, env values and header values stay out.
+// Cache key: the server's name and the fields that change which tools come back (kind, command,
+// args, env names, url). Timeouts, env values and header values stay out; the name is what tells
+// two accounts on one server apart.
 [[nodiscard]] std::string config_hash(const ServerConfig& c);
 // Everything: a running server restarts only when this changes.
 [[nodiscard]] std::string fingerprint(const ServerConfig& c);

@@ -351,6 +351,100 @@ TEST_CASE("mcp manager: a config replaced while it waits for the old server neve
     lol::test::run(h.io, m.shutdown());
 }
 
+namespace {
+
+// Every server process a manager started, in order.
+struct Spawned {
+    std::vector<pid_t> pids;
+
+    void watch(ManagerOptions& o) {
+        o.stdio.hooks.on_spawn = [this](pid_t pgid, std::string_view /*cmd*/) {
+            pids.push_back(pgid);
+            return std::uint64_t{0};
+        };
+    }
+};
+
+bool group_gone(pid_t pgid) {
+    return group_members(pgid).empty();
+}
+
+} // namespace
+
+TEST_CASE("mcp manager: a server removed and added back waits for its old process",
+          "[tools][mcp][concurrency]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Spawned spawned;
+    auto o = fast_options();
+    spawned.watch(o);
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    const auto server = fake_stdio("s", {{"FAKE_MCP_IGNORE_EOF", "1"}});
+    m.start({server});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    REQUIRE(listed_one(h, m, "s").state == "ready");
+    m.reconcile({});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.servers().empty(); }));
+    m.reconcile({server});
+    REQUIRE_FALSE(group_gone(spawned.pids.at(0)));
+    REQUIRE(lol::test::run_until(h.io, [&m] { return !m.servers().empty(); }));
+    boost::asio::co_spawn(h.io, m.list({}), boost::asio::detached);
+    REQUIRE(lol::test::run_until(h.io, [&spawned] { return spawned.pids.size() == 2; }));
+    CHECK(group_gone(spawned.pids[0]));
+    lol::test::run(h.io, m.shutdown());
+}
+
+TEST_CASE("mcp manager: a replacement dropped while it waits never starts, unless restored",
+          "[tools][mcp][concurrency][slow]") {
+    if (lol::test::python3().empty()) {
+        SKIP("python3 not installed");
+    }
+    lol::test::ToolHarness h;
+    Spawned spawned;
+    auto o = fast_options();
+    o.stdio = {.exit_wait = 2000ms, .kill_grace = 300ms, .hooks = {}};
+    spawned.watch(o);
+    Manager m(h.io.get_executor(), o, nullptr, nullptr);
+    // The slow one keeps the reload open, so the drop is not read when the quick one is gone.
+    const auto slow = [](std::string extra) {
+        return fake_stdio("s",
+                          {{"FAKE_MCP_IGNORE_EOF", "1"}, {"FAKE_MCP_EXTRA", std::move(extra)}});
+    };
+    const auto quick = [](std::string extra) { // gone 0.5 s after its stdin closes
+        return fake_stdio("q",
+                          {{"FAKE_MCP_EXIT_DELAY", "0.5"}, {"FAKE_MCP_EXTRA", std::move(extra)}});
+    };
+    m.start({quick("0"), slow("0")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+    REQUIRE(listed_one(h, m, "s").state == "ready");
+    REQUIRE(listed_one(h, m, "q").state == "ready");
+    REQUIRE(spawned.pids.size() == 2);
+
+    m.reconcile({quick("1"), slow("1")});
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "q: not connected"); }));
+    boost::asio::co_spawn(h.io, m.list({"q"}), boost::asio::detached);
+    REQUIRE(lol::test::run_until(h.io, [&m] { return has_line(m.status(), "q: connecting"); }));
+    m.reconcile({slow("1")});
+    REQUIRE_FALSE(group_gone(spawned.pids[1])); // dropped while it still waits
+    REQUIRE(lol::test::run_until(h.io, [&m] { return !has_line(m.status(), "q: connecting"); }));
+    CHECK(spawned.pids.size() == 2);
+    SECTION("dropped for good") {
+        REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+        CHECK(m.servers().size() == 1);
+    }
+    SECTION("restored before the drop was read") {
+        REQUIRE_FALSE(group_gone(spawned.pids[0]));
+        m.reconcile({quick("1"), slow("1")});
+        REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
+        const auto back = listed_one(h, m, "q");
+        CHECK(back.state == "ready");
+        CHECK(has_tool(back, "t0"));
+    }
+    lol::test::run(h.io, m.shutdown());
+}
+
 TEST_CASE("mcp manager: shutdown and destruction cover a server a reload is still closing",
           "[tools][mcp][concurrency]") {
     if (lol::test::python3().empty()) {
