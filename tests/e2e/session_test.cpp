@@ -11,6 +11,14 @@
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -30,6 +38,8 @@
 using namespace lol;
 using namespace lol::e2e;
 using namespace std::chrono_literals;
+using namespace boost::asio::experimental::awaitable_operators;
+namespace asio = boost::asio;
 
 namespace {
 
@@ -99,6 +109,17 @@ struct Rig {
         return n;
     }
 };
+
+asio::awaitable<void> nothing() {
+    co_return;
+}
+
+// Something that ends on `other`, or the time limit, whichever is first.
+asio::awaitable<void> limited(asio::any_io_executor other) {
+    asio::steady_timer limit(co_await asio::this_coro::executor, 10s);
+    (void)co_await (asio::co_spawn(other, nothing(), asio::use_awaitable) ||
+                    limit.async_wait(asio::use_awaitable));
+}
 
 const std::vector<ScriptedModel::Turn> kPausedThenDone{
     {Call{"d", "done_when", R"({"items":["DONE-WHEN-ONE"]})"}},
@@ -187,12 +208,19 @@ TEST_CASE("session: an Esc before the run starts leaves a paused run paused", "[
     CHECK(session->unfinished().has_value());
 }
 
-// For the sanitizers: closing races the MCP shutdown against its time limit, on several threads.
-TEST_CASE("session: opening and closing, over and over", "[app][e2e][concurrency]") {
+// For TSan, the only one to see it fail: the wait ~Session ends with, nested as it is there. On the
+// bare io_context it could resume while the thread that started it was still setting it up.
+TEST_CASE("session: a wait with a time limit is whole on several threads",
+          "[app][e2e][concurrency]") {
     const Rig r({});
-    for (int i = 0; i < 25; ++i) {
-        CHECK(open_session(r.repo.root())->agents().empty());
+    const auto session = open_session(r.repo.root());
+    const asio::any_io_executor other = asio::make_strand(session->io());
+    for (int i = 0; i < 5000; ++i) {
+        session->block_on([](asio::any_io_executor ex) -> asio::awaitable<void> {
+            co_await (nothing() && limited(std::move(ex)));
+        }(other));
     }
+    CHECK(session->agents().empty());
 }
 
 TEST_CASE("session: quitting right after Esc, while a command that ignores it is being killed",
