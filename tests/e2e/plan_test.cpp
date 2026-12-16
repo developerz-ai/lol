@@ -331,7 +331,13 @@ TEST_CASE("e2e: a resume knows how far the plan was", "[e2e][plan]") {
     SECTION("before it, the merge is still the moment") {
         stop_at = "wait";
     }
-    Rig r({plan(), create(), merge(), bash("look", "ls", kBig), bash("more", "ls", kBig), done()});
+    Rig r({plan(),
+           create(),
+           bash("wait", "ls"),
+           merge(),
+           bash("look", "ls", kBig),
+           bash("more", "ls", kBig),
+           done()});
     {
         const auto session = r.open();
         r.watch.at = stop_at;
