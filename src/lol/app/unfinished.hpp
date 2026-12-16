@@ -15,6 +15,7 @@ struct Unfinished {
     std::string goal; // what the judge holds the run to, whatever was typed since
     std::vector<std::string> done_when;
     std::vector<std::string> gaps;
+    std::string model; // what its command's `model:` names; empty = the session's
     bool judged = true;
     // Waits for a line: the user pressed Esc, or a cap was reached. Otherwise a resume goes on
     // by itself.

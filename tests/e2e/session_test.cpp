@@ -10,6 +10,7 @@
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
+#include <sys/stat.h>
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -20,6 +21,7 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -404,4 +406,60 @@ TEST_CASE("session: /autocompact is kept for later sessions", "[app][e2e]") {
         CHECK_FALSE(session->set_autocompact("half").has_value());
     }
     CHECK(open_session(r.repo.root())->compact_at() == 64'000);
+}
+
+TEST_CASE("session: a run goes on with its command's model until it is done", "[app][e2e]") {
+    EscOnBash esc{"main"};
+    Rig r({{Call{"t", "bash", R"({"command":"exec sleep 60"})"}},
+           {report("finished")},
+           {report("another")}});
+    r.model.also_lists("claude-e2e-2");
+    const auto dir = r.repo.root() / ".claude" / "commands";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "ship.md") << "---\nmodel: env.anthropic/claude-e2e-2\n---\nSHIP-IT\n";
+    const bool resume = GENERATE(false, true); // Esc then a line; or quit, and the next lol
+    cli::Run run;
+    run.model = "env.anthropic/claude-e2e-1";
+    auto session = open_session(r.repo.root(), &esc, run);
+    esc.session = session.get();
+    REQUIRE(session->run_line("/ship").paused);
+    if (resume) {
+        session.reset();
+        run.resume = "last";
+        run.model.clear();
+        session = open_session(r.repo.root(), nullptr, run);
+    }
+    const auto before = r.provider->requests().size();
+    CHECK(session->run_line("go on").exit == app::Exit::done);
+    CHECK_FALSE(session->unfinished().has_value());
+    const auto requests = r.provider->requests();
+    int asked = 0;
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& q = requests[i];
+        if (q.method == "POST" && q.body.contains(R"("tools":)")) {
+            ++asked;
+            CHECK(q.body.contains(R"("model":"claude-e2e-2")"));
+        }
+    }
+    CHECK(asked > 0);
+}
+
+TEST_CASE("session: a wake that fails leaves no unfinished run behind", "[app][e2e]") {
+    const Rig r({{Call{"b", "bash", R"({"command":"cat pipe","background":true})"}},
+                 {report("started it")}}); // the wake's request gets a 500
+    const auto pipe = r.repo.root() / "pipe";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    const auto session = open_session(r.repo.root());
+    std::binary_semaphore woken{0};
+    std::atomic_flag once; // it may be called more than once
+    session->on_wake([&] {
+        if (!once.test_and_set()) {
+            woken.release();
+        }
+    });
+    REQUIRE(session->run_line("start it").exit == app::Exit::done);
+    std::ofstream(pipe) << "LATE\n"; // the command ends now, between runs
+    REQUIRE(woken.try_acquire_for(20s));
+    CHECK(session->run_wake().exit == app::Exit::config);
+    CHECK_FALSE(session->unfinished().has_value());
 }

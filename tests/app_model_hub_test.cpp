@@ -8,6 +8,7 @@
 
 #include "support/provider_fakes.hpp"
 
+#include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -57,6 +58,7 @@ public:
     std::vector<net::Request> requests;
     bool lists = true;
     bool hangs = false; // the list never comes
+    std::chrono::milliseconds slow{0};
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     request(net::Request request) override {
@@ -71,6 +73,10 @@ public:
                 boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
                                                   std::chrono::minutes{1});
                 co_await forever.async_wait(boost::asio::use_awaitable);
+            }
+            if (slow.count() > 0) {
+                boost::asio::steady_timer late(co_await boost::asio::this_coro::executor, slow);
+                co_await late.async_wait(boost::asio::use_awaitable);
             }
             co_return lists ? response(200, std::string{anthropic ? kAnthropicView : kList})
                             : response(503, "busy");
@@ -214,6 +220,20 @@ TEST_CASE("hub: an exact ref has a cost without --max-cost", "[app][provider]") 
     const auto before = r.net.requests.size();
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
     CHECK(r.net.requests.size() == before + 1); // listed once
+}
+
+TEST_CASE("hub: two that ask for limits while the list loads both get them", "[app][provider]") {
+    using namespace boost::asio::experimental::awaitable_operators;
+    Rig r;
+    r.net.slow = std::chrono::milliseconds{50};
+    auto hub = r.hub(false);
+    const auto [first, second] = run(hub.limits("openrouter/z-ai/glm-5.3") &&
+                                     hub.limits("openrouter/anthropic/claude-test"));
+    CHECK(first.window == 1048576);
+    CHECK(second.window == 200000);
+    CHECK(std::ranges::count_if(r.net.requests, [](const auto& q) {
+              return q.url == std::string{kBase} + "/models";
+          }) <= 2); // one listing and the probe, not a listing each
 }
 
 TEST_CASE("hub: a list that fails leaves the cost unknown and the turn running",

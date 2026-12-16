@@ -10,6 +10,9 @@
 #include "lol/provider/router.hpp"
 #include "lol/provider/seams.hpp"
 
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+
 #include <map>
 #include <memory>
 #include <mutex>
@@ -72,7 +75,10 @@ public:
     [[nodiscard]] agent::ModelLimits known_limits(std::string_view model) const;
 
 private:
-    // Loads the list that has the model's price and limits. Once per provider, whatever the answer.
+    using Done = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
+
+    // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
+    // who asks while it loads waits for it too.
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
     // A context-overflow error states the real window: remembered for the model.
     boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
@@ -88,6 +94,7 @@ private:
     std::map<std::string, std::unique_ptr<provider::Provider>, std::less<>> live_;  // name|dialect
     std::map<std::string, std::unique_ptr<provider::Router>, std::less<>> routers_; // ref →
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
+    std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
 };
 

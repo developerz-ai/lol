@@ -27,6 +27,7 @@
 #include "lol/config/keys.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/guards/guards.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/prompt/library.hpp"
 #include "lol/provider/net_transport.hpp"
@@ -291,7 +292,6 @@ private:
     struct Work {
         std::string prompt;
         Unfinished run;
-        std::string model; // a command's own; empty = the main model
         bool wake = false; // run_wake(): never takes the place of an unfinished run
     };
 
@@ -420,10 +420,19 @@ private:
     std::stop_source stop_commands_;            // ends what command_owner() runs
 
     // Started by probe_repo(); each is taken once, a later need probes again.
+    // The checkout before a run: what its report and the gate check compare with.
+    struct Baseline {
+        std::string commit;
+        std::optional<std::vector<guards::Loosening>> loosened; // nullopt: git did not answer
+    };
+
+    static boost::asio::awaitable<Baseline> baseline(agent::Shell& shell,
+                                                     std::filesystem::path cwd);
+
     struct RepoProbe {
         std::future<agent::Environment> environment;
         std::future<bool> forge;
-        std::future<std::string> start_commit; // headless only
+        std::future<Baseline> baseline; // headless only
     };
 
     RepoProbe repo_probe_;

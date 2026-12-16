@@ -39,6 +39,7 @@
 #include <format>
 #include <functional>
 #include <future>
+#include <ranges>
 #include <set>
 #include <utility>
 
@@ -214,19 +215,59 @@ provider::Message stored_form(const provider::Message& message, const config::Sc
     return m;
 }
 
-// The checks the tree's diff against `commit` loosens (09 § No gate loosening).
-asio::awaitable<std::vector<guards::Loosening>>
+// The untracked files of the checkout as a diff that adds them, which `git diff` leaves out.
+// `listing`: the checkout's root on a line, then their names, each ended by a NUL.
+std::string new_files_diff(std::string_view listing) {
+    constexpr std::size_t kLargest = std::size_t{1} << 20U; // of a source file; data is skipped
+    const auto eol = listing.find('\n');
+    if (eol == std::string_view::npos) {
+        return {};
+    }
+    const fs::path root{listing.substr(0, eol)};
+    std::string out;
+    for (const auto part : std::views::split(listing.substr(eol + 1), '\0')) {
+        const std::string_view name{part};
+        std::error_code ec;
+        if (name.empty() || !fs::is_regular_file(fs::symlink_status(root / name, ec))) {
+            continue;
+        }
+        const auto text = tools::read_file(root / name, kLargest);
+        if (!text || text->empty() || text->contains('\0')) {
+            continue;
+        }
+        std::string_view body = *text;
+        if (body.ends_with('\n')) {
+            body.remove_suffix(1);
+        }
+        out += std::format("diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
+                           name,
+                           std::ranges::count(body, '\n') + 1);
+        for (const auto line : std::views::split(body, '\n')) {
+            out += std::format("+{}\n", std::string_view{line});
+        }
+    }
+    return out;
+}
+
+// The checks the tree loosens against `commit` (09 § No gate loosening), nullopt when git does
+// not say.
+asio::awaitable<std::optional<std::vector<guards::Loosening>>>
 loosened_since(agent::Shell& shell, fs::path cwd, std::string commit) {
     if (commit.empty()) {
         co_return std::vector<guards::Loosening>{};
     }
     const auto diff =
         co_await shell.run(std::format("git diff --no-color --no-ext-diff {}", commit), cwd);
-    if (!diff || diff->exit_code != 0) {
-        log::warn("gate check: git diff: {}", diff ? diff->output : diff.error());
-        co_return std::vector<guards::Loosening>{};
+    const auto fresh = co_await shell.run("cd \"$(git rev-parse --show-toplevel)\" && pwd && "
+                                          "git ls-files -z --others --exclude-standard",
+                                          cwd);
+    for (const auto* asked : {&diff, &fresh}) {
+        if (!*asked || (*asked)->exit_code != 0) {
+            log::warn("gate check: git: {}", *asked ? (*asked)->output : asked->error());
+            co_return std::nullopt;
+        }
     }
-    co_return guards::loosened(diff->output);
+    co_return guards::loosened(diff->output + new_files_diff(fresh->output));
 }
 
 // The section the report gets, empty when the run loosened nothing. What was already there is
@@ -527,8 +568,7 @@ void Session::probe_repo() {
     repo_probe_.forge = asio::co_spawn(
         blocking_.get_executor(), forge_available(repo_root_, owner), asio::use_future);
     if (launch_.run.headless) { // a REPL's first run may start minutes from now
-        repo_probe_.start_commit =
-            start(agent::EvidenceCollector::start_commit(*probe_shell_, cwd_));
+        repo_probe_.baseline = start(baseline(*probe_shell_, cwd_));
     }
 }
 
@@ -1232,6 +1272,10 @@ std::expected<void, Error> Session::switch_model(const std::string& ref) {
         return std::unexpected(Error{.exit = Exit::stopped, .message = ok.error(), .fix = {}});
     }
     install(std::move(*crew), std::move(staff));
+    if (auto open = unfinished()) { // the user's pick also goes for a run that had its own
+        open->model.clear();
+        set_unfinished(std::move(open));
+    }
     return {};
 }
 
@@ -1513,6 +1557,12 @@ std::expected<void, std::string> Session::compact_now() {
     return done;
 }
 
+asio::awaitable<Session::Baseline> Session::baseline(agent::Shell& shell, fs::path cwd) {
+    auto commit = co_await agent::EvidenceCollector::start_commit(shell, cwd);
+    auto loosened = co_await loosened_since(shell, std::move(cwd), commit);
+    co_return Baseline{.commit = std::move(commit), .loosened = std::move(loosened)};
+}
+
 std::optional<Outcome> Session::refuse_run() {
     // The cap is per session: once it tripped, a later line starts nothing (the ledger's cancel
     // fires once, so a new run would otherwise spend again before noticing).
@@ -1540,7 +1590,7 @@ Outcome Session::run_line(const std::string& line) {
         auto prompt = resumed_ ? after_resume(*open, line) : after_stop(*open, line);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
         open->goal += std::format("\nThe user added: {}", line);
-        return run({.prompt = std::move(prompt), .run = std::move(*open), .model = {}});
+        return run({.prompt = std::move(prompt), .run = std::move(*open)});
     }
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     auto prepared = block_on(agent::prepare(invocation,
@@ -1557,8 +1607,8 @@ Outcome Session::run_line(const std::string& line) {
                 .run = {.goal = std::move(prepared->goal),
                         .done_when = {},
                         .gaps = {},
-                        .judged = prepared->judged},
-                .model = std::move(prepared->model)});
+                        .model = std::move(prepared->model),
+                        .judged = prepared->judged}});
 }
 
 Outcome Session::continue_run() {
@@ -1569,7 +1619,7 @@ Outcome Session::continue_run() {
     if (auto refused = refuse_run()) {
         return std::move(*refused);
     }
-    return run({.prompt = after_resume(*open, {}), .run = std::move(*open), .model = {}});
+    return run({.prompt = after_resume(*open, {}), .run = std::move(*open)});
 }
 
 Outcome Session::run_wake() {
@@ -1597,19 +1647,21 @@ Outcome Session::run_wake() {
                 .run = {.goal = "Act on what arrived from the background work",
                         .done_when = {},
                         .gaps = {},
+                        .model = {},
                         .judged = false},
-                .model = {},
                 .wake = true});
 }
 
 std::string Session::command_model(const std::string& named) {
-    if (named.empty() || named == "inherit") {
+    if (named.empty() || named == "inherit" || named == main_model_) {
         return main_model_;
     }
-    if (!provider_of(named).empty()) {
-        return named;
+    const auto provider = provider_of(named);
+    const auto listing = list_models(provider, std::span{&named, 1});
+    if (!provider.empty() && listing.providers.empty()) {
+        return named; // a full ref, and its provider has no list or did not answer
     }
-    const auto found = match_model(named, list_models({}, std::span{&named, 1}));
+    const auto found = match_model(named, listing);
     if (!found) {
         // Another tool's id, in a file written for that tool (08 § Commands).
         fanout_.on_notice(std::format(
@@ -1630,6 +1682,9 @@ Outcome Session::run(Work work) {
     goal.set_done_when(work.run.done_when);
     goal.set_gaps(work.run.gaps);
     const bool judged = work.run.judged;
+    const auto model = command_model(work.run.model);
+    // Its own model goes with the run until it is done, however often it stops.
+    const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
     const auto keep = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
@@ -1639,6 +1694,7 @@ Outcome Session::run(Work work) {
         set_unfinished(Unfinished{.goal = std::move(pins.goal),
                                   .done_when = std::move(pins.done_when),
                                   .gaps = gaps,
+                                  .model = own_model,
                                   .judged = judged});
         save_work();
     };
@@ -1657,7 +1713,7 @@ Outcome Session::run(Work work) {
         [this] { compacted_ = true; },
         [&](const agent::Verdict& verdict) { keep(verdict.gaps); });
     agent::AgentSpec spec;
-    spec.models = {command_model(work.model)};
+    spec.models = {model};
     spec.system = system_;
     spec.instructions = project_->instructions;
     spec.compact = autocompact_;
@@ -1702,11 +1758,9 @@ Outcome Session::run(Work work) {
     save_work("active");
     keep(work.run.gaps);
 
-    // A headless run asked while lol opened. The report's diff and loosened_since() must use one.
-    const auto commit = repo_probe_.start_commit.valid()
-                            ? repo_probe_.start_commit.get()
-                            : block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
-    auto loosened_before = start(loosened_since(*shell_, cwd_, commit));
+    // A headless run asked while lol opened. Complete before the model can edit anything.
+    const auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
+                                                     : block_on(baseline(*shell_, cwd_));
     auto result = block_on([](Session& s,
                               agent::Agent& a,
                               agent::Goal& g,
@@ -1720,7 +1774,7 @@ Outcome Session::run(Work work) {
         agent::EvidenceCollector evidence(*s.shell_, s.cwd_, std::move(start));
         agent::Judging judging{*s.judge_, evidence, s.commands_, [&s] { return s.at_work(); }};
         co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
-    }(*this, agent, goal, observer, std::move(work.prompt), judged, commit));
+    }(*this, agent, goal, observer, std::move(work.prompt), judged, before.commit));
 
     bool closing = false;
     {
@@ -1733,10 +1787,12 @@ Outcome Session::run(Work work) {
     staff_board_->end_command();
     save_history();
 
-    const auto loosened =
-        loosened_section(loosened_before.get(),
-                         closing ? std::vector<guards::Loosening>{}
-                                 : block_on(loosened_since(*shell_, cwd_, commit)));
+    std::string loosened;
+    if (before.loosened && !closing) {
+        if (const auto now = block_on(loosened_since(*shell_, cwd_, before.commit))) {
+            loosened = loosened_section(*before.loosened, *now);
+        }
+    }
     if (!loosened.empty()) {
         result.report += loosened;
         fanout_.on_text("main", loosened);
@@ -1775,10 +1831,11 @@ Outcome Session::run(Work work) {
         Unfinished left{.goal = std::move(pins.goal),
                         .done_when = std::move(pins.done_when),
                         .gaps = std::move(pins.gaps),
+                        .model = own_model,
                         .judged = judged,
                         // A cap is the user's: a resume must not spend past it by itself.
                         .paused = out.paused || out.exit == Exit::budget};
-        if (!work.wake || !before_run) {
+        if (!work.wake) {
             set_unfinished(std::move(left));
         }
     }

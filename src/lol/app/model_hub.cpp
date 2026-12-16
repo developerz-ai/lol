@@ -5,11 +5,11 @@
 #include "lol/provider/probe.hpp"
 #include "lol/provider/quirks.hpp"
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/cancel_after.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/system/system_error.hpp>
 
 #include <chrono>
 #include <exception>
@@ -218,14 +218,26 @@ asio::awaitable<void> ModelHub::learn(const ModelRef& ref, const provider::Error
 }
 
 asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
-    if (deps_.catalog.find(ref.provider, ref.model)) {
-        co_return;
-    }
-    {
-        const std::scoped_lock lock(mutex_);
-        if (!listed_.insert(ref.provider).second) {
+    const auto mine = std::make_shared<Done>(co_await asio::this_coro::executor);
+    for (;;) {
+        if (deps_.catalog.find(ref.provider, ref.model)) {
             co_return;
         }
+        std::shared_ptr<Done> busy;
+        {
+            const std::scoped_lock lock(mutex_);
+            if (listed_.contains(ref.provider)) {
+                co_return;
+            }
+            if (const auto [at, first] = listing_.try_emplace(ref.provider, mine); !first) {
+                busy = at->second;
+            }
+        }
+        if (!busy) {
+            break;
+        }
+        // No longer than its kListWait. When an Esc stopped it, this one asks.
+        (void)co_await busy->async_receive(asio::as_tuple(asio::use_awaitable));
     }
     std::exception_ptr stopped;
     try {
@@ -235,17 +247,22 @@ asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
         if (!listed) {
             log::warn("prices and limits of {}: {}", ref.str(), listed.error().message);
         }
-    } catch (const boost::system::system_error& e) {
+    } catch (const std::exception& e) {
         stopped = std::current_exception();
         log::warn("prices and limits of {}: {}", ref.str(), e.what());
     }
-    if (stopped && (co_await asio::this_coro::cancellation_state).cancelled() !=
-                       asio::cancellation_type::none) {
-        // Esc, not the time limit: the next turn may ask again.
-        {
-            const std::scoped_lock lock(mutex_);
-            listed_.erase(ref.provider);
+    // Esc, not the time limit: the next turn may ask again.
+    const bool by_user = stopped && (co_await asio::this_coro::cancellation_state).cancelled() !=
+                                        asio::cancellation_type::none;
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!by_user) {
+            listed_.insert(ref.provider);
         }
+        listing_.erase(ref.provider);
+    }
+    mine->close();
+    if (by_user) {
         std::rethrow_exception(stopped);
     }
 }

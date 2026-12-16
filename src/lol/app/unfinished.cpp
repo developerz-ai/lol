@@ -66,6 +66,7 @@ std::string to_json(const WorkState& state) {
         o["run"] = json::object{{"goal", run->goal},
                                 {"done_when", array_of(run->done_when)},
                                 {"gaps", array_of(run->gaps)},
+                                {"model", run->model},
                                 {"judged", run->judged},
                                 {"paused", run->paused}};
     }
@@ -91,6 +92,7 @@ WorkState work_state_from(std::string_view text) {
             state.run = Unfinished{.goal = std::move(goal),
                                    .done_when = list_at(run, "done_when"),
                                    .gaps = list_at(run, "gaps"),
+                                   .model = text_at(run, "model"),
                                    .judged = flag_at(run, "judged"),
                                    .paused = flag_at(run, "paused")};
         }

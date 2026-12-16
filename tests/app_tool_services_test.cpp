@@ -82,6 +82,7 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
     const WorkState state{.run = Unfinished{.goal = "g \"q\"",
                                             .done_when = {"a", "b"},
                                             .gaps = {"c"},
+                                            .model = "p/m",
                                             .judged = true,
                                             .paused = true},
                           .todo = {{.text = "t", .status = tools::TodoStatus::done}}};
