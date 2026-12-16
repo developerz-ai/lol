@@ -199,10 +199,11 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
 
     const auto dev = kv.values.extract("models.dev:v2"); // reading it now would mean a fetch
     REQUIRE_FALSE(dev.empty());
-    const auto warm = run(catalog.models(second));
+    Catalog restarted(t, kv, clock);
+    const auto warm = run(restarted.models(second));
     REQUIRE(warm.has_value());
     CHECK(warm->models[0].context == 400000);
-    CHECK(must(catalog.find("second", "gpt-test")).context == 400000);
+    CHECK(must(restarted.find("second", "gpt-test")).context == 400000);
     CHECK(t.requests.size() == 3);
 
     clock.advance(std::chrono::hours{5}); // models.dev is 25 h old, the list 5 h
@@ -248,7 +249,7 @@ TEST_CASE("catalog: a model the cached list lacks is looked up at once, with its
     constexpr std::string_view kNewList =
         R"json({"data":[{"id":"gpt-test"},{"id":"gpt-new"}]})json";
     constexpr std::string_view kNewDev = R"json({"openai":{"models":{
-        "gpt-test":{"id":"gpt-test","cost":{"input":1.25,"output":10}},
+        "gpt-test":{"id":"gpt-test","cost":{"input":1.5,"output":12}},
         "gpt-new":{"id":"gpt-new","limit":{"context":500000,"output":1000},
                    "cost":{"input":2,"output":20}}}}})json";
     FakeTransport t;
@@ -273,8 +274,27 @@ TEST_CASE("catalog: a model the cached list lacks is looked up at once, with its
         CHECK(found.pricing == Pricing{.in = 2, .out = 20});
         CHECK(found.context == 500000);
         CHECK(t.requests.size() == 4);
-        REQUIRE(run(catalog.models(openai)).has_value());
+        Catalog restarted(t, kv, clock);
+        REQUIRE(run(restarted.models(openai)).has_value());
+        CHECK(must(restarted.find("openai", "gpt-new")).pricing == Pricing{.in = 2, .out = 20});
+        // Today's models.dev prices every model, not only the one that was missing.
+        CHECK(must(restarted.find("openai", "gpt-test")).pricing == Pricing{.in = 1.5, .out = 12});
         CHECK(t.requests.size() == 4); // cached again
+    }
+    SECTION("models.dev is down: reported, not cached, asked again") {
+        CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
+        t.push(ok(kNewList));
+        t.push(net_error(lol::net::Code::resolve, "no dns"));
+        const auto down = run(catalog.models(openai));
+        REQUIRE(down.has_value());
+        CHECK(down->metadata_error.has_value());
+        CHECK(down->models.size() == 2);
+        t.push(ok(kNewDev));
+        const auto up = run(catalog.models(openai));
+        REQUIRE(up.has_value());
+        CHECK_FALSE(up->metadata_error.has_value());
+        CHECK(must(catalog.find("openai", "gpt-new")).pricing == Pricing{.in = 2, .out = 20});
+        CHECK(t.requests.size() == 5);
     }
     SECTION("a miss the cache can answer costs no request") {
         CHECK_FALSE(catalog.find("openai", "gpt-test").has_value()); // nothing loaded yet
@@ -297,6 +317,47 @@ TEST_CASE("catalog: a model the cached list lacks is looked up at once, with its
         REQUIRE(run(catalog.models(openai)).has_value());
         CHECK(t.requests.size() == 3);
     }
+}
+
+TEST_CASE("catalog: a model cached without a price gets one once models.dev has it",
+          "[provider][catalog]") {
+    constexpr std::string_view kPriced =
+        R"json({"openai":{"models":{"gpt-test":{"id":"gpt-test","cost":{"input":2,"output":20}}}}})json";
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(ok(R"({"openai":{"models":{}}})"));
+    REQUIRE(run(catalog.models(openai)).has_value());
+    CHECK_FALSE(must(catalog.find("openai", "gpt-test")).pricing.has_value());
+
+    clock.advance(std::chrono::minutes{59}); // asked less than an hour ago: no download
+    REQUIRE(run(catalog.models(openai)).has_value());
+    CHECK_FALSE(must(catalog.find("openai", "gpt-test")).pricing.has_value());
+    CHECK(t.requests.size() == 2);
+
+    clock.advance(std::chrono::minutes{1});
+    t.push(ok(kPriced));
+    REQUIRE(run(catalog.models(openai)).has_value());
+    CHECK(must(catalog.find("openai", "gpt-test")).pricing == Pricing{.in = 2, .out = 20});
+    CHECK(t.requests.size() == 3);
+}
+
+TEST_CASE("catalog: an ambiguous alias is listed, so it never refetches", "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto local = ep("local", "https://models.example.test/v1");
+    Catalog catalog(t, kv, clock);
+    t.push(ok(R"({"data":[{"id":"openai/acme/m"},{"id":"anthropic/acme/m"}]})"));
+    t.push(ok(kModelsDev));
+    for (int i = 0; i < 3; ++i) {
+        CHECK_FALSE(catalog.find("local", "acme/m").has_value());
+        REQUIRE(run(catalog.models(local)).has_value());
+    }
+    CHECK(t.requests.size() == 2);
 }
 
 TEST_CASE("catalog: Anthropic lists are paged", "[provider][catalog]") {

@@ -148,21 +148,37 @@ std::string key_digest(const Endpoint& endpoint) {
 }
 
 // The exact id, else the one entry with the same priced_id(): two candidates at different rates
-// would make the cost depend on list order, so that is no match.
-const ModelInfo* lookup(const std::vector<ModelInfo>& models, std::string_view model) {
+// would make the cost depend on list order, so that is no match, though the model is listed.
+struct Lookup {
+    const ModelInfo* match = nullptr;
+    bool listed = false;
+};
+
+Lookup lookup(const std::vector<ModelInfo>& models, std::string_view model) {
     if (const auto m = std::ranges::find(models, model, &ModelInfo::id); m != models.end()) {
-        return &*m;
+        return {.match = &*m, .listed = true};
     }
     const ModelInfo* match = nullptr;
     for (const auto& info : models) {
         if (priced_id(info.id) == priced_id(model)) {
             if (match != nullptr) {
-                return nullptr;
+                return {.match = nullptr, .listed = true};
             }
             match = &info;
         }
     }
-    return match;
+    return {.match = match, .listed = match != nullptr};
+}
+
+// Whether models.dev could still price `model`: listed without a price, by a seller it knows.
+bool awaits_price(const std::vector<ModelInfo>& models,
+                  std::string_view model,
+                  std::string_view seller) {
+    if (model.empty() || seller.empty()) {
+        return false;
+    }
+    const auto* match = lookup(models, model).match;
+    return match != nullptr && !match->pricing;
 }
 
 // One record per endpoint ({model: limit}): a cached list costs one lookup, not one per model.
@@ -462,7 +478,7 @@ std::optional<Catalog::Stamped<std::vector<ModelInfo>>> Catalog::cached_list(
             out.push_back(std::move(*info));
         }
     }
-    if (!wanted.empty() && lookup(out, wanted) == nullptr) {
+    if (!wanted.empty() && !lookup(out, wanted).listed) {
         return std::nullopt;
     }
     return Stamped{.value = std::move(out), .fetched = fetched};
@@ -632,7 +648,9 @@ Catalog::models(const Endpoint& endpoint) {
         co_return std::unexpected(std::move(safe.error()));
     }
     const auto missed = take_missed(endpoint.name);
-    if (auto enriched = cached_list(enriched_key(endpoint), endpoint, missed)) {
+    const auto seller = models_dev_seller(endpoint);
+    if (auto enriched = cached_list(enriched_key(endpoint), endpoint, missed);
+        enriched && !awaits_price(enriched->value, missed, seller)) {
         apply_learned(endpoint, enriched->value);
         remember(endpoint.name, enriched->value);
         co_return CatalogResult{.models = std::move(enriched->value)};
@@ -640,7 +658,6 @@ Catalog::models(const Endpoint& endpoint) {
     // The raw list is cached apart from the enriched one, which is stored only when models.dev
     // answered: an outage during one refetch does not leave the list unenriched for a day.
     Stamped<std::vector<ModelInfo>> list{};
-    auto& models = list.value;
     if (auto cached = cached_list(list_key(endpoint), endpoint, missed)) {
         list = std::move(*cached);
     } else {
@@ -653,25 +670,28 @@ Catalog::models(const Endpoint& endpoint) {
     }
 
     CatalogResult result{};
-    const auto seller = models_dev_seller(endpoint);
+    auto models = list.value; // enriched from the raw list each time: enrich() keeps what is set
     auto dev = co_await stamped_models_dev();
     if (dev) {
         enrich(models, dev->value, seller);
-        // A model newer than the cached models.dev has no price yet: ask once for today's.
-        const auto* wanted = missed.empty() ? nullptr : lookup(models, missed);
-        if (wanted != nullptr && !wanted->pricing && !seller.empty() &&
-            dev->fetched < list.fetched) {
-            if (auto today = co_await stamped_models_dev(true)) {
-                dev = std::move(today);
+        // No price yet: ask for today's models.dev, unless the cached one is as new as the list
+        // and under an hour old (a model nobody prices must not cost a download per start).
+        if (awaits_price(models, missed, seller) &&
+            (dev->fetched < list.fetched || clock_.now() - dev->fetched >= kPriceRetry)) {
+            dev = co_await stamped_models_dev(true);
+            if (dev) {
+                models = list.value;
                 enrich(models, dev->value, seller);
-            } else if (today.error().kind == ErrorKind::cancelled) {
-                co_return std::unexpected(std::move(today.error()));
             } else {
-                result.metadata_error = std::move(today.error());
+                miss(endpoint.name, missed); // still unpriced: the next models() asks again
             }
         }
-        list.fetched = std::min(list.fetched, dev->fetched); // expires with the older source
-        cache_list(enriched_key(endpoint), endpoint, list);
+    }
+    if (dev) {
+        cache_list(enriched_key(endpoint),
+                   endpoint,
+                   {.value = models,
+                    .fetched = std::min(list.fetched, dev->fetched)}); // expires with the older
     } else if (dev.error().kind == ErrorKind::cancelled) {
         co_return std::unexpected(std::move(dev.error())); // cancelled, not a metadata outage
     } else {
@@ -711,12 +731,24 @@ void Catalog::learn_context(const Endpoint& endpoint,
 std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_view model) const {
     const std::scoped_lock lock(mutex_);
     if (const auto it = known_.find(provider); it != known_.end()) {
-        if (const auto* match = lookup(it->second, model)) {
+        const auto [match, listed] = lookup(it->second, model);
+        if (match != nullptr) {
+            if (!match->pricing) {
+                missed_.insert_or_assign(std::string{provider}, std::string{model});
+            }
             return *match;
+        }
+        if (listed) {
+            return std::nullopt; // ambiguous: another fetch would not settle it
         }
     }
     missed_.insert_or_assign(std::string{provider}, std::string{model});
     return std::nullopt;
+}
+
+void Catalog::miss(std::string_view provider, std::string_view model) {
+    const std::scoped_lock lock(mutex_);
+    missed_.try_emplace(std::string{provider}, model); // a newer miss wins
 }
 
 std::string Catalog::take_missed(std::string_view provider) {

@@ -5,11 +5,7 @@
 # manifest's baseline) downloads and builds every dependency; set VCPKG_BINARY_SOURCES to cache.
 set -eu
 : "${LOL_VERSION:?set LOL_VERSION to the release version, e.g. 0.1.0}"
-# The tag filter in release.yml is a glob: refuse here, before building, what is not SemVer.
-printf '%s\n' "$LOL_VERSION" | grep -Eq '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' || {
-    echo "build-musl: '$LOL_VERSION' is not a version like 0.1.0 or 0.2.0-rc.1" >&2
-    exit 1
-}
+sh ci/check-version.sh "$LOL_VERSION" # before building for ten minutes
 
 apk add --no-cache build-base cmake ninja-build git curl zip unzip tar pkgconf linux-headers \
     perl python3 bash ccache jq file

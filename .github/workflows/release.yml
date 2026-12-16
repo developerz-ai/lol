@@ -14,6 +14,7 @@ on:
     paths: &build-inputs # not evaluated for tags: every release tag runs
       - .github/workflows/release.yml
       - ci/build-musl.sh
+      - ci/check-version.sh
       - bench/budgets.json
       - src/**
       - prompts/**
@@ -129,7 +130,7 @@ jobs:
           # A tag whose run failed was never published: its changes belong in these notes.
           gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft \
             --jq '.[] | select(.isDraft | not) | .tagName' > "$RUNNER_TEMP/published"
-          git tag -l | grep -vxF -e "$GITHUB_REF_NAME" -f "$RUNNER_TEMP/published" | xargs -r git tag -d
+          git tag -l | grep -vxF -e "$GITHUB_REF_NAME" -f "$RUNNER_TEMP/published" | xargs -r -d '\n' git tag -d --
           sh ci/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
