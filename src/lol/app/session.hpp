@@ -71,7 +71,6 @@ struct Launch {
     cli::Run run;
     std::filesystem::path cwd;
     PickSession pick; // empty without a terminal: a bare `-r` then lists the choices
-    std::function<void(std::string)> tell; // a startup note for the user, any thread; may be empty
 };
 
 // The outcome of one judged or plain run, mapped to lol's exit codes (contracts § 13).
@@ -168,7 +167,7 @@ public:
     // --max-cost was reached, by any agent.
     [[nodiscard]] bool over_budget() const { return over_budget_; }
 
-    // Waits for the startup tasks (maintenance, the look at merged worktrees) before exit.
+    // Waits for the startup tasks (maintenance) before exit.
     void finish_background();
 
     template <class T>
@@ -203,7 +202,7 @@ private:
     [[nodiscard]] std::expected<void, Error> adopt_staff();
     [[nodiscard]] std::expected<void, Error> open_record();
     // The session `-c` / `-r` names here.
-    [[nodiscard]] std::expected<std::int64_t, Error> choose_resumed();
+    [[nodiscard]] std::expected<store::Session, Error> choose_resumed();
     // A resumed session goes on with its own model, unless -m names one.
     [[nodiscard]] std::expected<void, Error> resume_model(const std::string& model);
     // `tool`, with the provider catalogs read first when a model name in its call is fuzzy.

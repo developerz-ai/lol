@@ -200,15 +200,26 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     lol->signal(SIGKILL);
     // "Within 3 s" counts from the kill, not from when wait() finished draining lol's pipes.
     const auto deadline = std::chrono::steady_clock::now() + 3s;
-    const auto exit = lol->wait(5s);
+    std::optional<Exit> exit;
+    std::vector<ProcInfo> left;
+    bool gone_in_time = false;
+    while (!gone_in_time && std::chrono::steady_clock::now() < deadline) {
+        if (!exit) {
+            exit = lol->wait(50ms);
+        } else {
+            std::this_thread::sleep_for(50ms);
+        }
+        reaper.reap_orphans(lol->pid());
+        left = alive_in(lol->pid(), lol->pid());
+        gone_in_time = left.empty() && std::chrono::steady_clock::now() <= deadline;
+    }
+    INFO("alive 3 s after kill -9:\n" << describe(left));
+    CHECK(gone_in_time);
+    if (!exit) {
+        exit = lol->wait(5s); // only its pipes were still open
+    }
     REQUIRE(exit.has_value());
     CHECK((exit.has_value() && exit->signal == SIGKILL));
-
-    std::this_thread::sleep_until(deadline);
-    reaper.reap_orphans(lol->pid());
-    const auto left = alive_in(lol->pid(), lol->pid());
-    INFO("alive 3 s after kill -9:\n" << describe(left));
-    CHECK(left.empty());
 
     // The next start sweeps what the crash recorded (pgids, session lock, heavy slots).
     ScriptedModel quick{"claude-e2e-1"};

@@ -74,52 +74,23 @@ TEST_CASE("e2e: lol -w creates a worktree on lol/<name>, runs in it, and reuses 
     CHECK(second->exit.code == 0);
 }
 
-TEST_CASE("e2e: a merged worktree is suggested for removal on the next start, and stays", "[e2e]") {
-    auto model = pwd_script();
+TEST_CASE("e2e: a key in a directory's name is not in the prompt sent to a provider", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
-    auto repo = FixtureRepo::create("calc", {.with_origin = true});
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
-    LolWorld world{(*provider)->base_url()};
-
+    const LolWorld world{(*provider)->base_url()};
     const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
-    const auto trees = repo->root() / ".claude" / "worktrees";
-    const auto wt = trees / "done1";
-    // Work lands: a commit on the branch, pushed, merged into origin/main, the branch deleted.
-    const auto land = [&](const std::string& name) {
-        REQUIRE(world.run(repo->root(), {"-w", name, "-p", "where am I"})->exit.code == 0);
-        const auto tree = (trees / name).string();
-        const auto branch = "lol/" + name;
-        REQUIRE(std::filesystem::is_directory(tree));
-        std::ofstream(trees / name / "NOTES") << name << " work\n";
-        for (const auto& args : std::vector<std::vector<std::string>>{
-                 {"-C", tree, "add", "NOTES"},
-                 {"-C", tree, "commit", "-q", "-m", "work"},
-                 {"-C", tree, "push", "-q", "-u", "origin", branch},
-                 {"-C", tree, "push", "-q", "origin", branch + ":main"},
-                 {"push", "-q", "origin", "--delete", branch},
-             }) {
-            const auto r = repo->git(args);
-            INFO(r.error_or(""));
-            REQUIRE(r.has_value());
-        }
-    };
-    land("done1");
-    REQUIRE(repo->git({"pull", "-q", "--ff-only", "origin", "main"}).has_value());
-    land(key + "-2"); // a name that holds a key: the notice must not show it
-
-    auto next = world.start(repo->root(), {}, /*pty=*/true);
-    REQUIRE(next.has_value());
-    const bool told = next->wait_for_output("lol/done1 is merged", std::chrono::seconds{60});
-    INFO(next->out());
-    CHECK(told);
-    CHECK(next->out().contains("status --ignored"));
-    CHECK(next->wait_for_output("lol/«redacted»", std::chrono::seconds{60}));
-    CHECK_FALSE(next->out().contains(key));
-    REQUIRE(next->wait_for_output("❯", std::chrono::seconds{30}, 2));
-    REQUIRE(quit(*next).has_value());
-    CHECK(std::filesystem::exists(wt / "NOTES"));
-    const auto branches = repo->git({"branch", "--list", "lol/done1"});
-    REQUIRE(branches.has_value());
-    CHECK(branches->contains("lol/done1"));
+    const auto ran = world.run(repo->root(), {"-w", key + "-2", "-p", "say hello"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
+    REQUIRE_FALSE((*provider)->requests().empty());
+    for (const auto& r : (*provider)->requests()) {
+        CHECK_FALSE(r.body.contains(key));
+    }
 }

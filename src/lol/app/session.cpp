@@ -520,6 +520,17 @@ ModelListing Session::list_models(std::string_view only) {
 
 std::expected<void, Error> Session::choose_models() {
     std::string wanted = launch_.run.model;
+    if (!launch_.run.resume.empty()) {
+        // Picked first: its own model needs no default, so no provider has to list its models.
+        auto chosen = choose_resumed();
+        if (!chosen) {
+            return std::unexpected(std::move(chosen.error()));
+        }
+        session_id_ = chosen->id;
+        if (wanted.empty() && !provider_of(chosen->model).empty()) {
+            wanted = chosen->model;
+        }
+    }
     if (wanted.empty()) {
         if (auto stored = store::kv::get(*db_, kDefaultModelKey); stored) {
             if (const std::optional<std::string>& value = *stored; value.has_value()) {
@@ -684,7 +695,7 @@ std::expected<void, Error> Session::open_tools() {
     return {};
 }
 
-std::expected<std::int64_t, Error> Session::choose_resumed() {
+std::expected<store::Session, Error> Session::choose_resumed() {
     std::vector<store::Session> recent;
     {
         const std::scoped_lock lock(db_mutex_);
@@ -726,18 +737,11 @@ std::expected<std::int64_t, Error> Session::choose_resumed() {
             setup_error(std::format("no session {} here ({} kept)", index + 1, recent.size()),
                         "pick one: lol -r <n>"));
     }
-    return recent[index].id;
+    return std::move(recent[index]);
 }
 
 std::expected<void, Error> Session::open_record() {
     const bool resuming = !launch_.run.resume.empty();
-    if (resuming) {
-        auto chosen = choose_resumed();
-        if (!chosen) {
-            return std::unexpected(std::move(chosen.error()));
-        }
-        session_id_ = *chosen;
-    }
     const std::scoped_lock lock(db_mutex_);
     const auto locks_dir = paths_.locks();
     if (!resuming) {
@@ -902,7 +906,11 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff)
     auto compactor = std::make_unique<agent::Compactor>(
         *hub_, staff.compact, std::move(*compact_md), compact_input);
     return Crew{
-        .system = std::move(*system), .judge = std::move(judge), .compactor = std::move(compactor)};
+        // It names the directory, its files and the branch, and goes to every provider in use: a
+        // key of one, in such a name, is not for the others.
+        .system = scrubber_->scrub(*system),
+        .judge = std::move(judge),
+        .compactor = std::move(compactor)};
 }
 
 void Session::install(Crew crew, agent::Staff staff) {
@@ -1068,26 +1076,6 @@ void Session::start_background() {
         }
         return errors;
     });
-    if (!repo_root_.empty() && launch_.run.worktree.empty()) {
-        const auto root = repo_root_;
-        background_->start("worktrees", [this, root](const std::stop_token&) -> std::string {
-            auto done = removable_worktrees(root, run_git);
-            if (!done) {
-                return done.error().message;
-            }
-            for (const auto& w : *done) {
-                log::info("worktrees: {} is merged: {}", w.path.string(), w.inspect);
-                if (launch_.tell) {
-                    launch_.tell(scrubber_->scrub(
-                        std::format("{} is merged; nothing was unsaved when lol started. "
-                                    "Done with it? Look again before you remove it: {}",
-                                    w.branch,
-                                    w.inspect)));
-                }
-            }
-            return {};
-        });
-    }
 }
 
 void Session::finish_background() {
@@ -1238,6 +1226,10 @@ Outcome Session::run_line(const std::string& line) {
         if (closing_) {
             return Outcome{.exit = Exit::stopped, .report = "stopped: lol is exiting"};
         }
+        // Spent by a background agent since the check above: its cancel found no run to stop.
+        if (over_budget_) {
+            return Outcome{.exit = Exit::budget, .report = "stopped: --max-cost reached"};
+        }
         agent_ = &agent;
     }
 
@@ -1344,7 +1336,9 @@ void Session::title_session(std::string_view line) {
     if (titled_) {
         return;
     }
-    const auto title = scrubber_->scrub(std::string{agent::first_line(line, 80)});
+    // Scrubbed before the cut: half a key is no longer one the scrubber knows.
+    const auto scrubbed_line = scrubber_->scrub(std::string{line});
+    const std::string title{agent::first_line(scrubbed_line, 80)};
     const std::scoped_lock lock(db_mutex_);
     if (auto ok = store::sessions::set_title(*db_, session_id_, title); !ok) {
         log::warn("session title: {}", ok.error().message);

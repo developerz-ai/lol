@@ -9,7 +9,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -51,8 +53,13 @@ void two_sessions(const LolWorld& world, const FixtureRepo& repo) {
     }
 }
 
-// The newest session's messages, as lol.db holds them.
-std::vector<lol::store::StoredMessage> stored_messages(const LolWorld& world) {
+struct Stored {
+    lol::store::Session session;
+    std::vector<lol::store::StoredMessage> messages;
+};
+
+// The newest session, as lol.db holds it.
+Stored newest(const LolWorld& world) {
     auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
     REQUIRE(db.has_value());
     const auto scopes = lol::store::sessions::scopes(*db);
@@ -63,7 +70,11 @@ std::vector<lol::store::StoredMessage> stored_messages(const LolWorld& world) {
     REQUIRE_FALSE(recent->empty());
     auto messages = lol::store::messages::list(*db, recent->front().id);
     REQUIRE(messages.has_value());
-    return std::move(*messages);
+    return Stored{.session = recent->front(), .messages = std::move(*messages)};
+}
+
+std::vector<lol::store::StoredMessage> stored_messages(const LolWorld& world) {
+    return newest(world).messages;
 }
 
 } // namespace
@@ -237,4 +248,52 @@ TEST_CASE("e2e: a line that joined an unanswered one is there after a resume", "
         whole = whole || (body.contains("RESUMED go") && body.contains("JOINED-LINE go"));
     }
     CHECK(whole);
+}
+
+TEST_CASE("e2e: lol -c goes on with the session's model when no provider lists its models",
+          "[e2e]") {
+    const auto model = two_turns();
+    const auto listing = std::make_shared<std::atomic<bool>>(true);
+    auto provider = FakeProvider::start([answer = model.responder(),
+                                         listing](const HttpRequest& request) {
+        if (request.method == "GET" && !*listing) {
+            return HttpResponse{
+                .status = 404, .content_type = "text/plain", .body = "no list", .event_gap = {}};
+        }
+        return answer(request);
+    });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto first =
+        world.run(repo->root(), {"-m", "env.anthropic/claude-e2e-1", "-p", "say hello"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+
+    *listing = false;
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "go on"});
+    REQUIRE(resumed.has_value());
+    INFO(show(*resumed));
+    CHECK(resumed->exit.code == 0);
+    CHECK(resumed->out.contains("answer after resume"));
+}
+
+TEST_CASE("e2e: a key cut by the title's length limit leaves no part of it in lol.db", "[e2e]") {
+    const auto model = two_turns();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
+    const auto ran = world.run(repo->root(), {"-p", std::string(69, 'a') + " " + key});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
+    const auto title = newest(world).session.title;
+    INFO(title);
+    CHECK(title.starts_with("aaaa"));
+    CHECK_FALSE(title.contains("e2e-"));
 }

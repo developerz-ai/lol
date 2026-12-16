@@ -69,8 +69,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                           return session_ptr->price(model_ref, usage);
                       });
 
-    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = {}, .tell = {}},
-                                 run.json ? &json : nullptr);
+    auto session =
+        Session::open(Launch{.run = run, .cwd = cwd, .pick = {}}, run.json ? &json : nullptr);
     if (!session) {
         return setup_failed(session.error());
     }

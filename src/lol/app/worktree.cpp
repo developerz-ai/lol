@@ -90,6 +90,22 @@ std::expected<std::string, Error> read_file(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
+// `text` as one word of a shell command.
+std::string shell_word(const std::string& text) {
+    const bool plain = std::ranges::all_of(text, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view{"/._-"}.contains(c);
+    });
+    if (plain && !text.empty()) {
+        return text;
+    }
+    std::string quoted = "'";
+    for (const char c : text) {
+        quoted += c == '\'' ? std::string{R"('\'')"} : std::string(1, c);
+    }
+    return quoted + "'";
+}
+
 // `git rev-parse --path-format=absolute <what>` in `dir`; nullopt when `dir` is not in a repo.
 std::expected<std::optional<fs::path>, Error>
 rev_parse_path(const RunCommand& run, const fs::path& dir, std::string_view what) {
@@ -311,7 +327,8 @@ std::expected<void, Error> check_worktree_name(std::string_view name) {
     return {};
 }
 
-std::optional<std::string> setup_command(std::string_view claude_md) {
+std::optional<SetupCommand> setup_command(std::string_view claude_md) {
+    bool bash = false;
     bool in_commands = false;
     bool in_fence = false;
     std::istringstream lines{std::string{claude_md}};
@@ -319,6 +336,7 @@ std::optional<std::string> setup_command(std::string_view claude_md) {
         const auto line = trim(raw);
         if (line.starts_with("```")) {
             in_fence = !in_fence;
+            bash = lower(trim(line.substr(3))).starts_with("bash");
             continue;
         }
         if (!in_fence && line.starts_with('#')) {
@@ -333,7 +351,8 @@ std::optional<std::string> setup_command(std::string_view claude_md) {
         const auto comment =
             hash == std::string_view::npos ? std::string_view{} : line.substr(hash + 2);
         if (!command.empty() && is_setup_line(command, comment)) {
-            return std::string{line}; // as written: sh reads its quotes and its comment itself
+            // As written: the shell reads its quotes and its comment itself.
+            return SetupCommand{.line = std::string{line}, .shell = bash ? "bash" : "sh"};
         }
     }
     return std::nullopt;
@@ -401,7 +420,7 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
                                    wt.path.string(),
                                    current.empty() ? std::string_view{"a detached HEAD"} : current,
                                    wt.branch),
-            .fix = std::format("git -C {} switch {}", wt.path.string(), wt.branch)});
+            .fix = std::format("git -C {} switch {}", shell_word(wt.path.string()), wt.branch)});
     }
     return {};
 }
@@ -483,11 +502,12 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
     if (!text) {
         return std::unexpected(text.error());
     }
-    wt.setup = setup_command(*text);
-    if (!wt.setup) {
+    const auto setup = setup_command(*text);
+    if (!setup) {
         return wt;
     }
-    const std::array<std::string, 3> argv{"sh", "-c", *wt.setup};
+    wt.setup = setup->line;
+    const std::array<std::string, 3> argv{setup->shell, "-c", setup->line};
     auto r = run(argv, wt.path);
     if (!r || r->exit != 0) {
         return std::unexpected(
@@ -496,190 +516,12 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
                       "worktree setup `{}` failed: {}",
                       *wt.setup,
                       r ? std::string{trim(tail(r->err.empty() ? r->out : r->err))} : r.error()),
-                  .fix = std::format("cd {} && {}", wt.path.string(), *wt.setup)});
+                  .fix = std::format("cd {} && {}", shell_word(wt.path.string()), *wt.setup)});
     }
     if (auto ok = append_lines(marker, {}, {*wt.setup}); !ok) {
         return std::unexpected(ok.error());
     }
     return wt;
-}
-
-namespace {
-
-// The commit a fully qualified ref names (a tag of the same short name never stands in for a
-// branch); nullopt when there is none.
-std::optional<std::string>
-commit_of(const RunCommand& run, const fs::path& repo_root, const std::string& ref) {
-    auto r = git(run, repo_root, {"rev-parse", "--verify", "--quiet", ref + "^{commit}"});
-    if (!r || r->exit != 0) {
-        return std::nullopt;
-    }
-    return std::string{trim(r->out)};
-}
-
-// The work at `tip`, the commit `branch_ref` points to, is in the commit `base`: the branch moved
-// since it was created (a fresh, untouched worktree is kept), and either every commit of it is an
-// ancestor of `base`, or merging it into `base` changes nothing (its changes landed as a squash
-// or a rebase).
-bool merged_into(const RunCommand& run,
-                 const fs::path& repo_root,
-                 const std::string& base,
-                 const std::string& branch_ref,
-                 const std::string& tip) {
-    auto reflog = git(run, repo_root, {"reflog", "show", "--format=%H", branch_ref});
-    const auto moves = reflog && reflog->exit == 0 ? std::ranges::count(reflog->out, '\n') : 0;
-    if (moves <= 1) {
-        return false;
-    }
-    auto ahead = git(run, repo_root, {"rev-list", "--count", base + ".." + tip});
-    if (!ahead || ahead->exit != 0) {
-        return false;
-    }
-    if (trim(ahead->out) == "0") {
-        return true;
-    }
-    // Exit 1 is a conflict: not merged. The first output line is the merged tree.
-    auto merged = git(run, repo_root, {"merge-tree", "--write-tree", base, tip});
-    auto base_tree = git(run, repo_root, {"rev-parse", base + "^{tree}"});
-    if (!merged || merged->exit != 0 || !base_tree || base_tree->exit != 0) {
-        return false;
-    }
-    const std::string_view out = merged->out;
-    return trim(out.substr(0, out.find('\n'))) == trim(base_tree->out);
-}
-
-// Ignored files a tool makes again: lol's own scratch, installed packages, bytecode.
-bool is_disposable(const fs::path& rel) {
-    return rel.generic_string().starts_with("tmp/lol/") ||
-           std::ranges::any_of(
-               rel, [](const fs::path& p) { return p == "node_modules" || p == "__pycache__"; });
-}
-
-// `rel` in `tree` holds the bytes `rel` in `root` holds, so removing `tree` loses nothing.
-bool same_in_root(const fs::path& tree, const fs::path& root, const fs::path& rel) {
-    std::error_code ec;
-    if (!fs::is_regular_file(fs::symlink_status(tree / rel, ec)) ||
-        !fs::is_regular_file(root / rel, ec)) {
-        return false;
-    }
-    const auto mine = read_file(tree / rel);
-    const auto theirs = read_file(root / rel);
-    return mine && theirs && *mine == *theirs;
-}
-
-// Nothing in the checkout `tree` is only there, as far as a look can tell: it is at `tip`, nothing
-// is changed or untracked, and every ignored file (git removes those without a word: an edited
-// .env) is disposable or is also in the main checkout. Anything unclear is a no.
-bool nothing_to_lose(const RunCommand& run,
-                     const fs::path& tree,
-                     const fs::path& repo_root,
-                     const std::string& tip) {
-    if (commit_of(run, tree, "HEAD") != tip) {
-        return false;
-    }
-    auto status = git(
-        run, tree, {"status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching"});
-    if (!status || status->exit != 0 || status->truncated) {
-        return false;
-    }
-    std::istringstream entries(status->out);
-    for (std::string entry; std::getline(entries, entry, '\0');) {
-        if (!entry.starts_with("!! ")) {
-            return false;
-        }
-        const fs::path rel = entry.substr(3);
-        if (!is_disposable(rel) && !same_in_root(tree, repo_root, rel)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// `text` as one word of a shell command.
-std::string shell_word(const std::string& text) {
-    const bool plain = std::ranges::all_of(text, [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
-               std::string_view{"/._-"}.contains(c);
-    });
-    if (plain && !text.empty()) {
-        return text;
-    }
-    std::string quoted = "'";
-    for (const char c : text) {
-        quoted += c == '\'' ? std::string{R"('\'')"} : std::string(1, c);
-    }
-    return quoted + "'";
-}
-
-} // namespace
-
-std::expected<std::vector<Removable>, Error> removable_worktrees(const fs::path& repo_root,
-                                                                 const RunCommand& run) {
-    // So a merge on the remote is seen. Offline: the last fetched state is compared against.
-    if (auto remotes = git_ok(run, repo_root, {"remote"}); remotes && !trim(*remotes).empty()) {
-        const auto fetched = git(run, repo_root, {"fetch", "--no-prune", "--quiet"});
-        if (!fetched || fetched->exit != 0) {
-            log::info("worktrees: git fetch: {}",
-                      fetched ? std::string{trim(tail(fetched->err))} : fetched.error().message);
-        }
-    }
-    auto list = git_ok(run, repo_root, {"worktree", "list", "--porcelain"});
-    if (!list) {
-        return std::unexpected(list.error());
-    }
-    // The branch work merges into, as a commit: origin's HEAD, else the first of these that exists.
-    std::vector<std::string> candidates{"refs/remotes/origin/main",
-                                        "refs/remotes/origin/master",
-                                        "refs/heads/main",
-                                        "refs/heads/master"};
-    if (auto head = git(run, repo_root, {"symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"});
-        head && head->exit == 0) {
-        candidates.insert(candidates.begin(), std::string{trim(head->out)});
-    }
-    std::optional<std::string> base;
-    for (const auto& candidate : candidates) {
-        base = commit_of(run, repo_root, candidate);
-        if (base) {
-            break;
-        }
-    }
-
-    const auto prefix = (repo_root / ".claude" / "worktrees").string() + "/";
-
-    struct Entry {
-        fs::path path;
-        std::string branch;
-    };
-
-    std::vector<Removable> out;
-    std::vector<Entry> entries;
-    std::istringstream lines(*list);
-    for (std::string line; std::getline(lines, line);) {
-        if (line.starts_with("worktree ")) {
-            entries.push_back(Entry{.path = line.substr(9), .branch = {}});
-        } else if (line.starts_with("branch refs/heads/") && !entries.empty()) {
-            entries.back().branch = line.substr(18);
-        }
-    }
-
-    for (const auto& e : entries) {
-        if (!e.path.string().starts_with(prefix) || e.branch.empty()) {
-            continue;
-        }
-        const auto ref = "refs/heads/" + e.branch;
-        const auto tip = commit_of(run, repo_root, ref);
-        // A gone upstream alone is no evidence: a branch deleted without a merge may be the only
-        // ref left holding its commits. Only the base branch containing the work counts.
-        if (!base || !tip || !merged_into(run, repo_root, *base, ref, *tip) ||
-            !nothing_to_lose(run, e.path, repo_root, *tip)) {
-            continue;
-        }
-        out.push_back(Removable{
-            .path = e.path,
-            .branch = e.branch,
-            .inspect = std::format("git -C {} status --ignored", shell_word(e.path.string()))});
-    }
-    return out;
 }
 
 } // namespace lol::app

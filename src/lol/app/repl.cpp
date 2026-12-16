@@ -52,16 +52,16 @@ public:
     void on_tool(std::string_view agent, const provider::ToolCall& call) override {
         const std::scoped_lock lock(mutex_);
         flush_text();
-        pending_[call.id] = ui::ToolLine{
+        pending_[{std::string{agent}, call.id}] = ui::ToolLine{
             .ok = true,
             .name = agent == "main" ? call.name : std::format("{} {}", agent, call.name),
             .summary = summary_of(call),
             .output = {}};
     }
 
-    void on_tool_result(std::string_view /*agent*/, const provider::ToolResult& result) override {
+    void on_tool_result(std::string_view agent, const provider::ToolResult& result) override {
         const std::scoped_lock lock(mutex_);
-        auto it = pending_.find(result.call_id);
+        auto it = pending_.find({std::string{agent}, result.call_id});
         if (it == pending_.end()) {
             return;
         }
@@ -126,7 +126,7 @@ private:
     ui::Style style_;
     std::size_t width_;
     ui::MarkdownStream markdown_;
-    std::map<std::string, ui::ToolLine, std::less<>> pending_;
+    std::map<std::pair<std::string, std::string>, ui::ToolLine> pending_; // by agent and call id
 };
 
 // The REPL's side of the app: lines become runs on a worker thread, so input stays live; a
@@ -247,8 +247,14 @@ public:
 
     [[nodiscard]] bool busy() const override { return busy_; }
 
-    // A picker owns the frame rows: the status ticker leaves them alone.
-    [[nodiscard]] bool picking() const { return picking_; }
+    // No run: no status line. A picker owns the frame rows while it is open, so they are cleared
+    // under the lock that opening one takes.
+    void clear_idle_frame() {
+        const std::scoped_lock lock(mutex_);
+        if (!picking_) {
+            screen_.set_frame({});
+        }
+    }
 
 private:
     // What the user typed or a provider answered can hold a key.
@@ -306,11 +312,16 @@ private:
         if (!keys) {
             return std::unexpected(std::move(keys.error()));
         }
-        picking_ = true;
+        set_picking(true);
         auto picked = ui::run_model_picker(screen_, **keys, choices, style_);
         screen_.set_frame({});
-        picking_ = false;
+        set_picking(false);
         return picked;
+    }
+
+    void set_picking(bool on) {
+        const std::scoped_lock lock(mutex_);
+        picking_ = on;
     }
 
     static std::string typed(const ui::Input& input) {
@@ -410,9 +421,9 @@ private:
     ScreenObserver& out_;
     ui::Screen& screen_;
     ui::Style style_;
-    std::atomic<bool> picking_{false};
     RunState last_ = RunState::idle;
     mutable std::mutex mutex_;
+    bool picking_ = false; // a picker is open (guarded by mutex_)
     std::condition_variable_any wake_;
     std::deque<std::string> lines_;
     std::vector<std::string> typed_; // queued while busy, as typed: for recall()
@@ -490,8 +501,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     const auto pick = [&screen, &style](std::span<const store::Session> sessions) {
         return pick_session(screen, style, sessions);
     };
-    const auto tell = [&out](std::string note) { out.say(std::move(note)); };
-    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = pick, .tell = tell}, &out);
+    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = pick}, &out);
     if (!session) {
         if (auto closed = screen.close(); !closed) {
             std::println(stderr, "lol: {}", closed.error().message);
@@ -555,8 +565,8 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                     run_view.tokens = static_cast<std::uint64_t>(totals.tokens);
                     run_view.cost.usd = totals.cost_usd;
                     screen.set_frame({ui::status_line(run_view, cols, style)});
-                } else if (!handler.picking()) {
-                    screen.set_frame({});
+                } else {
+                    handler.clear_idle_frame();
                 }
                 if (auto painted = screen.tick(std::chrono::steady_clock::now()); !painted) {
                     log::warn("screen: {}", painted.error().message);

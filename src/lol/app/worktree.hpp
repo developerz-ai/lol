@@ -34,10 +34,15 @@ inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/
 [[nodiscard]] std::expected<bool, Error> exclude_lol_state(const std::filesystem::path& root,
                                                            const RunCommand& run);
 
+struct SetupCommand {
+    std::string line;
+    std::string shell; // "bash" in a ```bash fence, else "sh"
+};
+
 // The setup command named in a CLAUDE.md "Commands" block: the first command line whose
 // command is a setup script (`bin/setup`, `./setup`, `script/setup`, `make setup`, …) or whose
 // trailing `# comment` says setup/install/bootstrap. nullopt when none.
-[[nodiscard]] std::optional<std::string> setup_command(std::string_view claude_md);
+[[nodiscard]] std::optional<SetupCommand> setup_command(std::string_view claude_md);
 
 // Creates (or reuses) the worktree for `name` in the repo at `repo_root`: `git worktree add
 // .claude/worktrees/<name> -b lol/<name>` (or onto the existing lol/<name> branch), keeps
@@ -50,22 +55,5 @@ inline constexpr std::array<std::string_view, 2> kLolState{"tmp/lol/", ".claude/
 [[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
                                                              std::string_view name,
                                                              const RunCommand& run);
-
-// A worktree whose work is merged.
-struct Removable {
-    std::filesystem::path path;
-    std::string branch;
-    // Shows what is only there now. Not a command that removes: the look is already old when the
-    // user reads it, and `git worktree remove` deletes an ignored file edited since.
-    std::string inspect;
-};
-
-// The `.claude/worktrees/*` that look safe to remove (07-storage.md § Auto maintenance): the branch
-// has commits and the base branch holds them (as ancestors, or as a squash: merging the branch
-// changes nothing), and nothing in the checkout is changed, untracked, or ignored and nowhere
-// else. A deleted upstream alone is not proof. Only looks: no worktree, branch or file is
-// touched, because a process still inside a checkout can save there at any moment.
-[[nodiscard]] std::expected<std::vector<Removable>, Error>
-removable_worktrees(const std::filesystem::path& repo_root, const RunCommand& run);
 
 } // namespace lol::app

@@ -21,6 +21,8 @@ key = "…"
 ```
 That is the whole format: `url` + `key` per provider. Optional profile = the part before the dot. Written 0600; keys scrubbed from every log, `lol.db`, display and `--json`.
 
+What that covers: a configured key in what models, tools and messages produce. A key the user put in a directory name, or typed as a model ref, is not treated as a secret on this machine: it is already in plain form on their disk or in their shell history, and lol needs the real path and the real ref to resume a session, so `lol.db`, the terminal title and the status line may show it. The system prompt names the directory, its files and the branch and goes to every provider in use, so it is scrubbed. Tool output goes to the model as it is: a command that prints a key, or a path that holds one, shows it to the model's provider.
+
 Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave = "$BRAVE_KEY"` ([15 § 3a](15-contracts.md)). Nothing else is configurable: no aliases, teams, model tables, guards, queue sizes or UI options.
 
 ## Everything else, automatic
