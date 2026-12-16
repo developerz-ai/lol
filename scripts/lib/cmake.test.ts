@@ -25,7 +25,7 @@ describe('configure', () => {
     cc: Bun.which('gcc-14') ?? 'gcc-14',
   };
   const harness = (fake: ReturnType<typeof fakeRunner>) =>
-    new Steps({ script: 'bin/t', root, run: fake.run, write: (t) => out.push(t) });
+    new Steps({ script: 'bin/t', root, run: fake.run, env: {}, write: (t) => out.push(t) });
 
   /** A cache whose compiler paths match the probe, so only the toolchain decides freshness. */
   const cache = (toolchain: string): string =>
@@ -58,6 +58,7 @@ describe('configure', () => {
     const toolchain = join(root, 'vcpkg.cmake');
     writeFileSync(toolchain, '');
     writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
+    writeFileSync(join(build, 'build.ninja'), '');
     // always=true: rerun even with build.ninja, as bin/check does for asan/tidy/tsan.
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler, true);
