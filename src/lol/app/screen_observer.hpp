@@ -9,12 +9,14 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::app {
 
 // Agent events into the scrollback (10-ui § Scrollback): main's text as rendered markdown, and
-// the tool calls that failed or changed something. Subagents live in the panel (RunBoard).
+// the tool calls that failed or changed something. Subagents live in the panel (RunBoard), except
+// for the commands of theirs that nothing takes back (final_commands).
 class ScreenObserver final : public agent::Observer {
 public:
     ScreenObserver(ui::Screen& screen, ui::Style style, std::size_t width)
@@ -23,6 +25,11 @@ public:
     void on_text(std::string_view agent, std::string_view delta) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
     void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
+    void on_agent(std::string_view name,
+                  std::string_view role,
+                  agent::AgentPhase state,
+                  std::string_view model,
+                  const std::vector<std::string>& files) override;
     void on_judge(const agent::Verdict& verdict) override;
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_park(std::chrono::system_clock::time_point until) override;
@@ -37,6 +44,11 @@ public:
     void say_all(const std::vector<std::string>& lines);
 
 private:
+    void show_call(std::string_view agent,
+                   const provider::ToolCall& call,
+                   const provider::ToolResult& result);
+    // What of `agent`'s calls has no result, as it was stopped: it may have done its work.
+    void show_stopped(std::string_view agent);
     void flush_text();
     void print(const std::vector<std::string>& lines);
 
@@ -45,7 +57,7 @@ private:
     ui::Style style_;
     std::size_t width_;
     ui::MarkdownStream markdown_;
-    std::map<std::string, provider::ToolCall, std::less<>> calls_; // main's, by id
+    std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent and id
 };
 
 } // namespace lol::app

@@ -309,6 +309,24 @@ std::string Scrubber::scrub(std::string_view text, char before) const {
     return out;
 }
 
+namespace {
+
+// `cut`, or the start of the UTF-8 character it would split (or that is still arriving at the end
+// of `text`). Bytes that cannot become a character hold nothing back, so it moves 3 bytes at most.
+std::size_t character_start(std::string_view text, std::size_t cut) {
+    for (std::size_t back = 1; back <= std::min<std::size_t>(cut, 3); ++back) {
+        const auto byte = static_cast<unsigned char>(text[cut - back]);
+        if ((byte & 0xC0U) == 0x80U) {
+            continue; // a continuation byte: its lead is further back
+        }
+        const std::size_t length = byte >= 0xF0U ? 4 : byte >= 0xE0U ? 3 : byte >= 0xC0U ? 2 : 1;
+        return length > back ? cut - back : cut;
+    }
+    return cut;
+}
+
+} // namespace
+
 std::string ScrubStream::push(std::string_view chunk) {
     pending_.append(chunk);
     return drain(false);
@@ -423,7 +441,7 @@ std::string ScrubStream::drain(bool final) {
         if (found.open) {
             cut = std::min(cut, found.open_from);
         }
-        cut = settle(cut);
+        cut = settle(character_start(pending_, cut));
         // Only an unfinished key shape holds without bound; a held literal is at most `hold`, and
         // a complete span crossing the cut is at most its own length.
         if (found.open && pending_.size() - cut > std::max(kMaxHold, hold)) {
@@ -437,7 +455,7 @@ std::string ScrubStream::drain(bool final) {
                 return out;
             }
             // Not (yet) a key: let it go, but never the last `hold` bytes.
-            cut = settle(pending_.size() - hold);
+            cut = settle(character_start(pending_, pending_.size() - hold));
         }
         emit(cut, out);
         return out;

@@ -8,6 +8,9 @@
 #include <array>
 #include <charconv>
 #include <format>
+#include <initializer_list>
+#include <iterator>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -97,6 +100,204 @@ std::optional<std::string_view> command_args(const ShellLine& line, std::string_
     return std::nullopt;
 }
 
+// --- commands nothing takes back ----------------------------------------------------------------
+
+using Words = std::vector<std::string>;
+
+// The words of one simple command, quotes resolved.
+Words words_of(std::string_view command) {
+    Words out;
+    std::string word;
+    bool open = false;
+    char quote = 0;
+    for (std::size_t i = 0; i < command.size(); ++i) {
+        const char c = command[i];
+        if (c == '\\' && quote != '\'' && i + 1 < command.size()) {
+            word += command[++i];
+            open = true;
+        } else if (quote != 0) {
+            if (c == quote) {
+                quote = 0;
+            } else {
+                word += c;
+            }
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            open = true;
+        } else if (std::string_view{" \t\r\n()"}.contains(c)) {
+            if (open) {
+                out.push_back(std::exchange(word, {}));
+            }
+            open = false;
+        } else {
+            word += c;
+            open = true;
+        }
+    }
+    if (open) {
+        out.push_back(std::move(word));
+    }
+    return out;
+}
+
+bool has_any(std::span<const std::string> words, std::initializer_list<std::string_view> any) {
+    return std::ranges::any_of(words, [&](const auto& w) { return std::ranges::contains(any, w); });
+}
+
+// `-f`, also inside `-xfd`.
+bool has_flag(std::span<const std::string> words, char flag) {
+    return std::ranges::any_of(words, [flag](const std::string& w) {
+        return w.size() > 1 && w[0] == '-' && w[1] != '-' && w.contains(flag);
+    });
+}
+
+bool git_is_final(std::span<const std::string> args) {
+    while (!args.empty() && args.front().starts_with('-')) { // `git -C dir -c k=v …`
+        const bool takes_value = args.front() == "-C" || args.front() == "-c";
+        args = args.subspan(std::min<std::size_t>(takes_value ? 2 : 1, args.size()));
+    }
+    if (args.empty()) {
+        return false;
+    }
+    const std::string_view verb = args.front();
+    args = args.subspan(1);
+    if (verb == "push" || verb == "clean" || verb == "rm" || verb == "restore") {
+        return !has_any(args, {"--dry-run"}) && !(verb != "restore" && has_flag(args, 'n'));
+    }
+    if (verb == "reset") {
+        return has_any(args, {"--hard", "--merge", "--keep"});
+    }
+    if (verb == "checkout" || verb == "switch") {
+        if (has_any(args, {"--", "--force", "--discard-changes"}) || has_flag(args, 'f')) {
+            return true;
+        }
+        // `git checkout HEAD~1 a.txt`, `git checkout a.txt`: paths, not a branch to go to.
+        return verb == "checkout" && !has_flag(args, 'b') && !has_flag(args, 'B') &&
+               (std::ranges::count_if(args, [](const auto& w) { return !w.starts_with('-'); }) >
+                    1 ||
+                std::ranges::any_of(args, [](const auto& w) { return w.contains('.'); }));
+    }
+    if (verb == "branch" || verb == "tag") {
+        return has_any(args, {"--delete"}) || has_flag(args, 'd') || has_flag(args, 'D');
+    }
+    if (verb == "worktree") {
+        return has_any(args, {"remove"});
+    }
+    if (verb == "stash") {
+        return has_any(args, {"drop", "clear"});
+    }
+    return false;
+}
+
+bool gh_is_final(std::span<const std::string> args) {
+    if (args.size() < 2) {
+        return false;
+    }
+    if (args[0] == "api") { // a body makes it a POST
+        return has_any(args,
+                       {"POST",
+                        "PUT",
+                        "PATCH",
+                        "DELETE",
+                        "-XPOST",
+                        "-XPUT",
+                        "-XPATCH",
+                        "-XDELETE",
+                        "-f",
+                        "-F",
+                        "--field",
+                        "--raw-field",
+                        "--input"});
+    }
+    static constexpr std::array<std::string_view, 8> kReads{
+        "view", "list", "status", "checks", "diff", "checkout", "watch", "download"};
+    static constexpr std::array<std::string_view, 8> kTopics{
+        "pr", "issue", "release", "repo", "workflow", "run", "gist", "secret"};
+    return std::ranges::contains(kTopics, args[0]) && args[1] != "clone" &&
+           !args[1].starts_with('-') && !std::ranges::contains(kReads, args[1]);
+}
+
+std::vector<std::string> final_commands(std::string_view line, int depth);
+
+// Does the command delete, restore over, or publish something?
+bool is_final(std::span<const std::string> words, int depth) {
+    // What runs another command: the words after it are that command.
+    static constexpr std::array<std::string_view, 17> kRunners{"sudo",
+                                                               "env",
+                                                               "command",
+                                                               "exec",
+                                                               "nohup",
+                                                               "nice",
+                                                               "time",
+                                                               "xargs",
+                                                               "heavy",
+                                                               "then",
+                                                               "do",
+                                                               "else",
+                                                               "if",
+                                                               "while",
+                                                               "!",
+                                                               "{",
+                                                               "timeout"};
+    bool runner = false;
+    while (!words.empty()) {
+        const std::string_view word = words.front();
+        if (std::ranges::contains(kRunners, word)) {
+            runner = true;
+        } else if (!(word.contains('=') && !word.starts_with('-')) &&
+                   // `xargs -n 1 rm`, `timeout 5 rm`
+                   !(runner && (word.starts_with('-') ||
+                                word.find_first_not_of("0123456789.smh") == word.npos))) {
+            break;
+        }
+        words = words.subspan(1);
+    }
+    if (words.empty()) {
+        return false;
+    }
+    const auto name = std::string_view{words.front()}.substr(words.front().rfind('/') + 1);
+    const auto args = words.subspan(1);
+    if (name == "rm" || name == "rmdir" || name == "unlink" || name == "shred") {
+        return true;
+    }
+    if (name == "git") {
+        return git_is_final(args);
+    }
+    if (name == "gh") {
+        return gh_is_final(args);
+    }
+    if (name == "find") {
+        const auto exec = std::ranges::find_if(
+            args, [](const auto& w) { return w == "-exec" || w == "-execdir" || w == "-ok"; });
+        return has_any(args, {"-delete"}) ||
+               (exec != args.end() && is_final({std::next(exec), args.end()}, depth));
+    }
+    if (name == "bash" || name == "sh" || name == "zsh") {
+        return depth < 3 && has_flag(args, 'c') && std::ranges::any_of(args, [&](const auto& w) {
+                   return w.contains(' ') && !final_commands(w, depth + 1).empty();
+               });
+    }
+    static constexpr std::array<std::string_view, 8> kPublishers{
+        "npm", "pnpm", "yarn", "bun", "cargo", "docker", "podman", "gem"};
+    return (std::ranges::contains(kPublishers, name) && !args.empty() &&
+            (has_any(args.first(1), {"publish", "push", "unpublish", "yank"}) ||
+             (name == "yarn" && has_any(args, {"publish"})))) ||
+           (name == "twine" && has_any(args, {"upload"}));
+}
+
+// The commands of `line` that delete, restore over, or publish something, as written.
+std::vector<std::string> final_commands(std::string_view line, int depth) {
+    std::vector<std::string> out;
+    for (const auto command : shell_line(line).commands) {
+        if (is_final(words_of(command), depth)) {
+            auto text = std::string{command.substr(0, command.find_last_not_of(" \t\n)") + 1)};
+            std::ranges::replace(text, '\n', ' ');
+            out.push_back(std::move(text));
+        }
+    }
+    return out;
+}
+
 bool edits(const provider::ToolCall& call) {
     return call.name == "edit" || call.name == "write";
 }
@@ -111,6 +312,11 @@ std::string call_summary(const provider::ToolCall& call) {
         }
     }
     return {};
+}
+
+std::vector<std::string> final_commands(const provider::ToolCall& call) {
+    return call.name == "bash" ? final_commands(arg(call, "command"), 0)
+                               : std::vector<std::string>{};
 }
 
 std::optional<PrEvent> pr_event(const provider::ToolCall& call,
@@ -205,11 +411,25 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
                       .name = call.name,
                       .summary = call_summary(call),
                       .output = result.content};
-    if (const auto pr = pr_event(call, result)) {
+    const auto pr = pr_event(call, result);
+    std::string ran; // what cannot be taken back, however long the command around it is
+    for (const auto& command : final_commands(call)) {
+        if (!pr || !(command.contains("gh pr ") || command.contains("git push"))) {
+            ran += (ran.empty() ? "" : "; ") + command;
+        }
+    }
+    if (pr) {
         line.name = "PR";
         line.summary = (pr->number > 0 ? std::format("#{} ", pr->number) : "") +
-                       (pr->merged ? "merged" : "opened");
-    } else if (const auto edit = edit_fact(call, result)) {
+                       (pr->merged ? "merged" : "opened") + (ran.empty() ? "" : " · " + ran);
+        return line;
+    }
+    if (!ran.empty() && !result.is_error) {
+        line.summary = std::move(ran);
+    } else if (!line.summary.contains(ran)) { // another part of it may be what failed
+        line.summary += " · " + ran;
+    }
+    if (const auto edit = edit_fact(call, result)) {
         line.note = std::format("+{}", edit->added);
         if (edit->removed > 0) {
             line.note += std::format(" −{}", edit->removed);
@@ -225,7 +445,8 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
 }
 
 bool worth_showing(const provider::ToolCall& call, const provider::ToolResult& result) {
-    return result.is_error || edits(call) || call.name == "pr_write" || pr_event(call, result);
+    return result.is_error || edits(call) || call.name == "pr_write" || pr_event(call, result) ||
+           !final_commands(call).empty();
 }
 
 } // namespace lol::app

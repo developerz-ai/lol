@@ -46,16 +46,17 @@ boost::asio::awaitable<ToolResult> run_undo(const Args& args, Ctx& ctx) {
     if (!restored) {
         co_return fail(std::format("undo failed: {}", restored.error()));
     }
-    if (restored->files.empty()) {
+    if (restored->no_step()) {
         co_return ok("restored 0 files: you have no edit to undo");
     }
-    std::string out = std::format("restored {} files:", restored->files.size());
-    for (const auto& p : restored->files) {
-        out += std::format("\n- {}", p.string());
-        ctx.agent.files.forget(p); // changed under the agent: it must read again before editing
+    for (const auto* changed : {&restored->files, &restored->removed}) {
+        for (const auto& p : *changed) {
+            ctx.agent.files.forget(p); // changed under the agent: it must read again before editing
+        }
     }
-    if (restored->ran_commands) {
-        out += std::format("\n{}", kCommandsStay);
+    std::string out;
+    for (const auto& line : undo_lines(*restored)) {
+        out += (out.empty() ? "" : "\n") + line;
     }
     co_return ok(std::move(out));
 }
@@ -78,6 +79,24 @@ std::expected<Content, std::string> content_of(const fs::path& path) {
 
 } // namespace
 
+std::vector<std::string> undo_lines(const Restored& restored) {
+    std::vector<std::string> out;
+    const auto add =
+        [&out](const std::vector<fs::path>& files, std::string_view did, std::string_view why) {
+            for (const auto& file : files) {
+                out.push_back(std::format("{} {}{}", did, file.string(), why));
+            }
+        };
+    add(restored.files, "restored", "");
+    add(restored.removed, "removed", " (lol had created it)");
+    add(restored.gone, "nothing to undo, already gone:", " (lol had created it)");
+    add(restored.unchanged, "nothing to undo, already as before lol's edit:", "");
+    if (restored.ran_commands) {
+        out.emplace_back(kCommandsStay);
+    }
+    return out;
+}
+
 FileSnapshots::FileSnapshots(fs::path dir, PathLocks& locks) : dir_(std::move(dir)), locks_(locks) {
     std::error_code ec;
     for (const auto& file : fs::directory_iterator(dir_, ec)) {
@@ -98,6 +117,9 @@ FileSnapshots::FileSnapshots(fs::path dir, PathLocks& locks) : dir_(std::move(di
 void FileSnapshots::read_earlier() {
     for (const auto id : std::exchange(earlier_, {})) {
         if (auto e = read_record(id)) {
+            if (e->commands) {
+                commands_at_ = std::max(commands_at_, id + 1);
+            }
             entries_.emplace(id, std::move(*e));
         } else {
             unreadable_.push_back(id);
@@ -278,19 +300,32 @@ void FileSnapshots::not_written(std::uint64_t record) {
 
 void FileSnapshots::ran_command(std::string_view agent, std::uint64_t step) {
     const std::scoped_lock lock(mutex_);
-    auto& now = current(agent, step);
-    if (std::exchange(now.commands, true)) {
-        return;
-    }
-    for (const auto& [path, id] : now.records) {
-        auto& e = entries_.at(id);
+    current(agent, step).commands = true;
+    commands_at_ = next_;
+    // The newest record tells a later process about it, for itself and all before it.
+    if (!entries_.empty() && !entries_.rbegin()->second.commands) {
+        auto& e = entries_.rbegin()->second;
         e.commands = true;
         // Only a hint: when it cannot be saved, a later process does not print it.
         [[maybe_unused]] const auto saved = save(e);
     }
 }
 
+bool FileSnapshots::as_before(const Entry& e) const {
+    const auto now = content_of(e.path);
+    if (!e.existed) {
+        return now && !*now;
+    }
+    std::error_code ec;
+    const auto before = content_of(bytes_of(e));
+    return now && before && *now && *now == *before &&
+           fs::status(e.path, ec).permissions() == static_cast<fs::perms>(e.mode);
+}
+
 std::expected<void, std::string> FileSnapshots::put_back(const Entry& e) const {
+    if (as_before(e)) {
+        return {};
+    }
     std::error_code ec;
     if (!e.existed) {
         // What lol made, not a link that now has its name.
@@ -430,6 +465,21 @@ std::string FileSnapshots::changed_since(const std::vector<Entry>& entries) cons
     return out;
 }
 
+Restored FileSnapshots::outcome(const std::vector<Entry>& entries) const {
+    Restored out;
+    std::map<fs::path, const Entry*> oldest; // what each file goes back to
+    for (const auto& e : entries) {
+        oldest.insert_or_assign(e.path, &e);
+        out.ran_commands = out.ran_commands || e.commands || commands_at_ > e.id;
+    }
+    for (const auto& [path, e] : oldest) {
+        auto& files = e->existed ? (as_before(*e) ? out.unchanged : out.files)
+                                 : (as_before(*e) ? out.gone : out.removed);
+        files.push_back(path);
+    }
+    return out;
+}
+
 std::expected<Restored, std::string> FileSnapshots::restore(int steps, std::string_view agent) {
     const auto paths_of = [](const std::vector<Entry>& entries) {
         std::set<fs::path> paths;
@@ -464,15 +514,15 @@ std::expected<Restored, std::string> FileSnapshots::restore(int steps, std::stri
         if (const auto changed = changed_since(entries); !changed.empty()) {
             return std::unexpected(std::format(
                 "nothing was undone: these files are not as lol left them, and undoing would lose "
-                "that change:{}",
-                changed));
+                "that change:{}{}",
+                changed,
+                outcome(entries).ran_commands ? std::format("\n{}", kCommandsStay) : ""));
         }
-        Restored out{.files = std::move(paths)};
+        auto out = outcome(entries);
         if (auto ok = put_back_all(entries); !ok) {
             return std::unexpected(std::move(ok.error()));
         }
         for (const auto& e : entries) {
-            out.ran_commands = out.ran_commands || e.commands;
             forget(e.id);
         }
         return out;

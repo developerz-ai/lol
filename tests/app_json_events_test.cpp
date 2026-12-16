@@ -1,4 +1,6 @@
 #include "lol/app/json_events.hpp"
+#include "lol/app/observers.hpp"
+#include "lol/config/scrub.hpp"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/value.hpp>
@@ -178,4 +180,53 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     e = s.last();
     CHECK(e.at("t").as_string() == "done");
     CHECK(e.at("exit").as_int64() == 0);
+}
+
+TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {
+    Sink s;
+    const std::string bad =
+        "a\xe2\x86|\x92|\xff\xc0\xaf|\xed\xa0\x80|\xf4\x90\x80\x80|→é🙂|\xf0\x9f";
+    const auto clean = [&] {
+        boost::system::error_code ec;
+        const auto line = boost::json::parse(s.lines.back(), ec); // refuses what is not UTF-8
+        INFO(s.lines.back());
+        CHECK_FALSE(ec);
+        CHECK(s.lines.back().contains("→é🙂"));
+        CHECK(s.lines.back().contains("\xEF\xBF\xBD"));
+    };
+    s.events.text("main", bad);
+    clean();
+    CHECK(s.last().at("delta").as_string() ==
+          "a\uFFFD\uFFFD|\uFFFD|\uFFFD\uFFFD\uFFFD|\uFFFD\uFFFD\uFFFD|"
+          "\uFFFD\uFFFD\uFFFD\uFFFD|→é🙂|\uFFFD\uFFFD");
+    s.events.tool("main", "t", "bash", boost::json::object{{bad, bad}});
+    clean();
+    s.events.tool_result("main", "t", true, bad);
+    clean();
+    s.events.notice(bad);
+    clean();
+    s.events.judge(false, {bad});
+    clean();
+    s.events.done(0, bad);
+    clean();
+}
+
+TEST_CASE("app: a character the provider splits over two deltas reaches --json whole", "[app]") {
+    const std::string text = "calc.py → 2 functions — done 🙂";
+    const lol::config::Scrubber scrubber{std::vector<std::string>{"Zq9wErTy7uIoPa5s"}};
+    for (std::size_t cut = 0; cut <= text.size(); ++cut) {
+        Sink s;
+        lol::app::JsonObserver json{s.events, {}};
+        lol::app::Fanout fanout;
+        fanout.scrub_with(scrubber);
+        fanout.add(json);
+        fanout.on_text("main", std::string_view{text}.substr(0, cut));
+        fanout.on_text("main", std::string_view{text}.substr(cut));
+        fanout.finish_text("main");
+        std::string got;
+        for (const auto& line : s.lines) {
+            got += boost::json::parse(line).at("delta").as_string();
+        }
+        CHECK(got == text);
+    }
 }

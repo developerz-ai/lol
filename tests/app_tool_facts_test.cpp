@@ -5,6 +5,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace lol;
 using namespace lol::app;
@@ -104,4 +105,101 @@ TEST_CASE("app facts: tool lines", "[app]") {
         CHECK(check_fact(call("bash", R"({"command":")" + std::string{own} + "\"}"),
                          result("exit=0 (3 ms)")));
     }
+}
+
+namespace {
+
+provider::ToolCall shell(std::string_view command) {
+    auto c = call("bash", "{}");
+    c.args["command"] = command;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("app facts: a command that takes nothing away stays behind Ctrl-O", "[app]") {
+    for (const auto* const quiet : {"ls -la",
+                                    "grep -rn 'rm -rf' .",
+                                    "echo 'git push'; git status",
+                                    "git diff && git log --oneline",
+                                    "git commit -m 'rm the old one'",
+                                    "git checkout main",
+                                    "git checkout -b fix/v1.2",
+                                    "git switch -c next",
+                                    "git clean -nd",
+                                    "git push --dry-run",
+                                    "git reset HEAD~1",
+                                    "git branch --list",
+                                    "gh pr view 7",
+                                    "gh pr checks 7 --watch",
+                                    "gh api repos/o/r/pulls",
+                                    "gh repo clone o/r",
+                                    "find . -name '*.o'",
+                                    "npm run build",
+                                    "bash -c 'make test'",
+                                    "FOO=rm make",
+                                    "",
+                                    "'"}) {
+        INFO(quiet);
+        CHECK(final_commands(shell(quiet)).empty());
+        CHECK_FALSE(worth_showing(shell(quiet), result("exit=0 (3 ms)")));
+    }
+    CHECK(final_commands(call("read", R"({"command":"rm x"})")).empty());
+}
+
+TEST_CASE("app facts: commands that delete, restore or publish are worth a line", "[app]") {
+    for (const auto* const loud : {"rm -rf build",
+                                   "/bin/rm x",
+                                   "sudo rm x",
+                                   "A=1 rm x",
+                                   "git restore calc.py",
+                                   "git -C app checkout -- a.py",
+                                   "git checkout .",
+                                   "git checkout HEAD~1 src",
+                                   "git checkout -f main",
+                                   "git switch --discard-changes main",
+                                   "git reset --hard origin/main",
+                                   "git clean -xfd",
+                                   "git rm a",
+                                   "git branch -D old",
+                                   "git worktree remove w",
+                                   "git push",
+                                   "gh pr create --fill",
+                                   "gh issue close 3",
+                                   "gh release create v1",
+                                   "gh api -X DELETE repos/o/r",
+                                   "find . -name '*.o' -delete",
+                                   "find . -exec rm {} +",
+                                   "timeout 5 rm x",
+                                   "bash -lc 'cd a && rm -rf b'",
+                                   "npm publish",
+                                   "cargo publish",
+                                   "docker push o/r"}) {
+        INFO(loud);
+        CHECK(final_commands(shell(loud)) == std::vector<std::string>{loud});
+        CHECK(worth_showing(shell(loud), result("exit=0 (3 ms)")));
+        CHECK(worth_showing(shell(loud), result("task t1 started (pgid 9)")));
+    }
+    CHECK(final_commands(shell("ls | xargs -n 1 rm -f")) ==
+          std::vector<std::string>{"xargs -n 1 rm -f"});
+    CHECK(final_commands(shell("for f in a b; do rm $f; done")) ==
+          std::vector<std::string>{"do rm $f"});
+}
+
+TEST_CASE("app facts: the line names what was taken away, wherever it stands in the command",
+          "[app]") {
+    // As the live check ran it, under a status that hides it.
+    const auto clean = shell("cd /r && git status --short && echo '=== STATUS of the whole "
+                             "repository before anything is changed, with a long text ==='\n"
+                             "git restore calc.py\nrm -rf __pycache__ slept.txt\ngit status");
+    CHECK(tool_line_of(clean, result("exit=0 (23 ms)")).summary ==
+          "git restore calc.py; rm -rf __pycache__ slept.txt");
+    const auto failed = tool_line_of(clean, result("exit=1 (23 ms)", true));
+    CHECK(failed.summary.starts_with("cd /r && git status")); // any part of it may have failed
+    CHECK(failed.summary.ends_with(" · git restore calc.py; rm -rf __pycache__ slept.txt"));
+    CHECK(failed.note == "(exit 1)");
+    CHECK(tool_line_of(shell("rm x"), result("exit=1 (2 ms)", true)).summary == "rm x");
+    CHECK(tool_line_of(shell("git push && rm -rf w && gh pr create --fill"),
+                       result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
+              .summary == "#7 opened · rm -rf w");
 }
