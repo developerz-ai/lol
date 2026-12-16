@@ -9,6 +9,7 @@
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -395,4 +396,85 @@ TEST_CASE("e2e: forge tools are offered with a GitHub remote and gh logged in", 
         INFO(tool);
         CHECK(first_request_lists(*r.provider, tool));
     }
+}
+
+TEST_CASE("e2e: --json usage has the cost when the provider lists a price, for an exact -m too",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    const auto provider =
+        FakeProvider::start([answer = model.responder()](const HttpRequest& request) {
+            if (request.method == "GET") {
+                return HttpResponse{
+                    .status = 200,
+                    .content_type = "application/json",
+                    .body = R"({"data":[{"type":"model","id":"claude-e2e-1","pricing":)"
+                            R"({"prompt":"0.00001","completion":"0.00005"}}],"has_more":false})",
+                    .event_gap = {}};
+            }
+            return answer(request);
+        });
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto ran = world.run(repo->root(),
+                               {"--json", "-m", "env.anthropic/claude-e2e-1", "-p", "look around"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
+    int priced = 0;
+    std::istringstream lines(ran->out);
+    for (std::string line; std::getline(lines, line);) {
+        const auto event = boost::json::parse(line).as_object();
+        if (event.at("t").as_string() != "usage") {
+            continue;
+        }
+        INFO(line);
+        CHECK(event.at("model").as_string() == "env.anthropic/claude-e2e-1");
+        REQUIRE(event.at("cost_usd").is_double());
+        // 120 in at $10 and 42 out at $50 a million (support/anthropic_sse.cpp).
+        CHECK(std::abs(event.at("cost_usd").as_double() - 0.0033) < 1e-9);
+        ++priced;
+    }
+    CHECK(priced == 1);
+}
+
+TEST_CASE("e2e: --max-cost counts cached tokens whose price the provider does not list", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "bash", R"({"command":"echo one"})"}},
+        {Say{"Ran past the cap.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    const auto provider =
+        FakeProvider::start([answer = model.responder()](const HttpRequest& request) {
+            if (request.method == "GET") { // $100 a million in, no cache price
+                return HttpResponse{
+                    .status = 200,
+                    .content_type = "application/json",
+                    .body = R"({"data":[{"type":"model","id":"claude-e2e-1","pricing":)"
+                            R"({"prompt":"0.0001","completion":"0.0005"}}],"has_more":false})",
+                    .event_gap = {}};
+            }
+            auto reply = answer(request);
+            const std::string_view in = R"("input_tokens":120,)";
+            if (const auto at = reply.body.find(in); at != std::string::npos) {
+                reply.body.insert(at + in.size(), R"("cache_read_input_tokens":20000,)"); // ≤ $2
+            }
+            return reply;
+        });
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto ran =
+        world.run(repo->root(), {"--json", "--max-cost", "0.5", "-p", "run one command"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 3);
+    CHECK_FALSE(ran->out.contains("Ran past the cap"));
 }

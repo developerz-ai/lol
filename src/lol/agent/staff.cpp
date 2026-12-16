@@ -278,7 +278,8 @@ LocalTool StaffBoard::tool() {
     LocalTool t;
     t.def.name = "set_models";
     t.def.description =
-        "Change which model does which role, from the user's words. \"using/with X\" sets "
+        "Change which model does which role. Call it only when the user's message names a model "
+        "or a provider, never on your own idea. \"using/with X\" sets "
         "worker only; \"just/only X\" sets only; \"X orchestrates\"/\"main X\" sets main with "
         "scope "
         "session. Scope command (default) ends with this command; session until exit; persist "

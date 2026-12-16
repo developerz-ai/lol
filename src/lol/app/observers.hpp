@@ -62,7 +62,9 @@ class Ledger final : public provider::RouterListener {
 public:
     struct Totals {
         std::int64_t tokens = 0;
-        std::optional<double> cost_usd; // null until something priced was spent
+        // Null until something was spent, and once the cost of any reply is unknown: a sum that
+        // leaves one out would pass for the whole.
+        std::optional<double> cost_usd;
     };
 
     using OverBudget = std::function<void(double spent)>;
@@ -90,6 +92,8 @@ private:
     Parked parked_;
     mutable std::mutex mutex_;
     Totals totals_;
+    bool unpriced_ = false;  // some reply had no known cost
+    double ceiling_usd_ = 0; // what the cap compares with
     std::atomic<bool> tripped_{false};
 };
 

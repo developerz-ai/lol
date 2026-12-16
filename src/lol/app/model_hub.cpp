@@ -166,6 +166,10 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         e.message = std::format("model {} is not provider/model", request.model);
         co_return std::unexpected(std::move(e));
     }
+    if (!deps_.priced_only) {
+        // The reply's cost comes from the list; without it, the cost stays blank.
+        co_await list_once(*ref);
+    }
     if (deps_.priced_only) {
         auto info = deps_.catalog.find(ref->provider, ref->model);
         if (!info) {
@@ -229,15 +233,20 @@ asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
                                               models(ref.provider),
                                               asio::cancel_after(kListWait, asio::use_awaitable));
         if (!listed) {
-            log::warn("limits of {}: {}", ref.str(), listed.error().message);
+            log::warn("prices and limits of {}: {}", ref.str(), listed.error().message);
         }
     } catch (const boost::system::system_error& e) {
         stopped = std::current_exception();
-        log::warn("limits of {}: {}", ref.str(), e.what());
+        log::warn("prices and limits of {}: {}", ref.str(), e.what());
     }
     if (stopped && (co_await asio::this_coro::cancellation_state).cancelled() !=
                        asio::cancellation_type::none) {
-        std::rethrow_exception(stopped); // Esc, not the time limit
+        // Esc, not the time limit: the next turn may ask again.
+        {
+            const std::scoped_lock lock(mutex_);
+            listed_.erase(ref.provider);
+        }
+        std::rethrow_exception(stopped);
     }
 }
 

@@ -15,6 +15,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::app {
@@ -71,6 +72,7 @@ public:
     [[nodiscard]] agent::ModelLimits known_limits(std::string_view model) const;
 
 private:
+    // Loads the list that has the model's price and limits. Once per provider, whatever the answer.
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
     // A context-overflow error states the real window: remembered for the model.
     boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
