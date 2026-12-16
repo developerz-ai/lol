@@ -32,7 +32,8 @@ The full gate's stages, in order (<stages> is a comma list):
   public-tree  bin/check-public-tree --self-test, then the scan
   format       clang-format 19 (CI's major, refused otherwise) --dry-run --Werror on every C++ file
   scripts      the bin/ tooling: bun install --frozen-lockfile, tsc --noEmit, biome, bun test
-               scripts, shellcheck bin/
+               scripts, shellcheck bin/, plus the site gates CI runs (bun test site and an
+               offline bun site/build.ts)
   asan         configure + build with ASan+UBSan (LSan on), -Werror, no PCH; run every test
   tidy         clang-tidy 19 (CI's major, refused otherwise) via bin/tidy over the asan compile
                database, scoped below
@@ -93,6 +94,10 @@ async function scriptsStage(c: Ctx): Promise<void> {
     cwd: c.root,
   });
   await c.steps.step('scripts tests', ['bun', 'test', 'scripts'], { cwd: c.root });
+  // pages.yml runs these two directly; --offline keeps the build hermetic (site/dist is
+  // gitignored), so bin/check covers the same gates without a network call or a new stage.
+  await c.steps.step('site tests', ['bun', 'test', 'site'], { cwd: c.root });
+  await c.steps.step('site build', ['bun', 'site/build.ts', '--offline'], { cwd: c.root });
   if (Bun.which('shellcheck') === null) {
     if (c.env['GITHUB_ACTIONS'] !== undefined) throw refuse(`${SCRIPT}: shellcheck missing in CI`);
     c.steps.note('shellcheck: not installed here (CI runs it)');
@@ -219,7 +224,7 @@ async function scoped(c: Ctx, paths: readonly string[]): Promise<number> {
       cwd: c.root,
     });
   }
-  if (rel.some(isTooling)) await scriptsStage(c);
+  if (rel.some((p) => isTooling(p) || p.startsWith('site/'))) await scriptsStage(c);
   let linted = 0;
   // Prompts and skills are compiled in (generated/lol/embedded.hpp): any test may read them.
   const embedded = rel.some((p) => /^(prompts|skills)\//.test(p));

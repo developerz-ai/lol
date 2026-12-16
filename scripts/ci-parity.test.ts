@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { STAGES } from './check';
+import { HELP, STAGES } from './check';
 import { CI_SCRIPT_JOBS, planFor, WORKFLOW } from './ci';
 import { LLVM_MAJOR } from './lib/llvm';
 import { jobIds, parseLegs } from './lib/workflow';
@@ -12,6 +12,9 @@ import { jobIds, parseLegs } from './lib/workflow';
 const root = join(import.meta.dir, '..');
 const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
 const legs = parseLegs(workflow);
+const PAGES_WORKFLOW = '.github/workflows/pages.yml';
+const pages = readFileSync(join(root, PAGES_WORKFLOW), 'utf8');
+const check = readFileSync(join(root, 'scripts/check.ts'), 'utf8');
 
 /** Jobs that grade nothing, and why each may exist without a bin/ci leg. */
 const NOT_LEGS: Record<string, string> = {
@@ -86,6 +89,20 @@ describe('the legs', () => {
     expect(tidy.map((l) => Number(l.shard.split('/')[0])).sort((a, b) => a - b)).toEqual(
       Array.from({ length: tidy.length }, (_, i) => i + 1),
     );
+  });
+});
+
+describe('the pages workflow gates are run by bin/check', () => {
+  test('bun test site is run by the gate', () => {
+    expect(pages).toMatch(/^\s+- run: bun test site$/m);
+    expect(check).toContain("['bun', 'test', 'site']");
+  });
+
+  test('the site build is run by the gate, offline and still a single stage', () => {
+    expect(pages).toMatch(/^\s+- run: bun site\/build\.ts$/m);
+    expect(check).toContain("['bun', 'site/build.ts', '--offline']");
+    // No new stage: every stage must still map to a ci.yml leg (asserted above).
+    expect(HELP).not.toMatch(/^ {2}site\s/m);
   });
 });
 
