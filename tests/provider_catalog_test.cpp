@@ -5,6 +5,7 @@
 
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 using namespace lol::provider;
@@ -209,6 +210,93 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
     REQUIRE(run(catalog.models(second)).has_value());
     REQUIRE(t.requests.size() == 4);
     CHECK(t.requests[3].url == Catalog::kModelsDevUrl);
+}
+
+TEST_CASE("catalog: another base URL, dialect or API key never gets the cached list",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    auto endpoint = ep("p", "https://one.example.test/v1");
+    endpoint.key = "sk-old-account";
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(endpoint)).has_value());
+
+    const auto changed = GENERATE(0, 1, 2);
+    if (changed == 0) {
+        endpoint.base_url = "https://two.example.test/v1";
+    } else if (changed == 1) {
+        endpoint.key = "sk-new-account";
+    } else {
+        endpoint.dialect = Dialect::anthropic;
+    }
+    t.push(ok(R"({"data":[{"id":"other-model"}]})"));
+    const auto other = run(catalog.models(endpoint));
+    REQUIRE(other.has_value());
+    REQUIRE(other->models.size() == 1);
+    CHECK(other->models[0].id == "other-model");
+    CHECK(t.requests.size() == 3);
+    for (const auto& [key, value] : kv.values) {
+        CHECK_FALSE((key + value).contains("-account")); // only a digest of the API key is kept
+    }
+}
+
+TEST_CASE("catalog: a model the cached list lacks is looked up at once, with its price",
+          "[provider][catalog]") {
+    constexpr std::string_view kNewList =
+        R"json({"data":[{"id":"gpt-test"},{"id":"gpt-new"}]})json";
+    constexpr std::string_view kNewDev = R"json({"openai":{"models":{
+        "gpt-test":{"id":"gpt-test","cost":{"input":1.25,"output":10}},
+        "gpt-new":{"id":"gpt-new","limit":{"context":500000,"output":1000},
+                   "cost":{"input":2,"output":20}}}}})json";
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    {
+        Catalog catalog(t, kv, clock);
+        t.push(ok(kOpenAiList));
+        t.push(ok(kModelsDev));
+        REQUIRE(run(catalog.models(openai)).has_value());
+    }
+    clock.advance(std::chrono::hours{1}); // the caches are fresh, and older than gpt-new
+    Catalog catalog(t, kv, clock);
+
+    SECTION("find, models, find: how the app prices a model for --max-cost") {
+        CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
+        t.push(ok(kNewList));
+        t.push(ok(kNewDev));
+        REQUIRE(run(catalog.models(openai)).has_value());
+        const auto found = must(catalog.find("openai", "gpt-new"));
+        CHECK(found.pricing == Pricing{.in = 2, .out = 20});
+        CHECK(found.context == 500000);
+        CHECK(t.requests.size() == 4);
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK(t.requests.size() == 4); // cached again
+    }
+    SECTION("a miss the cache can answer costs no request") {
+        CHECK_FALSE(catalog.find("openai", "gpt-test").has_value()); // nothing loaded yet
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK(must(catalog.find("openai", "gpt-test")).pricing.has_value());
+        CHECK(t.requests.size() == 2);
+    }
+    SECTION("a model nobody lists costs one request per miss, not one per listing") {
+        CHECK_FALSE(catalog.find("openai", "typo").has_value());
+        t.push(ok(kOpenAiList));
+        REQUIRE(run(catalog.models(openai)).has_value());
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK(t.requests.size() == 3);
+        CHECK_FALSE(catalog.find("openai", "typo").has_value());
+    }
+    SECTION("the list cannot be refetched: an error, and the cached list stays") {
+        CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
+        t.push(net_error(lol::net::Code::resolve, "no dns"));
+        CHECK_FALSE(run(catalog.models(openai)).has_value());
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK(t.requests.size() == 3);
+    }
 }
 
 TEST_CASE("catalog: Anthropic lists are paged", "[provider][catalog]") {

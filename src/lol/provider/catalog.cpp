@@ -3,6 +3,8 @@
 #include "lol/provider/fuel.hpp"
 #include "lol/provider/json_util.hpp"
 
+#include <openssl/evp.h>
+
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -114,12 +116,53 @@ std::optional<std::int64_t> number_before(std::string_view text, std::string_vie
 }
 
 std::string list_key(const Endpoint& endpoint) {
-    return std::format("catalog:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
+    return std::format("catalog:{}:{}:{}",
+                       endpoint.name,
+                       endpoint_identity(endpoint.base_url),
+                       to_string(endpoint.dialect));
 }
 
 // The same list after models.dev enrichment, before learned limits.
 std::string enriched_key(const Endpoint& endpoint) {
-    return std::format("enriched:{}:{}", endpoint.name, endpoint_identity(endpoint.base_url));
+    return "enriched:" + list_key(endpoint);
+}
+
+// Tells a list fetched with another API key apart (another account can serve other models)
+// without storing the key: 64 bits of its SHA-256.
+std::string key_digest(const Endpoint& endpoint) {
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned size = 0;
+    if (EVP_Digest(endpoint.key.data(),
+                   endpoint.key.size(),
+                   digest.data(),
+                   &size,
+                   EVP_sha256(),
+                   nullptr) != 1) {
+        return "unhashable"; // never the key
+    }
+    std::string out{};
+    for (std::size_t i = 0; i < 8; ++i) {
+        out += std::format("{:02x}", digest.at(i));
+    }
+    return out;
+}
+
+// The exact id, else the one entry with the same priced_id(): two candidates at different rates
+// would make the cost depend on list order, so that is no match.
+const ModelInfo* lookup(const std::vector<ModelInfo>& models, std::string_view model) {
+    if (const auto m = std::ranges::find(models, model, &ModelInfo::id); m != models.end()) {
+        return &*m;
+    }
+    const ModelInfo* match = nullptr;
+    for (const auto& info : models) {
+        if (priced_id(info.id) == priced_id(model)) {
+            if (match != nullptr) {
+                return nullptr;
+            }
+            match = &info;
+        }
+    }
+    return match;
 }
 
 // One record per endpoint ({model: limit}): a cached list costs one lookup, not one per model.
@@ -394,8 +437,8 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
     return m;
 }
 
-std::optional<Catalog::Stamped<std::vector<ModelInfo>>>
-Catalog::cached_list(std::string_view key) const {
+std::optional<Catalog::Stamped<std::vector<ModelInfo>>> Catalog::cached_list(
+    std::string_view key, const Endpoint& endpoint, std::string_view wanted) const {
     const auto raw = cache_.get(key);
     if (!raw) {
         return std::nullopt;
@@ -404,7 +447,7 @@ Catalog::cached_list(std::string_view key) const {
     const auto v = boost::json::parse(*raw, ec);
     const auto* o = ec ? nullptr : v.if_object();
     const auto* models = o != nullptr ? json::array_at(*o, "models") : nullptr;
-    if (models == nullptr) {
+    if (models == nullptr || json::string_at(*o, "key") != key_digest(endpoint)) {
         return std::nullopt;
     }
     const auto fetched =
@@ -419,17 +462,24 @@ Catalog::cached_list(std::string_view key) const {
             out.push_back(std::move(*info));
         }
     }
+    if (!wanted.empty() && lookup(out, wanted) == nullptr) {
+        return std::nullopt;
+    }
     return Stamped{.value = std::move(out), .fetched = fetched};
 }
 
-void Catalog::cache_list(std::string_view key, const Stamped<std::vector<ModelInfo>>& list) {
+void Catalog::cache_list(std::string_view key,
+                         const Endpoint& endpoint,
+                         const Stamped<std::vector<ModelInfo>>& list) {
     boost::json::array stored{};
     for (const auto& m : list.value) {
         stored.push_back(to_json(m));
     }
-    cache_.put(key,
-               boost::json::serialize(boost::json::object{
-                   {"fetched_at", unix_seconds(list.fetched)}, {"models", std::move(stored)}}));
+    cache_.put(
+        key,
+        boost::json::serialize(boost::json::object{{"fetched_at", unix_seconds(list.fetched)},
+                                                   {"key", key_digest(endpoint)},
+                                                   {"models", std::move(stored)}}));
 }
 
 void Catalog::apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const {
@@ -464,10 +514,10 @@ boost::asio::awaitable<std::expected<ModelsDev, Error>> Catalog::models_dev() {
 }
 
 boost::asio::awaitable<std::expected<Catalog::Stamped<ModelsDev>, Error>>
-Catalog::stamped_models_dev() {
+Catalog::stamped_models_dev(bool refetch) {
     // v2: keyed "<seller>/<id>"; a v1 record (keyed by normalized id) is simply not read.
     constexpr std::string_view kKey = "models.dev:v2";
-    if (const auto raw = cache_.get(kKey)) {
+    if (const auto raw = refetch ? std::nullopt : cache_.get(kKey)) {
         boost::system::error_code ec{};
         const auto v = boost::json::parse(*raw, ec);
         if (const auto* o = ec ? nullptr : v.if_object()) {
@@ -581,7 +631,8 @@ Catalog::models(const Endpoint& endpoint) {
     if (auto safe = check_endpoint(endpoint); !safe) {
         co_return std::unexpected(std::move(safe.error()));
     }
-    if (auto enriched = cached_list(enriched_key(endpoint))) {
+    const auto missed = take_missed(endpoint.name);
+    if (auto enriched = cached_list(enriched_key(endpoint), endpoint, missed)) {
         apply_learned(endpoint, enriched->value);
         remember(endpoint.name, enriched->value);
         co_return CatalogResult{.models = std::move(enriched->value)};
@@ -590,7 +641,7 @@ Catalog::models(const Endpoint& endpoint) {
     // answered: an outage during one refetch does not leave the list unenriched for a day.
     Stamped<std::vector<ModelInfo>> list{};
     auto& models = list.value;
-    if (auto cached = cached_list(list_key(endpoint))) {
+    if (auto cached = cached_list(list_key(endpoint), endpoint, missed)) {
         list = std::move(*cached);
     } else {
         auto fetched = co_await fetch_list(endpoint);
@@ -598,15 +649,29 @@ Catalog::models(const Endpoint& endpoint) {
             co_return std::unexpected(std::move(fetched.error()));
         }
         list = {.value = std::move(*fetched), .fetched = clock_.now()};
-        cache_list(list_key(endpoint), list);
+        cache_list(list_key(endpoint), endpoint, list);
     }
 
     CatalogResult result{};
+    const auto seller = models_dev_seller(endpoint);
     auto dev = co_await stamped_models_dev();
     if (dev) {
-        enrich(models, dev->value, models_dev_seller(endpoint));
+        enrich(models, dev->value, seller);
+        // A model newer than the cached models.dev has no price yet: ask once for today's.
+        const auto* wanted = missed.empty() ? nullptr : lookup(models, missed);
+        if (wanted != nullptr && !wanted->pricing && !seller.empty() &&
+            dev->fetched < list.fetched) {
+            if (auto today = co_await stamped_models_dev(true)) {
+                dev = std::move(today);
+                enrich(models, dev->value, seller);
+            } else if (today.error().kind == ErrorKind::cancelled) {
+                co_return std::unexpected(std::move(today.error()));
+            } else {
+                result.metadata_error = std::move(today.error());
+            }
+        }
         list.fetched = std::min(list.fetched, dev->fetched); // expires with the older source
-        cache_list(enriched_key(endpoint), list);
+        cache_list(enriched_key(endpoint), endpoint, list);
     } else if (dev.error().kind == ErrorKind::cancelled) {
         co_return std::unexpected(std::move(dev.error())); // cancelled, not a metadata outage
     } else {
@@ -645,26 +710,24 @@ void Catalog::learn_context(const Endpoint& endpoint,
 
 std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_view model) const {
     const std::scoped_lock lock(mutex_);
-    const auto it = known_.find(provider);
-    if (it == known_.end()) {
-        return std::nullopt;
-    }
-    if (const auto m = std::ranges::find(it->second, model, &ModelInfo::id);
-        m != it->second.end()) {
-        return *m;
-    }
-    // By alias only when exactly one entry matches: two candidates at different rates would
-    // make the cost depend on list order.
-    const ModelInfo* match = nullptr;
-    for (const auto& info : it->second) {
-        if (priced_id(info.id) == priced_id(model)) {
-            if (match != nullptr) {
-                return std::nullopt;
-            }
-            match = &info;
+    if (const auto it = known_.find(provider); it != known_.end()) {
+        if (const auto* match = lookup(it->second, model)) {
+            return *match;
         }
     }
-    return match != nullptr ? std::optional{*match} : std::nullopt;
+    missed_.insert_or_assign(std::string{provider}, std::string{model});
+    return std::nullopt;
+}
+
+std::string Catalog::take_missed(std::string_view provider) {
+    const std::scoped_lock lock(mutex_);
+    const auto it = missed_.find(provider);
+    if (it == missed_.end()) {
+        return {};
+    }
+    auto model = std::move(it->second);
+    missed_.erase(it);
+    return model;
 }
 
 } // namespace lol::provider
