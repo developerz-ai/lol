@@ -1180,8 +1180,9 @@ asio::awaitable<agent::CallOutcome> Session::run_with_catalog(Session& s,
                                                               provider::ToolCall call,
                                                               agent::CallContext ctx) {
     if (auto names = s.fuzzy_models(call.args); !names.empty()) {
+        // On a strand for the same reason as ProcessShell::run: an Esc reaches it there.
         auto listing = co_await asio::co_spawn(
-            s.blocking_.get_executor(), list_on_pool(s, std::move(names)), asio::use_awaitable);
+            asio::make_strand(s.blocking_), list_on_pool(s, std::move(names)), asio::use_awaitable);
         s.resolver_->use(std::move(listing.providers), s.profile_in_use());
     }
     co_return co_await run(call, ctx);
