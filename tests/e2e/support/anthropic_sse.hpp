@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,6 +32,7 @@ using Block = std::variant<Say, Call>;
 
 // The body of GET /v1/models listing `models` (Anthropic shape, which OpenAI-style parsers
 // read too: {"data":[{"id":…}]}).
-[[nodiscard]] std::string models_json(std::span<const std::string> models);
+[[nodiscard]] std::string models_json(std::span<const std::string> models,
+                                      std::optional<double> usd_per_million = std::nullopt);
 
 } // namespace lol::e2e

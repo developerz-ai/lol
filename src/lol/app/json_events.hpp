@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace boost::json {
+class array;
 class object;
 class value;
 } // namespace boost::json
@@ -49,9 +50,19 @@ public:
         std::optional<double> cost_usd;
         std::optional<std::int64_t> eta_s;
         int prs_merged = 0;
-        int prs_planned = 0;
+        int prs_opened = 0;
         int done_items = 0;
         int total_items = 0;
+    };
+
+    struct Pulse {
+        std::vector<std::string> done;
+        std::vector<std::string> now;
+        std::vector<std::string> next;
+        std::optional<std::int64_t> eta_s;
+        std::optional<std::int64_t> eta_range_s;
+        int prs_merged = 0;
+        int prs_open = 0;
     };
 
     JsonEvents(Write write, Scrub scrub);
@@ -71,6 +82,7 @@ public:
                std::string_view model);
     void usage(const Usage& u);
     void status(const Status& s);
+    void pulse(const Pulse& p);
     void judge(bool met, const std::vector<std::string>& gaps);
     // Nothing runs until `until` (RFC 3339, UTC): every account is out of fuel.
     void park(std::chrono::system_clock::time_point until);
@@ -87,6 +99,7 @@ public:
 private:
     void emit(boost::json::object&& event);
     [[nodiscard]] std::string clean(std::string_view s) const;
+    [[nodiscard]] boost::json::array strings(const std::vector<std::string>& items) const;
 
     Write write_;
     Scrub scrub_;

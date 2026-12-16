@@ -15,13 +15,12 @@ namespace {
 // The run from 10-ui § Layout: a /goal mid-build on opus + glm.
 RunView sample_run() {
     RunView run;
-    run.project = "sales";
     run.goal = "/goal MCP + web search";
     run.models = {"opus", "glm", "glm"};
     run.elapsed = 28min;
     run.eta = 40min;
     run.prs_merged = 1;
-    run.prs_planned = 4;
+    run.prs_opened = 4;
     run.done = 6;
     run.total = 9;
     run.tokens = 2'400'000;
@@ -57,7 +56,6 @@ TEST_CASE("ui status: nothing known yet shows ? and no money", "[ui]") {
     CHECK(line == " fix the flaky test · 0s · ETA ? · 0 tok");
     CHECK(line.find('$') == std::string::npos);   // unpriced: blank, never $0
     CHECK(flight_map(run, 100, Style{}).empty()); // no stages, no flight map
-    CHECK(title(run) == "lol · lol");
 }
 
 TEST_CASE("ui status: golden rows at 200/100/60/30 columns, plain and coloured", "[ui]") {
@@ -66,40 +64,23 @@ TEST_CASE("ui status: golden rows at 200/100/60/30 columns, plain and coloured",
     test::check_golden("status_color", all_widths(run, Style{.color = true}));
 }
 
-TEST_CASE("ui status: subscription, fuel, pause and compaction", "[ui]") {
+TEST_CASE("ui status: fuel, parking and compaction", "[ui]") {
     auto run = sample_run();
-    run.cost = Cost{.subscription = true, .api_usd = 9.0};
-    run.fuel = PoolFuel{.ready = 4, .total = 5};
-    CHECK(flight_map(run, 200, Style{}).ends_with("2.4M tok · sub ≈ $9 API · pool 4/5 ready"));
-    CHECK(status_line(run, 200, Style{}).ends_with("2.4M tok (subs 860k) · sub ≈ $9 API"));
-
-    run.fuel = CreditFuel{41};
-    CHECK(flight_map(run, 200, Style{}).ends_with("OR $41 left"));
-    run.fuel = PercentFuel{82};
-    CHECK(flight_map(run, 200, Style{}).ends_with("82% left"));
-
-    run.fuel = PausedFuel{"14:05"};
-    run.state = RunState::paused;
+    run.fuel = "82% left";
+    CHECK(flight_map(run, 200, Style{}).ends_with("~$3.10 → ~$7 · 82% left"));
+    run.resumes_at = "14:05"; // out of fuel: when it goes on replaces what is left
     CHECK(flight_map(run, 200, Style{}).ends_with("⏸ resumes 14:05"));
-    CHECK(status_line(run, 200, Style{}).find("⏸ resumes 14:05") != std::string::npos);
-    CHECK(title(run) == "⏸ lol · sales · resumes 14:05");
-
+    CHECK(status_line(run, 200, Style{}).contains("⏸ resumes 14:05"));
     run.compacting = true;
     CHECK(status_line(run, 200, Style{}).ends_with("ctx ↻"));
 }
 
-TEST_CASE("ui status: the terminal title is the short form", "[ui]") {
-    auto run = sample_run();
-    CHECK(title(run) == "lol · sales · build 66% · ~40m · 3 PRs · ~$3");
-    run.prs_merged = 3;
-    CHECK(title(run) == "lol · sales · build 66% · ~40m · 1 PR · ~$3");
-    run.state = RunState::done;
-    CHECK(title(run) == "✓ lol · sales · done");
-    run.state = RunState::failed;
-    CHECK(title(run) == "✗ lol · sales · failed");
-    run.state = RunState::blocked;
-    run.blocked_reason = "needs payment";
-    CHECK(title(run) == "⏸ lol · sales · needs payment");
+TEST_CASE("ui status: the paused line keeps its hint and cuts the goal", "[ui]") {
+    CHECK(paused_line("fix it", 100, Style{}) ==
+          " ⏸ paused · fix it · your next line continues it, /clear drops it");
+    for (const std::size_t w : {80UZ, 60UZ, 30UZ, 5UZ}) {
+        CHECK(text::width(paused_line(std::string(200, 'x'), w, Style{.color = true})) <= w);
+    }
 }
 
 TEST_CASE("ui status: progress bar", "[ui]") {

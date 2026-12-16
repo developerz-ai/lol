@@ -43,6 +43,14 @@ namespace lol::ui::text {
 // rewrite the screen.
 [[nodiscard]] std::string sanitize(std::string_view s);
 
+// `s` with colours and other text attributes (SGR) kept and everything else sanitize() stops
+// stopped: for lines lol styled itself.
+[[nodiscard]] std::string printable(std::string_view s);
+
+// Where an escape sequence starts that `s`, a chunk of a stream, ends in the middle of; else its
+// size.
+[[nodiscard]] std::size_t open_escape(std::string_view s) noexcept;
+
 // Drops ANSI escape sequences (CSI and OSC) from `s`.
 [[nodiscard]] std::string strip_ansi(std::string_view s);
 

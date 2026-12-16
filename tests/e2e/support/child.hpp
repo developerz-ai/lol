@@ -60,6 +60,10 @@ public:
     // Writes to the child's stdin (pipe mode) or terminal (pty mode).
     [[nodiscard]] bool write(std::string_view bytes);
 
+    // Pty mode: the child reads keys itself now (no echo by the terminal). What is typed before
+    // that can be dropped when it switches.
+    [[nodiscard]] bool raw_terminal() const;
+
     // Sends `sig` to the child only (not its group), like a user's kill.
     void signal(int sig) const;
 

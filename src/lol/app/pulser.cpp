@@ -1,0 +1,153 @@
+#include "lol/app/pulser.hpp"
+
+#include "lol/agent/history.hpp"
+#include "lol/prompt/library.hpp"
+#include "lol/prompt/render.hpp"
+#include "lol/provider/error.hpp"
+#include "lol/provider/events.hpp"
+
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/post.hpp>
+
+#include <charconv>
+#include <cstdlib>
+#include <exception>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace lol::app {
+
+namespace asio = boost::asio;
+
+namespace {
+
+constexpr int kMaxTokens = 4096; // four lines, with room for a model that thinks first
+
+using Reply = std::expected<ui::Pulse, std::string>;
+
+asio::awaitable<Reply> write_pulse(agent::Model& model,
+                                   std::string model_ref,
+                                   std::string prompt,
+                                   std::optional<std::chrono::seconds> pace) {
+    const std::vector<provider::Message> messages{agent::user_message(std::move(prompt))};
+    provider::Request req;
+    req.model = std::move(model_ref);
+    req.messages = messages;
+    req.max_tokens = kMaxTokens;
+    provider::NullSink sink;
+    const auto reply = co_await model.stream(req, sink);
+    if (!reply) {
+        co_return std::unexpected(provider::describe(reply.error()));
+    }
+    auto pulse = ui::parse_pulse(provider::text_of(*reply));
+    if (!pulse) {
+        co_return std::unexpected(std::move(pulse.error().message));
+    }
+    co_return ui::clamp_eta(std::move(*pulse), pace);
+}
+
+std::expected<std::string, std::string> pulse_prompt(const ui::PulseSnapshot& state) {
+    const auto tmpl = prompt::Library::builtin().get("prompts/pulse.md");
+    if (!tmpl) {
+        return std::unexpected("prompts/pulse.md is not embedded");
+    }
+    const auto values = ui::pulse_vars(state);
+    const std::vector<prompt::Var> vars(values.begin(), values.end());
+    auto text = prompt::render(*tmpl, vars);
+    if (!text) {
+        return std::unexpected(std::move(text.error().message));
+    }
+    return std::move(*text);
+}
+
+} // namespace
+
+Pulser::Pulser(const asio::any_io_executor& executor, agent::Model& model, Done done)
+    : strand_(asio::make_strand(executor)), model_(model), done_(std::move(done)) {
+}
+
+Pulser::~Pulser() {
+    cancel();
+}
+
+bool Pulser::start(std::string model_ref,
+                   ui::PulseSnapshot state,
+                   std::optional<std::chrono::seconds> pace) {
+    auto prompt = pulse_prompt(state);
+    auto finish = [this, state = std::move(state)](const std::exception_ptr& thrown,
+                                                   Reply reply) mutable {
+        if (thrown) {
+            try {
+                std::rethrow_exception(thrown);
+            } catch (const std::exception& e) { // a cancelled call ends by throwing
+                reply = std::unexpected(std::string{e.what()});
+            }
+        }
+        bool dropped = false;
+        {
+            const std::scoped_lock lock(mutex_);
+            dropped = dropped_;
+        }
+        if (!dropped) {
+            done_(reply.transform([&](ui::Pulse& pulse) {
+                return Written{.pulse = std::move(pulse), .state = std::move(state)};
+            }));
+        }
+        // Notified under the lock: the waiter may destroy this the moment it is released.
+        const std::scoped_lock lock(mutex_);
+        running_ = false;
+        ended_.notify_all();
+    };
+    {
+        const std::scoped_lock lock(mutex_);
+        if (running_) {
+            return false;
+        }
+        running_ = true;
+        dropped_ = false;
+        if (prompt) { // posted under the lock: a cancel() comes after it on the strand
+            asio::post(strand_,
+                       [this,
+                        model_ref = std::move(model_ref),
+                        prompt = std::move(*prompt),
+                        pace,
+                        finish = std::move(finish)]() mutable {
+                           asio::co_spawn(
+                               strand_,
+                               write_pulse(model_, std::move(model_ref), std::move(prompt), pace),
+                               asio::bind_cancellation_slot(signal_->slot(), std::move(finish)));
+                       });
+            return true;
+        }
+    }
+    finish(nullptr, std::unexpected(std::move(prompt.error())));
+    return true;
+}
+
+void Pulser::cancel() {
+    std::unique_lock lock(mutex_);
+    if (!running_) {
+        return;
+    }
+    dropped_ = true;
+    // After the spawn start() posted: the strand runs them in order.
+    asio::post(strand_, [signal = signal_] { signal->emit(asio::cancellation_type::terminal); });
+    ended_.wait(lock, [this] { return !running_; });
+}
+
+std::chrono::seconds pulse_interval() {
+    constexpr std::chrono::seconds kEvery = std::chrono::minutes{10};
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before the run's threads
+    const char* const set = std::getenv("LOL_TEST_PULSE_S");
+    if (set == nullptr) {
+        return kEvery;
+    }
+    const std::string_view text{set};
+    int every = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), every);
+    return ec == std::errc{} && every > 0 ? std::chrono::seconds{every} : kEvery;
+}
+
+} // namespace lol::app

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,6 +13,8 @@ namespace lol::app {
 enum class RunState {
     idle,    // REPL waiting for input
     working, // a turn is running
+    paused,  // Esc: the next line continues the run
+    parked,  // out of fuel: goes on by itself at `reason`
     done,    // finished; the report is out
     blocked, // the only human stop: something that spends money
     stopped, // stopped with a reason (Esc, ladder exhausted, error)
@@ -25,36 +26,16 @@ struct TitleState {
     std::string stage; // "plan", "build", "gate", "ship"… (empty: none shown)
     std::optional<int> percent;
     std::optional<std::int64_t> eta_s;
-    int prs_left = 0;
-    std::string reason; // for blocked / stopped: "needs payment"
+    int prs_open = 0;
+    std::optional<double> cost_usd; // unset when the price is unknown
+    std::string reason;             // blocked / stopped: "needs payment"; parked: "14:05"
 };
 
-// `lol · treasury · build 60% · ~25m · 2 PRs` / `✓ lol · treasury · done` /
+// `lol · treasury · build 60% · ~25m · 2 PRs · ~$3` / `✓ lol · treasury · done` /
 // `⏸ lol · site · needs payment`.
 [[nodiscard]] std::string title_text(const TitleState& state);
 
-// OSC 0 (icon + window title) with control characters stripped from `text`.
-[[nodiscard]] std::string osc_title(std::string_view text);
-
 // True when entering `to` from `from` deserves a bell: done, blocked or stopped, once.
 [[nodiscard]] bool rings_bell(RunState from, RunState to);
-
-// Writes the title (and the bell) through `write`, only when something changed. Off when the
-// output is not a terminal or TERM=dumb: titles are escape codes, noise in a pipe.
-class TitleWriter {
-public:
-    using Write = std::function<void(std::string_view)>;
-    TitleWriter(Write write, bool enabled);
-
-    void update(const TitleState& state);
-    // Leaves the window with a neutral title on exit.
-    void reset();
-
-private:
-    Write write_;
-    bool enabled_;
-    std::string last_;
-    RunState last_state_ = RunState::idle;
-};
 
 } // namespace lol::app

@@ -269,3 +269,12 @@ TEST_CASE("ui panel: a huge tool output shows its head and tail", "[ui]") {
                                               "    line 99998",
                                               "    line 99999"});
 }
+
+TEST_CASE("ui panel: a long call is cut before how it went", "[ui]") {
+    const ToolLine tool{
+        .ok = false, .name = "bash", .summary = std::string(200, 'x'), .note = "(exit 2)"};
+    const auto line = tool_line(tool, 40, Style{});
+    CHECK(text::width(line) <= 40);
+    CHECK(line.ends_with("… (exit 2)"));
+    CHECK(text::width(tool_line(tool, 8, Style{})) <= 8);
+}

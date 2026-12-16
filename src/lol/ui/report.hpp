@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-// The end of every run (10-ui § Done report) and the headless status cadence (§ Headless).
+// The end of every run (10-ui § Done report).
 namespace lol::ui {
 
 // `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
@@ -33,8 +33,7 @@ struct Report {
     std::vector<std::string> changed{};  // `src/x.cpp, src/y.cpp (+312 −40, 9 files)`
     std::vector<std::string> verified{}; // `ctest (green)`: the commands and their result
     std::vector<PrOutcome> prs{};
-    std::vector<std::string> decisions{}; // up-front picks that took their default, other calls
-    std::vector<std::string> deferred{};  // what was left and why
+    std::vector<std::string> deferred{}; // what was left and why
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -49,20 +48,5 @@ struct Report {
 // Empty sections are left out; long ones wrap under their label.
 [[nodiscard]] std::vector<std::string>
 render_report(const Report& report, std::size_t width, const Style& style);
-
-// `-p` on a TTY prints the status line to stderr every 30 s, or sooner when it changed.
-class HeadlessStatus {
-public:
-    explicit HeadlessStatus(std::chrono::seconds every = std::chrono::seconds{30}) noexcept
-        : every_(every) {}
-
-    // True when `line` should be printed now; records it as printed.
-    [[nodiscard]] bool due(const std::string& line, std::chrono::steady_clock::time_point now);
-
-private:
-    std::chrono::seconds every_;
-    std::string last_;
-    std::optional<std::chrono::steady_clock::time_point> printed_at_;
-};
 
 } // namespace lol::ui

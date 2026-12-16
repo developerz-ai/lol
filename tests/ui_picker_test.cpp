@@ -95,59 +95,6 @@ TEST_CASE("ui picker: numbered rows pick with a digit", "[ui]") {
     CHECK(p.picked() == 1);
 }
 
-TEST_CASE("ui picks: arrows change answers, digits jump rows, Enter accepts", "[ui]") {
-    PicksForm form{
-        {{.question = "Pay for a z.ai coding plan to run workers on GLM?",
-          .options = {"no, use the router", "yes"}},
-         {.question = "Pricing page style", .options = {"match the docs site", "bold landing"}}}};
-    test::check_golden("picks",
-                       test::joined(form.render(110, 60s, Style{})) +
-                           test::joined(form.render(60, std::nullopt, Style{.color = true})));
-    CHECK_FALSE(form.touched());
-    form.key(text_key('2'));
-    form.key(key(KeyKind::right));
-    form.key(key(KeyKind::right)); // stays on the last option
-    form.key(key(KeyKind::up));
-    form.key(key(KeyKind::left)); // stays on the first
-    CHECK(form.touched());
-    CHECK(form.key(key(KeyKind::enter)) == FormState::done);
-    CHECK(form.picks()[0].chosen == 0);
-    CHECK(form.picks()[1].chosen == 1);
-    CHECK(form.key(key(KeyKind::ctrl_c)) == FormState::cancelled);
-}
-
-TEST_CASE("ui picks: untouched for the timeout means the defaults", "[ui]") {
-    test::VtSink sink{10, 80};
-    Screen screen{sink, opts(10, 80)};
-    REQUIRE(screen.open(1));
-    test::FakeClock clock;
-    PicksForm form{{{.question = "q1", .options = {"a", "b"}}}};
-
-    // Each read moves the clock 20 s: three reads and the 60 s are up.
-    struct TickingKeys final : KeySource {
-        test::FakeClock& clock;
-
-        explicit TickingKeys(test::FakeClock& c) : clock(c) {}
-
-        std::expected<std::vector<Key>, Error>
-        read(std::chrono::milliseconds /*timeout*/) override {
-            clock.advance(20s);
-            return std::vector<Key>{};
-        }
-    } ticking{clock};
-
-    const auto chosen = run_picks(screen, ticking, form, Style{}, 60s, [&] { return clock.now; });
-    REQUIRE(chosen.has_value());
-    CHECK(*chosen == std::vector<std::size_t>{0});
-    CHECK(sink.vt().screen()[1] == " Before I start — 1 pick (defaults in 20 s):");
-
-    test::ScriptedKeys cancel{{{key(KeyKind::ctrl_c)}}};
-    PicksForm again{{{.question = "q1", .options = {"a", "b"}}}};
-    const auto r = run_picks(screen, cancel, again, Style{}, 60s, [&] { return clock.now; });
-    REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().code == Code::cancelled);
-}
-
 TEST_CASE("ui picker: run on a screen with scripted keys", "[ui]") {
     test::VtSink sink{12, 60};
     Screen screen{sink, opts(12, 60)};
@@ -207,112 +154,14 @@ TEST_CASE("ui picker: /resume rows", "[ui]") {
     const std::vector<SessionSummary> sessions{
         {.age = 12min,
          .title = "/feature backups to 3 clouds",
-         .status = "stopped: Esc",
-         .done = 2,
-         .total = 5,
-         .prs_merged = 1,
-         .prs_planned = 3,
+         .status = "stopped",
          .tokens = 1'200'000},
-        {.age = 3h,
-         .title = "/planx pricing page",
-         .status = "done",
-         .note = "plan 2026/12/14/102-pricing-page"},
-        {.age = 30h, .title = "fix flaky auth test", .status = "done", .note = "PR #88 merged"},
-        {.age = 50h, .title = "/init", .status = "done"},
+        {.age = 3h, .title = "/planx pricing page", .status = "done"},
+        {.age = 30h, .title = "fix flaky auth test", .status = "done", .tokens = 900},
     };
     test::check_golden("resume",
                        test::joined(resume_rows(sessions, 120)) +
                            test::joined(resume_rows(sessions, 60)));
-}
-
-TEST_CASE("ui picks: a key that does nothing does not stop the default timer", "[ui]") {
-    test::VtSink sink{10, 80};
-    Screen screen{sink, opts(10, 80)};
-    REQUIRE(screen.open(1));
-    test::FakeClock clock;
-    PicksForm form{{{.question = "q1", .options = {"a", "b"}}}};
-
-    // A stray key first, then nothing; each read moves the clock 20 s. Bounded: it fails rather
-    // than spin if the deadline is never enforced.
-    struct StrayThenIdle final : KeySource {
-        test::FakeClock& clock;
-        int reads = 0;
-
-        explicit StrayThenIdle(test::FakeClock& c) : clock(c) {}
-
-        std::expected<std::vector<Key>, Error>
-        read(std::chrono::milliseconds /*timeout*/) override {
-            clock.advance(20s);
-            if (++reads > 10) {
-                return std::unexpected(
-                    Error{.code = Code::io, .message = "still waiting", .fix = ""});
-            }
-            if (reads == 1) {
-                // Backspace, an unknown key, and a digit past the last row: none of them act.
-                return std::vector<Key>{
-                    key(KeyKind::other), key(KeyKind::backspace), text_key('9')};
-            }
-            return std::vector<Key>{};
-        }
-    } keys{clock};
-
-    const auto chosen = run_picks(screen, keys, form, Style{}, 60s, [&] { return clock.now; });
-    REQUIRE(chosen.has_value());
-    CHECK(chosen.value_or(std::vector<std::size_t>{}) == std::vector<std::size_t>{0});
-    CHECK_FALSE(form.touched());
-}
-
-TEST_CASE("ui picks: a key, then walking away, still ends the wait", "[ui]") {
-    test::VtSink sink{10, 80};
-    Screen screen{sink, opts(10, 80)};
-    REQUIRE(screen.open(1));
-    test::FakeClock clock;
-    PicksForm form{{{.question = "q1", .options = {"a", "b"}}}};
-
-    // Right at 20 s (the answer is now `b`), then nothing; each read moves the clock 20 s. The
-    // idle clock restarts on the key, so the wait ends 60 s after it. Bounded: fails rather than
-    // spin if the deadline is never enforced.
-    struct ActThenIdle final : KeySource {
-        test::FakeClock& clock;
-        int reads = 0;
-
-        explicit ActThenIdle(test::FakeClock& c) : clock(c) {}
-
-        std::expected<std::vector<Key>, Error>
-        read(std::chrono::milliseconds /*timeout*/) override {
-            clock.advance(20s);
-            if (++reads > 10) {
-                return std::unexpected(
-                    Error{.code = Code::io, .message = "still waiting", .fix = ""});
-            }
-            if (reads == 1) {
-                return std::vector<Key>{key(KeyKind::right)};
-            }
-            if (reads == 4) {
-                // Arrives with the clock at 80 s, the deadline: it must not be dispatched.
-                return std::vector<Key>{key(KeyKind::left)};
-            }
-            return std::vector<Key>{};
-        }
-    } keys{clock};
-
-    const auto start = clock.now;
-    const auto chosen = run_picks(screen, keys, form, Style{}, 60s, [&] { return clock.now; });
-    REQUIRE(chosen.has_value());
-    CHECK(chosen.value_or(std::vector<std::size_t>{}) == std::vector<std::size_t>{1});
-    CHECK(clock.now - start == 80s);
-    CHECK(keys.reads == 4);
-    CHECK(sink.vt().screen()[1] == " Before I start — 1 pick (accepting in 20 s):");
-}
-
-TEST_CASE("ui picks: on a narrow row the chosen answer stays visible", "[ui]") {
-    PicksForm form{{{.question = "Pay for a z.ai coding plan to run workers on GLM?",
-                     .options = {"no, use the router", "yes"}}}};
-    form.key(key(KeyKind::right));
-    const auto rows = form.render(40, std::nullopt, Style{});
-    REQUIRE(rows.size() == 3);
-    CHECK(rows[1].find("▸ yes") != std::string::npos);
-    CHECK(text::width(rows[1]) <= 40);
 }
 
 TEST_CASE("ui picker: the selected row stays on a short screen", "[ui]") {
@@ -334,11 +183,6 @@ TEST_CASE("ui picker: the selected row stays on a short screen", "[ui]") {
 TEST_CASE("ui picker: options cannot drive the terminal", "[ui]") {
     Picker picker{"t\x1b]2;x\a", {"a\rb", "\x1b[2Jc"}};
     for (const auto& l : picker.render(40, 8, Style{})) {
-        CHECK(l.find('\x1b') == std::string::npos);
-        CHECK(l.find('\r') == std::string::npos);
-    }
-    PicksForm form{{{.question = "q\r", .options = {"\x1b[2Ja", "b"}}}};
-    for (const auto& l : form.render(80, std::nullopt, Style{})) {
         CHECK(l.find('\x1b') == std::string::npos);
         CHECK(l.find('\r') == std::string::npos);
     }

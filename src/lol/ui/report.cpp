@@ -49,12 +49,7 @@ std::vector<std::string> render_report(const Report& r, std::size_t width, const
     if (r.tokens_subs > 0) {
         head += " (subs " + show::tokens(r.tokens_subs) + ")";
     }
-    if (r.cost.subscription) {
-        head += " · sub";
-        if (r.cost.api_usd) {
-            head += " ≈ " + show::money_short(*r.cost.api_usd) + " API";
-        }
-    } else if (r.cost.usd) {
+    if (r.cost.usd) {
         head += " · " + show::money(*r.cost.usd);
     }
     if (merged > 0) {
@@ -71,18 +66,8 @@ std::vector<std::string> render_report(const Report& r, std::size_t width, const
     section(out, "changed", r.changed, width, style);
     section(out, "verified", r.verified, width, style);
     section(out, "PRs", prs, width, style);
-    section(out, "decisions", r.decisions, width, style);
     section(out, "deferred", r.deferred, width, style);
     return out;
-}
-
-bool HeadlessStatus::due(const std::string& line, std::chrono::steady_clock::time_point now) {
-    if (printed_at_ && line == last_ && now - *printed_at_ < every_) {
-        return false;
-    }
-    last_ = line;
-    printed_at_ = now;
-    return true;
 }
 
 } // namespace lol::ui

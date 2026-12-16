@@ -32,10 +32,17 @@ std::string glyph(AgentState state, const Style& style) {
     return " ";
 }
 
+// What a model wrote, made safe and kept on one row.
+std::string one_line(std::string_view s) {
+    auto out = text::sanitize(s);
+    std::ranges::replace(out, '\n', ' ');
+    return out;
+}
+
 std::size_t name_cols(std::span<const AgentRow* const> rows) {
     std::size_t cols = 0;
     for (const auto* r : rows) {
-        cols = std::max(cols, text::width(r->name));
+        cols = std::max(cols, text::width(one_line(r->name)));
     }
     return std::min(cols, kNameMax);
 }
@@ -45,9 +52,9 @@ std::string row_line(const AgentRow& row, std::size_t name_w, std::size_t width,
     const auto right = " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) + " " +
                        text::fit_right(show::tokens(row.tokens), kTokenCols);
     const std::size_t fixed = 3 + name_w + 3 + text::width(right);
-    std::string line = " " + glyph(row.state, s) + " " + text::fit(row.name, name_w);
+    std::string line = " " + glyph(row.state, s) + " " + text::fit(one_line(row.name), name_w);
     if (fixed + kActionMin <= width) {
-        const auto action = text::fit(row.action, std::min(width - fixed, kActionMax));
+        const auto action = text::fit(one_line(row.action), std::min(width - fixed, kActionMax));
         line += "   " + (row.state == AgentState::done ? s.paint(Tone::dim, action) : action);
         line += s.paint(Tone::dim, right);
         return line;
@@ -57,15 +64,9 @@ std::string row_line(const AgentRow& row, std::size_t name_w, std::size_t width,
         line += s.paint(Tone::dim, right);
         return line;
     }
-    line = " " + glyph(row.state, s) + " " + text::truncate(row.name, width > 3 ? width - 3 : 0);
+    line = " " + glyph(row.state, s) + " " +
+           text::truncate(one_line(row.name), width > 3 ? width - 3 : 0);
     return text::width(line) > width ? text::truncate(text::strip_ansi(line), width) : line;
-}
-
-// A name or model made safe and kept on one row.
-std::string one_line(std::string_view s) {
-    auto out = text::sanitize(s);
-    std::ranges::replace(out, '\n', ' ');
-    return out;
 }
 
 std::string table_cell(std::optional<double> usd) {
@@ -252,7 +253,11 @@ std::string tool_line(const ToolLine& tool, std::size_t width, const Style& styl
         plain += " " + text::sanitize(tool.summary);
     }
     std::ranges::replace(plain, '\n', ' ');
-    const auto body = text::truncate(plain, width > 4 ? width - 4 : 0);
+    const auto room = width > 4 ? width - 4 : 0;
+    const auto note = tool.note.empty() ? std::string{} : " " + text::sanitize(tool.note);
+    const auto note_w = text::width(note);
+    const auto body = note_w < room ? text::truncate(plain, room - note_w) + note
+                                    : text::truncate(plain + note, room);
     const auto mark = tool.ok ? style.paint(Tone::green, "✓") : style.paint(Tone::red, "✗");
     return "  " + mark + " " + (tool.ok ? style.paint(Tone::dim, body) : body);
 }

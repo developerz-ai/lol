@@ -49,24 +49,9 @@ std::pair<std::string_view, std::string_view> split_word(std::string_view s) noe
     return {s.substr(0, end), trim(s.substr(end))};
 }
 
-bool starts_with_icase(std::string_view s, std::string_view prefix) noexcept {
-    return s.size() >= prefix.size() &&
-           std::ranges::equal(s.substr(0, prefix.size()), prefix, [](char a, char b) {
-               return std::tolower(static_cast<unsigned char>(a)) ==
-                      std::tolower(static_cast<unsigned char>(b));
-           });
-}
-
-bool contains_icase(std::string_view s, std::string_view part) noexcept {
-    if (part.empty()) {
-        return true;
-    }
-    for (std::size_t i = 0; i + part.size() <= s.size(); ++i) {
-        if (starts_with_icase(s.substr(i), part)) {
-            return true;
-        }
-    }
-    return false;
+// The editor writes what Tab offers to the terminal as it is.
+bool plain(std::string_view name) {
+    return !name.contains('\n') && text::sanitize(name) == name;
 }
 
 void add_paths(std::vector<Completion>& out,
@@ -91,7 +76,8 @@ void add_paths(std::vector<Completion>& out,
     std::vector<std::string> names;
     for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
         auto name = it->path().filename().string();
-        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden)) {
+        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden) || !plain(name) ||
+            name.contains(' ')) { // `@a b.txt` is the file `a`
             continue;
         }
         if (names.size() == slots) {
@@ -156,16 +142,6 @@ std::vector<Completion> complete(std::string_view before_cursor, const Completio
     const auto space = before_cursor.find_last_of(" \t\n");
     const auto token =
         space == std::string_view::npos ? before_cursor : before_cursor.substr(space + 1);
-    static constexpr std::string_view kModel = "@model:";
-    if (token.starts_with(kModel)) {
-        const auto query = token.substr(kModel.size());
-        for (const auto& m : source.models) {
-            if (contains_icase(m, query) && out.size() < kMaxCompletions) {
-                out.push_back({std::string{kModel} + m + " ", m, token.size()});
-            }
-        }
-        return out;
-    }
     if (token.starts_with('@')) {
         const auto query = token.substr(1);
         for (const auto& a : source.agents) {
@@ -175,17 +151,30 @@ std::vector<Completion> complete(std::string_view before_cursor, const Completio
         }
         add_paths(out, token, query, source.root);
     }
+    std::erase_if(out, [](const Completion& c) { return !plain(c.replacement); });
     return out;
 }
 
 namespace {
+
+// `[` starts markup in the editor's menu.
+std::string unmarked(std::string_view display) {
+    std::string out;
+    for (const char c : display) {
+        if (c == '[' || c == '\\') {
+            out += '\\';
+        }
+        out += c;
+    }
+    return out;
+}
 
 void complete_hook(ic_completion_env_t* cenv, const char* prefix) {
     const auto* repl = static_cast<const Repl*>(ic_completion_arg(cenv));
     for (const auto& c : repl->completions_for(prefix)) {
         if (!ic_add_completion_prim(cenv,
                                     c.replacement.c_str(),
-                                    c.display.c_str(),
+                                    unmarked(c.display).c_str(),
                                     nullptr,
                                     static_cast<long>(c.delete_before),
                                     0)) {
@@ -369,6 +358,9 @@ std::expected<void, Error> Repl::run() {
             return r;
         }
         handler_.submit(std::move(input));
+        if (handler_.leaving()) {
+            return {};
+        }
     }
 }
 
