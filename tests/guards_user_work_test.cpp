@@ -239,10 +239,8 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                              "explain what build/ is, delete it afterwards",
                              "which files are unused: delete them",
                              "delete/remove the old files",
-                             "\xc2\xa1"
-                             "Borra notes.txt!",
-                             "fix the build\xe2\x80\x94"
-                             "delete the rest",
+                             "¡Borra notes.txt!",
+                             "fix the build—delete the rest",
                              "/cleanup",
                              "delete the files that are not needed",
                              "remove what nobody uses, no questions",

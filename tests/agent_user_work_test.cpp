@@ -239,7 +239,6 @@ TEST_CASE("evidence: the user's work that was committed is said to be", "[agent]
     RealShell shell;
     dir.write("a.txt", "one\n");
     commit_all(dir);
-    const auto start = run_sh(dir.path(), "git rev-parse HEAD").output;
     dir.write("a.txt", "two\n");
     const auto work = record(shell, dir.path());
     commit_all(dir);

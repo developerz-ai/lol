@@ -80,8 +80,8 @@ std::string unescaped(std::string_view text) {
         unsigned byte = 0;
         const auto hex =
             text.substr(i).starts_with('%') ? text.substr(i + 1, 2) : std::string_view{};
-        if (hex.size() == 2 &&
-            std::from_chars(hex.data(), hex.data() + 2, byte, 16).ptr == hex.data() + 2) {
+        const auto* const end = hex.data() + hex.size();
+        if (hex.size() == 2 && std::from_chars(hex.data(), end, byte, 16).ptr == end) {
             out += static_cast<char>(byte);
             i += 2;
         } else {
