@@ -846,7 +846,7 @@ std::expected<void, Error> Session::open_tools() {
         .bash = {.external_heavy = !tools::find_program("heavy").empty()},
         .secret_env = secret_env_names(providers_, config_.search),
         .heavy = heavy_.get(),
-        .skills = nullptr, // these three need the project and the session: open_agent()
+        .skills = nullptr, // these two need the project and the session: open_agent()
         .summarizer = nullptr,
         .http = web_http_.get(),
         .search = search_.get(),

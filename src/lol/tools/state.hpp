@@ -65,7 +65,6 @@ public:
     // no second read can disagree with them.
     [[nodiscard]] std::expected<void, std::string> check_fresh(const std::filesystem::path& path,
                                                                std::string_view content) const;
-    void forget(const std::filesystem::path& path);
 
 private:
     struct Entry {
@@ -86,7 +85,6 @@ struct TodoItem {
 };
 
 struct AgentState {
-    std::string name = "main";
     FileState files{};
     std::vector<TodoItem> todo{};
     std::vector<std::string> done_when{};

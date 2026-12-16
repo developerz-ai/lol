@@ -11,7 +11,6 @@
 #include "lol/tools/state.hpp"
 
 #include <format>
-#include <optional>
 #include <string>
 #include <system_error>
 

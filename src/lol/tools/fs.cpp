@@ -335,19 +335,13 @@ std::unique_ptr<PathLocks::Guard> PathLocks::lock_one(std::string key) {
 }
 
 PathLocks::Held PathLocks::lock(const std::filesystem::path& path) {
-    return lock(std::span{&path, 1});
-}
-
-PathLocks::Held PathLocks::lock(std::span<const std::filesystem::path> paths) {
     // The name stays one lock across a rename that replaces its inode; the inode joins every hard
-    // link of it. Taken in key order, so two holders of overlapping sets never deadlock.
+    // link of it. Taken in key order, so two names of one file never deadlock.
     std::set<std::string> keys;
-    for (const auto& path : paths) {
-        const auto named = write_target(path);
-        keys.insert("path " + (named ? *named : real_key(path)).string());
-        if (auto inode = lock_key(path); inode.starts_with("inode ")) {
-            keys.insert(std::move(inode));
-        }
+    const auto named = write_target(path);
+    keys.insert("path " + (named ? *named : real_key(path)).string());
+    if (auto inode = lock_key(path); inode.starts_with("inode ")) {
+        keys.insert(std::move(inode));
     }
     Held held;
     for (const auto& k : keys) {

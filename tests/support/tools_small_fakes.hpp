@@ -4,7 +4,6 @@
 
 #include "lol/tools/skill.hpp"
 
-#include <expected>
 #include <filesystem>
 #include <map>
 #include <optional>
