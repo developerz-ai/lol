@@ -18,7 +18,7 @@ baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
 git -C "$VCPKG_ROOT" checkout -q "$baseline"
 "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
 
-cmake --preset dist-linux -DLOL_VERSION_STRING="$LOL_VERSION"
+cmake --preset dist-linux -DVCPKG_OVERLAY_TRIPLETS="$PWD/ci/triplets" -DLOL_VERSION_STRING="$LOL_VERSION"
 cmake --build --preset dist-linux
 
 bin=build/dist-linux/lol

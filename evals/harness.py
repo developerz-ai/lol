@@ -34,9 +34,10 @@ the checker discriminate before anyone spends a token.
 
 Spend: --max-cost is a hard cap across the whole run. Each attempt gets the remaining budget
 (lol --max-cost, claude --max-budget-usd); the runner stops before an attempt when the cap is
-spent, reconciles after every attempt (the last included), and stops when an attempt's cost is
-unknown and no fresh reading of the paying account (--billing openrouter, lol only) covers it.
-A crashed or timed-out attempt is still charged.
+spent, reconciles after every attempt (the last included), and stops when the spend is unknown.
+lol's `usage` events leave out its judge and compactor (contracts § 6), so their sum, the cost in
+the report, is a lower bound: a capped lol run needs --billing openrouter, which reads the paying
+key instead, and stops when that reading fails. A crashed or timed-out attempt is still charged.
 
 Isolation: setup and checker commands get an allowlisted environment, no credentials (they run
 upstream and agent-written code). Each run works in its own dir outside this repo, with a
@@ -875,8 +876,9 @@ class NullAgent(Agent):
 class Spend:
     """The run's money. Counts what agents report. With `billing="openrouter"` (lol on an
     OpenRouter key: the account that pays) it also reads that key's usage before the run and
-    around every attempt, and trusts the larger number. Without a billing source an attempt
-    whose cost is unknown stops a capped run: a cap it cannot see is no cap."""
+    around every attempt, and trusts the larger number; a failed reading stops the run, because
+    lol's own events add up to less than it spent. Without a billing source an attempt whose cost
+    is unknown stops a capped run: a cap it cannot see is no cap."""
 
     def __init__(self, cap: float | None, billing: str | None = None):
         if cap is not None and not (math.isfinite(cap) and cap > 0):
@@ -901,12 +903,18 @@ class Spend:
         req = urllib.request.Request(
             "https://openrouter.ai/api/v1/key", headers={"Authorization": f"Bearer {key}"}
         )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return float(json.load(resp)["data"]["usage"])
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            print(f"evals: could not read OpenRouter key usage ({e})", file=sys.stderr)
-            return None
+        for attempt in range(3):  # a reset connection is common and transient
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    usage = float(json.load(resp)["data"]["usage"])
+                    if not (math.isfinite(usage) and usage >= 0):  # max() would drop a NaN
+                        raise ValueError(f"usage is {usage}")
+                    return usage
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                error = e
+                time.sleep(2 * (attempt + 1))
+        print(f"evals: could not read OpenRouter key usage ({error})", file=sys.stderr)
+        return None
 
     def record(self, usage: Usage) -> None:
         if usage.cost_usd is None:
@@ -918,11 +926,13 @@ class Spend:
         """What the run has cost so far; raises when that cannot be established."""
         if self._key_start is not None:
             now = self._key_usage()
-            if now is not None:
-                return max(self.reported, now - self._key_start)
+            if now is None:
+                raise SpendCapError("the paying key's usage cannot be read: the --max-cost cap "
+                                    "cannot be enforced, run stopped")
+            return max(self.reported, now - self._key_start)
         if self.unknown:
-            raise SpendCapError("an attempt reported no cost and no fresh billing reading covers "
-                                "it: the --max-cost cap cannot be enforced, run stopped")
+            raise SpendCapError("an attempt reported no cost: the --max-cost cap cannot be "
+                                "enforced, run stopped")
         return self.reported
 
     def remaining(self) -> float | None:
@@ -1198,6 +1208,9 @@ def main(argv: list[str]) -> int:
                 raise EvalError("--billing openrouter reads the key lol spends from; "
                                 f"{args.agent} is billed elsewhere")
             spend = Spend(args.max_cost, args.billing)
+            if args.agent == "lol" and args.max_cost is not None and not args.billing:
+                raise EvalError("a capped lol run needs --billing openrouter: lol's usage events "
+                                "leave out the judge and compactor, so they cannot enforce a cap")
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
             out = Path(args.out or ws.shared.parent / f"results-{args.agent}-{stamp}.jsonl")
             out.parent.mkdir(parents=True, exist_ok=True)

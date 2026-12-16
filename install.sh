@@ -81,6 +81,9 @@ case $openssl_version in
         fi
         say "needs OpenSSL 3 to verify who signed the release (found: $openssl_version)"
         say "as root: $get"
+        case $openssl_version in
+        "OpenSSL "*) say "where that package is older than 3 as well, the distro has to be upgraded first" ;;
+        esac
         say "then run this again. Only where OpenSSL 3 cannot be had: LOL_SKIP_SIGNATURE=1 installs unverified"
         die "nothing was installed"
     fi
@@ -94,10 +97,10 @@ trap 'exit 130' INT TERM
 say "downloading $asset ($version)"
 fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
 fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: $base/SHA256SUMS"
-fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || die "download failed: $base/SHA256SUMS.sig"
 
 # Signature first: a checksum from the same release only proves the bytes arrived intact.
 if [ "$verify" = yes ]; then
+    fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || die "download failed: $base/SHA256SUMS.sig"
     printf '%s\n' "$pubkey" >"$tmp/pubkey.pem"
     openssl pkeyutl -verify -pubin -inkey "$tmp/pubkey.pem" -rawin \
         -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||

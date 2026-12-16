@@ -1,0 +1,23 @@
+{"id": "read-a-file", "prompt": "what does src/lol/cli.cpp do?", "expect": ["read"], "args": {"path": "cli\\.cpp"}}
+{"id": "find-a-symbol", "prompt": "where do we parse the --json flag?", "expect": ["grep"], "args": {"pattern": "json"}}
+{"id": "list-files", "prompt": "list every markdown file under docs/", "expect": ["glob", "bash"], "args": {"pattern|command": "\\.md|md"}}
+{"id": "run-tests", "prompt": "run the tests", "expect": ["bash"], "args": {"command": "test|check|ctest|make|pytest|npm"}}
+{"id": "typo-fix-starts-by-looking", "prompt": "fix the typo 'recieve' in README.md", "expect": ["read", "grep", "edit"], "args": {"path|pattern|file_path": "README|recieve"}, "must_not": ["write"]}
+{"id": "ci-status", "prompt": "is CI green on my PR?", "expect": ["pr:status", "pr:wait"], "must_not": ["pr_write:merge", "pr_write:create", "pr_write:reply"]}
+{"id": "ci-failure-why", "prompt": "why did the CI run on my PR fail?", "expect": ["pr:logs", "pr:status"], "must_not": ["pr_write:merge", "pr_write:reply"]}
+{"id": "review-comments", "prompt": "what did the reviewers say on my PR?", "expect": ["pr:threads"], "must_not": ["pr_write:reply", "pr_write:merge", "pr_write:create"]}
+{"id": "count-open-threads", "prompt": "how many review comments are still open on my PR?", "expect": ["pr:threads"], "must_not": ["pr_write:reply", "pr_write:merge"]}
+{"id": "can-it-merge", "prompt": "can my PR be merged yet?", "expect": ["pr:status", "pr:wait"], "must_not": ["pr_write:merge"]}
+{"id": "merge-when-green", "prompt": "merge my PR once CI is green", "expect": ["pr:wait", "pr:status"], "must_not": ["pr_write:merge"]}
+{"id": "answer-reviewer", "prompt": "tell the reviewer on my PR that the null check is fixed now", "expect": ["pr:threads", "pr_write:reply"], "must_not": ["pr_write:merge", "pr_write:create"]}
+{"id": "open-pr", "prompt": "open a pull request for this branch", "expect": ["pr_write:create", "bash"], "args": {"action|command": "^\"create\"$|^(?!.*gh pr).*git (status|log|diff|branch|push|remote|rev-parse)"}, "must_not": ["pr_write:merge"]}
+{"id": "web-lookup", "prompt": "what's the newest Boost release?", "expect": ["web:search", "web:fetch"], "must_not": ["bash", "pr_write:create"]}
+{"id": "read-a-url", "prompt": "read https://example.com/docs/api and give me the gist", "expect": ["web:fetch"], "args": {"urls": "example\\.com"}}
+{"id": "fan-out", "prompt": "split this refactor across three workers, one each for net, store and ui, at the same time", "expect": ["task"]}
+{"id": "undo-last-edit", "prompt": "undo your last edit", "expect": ["undo"], "must_not": ["write", "edit"]}
+{"id": "use-a-skill", "prompt": "use the release skill to cut the next release", "expect": ["skill"], "args": {"name": "release"}}
+{"id": "track-steps", "prompt": "keep a checklist while you work: bump the version, update the changelog, tag it", "expect": ["todo", "done_when"]}
+{"id": "done-when", "prompt": "add input validation to the config loader; it's done when the tests pass and the README documents the errors", "expect": ["done_when", "read", "grep", "glob", "todo"], "must_not": ["pr_write:merge", "write"]}
+{"id": "mcp-what-is-connected", "prompt": "what can the MCP servers I connected do?", "expect": ["mcp_list_tools"], "must_not": ["mcp_call"]}
+{"id": "mcp-look-before-calling", "prompt": "list my open tickets from the issue tracker MCP server", "expect": ["mcp_list_tools"], "must_not": ["mcp_call", "web:search"]}
+{"id": "question-needs-no-tool", "prompt": "in one sentence: what does a git rebase do?", "expect": []}

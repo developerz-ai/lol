@@ -11,14 +11,16 @@
 //   binary_mb       size of --binary (run.sh passes a stripped copy)
 //   idle_rss_mb     RSS of the REPL (in a pty) after 2 s idle, lol plus its descendants
 //   stream_rss_mb   peak RSS of `lol -p` while 6 subagents stream from the fake provider
+//                   (both on a warm start, see warm_up; the median of up to 5 runs)
 //   first_token_ms  median spawn → first `{"t":"text"` line of `lol -p --json` against a
 //                   zero-latency fake provider, with no program on PATH: lol's own overhead
 //   first_token_repo_ms  the same with git on PATH, as a user has it: also the wait for the git
 //                   calls whose answers are in the first request
 //
 // The fake provider is an OpenAI-compatible server on 127.0.0.1:0 (chat completions, SSE or
-// JSON). lol finds it through OPENAI_BASE_URL, with HOME and XDG dirs in a temp dir: no real key,
-// no real config and no network are ever used.
+// JSON). lol finds it through OPENAI_BASE_URL, with HOME and XDG dirs in a temp dir: no real key
+// and no real config are ever used. Only the unmeasured warm-up uses the network, for lol's
+// models.dev catalog; measured runs reach nothing but the fake provider.
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -1421,6 +1423,21 @@ Result<double> first_token(const Options& o, bool programs) {
     return median(samples);
 }
 
+// The median of up to 5 runs: one sample of a threaded process's RSS moves by 5 % or more, and an
+// outlier recorded as the baseline would make every later run look like a regression.
+template <Result<double> (*Measure)(const Options&)>
+Result<double> median_of(const Options& o) {
+    std::vector<double> samples;
+    for (int i = 0; i < std::min(o.runs, 5); ++i) {
+        auto v = Measure(o);
+        if (!v) {
+            return v;
+        }
+        samples.push_back(*v);
+    }
+    return median(samples);
+}
+
 Result<double> measure_first_token(const Options& o) {
     return first_token(o, false);
 }
@@ -1437,8 +1454,8 @@ struct Metric {
 constexpr Metric kMetrics[] = {
     {"startup_ms", measure_startup},
     {"binary_mb", measure_binary},
-    {"idle_rss_mb", measure_idle_rss},
-    {"stream_rss_mb", measure_stream_rss},
+    {"idle_rss_mb", median_of<measure_idle_rss>},
+    {"stream_rss_mb", median_of<measure_stream_rss>},
     {"first_token_ms", measure_first_token},
     {"first_token_repo_ms", measure_first_token_repo},
 };
