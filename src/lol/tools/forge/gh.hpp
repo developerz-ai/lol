@@ -5,6 +5,7 @@
 // also carries the session's forge state (when each head was first seen, infra re-runs done, live
 // pr wait tasks), so that state lives exactly as long as the session.
 
+#include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/process.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -73,6 +74,10 @@ public:
     void release_rerun(std::int64_t run);
     [[nodiscard]] std::optional<Rerun> rerun_of(std::int64_t run) const;
 
+    // What a failed job's log told: it never changes, and a wait asks again every poll.
+    void note_judged(std::int64_t job, Blame blame);
+    [[nodiscard]] std::optional<Blame> judged(std::int64_t job) const;
+
     // Did this review bot let a head of the PR pass? It is not waited for again then.
     void note_absent(std::int64_t pr, const std::string& bot, bool absent);
     [[nodiscard]] bool was_absent(std::int64_t pr, const std::string& bot) const;
@@ -94,6 +99,7 @@ private:
     mutable std::mutex mutex_;
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
+    std::map<std::int64_t, Blame> judged_;
     std::set<std::pair<std::int64_t, std::string>> absent_;
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };

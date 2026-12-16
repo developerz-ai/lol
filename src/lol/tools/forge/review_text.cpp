@@ -28,12 +28,16 @@ std::string opening(std::string_view body, std::size_t max) {
             out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         }
     }
+    constexpr std::string_view kCurly = "\u2019"; // as in "couldn’t"
+    for (auto at = out.find(kCurly); at != std::string::npos; at = out.find(kCurly, at)) {
+        out.replace(at, kCurly.size(), "'");
+    }
     return out;
 }
 
 constexpr std::size_t kOpening = 300;
 
-constexpr std::array<std::string_view, 30> kRefusals{"unable to review",
+constexpr std::array<std::string_view, 32> kRefusals{"unable to review",
                                                      "didn't review",
                                                      "did not review",
                                                      "couldn't review",
@@ -41,6 +45,8 @@ constexpr std::array<std::string_view, 30> kRefusals{"unable to review",
                                                      "cannot review",
                                                      "can't review",
                                                      "will not review",
+                                                     "able to review any",
+                                                     "complete this review",
                                                      "pr not reviewed",
                                                      "pull request not reviewed",
                                                      "was not reviewed",
@@ -77,13 +83,52 @@ std::string visible_text(std::string_view body) {
         }
         // A tag, not `a < b` or `vector<int>`: a letter or `/` follows, and it is one of HTML's.
         if (body[i] == '<' && i + 1 < body.size()) {
-            static constexpr std::array<std::string_view, 45> kTags{
-                "a",    "b",      "blockquote", "br",      "code", "dd",    "del",   "details",
-                "div",  "dl",     "dt",         "em",      "h1",   "h2",    "h3",    "h4",
-                "h5",   "h6",     "hr",         "i",       "img",  "ins",   "kbd",   "li",
-                "ol",   "p",      "picture",    "pre",     "s",    "samp",  "small", "source",
-                "span", "strong", "sub",        "summary", "sup",  "table", "tbody", "td",
-                "th",   "thead",  "tr",         "u",       "ul"};
+            static constexpr std::array<std::string_view, 46> kTags{"a",
+                                                                    "b",
+                                                                    "blockquote",
+                                                                    "br",
+                                                                    "code",
+                                                                    "dd",
+                                                                    "del",
+                                                                    "details",
+                                                                    "div",
+                                                                    "dl",
+                                                                    "dt",
+                                                                    "em",
+                                                                    "h1",
+                                                                    "h2",
+                                                                    "h3",
+                                                                    "h4",
+                                                                    "h5",
+                                                                    "h6",
+                                                                    "hr",
+                                                                    "i",
+                                                                    "img",
+                                                                    "ins",
+                                                                    "kbd",
+                                                                    "li",
+                                                                    "ol",
+                                                                    "p",
+                                                                    "picture",
+                                                                    "pre",
+                                                                    "relative-time",
+                                                                    "s",
+                                                                    "samp",
+                                                                    "small",
+                                                                    "source",
+                                                                    "span",
+                                                                    "strong",
+                                                                    "sub",
+                                                                    "summary",
+                                                                    "sup",
+                                                                    "table",
+                                                                    "tbody",
+                                                                    "td",
+                                                                    "th",
+                                                                    "thead",
+                                                                    "tr",
+                                                                    "u",
+                                                                    "ul"};
             const std::size_t name = i + (body[i + 1] == '/' ? 2 : 1);
             const auto stop = std::min(body.find_first_of(" \t\n/>", name), body.size());
             const auto close = body.find('>', stop);

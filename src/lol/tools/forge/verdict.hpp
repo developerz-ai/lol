@@ -91,6 +91,7 @@ struct PrFacts {
     std::vector<std::string> bots_here;    // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     int review_rounds = 0;            // heads of this PR that bots reviewed
+    std::set<std::string> announced;  // bots that say their review of this head is on the way
     std::set<std::string> outside;    // who said something outside threads
     std::vector<std::string> changed; // the paths it changes; empty when not all were read
 };

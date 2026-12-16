@@ -186,12 +186,14 @@ std::vector<BotReview> bot_reviews(const json::value& pr, std::string_view list)
         }
         bool own_check = false;
         if (const auto* suites = at(r, {"commit", "checkSuites"}); suites != nullptr) {
-            // GitHub opens an empty suite for every installed app: only one with runs counts.
+            // GitHub opens an empty suite for every installed app, QUEUED for ever; a count of the
+            // runs in each would tell too, but is past what GitHub answers on a busy repo.
             own_check = cut_short(*suites) ||
                         std::ranges::any_of(nodes_of(at_or_null(r, "commit"), "checkSuites"),
                                             [&](const auto& s) {
                                                 return str_at(s, {"app", "slug"}) == login &&
-                                                       int_at(s, {"checkRuns", "totalCount"}) > 0;
+                                                       (str_at(s, {"status"}) != "QUEUED" ||
+                                                        !str_at(s, {"conclusion"}).empty());
                                             });
         }
         if (const auto* statuses = at(r, {"commit", "status", "contexts"});
@@ -207,19 +209,27 @@ std::vector<BotReview> bot_reviews(const json::value& pr, std::string_view list)
     return out;
 }
 
-// The check of `bot`'s own on this head; a SUCCESS when it has one.
+// The check of `bot`'s own on this head: one that still runs, else a SUCCESS, when it has one.
 const Check* own_check(const PrFacts& f, std::string_view bot) {
     const Check* own = nullptr;
     for (const auto& c : f.checks) {
-        if (c.app == bot && (own == nullptr || c.conclusion == "SUCCESS")) {
+        if (c.app != bot) {
+            continue;
+        }
+        if (c.state == CheckState::pending) {
+            return &c;
+        }
+        if (own == nullptr || c.conclusion == "SUCCESS") {
             own = &c;
         }
     }
     return own;
 }
 
+// A job of a workflow is CI, also where a bot reviews as that app (github-actions).
 bool is_reviewers_own(const PrFacts& f, const Check& c) {
-    return !c.app.empty() && std::ranges::contains(f.reviewers, c.app, &Reviewer::login);
+    return c.run_id == 0 && !c.app.empty() &&
+           std::ranges::contains(f.reviewers, c.app, &Reviewer::login);
 }
 
 // The expected reviews missing on this head, every one named, or nothing.
@@ -347,19 +357,29 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
             f.refusals.emplace_back(login, std::move(why));
         }
     }
+    std::vector<std::string> commented;
     for (const auto& c : nodes_of(pr, "comments")) {
         const auto login = bot_login(c);
         const auto body = str_at(c, {"body"});
+        const auto written = parse_time(str_at(c, {"updatedAt"}));
+        // What a bot said about an earlier head says nothing about this one.
+        const bool current = !written || !f.head_committed || *written >= *f.head_committed;
         if (login.empty()) {
             hear(c, body);
         } else if (auto why = refusal(body); !why.empty()) {
-            // An old refusal says nothing about this head, and is no sign of a review either.
-            const auto written = parse_time(str_at(c, {"updatedAt"}));
-            if (!written || !f.head_committed || *written >= *f.head_committed) {
+            const auto* own = own_check(f, login);
+            const bool came_later = own != nullptr && own->conclusion == "SUCCESS" &&
+                                    refusal(own->title).empty() && written &&
+                                    (own->completed ? own->completed : own->started) > written;
+            if (current && !came_later) {
                 f.refusals.emplace_back(login, std::move(why));
             }
-        } else if (!in_progress(body)) {
-            f.bots_here.push_back(login);
+        } else if (in_progress(body)) {
+            if (current) {
+                f.announced.insert(login);
+            }
+        } else {
+            commented.push_back(login);
             if (speaks_of_review(body)) { // not coverage or a preview link
                 hear(c, body);
             }
@@ -370,6 +390,11 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
             f.refusals.emplace_back(c.app, std::move(why));
         }
     }
+    // "Review failed" beside "usage limit reached": a comment is a review only without a refusal.
+    std::ranges::copy_if(commented, std::back_inserter(f.bots_here), [&f](const auto& login) {
+        return !std::ranges::contains(
+            f.refusals, login, &std::pair<std::string, std::string>::first);
+    });
     std::erase_if(empty, [&real](const ReviewOf& r) { return real.contains(r); });
     return empty;
 }
@@ -639,6 +664,12 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
                 continue;
             }
             f.reviewers.push_back(reviewer(f, r.login, "it reviewed an earlier commit of this PR"));
+        }
+    }
+    for (const auto& login : f.announced) {
+        if (!std::ranges::contains(f.bots_here, login) &&
+            !std::ranges::contains(f.reviewers, login, &Reviewer::login)) {
+            f.reviewers.push_back(reviewer(f, login, "it says that its review is on the way"));
         }
     }
     return f;

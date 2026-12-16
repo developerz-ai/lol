@@ -128,5 +128,10 @@
   "from": "review",
   "refuses": false,
   "body": "<!-- ccr-overview-v2 -->\n\n### 🟢 Approval recommended\n\nNo active review issues remain for the registry URL restoration.\n\n**No open issues** 🎉\n\n<details>\n<summary><strong>2 files not reviewed</strong></summary>\n\n<ul>\n<li><strong><code>site/package-lock.json</code></strong>: Generated file</li>\n</ul>\n</details>"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- codex-pull-request-review-summary -->\n<details>\n<summary><strong>Codex Review Summary</strong>: ❌ Failed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ❌ **Failed** <relative-time datetime=\"2026-12-16T22:22:36.907905Z\">2026-12-16T22:22:36.907905Z</relative-time><br/>We couldn’t complete this review. Comment `@codex review` to try again. | `9a297bb` | PR opened |"
  }
 ]

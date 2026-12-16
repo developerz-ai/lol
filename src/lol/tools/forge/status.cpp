@@ -44,7 +44,7 @@ fragment reviewed on PullRequestReview {
   author { __typename login }
   comments(first: 1) { nodes { replyTo { id } } }
   commit { oid status { contexts { creator { __typename login } } } checkSuites(first: 100) {
-    pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } }
+    pageInfo { hasNextPage } nodes { app { slug } status conclusion }
   } }
 })";
 
@@ -406,13 +406,17 @@ asio::awaitable<std::string> excuse(GhRunner& gh,
         if (c->steps == 0) {
             continue;
         }
-        std::vector<std::string> argv{
-            "api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", c->job_id)};
-        const auto log = co_await run_text(gh, std::move(argv), cwd);
-        if (!log) {
-            co_return std::string(); // nothing is known, so nothing is excused
+        auto why = gh.state().judged(c->job_id);
+        if (!why) {
+            std::vector<std::string> argv{
+                "api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", c->job_id)};
+            const auto log = co_await run_text(gh, std::move(argv), cwd);
+            if (!log) {
+                co_return std::string(); // nothing is known, so nothing is excused
+            }
+            why = blame(*log, s.facts.changed);
+            gh.state().note_judged(c->job_id, *why);
         }
-        const auto why = blame(*log, s.facts.changed);
         if (why == Blame::change) {
             co_return std::string();
         }
@@ -484,14 +488,29 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
     if (why.empty()) {
         co_return out;
     }
-    // GitHub refuses to re-run jobs of a workflow run that is not over.
-    if (std::ranges::any_of(s.facts.checks, [&runs](const Check& c) {
-            return c.state == CheckState::pending && runs.contains(c.run_id);
-        })) {
-        out.rerunning = true;
-        out.text += std::format("\nthe failed jobs will be re-run once when the rest of their run "
-                                "is over ({}): pr {{action: \"wait\"}}",
-                                why);
+    // GitHub refuses to re-run jobs of a workflow run that is not over, and one that waits for an
+    // approval or a runner may never be.
+    const auto unfinished = std::ranges::find_if(s.facts.checks, [&runs](const Check& c) {
+        return c.state == CheckState::pending && runs.contains(c.run_id);
+    });
+    if (unfinished != s.facts.checks.end()) {
+        std::optional<TimePoint> red_since;
+        for (const auto* c : fresh) {
+            red_since = std::max(red_since, c->completed);
+        }
+        out.rerunning = unfinished->conclusion != "WAITING" && red_since &&
+                        gh.state().now() - *red_since < kPendingStall;
+        out.text +=
+            out.rerunning
+                ? std::format("\nthe failed jobs will be re-run once when the rest of their "
+                              "run is over ({}): pr {{action: \"wait\"}}",
+                              why)
+                : std::format("\nnot re-run ({}): GitHub re-runs nothing while {} of the "
+                              "same run is {}. pr {{action: \"logs\"}}; cancel the run if "
+                              "nobody will finish it, and the next status re-runs it",
+                              why,
+                              unfinished->name,
+                              unfinished->conclusion);
         co_return out;
     }
     std::string note;

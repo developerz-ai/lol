@@ -88,6 +88,17 @@ void ForgeState::release_rerun(std::int64_t run) {
     reran_.erase(run);
 }
 
+void ForgeState::note_judged(std::int64_t job, Blame blame) {
+    const std::scoped_lock lock(mutex_);
+    judged_.emplace(job, blame);
+}
+
+std::optional<Blame> ForgeState::judged(std::int64_t job) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = judged_.find(job);
+    return it == judged_.end() ? std::nullopt : std::optional{it->second};
+}
+
 void ForgeState::note_absent(std::int64_t pr, const std::string& bot, bool absent) {
     const std::scoped_lock lock(mutex_);
     if (absent) {

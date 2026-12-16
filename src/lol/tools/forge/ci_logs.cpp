@@ -276,7 +276,8 @@ Blame blame(std::string_view log, const std::vector<std::string>& changed) {
         // "##[error]Process completed with exit code 1." ends every failed step: it says nothing
         // about why.
         const bool end_of_step = low.contains("##[error]") && low.contains("exit code");
-        if (!end_of_step && (interesting(line) || names_outage(low))) {
+        // jest and Go name the file on a line of `FAIL` alone.
+        if (!end_of_step && (interesting(line) || names(line, "FAIL") || names_outage(low))) {
             errors.push_back(low);
             after = kAround + 1;
             around.insert(around.end(), before.begin(), before.end());
