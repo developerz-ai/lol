@@ -39,9 +39,10 @@ src/lol/guards/           hygiene guards (09)
 src/lol/ui/               repl (isocline), status line, agent panel, markdown renderer
 src/lol/update/           lol update
 src/lol/simd/             byte-scanning kernels (Highway): find byte/either/non-text/literal, multi-literal prefilter
+src/lol/proc/             the one way to start a program in its own process group, known to a watcher before it runs
 prompts/ skills/          embedded at build time (cmake → generated .cpp of string_views)
 ```
-Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config` → `simd` (a leaf: any module may use it, it uses none). Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
+Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config` → `simd`, `proc` (leaves: any module may use them, they use none). Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
 
 ## Concurrency
 Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent; subagents = parallel coroutines (`experimental::parallel_group`), not threads. Ctrl-C/Esc → one `cancellation_signal` per turn propagates into HTTP reads and child processes. Blocking work (SQLite, regex over big trees) on a separate 2-thread pool. The line editor owns the main thread.

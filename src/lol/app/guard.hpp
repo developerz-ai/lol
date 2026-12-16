@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lol/proc/spawn.hpp"
+
 #include <sys/types.h>
 
 #include <chrono>
@@ -42,5 +44,9 @@ private:
     int fd_;
     std::mutex mutex_;
 };
+
+// Tells `guard` of a program's group; without one, nobody. A guard that is gone is logged: the
+// program runs all the same.
+[[nodiscard]] proc::GroupWatch guard_watch(ProcessGuard* guard);
 
 } // namespace lol::app

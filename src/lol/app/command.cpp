@@ -1,11 +1,11 @@
 #include "lol/app/command.hpp"
 
 #include "lol/app/guard.hpp"
-#include "lol/app/log.hpp"
+#include "lol/proc/spawn.hpp"
+#include "lol/tools/process.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -85,40 +85,6 @@ public:
 
 private:
     int fd_;
-};
-
-class SpawnActions {
-public:
-    SpawnActions() { ::posix_spawn_file_actions_init(&actions_); }
-
-    ~SpawnActions() { ::posix_spawn_file_actions_destroy(&actions_); }
-
-    SpawnActions(const SpawnActions&) = delete;
-    SpawnActions& operator=(const SpawnActions&) = delete;
-    SpawnActions(SpawnActions&&) = delete;
-    SpawnActions& operator=(SpawnActions&&) = delete;
-
-    [[nodiscard]] posix_spawn_file_actions_t* get() noexcept { return &actions_; }
-
-private:
-    posix_spawn_file_actions_t actions_{};
-};
-
-class SpawnAttr {
-public:
-    SpawnAttr() { ::posix_spawnattr_init(&attr_); }
-
-    ~SpawnAttr() { ::posix_spawnattr_destroy(&attr_); }
-
-    SpawnAttr(const SpawnAttr&) = delete;
-    SpawnAttr& operator=(const SpawnAttr&) = delete;
-    SpawnAttr(SpawnAttr&&) = delete;
-    SpawnAttr& operator=(SpawnAttr&&) = delete;
-
-    [[nodiscard]] posix_spawnattr_t* get() noexcept { return &attr_; }
-
-private:
-    posix_spawnattr_t attr_{};
 };
 
 std::string errno_text(std::string_view what, int err) {
@@ -266,42 +232,20 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     Fd err_read{err_pipe[0]};
     Fd err_write{err_pipe[1]};
 
-    SpawnActions actions;
-    ::posix_spawn_file_actions_addopen(actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    ::posix_spawn_file_actions_adddup2(actions.get(), out_write.get(), STDOUT_FILENO);
-    ::posix_spawn_file_actions_adddup2(actions.get(), err_write.get(), STDERR_FILENO);
-    const auto dir = cwd.string();
-    if (!dir.empty()) {
-        ::posix_spawn_file_actions_addchdir_np(actions.get(), dir.c_str());
+    const auto exe = argv[0].contains('/') ? argv[0] : tools::find_program(argv[0]).string();
+    const auto watch = guard_watch(owner.guard);
+    const auto started = exe.empty() ? std::unexpected(ENOENT)
+                                     : proc::spawn({.exe = exe,
+                                                    .argv = {argv.begin(), argv.end()},
+                                                    .env = child_env(),
+                                                    .cwd = cwd.string(),
+                                                    .out = out_write.get(),
+                                                    .err = err_write.get()},
+                                                   watch);
+    if (!started) {
+        return std::unexpected(errno_text(std::format("spawn {}", argv[0]), started.error()));
     }
-    SpawnAttr attr;
-    ::posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
-    ::posix_spawnattr_setpgroup(attr.get(), 0);
-
-    std::vector<std::string> args(argv.begin(), argv.end());
-    std::vector<char*> c_argv;
-    for (auto& a : args) {
-        c_argv.push_back(a.data());
-    }
-    c_argv.push_back(nullptr);
-    auto env = child_env();
-    std::vector<char*> c_env;
-    for (auto& e : env) {
-        c_env.push_back(e.data());
-    }
-    c_env.push_back(nullptr);
-
-    pid_t pid = -1;
-    const int rc =
-        ::posix_spawnp(&pid, c_argv[0], actions.get(), attr.get(), c_argv.data(), c_env.data());
-    if (rc != 0) {
-        return std::unexpected(errno_text(std::format("spawn {}", argv[0]), rc));
-    }
-    if (owner.guard != nullptr) {
-        if (auto ok = owner.guard->watch(pid); !ok) {
-            log::warn("guard: {}", ok.error());
-        }
-    }
+    const pid_t pid = *started;
     out_write.reset();
     err_write.reset();
 
@@ -314,15 +258,10 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     if (drained) {
         exited = exits_by(pid, deadline);
     }
-    // The child is its own group leader (POSIX_SPAWN_SETPGROUP, pgroup 0) and not reaped yet, so
-    // the group is still ours: what it left running in the background ends with it, on success
-    // too.
+    // The child is its own group leader and not reaped yet, so the group is still ours: what it
+    // left running in the background ends with it, on success too.
     ::kill(-pid, SIGKILL);
-    if (owner.guard != nullptr) { // before the reap: after it the id may be another group's
-        if (auto ok = owner.guard->unwatch(pid); !ok) {
-            log::warn("guard: {}", ok.error());
-        }
-    }
+    watch.ended(pid);
     int raw = 0;
     while (::waitpid(pid, &raw, 0) < 0) {
         if (errno != EINTR) {

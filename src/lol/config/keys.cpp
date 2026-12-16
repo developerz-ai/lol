@@ -1,10 +1,10 @@
 #include "lol/config/keys.hpp"
 
 #include "lol/config/fd.hpp"
+#include "lol/proc/spawn.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,7 +30,7 @@ constexpr std::string_view kCommandVar = "LOL_KEY_COMMAND";
 // reaped, so neither a zombie nor a background helper outlives a failed or finished key command.
 class Child {
 public:
-    explicit Child(pid_t pid) : pid_{pid}, group_{pid} {}
+    Child(pid_t pid, const proc::GroupWatch& watch) : pid_{pid}, group_{pid}, watch_{watch} {}
 
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
@@ -40,15 +40,19 @@ public:
     ~Child() {
         ::kill(-group_, SIGKILL); // ESRCH when the group is already gone: nothing to do
         if (pid_ > 0) {
+            ended();
             int status = 0;
             while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
             }
         }
     }
 
-    // Reaps an exited child without blocking: the raw wait status, nullopt while it still runs,
-    // or the errno (ECHILD when SIGCHLD is ignored and the kernel reaped it: its status is lost).
+    // Reaps an exited child, and ends what it left in its group, without blocking: the raw wait
+    // status, nullopt while it still runs, or the errno (ECHILD when SIGCHLD is ignored and the
+    // kernel reaped it: its status is lost).
     std::expected<std::optional<int>, int> try_reap() {
+        ::kill(-group_, SIGKILL);
+        ended();
         int status = 0;
         pid_t done = 0;
         do {
@@ -67,44 +71,15 @@ public:
     }
 
 private:
+    void ended() const {
+        if (watch_.ended) {
+            watch_.ended(group_);
+        }
+    }
+
     pid_t pid_;
     pid_t group_;
-};
-
-// Owns posix_spawn file actions.
-class FileActions {
-public:
-    FileActions() { ::posix_spawn_file_actions_init(&actions_); }
-
-    FileActions(const FileActions&) = delete;
-    FileActions& operator=(const FileActions&) = delete;
-    FileActions(FileActions&&) = delete;
-    FileActions& operator=(FileActions&&) = delete;
-
-    ~FileActions() { ::posix_spawn_file_actions_destroy(&actions_); }
-
-    posix_spawn_file_actions_t* get() { return &actions_; }
-
-private:
-    posix_spawn_file_actions_t actions_{};
-};
-
-// Owns posix_spawn attributes.
-class SpawnAttr {
-public:
-    SpawnAttr() { ::posix_spawnattr_init(&attr_); }
-
-    SpawnAttr(const SpawnAttr&) = delete;
-    SpawnAttr& operator=(const SpawnAttr&) = delete;
-    SpawnAttr(SpawnAttr&&) = delete;
-    SpawnAttr& operator=(SpawnAttr&&) = delete;
-
-    ~SpawnAttr() { ::posix_spawnattr_destroy(&attr_); }
-
-    posix_spawnattr_t* get() { return &attr_; }
-
-private:
-    posix_spawnattr_t attr_{};
+    const proc::GroupWatch& watch_;
 };
 
 // Never names the command: `!curl -H "token: …"` would put a credential in the message.
@@ -125,7 +100,8 @@ int millis_left(std::chrono::steady_clock::time_point deadline) {
 }
 
 std::expected<std::string, Error> run_shell(std::string_view command,
-                                            std::chrono::milliseconds timeout) {
+                                            std::chrono::milliseconds timeout,
+                                            const proc::GroupWatch& watch) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::array<int, 2> pipe_fds{-1, -1};
     if (::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
@@ -135,25 +111,6 @@ std::expected<std::string, Error> run_shell(std::string_view command,
     Fd read_end{pipe_fds.at(0)};
     Fd write_end{pipe_fds.at(1)};
 
-    FileActions actions;
-    SpawnAttr attr;
-    // Every redirect must be in place before the shell starts: a missing one could send the key
-    // to lol's own stdout.
-    for (const int err : {
-             ::posix_spawn_file_actions_addopen(
-                 actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0),
-             ::posix_spawn_file_actions_adddup2(actions.get(), write_end.get(), STDOUT_FILENO),
-             ::posix_spawn_file_actions_addopen(
-                 actions.get(), STDERR_FILENO, "/dev/null", O_WRONLY, 0),
-             ::posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP),
-             ::posix_spawnattr_setpgroup(attr.get(), 0), // its own group, killed as one
-         }) {
-        if (err != 0) {
-            return std::unexpected(
-                command_error(std::format("could not start: {}", errno_text(err))));
-        }
-    }
-
     // The command travels in the environment, not argv: /proc/<pid>/cmdline is world-readable,
     // /proc/<pid>/environ only by its owner. The shell moves it to $1 (positional parameters are
     // never exported, unlike a variable lol may have inherited as exported), drops the variable
@@ -161,30 +118,27 @@ std::expected<std::string, Error> run_shell(std::string_view command,
     std::string script = "set -- \"$" + std::string{kCommandVar} + "\"; unset " +
                          std::string{kCommandVar} + "; eval \"shift; $1\"";
     std::string command_var = std::string{kCommandVar} + "=" + std::string{command};
-    std::vector<char*> envp;
+    std::vector<std::string> env;
     for (char* const* var = environ; *var != nullptr; ++var) {
         if (!std::string_view{*var}.starts_with(std::string{kCommandVar} + "=")) {
-            envp.push_back(*var);
+            env.emplace_back(*var);
         }
     }
-    envp.push_back(command_var.data());
-    envp.push_back(nullptr);
-    std::array<char*, 4> argv{
-        const_cast<char*>("sh"), // NOLINT(cppcoreguidelines-pro-type-const-cast)
-        const_cast<char*>("-c"), // NOLINT(cppcoreguidelines-pro-type-const-cast)
-        script.data(),
-        nullptr};
-    pid_t pid = 0;
-    if (const int err =
-            ::posix_spawn(&pid, "/bin/sh", actions.get(), attr.get(), argv.data(), envp.data());
-        err != 0) {
-        return std::unexpected(command_error(std::format("could not start: {}", errno_text(err))));
+    env.push_back(std::move(command_var));
+    const auto pid = proc::spawn({.exe = "/bin/sh",
+                                  .argv = {"sh", "-c", std::move(script)},
+                                  .env = std::move(env),
+                                  .out = write_end.get()},
+                                 watch);
+    if (!pid) {
+        return std::unexpected(
+            command_error(std::format("could not start: {}", errno_text(pid.error()))));
     }
-    Child child{pid};
+    Child child{*pid, watch};
     write_end.reset(); // the child holds its copy; EOF arrives when every writer is gone
 
     // Exit is observed through a pidfd, so one poll covers output, exit and the deadline.
-    const Fd exited{static_cast<int>(::syscall(SYS_pidfd_open, pid, 0))};
+    const Fd exited{static_cast<int>(::syscall(SYS_pidfd_open, *pid, 0))};
     if (!exited) {
         return std::unexpected(
             command_error(std::format("could not be watched: {}", errno_text(errno))));
@@ -275,8 +229,10 @@ std::string trim(std::string_view text) {
 
 } // namespace
 
-CommandRunner shell_runner(std::chrono::milliseconds timeout) {
-    return [timeout](std::string_view command) { return run_shell(command, timeout); };
+CommandRunner shell_runner(proc::GroupWatch watch, std::chrono::milliseconds timeout) {
+    return [timeout, watch = std::move(watch)](std::string_view command) {
+        return run_shell(command, timeout, watch);
+    };
 }
 
 KeyResolver::KeyResolver(EnvLookup env, CommandRunner run)

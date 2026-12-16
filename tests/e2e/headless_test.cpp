@@ -640,7 +640,9 @@ TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and t
     const auto hanging = r.world.home() / "hanging";
     shadow(r,
            "git",
-           std::format("case \"$*\" in *--porcelain=v2*) echo $$ > '{}'; exec sleep 30;; esac",
+           // Renamed into place: whoever sees the file can read the whole pid.
+           std::format("case \"$*\" in *--porcelain=v2*) echo $$ > '{0}.new'; mv '{0}.new' '{0}'; "
+                       "exec sleep 30;; esac",
                        hanging.string()));
     auto repl = r.world.start(r.repo.root(), {"-m", kModel}, true);
     REQUIRE(repl.has_value());

@@ -521,7 +521,8 @@ std::expected<void, Error> Session::open_config() {
     if (providers_.empty()) {
         return std::unexpected(setup_error("no provider configured", "run: lol init"));
     }
-    keys_ = std::make_unique<config::KeyResolver>(env, config::shell_runner());
+    keys_ = std::make_unique<config::KeyResolver>(
+        env, config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
     // Every key up front, so the scrubber knows them all before a byte reaches a log.
     for (const auto& p : providers_) {
         if (auto key = keys_->resolve(p.key); !key) {
