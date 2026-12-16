@@ -7,6 +7,7 @@
 #include "lol/app/session.hpp"
 #include "lol/app/title.hpp"
 #include "lol/ui/picker.hpp"
+#include "lol/ui/picks.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/repl.hpp"
 #include "lol/ui/screen.hpp"
@@ -38,7 +39,7 @@ using OpenSession = std::function<std::expected<std::unique_ptr<Session>, Error>
 // The app's side of the REPL for one session. Lines become runs on a worker thread, so input
 // stays live; what is typed while a run works waits in the queue shown under the prompt; Esc
 // pauses the run. Housekeeping commands are answered here and never reach a model.
-class ReplDesk final : public ui::ReplHandler {
+class ReplDesk final : public ui::ReplHandler, public agent::Asker {
 public:
     struct Deps {
         Session& session;
@@ -68,6 +69,14 @@ public:
     void key(ui::ReplKey key) override;
     [[nodiscard]] std::optional<std::string> recall() override;
     [[nodiscard]] bool busy() const override;
+
+    [[nodiscard]] bool pick(ui::PicksKey key) override;
+    void typing(std::string_view input) override;
+
+    // `ask`: on the run's thread.
+    boost::asio::awaitable<std::vector<agent::Decision>>
+    ask(std::vector<agent::Question> questions) override;
+    void decided(const std::vector<agent::Decision>& decisions) override;
 
     [[nodiscard]] bool leaving() const override { return next_ != nullptr; }
 
@@ -142,6 +151,8 @@ private:
     void finish_run();
     void start_locked(Job job);
     void enqueue(const ui::Input& input);
+    // False when there is nothing to answer: the line is a line like any other.
+    bool answer_pick(const std::string& text);
     void deliver_locked();
     void sync_locked();
     void take_back_locked();
@@ -218,10 +229,14 @@ private:
     bool pulses_ = false;     // a run works, and the board is its own: a pulse may start
     bool compacting_ = false; // what runs is a /compact
     bool claimed_ = false;
-    bool leaving_ = false;              // no run starts here any more
-    bool quiet_ = false;                // Esc: news waits for the user's next line
-    bool picking_ = false;              // a picker owns the frame rows
-    bool poked_ = false;                // something changed: the next tick is due now
+    bool leaving_ = false;                              // no run starts here any more
+    bool quiet_ = false;                                // Esc: news waits for the user's next line
+    bool picking_ = false;                              // a picker owns the frame rows
+    std::optional<ui::PicksForm> picks_;                // on the screen, waiting
+    std::chrono::steady_clock::time_point picks_until_; // the answers are taken as they are then
+    bool typing_ = false;                               // text stands on the prompt
+    bool begun_ = false; // it stood there before the picks came: that line is no answer
+    bool poked_ = false; // something changed: the next tick is due now
     std::optional<std::string> paused_; // the goal Esc paused
     std::optional<std::pair<std::string, std::chrono::steady_clock::time_point>> shell_command_;
     RunState state_ = RunState::idle;

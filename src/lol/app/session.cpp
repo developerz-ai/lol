@@ -7,6 +7,7 @@
 #include "lol/app/log.hpp"
 #include "lol/app/reaper.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/app/tool_facts.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
@@ -153,21 +154,33 @@ public:
 
     using Judged = std::function<void(const agent::Verdict&)>;
 
-    Checkpointing(agent::Observer& inner, Save save, std::function<void()> compacted, Judged judged)
+    // `changed`: main began the work (changes_something).
+    Checkpointing(agent::Observer& inner,
+                  Save save,
+                  std::function<void()> compacted,
+                  Judged judged,
+                  std::function<void()> changed)
         : inner_(inner)
         , save_(std::move(save))
         , compacted_(std::move(compacted))
-        , judged_(std::move(judged)) {}
+        , judged_(std::move(judged))
+        , changed_(std::move(changed)) {}
 
     void on_text(std::string_view agent, std::string_view delta) override {
         inner_.on_text(agent, delta);
     }
 
     void on_tool(std::string_view agent, const provider::ToolCall& call) override {
+        if (changes_something(call)) {
+            changing_.insert(call.id);
+        }
         inner_.on_tool(agent, call);
     }
 
     void on_tool_result(std::string_view agent, const provider::ToolResult& result) override {
+        if (changing_.erase(result.call_id) > 0 && !result.is_error) {
+            changed_();
+        }
         inner_.on_tool_result(agent, result);
     }
 
@@ -210,6 +223,8 @@ private:
     Save save_;
     std::function<void()> compacted_;
     Judged judged_;
+    std::function<void()> changed_;
+    std::set<std::string> changing_; // calls in flight that will have begun the work
 };
 
 // User turns never stand side by side: what comes after an unanswered one joins it.
@@ -1770,7 +1785,8 @@ Outcome Session::run_input(const std::string& line, const agent::Invocation& inv
                         .done_when = {},
                         .gaps = {},
                         .model = std::move(prepared->model),
-                        .judged = prepared->judged}});
+                        .judged = prepared->judged},
+                .fresh = true});
 }
 
 Outcome Session::continue_run() {
@@ -1849,6 +1865,15 @@ Outcome Session::run(Work work) {
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
     bool at_work = false; // its record is complete, so what changes from here on is the run's
+    std::optional<agent::Asking> asking;
+    if (asker_ != nullptr) {
+        asking.emplace(*asker_, work.fresh, work.run.decided, [this](std::string_view text) {
+            return scrub_text(*scrubber_, text);
+        });
+    }
+    const auto decided = [&asking] {
+        return asking ? asking->decisions() : std::vector<agent::Decision>{};
+    };
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
@@ -1864,13 +1889,17 @@ Outcome Session::run(Work work) {
                                   .judged = judged,
                                   .user_work = work.run.user_work,
                                   .start_commit = work.run.start_commit,
-                                  .stop_commit = work.run.stop_commit});
+                                  .stop_commit = work.run.stop_commit,
+                                  .decided = decided()});
     };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (judged) {
         local.push_back(agent::done_when_tool(goal));
     }
     local.push_back(with_catalog(staff_board_->tool()));
+    if (asking) {
+        local.push_back(asking->tool());
+    }
     agent::ToolSet tools(*main_tools_.toolbox, std::move(local));
     Checkpointing observer(
         fanout_,
@@ -1882,6 +1911,11 @@ Outcome Session::run(Work work) {
         [&](const agent::Verdict& verdict) {
             mark(verdict.gaps);
             save_work();
+        },
+        [&asking] {
+            if (asking) {
+                asking->changed();
+            }
         });
     agent::AgentSpec spec;
     spec.models = {model};
@@ -2066,7 +2100,8 @@ Outcome Session::run(Work work) {
                         // A cap is the user's: a resume must not spend past it by itself.
                         .paused = out.paused || out.exit == Exit::budget,
                         .user_work = work.run.user_work,
-                        .start_commit = work.run.start_commit};
+                        .start_commit = work.run.start_commit,
+                        .decided = decided()};
         if (!work.wake) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {
@@ -2153,6 +2188,10 @@ std::string Session::work_json() {
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
     if (state.run) {
         scrub(state.run->goal);
+        for (auto& d : state.run->decided) {
+            scrub(d.question);
+            scrub(d.answer);
+        }
         std::ranges::for_each(state.run->done_when, scrub);
         std::ranges::for_each(state.run->gaps, scrub);
     }

@@ -21,6 +21,7 @@ TEST_CASE("ui report: the done report", "[ui]") {
     r.tokens = 1'200'000;
     r.tokens_subs = 860'000;
     r.cost.usd = 6.10;
+    r.decided = {"Page style?: match the docs (default)"};
     r.changed = {"src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)"};
     r.verified = {"cmake --build build && ctest (green)", "lol -p smoke (exit 0)"};
     r.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "merged"}};

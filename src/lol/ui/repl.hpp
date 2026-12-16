@@ -2,6 +2,7 @@
 
 #include "lol/ui/error.hpp"
 #include "lol/ui/pastes.hpp"
+#include "lol/ui/picks.hpp"
 #include "lol/ui/screen.hpp"
 
 #include <chrono>
@@ -105,6 +106,13 @@ public:
     // True while something runs that interrupt() stops.
     [[nodiscard]] virtual bool busy() const = 0;
 
+    // An arrow or Enter on an empty prompt, for the questions on the screen: false = there are
+    // none, and the key does what it always does.
+    [[nodiscard]] virtual bool pick(PicksKey /*key*/) { return false; }
+
+    // What stands on the prompt changed.
+    virtual void typing(std::string_view /*input*/) {}
+
     // True once the app is done with this REPL (it goes on in another session): run() returns.
     [[nodiscard]] virtual bool leaving() const { return false; }
 };
@@ -181,6 +189,7 @@ private:
     std::optional<std::chrono::steady_clock::time_point> quit_armed_;
     std::string replacement_;
     std::string pasted_;                // what on_paste() returned last
+    std::string typed_;                 // the input as the handler last heard of it
     std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
 };
 

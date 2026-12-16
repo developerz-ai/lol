@@ -123,6 +123,11 @@ public:
 
     // The run in progress, or the one that Esc, an error, a cap or a crash left. Any thread.
     [[nodiscard]] std::optional<Unfinished> unfinished() const;
+
+    // Where the runs may ask the user (the REPL); nullptr = nowhere, and main has no `ask`.
+    // Between runs.
+    void ask_at(agent::Asker* asker) { asker_ = asker; }
+
     // Goes on with it when nobody typed anything: after a resume, when it is not paused.
     [[nodiscard]] Outcome continue_run();
 
@@ -316,7 +321,8 @@ private:
     struct Work {
         std::string prompt;
         Unfinished run;
-        bool wake = false; // run_wake(): never takes the place of an unfinished run
+        bool wake = false;  // run_wake(): never takes the place of an unfinished run
+        bool fresh = false; // the user just typed this goal: it may ask, once
     };
 
     [[nodiscard]] Outcome run(Work work);
@@ -429,6 +435,7 @@ private:
     std::unique_ptr<ModelHub> hub_;
     std::string main_model_;
     agent::Staff staff_{};
+    agent::Asker* asker_ = nullptr;
 
     std::unique_ptr<NetWebHttp> web_http_;
     std::unique_ptr<tools::web::SearchBackend> search_;

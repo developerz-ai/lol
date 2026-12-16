@@ -1,6 +1,6 @@
 # 00 — Thesis
 
-**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. It never stops to ask.
+**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. If only you can settle something, it asks once, at the start; then never again.
 
 ## Why another one
 | They do | lol does |
@@ -22,7 +22,7 @@
 1. **Output above all.** The measure is shipped, verified work per hour of the dev's attention. Tokens, turns and model calls are spent freely to get more of it: parallel agents, a second model to judge, a full gate every time. lol never trades output for token savings.
 2. **Signal, not noise.** The dev looks for two seconds and only at what matters: results, decisions, blocks, PRs, ETA. Routine steps never reach the screen; they're one keypress away. Every line lol prints must earn the glance.
 3. **Yolo is the only mode.** Full shell, full filesystem, full network. No permission system, no allow-lists, no approval prompts, no `settings.json` to tune. There is no flag to turn asking on, because nobody chose lol to be asked.
-4. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. Zero questions. The one stop: spending money.
+4. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. No question once the work has begun. The one stop: spending money.
 5. **Done means verified.** A green gate the agent ran, a merged PR, a re-checked symptom. Never "should work".
 6. **Root cause, not symptom.** Diagnose before editing; a fix names the mechanism.
 7. **Few commands, deep behaviour.** Everything else is a flag on the binary or a skill.

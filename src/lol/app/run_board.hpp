@@ -42,6 +42,8 @@ public:
     // The run goes on after a pause: its facts and its time stay.
     void go_on();
     // The checklist a resumed run already had.
+    // The picks at the start of the run, for the report.
+    void decide(std::vector<std::string> lines);
     void seed_todo(const std::vector<tools::TodoItem>& items);
     // The run stopped or paused: its clock stops.
     void stop();
@@ -98,6 +100,7 @@ private:
 
     // All of one run; begin() starts over with a fresh one.
     struct Run {
+        std::vector<std::string> decided;
         std::string goal;
         std::string command;
         Ledger::Totals before{};

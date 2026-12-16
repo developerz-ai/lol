@@ -1,6 +1,6 @@
 # 09 — Hygiene: the only guards
 
-lol asks nothing. The few brakes it has exist to keep **repos** clean, and each one **redirects** (tells the model the right move) instead of asking a human.
+No brake of lol's asks you anything. The few it has exist to keep **repos** clean, and each one **redirects** (tells the model the right move) instead of asking a human.
 
 ## Guards (enforced in the tool layer, not the prompt)
 | Guard | Trigger | lol does |

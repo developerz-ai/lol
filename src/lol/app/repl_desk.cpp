@@ -14,8 +14,13 @@
 
 #include <unistd.h>
 
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <format>
 #include <iterator>
 #include <ranges>
@@ -29,7 +34,15 @@ constexpr std::chrono::milliseconds kIdleTick{500}; // a resize still shows at o
 constexpr std::size_t kDetailLines = 40;            // of one output in the scrollback
 constexpr std::size_t kNoteCap = 16UZ * 1024;       // of a `!cmd`'s output in the context
 constexpr std::chrono::hours kShellTimeout{24};     // Esc ends it; this only bounds a forgotten one
+constexpr std::chrono::milliseconds kPicksPoll{50}; // how soon an answer to `ask` goes on
 constexpr std::chrono::seconds kShellGrace{2};      // for a stopped `!cmd` to end by itself
+
+// How long the picks wait for a key.
+std::chrono::seconds picks_wait() {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): lol never sets its environment
+    static const char* const set = std::getenv("LOL_TEST_PICKS_S");
+    return std::chrono::seconds{set == nullptr ? 60 : std::strtol(set, nullptr, 10)};
+}
 
 std::string typed_text(const ui::Input& input) {
     using K = ui::Input::Kind;
@@ -97,6 +110,7 @@ ReplDesk::ReplDesk(Deps deps)
     }
     // The session may still be calling an old waker when this desk goes: it reaches the desk only
     // through `line_`, which the destructor cuts.
+    session_.ask_at(this);
     session_.on_wake([line = line_] {
         const std::scoped_lock lock(line->mutex);
         if (line->desk != nullptr) {
@@ -129,6 +143,7 @@ void ReplDesk::leave() {
     session_.stop_all();
     wake_.notify_all();
     worker_.join();
+    session_.ask_at(nullptr);
     if (shell_.joinable()) {
         shell_.join();
     }
@@ -220,9 +235,121 @@ void ReplDesk::submit(ui::Input input) {
         }
         break;
     case K::prompt:
+        if (answer_pick(input.text)) {
+            return;
+        }
         break;
     }
     enqueue(input);
+}
+
+// --- the picks at the start of a run
+// --------------------------------------------------------------
+
+bool ReplDesk::answer_pick(const std::string& text) {
+    const std::scoped_lock lock(mutex_);
+    if (!picks_ || std::exchange(begun_, false)) {
+        return false;
+    }
+    picks_->answer(text);
+    picks_until_ = std::chrono::steady_clock::now() + picks_wait();
+    poke_locked();
+    return true;
+}
+
+bool ReplDesk::pick(ui::PicksKey key) {
+    const std::scoped_lock lock(mutex_);
+    if (!picks_) {
+        return false;
+    }
+    if (picks_->key(key)) {
+        picks_until_ = std::chrono::steady_clock::now() + picks_wait();
+        poke_locked();
+    }
+    return true;
+}
+
+void ReplDesk::typing(std::string_view input) {
+    const std::scoped_lock lock(mutex_);
+    typing_ = !input.empty();
+    begun_ = begun_ && typing_;
+    if (picks_) {
+        picks_until_ = std::chrono::steady_clock::now() + picks_wait();
+    }
+}
+
+boost::asio::awaitable<std::vector<agent::Decision>>
+ReplDesk::ask(std::vector<agent::Question> questions) {
+    std::vector<ui::Pick> picks;
+    for (auto& q : questions) {
+        picks.push_back({.question = clean(q.text), .options = {}, .why = clean(q.why)});
+        std::ranges::transform(q.options,
+                               std::back_inserter(picks.back().options),
+                               [this](const std::string& o) { return clean(o); });
+    }
+
+    // Off the screen however the wait ends: an answer, or an Esc, which ends it by throwing.
+    class Shown {
+    public:
+        Shown(ReplDesk& desk, std::vector<ui::Pick> shown) : desk_(desk) {
+            const std::scoped_lock lock(desk_.mutex_);
+            desk_.picks_.emplace(std::move(shown));
+            desk_.picks_until_ = std::chrono::steady_clock::now() + picks_wait();
+            desk_.begun_ = desk_.typing_;
+            desk_.poke_locked();
+        }
+
+        ~Shown() {
+            const std::scoped_lock lock(desk_.mutex_);
+            desk_.picks_.reset();
+            desk_.begun_ = false;
+            desk_.poke_locked();
+        }
+
+        Shown(const Shown&) = delete;
+        Shown& operator=(const Shown&) = delete;
+        Shown(Shown&&) = delete;
+        Shown& operator=(Shown&&) = delete;
+
+        // The picks once they are settled.
+        [[nodiscard]] std::optional<std::vector<ui::Pick>> settled() const {
+            const std::scoped_lock lock(desk_.mutex_);
+            if (!desk_.picks_->accepted() &&
+                std::chrono::steady_clock::now() < desk_.picks_until_) {
+                return std::nullopt;
+            }
+            return desk_.picks_->picks();
+        }
+
+    private:
+        ReplDesk& desk_;
+    };
+
+    const Shown shown(*this, std::move(picks));
+    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+    for (;;) {
+        if (const auto settled = shown.settled()) {
+            std::vector<agent::Decision> out;
+            for (std::size_t i = 0; i < settled->size(); ++i) {
+                const auto& p = (*settled)[i];
+                out.push_back({.question = std::move(questions[i].text),
+                               .answer = p.own.empty() ? questions[i].options.at(p.chosen) : p.own,
+                               .by_user = p.touched});
+            }
+            co_return out;
+        }
+        timer.expires_after(kPicksPoll);
+        co_await timer.async_wait(boost::asio::use_awaitable);
+    }
+}
+
+void ReplDesk::decided(const std::vector<agent::Decision>& decisions) {
+    std::vector<std::string> lines;
+    for (const auto& d : decisions) {
+        lines.push_back(brief(agent::decision_line(d)));
+        say("decided: " + lines.back());
+    }
+    board_.decide(std::move(lines));
 }
 
 void ReplDesk::enqueue(const ui::Input& input) {
@@ -449,6 +576,12 @@ void ReplDesk::run(const Job& job) {
         board_.begin(brief(goal), job.command, session_.ledger().totals());
         if (goes_on) {
             board_.seed_todo(session_.todo());
+            std::vector<std::string> lines;
+            std::ranges::transform(
+                unfinished->decided, std::back_inserter(lines), [this](const auto& d) {
+                    return brief(agent::decision_line(d));
+                });
+            board_.decide(std::move(lines));
         }
         const std::scoped_lock lock(mutex_);
         schedule_ = ui::PulseSchedule{pulse_interval()};
@@ -995,6 +1128,11 @@ void ReplDesk::wait_tick(const std::stop_token& stop) {
 std::vector<std::string> ReplDesk::frame_locked(const ui::RunView& view) const {
     std::vector<std::string> frame;
     const bool running = has_run_locked();
+    if (picks_) {
+        const auto left = std::chrono::ceil<std::chrono::seconds>(picks_until_ -
+                                                                  std::chrono::steady_clock::now());
+        frame = picks_->render(width(), left, style_);
+    }
     if (compacting_) {
         frame.emplace_back(" ● compacting the conversation · Esc stops it");
     } else if (running) {
@@ -1033,6 +1171,11 @@ TitleState ReplDesk::title_locked(const ui::RunView& view) const {
     // How a run ended shows, and rings, once the REPL takes what runs between two.
     t.state = running_ && !compacting_ ? RunState::working : state_;
     t.reason = state_reason_;
+    if (picks_) {
+        const auto n = picks_->picks().size();
+        t.state = RunState::asking;
+        t.reason = std::format("{} pick{}", n, n == 1 ? "" : "s");
+    }
     if (t.state != RunState::working) {
         return t;
     }

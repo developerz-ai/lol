@@ -1,0 +1,16 @@
+ ? Before I start: 2 picks (defaults in 60 s)
+ ▸ Pay for a coding plan to run workers on GLM?   ▸ no, use the router   yes
+   Pricing page style                             ▸ match the docs site   bold landing   plain
+   why: workers cost a third
+ ←/→ choose · ↑/↓ next pick · Enter accepts all · or type your own · Esc pauses
+\e[1m ? Before I start: 2 picks (accepting in 42 s)\e[22m
+   Pay for a coding plan to run workers on GLM?   \e[2mno, use the router\e[22m   \e[2myes\e[22m   \e[1m▸ only for this month\e[22m
+ \e[36m▸\e[39m Pricing page style                             \e[1m▸ match the docs site\e[22m   \e[2mbold landing\e[22m   \e[2mplain\e[22m
+\e[2m ←/→ choose · ↑/↓ next pick · Enter accepts all · or type your own · Esc pauses\e[22m
+ ? Before I start: 2 picks (accepting in 42…
+   Pay for a coding plan to run workers on
+   GLM?
+     ▸ only for this month
+ ▸ Pricing page style
+     ▸ match the docs site  1/3
+ ←/→ choose · ↑/↓ next pick · Enter accepts…
