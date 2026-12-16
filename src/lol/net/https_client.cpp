@@ -200,6 +200,19 @@ struct Connection {
     beast::flat_buffer buffer;
     std::unique_ptr<std::array<char, kReadBuffer>> body; // allocated on first body read
     Clock::time_point idle_since;
+    Clock::time_point deadline = Clock::time_point::max();
+    // An operation ended past its deadline. Beast's timeout handler for it may still be queued on
+    // that request's strand and reads the stream's state when it runs: on a pooled connection, the
+    // next request's strand writes that state. Never pooled.
+    bool late = false;
+
+    void expires_after(std::chrono::milliseconds timeout) {
+        deadline = Clock::now() + timeout; // not after Beast's own
+        tcp().expires_after(timeout);
+    }
+
+    // After every operation expires_after() covered.
+    void finished() { late = late || Clock::now() >= deadline; }
 
     // One call site for both stream types: f(stream) must return the same type.
     template <class F>
@@ -841,6 +854,7 @@ ClientCore::connect(const Url& url,
     ++connects;
     tune_socket(*socket);
     beast::tcp_stream stream(std::move(*socket));
+    const auto first_deadline = Clock::now() + options.connect_timeout; // the tunnel's, at most
     if (proxy && url.tls) {
         if (auto ok = co_await tunnel(stream, url, *proxy); !ok) {
             co_return std::unexpected(std::move(ok.error()));
@@ -851,7 +865,9 @@ ClientCore::connect(const Url& url,
         if (!tls) {
             co_return std::unexpected(std::move(tls.error()));
         }
-        co_return std::make_unique<Connection>(std::move(key), url.host, owner, std::move(*tls));
+        auto conn = std::make_unique<Connection>(std::move(key), url.host, owner, std::move(*tls));
+        conn->late = Clock::now() >= first_deadline; // see Connection::late
+        co_return conn;
     }
     co_return std::make_unique<Connection>(std::move(key), url.host, owner, std::move(stream));
 }
@@ -880,7 +896,8 @@ struct Stream::Impl {
         }
         // Bytes already buffered past this response belong to no request: never pool them.
         // A 101 switched the socket to another protocol: never HTTP again.
-        if (!error && parser->is_done() && parser->keep_alive() && conn->buffer.size() == 0 &&
+        if (!error && !conn->late && parser->is_done() && parser->keep_alive() &&
+            conn->buffer.size() == 0 &&
             parser->get().result() != http::status::switching_protocols) {
             client->release(std::move(conn));
         } else {
@@ -978,10 +995,11 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
         }
         // A raw read, so the idle timeout restarts on every byte, chunk framing included
         // (Beast's read_some waits under one deadline until it can parse something).
-        s.conn->tcp().expires_after(s.idle_timeout);
+        s.conn->expires_after(s.idle_timeout);
         auto [ec, n] = co_await s.conn->with_stream([&](auto& stream) {
             return stream.async_read_some(buffer.prepare(kReadBuffer), kTuple);
         });
+        s.conn->finished();
         buffer.commit(n);
         if ((co_await asio::this_coro::cancellation_state).cancelled() !=
             asio::cancellation_type::none) {
@@ -1057,9 +1075,10 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         impl->url = std::format("{}{}", url.origin(), url.target);
         impl->idle_timeout = request.idle_timeout;
         Connection& c = *impl->conn;
-        c.tcp().expires_after(request.idle_timeout);
+        c.expires_after(request.idle_timeout);
         auto [wec, wn] = co_await c.with_stream(
             [&](auto& stream) { return http::async_write(stream, req, kTuple); });
+        c.finished();
         boost::system::error_code ec = wec;
         bool answered = false; // any response byte arrived: a replay could duplicate the request
         unsigned interim = 0;
@@ -1089,10 +1108,11 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
                     continue;
                 }
             }
-            c.tcp().expires_after(request.idle_timeout);
+            c.expires_after(request.idle_timeout);
             auto [rec, rn] = co_await c.with_stream([&](auto& stream) {
                 return stream.async_read_some(c.buffer.prepare(kHeadRead), kTuple);
             });
+            c.finished();
             c.buffer.commit(rn);
             answered = answered || rn > 0;
             ec = rec;

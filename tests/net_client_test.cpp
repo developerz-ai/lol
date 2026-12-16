@@ -421,6 +421,25 @@ TEST_CASE("client: idle connections expire from the pool", "[net][client][pool]"
     CHECK(client.stats().reused == 0);
 }
 
+TEST_CASE("client: a connection whose response ended past its deadline is not pooled",
+          "[net][client][pool][concurrency]") {
+    // The io thread is busy while the response arrives and the deadline passes, so both are ready
+    // at once: the request succeeds, and its timeout handler is still queued behind it.
+    const FakeServer server([](const Received& r) {
+        return r.target == "/late" ? Script{Pause{100ms}, Send{http_response(200, "ok")}} : ok();
+    });
+    asio::io_context ioc;
+    HttpsClient client;
+    asio::steady_timer busy(ioc, 50ms);
+    busy.async_wait([](const boost::system::error_code&) { std::this_thread::sleep_for(600ms); });
+    const auto late = run(ioc, client.request({.url = server.url("/late"), .idle_timeout = 300ms}));
+    REQUIRE(late.has_value());
+    CHECK(late->body == "ok");
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().connects == 2);
+    CHECK(client.stats().reused == 0);
+}
+
 TEST_CASE("client: a pooled connection the server closed is replaced", "[net][client][pool]") {
     const FakeServer server(
         [](const Received&) { return Script{Send{http_response(200, "ok")}, Close{}}; });
