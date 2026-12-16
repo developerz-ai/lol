@@ -61,7 +61,7 @@ Overlay port: `vcpkg-ports/isocline` (registered in `vcpkg-configuration.json`),
 | TOML config | **toml++** | 3.5.1 | MIT | Header-only, C++17+, good error messages with source positions. Config at `~/.lol/config.toml` + project `.lol/config.toml`. JSON config reuses Boost.JSON. |
 | Grep / glob tools | **Shell out to `rg --json`** when on PATH; fallback **Boost.Regex** + `std::filesystem` walk + own `**` glob matcher (about 100 LOC on `fnmatch(FNM_PATHNAME)` per segment) | ripgrep (user's), Boost 1.92 | BSL-1.0 | rg is faster than anything we would write and honors .gitignore. Boost.Regex throws `error_complexity` on catastrophic patterns, which guards against regexes the model emits, and adds no new dependency. **RE2 rejected**: it would pull in Abseil, a heavy build for a fallback path. |
 | Logging | **spdlog** (external fmt) | 1.17.0 | MIT | Async rotating file sink `~/.lol/logs/lol.log`. **Never log to stdout/stderr in REPL mode.** `LOL_LOG=debug`. |
-| Allocator (Linux dist) | **mimalloc** (static) | 3.5.3 | MIT | musl's malloc is slow under multithreaded JSON and string churn. Link `mimalloc-static` first. |
+| Allocator (Linux dist) | **musl's own** | — | — | mimalloc was picked here for churn, then measured: no faster, over the memory budgets ([12 § Allocator](../idea/12-architecture.md)). |
 | Testing | **Catch2 v3** | vcpkg 3.16.1 | BSL-1.0 | `catch_discover_tests` gives per-test CTest entries, matchers, generators, built-in benchmarks, JUnit reporter for CI. doctest 2.5.3 compiles faster but has a thinner feature set. Integration tests replay recorded SSE fixtures through a local Beast server on `127.0.0.1:0`. |
 | Format / lint | clang-format + clang-tidy (22 locally) | — | Apache-2.0 | Configs in section 9. Run clang-tidy via `run-clang-tidy -p build/debug` in CI, not on every compile. |
 
@@ -83,7 +83,7 @@ Not needed: cpr, curl, glaze, nlohmann/json (3.12.0 is fine but redundant next t
 **Linux: fully static musl binaries built inside Alpine** (`alpine:3.23`, GCC 15.2) on native x86_64 and arm64 GitHub runners.
 - The binary runs on any distro (glibc or musl, NixOS included) with no glibc version floor.
 - Why not static glibc: `getaddrinfo` (which Asio's resolver uses) and `getpwuid` go through NSS and `dlopen` shared libs at runtime. Static glibc warns, and the result breaks across distros. **Fallback** if musl causes trouble: build on an old-glibc image (e.g. manylinux_2_28 or Debian 11) with `-static-libstdc++ -static-libgcc`, vcpkg static deps, and only glibc dynamic. That runs on glibc ≥ 2.28.
-- musl caveats, mitigated: slow malloc (fixed by mimalloc); DNS resolver ignores NSS but reads `/etc/resolv.conf` + `/etc/hosts`, with TCP fallback since musl 1.2.4; locale is C.UTF-8 only, which is fine. vcpkg on Alpine and arm64 needs `VCPKG_FORCE_SYSTEM_BINARIES=1`.
+- musl caveats, mitigated: malloc slower than glibc's under churn (measured fine for lol: [12 § Allocator](../idea/12-architecture.md)); DNS resolver ignores NSS but reads `/etc/resolv.conf` + `/etc/hosts`, with TCP fallback since musl 1.2.4; locale is C.UTF-8 only, which is fine. vcpkg on Alpine and arm64 needs `VCPKG_FORCE_SYSTEM_BINARIES=1`.
 - zig cc: rejected. It adds a toolchain we do not otherwise need, vcpkg integration is awkward, and its bundled libc++ lags.
 
 **macOS arm64:** AppleClang (Xcode 27 on the `macos-26` runner, clang 21) with `arm64-osx` triplet static deps, linked against the OS libc++ and libSystem dynamically (the only option, and they are always present). `CMAKE_OSX_DEPLOYMENT_TARGET=14.0`. Ad-hoc `codesign -s -` (arm64 requires a signature, and the linker adds one, but re-sign after `strip`). Notarization is unnecessary for a CLI fetched by curl or by `lol update`, because quarantine xattrs are only added by browsers and other LSQuarantine-aware apps. Use Homebrew LLVM only for dev, never for dist (it would add a dylib dependency on brew's libc++).
@@ -172,8 +172,7 @@ vcpkg-ports/isocline/  tests/
     "fmt",
     "spdlog",
     "tomlplusplus",
-    "md4c",
-    { "name": "mimalloc", "platform": "linux" }
+    "md4c"
   ],
   "features": {
     "tests": { "description": "Unit tests", "dependencies": ["catch2"] }
@@ -215,9 +214,6 @@ find_package(fmt CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_package(mimalloc CONFIG REQUIRED)
-endif()
 
 # isocline: vcpkg overlay port (vcpkg-ports/isocline), not in the registry
 find_package(isocline CONFIG REQUIRED)
@@ -284,9 +280,6 @@ target_precompile_headers(lol_core PRIVATE
 # ---- executable ------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core CLI11::CLI11)
-if(TARGET mimalloc-static)
-  target_link_libraries(lol PRIVATE mimalloc-static)   # musl malloc is slow; mimalloc overrides it
-endif()
 
 if(LOL_FULLY_STATIC)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")

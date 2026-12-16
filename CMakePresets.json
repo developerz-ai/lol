@@ -24,7 +24,7 @@
       "name": "release",
       "displayName": "Release: -O2 + LTO, host libc",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "CMAKE_CXX_FLAGS_RELEASE": "-O2 -DNDEBUG", "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON" }
     },
     {
       "name": "asan",
