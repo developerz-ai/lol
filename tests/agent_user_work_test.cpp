@@ -1,0 +1,199 @@
+// contracts § 4: what was uncommitted before the request, and the evidence that sets it apart.
+#include "lol/agent/files.hpp"
+#include "lol/agent/judge.hpp"
+#include "lol/agent/user_work.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <utility>
+
+using namespace lol::agent;
+using namespace lol::agent::test;
+namespace asio = boost::asio;
+namespace guards = lol::guards;
+
+namespace {
+
+void commit_all(const TempDir& dir) {
+    REQUIRE(run_sh(dir.path(),
+                   "git init -q && git add -A && git -c user.email=t@t -c user.name=t "
+                   "commit -q -m init")
+                .exit_code == 0);
+}
+
+guards::UserWork
+record(Shell& shell, const std::filesystem::path& cwd, UserWorkLimits limits = {}) {
+    return run_co(
+        [](Shell& sh, std::filesystem::path d, UserWorkLimits l)
+            -> asio::awaitable<guards::UserWork> { co_return co_await record_user_work(sh, d, l); },
+        shell,
+        cwd,
+        limits);
+}
+
+Evidence collect(Shell& shell, const std::filesystem::path& cwd, const guards::UserWork& work) {
+    const CommandLog log;
+    return run_co(
+        [](Shell& sh, std::filesystem::path d, guards::UserWork w, const CommandLog& l)
+            -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d, "HEAD", std::move(w));
+            co_return co_await c.collect("done", l, "goal");
+        },
+        shell,
+        cwd,
+        work,
+        log);
+}
+
+std::string bytes_of(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+} // namespace
+
+TEST_CASE("user work: every dirty path is recorded and nothing is touched",
+          "[agent][judge][slow]") {
+    TempDir dir;
+    RealShell shell;
+    dir.write("pkg/a.txt", "one\n");
+    dir.write("gone.txt", "one\n");
+    dir.write("old.txt", "some text to move\n");
+    dir.write("clean.txt", "one\n");
+    commit_all(dir);
+    dir.write("pkg/a.txt", "two\n");
+    dir.write("n\xc3\xa9w dir/new.txt", "new\n");
+    std::filesystem::remove(dir.path() / "gone.txt");
+    REQUIRE(run_sh(dir.path(), "git mv old.txt moved.txt && touch clean.txt").exit_code == 0);
+    const auto index = bytes_of(dir.path() / ".git/index");
+
+    const auto work = record(shell, dir.path() / "pkg"); // from a subdirectory
+    CHECK(work.incomplete.empty());
+    CHECK(work.root == std::filesystem::canonical(dir.path()));
+    std::string paths;
+    for (const auto& file : work.files) {
+        paths += file.path + (file.untracked ? "?\n" : "\n");
+        CHECK(file.hash == entry_fingerprint(work.root / file.path));
+    }
+    CHECK(paths == "gone.txt\nmoved.txt\nn\xc3\xa9w dir/new.txt?\nold.txt\npkg/a.txt\n");
+    CHECK(bytes_of(dir.path() / ".git/index") == index);
+    CHECK_FALSE(std::filesystem::exists(dir.path() / ".git/index.lock"));
+}
+
+TEST_CASE("user work: past its limits the record gets coarser, then says there is none",
+          "[agent][judge][slow]") {
+    TempDir dir;
+    RealShell shell;
+    dir.write("a.txt", "one\n");
+    commit_all(dir);
+    dir.write("a.txt", "longer than the limit\n");
+    for (const auto* name : {"d/1", "d/2", "d/3", "d/sub/4"}) {
+        dir.write(name, "x");
+    }
+    const auto coarse = record(shell, dir.path(), {.files = 3, .hashed = 5});
+    CHECK(coarse.incomplete.empty());
+    REQUIRE(coarse.files.size() == 2);
+    CHECK(coarse.files[0] == guards::UserFile{.path = "a.txt", .hash = {}, .untracked = false});
+    CHECK(coarse.files[1] == guards::UserFile{.path = "d/", .hash = {}, .untracked = true});
+    CHECK(coarse.find("d/sub/4") == &coarse.files[1]);
+    CHECK(coarse.find("dx") == nullptr);
+
+    const auto none = record(shell, dir.path(), {.files = 1});
+    CHECK(none.files.empty());
+    CHECK(none.incomplete == "more than 1 uncommitted files");
+
+    const auto late = record(shell, dir.path(), {.time = std::chrono::milliseconds{-1}});
+    REQUIRE(late.files.size() == 5);
+    CHECK_FALSE(late.files.front().hash.has_value());
+}
+
+TEST_CASE("user work: a git that does not answer leaves no record, and says so", "[agent][judge]") {
+    const TempDir dir;
+    FakeShell hung;
+    hung.fail("git rev-parse", "timed out after 10 s");
+    CHECK(record(hung, dir.path()).incomplete == "git: timed out after 10 s");
+    FakeShell broken;
+    broken.on("git rev-parse", 0, dir.path().string() + "\n");
+    broken.on("git --no-optional-locks status", 128, "");
+    CHECK(record(broken, dir.path()).incomplete == "git status: exit 128");
+}
+
+TEST_CASE("user work: outside git it is every file there", "[agent][judge]") {
+    const TempDir dir;
+    FakeShell none;
+    none.on("git rev-parse", 128, "");
+    dir.write("a/b.txt", "x");
+    dir.write("c.txt", "x");
+    dir.write("tmp/lol/scratch.txt", "x");
+    const auto work = record(none, dir.path());
+    REQUIRE(work.files.size() == 2);
+    CHECK(work.files[0].path == "a/b.txt");
+    CHECK(work.files[0].untracked);
+    CHECK_FALSE(record(none, dir.path(), {.files = 1}).incomplete.empty());
+}
+
+TEST_CASE("evidence: the user's uncommitted work is set apart from the run's changes",
+          "[agent][judge][slow]") {
+    TempDir dir;
+    RealShell shell;
+    for (const auto* name : {"user.txt", "both.txt", "run.txt", "restored.txt"}) {
+        dir.write(name, "one\n");
+    }
+    commit_all(dir);
+    for (const auto* name : {"user.txt", "both.txt", "restored.txt", "user-new.txt"}) {
+        dir.write(name, "one\nuser\n");
+    }
+    const auto work = record(shell, dir.path());
+    const auto untouched = collect(shell, dir.path(), work);
+    CHECK(untouched.diff_stat.empty());
+    CHECK(untouched.user_work == "- both.txt\n- restored.txt\n- user-new.txt\n- user.txt");
+    CHECK(untouched.render().contains("(no changes)"));
+
+    dir.write("both.txt", "one\nuser\nrun\n");
+    dir.write("run.txt", "one\nrun\n");
+    dir.write("run-new.txt", "run\n");
+    dir.write("restored.txt", "one\n");
+    const auto ev = collect(shell, dir.path(), work);
+    CHECK(ev.diff_stat == "both.txt | +2 -0 (the user's uncommitted work was in it before the "
+                          "request; changed further since)\nrun.txt | +1 -0\nnew file run-new.txt");
+    CHECK(ev.user_work == "- both.txt (changed further since)\n- restored.txt (no longer there as "
+                          "it was)\n- user-new.txt\n- user.txt");
+    CHECK(ev.fingerprint() != untouched.fingerprint());
+}
+
+TEST_CASE("evidence: without a record nothing is said about who changed what",
+          "[agent][judge][slow]") {
+    TempDir dir;
+    RealShell shell;
+    dir.write("a.txt", "one\n");
+    commit_all(dir);
+    dir.write("a.txt", "two\n");
+    const auto ev = collect(
+        shell, dir.path(), {.root = dir.path(), .files = {}, .incomplete = "git: timed out"});
+    CHECK(ev.diff_stat == "a.txt | +1 -1");
+    CHECK(ev.user_work == "unknown (git: timed out): who made which of these changes is not known");
+}
+
+TEST_CASE("evidence: long lists are cut and say how much is missing", "[agent][judge]") {
+    const TempDir dir;
+    FakeShell shell;
+    std::string numstat;
+    guards::UserWork work{.root = dir.path(), .files = {}, .incomplete = {}};
+    for (int i = 0; i < 300; ++i) {
+        numstat += std::format("1\t0\trun{:03}", i);
+        numstat.push_back('\0');
+        work.files.push_back({.path = std::format("user{:03}", i), .hash = 0, .untracked = false});
+    }
+    shell.on("git diff", 0, numstat);
+    shell.on("git status", 0, "");
+    shell.on("command -v gh", 127, "");
+    const auto ev = collect(shell, dir.path(), work);
+    CHECK(ev.diff_stat.ends_with("run199 | +1 -0\n… and 100 more"));
+    CHECK(ev.user_work.ends_with("- user049\n… and 250 more"));
+}

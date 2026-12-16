@@ -13,8 +13,11 @@
 
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <expected>
 #include <memory>
+#include <optional>
 #include <print>
 #include <span>
 #include <thread>
@@ -23,6 +26,11 @@
 namespace lol::app {
 
 namespace {
+
+// The answer to where the cursor is takes a round trip to the terminal: the session opens
+// meanwhile, and only what is left of this is waited for. A terminal that never answers, or over a
+// slower line, gets the prompt on its last row.
+constexpr std::chrono::milliseconds kCursorAnswer{50};
 
 struct Window {
     ui::Screen& screen;
@@ -122,15 +130,28 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         std::println(stderr, "lol: {}", guard.error().message);
         return code(Exit::config);
     }
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
+    const char* const term = std::getenv("TERM");
+    const bool edits = ui::can_edit(term);
+    // Until lol leaves: between two prompts nothing typed or answered is echoed into the screen.
+    // Without a line editor the terminal's own echo and Backspace are all there is.
+    std::optional<std::expected<ui::RawMode, ui::Error>> quiet;
+    if (edits) {
+        quiet.emplace(ui::RawMode::quiet(STDIN_FILENO));
+        if (!*quiet) {
+            std::println(stderr, "lol: {}", quiet->error().message);
+            return code(Exit::config);
+        }
+    }
     ui::FdSink sink(STDOUT_FILENO);
+    const bool asked = edits && ui::ask_cursor(sink).has_value();
+    const auto answer_by = std::chrono::steady_clock::now() + kCursorAnswer;
     const auto size = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{});
     // --width is the subagent cap (docs/idea/05-subagents.md), the session's business; the
     // render width is the terminal's.
     const auto width = size.cols;
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
     const char* const no_color = std::getenv("NO_COLOR");
-    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
-    const char* const term = std::getenv("TERM");
     const ui::Style style{.color = ui::color_enabled(true, no_color, term)};
     ui::Screen screen(sink,
                       ui::Screen::Options{.size = size,
@@ -138,18 +159,31 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                                           .prompt_marker = "❯ ",
                                           .sync = true,
                                           .min_frame = std::chrono::milliseconds{100}});
-    const auto row = ui::cursor_row(STDIN_FILENO, sink, std::chrono::milliseconds{200});
-    if (auto opened = screen.open(row.value_or(size.rows)); !opened) {
-        std::println(stderr, "lol: {}", opened.error().message);
-        return code(Exit::config);
-    }
     ScreenObserver out(screen, style, width);
-    const auto pick = [&screen, &style](std::span<const store::Session> sessions) {
+    // Once: for the picker, else when the session is there.
+    std::optional<std::expected<void, ui::Error>> opened;
+    const auto open_screen = [&] {
+        if (!opened) {
+            const auto row = asked ? ui::cursor_row(STDIN_FILENO, answer_by) : size.rows;
+            opened = screen.open(row.value_or(size.rows));
+        }
+        return *opened;
+    };
+    const auto pick =
+        [&](std::span<const store::Session> sessions) -> std::expected<std::size_t, Error> {
+        if (auto ok = open_screen(); !ok) {
+            return std::unexpected(
+                Error{.exit = Exit::config, .message = ok.error().message, .fix = {}});
+        }
         return pick_session(screen, style, sessions);
     };
     std::unique_ptr<RunBoard> board; // outlives the session, whose agents report to it to the end
     auto session =
         Session::open(Launch{.run = run, .cwd = cwd, .pick = pick, .resume_id = {}}, &out);
+    if (const auto ok = open_screen(); !ok) {
+        std::println(stderr, "lol: {}", ok.error().message);
+        return code(Exit::config);
+    }
     if (!session) {
         if (auto closed = screen.close(); !closed) {
             std::println(stderr, "lol: {}", closed.error().message);

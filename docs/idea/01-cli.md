@@ -18,7 +18,7 @@ lol update                  self-update from GitHub Releases (sha256-checked, at
 lol -v | --version          version (planned: commit + build date; a hash taken at configure time goes stale)
 lol -h | --help             this table
 ```
-Stdin is input: `git diff | lol -p "review this"`.
+Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`.
 
 ## In the REPL
 | Command | Does |

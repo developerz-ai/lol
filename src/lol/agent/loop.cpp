@@ -21,7 +21,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <format>
+#include <limits>
 
 namespace lol::agent {
 
@@ -385,6 +387,13 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
                 services_.commands->record(
                     CommandRecord{spec_.name, string_arg(call, "command"), *code, started_epoch});
             }
+        } else if (call.name == "task" && services_.commands != nullptr) {
+            // What it reports is not a check of the tree, so no later edit makes it stale.
+            services_.commands->record(CommandRecord{
+                .agent = spec_.name,
+                .command = std::format("task: {}", first_line(string_arg(call, "prompt"))),
+                .exit_code = outcome.result.is_error ? 1 : 0,
+                .epoch = std::numeric_limits<std::uint64_t>::max()});
         }
         // A successful state-changing call starts a new situation at once: identical reads or
         // test runs after it, even later in the same reply, are not a loop.

@@ -190,8 +190,12 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         co_return fail("command is empty");
     }
     auto& svc = ctx.services;
-    const auto verdict =
-        guards::inspect_command(command, {.repo_root = ctx.repo_root, .cwd = ctx.cwd});
+    const auto user_work = svc.user_work ? svc.user_work() : nullptr;
+    const auto verdict = guards::inspect_command(command,
+                                                 {.repo_root = ctx.repo_root,
+                                                  .cwd = ctx.cwd,
+                                                  .scratch = ctx.scratch_dir,
+                                                  .user_work = user_work.get()});
     if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
         co_return fail(r->message);
     }

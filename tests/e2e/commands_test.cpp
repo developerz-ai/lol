@@ -179,9 +179,33 @@ TEST_CASE("e2e: /undo takes back lol's edit, never the user's", "[e2e]") {
     std::ofstream(notes) << "by lol\n";
     repl.mark();
     repl.type("/undo");
-    CHECK(repl.shows("undone: "));
-    CHECK(repl.shows("a step also ran commands (bash)"));
+    CHECK(repl.shows("/undo: removed "));
+    CHECK(repl.shows("commands (bash) ran in that step or since"));
     CHECK_FALSE(std::filesystem::exists(notes));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: the REPL shows a command that deletes, and /undo claims nothing it did not do",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"w", "write", R"({"path":"slept.txt","content":"by lol\n"})"}},
+                {Call{"b", "bash", R"({"command":"git status --short && rm -rf slept.txt"})"}},
+                {Say{report("cleaned up")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start();
+    repl.type("clean up");
+    REQUIRE(repl.done());
+    INFO(repl.out());
+    CHECK(repl.out().contains("bash rm -rf slept.txt"));
+    repl.mark();
+    repl.type("/undo");
+    CHECK(repl.shows("nothing to undo, already gone: "));
+    CHECK(repl.shows("what they changed or deleted is not undone"));
+    CHECK_FALSE(repl.since().contains("removed "));
+    repl.mark();
+    repl.type("/undo");
+    CHECK(repl.shows("no edit left to undo"));
     CHECK(repl.quit());
 }
 

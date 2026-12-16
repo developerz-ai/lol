@@ -6,7 +6,7 @@ Goal:
 Done-when list:
 {{done_when}}
 
-Evidence from the run (final message, commands run with exit codes, diff stat, PR states, status.yml):
+Evidence from the run (final message, commands and task calls run with exit codes, what changed, what the user had uncommitted before, PR states, status.yml):
 {{evidence}}
 
 Rules:
@@ -15,6 +15,7 @@ Rules:
 - An item is met only when the evidence contains a tool result from this run that proves it. Claims ("should work", "tests pass" without the command) prove nothing.
 - An item the run explicitly deferred with a concrete reason outside the agent's power (spending money, a missing credential it searched for) counts as resolved-deferred. "Later", "a follow-up PR" or "out of time" is not such a reason.
 - A question to the user in the final message is not a valid stop: it is a gap ("decide it yourself").
+- Judge whether the goal is met, not whether the tree is tidy. A change outside the goal is no gap. What was uncommitted before the request is the user's: never ask for it, or for any change the evidence does not show this run made, to be reverted, restored, cleaned up or deleted, because the agent obeys and the user's only copy is gone.
 - Be strict and brief.
 
 Answer with JSON only:

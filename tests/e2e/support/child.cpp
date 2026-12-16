@@ -286,7 +286,7 @@ bool Child::write(std::string_view bytes) {
 
 bool Child::raw_terminal() const {
     termios t{};
-    return in_fd_ >= 0 && ::tcgetattr(in_fd_, &t) == 0 && (t.c_lflag & ECHO) == 0;
+    return in_fd_ >= 0 && ::tcgetattr(in_fd_, &t) == 0 && (t.c_lflag & IEXTEN) == 0;
 }
 
 void Child::signal(int sig) const {
