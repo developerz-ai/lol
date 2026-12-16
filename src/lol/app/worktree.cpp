@@ -524,7 +524,10 @@ ensure_worktree(const fs::path& repo_root, std::string_view name, const RunComma
                       "worktree setup `{}` failed: {}",
                       *wt.setup,
                       r ? std::string{trim(tail(r->err.empty() ? r->out : r->err))} : r.error()),
-                  .fix = std::format("cd {} && {}", shell_word(wt.path.string()), *wt.setup)});
+                  .fix = std::format("cd {} && {} -c {}",
+                                     shell_word(wt.path.string()),
+                                     setup->shell,
+                                     shell_word(setup->line))});
     }
     if (auto ok = append_lines(marker, {}, {*wt.setup}); !ok) {
         return std::unexpected(ok.error());
