@@ -322,10 +322,11 @@ std::string excerpt(std::string_view tool, std::string_view result) {
         return std::string(result);
     }
     if (tool != "bash" && tool != "task") {
-        return std::format("{}\n[… {} bytes in all]", head_of(result, kExcerptMax), result.size());
+        const auto head = head_of(result, kExcerptMax);
+        return std::format("{}\n[cut: the first {} of {} bytes]", head, head.size(), result.size());
     }
-    return std::format(
-        "[{} bytes in all, the end of them: …]\n{}", result.size(), tail_of(result, kExcerptMax));
+    const auto tail = tail_of(result, kExcerptMax);
+    return std::format("[cut: the last {} of {} bytes]\n{}", tail.size(), result.size(), tail);
 }
 
 void CommandLog::record(CommandRecord record) {
@@ -435,7 +436,7 @@ std::string Evidence::render() const {
                conversation;
     }
     out += std::format("\n\nCommands run this session, and every other tool call (the last {}; "
-                       "their output below them, cut):\n",
+                       "their output below them, whole unless a line says it was cut):\n",
                        kEvidenceCommands);
     if (commands.empty()) {
         out += "(none: no command was run in this session)\n";

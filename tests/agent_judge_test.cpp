@@ -443,7 +443,7 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     }
     const auto head = excerpt("read", "a" + wide);
     CHECK(head.starts_with("a\xc3\xa9"));
-    CHECK(head.ends_with("\xa9\n[… 3001 bytes in all]"));
+    CHECK(head.ends_with("\xa9\n[cut: the first 1199 of 3001 bytes]"));
     // And none inside a word, which may be half a key.
     const auto cut = excerpt("bash",
                              std::string(2000, 'x') + " KEY" + std::string(100, 'k') + " " +
@@ -453,6 +453,21 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     CHECK(tail.contains("…]\n\xc3\xa9"));
     CHECK(tail.ends_with("\xa9"
                          "a"));
+}
+
+TEST_CASE("evidence: only an output that was cut says so", "[agent][judge]") {
+    const std::string lines = "first\nlast";
+    CHECK(excerpt("read", lines) == lines);
+    CHECK(excerpt("bash", lines) == lines);
+    const std::string big(5000, 'x');
+    CHECK(excerpt("read", big).contains("[cut: the first "));
+    CHECK(excerpt("bash", big).starts_with("[cut: the last "));
+
+    Evidence ev;
+    ev.commands = {{.agent = "main", .command = "calc.py", .tool = "read", .output = lines}};
+    const auto text = ev.render();
+    CHECK(text.contains("whole unless a line says it was cut"));
+    CHECK_FALSE(text.contains("[cut"));
 }
 
 TEST_CASE("evidence: the proof stays listed however much was read after it", "[agent][judge]") {

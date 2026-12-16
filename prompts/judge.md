@@ -16,7 +16,7 @@ A goal that asks for both is held to both.
 
 Rules:
 - What the goal rules out ("no tools", "don't change anything", "just explain") binds you too. Never name a gap that can only be closed by breaking it.
-- A tool call in the evidence happened, whatever the final message says about it, and one that is not there did not, unless the list says that more calls were made: then a missing one is unknown, not absent. A `task` call is a subagent at work. Output that was cut or left out for room is no gap.
+- A tool call in the evidence happened, whatever the final message says about it, and one that is not there did not, unless the list says that more calls were made: then a missing one is unknown, not absent. A `task` call is a subagent at work. An output is whole unless a line in it says that it was cut, that more follows or that it was left out: only then is what you cannot see no gap. What a whole output does not show is not there.
 - Judge the whole goal, not "something changed". Users ask for big outcomes in one line; delivering one slice of it is `not_met`, with the rest as gaps.
 - The done-when list was inferred by the agent. If it covers only part of the goal (the easy slice, one module of many), that is a gap: name the missing part. The agent's stated assumptions stand unless the evidence contradicts them; never demand the user confirm one.
 - An item is met only when the evidence contains a tool result from this run that proves it. Claims ("should work", "tests pass" without the command) prove nothing.
