@@ -184,6 +184,14 @@ TEST_CASE("app facts: commands that delete, restore or publish are worth a line"
           std::vector<std::string>{"xargs -n 1 rm -f"});
     CHECK(final_commands(shell("for f in a b; do rm $f; done")) ==
           std::vector<std::string>{"do rm $f"});
+    // Neither a comment nor a here-document quotes what follows, and what they say does not run.
+    CHECK(final_commands(shell("# it's old: rm a\nls # don't; rm b\nrm c")) ==
+          std::vector<std::string>{"rm c"});
+    CHECK(final_commands(shell("cat > f <<'EOF'\nit's\nrm a\nEOF\nrm b")) ==
+          std::vector<std::string>{"rm b"});
+    CHECK(final_commands(shell("cat <<-EOF | xargs rm\n\ta's\n\tEOF\ncat <<<\"x\"; git push")) ==
+          std::vector<std::string>{"xargs rm", "git push"});
+    CHECK(final_commands(shell("echo $((1 << n))\nrm a")) == std::vector<std::string>{"rm a"});
 }
 
 TEST_CASE("app facts: the line names what was taken away, wherever it stands in the command",

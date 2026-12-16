@@ -43,6 +43,31 @@ struct ShellLine {
     bool exits_as_one = true;
 };
 
+// The delimiter of the here-document that `rest` opens (`<<EOF`, `<<-'EOF'`); empty for none.
+std::string_view heredoc(std::string_view rest) {
+    if (!rest.starts_with("<<") || rest.starts_with("<<<")) {
+        return {};
+    }
+    rest.remove_prefix(rest.starts_with("<<-") ? 3 : 2);
+    rest.remove_prefix(std::min(rest.find_first_not_of(" \t\\\"'"), rest.size()));
+    return rest.substr(0, rest.find_first_of(" \t\n\\\"';&|<>()"));
+}
+
+// Where the here-document whose body starts at `at` ends: the newline after its last line. npos
+// when nothing closes it, as it is none then: `$((a << b))`.
+std::size_t heredoc_end(std::string_view line, std::size_t at, std::string_view delimiter) {
+    while (at < line.size()) {
+        const auto end = std::min(line.find('\n', at), line.size());
+        auto row = line.substr(at, end - at);
+        row.remove_prefix(std::min(row.find_first_not_of('\t'), row.size()));
+        if (row == delimiter) {
+            return end;
+        }
+        at = end + 1;
+    }
+    return std::string_view::npos;
+}
+
 ShellLine shell_line(std::string_view line) {
     constexpr std::string_view kBlank = " \t\n(";
     while (!line.empty() && std::string_view{" \t\n"}.contains(line.back())) {
@@ -58,8 +83,38 @@ ShellLine shell_line(std::string_view line) {
         }
     };
     char quote = 0;
+    std::string_view document; // a here-document whose body starts on the next line
     for (std::size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
+        if (quote == 0 && c == '#' &&
+            (i == 0 || std::string_view{" \t\n;&|("}.contains(line[i - 1]))) {
+            // A comment: an apostrophe in it quotes nothing.
+            cut(i);
+            begin = std::min(line.find('\n', i), line.size());
+            i = begin - 1;
+            continue;
+        }
+        if (quote == 0 && c == '<') {
+            if (const auto opened = heredoc(line.substr(i)); !opened.empty()) {
+                document = opened;
+                ++i;
+                continue;
+            }
+            if (line.substr(i).starts_with("<<<")) {
+                i += 2;
+                continue;
+            }
+        }
+        if (quote == 0 && c == '\n' && !document.empty()) {
+            const auto end = heredoc_end(line, i + 1, std::exchange(document, {}));
+            if (end != std::string_view::npos) {
+                cut(i);
+                out.exits_as_one = false;
+                i = end;
+                begin = std::min(end + 1, line.size());
+                continue;
+            }
+        }
         const char next = i + 1 < line.size() ? line[i + 1] : '\0';
         if (c == '\\' && quote != '\'') {
             ++i;
