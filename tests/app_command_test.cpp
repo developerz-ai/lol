@@ -172,3 +172,51 @@ TEST_CASE("run_command: a background helper left by a successful child is killed
         ::kill(helper, SIGKILL);
     }
 }
+
+TEST_CASE("run_command: a stop with a grace lets the command end, and keeps its output", "[app]") {
+    const lol::app::test::TempDir dir;
+    std::stop_source source;
+    const std::jthread stopper([&](const std::stop_token& over) {
+        while (!std::filesystem::exists(dir.path() / "up") && !over.stop_requested()) {
+            std::this_thread::sleep_for(5ms);
+        }
+        source.request_stop();
+    });
+    const std::vector<std::string> argv{
+        "sh", "-c", "trap 'echo asked; exit 0' TERM; echo before; touch up; sleep 1000 & wait"};
+    const auto begun = std::chrono::steady_clock::now();
+    const auto ran = run_command(argv, dir.path(), 60s, {.stop = source.get_token(), .grace = 20s});
+    REQUIRE(ran.has_value());
+    CHECK(ran->stopped);
+    CHECK(ran->exit == -1);
+    CHECK(ran->out == "before\nasked\n");
+    CHECK(std::chrono::steady_clock::now() - begun < 15s);
+}
+
+TEST_CASE("run_command: a helper that keeps the output open does not keep the run", "[app]") {
+    const std::vector<std::string> argv{"sh", "-c", "sleep 600 & echo started"};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ran = run_command(argv, {}, 20s);
+    REQUIRE(ran.has_value());
+    CHECK(ran->exit == 0);
+    CHECK(ran->out == "started\n");
+    CHECK(std::chrono::steady_clock::now() - t0 < 10s);
+}
+
+TEST_CASE("run_command: what a stopped command's helper still writes is kept within the grace",
+          "[app]") {
+    const lol::app::test::TempDir dir;
+    std::stop_source source;
+    const std::jthread stopper([&](const std::stop_token& over) {
+        while (!std::filesystem::exists(dir.path() / "up") && !over.stop_requested()) {
+            std::this_thread::sleep_for(5ms);
+        }
+        source.request_stop();
+    });
+    const std::vector<std::string> argv{
+        "sh", "-c", "(trap '' TERM; touch up; sleep 1; echo flushed) & wait"};
+    const auto ran = run_command(argv, dir.path(), 60s, {.stop = source.get_token(), .grace = 20s});
+    REQUIRE(ran.has_value());
+    CHECK(ran->stopped);
+    CHECK(ran->out == "flushed\n");
+}

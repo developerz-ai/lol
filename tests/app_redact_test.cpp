@@ -1,6 +1,7 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/ui/text.hpp"
 
 #include "support/agent_fakes.hpp"
 
@@ -84,12 +85,48 @@ TEST_CASE("app: no observer sees a key, not even one split across text deltas", 
                    provider::ToolCall{.id = "t", .name = "bash", .args = {{"command", key}}});
     fanout.on_tool_result("main", provider::ToolResult{.call_id = "t", .content = key});
     fanout.on_mail("a", "b", key);
+    // A colour code inside it: the screen drops the code, and would show the key.
+    fanout.on_tool_result(
+        "main",
+        provider::ToolResult{.call_id = "t",
+                             .content = key.substr(0, 10) + "\x1b[31m" + key.substr(10)});
     fanout.finish_text("main");
     fanout.finish_text("worker");
     CHECK_FALSE(seen.text.contains(key.substr(0, 10)));
     CHECK(seen.text.contains("say «redacted» twice «redacted» end"));
     CHECK(seen.text.contains("other "));
     CHECK_FALSE(seen.rest.contains(key));
+    CHECK_FALSE(ui::text::sanitize(seen.rest).contains(key));
+}
+
+TEST_CASE("app: a key split by colour codes is found in a stream and in what is stored", "[app]") {
+    const auto secrets = scrubber();
+    const std::string key{kKey};
+    const auto split = key.substr(0, 10) + "\x1b[31m" + key.substr(10);
+    Seen seen;
+    Fanout fanout;
+    fanout.scrub_with(secrets);
+    fanout.add(seen);
+    for (const char c : "say " + split + " and \x1b[1mbold\x1b[0m end") { // codes split too
+        fanout.on_text("main", std::string(1, c));
+    }
+    fanout.finish_text("main");
+    CHECK(seen.text == "say «redacted» and bold end");
+
+    provider::Message m;
+    m.role = provider::Role::tool;
+    m.parts.emplace_back(provider::ToolResult{.call_id = "t", .content = "out: " + split});
+    m.parts.emplace_back(provider::ToolResult{.call_id = "u", .content = "\x1b[31mred\x1b[0m"});
+    provider::ToolCall call{.id = "v", .name = "bash", .args = {{"command", split}}};
+    call.raw_args = boost::json::serialize(call.args);
+    m.parts.emplace_back(std::move(call));
+    const auto kept = scrub_message(m, secrets);
+    CHECK(std::get<provider::ToolCall>(kept.parts[2]).raw_args == R"({"command":"«redacted»"})");
+    m.parts = {provider::ToolCall{.id = "v", .name = "bash", .args = {{"command", split}}}};
+    // Contracts § 1: only arguments that were no JSON object have a raw text.
+    CHECK(std::get<provider::ToolCall>(scrub_message(m, secrets).parts[0]).raw_args.empty());
+    CHECK(std::get<provider::ToolResult>(kept.parts[0]).content == "out: «redacted»");
+    CHECK(std::get<provider::ToolResult>(kept.parts[1]).content == "\x1b[31mred\x1b[0m");
 }
 
 TEST_CASE("app: a key in a tool call id goes, and the result still names its call", "[app]") {

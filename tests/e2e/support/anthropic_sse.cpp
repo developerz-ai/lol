@@ -120,16 +120,23 @@ std::string anthropic_sse(std::span<const Block> blocks, std::string_view model)
     return out;
 }
 
-std::string models_json(std::span<const std::string> models) {
+std::string models_json(std::span<const std::string> models,
+                        std::optional<double> usd_per_million) {
+    std::string pricing;
+    if (usd_per_million) { // per token, as strings
+        const auto each = std::format("\"{:.10f}\"", *usd_per_million / 1e6);
+        pricing = std::format(R"(,"pricing":{{"prompt":{0},"completion":{0}}})", each);
+    }
     std::string data;
     for (const auto& id : models) {
         if (!data.empty()) {
             data += ',';
         }
         data += std::format(
-            R"({{"id":{},"type":"model","display_name":{},"created_at":"2026-12-01T00:00:00Z"}})",
+            R"({{"id":{},"type":"model","display_name":{},"created_at":"2026-12-01T00:00:00Z"{}}})",
             json_quote(id),
-            json_quote(id));
+            json_quote(id),
+            pricing);
     }
     return std::format(R"({{"data":[{}],"has_more":false}})", data);
 }

@@ -1,6 +1,7 @@
 #include "scripted_model.hpp"
 
 #include <format>
+#include <utility>
 
 namespace lol::e2e {
 
@@ -73,8 +74,49 @@ ScriptedModel& ScriptedModel::judge(std::vector<std::string> verdicts) {
     return *this;
 }
 
+ScriptedModel& ScriptedModel::pulse(std::string reply) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->pulse = std::move(reply);
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::priced(double usd_per_million) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->usd_per_million = usd_per_million;
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::cached(int tokens) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->cached_tokens = tokens;
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::refuses_once(std::size_t turn, std::string why) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->refused_turn = turn;
+    state_->refusal = std::move(why);
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::compact_gap(std::chrono::milliseconds gap) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->compact_gap = gap;
+    return *this;
+}
+
 Responder ScriptedModel::responder() const {
-    return [state = state_](const HttpRequest& request) { return answer(*state, request); };
+    return [state = state_](const HttpRequest& request) {
+        auto reply = answer(*state, request);
+        constexpr std::string_view kUsage = R"("usage":{"input_tokens")";
+        if (const auto at = reply.body.find(kUsage);
+            state->cached_tokens > 0 && at != std::string::npos) {
+            reply.body.insert(
+                at + kUsage.find('{') + 1,
+                std::format(R"("cache_read_input_tokens":{},)", state->cached_tokens));
+        }
+        return reply;
+    };
 }
 
 std::string ScriptedModel::misses_text() const {
@@ -109,7 +151,7 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
     if (request.method == "GET" && request.target.contains("/models")) {
         return HttpResponse{.status = 200,
                             .content_type = "application/json",
-                            .body = models_json(state.listed),
+                            .body = models_json(state.listed, state.usd_per_million),
                             .event_gap = {}};
     }
     if (request.method != "POST" || !request.target.contains("/messages")) {
@@ -124,9 +166,13 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
         ++state.judge_calls;
         return sse({Say{state.verdicts[i]}}, state.model_id);
     }
-    if (body.find(kCompactMarker) != std::string_view::npos ||
-        body.find(kPulseMarker) != std::string_view::npos) {
-        return sse({Say{"## Goal\ne2e run\n## Next step\ncontinue"}}, state.model_id);
+    if (body.find(kPulseMarker) != std::string_view::npos) {
+        return sse({Say{state.pulse}}, state.model_id);
+    }
+    if (body.find(kCompactMarker) != std::string_view::npos) {
+        auto reply = sse({Say{"## Goal\ne2e run\n## Next step\ncontinue"}}, state.model_id);
+        reply.event_gap = std::exchange(state.compact_gap, std::chrono::milliseconds{2});
+        return reply;
     }
     const auto turn = assistant_turns(body);
     if (body.find(kSubagentMarker) != std::string_view::npos) {
@@ -141,6 +187,15 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
             return sse(agent.turns[turn], state.model_id);
         }
         return miss(state.misses, "subagent with no scripted marker");
+    }
+    if (!state.refusal.empty() && state.refused_turn == turn) {
+        const auto why = std::exchange(state.refusal, {});
+        return HttpResponse{.status = 400,
+                            .content_type = "application/json",
+                            .body = std::format(R"({{"type":"error","error":{{"type":)"
+                                                R"("invalid_request_error","message":{}}}}})",
+                                                json_quote(why)),
+                            .event_gap = {}};
     }
     if (turn >= state.main.size()) {
         // The tail of the request says which turn lol sent that the script did not expect.

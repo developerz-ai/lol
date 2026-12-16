@@ -27,6 +27,7 @@
 
 #include <signal.h>
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/json/parse.hpp>
@@ -207,6 +208,15 @@ private:
     std::function<void()> compacted_;
     Judged judged_;
 };
+
+// User turns never stand side by side: what comes after an unanswered one joins it.
+void append_user(std::vector<provider::Message>& history, std::string text) {
+    if (!history.empty() && history.back().role == provider::Role::user) {
+        history.back().parts.emplace_back(provider::Text{"\n\n" + text});
+    } else {
+        history.push_back(agent::user_message(std::move(text)));
+    }
+}
 
 // What lol.db keeps of a message: keys scrubbed, pictures left out (megabytes each; the result
 // beside one names its file, so a resumed run can read it again).
@@ -1339,11 +1349,33 @@ void Session::finish_background() {
 }
 
 void Session::cancel() {
-    const std::scoped_lock lock(agent_mutex_);
-    if (agent_ != nullptr) {
-        agent_->cancel();
-    } else {
-        cancelled_early_ = true;
+    std::function<void()> stop_compacting;
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        if (agent_ != nullptr) {
+            agent_->cancel();
+        } else {
+            cancelled_early_ = true;
+        }
+        stop_compacting = stop_compacting_;
+    }
+    if (stop_compacting) {
+        stop_compacting();
+    }
+    if (hive_) {
+        hive_->cancel_all(); // background agents outlive the run that started them
+    }
+}
+
+bool Session::agents_at_work() const {
+    return hive_->running() > 0;
+}
+
+void Session::halt_agents(std::chrono::milliseconds limit) {
+    hive_->cancel_all();
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (agents_at_work() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
     }
 }
 
@@ -1366,13 +1398,21 @@ std::expected<std::string, std::string> Session::mail(std::string_view to, std::
     return post_->send("user", to, text);
 }
 
-void Session::add_context(std::string text) {
-    if (!history_.empty() && history_.back().role == provider::Role::user) {
-        history_.back().parts.emplace_back(provider::Text{"\n\n" + text});
-    } else {
-        history_.push_back(agent::user_message(std::move(text)));
+bool Session::add_context(std::string text) {
+    append_user(history_, std::move(text));
+    return save_history();
+}
+
+void Session::pause() {
+    if (auto open = unfinished(); open && !open->paused) {
+        open->paused = true;
+        set_unfinished(std::move(open));
+        save_work("paused");
     }
-    save_history();
+}
+
+bool Session::open_elsewhere(std::int64_t id) const {
+    return store::SessionLock::held(paths_.locks(), id);
 }
 
 std::expected<tools::Restored, std::string> Session::undo(int steps) {
@@ -1499,6 +1539,7 @@ void Session::queue(std::string text) {
 }
 
 void Session::stop_all(std::chrono::milliseconds grace) {
+    stop_commands_.request_stop(); // a git or gh that hangs must not hold the run being ended
     // Every group at once first: stopping them one by one, each with its own grace, is what
     // made an exit slow.
     std::vector<pid_t> groups;
@@ -1516,9 +1557,6 @@ void Session::stop_all(std::chrono::milliseconds grace) {
         closing_ = true; // a run that is just starting sees it instead of the cancel
     }
     cancel();
-    if (hive_) {
-        hive_->cancel_all();
-    }
     const auto deadline = std::chrono::steady_clock::now() + grace;
     for (const auto pgid : groups) {
         while (::kill(-pgid, 0) == 0 && std::chrono::steady_clock::now() < deadline) {
@@ -1554,20 +1592,70 @@ std::optional<std::string> Session::recall() {
     return taken;
 }
 
-std::expected<void, std::string> Session::compact_now() {
-    auto done = block_on([](Session& s) -> asio::awaitable<std::expected<void, std::string>> {
+asio::awaitable<std::expected<void, std::string>>
+Session::compact_history(Session& s, std::vector<provider::Message>& history) {
+    try {
         auto summarised = co_await s.compactors_.back()->summarise(
-            s.history_,
+            history,
             s.system_,
             agent::Pins{},
             agent::verbatim_budget(s.hub_->known_limits(s.model()).window));
         co_return std::move(summarised).transform_error([](agent::Failure why) {
             return std::move(why.message);
         });
-    }(*this));
-    if (done) {
-        compacted_ = true;
-        save_history();
+    } catch (const std::exception& e) { // a throw would leave the wait beside it running
+        co_return std::unexpected(std::string{e.what()});
+    }
+}
+
+std::expected<void, std::string> Session::compact_now() {
+    using Timer = asio::steady_timer;
+    const auto strand = asio::make_strand(io_);
+    const auto stop = std::make_shared<Timer>(strand, Timer::time_point::max());
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        if (over_budget_) {
+            return std::unexpected(std::string{"--max-cost is spent, and a summary costs money"});
+        }
+        if (closing_ || cancelled_early_) {
+            return std::unexpected(std::string{"stopped"});
+        }
+        stop_compacting_ = [strand, stop] {
+            // Expired for good, so a wait that begins only now ends too.
+            asio::post(strand, [stop] { stop->expires_at(Timer::time_point::min()); });
+        };
+    }
+    auto history = history_; // an Esc as the summary comes in leaves the session's as it was
+    auto waits =
+        [](Session& s,
+           std::vector<provider::Message>& messages,
+           std::shared_ptr<Timer> ends) -> asio::awaitable<std::expected<void, std::string>> {
+        using namespace asio::experimental::awaitable_operators;
+        auto first = co_await (compact_history(s, messages) ||
+                               ends->async_wait(asio::as_tuple(asio::use_awaitable)));
+        if (first.index() == 1) {
+            co_return std::unexpected(std::string{"stopped"});
+        }
+        co_return std::get<0>(std::move(first));
+    };
+    auto done = asio::co_spawn(strand, waits(*this, history, stop), asio::use_future).get();
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        stop_compacting_ = {};
+        if (done && cancelled_early_) { // an Esc as the summary came in
+            done = std::unexpected(std::string{"stopped"});
+        }
+    }
+    if (!done) {
+        return done;
+    }
+    std::swap(history_, history);
+    const bool rewrite = compacted_.exchange(true);
+    if (!save_history()) {
+        history_ = std::move(history);
+        compacted_ = rewrite;
+        return std::unexpected(std::string{"the summary could not be saved, so the conversation "
+                                           "stays as it was (see ~/.lol/logs/)"});
     }
     return done;
 }
@@ -1599,15 +1687,19 @@ Outcome Session::run_line(const std::string& line) {
         return std::move(*refused);
     }
     const auto invocation = agent::parse_input(line, project_->commands, skills_.get());
+    const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     // `/goal x` is a new goal; the same words without it are part of the one that is open.
     if (auto open = unfinished();
         open && invocation.kind == agent::Invocation::Kind::goal && invocation.name.empty()) {
-        auto prompt = resumed_ ? after_resume(*open, line) : after_stop(*open, line);
+        const auto said = agent::attach_files(line, root);
+        if (!said) {
+            return Outcome{.exit = Exit::stopped, .report = said.error()};
+        }
+        auto prompt = resumed_ ? after_resume(*open, *said) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
         open->goal += std::format("\nThe user added: {}", line);
         return run({.prompt = std::move(prompt), .run = std::move(*open)});
     }
-    const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     auto prepared = block_on(agent::prepare(invocation,
                                             library_,
                                             project_->commands,
@@ -1762,9 +1854,8 @@ Outcome Session::run(Work work) {
             // Spent by a background agent since the check above: its cancel found no run to stop.
             refused = Outcome{.exit = Exit::budget, .report = "stopped: --max-cost reached"};
         } else if (cancelled_early_) {
-            // As an Esc a moment later ends: a run that was paused before stays paused.
-            refused = Outcome{
-                .exit = Exit::stopped, .report = {}, .paused = before_run && before_run->paused};
+            // As an Esc a moment later ends.
+            refused = Outcome{.exit = Exit::stopped, .report = {}, .paused = true};
         }
         if (!refused) {
             agent_ = &agent;
@@ -1772,6 +1863,19 @@ Outcome Session::run(Work work) {
     }
     if (refused) {
         staff_board_->end_command();
+        if (work.wake) {
+            add_context(std::move(work.prompt)); // the news left the mailbox: keep it
+            if (refused->paused) {
+                pause(); // the Esc holds for the run that waits, too
+            }
+        } else if (refused->paused) {
+            append_user(history_, work.prompt); // "the goal" that the next line speaks of
+            work.run.model = own_model;
+            work.run.paused = true;
+            set_unfinished(std::move(work.run));
+            resumed_ = false;
+            save_end("paused");
+        }
         listen_for_news(); // the agent had taken it over
         return std::move(*refused);
     }
@@ -1784,6 +1888,7 @@ Outcome Session::run(Work work) {
     // A headless run asked while lol opened. Complete before the model can edit anything.
     const auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
                                                      : block_on(baseline(*shell_, cwd_));
+    const auto asked = work.prompt;
     auto result = block_on([](Session& s,
                               agent::Agent& a,
                               agent::Goal& g,
@@ -1807,6 +1912,11 @@ Outcome Session::run(Work work) {
     }
     fanout_.finish_text("main");
     history_ = agent.history();
+    if (!agent.heard() && !asked.empty()) {
+        // An Esc before the first request. What goes on from here speaks of "the goal", so it has
+        // to be in the conversation, as it is when the Esc comes a moment later.
+        append_user(history_, asked);
+    }
     staff_board_->end_command();
 
     using S = agent::RunResult::Status;
@@ -1847,14 +1957,14 @@ Outcome Session::run(Work work) {
                         .paused = out.paused || out.exit == Exit::budget};
         if (!work.wake) {
             set_unfinished(std::move(left));
+        } else if (auto open = unfinished(); open && out.paused) {
+            open->paused = true; // the Esc holds for the run that waits, too
+            set_unfinished(std::move(open));
         }
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
-    end_saved_ = save_messages(history_, work_json(), aside ? "" : status);
-    if (!end_saved_) {
-        fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
-                          "step that was (see ~/.lol/logs/)");
-    }
+    // An Esc on news paused the run beside it, and that is what its status says from now on.
+    save_end(aside && !out.paused ? std::string{} : status);
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (before.loosened && !closing) {
@@ -1986,8 +2096,22 @@ void Session::title_session(std::string_view line) {
     titled_ = true;
 }
 
-void Session::save_history() {
-    save_messages(history_);
+bool Session::save_history() {
+    if (end_saved_) {
+        return save_messages(history_);
+    }
+    // The last run's end did not fit then: with its messages alone, a resume would do it again.
+    end_saved_ = save_messages(history_, work_json(), end_status_);
+    return end_saved_;
+}
+
+void Session::save_end(std::string status) {
+    end_status_ = std::move(status);
+    end_saved_ = save_messages(history_, work_json(), end_status_);
+    if (!end_saved_) {
+        fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
+                          "step that was (see ~/.lol/logs/)");
+    }
 }
 
 bool Session::save_messages(const std::vector<provider::Message>& history,

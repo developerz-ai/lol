@@ -70,14 +70,16 @@ TEST_CASE("parse: plain goal, lol commands, housekeeping, repo, unknown", "[agen
     CHECK(parse_input("/feature docs/plans/x/", cat).kind == K::feature);
     CHECK(parse_input("/planx rate limits", cat).kind == K::planx);
     CHECK(parse_input("/init", cat).kind == K::init);
-    CHECK(parse_input("/compact", cat).kind == K::compact);
+    for (const auto name : kHousekeeping) {
+        CHECK(parse_input(std::format("/{}", name), cat).kind == K::housekeeping);
+    }
     auto ac = parse_input("/autocompact 50%", cat);
-    CHECK(ac.kind == K::autocompact);
+    CHECK(ac.kind == K::housekeeping);
     CHECK(ac.args == "50%");
     CHECK(parse_input("/fix-ci now", cat).kind == K::repo);
-    auto unknown = parse_input("/model opus", cat);
+    auto unknown = parse_input("/nope opus", cat);
     CHECK(unknown.kind == K::unknown);
-    CHECK(unknown.name == "model");
+    CHECK(unknown.name == "nope");
 }
 
 TEST_CASE("prepare: empty goal and non-prompts are errors", "[agent][commands]") {
@@ -87,6 +89,54 @@ TEST_CASE("prepare: empty goal and non-prompts are errors", "[agent][commands]")
     CHECK_FALSE(prep(parse_input("/goal", cat), cat, sh, d.path()));
     CHECK_FALSE(prep(parse_input("/compact", cat), cat, sh, d.path()));
     CHECK_FALSE(prep(parse_input("/model x", cat), cat, sh, d.path()));
+}
+
+TEST_CASE("attach_files: only a file inside the root is attached", "[agent][commands]") {
+    TempDir d;
+    const TempDir elsewhere;
+    elsewhere.write("secret.txt", "SECRET");
+    d.write("notes.txt", "NOTES");
+    d.write("TODO", "ITEMS");
+    for (const std::string text : {"mail me@TODO",
+                                   "ask @someone about @missing.txt",
+                                   "a lone @ sign",
+                                   "review this\n\n<stdin>\nsee @notes.txt\n</stdin>"}) {
+        const auto out = attach_files(text, d.path());
+        REQUIRE(out);
+        CHECK(*out == text);
+    }
+    const auto out = attach_files("read @" + (elsewhere.path() / "secret.txt").string(), d.path());
+    REQUIRE(out);
+    CHECK_FALSE(out->contains("SECRET"));
+}
+
+TEST_CASE("attach_files: @path brings the file along, once", "[agent][commands]") {
+    TempDir d;
+    d.write("src/a.txt", "ALPHA");
+    const auto out = attach_files("compare @src/a.txt. Then @src/a.txt again", d.path());
+    REQUIRE(out);
+    CHECK(out->starts_with("compare @src/a.txt. Then @src/a.txt again\n"));
+    CHECK(out->contains("<file path=\"src/a.txt\">\nALPHA\n</file>"));
+    CHECK(out->find("ALPHA") == out->rfind("ALPHA"));
+    // Any name without a space in it, whatever punctuation the sentence puts after it.
+    for (const std::string name : {"[id].tsx", "+page.svelte", "(group)/x.ts", "caf\u00e9.txt"}) {
+        d.write(name, "INSIDE");
+        for (const auto* const after : {"", ", please", ")", "?"}) {
+            const auto got = attach_files("read @" + name + after, d.path());
+            REQUIRE(got);
+            CHECK(got->contains("<file path=\"" + name + "\">\nINSIDE"));
+        }
+    }
+    CHECK(attach_files("what is @src/a.txt's use", d.path())->contains("ALPHA"));
+    imports::CommandCatalog cat;
+    FakeShell sh;
+    const auto goal = prep(parse_input("explain @src/a.txt", cat), cat, sh, d.path());
+    REQUIRE(goal);
+    CHECK(goal->prompt.contains("ALPHA"));
+    CHECK(goal->goal == "explain @src/a.txt"); // the judge reads the goal, not the file
+    const auto feature = prep(parse_input("/feature build @src/a.txt", cat), cat, sh, d.path());
+    REQUIRE(feature);
+    CHECK(feature->prompt.contains("ALPHA"));
 }
 
 TEST_CASE("prepare: built-in commands render, /feature and goals are judged", "[agent][commands]") {

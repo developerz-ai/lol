@@ -1,0 +1,51 @@
+#pragma once
+
+#include "lol/agent/ports.hpp"
+#include "lol/ui/markdown.hpp"
+#include "lol/ui/screen.hpp"
+#include "lol/ui/style.hpp"
+
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::app {
+
+// Agent events into the scrollback (10-ui § Scrollback): main's text as rendered markdown, and
+// the tool calls that failed or changed something. Subagents live in the panel (RunBoard).
+class ScreenObserver final : public agent::Observer {
+public:
+    ScreenObserver(ui::Screen& screen, ui::Style style, std::size_t width)
+        : screen_(screen), style_(style), width_(width), markdown_(width, style) {}
+
+    void on_text(std::string_view agent, std::string_view delta) override;
+    void on_tool(std::string_view agent, const provider::ToolCall& call) override;
+    void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
+    void on_judge(const agent::Verdict& verdict) override;
+    void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
+    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_notice(std::string_view text) override;
+
+    // End of a run: whatever text is still open goes to the scrollback.
+    void end_run();
+
+    void say(std::string line) { say_all({std::move(line)}); }
+
+    // Printed together, with nothing of another thread between them.
+    void say_all(const std::vector<std::string>& lines);
+
+private:
+    void flush_text();
+    void print(const std::vector<std::string>& lines);
+
+    std::mutex mutex_;
+    ui::Screen& screen_;
+    ui::Style style_;
+    std::size_t width_;
+    ui::MarkdownStream markdown_;
+    std::map<std::string, provider::ToolCall, std::less<>> calls_; // main's, by id
+};
+
+} // namespace lol::app

@@ -1,5 +1,6 @@
 // The CMake and ninja plumbing every build script shares: configure (from scratch when the
-// compiler changed), build that keeps going past a failing file, and which files a preset builds.
+// compiler or toolchain file changed), build that keeps going past a failing file, and which files
+// a preset builds.
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,6 +19,13 @@ export function cachedCompiler(
   )?.[1];
 }
 
+/** The vcpkg toolchain file a build dir was configured with, or undefined. */
+export function cachedToolchain(root: string, preset: string): string | undefined {
+  const cache = join(root, 'build', preset, 'CMakeCache.txt');
+  if (!existsSync(cache)) return undefined;
+  return /^CMAKE_TOOLCHAIN_FILE:[A-Z]*=(.*)$/m.exec(readFileSync(cache, 'utf8'))?.[1];
+}
+
 const real = (path: string): string => {
   try {
     return realpathSync(path);
@@ -28,9 +36,11 @@ const real = (path: string): string => {
 
 /**
  * Configure build/<preset> when it has no build files (or always), and from scratch (--fresh)
- * when it was configured with another compiler than `cxx`: CMake would otherwise keep the old one
- * silently, and bin/ci gcc-14 would grade with whatever came first. CC and CXX are the pair the
- * probe picked.
+ * when it was configured with another compiler than `cxx`, or when its cached toolchain file has
+ * vanished: CMake would otherwise keep the old compiler silently (bin/ci gcc-14 grading with
+ * whatever came first), or re-include a toolchain file from another box's deleted temp HOME and
+ * fail at configure. Fleet boxes keep build/ but give each run a fresh vcpkg root. CC and CXX are
+ * the pair the probe picked.
  */
 export async function configure(
   steps: Steps,
@@ -47,7 +57,9 @@ export async function configure(
     // and picks the compiler by the name it was called with.
     return have !== undefined && have !== (Bun.which(want) ?? want);
   };
-  const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc));
+  const toolchain = cachedToolchain(root, preset);
+  const toolchainGone = toolchain !== undefined && toolchain !== '' && !existsSync(toolchain);
+  const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || toolchainGone;
   if (!always && !fresh && existsSync(join(root, 'build', preset, 'build.ninja'))) return;
   await steps.step(
     `${preset} configure`,

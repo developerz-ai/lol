@@ -1,0 +1,93 @@
+#include "lol/app/pulser.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <future>
+#include <string>
+#include <thread>
+
+using namespace lol;
+using namespace lol::app;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Rig {
+    boost::asio::io_context io;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work{
+        io.get_executor()};
+    agent::test::FakeProvider model;
+    std::promise<std::expected<Pulser::Written, std::string>> written;
+    std::atomic<int> calls{0};
+    Pulser pulser{io.get_executor(), model, [this](auto w) {
+                      ++calls;
+                      written.set_value(std::move(w));
+                  }};
+    std::jthread thread{[this] { io.run(); }};
+
+    Rig() = default;
+    Rig(const Rig&) = delete;
+    Rig& operator=(const Rig&) = delete;
+    Rig(Rig&&) = delete;
+    Rig& operator=(Rig&&) = delete;
+
+    ~Rig() {
+        pulser.cancel();
+        work.reset();
+        io.stop();
+    }
+
+    auto result() {
+        auto f = written.get_future();
+        REQUIRE(f.wait_for(30s) == std::future_status::ready);
+        return f.get();
+    }
+};
+
+provider::Message says(std::string text) {
+    provider::Message m;
+    m.role = provider::Role::assistant;
+    m.parts.emplace_back(provider::Text{std::move(text)});
+    m.stop = provider::StopReason::end_turn;
+    return m;
+}
+
+} // namespace
+
+TEST_CASE("app pulser: a reply that is no pulse is an error, not a made-up one", "[app]") {
+    Rig r;
+    r.model.push(says("all good!"));
+    REQUIRE(r.pulser.start("p/m", {}, std::nullopt));
+    const auto w = r.result();
+    REQUIRE_FALSE(w);
+    CHECK(w.error().contains("missing"));
+}
+
+TEST_CASE("app pulser: one at a time; a dropped one reports nothing", "[app][concurrency]") {
+    Rig r;
+    r.model.push_hang();
+    REQUIRE(r.pulser.start("p/m", {}, std::nullopt));
+    CHECK_FALSE(r.pulser.start("p/m", {}, std::nullopt));
+    r.pulser.cancel();
+    CHECK(r.calls == 0);
+    r.model.push(says("done a\nnow b\nnext c\nETA ~10 min (±2)"));
+    REQUIRE(r.pulser.start("p/m", {}, std::nullopt)); // the next one is free to go
+    CHECK(r.result().has_value());
+}
+
+TEST_CASE("app pulser: the pulse is written from the state, its ETA within the pace", "[app]") {
+    Rig r;
+    r.model.push(says("done a\nnow b\nnext c\nETA ~100 min (±5)"));
+    ui::PulseSnapshot state;
+    state.goal = "GOAL-TEXT";
+    REQUIRE(r.pulser.start("p/m", state, 10min));
+    const auto w = r.result();
+    REQUIRE(w);
+    CHECK(w->pulse.eta == 20min);
+    CHECK(w->state.goal == "GOAL-TEXT");
+}
