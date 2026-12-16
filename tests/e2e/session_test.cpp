@@ -135,11 +135,10 @@ TEST_CASE("session: Esc pauses the run; the next plain line goes on with the sam
     esc.session = session.get();
     const auto paused = session->run_line("/feature THE-GOAL");
     CHECK(paused.paused);
-    const auto open = session->unfinished();
-    REQUIRE(open.has_value());
-    CHECK(open->goal == "THE-GOAL");
-    CHECK(open->done_when == std::vector<std::string>{"DONE-WHEN-ONE"});
-    CHECK(open->paused);
+    const auto open = session->unfinished().value_or(app::Unfinished{});
+    CHECK(open.goal == "THE-GOAL");
+    CHECK(open.done_when == std::vector<std::string>{"DONE-WHEN-ONE"});
+    CHECK(open.paused);
     const auto asked = r.provider->requests().size();
     CHECK(session->run_wake().exit == app::Exit::done); // refuses: nothing goes out until a line
     CHECK(r.provider->requests().size() == asked);
@@ -225,10 +224,9 @@ TEST_CASE("session: quitting while paused is a run the next lol finds paused", "
     cli::Run again;
     again.resume = "last";
     const auto session = open_session(r.repo.root(), nullptr, again);
-    const auto open = session->unfinished();
-    REQUIRE(open.has_value());
-    CHECK(open->goal == "THE-GOAL");
-    CHECK(open->paused);
+    const auto open = session->unfinished().value_or(app::Unfinished{});
+    CHECK(open.goal == "THE-GOAL");
+    CHECK(open.paused);
     const auto here = session->recent();
     REQUIRE(here.has_value());
     CHECK(here->front().status == "paused");
@@ -355,11 +353,10 @@ TEST_CASE("session: an MCP server added between runs is there in the next one", 
     std::ofstream(r.repo.root() / ".mcp.json")
         << std::format(R"({{"mcpServers":{{"fake":{{"command":"{}"}}}}}})", LOL_E2E_FAKE_MCP);
     REQUIRE(session->run_line("ping it").exit == app::Exit::done);
-    const auto sent = sent_tool_result(r.provider->requests(), "m");
-    REQUIRE(sent.has_value());
-    INFO(sent->text);
-    CHECK_FALSE(sent->is_error);
-    CHECK(sent->text.contains("pong"));
+    const auto sent = sent_tool_result(r.provider->requests(), "m").value_or(SentToolResult{});
+    INFO(sent.text);
+    CHECK_FALSE(sent.is_error);
+    CHECK(sent.text.contains("pong"));
 }
 
 TEST_CASE("session: /autocompact is kept for later sessions", "[app][e2e]") {

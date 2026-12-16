@@ -29,10 +29,9 @@ TEST_CASE("skills: a file that went since the index was built is not found", "[a
     const auto library = prompt::Library::builtin();
     const SkillIndex skills(catalog, library);
     CHECK_FALSE(skills.find("other"));
-    const auto found = skills.find("ours");
-    REQUIRE(found.has_value());
-    CHECK(found->text == "body");
-    CHECK(found->dir == dir.path());
+    const auto found = skills.find("ours").value_or(tools::SkillBody{});
+    CHECK(found.text == "body");
+    CHECK(found.dir == dir.path());
     std::filesystem::remove(path);
     CHECK_FALSE(skills.find("ours"));
 }
@@ -62,7 +61,7 @@ TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "
     esc.emit(boost::asio::cancellation_type::terminal);
     REQUIRE(test::run_until(
         io, [&] { return second.wait_for(std::chrono::seconds{0}) == std::future_status::ready; }));
-    CHECK_THROWS(second.get());
+    CHECK_THROWS((void)second.get());
     CHECK(waiting() == 0);
 
     first->reset();
