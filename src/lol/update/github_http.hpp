@@ -2,6 +2,7 @@
 
 #include "lol/update/self_update.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <memory>
@@ -27,9 +28,11 @@ inline constexpr std::string_view kGithubApiOrigin = "https://api.github.com";
 // net strips every credential-bearing header on a cross-origin redirect.
 class GithubHttp final : public Http {
 public:
+    // `idle_timeout`: no bytes for this long fails the request (net::Request::idle_timeout).
     GithubHttp(const net::ClientOptions& options,
                std::optional<std::string> token,
-               std::string_view api_origin = kGithubApiOrigin);
+               std::string_view api_origin = kGithubApiOrigin,
+               std::chrono::milliseconds idle_timeout = std::chrono::seconds{120});
     GithubHttp(const GithubHttp&) = delete;
     GithubHttp& operator=(const GithubHttp&) = delete;
     GithubHttp(GithubHttp&&) = delete;

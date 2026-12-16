@@ -19,7 +19,7 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | SIMD | **Google Highway** (runtime dispatch, own CPU detection) | one static musl binary runs SSE2…AVX-512 / NEON…SVE at the CPU's width; musl has no ifunc, so `target_clones` is out ([16 § SIMD](16-systems-tricks.md#simd-byte-scanning)) |
 | search | `rg --json` when on PATH, else Boost.Regex + fs walk | rg is unbeatable; Regex guards catastrophic patterns |
 | logging | **spdlog** async to `~/.lol/logs/` | never stdout in the REPL |
-| allocator | **mimalloc** static (Linux) | musl malloc is slow under string/JSON churn |
+| allocator | **musl's own** | measured, not assumed: § Allocator |
 | tests | **Catch2 v3** (M0: plain asserts) | per-test ctest entries, benchmarks |
 | format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`), **LLVM 19** locally and in CI (pinned in `scripts/lib/llvm.ts`, asserted against `ci.yml`) | in `bin/check`; another major is refused, never used: 22 flags code 19 passes |
 | dev scripts | **Bun + TypeScript** in `scripts/` (devDependencies: typescript, @biomejs/biome, @types/bun, pinned in `bun.lock`) | typed, unit-tested orchestration for `bin/`; nothing of it ships ([decision 008](../decisions/008-dev-scripts-in-bun.md)) |
@@ -58,6 +58,18 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 | **No exceptions on hot paths** | `std::expected<T, Error>` for every fallible operation; exceptions only at the boundary (config parse, startup) |
 | **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; target binary < 15 MB |
 | **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms. `bench/` runs them; CI fails on regression > 20 % |
+
+## Allocator
+musl's malloc, no replacement. mimalloc 3.6 was the plan because musl's is known to be slow under string/JSON churn; measured on the static x86_64 binary (`bench/`, busy 8-core box), it bought no speed and broke the memory budgets:
+
+| | budget | musl | mimalloc, THP on | mimalloc, THP off |
+|---|---|---|---|---|
+| startup | 5 ms | 2.7 | 5.3–6.4 | 4.2–4.9 |
+| idle RSS | 25 MiB | 22.8 | 43–45 | 27 |
+| 6 subagents streaming | 80 MiB | 66 | 99–100 | 72–73 |
+| first token | 10 ms | 48–80 | 47–67 | 53–56 |
+
+Both mimalloc columns return freed memory at once; its defaults use more. THP off is also inherited by every program lol starts. The churn that made musl look slow was one parse of the models.dev catalog per start, since cached away. **Not measured**: long sessions under heavy multi-threaded load. Reopen only with a benchmark that shows a problem there.
 
 ## C++23 used
 `std::expected`, `std::print`, `ranges::to`, deducing `this`, `std::span`, `std::generator` (GCC 14+ libstdc++), designated initializers, `[[nodiscard]]` everywhere. `std::flat_map` needs GCC 15: use `boost::container::flat_map` until the floor moves. Minimum: GCC 14, Clang 19 (with libstdc++). When macOS returns, re-check libc++ gaps (research § 5).
