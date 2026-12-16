@@ -33,3 +33,10 @@ got=$("$bin" --version)
     exit 1
 }
 ls -l "$bin"
+# The size budget is graded on the binary that ships.
+size=$(stat -c %s "$bin")
+budget=$(jq -r '.binary_mb.budget' bench/budgets.json)
+[ "$size" -le $((budget * 1024 * 1024)) ] || {
+    echo "build-musl: $bin is $size bytes, over the $budget MiB budget (bench/budgets.json)" >&2
+    exit 1
+}
