@@ -212,6 +212,11 @@ recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd)
     }
 }
 
+constexpr std::string_view kCommentsQuery =
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: "
+    "$name) { pullRequest(number: $number) { comments(first: 30) { nodes { author { __typename "
+    "login } body } } } } }";
+
 // Of the bots that usually only comment and have not here, the ones whose comment on the last PR
 // speaks of a review. One call per such PR, so nearly always none.
 asio::awaitable<std::expected<void, std::string>>
@@ -227,19 +232,16 @@ expect_commenters(GhRunner& gh,
             continue;
         }
         if (!comments.contains(bot.pr)) {
-            std::vector<std::string> argv{
-                "api",
-                "graphql",
-                "-F",
-                "owner={owner}",
-                "-F",
-                "name={repo}",
-                "-F",
-                std::format("number={}", bot.pr),
-                "-f",
-                "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: "
-                "$owner, name: $name) { pullRequest(number: $number) { comments(first: 30) { nodes "
-                "{ author { __typename login } body } } } } }"};
+            std::vector<std::string> argv{"api",
+                                          "graphql",
+                                          "-F",
+                                          "owner={owner}",
+                                          "-F",
+                                          "name={repo}",
+                                          "-F",
+                                          std::format("number={}", bot.pr),
+                                          "-f",
+                                          "query=" + std::string(kCommentsQuery)};
             auto v = co_await run_json(gh, std::move(argv), cwd);
             if (!v) {
                 co_return std::unexpected(v.error());
@@ -412,12 +414,12 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
             } else if (!rerun) {
                 fresh.push_back(&c);
                 runs.insert(c.run_id);
-            } else if (c.completed && *c.completed > rerun->at) {
-                again = true;
-            } else if (gh.state().now() - rerun->at < kNoChecksStall) {
-                waiting = true; // GitHub still shows the result from before the re-run
             } else {
-                again = true; // it never started: not waited for for ever
+                // GitHub may still show the result from before the re-run; but one that never
+                // starts is not waited for for ever.
+                const bool before = !c.completed || *c.completed <= rerun->at;
+                const bool soon = gh.state().now() - rerun->at < kNoChecksStall;
+                (before && soon ? waiting : again) = true;
             }
         } else if (c.state == CheckState::success && rerun) {
             flaky.insert(rerun->jobs);
@@ -437,13 +439,17 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
     }
     if (again || external || fresh.empty()) {
         out.rerunning = waiting && !again && !external;
-        out.text += out.rerunning ? "\nthe failed jobs were already re-run once; their result is "
-                                    "still to come: pr {action: \"wait\"}"
-                    : again       ? "\nthe failed jobs were already re-run once and are red again: "
-                                    "real, or the outage lasts. pr {action: \"logs\"}"
-                    : verdict == Verdict::infra
-                        ? "\nno workflow run to re-run (failed checks are external statuses)"
-                        : "";
+        if (out.rerunning) {
+            out.text +=
+                "\nthe failed jobs were already re-run once; their result is still to come: "
+                "pr {action: \"wait\"}";
+        } else if (again) {
+            out.text +=
+                "\nthe failed jobs were already re-run once and are red again: real, or the "
+                "outage lasts. pr {action: \"logs\"}";
+        } else if (verdict == Verdict::infra) {
+            out.text += "\nno workflow run to re-run (failed checks are external statuses)";
+        }
         co_return out;
     }
     const auto why = co_await excuse(gh, s, fresh, cwd);

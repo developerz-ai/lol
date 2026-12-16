@@ -153,15 +153,15 @@ struct BotReview {
 };
 
 const json::value& at_or_null(const json::value& v, std::string_view key) {
-    static const json::value kNull;
+    static const json::value none;
     const auto* p = at(v, {key});
-    return p != nullptr ? *p : kNull;
+    return p != nullptr ? *p : none;
 }
 
 const json::array& nodes_of(const json::value& v, std::string_view list) {
-    static const json::array kNone;
+    static const json::array empty;
     const auto* nodes = at(v, {list, "nodes"});
-    return nodes != nullptr && nodes->is_array() ? nodes->as_array() : kNone;
+    return nodes != nullptr && nodes->is_array() ? nodes->as_array() : empty;
 }
 
 // GitHub holds more of this list than the response does.
