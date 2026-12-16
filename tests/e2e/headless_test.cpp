@@ -1,0 +1,393 @@
+// `lol -p` end to end: the real binary, a fixture repo, a recorded provider on 127.0.0.1.
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/scripted_model.hpp"
+
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+#include <boost/json/value.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
+
+using namespace lol::e2e;
+
+namespace {
+
+constexpr auto kModel = "claude-e2e-1";
+
+// The fix-the-adder run: read, edit, run the gate, report.
+ScriptedModel fix_calc_script() {
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "done_when", R"({"items":["./test.sh exits 0"]})"}},
+        {Say{"Reading the adder."}, Call{"t1", "read", R"({"path":"calc.sh"})"}},
+        {Call{
+            "t2",
+            "edit",
+            R"j({"path":"calc.sh","edits":[{"old":"echo $(($1 - $2))","new":"echo $(($1 + $2))"}]})j"}},
+        {Call{"t3", "bash", R"({"command":"./test.sh"})"}},
+        {Say{"Changed: calc.sh adds instead of subtracting.\n"
+             "Verified: ./test.sh exit 0.\nDeferred: nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+struct Rig {
+    ScriptedModel model;
+    std::unique_ptr<FakeProvider> provider;
+    FixtureRepo repo;
+    LolWorld world;
+};
+
+Rig rig(ScriptedModel model, std::string_view fixture = "calc") {
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create(fixture, {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const auto url = (*provider)->base_url();
+    return Rig{.model = std::move(model),
+               .provider = std::move(*provider),
+               .repo = std::move(*repo),
+               .world = LolWorld{url}};
+}
+
+bool any_request_contains(const FakeProvider& provider, std::string_view needle) {
+    for (const auto& r : provider.requests()) {
+        if (r.body.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("e2e: lol -p with no provider says how to set one up and exits 2", "[e2e]") {
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    LolWorld world{"http://127.0.0.1:9"};
+    auto env = world.env();
+    std::erase_if(env, [](const std::string& kv) { return kv.starts_with("ANTHROPIC_"); });
+    auto child = Child::spawn(SpawnOptions{.argv = {lol_binary().string(), "-p", "hi"},
+                                           .cwd = repo->root(),
+                                           .env = env,
+                                           .stdin_data = {},
+                                           .pty = false,
+                                           .pty_cols = 100,
+                                           .pty_rows = 30});
+    REQUIRE(child.has_value());
+    const auto exit = child->wait(std::chrono::seconds{30});
+    REQUIRE(exit.has_value());
+    INFO(child->err());
+    CHECK(exit.value_or(Exit{}).code == 2); // Exit{} is -1: fails when missing
+    CHECK(child->err().contains("lol init"));
+}
+
+TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]") {
+    auto r = rig(fix_calc_script());
+    const auto result = r.world.run(r.repo.root(), {"-p", "make ./test.sh pass"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    INFO("script misses: " << r.model.misses().size());
+    CHECK(r.model.misses().empty());
+    CHECK(result->exit.code == 0);
+
+    const auto gate = r.repo.run({"./test.sh"});
+    REQUIRE(gate.has_value());
+    CHECK(gate->exit.code == 0);
+    // The model saw its gate pass: the tool result went back in the next request.
+    CHECK(any_request_contains(*r.provider, "exit=0"));
+    CHECK(r.model.judge_calls() >= 1);
+    CHECK(result->out.contains("Verified: ./test.sh exit 0."));
+}
+
+TEST_CASE("e2e: lol -p --json streams the contract events", "[e2e]") {
+    auto r = rig(fix_calc_script());
+    const auto result = r.world.run(r.repo.root(), {"-p", "--json", "make ./test.sh pass"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    CHECK(result->exit.code == 0);
+
+    const std::set<std::string> known{"session",
+                                      "text",
+                                      "tool",
+                                      "tool_result",
+                                      "agent",
+                                      "usage",
+                                      "status",
+                                      "pulse",
+                                      "judge",
+                                      "done"};
+    std::vector<boost::json::object> events;
+    std::istringstream lines(result->out);
+    for (std::string line; std::getline(lines, line);) {
+        boost::system::error_code ec;
+        auto v = boost::json::parse(line, ec);
+        INFO(line);
+        REQUIRE(!ec);
+        REQUIRE(v.is_object());
+        REQUIRE(v.as_object().contains("t"));
+        CHECK(known.contains(std::string{v.as_object().at("t").as_string()}));
+        events.push_back(v.as_object());
+    }
+    REQUIRE(events.size() >= 3);
+    CHECK(events.front().at("t").as_string() == "session");
+    CHECK(events.front().at("models").as_object().contains("main"));
+    CHECK(events.back().at("t").as_string() == "done");
+    CHECK(events.back().at("exit").as_int64() == 0);
+
+    bool bash_ok = false;
+    bool met = false;
+    int main_usage = 0;
+    for (const auto& e : events) {
+        const auto t = e.at("t").as_string();
+        if (t == "usage" && e.at("agent").as_string() == "main") {
+            // Each scripted reply reports 120 in / 42 out (support/anthropic_sse.cpp); the e2e
+            // model has no price, so its cost is null, never a fake 0.
+            INFO(boost::json::serialize(e));
+            CHECK(e.at("in").as_int64() == 120);
+            CHECK(e.at("out").as_int64() == 42);
+            CHECK(e.at("cache_read").as_int64() == 0);
+            CHECK(std::string_view{e.at("model").as_string()}.ends_with(kModel));
+            CHECK(e.at("cost_usd").is_null());
+            ++main_usage;
+        }
+        if (t == "tool_result" && e.at("ok").as_bool() &&
+            std::string_view{e.at("summary").as_string()}.starts_with("exit=0")) {
+            bash_ok = true;
+        }
+        if (t == "judge" && e.at("verdict").as_string() == "met") {
+            met = true;
+        }
+    }
+    CHECK(bash_ok);
+    CHECK(met);
+    CHECK(main_usage >= 2); // one per model reply of the main agent
+}
+
+TEST_CASE("e2e: piped stdin reaches the model as a <stdin> block", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Read it.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result =
+        r.world.run(r.repo.root(), {"-p", "summarise this"}, "diff --git a/x b/x\n+hello-stdin\n");
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    CHECK(result->exit.code == 0);
+    CHECK(any_request_contains(
+        *r.provider, R"(summarise this\n\n<stdin>\ndiff --git a/x b/x\n+hello-stdin\n</stdin>)"));
+}
+
+TEST_CASE("e2e: --max-turns stops a run that is not done with exit 3", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "bash", R"({"command":"true"})"}},
+        {Call{"t1", "bash", R"({"command":"true"})"}},
+        {Call{"t2", "bash", R"({"command":"true"})"}},
+    });
+    model.judge({ScriptedModel::not_met("keep going")});
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "loop"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    CHECK(result->exit.code == 3);
+}
+
+TEST_CASE("e2e: scratch under tmp/lol/ leaves git status empty", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{
+            "s1", "bash", R"({"command":"mkdir -p tmp/lol && echo note > tmp/lol/scratch.txt"})"}},
+        {Say{"Wrote a scratch note.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "keep a scratch note"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    CHECK(result->exit.code == 0);
+    CHECK(std::filesystem::exists(r.repo.root() / "tmp" / "lol" / "scratch.txt"));
+    const auto status = r.repo.git({"status", "--porcelain"});
+    REQUIRE(status.has_value());
+    CHECK(status->empty());
+}
+
+TEST_CASE("e2e: a report that cannot be written is not a success", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"short\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result = run_capture({"sh", "-c", R"("$0" -p hi >/dev/full)", lol_binary().string()},
+                                    r.repo.root(),
+                                    r.world.env());
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 1);
+    CHECK(result->err.contains("could not be written"));
+}
+
+TEST_CASE("e2e: lol models lists every model and shuts its connections down", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.also_lists("claude-e2e-2");
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"models"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0); // a sanitizer report would make it fail
+    CHECK(result->out.contains("env.anthropic/claude-e2e-1\n"));
+    CHECK(result->out.contains("env.anthropic/claude-e2e-2\n"));
+}
+
+TEST_CASE("e2e: the provider key never reaches lol.db, whoever wrote it", "[e2e]") {
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "bash", std::format(R"({{"command":"echo MARK-ARG {}"}})", key)}},
+        {Say{"it is " + key +
+             "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "MARK-PROMPT " + key});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK_FALSE(result->out.contains(key));
+    std::string stored;
+    for (const auto* name : {"lol.db", "lol.db-wal"}) {
+        std::ifstream in(r.world.home() / ".lol" / name, std::ios::binary);
+        stored.append(std::istreambuf_iterator<char>(in), {});
+    }
+    CHECK(stored.contains("MARK-PROMPT"));
+    CHECK(stored.contains("MARK-ARG"));
+    CHECK_FALSE(stored.contains(key));
+}
+
+TEST_CASE("e2e: the search key is redacted like a provider's, and `done` ends --json", "[e2e]") {
+    const std::string key = "brave-search-key-value";
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "task", R"({"prompt":"SLOW-WORKER wait","background":true})"}},
+        {Call{"t1", "bash", std::format(R"({{"command":"echo MARK-ARG {}"}})", key)}},
+        {Say{"it is " + key +
+             "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.agent("SLOW-WORKER", {{Call{"w0", "bash", R"({"command":"exec tail -f /dev/null"})"}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    std::filesystem::create_directories(r.world.home() / ".lol");
+    const auto config = r.world.home() / ".lol" / "config.toml";
+    std::ofstream(config) << "[search]\nbrave = \"" << key << "\"\n";
+    std::filesystem::permissions(
+        config, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    const auto result = r.world.run(r.repo.root(), {"-p", "--json", "MARK-PROMPT"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    INFO(r.model.misses_text());
+    CHECK(result->exit.code == 0);
+    CHECK(result->out.contains("MARK-ARG «redacted»"));
+    CHECK_FALSE(result->out.contains(key));
+    CHECK(result->out.contains(R"("role":"worker")"));
+    const auto last = result->out.substr(result->out.rfind('\n', result->out.size() - 2) + 1);
+    CHECK(last.contains(R"("t":"done")"));
+    std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
+    const std::string stored{std::istreambuf_iterator<char>(in), {}};
+    CHECK_FALSE(stored.contains(key));
+}
+
+TEST_CASE("e2e: --max-cost on a model with no known price refuses to start", "[e2e]") {
+    ScriptedModel model{kModel}; // its /models list carries no pricing
+    auto r = rig(std::move(model));
+    const auto result = r.world.run(r.repo.root(), {"-p", "anything", "--max-cost", "1"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 2);
+    CHECK(result->err.contains("--max-cost needs a priced model"));
+    CHECK(result->err.contains("--max-turns"));
+    CHECK(r.provider->requests().size() < 5); // listing only: no model turn ran
+    for (const auto& req : r.provider->requests()) {
+        CHECK(req.method == "GET");
+    }
+}
+
+namespace {
+
+// A `gh` that says it is logged in, first on PATH: forge tools need gh auth, never the network.
+std::filesystem::path fake_gh(const std::filesystem::path& home) {
+    const auto bin = home / "fake-bin";
+    std::filesystem::create_directories(bin);
+    const auto gh = bin / "gh";
+    std::ofstream(gh) << "#!/bin/sh\necho 'Logged in to github.com as e2e'\nexit 0\n";
+    std::filesystem::permissions(gh, std::filesystem::perms::owner_all);
+    return bin;
+}
+
+bool first_request_lists(const FakeProvider& provider, std::string_view tool) {
+    for (const auto& r : provider.requests()) {
+        if (r.method == "POST") {
+            return r.body.contains(std::format(R"("name":"{}")", tool));
+        }
+    }
+    return false;
+}
+
+std::string path_with(const std::filesystem::path& bin) {
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    return std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin");
+}
+
+} // namespace
+
+TEST_CASE("e2e: forge tools stay off without a GitHub remote", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    r.world.set(path_with(fake_gh(r.world.home())));
+    const auto result = r.world.run(r.repo.root(), {"-p", "look around"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK(first_request_lists(*r.provider, "bash"));
+    CHECK_FALSE(first_request_lists(*r.provider, "pr"));
+    CHECK_FALSE(first_request_lists(*r.provider, "pr_write"));
+}
+
+TEST_CASE("e2e: forge tools are offered with a GitHub remote and gh logged in", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/example/calc.git"}));
+    r.world.set(path_with(fake_gh(r.world.home())));
+    const auto result = r.world.run(r.repo.root(), {"-p", "look around"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    for (const auto* tool : {"pr", "pr_write"}) {
+        INFO(tool);
+        CHECK(first_request_lists(*r.provider, tool));
+    }
+}

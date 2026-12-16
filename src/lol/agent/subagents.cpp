@@ -120,6 +120,12 @@ std::size_t Hive::running() const {
     return running_;
 }
 
+void Hive::use(Compactor& compactor, std::string system) {
+    std::scoped_lock lock(mu_);
+    deps_.compactor = &compactor;
+    setup_.system = std::move(system);
+}
+
 void Hive::cancel_all() {
     std::scoped_lock lock(mu_);
     for (const auto& [name, m] : members_) {
@@ -395,11 +401,20 @@ Hive::spawn(const boost::json::object& args) {
         member->busy = true;
         members_[member->name] = member;
     }
+    Compactor* compactor = nullptr;
+    std::string system;
+    {
+        std::scoped_lock lock(mu_); // use() may change them while members run
+        compactor = deps_.compactor;
+        system = setup_.system;
+    }
     std::vector<LocalTool> local{send_tool(member->name)};
-    member->tools = std::make_unique<ToolSet>(deps_.tools, std::move(local));
+    auto& base =
+        read_only && deps_.read_only_tools != nullptr ? *deps_.read_only_tools : deps_.tools;
+    member->tools = std::make_unique<ToolSet>(base, std::move(local));
     member->tools->deny({"task", "set_models", "done_when"});
     if (read_only) {
-        member->tools->deny({"edit", "write", "undo"});
+        member->tools->deny({"edit", "write", "undo", "pr_write"});
     }
     if (role_def != nullptr && !role_def->tools.empty()) {
         std::set<std::string, std::less<>> allowed(role_def->tools.begin(), role_def->tools.end());
@@ -419,7 +434,7 @@ Hive::spawn(const boost::json::object& args) {
     spec.name = member->name;
     spec.role = role;
     spec.models = member->models;
-    spec.system = setup_.system;
+    spec.system = std::move(system);
     spec.max_tokens = setup_.max_tokens;
     spec.window = setup_.window;
     spec.compact = setup_.compact;
@@ -431,7 +446,7 @@ Hive::spawn(const boost::json::object& args) {
                       deps_.scratch_dir,
                       member->inbox,
                       deps_.commands,
-                      deps_.compactor,
+                      compactor,
                       &deps_.ownership,
                       nullptr};
     auto agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));

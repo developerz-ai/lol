@@ -137,6 +137,43 @@ TEST_CASE("loop: tool round trip, then end_turn", "[agent][loop]") {
     CHECK(rig.observer.saw("tool main read"));
 }
 
+TEST_CASE("loop: each completed tool exchange is reported, so a session can checkpoint it",
+          "[agent][loop]") {
+    struct Exchanges final : Observer {
+        std::vector<std::size_t> sizes;
+
+        void on_exchange(std::string_view /*agent*/, const std::vector<Message>& history) override {
+            sizes.push_back(history.size());
+        }
+    };
+
+    Rig rig;
+    Exchanges exchanges;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: hello"); }, true);
+    rig.provider.push(calls({call("c1", "read", {{"path", "a.txt"}})}, "Reading."));
+    rig.provider.push(say("The file says hello."));
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Observer& o) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2,
+                        r.spec(),
+                        Services{r.provider,
+                                 r.tools,
+                                 o,
+                                 r.dir.path(),
+                                 r.dir.path() / "tmp/lol",
+                                 nullptr,
+                                 &r.commands,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr});
+            co_return co_await agent.run("what is in a.txt?");
+        }(ex, rig, exchanges);
+    });
+    CHECK(end.status == TurnEnd::Status::end_turn);
+    // One exchange: user, assistant(call), tool(result). The final reply is no exchange.
+    CHECK(exchanges.sizes == std::vector<std::size_t>{3});
+}
+
 TEST_CASE("loop: independent reads run in parallel, writes alone and in order", "[agent][loop]") {
     Rig rig;
     using namespace std::chrono_literals;

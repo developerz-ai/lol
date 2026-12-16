@@ -51,6 +51,8 @@ struct HiveDeps {
     std::filesystem::path scratch_dir;
     CommandLog* commands = nullptr;
     Compactor* compactor = nullptr;
+    // The read-only tier (contracts § 3c), for explore and review; null = `tools` less the edits.
+    Toolbox* read_only_tools = nullptr;
 };
 
 class Hive : public std::enable_shared_from_this<Hive> {
@@ -68,6 +70,9 @@ public:
     [[nodiscard]] LocalTool task_tool();
     // `send {to, text}` for the participant named `sender`.
     [[nodiscard]] LocalTool send_tool(std::string sender);
+
+    // Members spawned from here on use these; `compactor` must outlive the hive.
+    void use(Compactor& compactor, std::string system);
 
     // Esc on main: every member stops its model stream and tools.
     void cancel_all();

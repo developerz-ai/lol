@@ -1,0 +1,299 @@
+// A bare `lol -r`: the session picker on a terminal, the list without one.
+#include "lol/store/db.hpp"
+#include "lol/store/sessions.hpp"
+
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/scripted_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+ScriptedModel two_turns() {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({
+        {Say{"first answer\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+        {Say{"answer after resume\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+std::size_t count(std::string_view text, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string_view::npos;
+         at = text.find(needle, at + needle.size())) {
+        ++n;
+    }
+    return n;
+}
+
+// Two finished sessions in `repo`: OLDER-GOAL, then NEWER-GOAL.
+void two_sessions(const LolWorld& world, const FixtureRepo& repo) {
+    for (const auto* goal : {"OLDER-GOAL say hello", "NEWER-GOAL say hello"}) {
+        const auto ran = world.run(repo.root(), {"-p", goal});
+        REQUIRE(ran.has_value());
+        INFO(show(*ran));
+        REQUIRE(ran->exit.code == 0);
+    }
+}
+
+struct Stored {
+    lol::store::Session session;
+    std::vector<lol::store::StoredMessage> messages;
+};
+
+// The newest session, as lol.db holds it.
+Stored newest(const LolWorld& world) {
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto scopes = lol::store::sessions::scopes(*db);
+    REQUIRE(scopes.has_value());
+    REQUIRE(scopes->size() == 1);
+    const auto recent = lol::store::sessions::latest(*db, scopes->front());
+    REQUIRE(recent.has_value());
+    REQUIRE_FALSE(recent->empty());
+    auto messages = lol::store::messages::list(*db, recent->front().id);
+    REQUIRE(messages.has_value());
+    return Stored{.session = recent->front(), .messages = std::move(*messages)};
+}
+
+std::vector<lol::store::StoredMessage> stored_messages(const LolWorld& world) {
+    return newest(world).messages;
+}
+
+} // namespace
+
+TEST_CASE("e2e: Esc in the lol -r picker exits 2 and starts no session", "[e2e]") {
+    const auto model = two_turns();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    two_sessions(world, *repo);
+
+    auto lol = world.start(repo->root(), {"-r"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const bool shown = lol->wait_for_output("OLDER-GOAL", 60s);
+    INFO(lol->out());
+    REQUIRE(shown);
+    REQUIRE(lol->write("\x1b"));
+    const auto exit = lol->wait(10s);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 2);
+
+    // Without a terminal the same flag lists the choices: still the two, newest first.
+    const auto listed = world.run(repo->root(), {"-r", "-p", "go on"});
+    REQUIRE(listed.has_value());
+    INFO(show(*listed));
+    CHECK(listed->exit.code == 2);
+    CHECK(listed->err.contains("2 sessions here"));
+    CHECK(listed->err.contains("1  NEWER-GOAL"));
+    CHECK(listed->err.contains("2  OLDER-GOAL"));
+    CHECK(listed->err.contains("lol -r <n>"));
+}
+
+TEST_CASE("e2e: lol -r on a terminal picks a session, newest first, and resumes it", "[e2e]") {
+    const auto model = two_turns();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    two_sessions(world, *repo);
+
+    auto lol = world.start(repo->root(), {"-r"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const bool shown = lol->wait_for_output("OLDER-GOAL", 60s);
+    INFO(lol->out());
+    REQUIRE(shown);
+    CHECK(lol->out().find("NEWER-GOAL") < lol->out().find("OLDER-GOAL"));
+    REQUIRE(lol->write("\x1b[B\r")); // down to the older one, Enter
+    REQUIRE(lol->wait_for_output("lol · ", 30s));
+    // Two more prompt marks after the banner (the Screen's, then the editor's own): the editor
+    // owns the tty now. The picker draws the same mark, so count from the banner on.
+    const auto drawn =
+        count(std::string_view{lol->out()}.substr(0, lol->out().find("lol · ")), "❯");
+    REQUIRE(lol->wait_for_output("❯", 30s, drawn + 2));
+    const auto before = (*provider)->requests().size();
+    REQUIRE(lol->write("RESUMED-LINE go on\r"));
+    const bool answered = lol->wait_for_output("answer after resume", 30s);
+    INFO(lol->out());
+    CHECK(answered);
+
+    bool continued = false;
+    const auto requests = (*provider)->requests();
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& body = requests[i].body;
+        CHECK_FALSE(body.contains("NEWER-GOAL"));
+        continued = continued || (body.contains("OLDER-GOAL") && body.contains("RESUMED-LINE"));
+    }
+    CHECK(continued);
+    const auto exit = quit(*lol);
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+}
+
+TEST_CASE("e2e: what follows a /compact is there after a resume", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    const ScriptedModel::Turn turn{Say{"an answer\nChanged: nothing.\nVerified: nothing to "
+                                       "run.\nDeferred: nothing.\nNext: nothing."}};
+    model.main(std::vector<ScriptedModel::Turn>(8, turn));
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2));
+    std::size_t runs = 0;
+    const auto say = [&](std::string_view line) {
+        REQUIRE(lol->write(std::string{line} + "\r"));
+        const bool met = lol->wait_for_output("judge: met", 30s, ++runs);
+        INFO(lol->out());
+        REQUIRE(met);
+        std::this_thread::sleep_for(500ms); // the run winds down; /compact wants it idle
+    };
+    say("FIRST-LINE go");
+    say("SECOND-LINE go");
+    say("THIRD-LINE go");
+    REQUIRE(lol->write("/compact\r"));
+    const bool compacted = lol->wait_for_output("compacted", 30s);
+    INFO(lol->out());
+    REQUIRE(compacted);
+    std::this_thread::sleep_for(500ms);
+    say("AFTER-COMPACT go");
+    REQUIRE(quit(*lol).has_value());
+
+    const auto before = (*provider)->requests().size();
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
+    REQUIRE(resumed.has_value());
+    INFO(show(*resumed));
+    bool whole = false;
+    const auto requests = (*provider)->requests();
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& body = requests[i].body;
+        whole = whole || (body.contains("RESUMED go") && body.contains("AFTER-COMPACT go") &&
+                          body.contains("Summary of the session so far"));
+    }
+    CHECK(whole);
+}
+
+TEST_CASE("e2e: a line that joined an unanswered one is there after a resume", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    const ScriptedModel::Turn turn{Say{"an answer\nChanged: nothing.\nVerified: nothing to "
+                                       "run.\nDeferred: nothing.\nNext: nothing."}};
+    model.main({turn, turn});
+    model.judge({ScriptedModel::met()});
+    // The first line gets no answer (a 400 is not retried), as after an Esc mid-stream.
+    auto provider = FakeProvider::start([answer = model.responder()](const HttpRequest& request) {
+        if (request.body.contains("UNANSWERED-LINE") && !request.body.contains("JOINED-LINE")) {
+            return HttpResponse{
+                .status = 400,
+                .content_type = "application/json",
+                .body =
+                    R"({"type":"error","error":{"type":"invalid_request_error","message":"no"}})",
+                .event_gap = {}};
+        }
+        return answer(request);
+    });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    const auto failed = world.run(repo->root(), {"-p", "UNANSWERED-LINE go"});
+    REQUIRE(failed.has_value());
+    INFO(show(*failed));
+    CHECK(failed->exit.code == 1);
+    const auto unanswered = stored_messages(world);
+    REQUIRE(unanswered.size() == 1);
+    const auto joined = world.run(repo->root(), {"-c", "-p", "JOINED-LINE go"});
+    REQUIRE(joined.has_value());
+    INFO(show(*joined));
+    CHECK(joined->exit.code == 0);
+    // Its row was updated in place: a rewrite of the history would have created it again.
+    const auto answered = stored_messages(world);
+    REQUIRE(answered.size() == 2);
+    CHECK(answered[0].content_json.contains("JOINED-LINE"));
+    CHECK(answered[0].id == unanswered[0].id);
+    CHECK(answered[0].created_at == unanswered[0].created_at);
+
+    const auto before = (*provider)->requests().size();
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "RESUMED go"});
+    REQUIRE(resumed.has_value());
+    bool whole = false;
+    const auto requests = (*provider)->requests();
+    for (std::size_t i = before; i < requests.size(); ++i) {
+        const auto& body = requests[i].body;
+        whole = whole || (body.contains("RESUMED go") && body.contains("JOINED-LINE go"));
+    }
+    CHECK(whole);
+}
+
+TEST_CASE("e2e: lol -c goes on with the session's model when no provider lists its models",
+          "[e2e]") {
+    const auto model = two_turns();
+    const auto listing = std::make_shared<std::atomic<bool>>(true);
+    auto provider = FakeProvider::start([answer = model.responder(),
+                                         listing](const HttpRequest& request) {
+        if (request.method == "GET" && !*listing) {
+            return HttpResponse{
+                .status = 404, .content_type = "text/plain", .body = "no list", .event_gap = {}};
+        }
+        return answer(request);
+    });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto first =
+        world.run(repo->root(), {"-m", "env.anthropic/claude-e2e-1", "-p", "say hello"});
+    REQUIRE(first.has_value());
+    INFO(show(*first));
+    REQUIRE(first->exit.code == 0);
+
+    *listing = false;
+    const auto resumed = world.run(repo->root(), {"-c", "-p", "go on"});
+    REQUIRE(resumed.has_value());
+    INFO(show(*resumed));
+    CHECK(resumed->exit.code == 0);
+    CHECK(resumed->out.contains("answer after resume"));
+}
+
+TEST_CASE("e2e: a key cut by the title's length limit leaves no part of it in lol.db", "[e2e]") {
+    const auto model = two_turns();
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
+    const auto ran = world.run(repo->root(), {"-p", std::string(69, 'a') + " " + key});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
+    const auto title = newest(world).session.title;
+    INFO(title);
+    CHECK(title.starts_with("aaaa"));
+    CHECK_FALSE(title.contains("e2e-"));
+}

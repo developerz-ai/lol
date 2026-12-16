@@ -24,26 +24,6 @@ namespace {
 
 constexpr std::string_view kStampKey = "maintenance_at";
 
-std::vector<std::string_view> lines(std::string_view s) {
-    std::vector<std::string_view> out;
-    while (!s.empty()) {
-        const auto end = s.find('\n');
-        if (const auto line = s.substr(0, end); !line.empty()) {
-            out.push_back(line);
-        }
-        if (end == std::string_view::npos) {
-            break;
-        }
-        s.remove_prefix(end + 1);
-    }
-    return out;
-}
-
-std::string first_line(std::string_view s) {
-    const auto all = lines(s);
-    return all.empty() ? std::string() : std::string(all.front());
-}
-
 // mtime without following a symlink: a link in scratch is judged (and removed) itself.
 std::optional<TimePoint> modified(const fs::path& path) {
     struct stat st{};
@@ -138,10 +118,9 @@ std::vector<JobResult> Maintenance::run() {
     using Job = Result<std::string> (Maintenance::*)();
     // Order matters: snapshots after sessions (drops what retention pruned), database last
     // (vacuums what the others freed).
-    constexpr std::array<std::pair<std::string_view, Job>, 7> kJobs{{
+    constexpr std::array<std::pair<std::string_view, Job>, 6> kJobs{{
         {"sessions", &Maintenance::sessions},
         {"snapshots", &Maintenance::snapshots},
-        {"worktrees", &Maintenance::worktrees},
         {"scratch", &Maintenance::scratch},
         {"logs", &Maintenance::logs},
         {"heavy", &Maintenance::heavy},
@@ -179,7 +158,8 @@ Result<std::string> Maintenance::sessions() {
     std::size_t pruned = 0;
     std::size_t gone = 0;
     for (const std::string& scope : *scopes) {
-        auto dropped = sessions::prune(*db_, scope);
+        // Claimed like a new session's retention: a session open in a window survives.
+        auto dropped = sessions::prune(*db_, scope, kSessionsKept, paths_.locks());
         if (!dropped) {
             return std::unexpected(dropped.error());
         }
@@ -253,127 +233,6 @@ Result<std::string> Maintenance::snapshots() {
         }
     }
     return std::format("dropped {} session snapshots, deleted {} empty stores", dropped, deleted);
-}
-
-Result<std::string> Maintenance::worktrees() {
-    auto roots = repos();
-    if (!roots) {
-        return std::unexpected(roots.error());
-    }
-    int removed = 0;
-    int branches = 0;
-    for (const fs::path& repo : *roots) {
-        const fs::path dir = repo / ".claude" / "worktrees";
-        auto git = [&](std::vector<std::string> args, const fs::path& cwd) {
-            args.insert(args.begin(), "git");
-            return runner_->run(args, cwd);
-        };
-        // The branch merges land on: origin's HEAD when known, else a local main/master.
-        std::string target;
-        if (auto head =
-                git({"symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"}, repo);
-            head && head->exit_code == 0) {
-            target = first_line(head->out);
-        } else {
-            for (const char* name : {"main", "master"}) {
-                auto has = git(
-                    {"rev-parse", "--verify", "--quiet", std::string("refs/heads/") + name}, repo);
-                if (has && has->exit_code == 0) {
-                    target = name;
-                    break;
-                }
-            }
-        }
-        if (target.empty()) {
-            continue;
-        }
-        std::error_code ec;
-        std::vector<fs::path> trees;
-        if (fs::is_directory(dir, ec)) {
-            for (const auto& entry : fs::directory_iterator(dir, ec)) {
-                if (entry.is_directory(ec) && !entry.is_symlink(ec)) {
-                    trees.push_back(entry.path());
-                }
-            }
-        }
-        for (const fs::path& tree : trees) {
-            auto status = git({"status", "--porcelain"}, tree);
-            if (!status || status->exit_code != 0 || !status->out.empty()) {
-                continue; // dirty, or not a worktree: never ours to delete
-            }
-            auto head = git({"rev-parse", "HEAD"}, tree);
-            auto branch = git({"rev-parse", "--abbrev-ref", "HEAD"}, tree);
-            if (!head || head->exit_code != 0 || !branch || branch->exit_code != 0) {
-                continue;
-            }
-            const std::string head_id = first_line(head->out);
-            const std::string branch_name = first_line(branch->out);
-            auto merged = git({"merge-base", "--is-ancestor", "HEAD", target}, tree);
-            bool done = merged && merged->exit_code == 0;
-            if (!done && branch_name != "HEAD") {
-                // Squash merges leave the branch unmerged by ancestry: ask the forge. HEAD must
-                // be exactly the PR's last head, so a commit made after the push is never lost.
-                auto prs = runner_->run({"gh",
-                                         "pr",
-                                         "list",
-                                         "--head",
-                                         branch_name,
-                                         "--state",
-                                         "all",
-                                         "--json",
-                                         "state,headRefOid",
-                                         "--jq",
-                                         R"(.[] | select(.state != "OPEN") | .headRefOid)"},
-                                        repo);
-                if (prs && prs->exit_code == 0) {
-                    const auto oids = lines(prs->out);
-                    done = std::ranges::find(oids, std::string_view(head_id)) != oids.end();
-                }
-            }
-            if (!done) {
-                continue;
-            }
-            auto gone = run_checked(*runner_, {"git", "worktree", "remove", tree.string()}, repo);
-            if (!gone) {
-                return std::unexpected(gone.error());
-            }
-            ++removed;
-            if (branch_name.starts_with("lol/")) {
-                auto deleted = run_checked(*runner_, {"git", "branch", "-D", branch_name}, repo);
-                if (!deleted) {
-                    return std::unexpected(deleted.error());
-                }
-                ++branches;
-            }
-        }
-        if (auto pruned = run_checked(*runner_, {"git", "worktree", "prune"}, repo); !pruned) {
-            return std::unexpected(pruned.error());
-        }
-        // lol-made branches already merged and not checked out anywhere.
-        auto merged = run_checked(*runner_,
-                                  {"git",
-                                   "for-each-ref",
-                                   "--merged=" + target,
-                                   "--format=%(refname:short) %(worktreepath)",
-                                   "refs/heads/lol/"},
-                                  repo);
-        if (!merged) {
-            return std::unexpected(merged.error());
-        }
-        for (const std::string_view line : lines(merged->out)) {
-            const auto space = line.find(' ');
-            if (space != std::string_view::npos && space + 1 < line.size()) {
-                continue; // checked out in a worktree
-            }
-            const std::string name(line.substr(0, space));
-            if (auto deleted = run_checked(*runner_, {"git", "branch", "-d", name}, repo);
-                !deleted) {
-                return std::unexpected(deleted.error());
-            }
-            ++branches;
-        }
-    }
-    return std::format("removed {} worktrees, {} lol branches", removed, branches);
 }
 
 Result<std::string> Maintenance::scratch() {

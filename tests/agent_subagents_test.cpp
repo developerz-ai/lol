@@ -1,3 +1,4 @@
+#include "lol/agent/compact.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
 
@@ -61,6 +62,7 @@ struct Hive_ {
                      resolver,
                      [](const Staff&) { return std::expected<void, std::string>{}; }};
     std::size_t width = kDefaultWidth;
+    Toolbox* read_only_tools = nullptr;
 
     Hive_() {
         shell.on("git status --porcelain", 0, "");
@@ -88,7 +90,8 @@ struct Hive_ {
                                      dir.path(),
                                      dir.path() / "tmp/lol",
                                      nullptr,
-                                     nullptr},
+                                     nullptr,
+                                     read_only_tools},
                             setup);
     }
 };
@@ -258,6 +261,29 @@ TEST_CASE("task: overlapping file sets are refused at spawn", "[agent][subagents
                                 "agents never write one file");
 }
 
+TEST_CASE("task: after a staff change new members use the new prompt; the hive stays",
+          "[agent][subagents]") {
+    Hive_ h;
+    std::mutex mutex;
+    std::vector<std::string> systems;
+    h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        const std::scoped_lock lock(mutex);
+        systems.push_back(req.system);
+        return say("done");
+    });
+    Compactor compactor{h.provider, "new-m", "compact", 0};
+    with_hive(h, [&compactor](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> held, Compactor& next) -> asio::awaitable<CallOutcome> {
+            (void)co_await task(held, {{"role", "explore"}, {"prompt", "TASK=before"}});
+            held->use(next, "NEW SYSTEM");
+            co_return co_await task(held, {{"role", "explore"}, {"prompt", "TASK=after"}}, "t2");
+        }(std::move(hive), compactor);
+    });
+    REQUIRE(systems.size() == 2);
+    CHECK(systems[0].starts_with("SYSTEM"));
+    CHECK(systems[1].starts_with("NEW SYSTEM"));
+}
+
 TEST_CASE("task: the width cap holds", "[agent][subagents][concurrency]") {
     Hive_ h;
     h.width = 2;
@@ -366,6 +392,27 @@ TEST_CASE("task: read-only roles never see edit tools; repo roles narrow tools",
     auto brief = text_of(reqs[1].messages.front());
     CHECK(brief.starts_with("ROLE=auditor WHY=not stated by the coordinator"));
     CHECK(brief.find("FILES=none: you are read-only") != std::string::npos);
+}
+
+TEST_CASE("task: explore and review get the read-only tier, a worker every tool",
+          "[agent][subagents]") {
+    Hive_ h;
+    FakeTools reading;
+    reading.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); });
+    h.read_only_tools = &reading;
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("report")); });
+    with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
+        co_await task(hive, {{"role", "explore"}, {"prompt", "map auth"}});
+        co_await task(hive, {{"role", "review"}, {"prompt", "review the diff"}});
+        co_await task(hive, {{"role", "worker"}, {"prompt", "fix auth"}});
+        co_return 0;
+    });
+    const auto reqs = h.provider.requests();
+    REQUIRE(reqs.size() == 3);
+    CHECK(reqs[0].tools == std::vector<std::string>{"read", "send"});
+    CHECK(reqs[1].tools == std::vector<std::string>{"read", "send"});
+    CHECK(std::ranges::find(reqs[2].tools, "bash") != reqs[2].tools.end());
+    CHECK(reading.turns("explore:1") == 1);
 }
 
 TEST_CASE("task: a follow-up keeps the agent's context; a busy agent says so",

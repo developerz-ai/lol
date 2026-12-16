@@ -24,6 +24,8 @@ struct Staff {
 
     // `opus + glm`: the status line's staff summary.
     [[nodiscard]] std::string line() const;
+
+    friend bool operator==(const Staff&, const Staff&) = default;
 };
 
 // A catalog row as the staffing rule needs it (slice 05's catalog fills these).
@@ -61,6 +63,11 @@ public:
     StaffBoard(Staff base, const ModelResolver& resolver, Persist persist);
 
     [[nodiscard]] Staff current() const;
+    // The staff the next command starts with: no command override.
+    [[nodiscard]] Staff base() const;
+    // A command starts. Its main agent, judge and compactor run on `running` until it ends, so
+    // a set_models answer can say which changes have to wait.
+    void begin_command(Staff running);
     // The model list for a role. Workers rotate through `worker` on each call.
     [[nodiscard]] std::vector<std::string> models_for(std::string_view role);
     // The current command finished: a `command`-scoped override ends.
@@ -78,6 +85,7 @@ private:
     mutable std::mutex mu_;
     Staff base_;
     std::optional<Staff> command_;
+    Staff running_;
     std::size_t next_worker_ = 0;
 };
 

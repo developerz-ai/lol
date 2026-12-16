@@ -1,0 +1,33 @@
+#pragma once
+
+#include "lol/cli.hpp"
+
+#include <filesystem>
+#include <optional>
+#include <stop_token>
+#include <string>
+
+namespace lol::app {
+
+// `lol -p` (and `--json`): one judged run, the report on stdout (or the contracts § 6 events),
+// the exit code of contracts § 13: 0 done, 1 stopped, 2 setup, 3 budget.
+[[nodiscard]] int run_headless(const cli::Run& run, const std::filesystem::path& cwd);
+
+// `lol` with no -p: the REPL.
+[[nodiscard]] int run_repl(const cli::Run& run, const std::filesystem::path& cwd);
+
+// `lol models [profile]`: every configured provider's models, one `provider/model` per line.
+[[nodiscard]] int run_models(const cli::Models& models);
+
+// `lol update [--pre]`: install the newest signed release over this binary.
+[[nodiscard]] int run_update(const cli::Update& update);
+
+// The REPL banner's passive check: the newer release, when there is one and the 24 h cache
+// says to ask (LOL_NO_UPDATE_CHECK turns it off). Blocking until it answers or `stop` is
+// requested, which cancels the request in flight; never an error the user sees.
+[[nodiscard]] std::optional<std::string> newer_release(const std::stop_token& stop);
+
+// `lol init`.
+[[nodiscard]] int run_init_command();
+
+} // namespace lol::app

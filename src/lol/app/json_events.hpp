@@ -1,0 +1,92 @@
+#pragma once
+
+#include "lol/app/redact.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace boost::json {
+class object;
+class value;
+} // namespace boost::json
+
+namespace lol::app {
+
+// The `lol -p --json` stream (contracts § 6): one JSON object per line on stdout, flushed per
+// line so a script sees each event as it happens. Every string passes through `scrub` (the
+// key scrubber) before it is written, object keys included.
+class JsonEvents {
+public:
+    using Scrub = app::Scrub;
+    // False when the line could not be written whole (a full disk, a closed pipe).
+    using Write = std::function<bool(std::string_view)>;
+
+    struct Staff {
+        std::string main;
+        std::vector<std::string> worker;
+        std::string explore;
+        std::string judge;
+    };
+
+    struct Usage {
+        std::string agent;
+        std::string model;
+        std::int64_t in = 0;
+        std::int64_t out = 0;
+        std::int64_t cache_read = 0;
+        std::optional<double> cost_usd; // null when unpriced: never a fake 0
+    };
+
+    struct Status {
+        std::int64_t tokens = 0;
+        std::int64_t tokens_subs = 0;
+        std::optional<double> cost_usd;
+        std::optional<std::int64_t> eta_s;
+        int prs_merged = 0;
+        int prs_planned = 0;
+        int done_items = 0;
+        int total_items = 0;
+    };
+
+    JsonEvents(Write write, Scrub scrub);
+
+    void session(std::string_view id, const Staff& staff);
+    void text(std::string_view agent, std::string_view delta);
+    void tool(std::string_view agent,
+              std::string_view id,
+              std::string_view name,
+              const boost::json::value& args);
+    void
+    tool_result(std::string_view agent, std::string_view id, bool ok, std::string_view summary);
+    void agent(std::string_view id,
+               std::string_view role,
+               bool done,
+               const std::vector<std::string>& files,
+               std::string_view model);
+    void usage(const Usage& u);
+    void status(const Status& s);
+    void judge(bool met, const std::vector<std::string>& gaps);
+    void done(int exit, std::string_view report);
+
+    // Writes to a stdio stream, flushing per line.
+    [[nodiscard]] static Write to(std::FILE* stream);
+
+    // An event could not be written: the consumer missed part of the stream, so the run must
+    // not report success.
+    [[nodiscard]] bool failed() const noexcept { return failed_; }
+
+private:
+    void emit(boost::json::object&& event);
+    [[nodiscard]] std::string clean(std::string_view s) const;
+
+    Write write_;
+    Scrub scrub_;
+    bool failed_ = false;
+};
+
+} // namespace lol::app

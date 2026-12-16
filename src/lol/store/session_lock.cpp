@@ -118,4 +118,21 @@ Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t
     }
 }
 
+bool SessionLock::held(const fs::path& locks_dir, std::int64_t session_id) {
+    const fs::path path = locks_dir / std::format("{}.lock", session_id);
+    const Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (fd.get() < 0) {
+        // No file: nobody holds it. Any other failure (EMFILE, EACCES) is a doubt, and a doubt
+        // never lets retention delete a session.
+        return errno != ENOENT;
+    }
+    if (::flock(fd.get(), LOCK_SH | LOCK_NB) != 0) {
+        // Busy is a live holder; any other failure is treated as live too, so a doubt never
+        // deletes a session.
+        return true;
+    }
+    (void)::flock(fd.get(), LOCK_UN); // closing drops it anyway; the unlock only shortens it
+    return false;
+}
+
 } // namespace lol::store

@@ -1,0 +1,151 @@
+#include "scripted_model.hpp"
+
+#include <format>
+
+namespace lol::e2e {
+
+namespace {
+
+constexpr std::string_view kJudgeMarker = "You are the judge of an autonomous engineering run";
+constexpr std::string_view kSubagentMarker = "agent on a team run by a coordinator";
+constexpr std::string_view kCompactMarker = "Summarise this session so an agent";
+constexpr std::string_view kPulseMarker = "Write a progress pulse";
+
+HttpResponse sse(const std::vector<Block>& blocks, std::string_view model) {
+    return HttpResponse{.status = 200,
+                        .content_type = "text/event-stream",
+                        .body = anthropic_sse(blocks, model),
+                        .event_gap = std::chrono::milliseconds{2}};
+}
+
+HttpResponse miss(std::vector<std::string>& misses, std::string why) {
+    misses.push_back(why);
+    return HttpResponse{.status = 500,
+                        .content_type = "application/json",
+                        .body = std::format(R"({{"type":"error","error":{{"type":"api_error",)"
+                                            R"("message":{}}}}})",
+                                            json_quote("e2e script: " + why)),
+                        .event_gap = {}};
+}
+
+std::size_t count(std::string_view haystack, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = haystack.find(needle); at != std::string_view::npos;
+         at = haystack.find(needle, at + needle.size())) {
+        ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+std::size_t assistant_turns(std::string_view body) {
+    // lol serialises JSON compactly (Boost.JSON), so the key/value pair has no spaces.
+    return count(body, R"("role":"assistant")");
+}
+
+ScriptedModel::ScriptedModel(std::string model_id) : state_(std::make_shared<State>()) {
+    state_->listed.push_back(model_id);
+    state_->model_id = std::move(model_id);
+}
+
+ScriptedModel& ScriptedModel::also_lists(std::string model_id) {
+    const std::scoped_lock lock(state_->mutex);
+    state_->listed.push_back(std::move(model_id));
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::main(std::vector<Turn> turns) {
+    state_->main = std::move(turns);
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::agent(std::string marker, std::vector<Turn> turns) {
+    state_->agents.push_back(Agent{.marker = std::move(marker), .turns = std::move(turns)});
+    return *this;
+}
+
+ScriptedModel& ScriptedModel::judge(std::vector<std::string> verdicts) {
+    state_->verdicts = std::move(verdicts);
+    return *this;
+}
+
+Responder ScriptedModel::responder() const {
+    return [state = state_](const HttpRequest& request) { return answer(*state, request); };
+}
+
+std::string ScriptedModel::misses_text() const {
+    std::string out;
+    for (const auto& m : misses()) {
+        out += m + "\n";
+    }
+    return out;
+}
+
+std::vector<std::string> ScriptedModel::misses() const {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->misses;
+}
+
+int ScriptedModel::judge_calls() const {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->judge_calls;
+}
+
+std::string ScriptedModel::met() {
+    return R"({"verdict":"met","gaps":[],"progress":true})";
+}
+
+std::string ScriptedModel::not_met(std::string_view gap) {
+    return std::format(R"({{"verdict":"not_met","gaps":[{}],"progress":true}})", json_quote(gap));
+}
+
+HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
+    const std::scoped_lock lock(state.mutex);
+    const std::string_view body = request.body;
+    if (request.method == "GET" && request.target.contains("/models")) {
+        return HttpResponse{.status = 200,
+                            .content_type = "application/json",
+                            .body = models_json(state.listed),
+                            .event_gap = {}};
+    }
+    if (request.method != "POST" || !request.target.contains("/messages")) {
+        return miss(state.misses, std::format("unscripted {} {}", request.method, request.target));
+    }
+    if (body.find(kJudgeMarker) != std::string_view::npos) {
+        if (state.verdicts.empty()) {
+            return miss(state.misses, "judge called but no verdict scripted");
+        }
+        const auto i =
+            std::min(static_cast<std::size_t>(state.judge_calls), state.verdicts.size() - 1);
+        ++state.judge_calls;
+        return sse({Say{state.verdicts[i]}}, state.model_id);
+    }
+    if (body.find(kCompactMarker) != std::string_view::npos ||
+        body.find(kPulseMarker) != std::string_view::npos) {
+        return sse({Say{"## Goal\ne2e run\n## Next step\ncontinue"}}, state.model_id);
+    }
+    const auto turn = assistant_turns(body);
+    if (body.find(kSubagentMarker) != std::string_view::npos) {
+        for (const auto& agent : state.agents) {
+            if (body.find(agent.marker) == std::string_view::npos) {
+                continue;
+            }
+            if (turn >= agent.turns.size()) {
+                return miss(state.misses,
+                            std::format("agent {} turn {} unscripted", agent.marker, turn));
+            }
+            return sse(agent.turns[turn], state.model_id);
+        }
+        return miss(state.misses, "subagent with no scripted marker");
+    }
+    if (turn >= state.main.size()) {
+        // The tail of the request says which turn lol sent that the script did not expect.
+        const auto tail = body.substr(body.size() > 700 ? body.size() - 700 : 0);
+        return miss(state.misses,
+                    std::format("main turn {} unscripted; request ends: {}", turn, tail));
+    }
+    return sse(state.main[turn], state.model_id);
+}
+
+} // namespace lol::e2e
