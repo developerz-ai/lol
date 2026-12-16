@@ -36,7 +36,7 @@ The full gate's stages, in order (<stages> is a comma list):
   asan         configure + build with ASan+UBSan (LSan on), -Werror, no PCH; run every test
   tidy         clang-tidy 19 (CI's major, refused otherwise) via bin/tidy over the asan compile
                database, scoped below
-  tsan         build the TSan test binaries, run the tests labelled concurrency
+  tsan         build the TSan test binaries, run the tests labelled concurrency or e2e
   bench        bench/selftest and the eval harness unit tests (no network, no model)
 
 Tidy scope (the same locally and in CI): every file on main; on a branch the .cpp files changed
@@ -183,11 +183,11 @@ async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   }
   if (has('tsan')) {
     await configure(c.steps, c.root, 'tsan', cxx, true);
-    // Only what `ctest -L concurrency` runs: the test binary and the race canary.
-    await build(c.steps, c.root, 'tsan', ['lol_tests', 'lol_canary_race']);
+    // Only what these labels run: the unit tests, the real binary end to end, the race canary.
+    await build(c.steps, c.root, 'tsan', ['lol_tests', 'lol_e2e_tests', 'lol_canary_race']);
     await c.steps.step(
       'tsan tests',
-      ['ctest', '--preset', 'tsan', '-L', 'concurrency', '--no-tests=ignore'],
+      ['ctest', '--preset', 'tsan', '-L', 'concurrency|e2e', '--no-tests=error'],
       {
         cwd: c.root,
         heavy: true,
