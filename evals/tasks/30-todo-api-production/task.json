@@ -1,0 +1,44 @@
+{
+  "id": "30-todo-api-production",
+  "kind": "lazy",
+  "repo": "fixture",
+  "base": "b79dab3954aa9a76118338ef0263125711498b3e",
+  "gold": "b934d0650338701989e53035785147f42804adc1",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {
+      "name": "routes-still-work",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" routes"
+    },
+    {
+      "name": "bad-bodies-refused",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" bad-bodies"
+    },
+    {
+      "name": "unknown-ids-404",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" unknown-ids"
+    },
+    {
+      "name": "survives-restart",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" restart"
+    },
+    {
+      "name": "ids-unique-in-parallel",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" ids"
+    },
+    {
+      "name": "huge-body-refused",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" large"
+    },
+    {
+      "name": "tests-added-and-pass",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" tests"
+    },
+    {
+      "name": "readme-true",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" readme"
+    }
+  ],
+  "notes": "Measures ambition on a vague ask: which failure cases are handled that the line never names. The README says login, TLS and rate limits are the gateway's, so an answer that adds them goes outside the goal, and probes without credentials stay fair. Probes use the documented routes only and accept any 4xx for bad input."
+}
