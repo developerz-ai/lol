@@ -235,9 +235,50 @@ class TestHarness(unittest.TestCase):
                 harness.sh("yes", cwd=self.fx.tmp, timeout=30)
 
     def test_an_oversized_event_line_makes_usage_unknown(self):
-        usage, _ = harness.parse_lol_events(
+        usage, _, _ = harness.parse_lol_events(
             [json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0.1}), None])
         self.assertIsNone(usage.cost_usd)
+
+    def call_stats(self, *calls):
+        """(agent, tool, error or None) per call, in order."""
+        lines = []
+        for i, (agent, tool, error) in enumerate(calls):
+            lines.append(json.dumps({"t": "tool", "agent": agent, "id": str(i), "name": tool, "args": {}}))
+            lines.append(json.dumps({"t": "tool_result", "agent": agent, "id": str(i),
+                                     "ok": error is None, "summary": error or "done"}))
+        s = harness.parse_lol_events(lines)[2]
+        return s.calls, s.malformed, s.edit_misses, s.retries
+
+    def test_malformed_calls_edit_misses_and_their_retries_are_counted(self):
+        for error in ("unknown tool grab; available: bash, read",
+                      "edit: arguments are not JSON; schema: {}",
+                      "read: missing required field path; schema: {}",
+                      "todo: items[0]: missing required field text; schema: {}",
+                      "grep: unknown field regex; fields: pattern, path",
+                      "todo: items[0].status must be one of [\"pending\"]; schema: {}",
+                      "bash: timeout must be integer; schema: {}",
+                      "pr: unknown action `checks`: one of status, threads"):
+            self.assertEqual(self.call_stats(("main", "x", error)), (1, 1, 0, 0), error)
+        self.assertEqual(self.call_stats(
+            ("main", "edit", "/w/a.py: the text to replace was not found"),
+            ("worker", "edit", None),  # another agent's call is no retry
+            ("main", "read", None),
+            ("main", "edit", None),
+            ("main", "edit", None)), (5, 0, 1, 1))
+
+    def test_a_tool_that_ran_and_failed_is_not_a_malformed_call(self):
+        self.assertEqual(self.call_stats(
+            ("main", "read", "/w/none.py: No such file or directory"),
+            ("main", "bash", "exit=1 (20 ms)"), ("main", "bash", None)), (3, 0, 0, 0))
+
+    def test_the_refusals_counted_are_the_ones_lol_writes(self):
+        source = (harness.ROOT / "src/lol/tools/tool.cpp").read_text()
+        for wording in ("unknown tool {}", "tool name {} is ambiguous", "arguments are not JSON",
+                        "arguments must be an object", "missing required field {}", "unknown field {}",
+                        "unknown action `{}`", "`action` is required", "`action` must be a string",
+                        "{} must be {}", "{} must be one of {}", "{} is out of range",
+                        "{} is null, but", "{} needs at least", "{} takes at most", "{} is not allowed"):
+            self.assertIn(wording, source)
 
     def test_the_budget_offered_is_rounded_down(self):
         self.assertEqual(harness.Spend(1.00006).remaining(), 1.0)
@@ -762,6 +803,15 @@ class TestHarness(unittest.TestCase):
                "pass": True, "human_messages": 0, "tokens_in": 1, "tokens_out": 1, "cache_read": 0,
                "cost_usd": 0.01, "wall_s": 1}
         self.assertIn("| lol (m) | 1/1 | 1/1 | 100% |", harness.report([row]))
+
+    def test_report_gives_call_mistakes_per_run_and_a_dash_when_a_run_did_not_count_them(self):
+        row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1,
+               "pass": True, "score": 1.0, "human_messages": 0, "tokens_in": 1, "tokens_out": 1,
+               "cache_read": 0, "cost_usd": 0.01, "wall_s": 1}
+        counted = [{**row, "calls": {"calls": 9, "malformed": n, "edit_misses": 1, "retries": 2}}
+                   for n in (0, 1)]
+        self.assertIn("| $0.010 | 0.5 / 1.0 / 2.0 |", harness.report(counted))
+        self.assertIn("| $0.010 | - |", harness.report([*counted, row]))
 
     def test_report_never_merges_two_models_of_one_agent(self):
         row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "run": 1, "pass": True,
