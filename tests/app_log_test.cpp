@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <boost/regex.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <format>
 #include <fstream>
 #include <iterator>
-#include <regex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -87,12 +87,12 @@ TEST_CASE("log: one line per call, stamped, scrubbed, readable before close()", 
 
     const auto lines = lines_of(file);
     REQUIRE(lines.size() == 2);
-    const std::regex shape(
+    const boost::regex shape(
         R"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3} (\d+) (info|warn) key «redacted»)");
     for (const auto& line : lines) {
-        std::smatch m;
+        boost::smatch m;
         INFO(line);
-        REQUIRE(std::regex_match(line, m, shape));
+        REQUIRE(boost::regex_match(line, m, shape));
         CHECK(m[1] == std::to_string(::getpid()));
     }
     log::close();
