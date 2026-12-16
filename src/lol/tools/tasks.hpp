@@ -126,8 +126,7 @@ struct TaskInfo {
     pid_t pgid = 0;
     bool running = true;
     std::filesystem::path log{};
-    int exit_code = 0;  // once it has ended
-    std::string tail{}; // of its output, then
+    int exit_code = 0; // once it has ended
 };
 
 class TaskTable {
@@ -149,6 +148,8 @@ public:
                                                          std::string description,
                                                          std::shared_ptr<Reminders> notify);
     [[nodiscard]] std::vector<TaskInfo> list() const;
+    // What a task that has ended printed; empty for one that runs or is not known.
+    [[nodiscard]] std::string output_of(const std::string& id) const;
     [[nodiscard]] std::size_t running() const;
     void kill_all() noexcept;
 

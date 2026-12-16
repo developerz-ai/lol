@@ -435,7 +435,7 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     CHECK(text.contains("tail99\n"));
     CHECK_FALSE(text.contains("head99"));
     CHECK_FALSE(text.contains("tail30\n"));
-    CHECK(text.contains("- [main] cmd30 → exit 0\n  | [output not shown: no room]\n"));
+    CHECK(text.contains("- [main] cmd30 → exit 0\n  | [left out: no room]\n"));
     // A file's start says more than its end; no cut inside a character.
     std::string wide;
     while (wide.size() < 3000) {

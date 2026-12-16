@@ -341,10 +341,7 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
     return {};
 }
 
-namespace {
-constexpr std::size_t kListedLines = 5;
-constexpr std::size_t kListedBytes = 400;
-} // namespace
+namespace {} // namespace
 
 std::vector<TaskInfo> TaskTable::list() const {
     const std::scoped_lock lock(mutex_);
@@ -356,11 +353,16 @@ std::vector<TaskInfo> TaskTable::list() const {
                                .pgid = e.job->pgid(),
                                .running = !ended,
                                .log = e.job->log_path(),
-                               .exit_code = ended ? e.job->result().exit_code : 0,
-                               .tail = ended ? e.job->output().tail_text(kListedLines, kListedBytes)
-                                             : std::string{}});
+                               .exit_code = ended ? e.job->result().exit_code : 0});
     }
     return out;
+}
+
+std::string TaskTable::output_of(const std::string& id) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = tasks_.find(id);
+    return it != tasks_.end() && it->second.job->settled() ? it->second.job->output().render()
+                                                           : std::string{};
 }
 
 std::size_t TaskTable::running() const {

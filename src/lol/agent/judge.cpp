@@ -73,6 +73,17 @@ std::string middle_cut(std::string text, std::size_t max) {
     return std::format("{} … {}", head_of(text, max - max / 3), tail_of(text, max / 3));
 }
 
+// Each line behind a mark, so that none passes for a row or a section.
+std::string quoted_output(std::string_view output) {
+    std::string out;
+    while (!output.empty()) {
+        const auto line = output.substr(0, output.find('\n'));
+        output.remove_prefix(std::min(output.size(), line.size() + 1));
+        out += std::format("  | {}\n", line);
+    }
+    return out;
+}
+
 // Which outputs fit kEvidenceOutput: those of this request first, then of failed calls, then the
 // newest.
 std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls, std::size_t earlier) {
@@ -334,7 +345,7 @@ void CommandLog::record(CommandRecord record) {
     records_.push_back(std::move(record));
     if (records_.size() > kOutputsKept) {
         auto& old = records_[records_.size() - kOutputsKept - 1];
-        old.output = old.output.empty() ? std::string{} : std::string("[output no longer kept]");
+        old.output = old.output.empty() ? std::string{} : std::string("[left out: no longer kept]");
     }
 }
 
@@ -435,7 +446,7 @@ std::string Evidence::render() const {
         out += "\n\nSaid before this request (quoted, the newest last; context, not the goal):\n" +
                conversation;
     }
-    out += std::format("\n\nCommands run this session, and every other tool call (the last {}; "
+    out += std::format("\n\nCommands run this session, and every other tool call (at most {}; "
                        "their output below them, whole unless a line says it was cut):\n",
                        kEvidenceCommands);
     if (commands.empty()) {
@@ -465,14 +476,10 @@ std::string Evidence::render() const {
                                               : "failed",
                            c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
         if (!shown[i]) {
-            out += c.output.empty() ? "" : "  | [output not shown: no room]\n";
+            out += c.output.empty() ? "" : "  | [left out: no room]\n";
             continue;
         }
-        for (std::string_view rest = c.output; !rest.empty();) {
-            const auto line = rest.substr(0, rest.find('\n'));
-            rest.remove_prefix(std::min(rest.size(), line.size() + 1));
-            out += std::format("  | {}\n", line);
-        }
+        out += quoted_output(c.output);
     }
     out += "\nDiff vs the run's start commit:\n";
     out += diff_stat.empty() ? "(no changes)\n" : diff_stat + "\n";
@@ -491,8 +498,21 @@ std::string Evidence::render() const {
     }
     if (!running.empty()) {
         out += "\nIn the background:\n";
-        for (const auto& what : running) {
-            out += std::format("- {}\n", one_line(what));
+        // The newest first when not all of their output fits.
+        auto left = kEvidenceOutput / 4;
+        std::vector<std::string> rows;
+        for (const auto& what : running | std::views::reverse) {
+            const auto head = what.substr(0, what.find('\n'));
+            const auto output =
+                std::string_view(what).substr(std::min(what.size(), head.size() + 1));
+            const bool fits = output.size() <= left;
+            left -= fits ? output.size() : 0;
+            rows.push_back(std::format("- {}\n{}",
+                                       one_line(head),
+                                       fits ? quoted_output(output) : "  | [left out: no room]\n"));
+        }
+        for (const auto& row : rows | std::views::reverse) {
+            out += row;
         }
     }
     return out;

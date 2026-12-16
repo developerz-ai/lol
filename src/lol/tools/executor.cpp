@@ -67,9 +67,13 @@ bool bound(ToolResult& r, Ctx& ctx, std::size_t cap) {
             std::format("{}{}", std::string_view(r.content).substr(0, cap - note.size()), note);
         return false;
     }
-    r.content = std::format("output saved: {} ({} lines) — page it with read/grep",
-                            saved->string(),
-                            count_lines(r.content));
+    // How a command ended stays in sight.
+    const auto exit = r.content.starts_with("exit=") ? r.content.substr(0, r.content.find('\n') + 1)
+                                                     : std::string{};
+    r.content = std::format("{}[left out: {} lines, saved to {}; page it with read/grep]",
+                            exit,
+                            count_lines(r.content),
+                            saved->string());
     return true;
 }
 
