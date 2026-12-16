@@ -13,7 +13,7 @@ lol asks nothing. The few brakes it has exist to keep **repos** clean, and each 
 | No root clutter | `write` of a scratch-looking file at repo root (`*.log`, `notes*.md`, `test_*.py` one-offs, `out.*`) | write it to `tmp/lol/` instead, tell the model the real path |
 | No `git stash` | any `git stash` | refuse: agents share the checkout; the stash is one global stack |
 | No force-push to default branch | `git push -f` / `--force` to `main`/`master` | refuse |
-| No gate loosening | diff disables a lint rule, adds `skip`/`only`/`xfail`, lowers a coverage floor | allowed, but flagged in the final report as **gate loosened** |
+| No gate loosening | diff disables a lint rule, adds `skip`/`only`/`xfail`, lowers a coverage floor | allowed, but the final report gets a **Gate loosened by this run** section with file:line; what was already in the tree when the run started is not in it |
 | No poll loops | `bash` with `sleep N` in a loop / `watch` | rewritten advice: use `background` + wake ([03](03-agent-loop.md)) |
 
 All guards are always on. There is no setting for them.

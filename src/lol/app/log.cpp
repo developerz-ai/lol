@@ -6,7 +6,6 @@
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <spdlog/spdlog.h>
 
-#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -18,15 +17,18 @@ constexpr std::size_t kFileBytes = 5UZ * 1024 * 1024;
 constexpr std::size_t kFiles = 5;
 
 std::mutex g_mutex;
-std::shared_ptr<spdlog::logger> g_logger;          // guarded by g_mutex
-std::atomic<const config::Scrubber*> g_scrubber{}; // set with g_logger
+std::shared_ptr<spdlog::logger> g_logger;           // guarded by g_mutex
+std::shared_ptr<const config::Scrubber> g_scrubber; // guarded by g_mutex
 
 } // namespace
 
 std::expected<void, std::string> open(const std::filesystem::path& dir,
                                       const config::Scrubber& scrubber) {
     const std::lock_guard lock(g_mutex);
+    // A copy: /resume opens a session beside the one that opened the log, and outlives it.
+    auto copy = std::make_shared<const config::Scrubber>(scrubber);
     if (g_logger) {
+        g_scrubber = std::move(copy);
         return {};
     }
     std::error_code ec;
@@ -51,7 +53,7 @@ std::expected<void, std::string> open(const std::filesystem::path& dir,
         return std::unexpected(
             std::format("cannot open the log in {}: {}", dir.string(), e.what()));
     }
-    g_scrubber = &scrubber;
+    g_scrubber = std::move(copy);
     return {};
 }
 
@@ -62,18 +64,19 @@ void close() {
     }
     g_logger->flush();
     g_logger.reset();
-    g_scrubber = nullptr;
+    g_scrubber.reset();
     spdlog::shutdown();
 }
 
 void write(std::string_view level, std::string_view line) {
     std::shared_ptr<spdlog::logger> logger;
+    std::shared_ptr<const config::Scrubber> scrubber;
     {
         const std::lock_guard lock(g_mutex);
         logger = g_logger;
+        scrubber = g_scrubber;
     }
-    const auto* scrubber = g_scrubber.load();
-    if (!logger || scrubber == nullptr) {
+    if (!logger || !scrubber) {
         return;
     }
     logger->info("{} {}", level, scrubber->scrub(line));

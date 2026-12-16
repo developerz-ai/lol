@@ -30,7 +30,7 @@ struct StreamEvent = std::variant<TextDelta, ThinkingDelta, ToolCallStart{id,nam
                                   ToolCallEnd{id}, Stop{StopReason}, UsageEvent{Usage}, ProviderError{int status, std::string body}>;
 ```
 Compat quirks per endpoint: the flag list in [research/coding-agents.md § 4 pi](../research/coding-agents.md) (`maxTokensField`, `supportsDeveloperRole`, `requiresNonNullAssistantContent`, `requiresToolsWithToolHistory`, `thinkingFormat`, `supportsUsageInStreaming`, …). Defaults detected from the base URL host (`openrouter.ai`, `api.z.ai`, `api.deepseek.com`, `api.moonshot.ai`, `dashscope`, `localhost` → vLLM/Ollama); learned and cached in `lol.db` on the first 400 that names a parameter; no config.
-OpenRouter: every request sets `provider.require_parameters = true` (route only to upstreams that honour tools and every parameter sent); per-provider `[…openrouter.routing]` passes `order`, `sort`, `only`, `ignore` through.
+OpenRouter: every request sets `provider.require_parameters = true` (route only to upstreams that honour tools and every parameter sent); planned: per-provider `[…openrouter.routing]` passing `order`, `sort`, `only`, `ignore` through (no config key sets it yet).
 Prompt caching: `anthropic` → `cache_control: {type: ephemeral}` on the system block, the last tool def, and the last user message (max 4 breakpoints). OpenAI-compat: automatic; set `prompt_cache_key = session id` when `promptCacheKeyMode` says so.
 Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s (honour `retry-after`), **only before the first byte of output**; then failover to the role's next model; then `ProviderError`.
 
@@ -40,7 +40,7 @@ Every tool definition is re-sent on every model step, so the tool block is a sta
 | Tool | Args | Result |
 |---|---|---|
 | `bash` | `{command: string, silence_ms?: int (default 120000), background?: bool, description?: string}` | `exit=<n> (<ms> ms)\n<output tail>`; truncated → last 2000 lines / 50 KB + `full output: <path>`. **No wall-clock kill**: a command killed only after `silence_ms` with no new output; a foreground command still running at 10 min moves to the background (not killed) and returns its `task_id`. Background → checked 1 s for an instant failure, then `task_id`; completion arrives as a reminder ([§ reminders](#3-tools--json-schemas-given-to-the-model)) |
-| `read` | `{path, offset?: int (1-based line), limit?: int (default 2000)}` | `N: text` lines; images → Image part; dirs → listing; >2000 lines → "continue with offset=N" |
+| `read` | `{path, offset?: int (1-based line), limit?: int (default 2000)}` | `N: text` lines; images → Image part for a model that takes them, else a line saying this model cannot see images; dirs → listing; >2000 lines → "continue with offset=N" |
 | `edit` | `{path, edits: [{old: string, new: string, all?: bool}]}` | `ok: N edits, +a −b` / miss hint (nearest 12 numbered lines, or "already applied"). Matching ladder: [research/coding-agents.md § 2](../research/coding-agents.md) |
 | `write` | `{path, content}` | `wrote N lines`; rejects omission placeholders (`... rest of code`) |
 | `grep` | `{pattern, path?, glob?, context?: int, case_insensitive?: bool, max?: int (default 200)}` | `path:line:text`; via `rg --json` when present |
@@ -68,8 +68,9 @@ Every tool definition is re-sent on every model step, so the tool block is a sta
 |---|---|---|
 | `duckduckgo` (default) | none | the HTML endpoint, parsed; works with zero setup; rate-limit → backoff, then says so |
 | `searxng` | none | `[search] url = "https://your-searxng/"`, JSON API; best free option when self-hosted |
-| `brave`, `tavily`, `exa`, `jina` | yes | `[search] brave = "$BRAVE_KEY"` (same for `tavily`, `exa`, `jina`); check each vendor's current free tier |
-| `provider` | none extra | use the model provider's own web search when it has one (OpenRouter `:online`, a router's search route) |
+| `brave` | yes | `[search] brave = "$BRAVE_KEY"` |
+| planned: `tavily`, `exa`, `jina` | yes | built and tested, but no config key selects them yet |
+| planned: `provider` | none extra | use the model provider's own web search when it has one (OpenRouter `:online`, a router's search route) |
 All `queries` run in parallel (max 4 in flight); results deduped by URL across queries. `web {}` is an error that says what to pass (`urls` to read pages, `queries` to search).
 
 ### 3b. Forge: `pr` and `pr_write` (built in, GitHub via `gh`)
@@ -119,7 +120,7 @@ Tool-call repair before validation: names matched by alias, then case-, then sep
 
 ## 4. Done-when and the judge
 - `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → the judge derives the items from the goal inside its own verdict call (no extra round trip).
-- Evidence bundle sent to the judge after each `end_turn`: goal; items; the final assistant text; every `bash` call this run as `cmd → exit code` (last 40); `git diff --stat` vs the run's start commit; PR states (`gh pr list --author @me --json number,state,mergedAt,statusCheckRollup` when `gh` exists); `status.yml` of a plan in the goal.
+- Evidence bundle sent to the judge after each `end_turn`: goal; items; the final assistant text; every `bash` call this run as `cmd → exit code` (last 40); `git diff --stat` vs the run's start commit; PR states (`gh pr list --author @me --json number,state,mergedAt,statusCheckRollup` when `gh` exists); `status.yml` of a plan in the goal; what still runs in the background.
 - Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` → climb one rung of the escalation ladder ([03](03-agent-loop.md)); progress resets it; stop a thread only after rung 4 also makes no progress, with what was tried in Deferred.
 
 ## 5. Plain-language model selection
@@ -137,6 +138,8 @@ The `main` model gets a `set_models` tool, only when the user's message mentions
 {"t":"status","tokens":0,"tokens_subs":0,"cost_usd":null,"eta_s":null,"prs":[0,0],"progress":[0,0]}
 {"t":"pulse","done":[…],"now":[…],"next":[…],"eta_s":2700,"eta_range_s":900,"prs":{"merged":1,"open":0,"planned":3}}
 {"t":"judge","verdict":"not_met","gaps":[…]}
+{"t":"park","until":"2026-12-15T14:05:00Z"}
+{"t":"notice","text":"…"}
 {"t":"done","exit":0,"report":"…"}
 ```
 
@@ -144,7 +147,7 @@ The `main` model gets a `set_models` tool, only when the user's message mentions
 From the provider's model list when it publishes prices (OpenRouter `pricing`, routers that pass them through), else unknown: the status line shows blank, never `$0`. A router that reports usage as subscription shows `sub`.
 
 ## 8. Heavy queue
-Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for the desktop),  Ledger table `heavy_slots`; acquire = `BEGIN IMMEDIATE`, delete rows whose `pid` is dead (`kill(pid, 0)`), insert if count < slots, else wait on a 2 s timer (internal, not a model poll). External `heavy` on PATH → lol prefixes the command with `heavy --label lol` instead and skips its own ledger. Heavy classification: the command matches the repo's gate (from CLAUDE.md "Commands" block) or the built-in pattern (regex: `\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b`).
+Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for the desktop),  Ledger table `heavy_slots`; acquire = `BEGIN IMMEDIATE`, delete rows whose `pid` is dead (`kill(pid, 0)`), insert if count < slots, else wait on a 2 s timer (internal, not a model poll). External `heavy` on PATH → lol prefixes the command with `heavy --label lol` instead and skips its own ledger. Heavy classification: the command matches the repo's gate (a line of the CLAUDE.md "Commands" block whose comment says `gate`) or the built-in pattern (regex: `\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b`).
 
 ## 9. MCP
 - Transports: `stdio` (JSON-RPC 2.0, newline-delimited) and `http` (streamable HTTP). Config: project `.mcp.json`, global `~/.lol/mcp.json`, and other agents' MCP configs ([08](08-prompts-and-skills.md) § MCP servers); format `mcpServers.{name}.{command,args,env}` or `{type:"http",url,headers}`. Tools only in v1.
@@ -172,11 +175,12 @@ CMake `file(GLOB prompts/**/*.md skills/*/SKILL.md)` → `cmake/embed.cmake` gen
 
 ## 11. Sessions and compaction numbers
 - `messages.content_json` = the `Message` (§ 1) as JSON; tool results over 50 KB stored truncated + path.
-- Context window from the catalog (`/v1/models` `context_length`/`context_window`, else 128k).
+- Context window from the catalog (`/v1/models` `context_length`/`context_window`, models.dev, or what an overflow error stated), else 128k. A request asks for at most 32k output tokens, the model's own limit, and a quarter of a known window.
 - Trigger: `kv.autocompact` if set by `/autocompact N%` (or `off`); else window > 800k → at 70 %; window ≤ 800k → when the next request would not fit (window − max output − 5 % margin). Then: first elide tool results older than the last 10 turns to `[elided: <tool> <summary line>]`; still over the trigger → summary call (`compact` role, [`prompts/compact.md`](../../prompts/compact.md)) sent as the last message of the full history (cache hit); keep the last 20k tokens verbatim after the summary.
 
 ## 12. Snapshots for `/undo`
-Before each tool step that edits files: `git --git-dir=~/.lol/snap/<repo-hash>.git --work-tree=<root> add -A && write-tree` → tree id stored on the message row. Undo = `read-tree` + `checkout-index -a -f` of the previous tree for the files the step changed. Never touches the repo's `.git`.
+Right before `edit` or `write` changes a file, its old bytes go to `~/.lol/snap/<session>/<n>`, with `<n>.json` naming the agent, the step, the path and the mode (no mode: the file did not exist). A step = the calls of one model reply. Undo puts back every file of the last step(s), newest first, and removes the ones they created; the `undo` tool takes back the calling agent's own steps, `/undo` anyone's. Kept with the session, so a resumed one can still undo. Never touches the repo's `.git`.
+Plain copies, not a tree of the whole checkout: the cost is the edited file, not the repo (no `git add -A` per step, no untracked data copied home), it works outside git and on ignored files, and it cannot take back another agent's edit. A file changed by a `bash` command is not covered.
 
 ## 13. Exit and error codes
 CLI exits: [01 § Exit codes](01-cli.md). Internal errors: `struct Error { Code code; std::string message; std::string fix; }`; every user-facing error prints `lol: <message>` and, when known, `fix: <command or config line>`.

@@ -75,6 +75,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         return setup_failed(session.error());
     }
     session_ptr = session->get();
+    StderrObserver standstill; // a parked run looks hung otherwise
+    (*session)->observers().add(standstill);
     scrubber = &(*session)->scrubber();
     if (run.json) {
         const auto& staff = (*session)->staff();

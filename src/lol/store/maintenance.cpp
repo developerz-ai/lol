@@ -3,7 +3,6 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
-#include "lol/store/snapshots.hpp"
 #include "lol/store/sql.hpp"
 
 #include <sys/stat.h>
@@ -92,8 +91,8 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
 
 } // namespace
 
-Maintenance::Maintenance(Db& db, Runner& runner, Paths paths, Now now)
-    : db_(&db), runner_(&runner), paths_(std::move(paths)), now_(std::move(now)) {
+Maintenance::Maintenance(Db& db, Paths paths, Now now)
+    : db_(&db), paths_(std::move(paths)), now_(std::move(now)) {
 }
 
 Result<bool> Maintenance::claim() {
@@ -187,52 +186,36 @@ Result<std::string> Maintenance::snapshots() {
     const fs::path root = paths_.snapshots();
     std::error_code ec;
     if (!fs::is_directory(root, ec)) {
-        return std::string("no snapshot stores");
+        return std::string("no snapshots");
     }
-    std::vector<fs::path> stores;
+    std::vector<fs::path> dirs;
     for (const auto& entry : fs::directory_iterator(root, ec)) {
-        if (entry.path().extension() == ".git" && entry.is_directory(ec)) {
-            stores.push_back(entry.path());
-        }
+        dirs.push_back(entry.path());
     }
     if (ec) {
         return fail(Code::io, std::format("cannot list {}: {}", root.string(), ec.message()));
     }
     int dropped = 0;
-    int deleted = 0;
-    for (const fs::path& store : stores) {
-        Snapshots snaps(*runner_, store, store.parent_path());
-        auto ids = snaps.sessions();
-        if (!ids) {
-            return std::unexpected(ids.error());
-        }
-        int kept = 0;
-        for (const std::int64_t id : *ids) {
-            auto session = sessions::get(*db_, id);
+    for (const fs::path& dir : dirs) {
+        const auto name = dir.filename().string();
+        std::int64_t id = 0;
+        const auto [end, bad] = std::from_chars(name.data(), name.data() + name.size(), id);
+        if (bad == std::errc{} && end == name.data() + name.size()) {
+            const auto session = sessions::get(*db_, id);
             if (session) {
-                ++kept;
                 continue;
             }
             if (session.error().code != Code::not_found) {
                 return std::unexpected(session.error());
             }
-            if (auto done = snaps.drop_session(id); !done) {
-                return std::unexpected(done.error());
-            }
-            ++dropped;
         }
-        if (kept == 0) {
-            fs::remove_all(store, ec);
-            if (ec) {
-                return fail(Code::io,
-                            std::format("cannot remove {}: {}", store.string(), ec.message()));
-            }
-            ++deleted;
-        } else if (auto done = snaps.gc(); !done) {
-            return std::unexpected(done.error());
+        fs::remove_all(dir, ec);
+        if (ec) {
+            return fail(Code::io, std::format("cannot remove {}: {}", dir.string(), ec.message()));
         }
+        ++dropped;
     }
-    return std::format("dropped {} session snapshots, deleted {} empty stores", dropped, deleted);
+    return std::format("dropped the snapshots of {} deleted sessions", dropped);
 }
 
 Result<std::string> Maintenance::scratch() {

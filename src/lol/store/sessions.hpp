@@ -51,6 +51,7 @@ struct Session {
     Tokens tokens;                  // own
     std::int64_t tokens_subs = 0;   // all descendants' in + out + cached
     std::optional<double> cost_usd; // own + descendants; nullopt = no known price yet
+    std::string run_json;           // set_run()'s; empty = nothing unfinished was ever stored
 };
 
 struct Created {
@@ -64,7 +65,6 @@ struct NewMessage {
     std::string content_json = {}; // the contracts § 1 Message as JSON; opaque to the store
     std::string model = {};
     Tokens tokens = {};
-    std::optional<std::string> snapshot_tree = {};
     bool complete = true; // false while a streamed message is still arriving
 };
 
@@ -77,7 +77,6 @@ struct StoredMessage {
     std::string content_json;
     std::string model;
     Tokens tokens;
-    std::optional<std::string> snapshot_tree;
     bool complete = true;
     TimePoint created_at;
 };
@@ -118,6 +117,9 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 
 [[nodiscard]] Result<void> set_status(Db& db, std::int64_t id, std::string_view status);
 
+// The run in progress or left unfinished, opaque to the store.
+[[nodiscard]] Result<void> set_run(Db& db, std::int64_t id, std::string_view run_json);
+
 [[nodiscard]] Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
@@ -148,8 +150,6 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
                                   bool complete,
                                   const Tokens& tokens,
                                   TimePoint now);
-
-[[nodiscard]] Result<void> set_snapshot(Db& db, std::int64_t message_id, std::string_view tree);
 
 // Deletes a session's messages (a compacted history replaces them, in the caller's Txn).
 [[nodiscard]] Result<void> clear(Db& db, std::int64_t session_id);

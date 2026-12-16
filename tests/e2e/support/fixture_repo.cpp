@@ -4,6 +4,8 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <ranges>
+#include <string_view>
 #include <system_error>
 
 #ifndef LOL_E2E_FIXTURES
@@ -16,10 +18,30 @@ std::filesystem::path fixtures_dir() {
     return LOL_E2E_FIXTURES;
 }
 
+namespace {
+
+// The developer's PATH less the directories with a `heavy`: lol would queue the tests' commands
+// in the real machine's ledger.
+std::string hermetic_path() {
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no Session is open
+    std::string out;
+    for (const auto part :
+         std::views::split(std::string_view{path ? path : "/usr/bin:/bin"}, ':')) {
+        const std::string_view dir{part};
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path{dir} / "heavy", ec)) {
+            out += out.empty() ? "" : ":";
+            out += dir;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 std::vector<std::string> git_env(const std::filesystem::path& home) {
-    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
     return {
-        std::format("PATH={}", path ? path : "/usr/bin:/bin"),
+        std::format("PATH={}", hermetic_path()),
         std::format("HOME={}", home.string()),
         "GIT_CONFIG_NOSYSTEM=1",
         std::format("GIT_CONFIG_GLOBAL={}", (home / ".gitconfig").string()),

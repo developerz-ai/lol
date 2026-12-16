@@ -59,8 +59,8 @@ struct Pins {
 class Compactor {
 public:
     // `prompt` = prompts/compact.md; `model` = the compact role's model; `input_budget` = the
-    // tokens that model takes in (its window minus its output), 0 = no limit.
-    Compactor(Model& provider, std::string model, std::string prompt, std::int64_t input_budget)
+    // tokens that model takes in, 0 = its window minus its output, when the model knows them.
+    Compactor(Model& provider, std::string model, std::string prompt, std::int64_t input_budget = 0)
         : provider_(provider)
         , model_(std::move(model))
         , prompt_(std::move(prompt))
@@ -69,7 +69,7 @@ public:
     // Step 2: the summary call, sent as the last message of the full history (a cache hit) or,
     // past the compact model's input budget, of the newest part that fits; then history =
     // summary + pins + the last ~20k tokens verbatim, with their stale usage readings dropped.
-    [[nodiscard]] boost::asio::awaitable<std::expected<void, std::string>>
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(std::vector<provider::Message>& history, std::string_view system, const Pins& pins);
 
 private:

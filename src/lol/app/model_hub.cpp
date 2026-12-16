@@ -1,13 +1,29 @@
 #include "lol/app/model_hub.hpp"
 
+#include "lol/app/log.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/probe.hpp"
 #include "lol/provider/quirks.hpp"
 
+#include <boost/asio/cancel_after.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/system/system_error.hpp>
+
+#include <chrono>
 #include <format>
 #include <utility>
 
 namespace lol::app {
+
+namespace asio = boost::asio;
+
+namespace {
+
+constexpr auto kListWait = std::chrono::seconds{5};
+
+} // namespace
 
 std::optional<ModelRef> split_ref(std::string_view ref) {
     const auto slash = ref.find('/');
@@ -172,7 +188,77 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     if (!r) {
         co_return std::unexpected(std::move(r.error()));
     }
-    co_return co_await (*r)->stream(request, sink);
+    auto reply = co_await (*r)->stream(request, sink);
+    if (!reply) {
+        co_await learn(*ref, reply.error());
+    }
+    co_return reply;
+}
+
+asio::awaitable<void> ModelHub::learn(const ModelRef& ref, const provider::Error& error) {
+    if (error.status != 400 && error.status != 413) {
+        co_return;
+    }
+    const auto window = provider::context_limit_from_error(error.body);
+    if (!window) {
+        co_return;
+    }
+    {
+        const std::scoped_lock lock(mutex_);
+        learned_.insert_or_assign(ref.str(), *window);
+    }
+    if (auto ep = co_await endpoint(ref.provider, ref.model)) {
+        deps_.catalog.learn_context(*ep, ref.model, *window);
+    }
+}
+
+asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
+    if (deps_.catalog.find(ref.provider, ref.model)) {
+        co_return;
+    }
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!listed_.insert(ref.provider).second) {
+            co_return;
+        }
+    }
+    try {
+        auto listed = co_await asio::co_spawn(co_await asio::this_coro::executor,
+                                              models(ref.provider),
+                                              asio::cancel_after(kListWait, asio::use_awaitable));
+        if (!listed) {
+            log::warn("limits of {}: {}", ref.str(), listed.error().message);
+        }
+    } catch (const boost::system::system_error& e) {
+        const auto state = co_await asio::this_coro::cancellation_state;
+        if (state.cancelled() != asio::cancellation_type::none) {
+            throw; // Esc, not the time limit
+        }
+        log::warn("limits of {}: {}", ref.str(), e.what());
+    }
+}
+
+agent::ModelLimits ModelHub::known_limits(std::string_view model) const {
+    agent::ModelLimits limits;
+    const auto ref = split_ref(model);
+    if (!ref) {
+        return limits;
+    }
+    if (const auto info = deps_.catalog.find(ref->provider, ref->model)) {
+        limits = {.window = info->context, .max_output = info->max_output, .images = info->images};
+    }
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = learned_.find(model); it != learned_.end()) {
+        limits.window = it->second;
+    }
+    return limits;
+}
+
+asio::awaitable<agent::ModelLimits> ModelHub::limits(std::string model) {
+    if (const auto ref = split_ref(model)) {
+        co_await list_once(*ref);
+    }
+    co_return known_limits(model);
 }
 
 } // namespace lol::app

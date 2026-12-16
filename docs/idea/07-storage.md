@@ -16,10 +16,10 @@ lol never creates `.lol/` inside a repo. It reads `.opencode/`, `.codex/`, `.cur
 
 ## `lol.db` schema (sketch)
 ```sql
-sessions   (id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, updated_at, status,
+sessions   (id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, updated_at, status, run_json,
             message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, cost_usd)   -- counter caches
 messages   (id, session_id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached,
-            snapshot_tree, complete, created_at)   -- complete = 0 while a streamed message is partial
+            complete, created_at)
 usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd, at)
 usage_daily(day, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd)  -- rollups of pruned sessions
 catalog    (profile, provider, model_id, context, price_in, price_out, fetched_at)
@@ -29,7 +29,8 @@ heavy_queue(id, pid, pid_start, host, repo, cmd, requested_at)   -- FIFO waiters
 procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started_at)  -- child groups to reap after a crash
 ```
 `scope` is the retention key (repo root, else cwd). `cost_usd` is NULL while no price is known (shown blank, never `$0`); on a session it includes its subagents, and `tokens_subs` is their tokens.
-- Messages are written as they stream: the row exists from the first delta and is checkpointed every 2 s, so a crash loses at most the last 2 s of a partial message. `lol -c` resumes from the DB.
+- `run_json` = the unfinished run (goal, done-when, gaps, paused or not) and the todo list ([04](04-commands.md) § `/resume`).
+- Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned: the live stream writer, which stores a reply while it streams (checkpoint every 2 s; `complete` = 0 until it ends).
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
 - Migrations: `PRAGMA user_version`, forward-only, run on open.
 
@@ -48,7 +49,7 @@ Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is >
 | db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % |
 | logs | rotate `~/.lol/logs/` (5 × 5 MB) |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/` |
-| snapshots | delete snapshot stores of pruned sessions; `git gc --prune=now --quiet` on the rest |
+| snapshots | delete `~/.lol/snap/<session>/` of pruned sessions |
 | worktrees | planned, not built: naming the merged ones in `.claude/worktrees/`, and removing them. Startup never deletes a worktree or a branch; removing first needs a quarantine, because a process still inside a checkout can save there at any moment |
 | heavy | delete `heavy_slots` rows whose pid is dead |
 | catalog | refetch model lists older than 24 h, lazily on next `/model` |

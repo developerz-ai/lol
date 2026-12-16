@@ -5,12 +5,16 @@
 #include "lol/agent/judge.hpp"
 #include "lol/agent/ownership.hpp"
 #include "lol/agent/toolset.hpp"
+#include "lol/provider/catalog.hpp"
+#include "lol/tools/state.hpp"
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 
@@ -109,6 +113,30 @@ std::size_t line_count(std::string_view text) {
     return static_cast<std::size_t>(std::ranges::count(text, '\n')) + (text.empty() ? 0 : 1);
 }
 
+// The request did not fit the model's window, and the provider said how big that is.
+bool overflowed(const provider::Error& error) {
+    return (error.status == 400 || error.status == 413) &&
+           (provider::context_limit_from_error(error.body) ||
+            provider::context_limit_from_error(error.message));
+}
+
+// How providers answer a picture sent to a model that takes none.
+bool may_refuse_images(const provider::Error& error) {
+    return error.status == 400 || error.status == 404 || error.status == 415 || error.status == 422;
+}
+
+bool drop_images(std::vector<provider::Message>& history, std::string_view note) {
+    bool dropped = false;
+    for (auto& m : history) {
+        dropped = drop_images(m, note) || dropped;
+    }
+    return dropped;
+}
+
+constexpr std::string_view kNoImages =
+    "[image left out: this model cannot see images. Pick one that can (/model), or read it with "
+    "a tool that describes it.]";
+
 provider::ToolResult error_result(const std::string& call_id, std::string text) {
     return provider::ToolResult{call_id, std::move(text), true};
 }
@@ -123,8 +151,51 @@ std::uint64_t call_fingerprint(const provider::ToolCall& call, std::pmr::memory_
     return fnv1a(text);
 }
 
+std::int64_t reply_room(const ModelLimits& limits, std::int64_t wanted) {
+    if (limits.max_output > 0) {
+        wanted = std::min(wanted, limits.max_output);
+    }
+    return limits.window > 0 ? std::min(wanted, limits.window / 4) : wanted;
+}
+
+Failure failure_of(const provider::Error& error, std::string_view what) {
+    const bool human = error.status == 401 || error.status == 402 || error.status == 403;
+    return Failure{.message = std::string(what) + provider::describe(error),
+                   .cause = human ? Failure::Cause::human : Failure::Cause::provider};
+}
+
+struct Agent::Alarm {
+    boost::asio::strand<boost::asio::any_io_executor> strand;
+    asio::steady_timer timer;
+
+    explicit Alarm(const boost::asio::strand<boost::asio::any_io_executor>& s)
+        : strand(s), timer(s, asio::steady_timer::time_point::max()) {}
+
+    // Any thread. On the strand, where wait_for_news() looks and then sleeps without a gap: a
+    // post it has not seen always cancels the sleep after it began.
+    static void ring(const std::shared_ptr<Alarm>& alarm) {
+        asio::post(alarm->strand, [alarm] { alarm->timer.cancel(); });
+    }
+};
+
 Agent::Agent(asio::any_io_executor executor, AgentSpec spec, Services services)
-    : strand_(asio::make_strand(executor)), spec_(std::move(spec)), services_(std::move(services)) {
+    : strand_(asio::make_strand(executor))
+    , alarm_(std::make_shared<Alarm>(strand_))
+    , spec_(std::move(spec))
+    , services_(std::move(services)) {
+    // Weak: the mailbox and the reminders outlive this agent.
+    auto ring = [weak = std::weak_ptr(alarm_)] {
+        if (const auto alarm = weak.lock()) {
+            Alarm::ring(alarm);
+        }
+    };
+    if (const auto reminders = services_.tools.reminders(spec_.name)) {
+        started_from_ = reminders->mark();
+        reminders->on_push(ring);
+    }
+    if (services_.inbox) {
+        services_.inbox->on_post(ring);
+    }
 }
 
 std::string_view Agent::model() const {
@@ -153,7 +224,10 @@ void Agent::cancel() {
         cancelled_ = true;
         sig = cancel_signal_;
     }
-    asio::post(strand_, [sig] { sig->emit(asio::cancellation_type::terminal); });
+    asio::post(strand_, [sig, alarm = alarm_] {
+        sig->emit(asio::cancellation_type::terminal);
+        alarm->timer.cancel();
+    });
     for (const auto& listener : cancel_listeners_) {
         listener();
     }
@@ -169,35 +243,87 @@ std::vector<std::string> Agent::collect_mail() {
     return out;
 }
 
-asio::awaitable<std::expected<void, std::string>> Agent::compact_now() {
+std::vector<std::string> Agent::collect_news() {
+    auto news = collect_mail();
+    if (const auto reminders = services_.tools.reminders(spec_.name)) {
+        for (const auto& text : reminders->drain()) {
+            news.push_back(std::format("<lol-reminder>{}</lol-reminder>", text));
+        }
+    }
+    return news;
+}
+
+asio::awaitable<std::vector<std::string>> Agent::wait_for_news(const std::string& said) {
+    const auto reminders = services_.tools.reminders(spec_.name);
+    const bool reported = spec_.reported(said);
+    for (;;) {
+        // Counted before the look: what ends in between has posted by then.
+        const auto agents = services_.inbox ? services_.inbox->expected() : 0;
+        const auto tasks = reminders && !reported ? reminders->expected(started_from_) : 0;
+        auto news = collect_news();
+        if (!news.empty() || cancelled_ || agents + tasks == 0) {
+            co_return news;
+        }
+        alarm_->timer.expires_at(asio::steady_timer::time_point::max());
+        (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+}
+
+asio::awaitable<std::expected<void, Failure>> Agent::compact_now() {
     co_return co_await maybe_compact(true);
 }
 
-asio::awaitable<std::expected<void, std::string>> Agent::maybe_compact(bool force) {
+asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(bool force) {
+    limits_ = co_await services_.model.limits(std::string(model()));
     const auto before = estimate_tokens(history_);
-    const auto threshold = compact_threshold(spec_.compact, spec_.window, spec_.max_tokens);
+    const auto window = limits_.window > 0 ? limits_.window : spec_.window;
+    const auto threshold =
+        compact_threshold(spec_.compact, window, reply_room(limits_, spec_.max_tokens));
     if (!force && (!threshold || before < *threshold)) {
-        co_return std::expected<void, std::string>{};
+        co_return std::expected<void, Failure>{};
     }
     if (force && services_.compactor == nullptr) {
         // Refused before anything changes: a failed /compact leaves the transcript as it was.
-        co_return std::unexpected("no compact model configured: cannot summarise");
+        co_return std::unexpected(
+            Failure{.message = "no compact model configured: cannot summarise"});
     }
     elide_old_tool_output(history_);
     auto after = estimate_tokens(history_);
     if (force || (threshold && after >= *threshold)) {
         if (services_.compactor != nullptr) {
-            static const Pins no_pins;
-            auto done = co_await services_.compactor->summarise(
-                history_, spec_.system, services_.pins != nullptr ? *services_.pins : no_pins);
+            const auto pins = services_.pins ? services_.pins() : Pins{};
+            auto done = co_await services_.compactor->summarise(history_, spec_.system, pins);
             if (!done) {
-                co_return std::unexpected(done.error());
+                co_return std::unexpected(std::move(done.error()));
             }
             after = estimate_tokens(history_);
         }
     }
     services_.observer.on_compact(spec_.name, before, after);
-    co_return std::expected<void, std::string>{};
+    co_return std::expected<void, Failure>{};
+}
+
+// Bound to Esc like the stream, and checked again: compaction may be what Esc hit.
+asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(bool force) {
+    const auto sig = signal();
+    std::expected<void, Failure> compacted;
+    try {
+        compacted =
+            co_await asio::co_spawn(strand_,
+                                    maybe_compact(force),
+                                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+    } catch (const std::exception& e) {
+        compacted =
+            std::unexpected(Failure{.message = std::format("compaction threw: {}", e.what())});
+    }
+    if (cancelled_) {
+        co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+    }
+    if (!compacted) {
+        auto& why = compacted.error();
+        co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
+    }
+    co_return std::nullopt;
 }
 
 std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call) {
@@ -215,8 +341,7 @@ std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call)
     if (services_.ownership != nullptr && (call.name == "edit" || call.name == "write")) {
         auto path = string_arg(call, "path");
         if (!path.empty()) {
-            auto abs = std::filesystem::path(path).is_absolute() ? std::filesystem::path(path)
-                                                                 : services_.cwd / path;
+            const auto abs = services_.tools.cwd(spec_.name, services_.cwd) / path;
             if (auto ok = services_.ownership->check_write(spec_.name, abs); !ok) {
                 return error_result(call.id, ok.error());
             }
@@ -325,7 +450,8 @@ void Agent::after_call(const provider::ToolCall& call,
     if (spec_.instructions) {
         auto path = string_arg(call, "path");
         if (!path.empty()) {
-            for (auto& block : spec_.instructions->on_touch(path)) {
+            const auto abs = services_.tools.cwd(spec_.name, services_.cwd) / path;
+            for (auto& block : spec_.instructions->on_touch(abs)) {
                 reminders.push_back(std::format(
                     "<lol-reminder>Instructions for this path:\n{}</lol-reminder>", block));
             }
@@ -421,28 +547,11 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             co_return TurnEnd{TurnEnd::Status::failed,
                               std::format("stopped: --max-turns {} reached", spec_.max_turns)};
         }
-        {
-            // Bound to Esc like the stream, and checked again: compaction may be what Esc hit.
-            const auto sig = signal();
-            std::optional<std::expected<void, std::string>> compacted;
-            std::string internal_error;
-            try {
-                compacted = co_await asio::co_spawn(
-                    strand_,
-                    maybe_compact(false),
-                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
-            } catch (const std::exception& e) {
-                internal_error = e.what();
-            }
-            if (cancelled_) {
-                co_return TurnEnd{TurnEnd::Status::cancelled, {}};
-            }
-            if (!compacted) {
-                co_return TurnEnd{TurnEnd::Status::failed, "compaction threw: " + internal_error};
-            }
-            if (!*compacted) {
-                co_return TurnEnd{TurnEnd::Status::failed, compacted->error()};
-            }
+        if (auto end = co_await compact_for_request(false)) {
+            co_return std::move(*end);
+        }
+        if (limits_.images == false) {
+            (void)drop_images(history_, kNoImages); // taken in by a model that could see them
         }
 
         const auto defs = services_.tools.defs();
@@ -451,7 +560,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         req.system = spec_.system;
         req.messages = history_;
         req.tools = defs;
-        req.max_tokens = spec_.max_tokens;
+        req.max_tokens = reply_room(limits_, spec_.max_tokens);
         req.cache_key = spec_.name;
         ForwardSink sink(services_.observer, spec_.name);
         std::optional<std::expected<provider::Message, provider::Error>> streamed;
@@ -473,9 +582,25 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
         auto& reply = *streamed;
         if (!reply) {
-            co_return TurnEnd{TurnEnd::Status::failed,
-                              "provider error: " + provider::describe(reply.error())};
+            // Neither is the end of the run the first time; asking again is not another turn.
+            const bool again = may_refuse_images(reply.error()) && limits_.images != true &&
+                               drop_images(history_, kNoImages);
+            if (!again && overflowed(reply.error()) && !std::exchange(overflow_tried_, true) &&
+                spec_.compact.mode != CompactPolicy::Mode::off && services_.compactor != nullptr) {
+                if (auto end = co_await compact_for_request(true)) {
+                    co_return std::move(*end);
+                }
+                --turns_;
+                continue;
+            }
+            if (again) {
+                --turns_;
+                continue;
+            }
+            auto why = failure_of(reply.error(), "provider error: ");
+            co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
         }
+        overflow_tried_ = false;
         if (reply->stop == provider::StopReason::error) {
             // A failed reply is neither history nor work: its calls are never dispatched.
             auto said = provider::text_of(*reply);
@@ -514,9 +639,13 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
         truncated_streak_ = 0;
         if (calls.empty()) {
-            auto mail = collect_mail();
+            const auto said = provider::text_of(history_.back());
+            auto mail = co_await wait_for_news(said);
+            if (cancelled_) {
+                co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+            }
             if (mail.empty()) {
-                co_return TurnEnd{TurnEnd::Status::end_turn, provider::text_of(history_.back())};
+                co_return TurnEnd{TurnEnd::Status::end_turn, said};
             }
             std::string text;
             for (const auto& m : mail) {
@@ -530,6 +659,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         for (const auto& c : calls) {
             ptrs.push_back(&c);
         }
+        services_.tools.begin_step(spec_.name);
         auto outcomes = co_await run_calls(ptrs);
 
         std::vector<std::string> reminders;
@@ -579,7 +709,15 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         provider::Message results;
         results.role = provider::Role::tool;
         for (auto& o : outcomes) {
+            const bool hidden = o.image && limits_.images == false;
+            if (hidden) {
+                o.result.content += "\n";
+                o.result.content += kNoImages;
+            }
             results.parts.emplace_back(std::move(o.result));
+            if (o.image && !hidden) {
+                results.parts.emplace_back(std::move(*o.image)); // right behind its result
+            }
         }
         if (!joined.empty()) {
             append_to_last_result(results, joined);

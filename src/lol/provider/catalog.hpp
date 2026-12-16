@@ -43,7 +43,8 @@ struct ModelInfo {
     std::optional<Pricing> pricing{};
     std::optional<bool> tools{};
     std::optional<bool> reasoning{};
-    std::int64_t created = 0; // unix seconds, 0 = unknown
+    std::optional<bool> images{}; // takes image input
+    std::int64_t created = 0;     // unix seconds, 0 = unknown
 
     bool operator==(const ModelInfo&) const = default;
 };

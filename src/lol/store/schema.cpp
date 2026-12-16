@@ -130,7 +130,14 @@ CREATE TABLE procs (
 )sql");
 }
 
-constexpr std::array<Migration, 1> kMigrations{&v1};
+// v2: the run a session has not finished (goal, done-when, gaps, todo), for /resume. The snapshots
+// of /undo are files under ~/.lol/snap/<session>/ (contracts § 12), not tree ids on messages.
+void v2(SQLite::Database& db) {
+    db.exec("ALTER TABLE sessions ADD COLUMN run_json TEXT NOT NULL DEFAULT '';"
+            "ALTER TABLE messages DROP COLUMN snapshot_tree;");
+}
+
+constexpr std::array<Migration, 2> kMigrations{&v1, &v2};
 
 } // namespace
 

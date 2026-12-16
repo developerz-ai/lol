@@ -10,6 +10,7 @@
 | [`prompts/subagent.md`](../../prompts/subagent.md) | every `task` brief wrapper |
 | [`prompts/judge.md`](../../prompts/judge.md) | the "is it done" check after each turn in `/feature` / `-p` |
 | [`prompts/compact.md`](../../prompts/compact.md) | compaction summary (status.yml fields + inferred scope, assumptions, slice status) |
+| [`prompts/web.md`](../../prompts/web.md) | `web {question}`: what keeps only the answer from a page |
 | [`prompts/pulse.md`](../../prompts/pulse.md) | the ~10-minute progress pulse: done · now · next · ETA · PRs ([10](10-ui.md)) |
 
 Where it comes from: the owner's doctrine (75 rules mined from ~9k real prompts, 166 feedback memories, ~90 `/feature` variants) plus the best passages of 8 open agents ([14](14-inspirations.md), [../research/coding-agents.md](../research/coding-agents.md)).
@@ -58,7 +59,7 @@ Per directory, from the git root down to the cwd, **all** of these that exist ar
 | `~/.codex/prompts/*.md` | `$ARGUMENTS`, `$1…` |
 | `.cursor/commands/*.md` | body is the prompt |
 | `~/.lol/commands/` | lol's own, Claude Code format |
-A repo's `planx` / `feature` / `init` overrides the built-in. Name clashes: project beats user; within a level, `.claude` > `.opencode` > others (first wins, `/commands` lists the shadowed ones).
+A repo's `planx` / `feature` / `init` overrides the built-in. A command's `model` is matched like any model name ([02](02-providers-and-profiles.md)); one nobody here serves (another tool's id) runs on the main model, and lol says so. `/<name>` also runs a skill, after the built-ins and the commands: its body is the prompt, `$ARGUMENTS` or the words after the name its input. Name clashes: project beats user; within a level, `.claude` > `.opencode` > others (first wins, `/commands` lists the shadowed ones).
 
 ### Subagents (roles for `task`)
 `.claude/agents/*.md`, `.opencode/agent(s)/*.md`, `.qwen/agents/*.md`, `.gemini/agents/*.md`, and user-level equivalents. Body = the role's prompt (wrapped by [`prompts/subagent.md`](../../prompts/subagent.md)); frontmatter `name`, `description`, `model` (mapped through lol aliases; unknown vendor ids fall back to the team's `worker`), `tools` (narrows the set; unknown tool names ignored).
@@ -69,9 +70,9 @@ A repo's `planx` / `feature` / `init` overrides the built-in. Name clashes: proj
 ### MCP servers
 | Scope | Files (same `mcpServers` format as Claude Code) |
 |---|---|
-| **project** | `.mcp.json` (written by `/mcp add`), plus other agents' project configs: `opencode.json` `"mcp"`, `.cursor/mcp.json`, `.gemini/settings.json` `"mcpServers"` |
-| **global** | `~/.lol/mcp.json` (written by `/mcp add --global`), plus `~/.claude.json` `"mcpServers"` (Claude Code's user servers), `~/.codex/config.toml` `[mcp_servers]`, `~/.cursor/mcp.json`, `~/.gemini/settings.json` |
-Project beats global for the same server name; within a scope, lol's own file first, then Claude Code, then the rest. Changes apply on the next turn, no restart ([15 § 9](15-contracts.md)).
+| **project** | `.mcp.json` (written by `/mcp add`), planned: other agents' project configs: `opencode.json` `"mcp"`, `.cursor/mcp.json`, `.gemini/settings.json` `"mcpServers"` |
+| **global** | `~/.lol/mcp.json` (written by `/mcp add --global`), plus `~/.claude.json` `"mcpServers"` (Claude Code's user servers); planned: `~/.codex/config.toml` `[mcp_servers]`, `~/.cursor/mcp.json`, `~/.gemini/settings.json` |
+The planned files are parsed already, but the live reload reads only the built ones and would drop their servers at the first change. Project beats global for the same server name; within a scope, lol's own file first, then Claude Code, then the rest. Changes apply on the next turn, no restart ([15 § 9](15-contracts.md)).
 
 ### Ignored on purpose
 Everything that configures *behaviour* rather than *knowledge*: permissions and allow-lists, hooks, sandbox/approval modes, settings UIs, output styles, statusline scripts, plugin manifests, model routing from other tools' configs. lol has no equivalent of any of them ([00](00-thesis.md) § Not building).

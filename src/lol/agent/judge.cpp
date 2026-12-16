@@ -202,6 +202,12 @@ std::string Evidence::render() const {
     if (!status_yml.empty()) {
         out += "\nstatus.yml:\n" + status_yml + "\n";
     }
+    if (!running.empty()) {
+        out += "\nStill running in the background:\n";
+        for (const auto& what : running) {
+            out += std::format("- {}\n", one_line(what));
+        }
+    }
     return out;
 }
 
@@ -371,7 +377,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
 
 // ---- judge -----------------------------------------------------------------------------------
 
-boost::asio::awaitable<std::expected<Verdict, std::string>> Judge::judge(
+boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence) {
     std::string items;
     for (const auto& item : done_when) {
@@ -388,7 +394,7 @@ boost::asio::awaitable<std::expected<Verdict, std::string>> Judge::judge(
         prompt::Var{"goal", goal}, prompt::Var{"done_when", items}, prompt::Var{"evidence", ev}};
     auto text = prompt::render(prompt_, vars);
     if (!text) {
-        co_return std::unexpected("judge prompt: " + text.error().message);
+        co_return std::unexpected(Failure{.message = "judge prompt: " + text.error().message});
     }
     std::vector<provider::Message> messages{user_message(std::move(*text))};
     provider::Request req;
@@ -398,15 +404,17 @@ boost::asio::awaitable<std::expected<Verdict, std::string>> Judge::judge(
     provider::NullSink sink;
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
-        co_return std::unexpected("judge call failed: " + provider::describe(reply.error()));
+        co_return std::unexpected(failure_of(reply.error(), "judge call failed: "));
     }
     if (reply->stop == provider::StopReason::max_tokens ||
         reply->stop == provider::StopReason::error) {
         // A cut or failed reply is no verdict, whatever object it got as far as writing.
-        co_return std::unexpected(
-            std::format("judge reply ended with {}", provider::to_string(reply->stop)));
+        co_return std::unexpected(Failure{
+            .message = std::format("judge reply ended with {}", provider::to_string(reply->stop))});
     }
-    co_return parse_verdict(provider::text_of(*reply));
+    co_return parse_verdict(provider::text_of(*reply)).transform_error([](std::string why) {
+        return Failure{.message = std::move(why)};
+    });
 }
 
 std::string gaps_turn(const std::vector<std::string>& gaps) {

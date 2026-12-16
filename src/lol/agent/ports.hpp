@@ -7,15 +7,45 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <chrono>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace lol::tools {
+class Reminders;
+}
+
 // The seams the agent layer talks through. Production adapts slice 06's tool registry and
 // executor to them; tests pass in-process fakes (tests/support/agent_fakes.hpp).
 namespace lol::agent {
+
+// What a model takes, as far as anyone knows: 0 or nullopt = unknown.
+struct ModelLimits {
+    std::int64_t window = 0;     // tokens, input and output together
+    std::int64_t max_output = 0; // tokens of one reply
+    std::optional<bool> images;  // accepts image input
+};
+
+// Why a run could not go on.
+struct Failure {
+    enum class Cause : std::uint8_t {
+        other,
+        provider, // the provider refused or never answered
+        human     // and only a person can change that: payment, a refused key
+    };
+
+    std::string message;
+    Cause cause = Cause::other;
+};
+
+// `what` in front of the provider's own words.
+[[nodiscard]] Failure failure_of(const provider::Error& error, std::string_view what);
 
 // One role's model (main, judge, compact, subagent). The app adapts slice 05's provider::Router
 // (retry and failover inside) to it; tests script it. An error here is final for the turn.
@@ -24,6 +54,11 @@ public:
     virtual ~Model() = default;
     virtual boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     stream(const provider::Request& request, provider::EventSink& sink) = 0;
+
+    // May ask the provider once; an answer it does not give is an unknown limit, not an error.
+    virtual boost::asio::awaitable<ModelLimits> limits(std::string /*model*/) {
+        co_return ModelLimits{};
+    }
 };
 
 // An already-computed value as an awaitable: a synchronous body behind a coroutine interface,
@@ -44,6 +79,7 @@ struct CallOutcome {
     // The call could not be parsed or repaired (unknown tool, schema mismatch). Three in a row
     // move the agent to its role's next model (docs/idea/03 § Errors).
     bool malformed = false;
+    std::optional<provider::Image> image{}; // `read` of a picture, for a model that can see it
 };
 
 class Toolbox {
@@ -59,6 +95,20 @@ public:
     // gateway's repeat and pagination guards, tools::AgentState::turn) starts over. The toolbox
     // is shared across a hive, so only the named agent's state moves.
     virtual void begin_turn(std::string_view /*agent*/) {}
+
+    // A model reply of `agent` is about to run its calls: one step, which `undo` takes back whole.
+    virtual void begin_step(std::string_view /*agent*/) {}
+
+    // Where `agent`'s shell is now (`cd` persists between calls); `start` until it has moved.
+    [[nodiscard]] virtual std::filesystem::path cwd(std::string_view /*agent*/,
+                                                    const std::filesystem::path& start) {
+        return start;
+    }
+
+    // Where `agent`'s background commands and `pr` waits report; null = this toolbox has none.
+    [[nodiscard]] virtual std::shared_ptr<tools::Reminders> reminders(std::string_view /*agent*/) {
+        return nullptr;
+    }
 };
 
 struct ShellResult {
@@ -75,7 +125,8 @@ public:
     run(std::string command, std::filesystem::path cwd) = 0;
 };
 
-enum class AgentPhase { start, done };
+// failed: it was cancelled or could not finish its turn.
+enum class AgentPhase { start, done, failed };
 
 struct Verdict;
 
@@ -110,6 +161,13 @@ public:
 
     virtual void
     on_compact(std::string_view /*agent*/, std::int64_t /*before*/, std::int64_t /*after*/) {}
+
+    // Every account of the provider is out of fuel: nothing runs until `until`. There is no end
+    // event; it is over once that time has passed or the run ended.
+    virtual void on_park(std::chrono::system_clock::time_point /*until*/) {}
+
+    // One line the user should see that belongs to no agent's reply.
+    virtual void on_notice(std::string_view /*text*/) {}
 
     // A tool exchange completed (every call has its result), so `history` is a point a resume
     // can continue from. The session checkpoints it: a kill mid-run loses only the step in flight.

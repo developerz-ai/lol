@@ -1,7 +1,6 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/sessions.hpp"
-#include "lol/store/snapshots.hpp"
 
 #include "support/store_fakes.hpp"
 #include <unistd.h>
@@ -14,7 +13,6 @@
 
 using namespace lol::store;
 using lol::store::test::FakeClock;
-using lol::store::test::FakeGhRunner;
 using lol::store::test::git;
 using lol::store::test::make_repo;
 using lol::store::test::set_mtime;
@@ -28,10 +26,9 @@ namespace {
 struct Fixture {
     TempDir dir;
     FakeClock clock;
-    FakeGhRunner runner;
     Paths paths = lol::store::test::paths_of(dir);
     Db db = Db::open(paths.db()).value();
-    Maintenance maintenance{db, runner, paths, clock.now()};
+    Maintenance maintenance{db, paths, clock.now()};
 
     std::int64_t session_in(const fs::path& repo) {
         return sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
@@ -57,7 +54,7 @@ TEST_CASE("maintenance: claim runs once per 24 h, across processes sharing the D
     Fixture f;
     CHECK(f.maintenance.claim().value());
     CHECK_FALSE(f.maintenance.claim().value());
-    Maintenance other(f.db, f.runner, f.paths, f.clock.now());
+    Maintenance other(f.db, f.paths, f.clock.now());
     CHECK_FALSE(other.claim().value());
     f.clock.advance(std::chrono::hours(23));
     CHECK_FALSE(f.maintenance.claim().value());
@@ -92,20 +89,17 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
 
 TEST_CASE("maintenance: snapshots of deleted sessions go, live ones stay", "[store]") {
     Fixture f;
-    const auto repo = make_repo(f.dir.path() / "repo");
-    const auto live = f.session_in(repo);
-    auto snaps = Snapshots::for_repo(f.runner, f.paths, repo);
-    REQUIRE(snaps.take(live));
-    REQUIRE(snaps.take(live + 100)); // a session the DB no longer has
+    const auto live = f.session_in(make_repo(f.dir.path() / "repo"));
+    const auto kept = f.paths.snapshots() / std::to_string(live);
+    const auto gone = f.paths.snapshots() / std::to_string(live + 100);
+    write_file(kept / "1", "old bytes");
+    write_file(gone / "1", "old bytes");
 
-    const auto other = make_repo(f.dir.path() / "other");
-    auto orphaned = Snapshots::for_repo(f.runner, f.paths, other);
-    REQUIRE(orphaned.take(live + 200));
-
-    REQUIRE(f.maintenance.snapshots());
-    CHECK(snaps.sessions().value() == std::vector<std::int64_t>{live});
-    CHECK_FALSE(fs::exists(orphaned.git_dir())); // nothing left in it: the store is deleted
-    REQUIRE(f.maintenance.snapshots());
+    for (int pass = 0; pass < 2; ++pass) {
+        REQUIRE(f.maintenance.snapshots());
+        CHECK(fs::exists(kept / "1"));
+        CHECK_FALSE(fs::exists(gone));
+    }
 }
 
 TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and the cache",

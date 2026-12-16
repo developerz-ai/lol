@@ -84,6 +84,10 @@ LocalTool done_when_tool(Goal& goal) {
     return tool;
 }
 
+bool is_final_report(std::string_view text) {
+    return missing_report_sections(text).empty();
+}
+
 std::vector<std::string_view> missing_report_sections(std::string_view report) {
     constexpr std::array kRequired = {
         std::string_view{"Changed:"},
@@ -146,6 +150,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (end.status == TurnEnd::Status::failed) {
             result.status = RunResult::Status::failed;
             result.report = std::move(end.text);
+            result.cause = end.cause;
             co_return result;
         }
         result.report = end.text;
@@ -184,8 +189,11 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.report = end.text + "\n\nlol: collecting evidence failed: " + collected.error();
             co_return result;
         }
+        if (judging->running) {
+            collected->running = judging->running();
+        }
         const auto& evidence = *collected;
-        std::expected<Verdict, std::string> verdict = std::unexpected(std::string{});
+        std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
         for (int attempt = 0; attempt < 2 && !verdict && !agent.cancelled(); ++attempt) {
             // One retry: a judge that answered prose instead of JSON usually complies next time.
             auto judged = co_await on_behalf(
@@ -193,7 +201,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             if (judged) {
                 verdict = std::move(*judged);
             } else {
-                verdict = std::unexpected(judged.error());
+                verdict = std::unexpected(Failure{.message = judged.error()});
             }
         }
         if (agent.cancelled()) {
@@ -202,7 +210,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         if (!verdict) {
             result.status = RunResult::Status::failed;
-            result.report = end.text + "\n\nlol: the judge failed twice: " + verdict.error();
+            result.report =
+                end.text + "\n\nlol: the judge failed twice: " + verdict.error().message;
+            result.cause = verdict.error().cause;
             co_return result;
         }
         observer.on_judge(*verdict);

@@ -9,18 +9,20 @@
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
 #include "lol/config/project.hpp"
+#include "lol/guards/guards.hpp"
 #include "lol/net/proxy.hpp"
+#include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/process.hpp"
 #include "lol/store/procs.hpp"
-#include "lol/store/runner.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/usage.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/gateway.hpp"
+#include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 
 #include <signal.h>
@@ -37,6 +39,7 @@
 #include <format>
 #include <functional>
 #include <future>
+#include <set>
 #include <utility>
 
 namespace lol::app {
@@ -47,6 +50,7 @@ namespace asio = boost::asio;
 namespace {
 
 constexpr std::string_view kDefaultModelKey = "default_model";
+constexpr std::string_view kAutocompactKey = "autocompact";
 constexpr auto kMcpShutdown = std::chrono::seconds{1};
 
 Error setup_error(std::string message, std::string fix = {}) {
@@ -123,8 +127,13 @@ class Checkpointing final : public agent::Observer {
 public:
     using Save = std::function<void(const std::vector<provider::Message>&)>;
 
-    Checkpointing(agent::Observer& inner, Save save, std::function<void()> compacted)
-        : inner_(inner), save_(std::move(save)), compacted_(std::move(compacted)) {}
+    using Judged = std::function<void(const agent::Verdict&)>;
+
+    Checkpointing(agent::Observer& inner, Save save, std::function<void()> compacted, Judged judged)
+        : inner_(inner)
+        , save_(std::move(save))
+        , compacted_(std::move(compacted))
+        , judged_(std::move(judged)) {}
 
     void on_text(std::string_view agent, std::string_view delta) override {
         inner_.on_text(agent, delta);
@@ -152,7 +161,10 @@ public:
         inner_.on_usage(agent, model, usage);
     }
 
-    void on_judge(const agent::Verdict& verdict) override { inner_.on_judge(verdict); }
+    void on_judge(const agent::Verdict& verdict) override {
+        judged_(verdict);
+        inner_.on_judge(verdict);
+    }
 
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override {
         inner_.on_mail(from, to, text);
@@ -173,7 +185,51 @@ private:
     agent::Observer& inner_;
     Save save_;
     std::function<void()> compacted_;
+    Judged judged_;
 };
+
+// What lol.db keeps of a message: keys scrubbed, pictures left out (megabytes each; the result
+// beside one names its file, so a resumed run can read it again).
+provider::Message stored_form(const provider::Message& message, const config::Scrubber& scrubber) {
+    auto m = scrub_message(message, scrubber);
+    agent::drop_images(m, "[image not kept in the session: read the file again to see it]");
+    return m;
+}
+
+// The checks the tree's diff against `commit` loosens (09 § No gate loosening).
+asio::awaitable<std::vector<guards::Loosening>>
+loosened_since(agent::Shell& shell, fs::path cwd, std::string commit) {
+    if (commit.empty()) {
+        co_return std::vector<guards::Loosening>{};
+    }
+    const auto diff =
+        co_await shell.run(std::format("git diff --no-color --no-ext-diff {}", commit), cwd);
+    if (!diff || diff->exit_code != 0) {
+        log::warn("gate check: git diff: {}", diff ? diff->output : diff.error());
+        co_return std::vector<guards::Loosening>{};
+    }
+    co_return guards::loosened(diff->output);
+}
+
+// The section the report gets, empty when the run loosened nothing. What was already there is
+// matched by file and kind, since its line may have moved.
+std::string loosened_section(const std::vector<guards::Loosening>& before,
+                             const std::vector<guards::Loosening>& after) {
+    const auto key = [](const guards::Loosening& l) { return l.file + '\0' + l.what; };
+    std::multiset<std::string> seen;
+    for (const auto& l : before) {
+        seen.insert(key(l));
+    }
+    std::string out;
+    for (const auto& l : after) {
+        if (const auto it = seen.find(key(l)); it != seen.end()) {
+            seen.erase(it);
+            continue;
+        }
+        out += std::format("\n- {}:{} {}", l.file, l.line, l.what);
+    }
+    return out.empty() ? out : "\n\nGate loosened by this run:" + out;
+}
 
 } // namespace
 
@@ -295,8 +351,10 @@ Session::~Session() {
     // mark the live window's session done.
     if (session_id_ != 0 && lock_) {
         const std::scoped_lock lock(db_mutex_);
-        if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
-            log::warn("session status: {}", ok.error().message);
+        if (!unfinished_) { // else the status says how its run ended
+            if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
+                log::warn("session status: {}", ok.error().message);
+            }
         }
     }
     log::info("exit: done after {} ms", ms());
@@ -459,6 +517,10 @@ std::expected<void, Error> Session::open_net() {
             if (!ok) {
                 log::warn("usage record: {}", ok.error().message);
             }
+        },
+        [this](provider::SystemTime until) {
+            log::info("parked: every account is out of fuel");
+            fanout_.on_park(until);
         });
     hub_ = std::make_unique<ModelHub>(providers_,
                                       *keys_,
@@ -520,7 +582,7 @@ ModelListing Session::list_models(std::string_view only) {
 
 std::expected<void, Error> Session::choose_models() {
     std::string wanted = launch_.run.model;
-    if (!launch_.run.resume.empty()) {
+    if (resuming()) {
         // Picked first: its own model needs no default, so no provider has to list its models.
         auto chosen = choose_resumed();
         if (!chosen) {
@@ -574,7 +636,7 @@ std::expected<void, Error> Session::choose_models() {
         }
     }
     // A resumed session may go on with another model: resume_model() checks the one it uses.
-    if (launch_.run.resume.empty() || !launch_.run.model.empty()) {
+    if (!resuming() || !launch_.run.model.empty()) {
         if (auto ok = check_price(main_model_); !ok) {
             return ok;
         }
@@ -626,14 +688,22 @@ std::expected<void, Error> Session::open_tools() {
     search_ = std::move(*backend);
     gh_ = std::make_unique<tools::forge::ProcessGhRunner>(scratch_dir_);
 
+    auto heavy_db = store::Db::open(paths_.db());
+    if (!heavy_db) {
+        return std::unexpected(setup_error(heavy_db.error().message, heavy_db.error().fix));
+    }
+    heavy_ = std::make_unique<HeavyQueue>(std::move(*heavy_db),
+                                          (repo_root_.empty() ? cwd_ : repo_root_).string(),
+                                          store::heavy::machine_slots());
+
     tool_services_ = std::make_unique<tools::Services>(tools::Services{
         .executor = io_.get_executor(),
         .tasks = tasks_,
         .locks = locks_,
-        .bash = {},
+        .bash = {.external_heavy = !tools::find_program("heavy").empty()},
         .secret_env = secret_env_names(providers_, config_.search),
-        .heavy = nullptr,
-        .skills = nullptr,
+        .heavy = heavy_.get(),
+        .skills = nullptr, // these three need the project and the session: open_agent()
         .snapshots = nullptr,
         .summarizer = nullptr,
         .http = web_http_.get(),
@@ -669,6 +739,8 @@ std::expected<void, Error> Session::open_tools() {
     mcp_ = std::make_unique<tools::mcp::Manager>(
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
     mcp_->start(std::move(mcp_config.servers)); // dials nothing: the first mcp_* call does
+    mcp_watch_ = std::make_unique<tools::mcp::ConfigWatch>(mcp_files);
+    (void)mcp_watch_->changed(); // the first look is the baseline
 
     // Main and workers get every tool; explore and review agents the reading ones only.
     for (const auto tier : {tools::Tier::main, tools::Tier::read_only}) {
@@ -695,17 +767,30 @@ std::expected<void, Error> Session::open_tools() {
     return {};
 }
 
-std::expected<store::Session, Error> Session::choose_resumed() {
-    std::vector<store::Session> recent;
-    {
-        const std::scoped_lock lock(db_mutex_);
-        const auto scope = store::scope_of(cwd_.string(), repo_root_.string());
-        auto listed = store::sessions::latest(*db_, scope);
-        if (!listed) {
-            return std::unexpected(setup_error(listed.error().message, listed.error().fix));
-        }
-        recent = std::move(*listed);
+std::expected<std::vector<store::Session>, Error> Session::recent() {
+    const std::scoped_lock lock(db_mutex_);
+    auto listed =
+        store::sessions::latest(*db_, store::scope_of(cwd_.string(), repo_root_.string()));
+    if (!listed) {
+        return std::unexpected(setup_error(listed.error().message, listed.error().fix));
     }
+    return std::move(*listed);
+}
+
+std::expected<store::Session, Error> Session::choose_resumed() {
+    if (launch_.resume_id) {
+        const std::scoped_lock lock(db_mutex_);
+        auto named = store::sessions::get(*db_, *launch_.resume_id);
+        if (!named) {
+            return std::unexpected(setup_error(named.error().message, named.error().fix));
+        }
+        return std::move(*named);
+    }
+    auto listed = this->recent();
+    if (!listed) {
+        return std::unexpected(std::move(listed.error()));
+    }
+    auto& recent = *listed;
     if (recent.empty()) {
         return std::unexpected(setup_error("no session to resume here", "start one: lol"));
     }
@@ -741,7 +826,7 @@ std::expected<store::Session, Error> Session::choose_resumed() {
 }
 
 std::expected<void, Error> Session::open_record() {
-    const bool resuming = !launch_.run.resume.empty();
+    const bool resuming = this->resuming();
     const std::scoped_lock lock(db_mutex_);
     const auto locks_dir = paths_.locks();
     if (!resuming) {
@@ -759,6 +844,10 @@ std::expected<void, Error> Session::open_record() {
             return std::unexpected(setup_error(created.error().message, created.error().fix));
         }
         session_id_ = created->id;
+        for (const auto gone : created->pruned) {
+            std::error_code ec; // what stays, the daily maintenance takes
+            fs::remove_all(paths_.snapshots() / std::to_string(gone), ec);
+        }
     }
     auto held = store::SessionLock::acquire(locks_dir, session_id_);
     if (!held) {
@@ -776,6 +865,10 @@ std::expected<void, Error> Session::open_record() {
         return std::unexpected(setup_error(still.error().message, "start one: lol"));
     }
     titled_ = !still->title.empty();
+    auto work = work_state_from(still->run_json);
+    unfinished_ = std::move(work.run);
+    resumed_ = unfinished_.has_value();
+    main_tools_.toolbox->state("main").todo = std::move(work.todo);
     auto stored = store::messages::list(*db_, session_id_);
     if (!stored) {
         return std::unexpected(setup_error(stored.error().message, stored.error().fix));
@@ -819,6 +912,37 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     const auto roots = agent::imports::find_roots(cwd_, home_dir());
     project_ =
         std::make_unique<agent::ProjectContext>(agent::ProjectContext::discover(roots, library_));
+    const auto reader_md = library_.get("prompts/web.md");
+    if (!reader_md) {
+        return std::unexpected(setup_error("prompts/web.md is not embedded"));
+    }
+    skills_ = std::make_unique<SkillIndex>(project_->skills, library_);
+    snapshots_ = std::make_unique<tools::FileSnapshots>(
+        paths_.snapshots() / std::to_string(session_id_), locks_);
+    page_reader_ = std::make_unique<PageReader>(
+        *hub_, [this] { return staff_board_->current().explore; }, std::string{*reader_md});
+    tool_services_->skills = skills_.get();
+    tool_services_->snapshots = snapshots_.get();
+    tool_services_->summarizer = page_reader_.get();
+    for (const auto& file : project_->instructions.always()) {
+        std::ranges::move(gate_commands(file.body),
+                          std::back_inserter(tool_services_->bash.gate_commands));
+    }
+    for (auto* tier : {&main_tools_, &read_only_tools_}) {
+        tier->toolbox->set_session(std::to_string(session_id_));
+        if (const auto unmet = tools::unmet_needs(tier->registry, *tool_services_);
+            !unmet.empty()) {
+            return std::unexpected(setup_error("tools: " + unmet.front()));
+        }
+    }
+    {
+        const std::scoped_lock lock(db_mutex_);
+        if (const auto saved = store::kv::get(*db_, kAutocompactKey); saved && *saved) {
+            if (const auto policy = agent::CompactPolicy::parse(**saved)) {
+                autocompact_ = *policy;
+            }
+        }
+    }
     resolver_ = std::make_unique<Resolver>(providers_);
     staff_board_ = std::make_unique<agent::StaffBoard>(
         staff_, *resolver_, [this](const agent::Staff& s) -> std::expected<void, std::string> {
@@ -864,8 +988,9 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                          .brief_template = std::string{*subagent_md},
                          .max_tokens = 32000,
                          .window = 128'000,
-                         .compact = {},
+                         .compact = autocompact_,
                          .instructions = project_->instructions});
+    listen_for_news();
     return {};
 }
 
@@ -894,17 +1019,8 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff)
         }
     }
     auto judge = std::make_unique<agent::Judge>(*hub_, staff.judge, std::move(*judge_md));
-    // The compact model's input: its window minus its output, from the catalog; 0 = unknown, no
-    // limit (the provider's context error then teaches it, 15-contracts § 2).
-    std::int64_t compact_input = 0;
-    if (const auto ref = split_ref(staff.compact)) {
-        if (const auto info = catalog_->find(ref->provider, ref->model);
-            info && info->context > 0) {
-            compact_input = std::max<std::int64_t>(0, info->context - info->max_output);
-        }
-    }
-    auto compactor = std::make_unique<agent::Compactor>(
-        *hub_, staff.compact, std::move(*compact_md), compact_input);
+    auto compactor =
+        std::make_unique<agent::Compactor>(*hub_, staff.compact, std::move(*compact_md));
     return Crew{
         // It names the directory, its files and the branch, and goes to every provider in use: a
         // key of one, in such a name, is not for the others.
@@ -1052,15 +1168,19 @@ std::string Session::model() const {
 
 void Session::start_background() {
     background_ = std::make_unique<BackgroundTasks>(
-        [](std::string_view task, std::string_view err) { log::warn("{}: {}", task, err); });
+        [this](std::string_view task, std::string_view err) {
+            log::warn("{}: {}", task, err);
+            if (!launch_.run.headless) { // a script has no use for it
+                fanout_.on_notice(std::format("{} failed: {}", task, err));
+            }
+        });
     const auto paths = paths_;
     background_->start("maintenance", [paths](const std::stop_token&) -> std::string {
         auto db = store::Db::open(paths.db());
         if (!db) {
             return db.error().message;
         }
-        store::SystemRunner runner;
-        store::Maintenance maintenance(*db, runner, paths, store::system_now());
+        store::Maintenance maintenance(*db, paths, store::system_now());
         auto claimed = maintenance.claim();
         if (!claimed) {
             return claimed.error().message;
@@ -1090,6 +1210,153 @@ void Session::cancel() {
         agent_->cancel();
     } else {
         cancelled_early_ = true;
+    }
+}
+
+void Session::clear_cancel() {
+    const std::scoped_lock lock(agent_mutex_);
+    cancelled_early_ = false;
+}
+
+std::size_t Session::queued() const {
+    return inbox_->count("user");
+}
+
+std::vector<std::string> Session::agents() const {
+    auto names = post_->names();
+    std::erase(names, "main");
+    return names;
+}
+
+std::expected<std::string, std::string> Session::mail(std::string_view to, std::string_view text) {
+    return post_->send("user", to, text);
+}
+
+void Session::add_context(std::string text) {
+    if (!history_.empty() && history_.back().role == provider::Role::user) {
+        history_.back().parts.emplace_back(provider::Text{"\n\n" + text});
+    } else {
+        history_.push_back(agent::user_message(std::move(text)));
+    }
+    save_history();
+}
+
+std::expected<std::vector<fs::path>, std::string> Session::undo(int steps) {
+    auto restored = snapshots_->restore(steps, {});
+    if (restored && !restored->empty()) {
+        std::string note = "The user undid your last edit. Restored, so read them again before "
+                           "you edit them:";
+        for (const auto& path : *restored) {
+            note += "\n- " + path.string();
+        }
+        add_context(std::move(note));
+    }
+    return restored;
+}
+
+std::expected<std::string, std::string> Session::set_autocompact(std::string_view arg) {
+    const auto policy = agent::CompactPolicy::parse(arg);
+    if (!policy) {
+        return std::unexpected(policy.error());
+    }
+    {
+        const std::scoped_lock lock(db_mutex_);
+        if (auto ok = store::kv::set(*db_, kAutocompactKey, policy->str()); !ok) {
+            return std::unexpected(ok.error().message);
+        }
+    }
+    hive_->use(*policy);
+    const std::scoped_lock lock(agent_mutex_);
+    autocompact_ = *policy;
+    return policy->str();
+}
+
+std::optional<std::int64_t> Session::compact_at() const {
+    const auto limits = hub_->known_limits(model());
+    agent::AgentSpec spec;
+    const std::scoped_lock lock(agent_mutex_);
+    return agent::compact_threshold(autocompact_,
+                                    limits.window > 0 ? limits.window : spec.window,
+                                    agent::reply_room(limits, spec.max_tokens));
+}
+
+std::vector<std::string> Session::command_names() const {
+    auto names = skills_->names();
+    for (const auto& command : project_->commands.commands) {
+        names.push_back(command.name);
+    }
+    std::ranges::sort(names);
+    const auto twice = std::ranges::unique(names);
+    names.erase(twice.begin(), twice.end());
+    return names;
+}
+
+bool Session::has_instructions() const {
+    const auto root = (repo_root_.empty() ? cwd_ : repo_root_).string() + "/";
+    return std::ranges::any_of(project_->instructions.always(),
+                               [&](const auto& file) { return file.path.starts_with(root); });
+}
+
+bool Session::once(std::string_view key) {
+    const std::scoped_lock lock(db_mutex_);
+    const auto first = store::kv::replace_if(*db_, std::format("once:{}", key), std::nullopt, "1");
+    if (!first) {
+        log::warn("once {}: {}", key, first.error().message);
+    }
+    return first.value_or(false);
+}
+
+std::expected<std::vector<store::UsageTotal>, std::string>
+Session::usage_since(store::TimePoint since) {
+    const std::scoped_lock lock(db_mutex_);
+    return store::usage::totals(*db_, since).transform_error([](store::Error e) {
+        return std::move(e.message);
+    });
+}
+
+std::string Session::fuel() const {
+    const auto reading = gauge_.reading(provider_of(model()));
+    return reading ? reading->label : std::string{};
+}
+
+std::optional<Unfinished> Session::unfinished() const {
+    const std::scoped_lock lock(agent_mutex_);
+    return unfinished_;
+}
+
+void Session::set_unfinished(std::optional<Unfinished> run) {
+    const std::scoped_lock lock(agent_mutex_);
+    unfinished_ = std::move(run);
+}
+
+void Session::on_wake(std::function<void()> waker) {
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        waker_ = std::move(waker);
+    }
+    news(); // what came before anyone listened
+}
+
+void Session::listen_for_news() {
+    inbox_->on_post([this] { news(); });
+    main_tools_.toolbox->reminders("main")->on_push([this] { news(); });
+    news(); // what came while the last run wound down
+}
+
+void Session::news() {
+    // Lines the user queued are the REPL's to run; they are no news.
+    const bool any =
+        !main_tools_.toolbox->reminders("main")->empty() || inbox_->count() > inbox_->count("user");
+    std::function<void()> waker;
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        if (any && agent_ == nullptr && !closing_ && !over_budget_ &&
+            !(unfinished_ && unfinished_->paused)) {
+            waker = waker_;
+        }
+    }
+    if (waker) {
+        waker();
     }
 }
 
@@ -1155,7 +1422,11 @@ std::optional<std::string> Session::recall() {
 
 std::expected<void, std::string> Session::compact_now() {
     auto done = block_on([](Session& s) -> asio::awaitable<std::expected<void, std::string>> {
-        co_return co_await s.compactors_.back()->summarise(s.history_, s.system_, agent::Pins{});
+        auto summarised =
+            co_await s.compactors_.back()->summarise(s.history_, s.system_, agent::Pins{});
+        co_return std::move(summarised).transform_error([](agent::Failure why) {
+            return std::move(why.message);
+        });
     }(*this));
     if (done) {
         compacted_ = true;
@@ -1164,52 +1435,152 @@ std::expected<void, std::string> Session::compact_now() {
     return done;
 }
 
-Outcome Session::run_line(const std::string& line) {
+std::optional<Outcome> Session::refuse_run() {
     // The cap is per session: once it tripped, a later line starts nothing (the ledger's cancel
     // fires once, so a new run would otherwise spend again before noticing).
     if (over_budget_) {
         return Outcome{.exit = Exit::budget,
                        .report = "stopped: --max-cost reached earlier in this session"};
     }
-    {
-        const std::scoped_lock lock(agent_mutex_);
-        cancelled_early_ = false; // an Esc between two lines is not for this one
-    }
-    title_session(line);
     if (auto ok = adopt_staff(); !ok) {
         const auto& e = ok.error();
         return Outcome{.exit = Exit::stopped,
                        .report = e.message + (e.fix.empty() ? "" : " (fix: " + e.fix + ")")};
     }
-    staff_board_->begin_command(staff_);
-    auto invocation = agent::parse_input(line, project_->commands);
-    const auto scratch_rel =
-        scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_).string();
+    return std::nullopt;
+}
+
+Outcome Session::run_line(const std::string& line) {
+    title_session(line);
+    if (auto refused = refuse_run()) {
+        return std::move(*refused);
+    }
+    const auto invocation = agent::parse_input(line, project_->commands, skills_.get());
+    // `/goal x` is a new goal; the same words without it are part of the one that is open.
+    if (auto open = unfinished();
+        open && invocation.kind == agent::Invocation::Kind::goal && invocation.name.empty()) {
+        auto prompt = resumed_ ? after_resume(*open, line) : after_stop(*open, line);
+        return run({.prompt = std::move(prompt), .run = std::move(*open), .model = {}});
+    }
+    const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     auto prepared = block_on(agent::prepare(invocation,
                                             library_,
                                             project_->commands,
                                             *shell_,
-                                            repo_root_.empty() ? cwd_ : repo_root_,
-                                            scratch_rel));
+                                            root,
+                                            scratch_dir_.lexically_relative(root).string(),
+                                            skills_.get()));
     if (!prepared) {
         return Outcome{.exit = Exit::stopped, .report = prepared.error()};
     }
+    return run({.prompt = std::move(prepared->prompt),
+                .run = {.goal = std::move(prepared->goal),
+                        .done_when = {},
+                        .gaps = {},
+                        .judged = prepared->judged},
+                .model = std::move(prepared->model)});
+}
 
-    agent::Goal goal(prepared->goal);
+Outcome Session::continue_run() {
+    auto open = unfinished();
+    if (!open) {
+        return Outcome{};
+    }
+    if (auto refused = refuse_run()) {
+        return std::move(*refused);
+    }
+    return run({.prompt = after_resume(*open, {}), .run = std::move(*open), .model = {}});
+}
+
+Outcome Session::run_wake() {
+    if (const auto open = unfinished(); open && open->paused) {
+        return Outcome{}; // nothing goes to a model until the user types
+    }
+    if (auto refused = refuse_run()) {
+        return std::move(*refused);
+    }
+    std::string told;
+    for (const auto& text : main_tools_.toolbox->reminders("main")->drain()) {
+        told += std::format("<lol-reminder>{}</lol-reminder>\n", text);
+    }
+    for (auto& mail : inbox_->drain()) {
+        if (mail.from == "user") {
+            inbox_->post(std::move(mail)); // stays queued: the loop delivers it in this run
+        } else {
+            told += agent::render_mail(mail) + "\n";
+        }
+    }
+    if (told.empty()) {
+        return Outcome{}; // a run that was in flight heard it
+    }
+    return run({.prompt = std::move(told),
+                .run = {.goal = "Act on what arrived from the background work",
+                        .done_when = {},
+                        .gaps = {},
+                        .judged = false},
+                .model = {},
+                .wake = true});
+}
+
+std::string Session::command_model(const std::string& named) {
+    if (named.empty() || named == "inherit") {
+        return main_model_;
+    }
+    if (!provider_of(named).empty()) {
+        return named;
+    }
+    const auto found = match_model(named, list_models());
+    if (!found) {
+        // Another tool's id, in a file written for that tool (08 § Commands).
+        fanout_.on_notice(std::format(
+            "this command's model {} is not served here: using {}", named, main_model_));
+        return main_model_;
+    }
+    return *found;
+}
+
+Outcome Session::run(Work work) {
+    const auto before_run = unfinished();
+    // A server added, changed or removed since the last run (contracts § 9 Live, no restart).
+    if (mcp_->reload_if_changed(*mcp_watch_, tools::mcp::process_env())) {
+        log::info("mcp: configuration reloaded");
+    }
+    staff_board_->begin_command(staff_);
+    agent::Goal goal(work.run.goal);
+    goal.set_done_when(work.run.done_when);
+    goal.set_gaps(work.run.gaps);
+    const bool judged = work.run.judged;
+    // What is stored while it runs: a crash leaves it unfinished and not paused.
+    const auto keep = [&](const std::vector<std::string>& gaps) {
+        if (work.wake) {
+            return;
+        }
+        auto pins = goal.pins();
+        set_unfinished(Unfinished{.goal = std::move(pins.goal),
+                                  .done_when = std::move(pins.done_when),
+                                  .gaps = gaps,
+                                  .judged = judged});
+        save_work();
+    };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
-    if (prepared->judged) {
+    if (judged) {
         local.push_back(agent::done_when_tool(goal));
     }
     local.push_back(with_catalog(staff_board_->tool()));
     agent::ToolSet tools(*main_tools_.toolbox, std::move(local));
     Checkpointing observer(
         fanout_,
-        [this](const std::vector<provider::Message>& history) { save_messages(history); },
-        [this] { compacted_ = true; });
+        [&](const std::vector<provider::Message>& history) {
+            save_messages(history);
+            keep(goal.pins().gaps);
+        },
+        [this] { compacted_ = true; },
+        [&](const agent::Verdict& verdict) { keep(verdict.gaps); });
     agent::AgentSpec spec;
-    spec.models = {prepared->model.empty() ? main_model_ : prepared->model};
+    spec.models = {command_model(work.model)};
     spec.system = system_;
     spec.instructions = project_->instructions;
+    spec.compact = autocompact_;
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
     agent::Agent agent(io_.get_executor(),
@@ -1223,60 +1594,148 @@ Outcome Session::run_line(const std::string& line) {
                                        .commands = &commands_,
                                        .compactor = compactors_.back().get(),
                                        .ownership = ownership_.get(),
-                                       .pins = &goal.live_pins()});
+                                       .pins = [&goal] { return goal.pins(); }});
+    agent.on_cancel([this] { hive_->cancel_all(); });
     if (auto ok = agent.restore(history_); !ok) {
         return Outcome{.exit = Exit::stopped, .report = ok.error()};
     }
     {
         const std::scoped_lock lock(agent_mutex_);
+        std::optional<Outcome> refused;
         if (closing_) {
-            return Outcome{.exit = Exit::stopped, .report = "stopped: lol is exiting"};
+            refused = Outcome{.exit = Exit::stopped, .report = "stopped: lol is exiting"};
+        } else if (over_budget_) {
+            // Spent by a background agent since the check above: its cancel found no run to stop.
+            refused = Outcome{.exit = Exit::budget, .report = "stopped: --max-cost reached"};
+        } else if (cancelled_early_) {
+            // As an Esc a moment later ends: a run that was paused before stays paused.
+            refused = Outcome{
+                .exit = Exit::stopped, .report = {}, .paused = before_run && before_run->paused};
         }
-        // Spent by a background agent since the check above: its cancel found no run to stop.
-        if (over_budget_) {
-            return Outcome{.exit = Exit::budget, .report = "stopped: --max-cost reached"};
-        }
-        if (cancelled_early_) {
-            return Outcome{.exit = Exit::stopped, .report = {}}; // as an Esc a moment later ends
+        if (refused) {
+            staff_board_->end_command();
+            return std::move(*refused);
         }
         agent_ = &agent;
     }
+    resumed_ = false;
+    save_work("active");
+    keep(work.run.gaps);
 
+    const auto commit = block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
+    auto loosened_before =
+        asio::co_spawn(io_, loosened_since(*shell_, cwd_, commit), asio::use_future);
     auto result = block_on([](Session& s,
                               agent::Agent& a,
                               agent::Goal& g,
+                              agent::Observer& o,
                               std::string prompt,
-                              bool judged) -> asio::awaitable<agent::RunResult> {
-        if (!judged) {
-            co_return co_await agent::drive(a, g, std::move(prompt), nullptr, s.fanout_);
+                              bool with_judge,
+                              std::string start) -> asio::awaitable<agent::RunResult> {
+        if (!with_judge) {
+            co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
         }
-        agent::EvidenceCollector evidence(
-            *s.shell_, s.cwd_, co_await agent::EvidenceCollector::start_commit(*s.shell_, s.cwd_));
-        agent::Judging judging{*s.judge_, evidence, s.commands_};
-        co_return co_await agent::drive(a, g, std::move(prompt), &judging, s.fanout_);
-    }(*this, agent, goal, prepared->prompt, prepared->judged));
+        agent::EvidenceCollector evidence(*s.shell_, s.cwd_, std::move(start));
+        agent::Judging judging{*s.judge_, evidence, s.commands_, [&s] { return s.at_work(); }};
+        co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
+    }(*this, agent, goal, observer, std::move(work.prompt), judged, commit));
 
+    bool closing = false;
     {
         const std::scoped_lock lock(agent_mutex_);
         agent_ = nullptr;
+        closing = closing_;
     }
     fanout_.finish_text("main");
     history_ = agent.history();
     staff_board_->end_command();
     save_history();
 
+    const auto loosened =
+        loosened_section(loosened_before.get(),
+                         closing ? std::vector<guards::Loosening>{}
+                                 : block_on(loosened_since(*shell_, cwd_, commit)));
+    if (!loosened.empty()) {
+        result.report += loosened;
+        fanout_.on_text("main", loosened);
+        fanout_.finish_text("main");
+    }
+
     using S = agent::RunResult::Status;
-    Outcome out{.exit = Exit::done, .report = std::move(result.report)};
+    using Cause = agent::Failure::Cause;
+    Outcome out{.exit = Exit::stopped, .report = std::move(result.report)};
     const bool turns_cap =
         result.status == S::failed && out.report.starts_with("stopped: --max-turns");
+    const bool finished = result.status == S::done || result.status == S::met;
     if (over_budget_ || turns_cap) {
         out.exit = Exit::budget;
-    } else if (result.status == S::done || result.status == S::met) {
+    } else if (finished) {
         out.exit = Exit::done;
+    } else if (result.cause != Cause::other) {
+        out.exit = Exit::config; // the provider's doing (01 § Exit codes)
+    }
+    if (result.cause == Cause::human) {
+        out.blocked = agent::first_line(out.report);
+    }
+    out.paused = result.status == S::cancelled && !closing && !over_budget_;
+
+    std::string status = "done";
+    if (finished || result.status == S::deferred) {
+        if (!work.wake) {
+            set_unfinished(std::nullopt);
+        }
     } else {
-        out.exit = Exit::stopped;
+        status = out.paused ? "paused"
+                 : closing  ? "stopped: lol was closed"
+                            : std::format("stopped: {}", agent::first_line(out.report, 80));
+        auto pins = goal.pins();
+        Unfinished left{.goal = std::move(pins.goal),
+                        .done_when = std::move(pins.done_when),
+                        .gaps = std::move(pins.gaps),
+                        .judged = judged,
+                        // A cap is the user's: a resume must not spend past it by itself.
+                        .paused = out.paused || out.exit == Exit::budget};
+        if (!work.wake || !before_run) {
+            set_unfinished(std::move(left));
+        }
+    }
+    save_work(status);
+    listen_for_news();
+    return out;
+}
+
+std::vector<std::string> Session::at_work() const {
+    std::vector<std::string> out;
+    for (const auto& name : agents()) {
+        out.push_back("agent " + name);
+    }
+    for (const auto& task : tasks_.list()) {
+        if (task.running) {
+            out.push_back(std::format("command {} {}", task.id, task.description));
+        }
     }
     return out;
+}
+
+void Session::save_work(std::string_view status) {
+    WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
+    const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
+    if (state.run) {
+        scrub(state.run->goal);
+        std::ranges::for_each(state.run->done_when, scrub);
+        std::ranges::for_each(state.run->gaps, scrub);
+    }
+    for (auto& item : state.todo) {
+        scrub(item.text);
+    }
+    const std::scoped_lock lock(db_mutex_);
+    auto ok = store::sessions::set_run(*db_, session_id_, to_json(state));
+    if (ok && !status.empty()) {
+        ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
+    }
+    if (!ok) {
+        log::warn("saving the run: {}", ok.error().message);
+    }
 }
 
 std::optional<double> Session::price(std::string_view model_ref,
@@ -1374,7 +1833,7 @@ void Session::save_messages(const std::vector<provider::Message>& history) {
                               !(history[saved_messages_ - 1] == saved_last_);
         const bool rewrite = compacted_;
         if (extended && !rewrite) {
-            const auto m = scrub_message(history[saved_messages_ - 1], *scrubber_);
+            const auto m = stored_form(history[saved_messages_ - 1], *scrubber_);
             if (auto ok = store::messages::update(*db_,
                                                   last_id,
                                                   boost::json::serialize(provider::to_json(m)),
@@ -1391,7 +1850,7 @@ void Session::save_messages(const std::vector<provider::Message>& history) {
             }
         }
         for (std::size_t i = rewrite ? 0 : saved_messages_; i < history.size(); ++i) {
-            const auto m = scrub_message(history[i], *scrubber_);
+            const auto m = stored_form(history[i], *scrubber_);
             auto ok = store::messages::append(
                 *db_,
                 session_id_,
@@ -1399,7 +1858,6 @@ void Session::save_messages(const std::vector<provider::Message>& history) {
                                   .content_json = boost::json::serialize(provider::to_json(m)),
                                   .model = m.model,
                                   .tokens = tokens_of(m.usage),
-                                  .snapshot_tree = std::nullopt,
                                   .complete = true},
                 now);
             if (!ok) {

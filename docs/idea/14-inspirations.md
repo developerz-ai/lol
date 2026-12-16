@@ -21,7 +21,7 @@ Full distillation with file paths and quoted prompts: [../research/coding-agents
 | "Your final message is the entire deliverable" for subagents | crush | [`prompts/subagent.md`](../../prompts/subagent.md) |
 | Compaction sent as the last message of the full history (prompt cache hit); keep recent turns verbatim | opencode | [03](03-agent-loop.md) |
 | Identical tool call 5× → break the loop; 3 failed fixes → restate assumptions, change approach | gemini-cli | [03](03-agent-loop.md) |
-| Per-step file snapshots in a private git object store → `/undo` without touching the repo's git | opencode | [03](03-agent-loop.md) |
+| Per-step file snapshots outside the repo → `/undo` without touching the repo's git | opencode | [03](03-agent-loop.md) |
 | `-p`, JSON event stream, stdin as input | codex, pi | [01](01-cli.md) |
 | `/init`: "would an agent miss this without help?", prefer executable truth over prose | opencode | [`prompts/commands/init.md`](../../prompts/commands/init.md) |
 | File-state contract: refuse write over an unread file, refuse edit on content changed since read | ai-task-master (`packages/ai-claude-compat/src/file-state.ts`) | [15 § 3](15-contracts.md) |

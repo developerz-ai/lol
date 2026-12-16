@@ -246,39 +246,53 @@ std::size_t verbatim_tail_start(std::span<const provider::Message> history, std:
     return start;
 }
 
-boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
+boost::asio::awaitable<std::expected<void, Failure>> Compactor::summarise(
     std::vector<provider::Message>& history, std::string_view system, const Pins& pins) {
     auto tail = verbatim_tail_start(history);
     // The summary request: the history (the cached prefix; past the compact model's input, the
     // newest part that fits next to the prompt and system text), then the compact prompt last.
     const auto reserved = bytes_to_tokens(prompt_.size() + system.size()) + 16;
-    auto request_msgs = fit_input(
-        history, input_budget_ <= 0 ? 0 : std::max<std::int64_t>(input_budget_ - reserved, 1));
+    provider::Request req;
+    auto budget = input_budget_;
+    if (budget == 0) {
+        const auto limits = co_await provider_.limits(model_);
+        if (limits.max_output > 0) {
+            req.max_tokens = std::min(req.max_tokens, limits.max_output);
+        }
+        if (limits.window > 0) {
+            req.max_tokens = std::min(req.max_tokens, limits.window / 4);
+            // A tenth spare: sizes are estimated from bytes, and this request must not overflow.
+            budget = std::max<std::int64_t>(limits.window * 9 / 10 - req.max_tokens, reserved + 1);
+        }
+    }
+    auto request_msgs =
+        fit_input(history, budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1));
     if (!request_msgs.empty() && request_msgs.back().role == provider::Role::user) {
         request_msgs.back().parts.emplace_back(provider::Text{"\n\n" + prompt_});
     } else {
         request_msgs.push_back(user_message(prompt_));
     }
-    provider::Request req;
     req.model = model_;
     req.system = std::string(system);
     req.messages = std::move(request_msgs);
     provider::NullSink sink; // the summary goes into the history: nobody watches it type
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
-        co_return std::unexpected("compaction failed: " + provider::describe(reply.error()));
+        co_return std::unexpected(failure_of(reply.error(), "compaction failed: "));
     }
     if (reply->stop == provider::StopReason::max_tokens ||
         reply->stop == provider::StopReason::error) {
         // An incomplete or failed summary never replaces the history it was to stand for.
-        co_return std::unexpected(std::format("compaction failed: the compact model's reply {}",
-                                              reply->stop == provider::StopReason::error
-                                                  ? "ended with an error"
-                                                  : "was cut at its output limit"));
+        co_return std::unexpected(
+            Failure{.message = std::format("compaction failed: the compact model's reply {}",
+                                           reply->stop == provider::StopReason::error
+                                               ? "ended with an error"
+                                               : "was cut at its output limit")});
     }
     auto summary = provider::text_of(*reply);
     if (summary.empty()) {
-        co_return std::unexpected("compaction failed: the compact model returned no text");
+        co_return std::unexpected(
+            Failure{.message = "compaction failed: the compact model returned no text"});
     }
     std::vector<provider::Message> next;
     std::string head = "Summary of the session so far (compacted):\n\n" + summary;
@@ -301,7 +315,7 @@ boost::asio::awaitable<std::expected<void, std::string>> Compactor::summarise(
         next.push_back(user_message("Continue from the summary."));
     }
     history = std::move(next);
-    co_return std::expected<void, std::string>{};
+    co_return std::expected<void, Failure>{};
 }
 
 } // namespace lol::agent

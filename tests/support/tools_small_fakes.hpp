@@ -44,10 +44,18 @@ public:
     std::expected<std::vector<std::filesystem::path>, std::string> next;
     std::vector<int> calls;
 
-    boost::asio::awaitable<std::expected<std::vector<std::filesystem::path>, std::string>>
-    restore(int steps) override {
+    std::expected<void, std::string>
+    before_write(std::string_view /*agent*/,
+                 std::uint64_t /*step*/,
+                 const std::filesystem::path& /*path*/,
+                 std::optional<std::string_view> /*old*/) override {
+        return {};
+    }
+
+    std::expected<std::vector<std::filesystem::path>, std::string>
+    restore(int steps, std::string_view /*agent*/) override {
         calls.push_back(steps);
-        co_return next;
+        return next;
     }
 };
 

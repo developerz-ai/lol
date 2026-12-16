@@ -88,8 +88,9 @@ Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -
 4  2 days ago  /init                            done
 ```
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest.
-- Restores the full history (compacted as stored), the model staff, the cwd/worktree, the todo list, and live background state it can re-attach to (an open PR is re-read with `pr {}`).
-- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed.
+- Restores the full history (compacted as stored, pictures left out), the model, the todo list and the `/undo` steps. An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
+- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. The same holds for a plain goal. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal; `/goal`, another command or a skill replaces it.
+- The picker shows how a session ended: `done`, `paused`, or `stopped: <why>`.
 - A finished session resumes as a plain conversation with all its context.
 
 ## `/model [ref]` — pick once, every role follows

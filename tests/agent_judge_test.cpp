@@ -59,7 +59,7 @@ struct Rig {
                         &commands,
                         nullptr,
                         nullptr,
-                        &goal.live_pins()};
+                        [&goal] { return goal.pins(); }};
     }
 };
 

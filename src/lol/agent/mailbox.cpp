@@ -2,13 +2,63 @@
 
 #include "lol/agent/ports.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace lol::agent {
 
 void Mailbox::post(Mail mail) {
+    {
+        std::scoped_lock lock(mu_);
+        queue_.push_back(std::move(mail));
+    }
+    wake();
+}
+
+void Mailbox::wake() {
+    std::function<void()> waker;
+    {
+        std::scoped_lock lock(mu_);
+        waker = waker_;
+    }
+    if (waker) {
+        waker();
+    }
+}
+
+void Mailbox::on_post(std::function<void()> waker) {
     std::scoped_lock lock(mu_);
-    queue_.push_back(std::move(mail));
+    waker_ = std::move(waker);
+}
+
+std::shared_ptr<void> Mailbox::expect(std::shared_ptr<Mailbox> self) {
+    {
+        std::scoped_lock lock(self->mu_);
+        ++self->expected_;
+    }
+    auto* box = self.get();
+    return {box, [owner = std::move(self)](Mailbox* b) {
+                {
+                    std::scoped_lock lock(b->mu_);
+                    --b->expected_;
+                }
+                b->wake();
+            }};
+}
+
+std::size_t Mailbox::expected() const {
+    std::scoped_lock lock(mu_);
+    return expected_;
+}
+
+std::size_t Mailbox::count() const {
+    std::scoped_lock lock(mu_);
+    return queue_.size();
+}
+
+std::size_t Mailbox::count(std::string_view sender) const {
+    std::scoped_lock lock(mu_);
+    return static_cast<std::size_t>(std::ranges::count(queue_, sender, &Mail::from));
 }
 
 std::vector<Mail> Mailbox::drain() {
@@ -43,6 +93,12 @@ void PostOffice::leave(std::string_view name) {
     if (auto it = boxes_.find(name); it != boxes_.end()) {
         boxes_.erase(it);
     }
+}
+
+std::shared_ptr<Mailbox> PostOffice::box(std::string_view name) const {
+    std::scoped_lock lock(mu_);
+    const auto it = boxes_.find(name);
+    return it == boxes_.end() ? nullptr : it->second;
 }
 
 std::vector<std::string> PostOffice::names() const {

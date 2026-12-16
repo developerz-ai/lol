@@ -1,0 +1,42 @@
+#pragma once
+
+#include "lol/tools/state.hpp"
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lol::app {
+
+// A run that has not finished: paused by Esc, stopped by an error or a cap, or cut by a crash.
+// One state for both ways back into it: the next plain line here, or a resume (04 § /resume).
+struct Unfinished {
+    std::string goal; // what the judge holds the run to, whatever was typed since
+    std::vector<std::string> done_when;
+    std::vector<std::string> gaps;
+    bool judged = true;
+    // Waits for a line: the user pressed Esc, or a cap was reached. Otherwise a resume goes on
+    // by itself.
+    bool paused = false;
+
+    bool operator==(const Unfinished&) const = default;
+};
+
+// What lol.db keeps about a session's work besides its messages (sessions.run_json).
+struct WorkState {
+    std::optional<Unfinished> run;
+    std::vector<tools::TodoItem> todo;
+};
+
+[[nodiscard]] std::string to_json(const WorkState& state);
+// Text that does not parse is an empty state: the session still resumes as a conversation.
+[[nodiscard]] WorkState work_state_from(std::string_view json);
+
+// The user turn that goes on with a run in this lol: what the user typed since it stopped.
+[[nodiscard]] std::string after_stop(const Unfinished& run, std::string_view line);
+// The same after a resume, when the model may have lost the goal and the workspace may have
+// moved. `line` may be empty.
+[[nodiscard]] std::string after_resume(const Unfinished& run, std::string_view line);
+
+} // namespace lol::app

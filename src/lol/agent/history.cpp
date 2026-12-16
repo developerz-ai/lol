@@ -60,6 +60,19 @@ std::string_view utf8_prefix(std::string_view text, std::size_t max) {
     return text.substr(0, end);
 }
 
+bool drop_images(provider::Message& message, std::string_view note) {
+    const auto images = std::erase_if(message.parts, [](const provider::Part& p) {
+        return std::holds_alternative<provider::Image>(p);
+    });
+    if (images == 0) {
+        return false;
+    }
+    if (!append_to_last_result(message, note)) {
+        message.parts.emplace_back(provider::Text{std::string(note)});
+    }
+    return true;
+}
+
 std::string_view first_line(std::string_view text, std::size_t max) {
     return utf8_prefix(text.substr(0, text.find('\n')), max);
 }

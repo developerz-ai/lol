@@ -1,6 +1,7 @@
 #include "lol/agent/commands.hpp"
 
 #include "lol/agent/files.hpp"
+#include "lol/agent/frontmatter.hpp"
 #include "lol/prompt/render.hpp"
 
 #include <algorithm>
@@ -128,7 +129,9 @@ std::vector<std::string> split_args(std::string_view args) {
     return out;
 }
 
-Invocation parse_input(std::string_view line, const imports::CommandCatalog& catalog) {
+Invocation parse_input(std::string_view line,
+                       const imports::CommandCatalog& catalog,
+                       const tools::SkillSource* skills) {
     line = trim(line);
     if (!line.starts_with('/')) {
         return Invocation{Invocation::Kind::goal, {}, std::string(line)};
@@ -159,6 +162,9 @@ Invocation parse_input(std::string_view line, const imports::CommandCatalog& cat
     }
     if (catalog.find(name) != nullptr) {
         return Invocation{K::repo, name, args};
+    }
+    if (skills != nullptr && std::ranges::contains(skills->names(), name)) {
+        return Invocation{K::skill, name, args};
     }
     return Invocation{K::unknown, name, args};
 }
@@ -520,7 +526,8 @@ prepare(const Invocation& inv,
         const imports::CommandCatalog& catalog,
         Shell& shell,
         fs::path root,
-        std::string_view scratch_dir) {
+        std::string_view scratch_dir,
+        const tools::SkillSource* skills) {
     using K = Invocation::Kind;
     Prepared p;
     switch (inv.kind) {
@@ -575,6 +582,28 @@ prepare(const Invocation& inv,
         p.prompt = std::move(*body);
         p.goal = std::format("/{} {}", inv.name, inv.args);
         p.model = def->model;
+        co_return p;
+    }
+    case K::skill: {
+        const auto body = skills == nullptr ? std::nullopt : skills->find(inv.name);
+        if (!body) {
+            co_return std::unexpected(std::format("/{}: the skill cannot be read", inv.name));
+        }
+        // Not expand_command(): a skill is prose, where `!x` and `@types/node` are just text.
+        p.prompt = std::string(trim(parse_frontmatter(body->text).body));
+        replace_each(p.prompt, "{{scratch_dir}}", scratch_dir);
+        if (p.prompt.contains("$ARGUMENTS")) {
+            replace_each(p.prompt, "$ARGUMENTS", inv.args);
+        } else if (!inv.args.empty()) {
+            p.prompt += "\n\nThe user's words for this run:\n" + inv.args;
+        }
+        if (!body->dir.empty()) {
+            p.prompt = std::format("[skill {}: relative paths resolve against {}]\n\n{}",
+                                   inv.name,
+                                   body->dir.string(),
+                                   p.prompt);
+        }
+        p.goal = std::string(trim(std::format("/{} {}", inv.name, inv.args)));
         co_return p;
     }
     case K::compact:

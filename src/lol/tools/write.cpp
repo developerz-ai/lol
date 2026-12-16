@@ -9,8 +9,10 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/undo.hpp"
 
 #include <format>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -96,6 +98,11 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     std::filesystem::create_directories(target->parent_path(), ec);
     if (ec) {
         co_return fail(std::format("{}: {}", target->parent_path().string(), ec.message()));
+    }
+    if (auto kept =
+            keep_for_undo(ctx, path, exists ? std::optional<std::string_view>{old} : std::nullopt);
+        !kept) {
+        note += "\n" + kept.error();
     }
     if (auto w = write_atomic(path, content); !w) {
         co_return fail(w.error());

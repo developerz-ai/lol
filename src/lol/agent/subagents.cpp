@@ -126,6 +126,11 @@ void Hive::use(Compactor& compactor, std::string system) {
     setup_.system = std::move(system);
 }
 
+void Hive::use(CompactPolicy policy) {
+    std::scoped_lock lock(mu_);
+    setup_.compact = policy;
+}
+
 void Hive::cancel_all() {
     std::scoped_lock lock(mu_);
     for (const auto& [name, m] : members_) {
@@ -221,13 +226,15 @@ asio::awaitable<CallOutcome> Hive::task_holding(std::shared_ptr<Hive> self,
 asio::awaitable<void> Hive::run_background(std::shared_ptr<Hive> self,
                                            std::shared_ptr<Member> member,
                                            std::string brief,
-                                           std::string parent) {
+                                           std::string parent,
+                                           std::shared_ptr<void> held) {
     auto report = co_await self->run_member(member, std::move(brief));
     auto sent = self->deps_.post.send(member->name, parent, "finished:\n" + report.text);
     if (!sent) {
         // The parent left (its run ended): the report still reaches the session log.
         self->deps_.observer.on_mail(member->name, parent, "undelivered: " + report.text);
     }
+    held.reset(); // the report is in the parent's box: nothing more to wait for
     co_await self->done_.async_send(boost::system::error_code{},
                                     asio::as_tuple(asio::use_awaitable));
 }
@@ -403,9 +410,11 @@ Hive::spawn(const boost::json::object& args) {
     }
     Compactor* compactor = nullptr;
     std::string system;
+    CompactPolicy policy;
     {
         std::scoped_lock lock(mu_); // use() may change them while members run
         compactor = deps_.compactor;
+        policy = setup_.compact;
         system = setup_.system;
     }
     std::vector<LocalTool> local{send_tool(member->name)};
@@ -437,7 +446,8 @@ Hive::spawn(const boost::json::object& args) {
     spec.system = std::move(system);
     spec.max_tokens = setup_.max_tokens;
     spec.window = setup_.window;
-    spec.compact = setup_.compact;
+    spec.compact = policy;
+    spec.reported = [](std::string_view text) { return text.contains("Status:"); };
     spec.instructions = setup_.instructions;
     Services services{deps_.model,
                       *member->tools,
@@ -448,7 +458,7 @@ Hive::spawn(const boost::json::object& args) {
                       deps_.commands,
                       compactor,
                       &deps_.ownership,
-                      nullptr};
+                      {}};
     auto agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
     {
         std::scoped_lock lock(mu_);
@@ -569,8 +579,12 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     const auto& u = member->agent->usage();
     auto tokens = (u.in - usage_before.in) + (u.out - usage_before.out) +
                   (u.cache_read - usage_before.cache_read);
-    deps_.observer.on_agent(
-        member->name, member->role, AgentPhase::done, member->agent->model(), member->files);
+    const bool ended = finished && finished->status == TurnEnd::Status::end_turn;
+    deps_.observer.on_agent(member->name,
+                            member->role,
+                            ended ? AgentPhase::done : AgentPhase::failed,
+                            member->agent->model(),
+                            member->files);
     {
         std::scoped_lock lock(mu_);
         member->busy = false;
@@ -581,7 +595,7 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                                  tokens,
                                  format_duration(std::chrono::steady_clock::now() - t0),
                                  body),
-                     finished && finished->status == TurnEnd::Status::end_turn};
+                     ended};
 }
 
 asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
@@ -669,9 +683,12 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         }
     }
     auto parent = std::string(ctx.agent);
-    asio::co_spawn(member->agent->strand(),
-                   run_background(shared_from_this(), member, std::move(brief), parent),
-                   asio::detached);
+    auto box = deps_.post.box(parent);
+    auto held = box ? Mailbox::expect(std::move(box)) : nullptr;
+    asio::co_spawn(
+        member->agent->strand(),
+        run_background(shared_from_this(), member, std::move(brief), parent, std::move(held)),
+        asio::detached);
     co_return CallOutcome{provider::ToolResult{
         call.id,
         std::format("started agent {} in the background; its report arrives as mail. Follow up "
