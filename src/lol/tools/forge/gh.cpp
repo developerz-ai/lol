@@ -161,18 +161,108 @@ std::string describe(const std::vector<std::string>& args) {
     return out;
 }
 
+namespace {
+
+std::expected<std::string, std::string> text_of(std::string_view label,
+                                                std::expected<GhOutput, std::string> r) {
+    if (!r) {
+        return std::unexpected(std::format("{}: {}", label, r.error()));
+    }
+    if (r->exit_code != 0) {
+        auto why = trimmed(tail(r->err.empty() ? r->out : r->err, 600));
+        return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
+    }
+    return std::move(r->out);
+}
+
+bool in_range(char c, unsigned char from, unsigned char to) {
+    const auto u = static_cast<unsigned char>(c);
+    return u >= from && u <= to;
+}
+
+// A control character past ASCII, as UTF-8 writes it: U+0080 to U+009F.
+bool is_c1(std::string_view s, std::size_t at) {
+    return s[at] == '\xc2' && at + 1 < s.size() && in_range(s[at + 1], 0x80, 0x9f);
+}
+
+// The length of the escape sequence at `at`, which is ESC or an 8-bit form of `ESC x`.
+std::size_t escape_length(std::string_view s, std::size_t at) {
+    if (at + 1 == s.size()) {
+        return 1;
+    }
+    const char kind = s[at] == '\x1b' ? s[at + 1] : static_cast<char>(s[at + 1] - 0x40);
+    auto end = at + 2;
+    const auto skip = [&](unsigned char from, unsigned char to) {
+        while (end < s.size() && in_range(s[end], from, to)) {
+            ++end;
+        }
+    };
+    if (kind == '[') { // colours, cursor: parameters, then one final byte
+        skip(0x20, 0x3f);
+        return end - at + (end < s.size() && in_range(s[end], 0x40, 0x7e) ? 1 : 0);
+    }
+    if (std::string_view{"]PX^_"}.contains(kind)) { // a title, link or clipboard up to its end
+        for (; end < s.size() && s[end] != '\n'; ++end) {
+            if (s[end] == '\a') {
+                return end + 1 - at;
+            }
+            if (s.substr(end).starts_with("\x1b\\") || s.substr(end).starts_with("\xc2\x9c")) {
+                return end + 2 - at;
+            }
+        }
+        return end - at;
+    }
+    if (in_range(kind, 0x20, 0x2f)) { // a character set
+        skip(0x20, 0x2f);
+        return std::min(end + 1, s.size()) - at;
+    }
+    return s[at] != '\x1b' || in_range(kind, 0x30, 0x7e) ? 2 : 1;
+}
+
+} // namespace
+
+std::string plain_text(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        const char c = raw[i];
+        const bool escape = c == '\x1b' || is_c1(raw, i);
+        const bool ends_line = c == '\r' && !raw.substr(i + 1).starts_with('\n'); // a redrawn line
+        if (!escape &&
+            (ends_line || c == '\n' || c == '\t' || !(in_range(c, 0, 0x1f) || c == '\x7f'))) {
+            out += ends_line ? '\n' : c;
+            ++i;
+            continue;
+        }
+        while (out.ends_with('\xc2')) { // half a character: what follows must not complete it
+            out.pop_back();
+        }
+        i += escape ? escape_length(raw, i) : 1;
+    }
+    return out;
+}
+
 asio::awaitable<std::expected<std::string, std::string>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd) {
     const auto label = describe(args);
     auto r = co_await gh.run(std::move(args), {}, cwd);
-    if (!r) {
-        co_return std::unexpected(std::format("{}: {}", label, r.error()));
+    co_return text_of(label, std::move(r));
+}
+
+asio::awaitable<std::expected<std::string, std::string>>
+run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd) {
+    // gh refuses a raw body with escape sequences since 2.107.0, and every Actions log has some.
+    std::vector<std::string> args{"api", path, "--allow-escape-sequences"};
+    const auto label = describe(args);
+    auto r = co_await gh.run(std::move(args), {}, cwd);
+    if (r && r->exit_code != 0 &&
+        r->err.contains("unknown flag: --allow-escape-sequences")) { // an older gh prints it as is
+        std::vector<std::string> plain{"api", std::move(path)};
+        r = co_await gh.run(std::move(plain), {}, cwd);
     }
-    if (r->exit_code != 0) {
-        auto why = trimmed(tail(r->err.empty() ? r->out : r->err, 600));
-        co_return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
-    }
-    co_return std::move(r->out);
+    co_return text_of(label, std::move(r)).transform([](const std::string& s) {
+        return plain_text(s);
+    });
 }
 
 asio::awaitable<std::expected<json::value, std::string>>

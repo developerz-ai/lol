@@ -16,6 +16,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -648,6 +649,64 @@ TEST_CASE("pr logs digests every failed job of the PR and saves the full log", "
     CHECK(has(r.content, "full log: " + saved.string()));
     CHECK(std::filesystem::file_size(saved) > 1000);
     CHECK(f.gh.count("actions/jobs/101/logs") == 0); // only failed jobs
+}
+
+TEST_CASE("pr logs reads a coloured log, with gh of today and an older one", "[tools][forge]") {
+    const std::string log =
+        "2026-12-14T10:00:01.1234567Z \x1b[36;1mctest --preset debug\x1b[0m\r\n"
+        "2026-12-14T10:00:02.1234567Z \x1b[31merror: \x1b[1mparser\x1b[22m.cpp\n"
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x07 \x1b(Bdone\x1b[K\n";
+    const bool today = GENERATE(true, false);
+    CAPTURE(today);
+    ForgeHarness f;
+    f.gh.guards_escapes = today;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));
+    f.gh.on({"actions/jobs/102/logs"}, {.exit_code = 0, .out = log, .err = {}});
+    const auto r = f.h.call(forge::pr_tool(), {{"action", "logs"}, {"pr", 12}});
+    CAPTURE(r.content);
+    CHECK(has(r.content, "error: parser.cpp\n"));
+    CHECK(has(r.content, "link done"));
+    CHECK_FALSE(has(r.content, "\x1b"));
+    CHECK(f.gh.count("actions/jobs/102/logs") == (today ? 1 : 2));
+    std::ifstream saved(f.h.dir.path() / "tmp" / "lol" / "ci" / "9001-102-test.log");
+    const std::string full{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
+    CHECK(has(full, "ctest --preset debug\n"));
+    CHECK_FALSE(has(full, "\x1b"));
+}
+
+TEST_CASE("pr logs says why gh failed, and asks again only about an unknown flag",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));
+    f.gh.on({"actions/jobs/102/logs"}, {.exit_code = 1, .out = {}, .err = "gh: HTTP 410\n"});
+    const auto r = f.h.call(forge::pr_tool(), {{"action", "logs"}, {"pr", 12}});
+    CHECK(has(r.content, "log unavailable: "));
+    CHECK(has(r.content, "gh: HTTP 410"));
+    CHECK(f.gh.count("actions/jobs/102/logs") == 1);
+}
+
+TEST_CASE("plain_text leaves nothing a terminal would obey", "[tools][forge]") {
+    CHECK(forge::plain_text("a\x1b[2J\x1b[1;31mb\x1b[0m\tc\n") == "ab\tc\n");
+    CHECK(forge::plain_text("a\x1b]0;title\x07"
+                            "b\x1b]52;c;eA==\x1b\\c") == "abc");
+    CHECK(forge::plain_text("a\x1bPq#0\x1b\\b\x1b_x\x1b\\c\x1b(0d\x1b=e\x1b"
+                            "7f") == "abcdef");
+    CHECK(forge::plain_text("a\xc2\x9b"
+                            "31mb\xc2\x9dt\x07"
+                            "c\xc2\x85"
+                            "d") == "abcd"); // 8-bit forms
+    CHECK(forge::plain_text(std::string{"a\a\b\x7f"
+                                        "b\0c",
+                                        7}) == "abc");
+    CHECK(forge::plain_text("10%\r20%\r\nok\r\n") == "10%\n20%\nok\n");
+    CHECK(forge::plain_text("a\x1b]never closed\nnext") == "a\nnext"); // the rest is not lost
+    CHECK(forge::plain_text("a\x1b") == "a");
+    CHECK(forge::plain_text("a\x1b[31") == "a");
+    // Taking one out makes no other.
+    CHECK_FALSE(has(forge::plain_text("a\xc2\xc2\x1b[m\a\x9b"
+                                      "31mb"),
+                    "\xc2"));
+    CHECK(forge::plain_text("é 漢 ✗ \xff") == "é 漢 ✗ \xff");
 }
 
 TEST_CASE("pr logs by run finds a failed job on the second page of jobs", "[tools][forge]") {

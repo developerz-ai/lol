@@ -224,10 +224,8 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     for (const auto& job : jobs) {
-        auto log = co_await run_text(
-            *gh,
-            {"api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id)},
-            ctx.cwd);
+        auto log = co_await run_raw(
+            *gh, std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id), ctx.cwd);
         out += std::format("\n\n== {} (run {}, job {})\n", job.name, job.run_id, job.id);
         if (!log) {
             out += "log unavailable: " + log.error();

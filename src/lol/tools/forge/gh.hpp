@@ -145,6 +145,15 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
 [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
 run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::path& cwd);
 
+// The body GitHub answers `gh api <path>` with when that is text, not JSON (a job's log), as
+// plain_text().
+[[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
+run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd);
+
+// `raw` without escape sequences and control characters other than newline and tab: it goes to the
+// terminal, the model and --json. A carriage return ends a line.
+[[nodiscard]] std::string plain_text(std::string_view raw);
+
 // The PR the tool targets: `pr` when given, else the current branch's PR (`gh pr view`).
 [[nodiscard]] boost::asio::awaitable<std::expected<std::int64_t, std::string>>
 resolve_pr(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem::path& cwd);
