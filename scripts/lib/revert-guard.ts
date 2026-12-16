@@ -89,14 +89,16 @@ export async function localRefs(
   pr: string | undefined,
 ): Promise<GuardRefs> {
   if (pr === undefined) return { main: 'origin/main', head: 'HEAD' };
-  const fetched = await run(['git', 'fetch', '--quiet', 'origin', `refs/pull/${pr}/head`], { cwd });
-  // The sha, not FETCH_HEAD: another fetch in this checkout would move it under the run.
-  const head = await run(['git', 'rev-parse', '--verify', 'FETCH_HEAD'], { cwd });
-  if (fetched.code !== 0 || head.code !== 0)
-    throw red(
-      `bin/revert-guard: cannot fetch PR #${pr}: ${(fetched.stderr || head.stderr).trim()}`,
-    );
-  return { main: 'origin/main', head: head.stdout.trim() };
+  // The sha from the remote, never FETCH_HEAD: agents share a checkout, and another fetch in it
+  // would swap the head under this run.
+  const listed = await run(['git', 'ls-remote', 'origin', `refs/pull/${pr}/head`], { cwd });
+  const head = /^[0-9a-f]{40}/.exec(listed.stdout)?.[0];
+  if (listed.code !== 0 || head === undefined)
+    throw red(`bin/revert-guard: no PR #${pr} on origin: ${listed.stderr.trim()}`);
+  const fetched = await run(['git', 'fetch', '--quiet', 'origin', head], { cwd });
+  if (fetched.code !== 0)
+    throw red(`bin/revert-guard: cannot fetch PR #${pr}: ${fetched.stderr.trim()}`);
+  return { main: 'origin/main', head };
 }
 
 /** Every line main added after the branch forked that the merged result deletes. */

@@ -179,10 +179,16 @@ describe('localRefs', () => {
     await git('update-ref', 'refs/pull/7/head', 'stale');
     await git('clone', '-q', '--branch', 'clean', scratch, clone);
     const missing = await localRefs(run, clone, '9').catch((e: unknown) => e);
-    expect(String(missing)).toContain('cannot fetch PR #9');
+    expect(String(missing)).toContain('no PR #9 on origin');
 
     expect(await guard(run, clone, await localRefs(run, clone, undefined))).toEqual([]);
-    const refs = await localRefs(run, clone, '7');
+    // Another agent's fetch in the same checkout, after each of ours, must not change the answer.
+    const busy: typeof run = async (argv, options) => {
+      const result = await run(argv, options);
+      await run(['git', 'fetch', '--quiet', 'origin', 'clean'], { cwd: clone });
+      return result;
+    };
+    const refs = await localRefs(busy, clone, '7');
     expect(refs.head).toBe(await git('rev-parse', 'stale'));
     expect((await guard(run, clone, refs)).map((f) => f.file)).toEqual(['a.txt', 'b.txt']);
   }, 30_000);
