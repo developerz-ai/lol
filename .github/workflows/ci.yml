@@ -51,11 +51,13 @@ jobs:
     strategy:
       fail-fast: false
       # One leg per line, each a flow map: bin/ci reads these lines to run a leg locally, exactly.
-      # The legs together run every stage of bin/check once per compiler, clang-tidy split in four.
+      # The legs together run every stage of bin/check once per compiler; clang-tidy (split in four)
+      # and TSan run with Clang only, beside the compiler legs instead of inside them.
       matrix:
         include:
-          - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy" }
-          - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--skip tidy" }
+          - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--skip tidy,tsan" }
+          - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--skip tidy,tsan" }
+          - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
           - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
           - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/4 }
           - { name: tidy-3, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 3/4 }
@@ -66,7 +68,7 @@ jobs:
       LOL_TIDY_SHARD: ${{ matrix.shard || '1/1' }}
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
-      CCACHE_MAXSIZE: 800M # the asan and tsan objects of one compiler, with room to grow
+      CCACHE_MAXSIZE: 800M # one leg's sanitizer objects, with room to grow
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
       COMPILES: ${{ !startsWith(matrix.name, 'tidy') }}
     steps:
