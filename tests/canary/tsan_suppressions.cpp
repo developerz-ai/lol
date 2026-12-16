@@ -11,5 +11,8 @@ extern "C" const char* __tsan_default_suppressions() { // NOLINT(bugprone-reserv
     // with a release store (ossl_rcu_assign_ptr); ossl_ht_get loads it with acquire
     // (ossl_rcu_deref). vcpkg's OpenSSL is not built with TSan, so TSan sees the entry's memcpy
     // and memcmp, but not the atomics that order them.
+    // No upstream issue: the cause is our uninstrumented build, and one built with TSan needs no
+    // line here. It also hides a table freed during a lookup: OpenSSL frees it only at exit, so
+    // join every thread that hashes or uses TLS before that.
     return "race:^ossl_ht_get$\n";
 }

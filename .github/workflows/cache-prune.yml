@@ -31,15 +31,12 @@ jobs:
         run: |
           set -euo pipefail
           caches=$(gh cache list -R "$REPO" --limit 1000 --json id,key,ref,createdAt)
-          closed=
-          for pr in $(jq -r 'map(.ref | capture("^refs/pull/(?<n>[0-9]+)/merge$").n) | unique[]' <<< "$caches"); do
-            state=$(gh api "repos/$REPO/pulls/$pr" --jq .state)
-            [[ $state != closed ]] || closed+=" refs/pull/$pr/merge"
-          done
+          # Listed after the caches, so a PR opened meanwhile is never taken for a closed one.
+          open=$(gh pr list -R "$REPO" --state open --limit 1000 --json number)
           # By cache id, never by key: a key can name a version on another ref (main's) too.
-          ids=$(jq -r --arg closed "$closed" '
-            ($closed | split(" ")) as $gone
-            | (map(select(.ref | IN($gone[]))) +
+          ids=$(jq -r --argjson open "$open" '
+            ($open | map("refs/pull/\(.number)/merge")) as $live
+            | (map(select(.ref | startswith("refs/pull/") and (IN($live[]) | not))) +
                (map(select(.key | startswith("ccache-")) | . + {lineage: (.key | sub("-[0-9a-f]{40}$"; ""))})
                 | group_by([.ref, .lineage]) | map(sort_by(.createdAt) | .[:-1][])))
             | map(.id) | unique[]' <<< "$caches")
