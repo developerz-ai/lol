@@ -65,6 +65,9 @@ if(LOL_SANITIZE)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND LOL_SANITIZE MATCHES "thread")
     target_compile_options(lol_options INTERFACE -Wno-null-dereference)
   endif()
+  if(LOL_SANITIZE MATCHES "thread")
+    target_sources(lol_options INTERFACE ${CMAKE_SOURCE_DIR}/tests/canary/tsan_suppressions.cpp)
+  endif()
 endif()
 # GCC only, every build: GCC bug 109224 (still in 14 and 16) inlines Asio's awaitable-frame
 # operator new down to aligned_alloc in a coroutine's ramp at -O2, then reports the frame's own
