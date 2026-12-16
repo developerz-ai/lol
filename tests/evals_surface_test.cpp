@@ -1,14 +1,12 @@
 // The tool-selection eval (evals/tool_selection.py) scores the model's first call over the surface
 // the main agent really offers. That surface is built here from the production code, never typed
-// by hand: the slice 06 registry (forge on, the agent's own done_when instead of the registry's),
-// the four MCP gateway tools (constant, whatever is connected) and the agent-layer tools of a
-// judged run (done_when, task, send), and the system prompt as prompt assembly renders it for a
-// fixed environment. The test compares the result with the committed
-// evals/tool-selection/surface.json, so a renamed tool, a reworded description or a changed schema
-// fails here until the snapshot is regenerated (and the eval re-run) in the same PR:
-// LOL_UPDATE_EVAL_SURFACE=1 ctest --preset debug -R tool-selection
-//
-// `set_models` is left out on purpose: it is offered only when the message names a model.
+// by hand, and in the order app::Session sends it: the registry (forge on, done_when left to the
+// agent's own), the four MCP gateway tools, then the agent-layer tools of a judged run (task,
+// send, done_when, set_models); the system prompt is rendered for a fixed environment. The test
+// compares the result with the committed evals/tool-selection/surface.json, so a renamed tool, a
+// reworded description or a changed schema fails here until the snapshot is regenerated (and the
+// eval re-run) in the same PR:
+//   LOL_UPDATE_EVAL_SURFACE=1 ctest --preset debug -R tool-selection
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wnull-dereference"
 #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
@@ -87,10 +85,6 @@ std::string build_surface() {
     }
 
     json::array tools = registry.definitions();
-    Goal goal("eval");
-    const auto done_when = done_when_tool(goal);
-    tools.push_back(tool_json(done_when.def.name, done_when.def.description, done_when.def.schema));
-
     HiveRig rig;
     HiveSetup setup;
     setup.system = "SYSTEM";
@@ -109,7 +103,9 @@ std::string build_surface() {
                                       nullptr,
                                       nullptr},
                              setup);
-    for (const auto& local : {hive->task_tool(), hive->send_tool("main")}) {
+    Goal goal("eval");
+    for (const auto& local :
+         {hive->task_tool(), hive->send_tool("main"), done_when_tool(goal), rig.staff.tool()}) {
         tools.push_back(tool_json(local.def.name, local.def.description, local.def.schema));
     }
 

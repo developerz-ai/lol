@@ -117,6 +117,9 @@ def main(argv):
             threading.Event().wait()
         print("lol 0.0.0-fake")
         return 0
+    if argv[:1] == ["models"]:
+        urllib.request.urlopen(BASE + "/models", timeout=10).read()
+        return 0
     if "-p" in argv:
         return headless(argv[-1])
     return repl()

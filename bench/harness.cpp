@@ -11,12 +11,14 @@
 //   binary_mb       size of --binary (run.sh passes a stripped copy)
 //   idle_rss_mb     RSS of the REPL (in a pty) after 2 s idle, lol plus its descendants
 //   stream_rss_mb   peak RSS of `lol -p` while 6 subagents stream from the fake provider
+//                   (both on a warm start: see warm_up)
 //   first_token_ms  median spawn → first `{"t":"text"` line of `lol -p --json` against a
 //                   zero-latency fake provider: everything in it is lol's own overhead
 //
 // The fake provider is an OpenAI-compatible server on 127.0.0.1:0 (chat completions, SSE or
-// JSON). lol finds it through OPENAI_BASE_URL, with HOME and XDG dirs in a temp dir: no real key,
-// no real config and no network are ever used.
+// JSON). lol finds it through OPENAI_BASE_URL, with HOME and XDG dirs in a temp dir: no real key
+// and no real config are ever used. One thing comes from the network: lol's own models.dev catalog,
+// fetched once per sandbox by an unmeasured run. Offline, the numbers leave its cost out.
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -1078,6 +1080,27 @@ std::chrono::milliseconds scaled(const Options& o, std::chrono::milliseconds bas
         static_cast<std::chrono::milliseconds::rep>(static_cast<double>(base.count()) * o.slow));
 }
 
+// `lol models` fills the probe and model-catalog caches in the sandbox's HOME, without a turn.
+// Every start but a user's very first one is like this; a cold one would measure the models.dev
+// download.
+Result<void> warm_up(const Options& o, const Sandbox& sb, uint16_t port) {
+    auto child = Child::spawn(
+        {.argv = {o.lol, "models"}, .env = sb.env(port), .cwd = sb.repo(), .out = Output::pipe});
+    if (!child) {
+        return std::unexpected(child.error());
+    }
+    const Drain drain(child->out_fd());
+    auto code = child->wait_for(60000ms);
+    if (!code) {
+        return std::unexpected(std::format("`lol models` did not finish: {}", code.error()));
+    }
+    if (*code != 0) {
+        return std::unexpected(std::format(
+            "`lol models` exited {}; output:\n{}", *code, last_lines(drain.tail(), 20)));
+    }
+    return {};
+}
+
 // ---------- metrics ----------
 
 Result<double> measure_startup(const Options& o) {
@@ -1136,6 +1159,9 @@ Result<double> measure_idle_rss(const Options& o) {
     if (!sb) {
         return std::unexpected(sb.error());
     }
+    if (auto warm = warm_up(o, *sb, (*provider)->port()); !warm) {
+        return std::unexpected(warm.error());
+    }
     auto child = Child::spawn({.argv = command(o, {"-m", std::string(kModel)}),
                                .env = sb->env((*provider)->port()),
                                .cwd = sb->repo(),
@@ -1174,6 +1200,9 @@ Result<double> measure_stream_rss(const Options& o) {
     auto sb = Sandbox::make();
     if (!sb) {
         return std::unexpected(sb.error());
+    }
+    if (auto warm = warm_up(o, *sb, (*provider)->port()); !warm) {
+        return std::unexpected(warm.error());
     }
     auto child = Child::spawn({.argv = command(o,
                                                {"-p",
@@ -1343,7 +1372,10 @@ Result<double> measure_first_token(const Options& o) {
     if (!sb) {
         return std::unexpected(sb.error());
     }
-    const int warmup = 2; // the first run fills the model-catalog cache in the temp HOME
+    if (auto warm = warm_up(o, *sb, (*provider)->port()); !warm) {
+        return std::unexpected(warm.error());
+    }
+    const int warmup = 2; // page cache, as in measure_startup
     const int runs = std::max(3, o.runs / 3);
     std::vector<double> samples;
     for (int i = 0; i < runs + warmup; ++i) {
