@@ -256,7 +256,7 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
         added += edit::count_lines(*p.replacement);
     }
     out.append(*raw, raw_pos);
-    const UndoNote undo(ctx, path, *raw);
+    UndoNote undo(ctx, path, *raw);
     if (auto w = write_atomic(path, out); !w) {
         co_return fail(w.error());
     }

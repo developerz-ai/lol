@@ -16,6 +16,7 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <set>
 #include <system_error>
 #include <utility>
@@ -83,40 +84,82 @@ FileSnapshots::FileSnapshots(fs::path dir, PathLocks& locks) : dir_(std::move(di
         if (file.path().extension() != ".json") {
             continue;
         }
-        Entry e;
         const auto stem = file.path().stem().string();
-        const auto [end, bad] = std::from_chars(stem.data(), stem.data() + stem.size(), e.id);
-        const auto text = read_file(file.path(), kMaxEditableBytes);
-        if (bad != std::errc{} || end != stem.data() + stem.size() || !text) {
-            continue; // not ours, or unreadable: that one step cannot be undone
+        std::uint64_t id = 0;
+        const auto [end, bad] = std::from_chars(stem.data(), stem.data() + stem.size(), id);
+        if (bad == std::errc{} && end == stem.data() + stem.size()) {
+            earlier_.push_back(id);
+            next_ = std::max(next_, id + 1);
         }
-        boost::system::error_code parse_error;
-        const auto json = boost::json::parse(*text, parse_error);
-        const auto* o = parse_error ? nullptr : json.if_object();
-        if (o == nullptr || text_at(*o, "path").empty()) {
-            continue; // cut by a crash
-        }
-        e.agent = text_at(*o, "agent");
-        e.step = text_at(*o, "step");
-        e.path = text_at(*o, "path");
-        if (const auto* mode = o->if_contains("mode"); mode != nullptr && mode->is_int64()) {
-            e.existed = true;
-            e.mode = static_cast<unsigned>(mode->get_int64());
-        }
-        if (const auto after = text_at(*o, "after"); !after.empty()) {
-            std::uint64_t hash = 0;
-            const auto* last = after.data() + after.size();
-            if (const auto got = std::from_chars(after.data(), last, hash, 16);
-                got.ec == std::errc{} && got.ptr == last) {
-                e.after = hash;
-            }
-        }
-        e.commands = o->contains("bash");
-        next_ = std::max(next_, e.id + 1);
-        entries_.push_back(std::move(e));
     }
-    std::ranges::sort(entries_, {}, &Entry::id);
     first_ = next_;
+}
+
+void FileSnapshots::read_earlier() {
+    for (const auto id : std::exchange(earlier_, {})) {
+        if (auto e = read_record(id)) {
+            entries_.emplace(id, std::move(*e));
+        }
+    }
+}
+
+// nullopt: unreadable, or cut by a crash. That one edit cannot be undone.
+std::optional<FileSnapshots::Entry> FileSnapshots::read_record(std::uint64_t id) const {
+    Entry e;
+    e.id = id;
+    const auto text = read_file(record_of(e), kMaxEditableBytes);
+    if (!text) {
+        return std::nullopt;
+    }
+    boost::system::error_code parse_error;
+    const auto json = boost::json::parse(*text, parse_error);
+    const auto* o = parse_error ? nullptr : json.if_object();
+    if (o == nullptr || text_at(*o, "path").empty()) {
+        return std::nullopt;
+    }
+    e.agent = text_at(*o, "agent");
+    e.step = text_at(*o, "step");
+    e.path = text_at(*o, "path");
+    if (const auto* mode = o->if_contains("mode"); mode != nullptr && mode->is_int64()) {
+        e.existed = true;
+        e.mode = static_cast<unsigned>(mode->get_int64());
+    }
+    if (const auto after = text_at(*o, "after"); !after.empty()) {
+        std::uint64_t hash = 0;
+        const auto* last = after.data() + after.size();
+        if (const auto got = std::from_chars(after.data(), last, hash, 16);
+            got.ec == std::errc{} && got.ptr == last) {
+            e.after = hash;
+        }
+    }
+    e.commands = o->contains("bash");
+    return e;
+}
+
+FileSnapshots::Step& FileSnapshots::current(std::string_view agent, std::uint64_t step) {
+    auto& now = steps_[std::string(agent)];
+    if (auto name = step_name(step); now.name != name) {
+        now = Step{.name = std::move(name), .records = {}};
+    }
+    return now;
+}
+
+void FileSnapshots::forget(std::uint64_t id) {
+    const auto it = entries_.find(id);
+    if (it == entries_.end()) {
+        return;
+    }
+    const auto& e = it->second;
+    if (const auto step = steps_.find(e.agent); step != steps_.end()) {
+        auto& records = step->second.records;
+        if (const auto at = records.find(e.path); at != records.end() && at->second == id) {
+            records.erase(at);
+        }
+    }
+    std::error_code ec; // a record left behind would only undo the same step again
+    fs::remove(record_of(e), ec);
+    fs::remove(bytes_of(e), ec);
+    entries_.erase(it);
 }
 
 fs::path FileSnapshots::bytes_of(const Entry& e) const {
@@ -151,18 +194,18 @@ FileSnapshots::before_write(std::string_view agent,
                             const fs::path& path,
                             std::optional<std::string_view> old) {
     const std::scoped_lock lock(mutex_);
+    auto& now = current(agent, step);
     Entry e{.id = next_,
             .agent = std::string(agent),
-            .step = step_name(step),
+            .step = now.name,
             .path = path,
-            .existed = old.has_value()};
+            .existed = old.has_value(),
+            .commands = now.commands};
     // A second write in one step goes back to before the first, unless someone else changed the
     // file in between: that change gets a record of its own, so that undo sees it.
-    const auto kept = std::ranges::find_last_if(entries_, [&](const Entry& other) {
-        return other.agent == e.agent && other.step == e.step && other.path == e.path;
-    });
-    if (!kept.empty() && old && kept.front().after == hash_bytes(*old)) {
-        return kept.front().id;
+    if (const auto kept = now.records.find(path);
+        kept != now.records.end() && old && entries_.at(kept->second).after == hash_bytes(*old)) {
+        return kept->second;
     }
     std::error_code ec;
     if (!fs::exists(dir_, ec)) {
@@ -173,9 +216,6 @@ FileSnapshots::before_write(std::string_view agent,
         if (ec) {
             return std::unexpected(std::format("{}: {}", dir_.string(), ec.message()));
         }
-    }
-    if (const auto ran = commands_.find(e.agent); ran != commands_.end()) {
-        e.commands = ran->second == e.step;
     }
     if (old) {
         const auto status = fs::status(path, ec);
@@ -191,37 +231,55 @@ FileSnapshots::before_write(std::string_view agent,
     if (auto ok = save(e); !ok) {
         return std::unexpected(std::move(ok.error()));
     }
-    ++next_;
-    entries_.push_back(std::move(e));
-    return entries_.back().id;
+    const auto id = next_++;
+    now.records.insert_or_assign(path, id);
+    entries_.emplace(id, std::move(e));
+    return id;
 }
 
 std::expected<void, std::string> FileSnapshots::written(std::uint64_t record,
                                                         std::string_view bytes) {
     const std::scoped_lock lock(mutex_);
-    const auto it = std::ranges::find(entries_, record, &Entry::id);
+    const auto it = entries_.find(record);
     if (it == entries_.end()) {
         return std::unexpected(std::string("its record is gone"));
     }
-    it->after = hash_bytes(bytes);
-    if (auto ok = save(*it); !ok) {
-        it->after.reset(); // what the disk says: this step cannot be checked
+    auto& e = it->second;
+    e.after = hash_bytes(bytes);
+    if (auto ok = save(e); !ok) {
+        e.after.reset(); // what the disk says: this step cannot be checked
         return ok;
     }
     return {};
 }
 
+void FileSnapshots::not_written(std::uint64_t record) {
+    const std::scoped_lock lock(mutex_);
+    const auto it = entries_.find(record);
+    if (it == entries_.end() || it->second.after) {
+        return; // an earlier write of this step stands
+    }
+    // A write can also fail after the file changed (its directory did not sync): that one stays.
+    const auto& e = it->second;
+    const auto now = content_of(e.path);
+    const auto before = e.existed ? content_of(bytes_of(e)) : Content{};
+    if (now && before && *now == *before) {
+        forget(record);
+    }
+}
+
 void FileSnapshots::ran_command(std::string_view agent, std::uint64_t step) {
     const std::scoped_lock lock(mutex_);
-    auto name = step_name(step);
-    for (auto& e : entries_) {
-        if (e.agent == agent && e.step == name && !e.commands) {
-            e.commands = true;
-            // Only a hint: when it cannot be saved, a later process does not print it.
-            [[maybe_unused]] const auto saved = save(e);
-        }
+    auto& now = current(agent, step);
+    if (std::exchange(now.commands, true)) {
+        return;
     }
-    commands_.insert_or_assign(std::string(agent), std::move(name));
+    for (const auto& [path, id] : now.records) {
+        auto& e = entries_.at(id);
+        e.commands = true;
+        // Only a hint: when it cannot be saved, a later process does not print it.
+        [[maybe_unused]] const auto saved = save(e);
+    }
 }
 
 std::expected<void, std::string> FileSnapshots::put_back(const Entry& e) const {
@@ -248,21 +306,21 @@ std::expected<void, std::string> FileSnapshots::put_back(const Entry& e) const {
 }
 
 std::vector<FileSnapshots::Entry> FileSnapshots::last(int steps, std::string_view agent) const {
+    // The steps of agents that work at once interleave: first which ones, then all they wrote.
+    std::set<std::pair<std::string_view, std::string_view>> chosen; // (agent, step)
+    for (const auto& [id, e] : std::views::reverse(entries_)) {
+        if (chosen.size() == static_cast<std::size_t>(steps)) {
+            break;
+        }
+        if (agent.empty() || e.agent == agent) {
+            chosen.emplace(e.agent, e.step);
+        }
+    }
     std::vector<Entry> out;
-    std::set<std::pair<std::string, std::string>> seen; // (agent, step)
-    for (auto i = entries_.size(); i-- > 0;) {
-        const auto& e = entries_[i];
-        if (!agent.empty() && e.agent != agent) {
-            continue;
+    for (const auto& [id, e] : std::views::reverse(entries_)) {
+        if (chosen.contains({e.agent, e.step})) {
+            out.push_back(e);
         }
-        const std::pair step{e.agent, e.step};
-        if (!seen.contains(step)) {
-            if (seen.size() == static_cast<std::size_t>(steps)) {
-                break;
-            }
-            seen.insert(step);
-        }
-        out.push_back(e);
     }
     return out;
 }
@@ -312,6 +370,7 @@ std::expected<Restored, std::string> FileSnapshots::restore(int steps, std::stri
         std::vector<fs::path> paths;
         {
             const std::scoped_lock lock(mutex_);
+            read_earlier();
             paths = paths_of(last(steps, agent));
         }
         // The edit tools hold a path's lock when they take mutex_, so it is the same order here.
@@ -336,10 +395,7 @@ std::expected<Restored, std::string> FileSnapshots::restore(int steps, std::stri
             }
             ++done;
             out.ran_commands = out.ran_commands || e.commands;
-            std::erase_if(entries_, [&](const Entry& other) { return other.id == e.id; });
-            std::error_code ec; // a record left behind would only undo the same step again
-            fs::remove(record_of(e), ec);
-            fs::remove(bytes_of(e), ec);
+            forget(e.id);
         }
         return out;
     }
@@ -352,12 +408,19 @@ UndoNote::UndoNote(Ctx& ctx, const fs::path& path, std::optional<std::string_vie
     }
 }
 
-std::string UndoNote::written(std::string_view bytes) const {
-    if (snapshots_ == nullptr) {
+UndoNote::~UndoNote() {
+    if (snapshots_ != nullptr && record_) {
+        snapshots_->not_written(*record_);
+    }
+}
+
+std::string UndoNote::written(std::string_view bytes) {
+    auto* const snapshots = std::exchange(snapshots_, nullptr);
+    if (snapshots == nullptr) {
         return {};
     }
     const auto noted =
-        record_.and_then([&](std::uint64_t record) { return snapshots_->written(record, bytes); });
+        record_.and_then([&](std::uint64_t record) { return snapshots->written(record, bytes); });
     return noted ? std::string{}
                  : std::format("note: undo cannot take this edit back ({})", noted.error());
 }

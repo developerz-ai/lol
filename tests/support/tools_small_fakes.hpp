@@ -57,6 +57,8 @@ public:
         return {};
     }
 
+    void not_written(std::uint64_t /*record*/) override {}
+
     void ran_command(std::string_view /*agent*/, std::uint64_t /*step*/) override {}
 
     std::expected<tools::Restored, std::string> restore(int steps,

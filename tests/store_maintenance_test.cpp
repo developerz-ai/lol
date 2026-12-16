@@ -94,9 +94,19 @@ TEST_CASE("maintenance: snapshots of deleted sessions go, live ones stay", "[sto
     const auto gone = f.paths.snapshots() / std::to_string(live + 100);
     write_file(kept / "1", "old bytes");
     write_file(gone / "1", "old bytes");
+    // Not names lol gives a session's directory: the user's.
+    const std::vector<std::string> theirs{
+        std::to_string(live + 100) + ".bak", "backup", "0" + std::to_string(live + 100), "-7"};
+    for (const auto& name : theirs) {
+        write_file(f.paths.snapshots() / name / "1", "theirs");
+    }
 
     for (int pass = 0; pass < 2; ++pass) {
         REQUIRE(f.maintenance.snapshots());
+        for (const auto& name : theirs) {
+            INFO(name);
+            CHECK(fs::exists(f.paths.snapshots() / name / "1"));
+        }
         CHECK(fs::exists(kept / "1"));
         CHECK_FALSE(fs::exists(gone));
     }

@@ -99,7 +99,7 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     if (ec) {
         co_return fail(std::format("{}: {}", target->parent_path().string(), ec.message()));
     }
-    const UndoNote undo(ctx, path, exists ? std::optional<std::string_view>{old} : std::nullopt);
+    UndoNote undo(ctx, path, exists ? std::optional<std::string_view>{old} : std::nullopt);
     if (auto w = write_atomic(path, content); !w) {
         co_return fail(w.error());
     }

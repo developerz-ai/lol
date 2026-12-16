@@ -47,6 +47,8 @@ public:
     // The file now holds `bytes`: undo only touches it while it still does.
     [[nodiscard]] virtual std::expected<void, std::string> written(std::uint64_t record,
                                                                    std::string_view bytes) = 0;
+    // The write did not happen: forgets the record, unless it is also an earlier write's.
+    virtual void not_written(std::uint64_t record) = 0;
     // `agent`'s step runs a command, whose changes are not kept.
     virtual void ran_command(std::string_view agent, std::uint64_t step) = 0;
 
@@ -61,7 +63,8 @@ class PathLocks;
 
 class FileSnapshots final : public Snapshots {
 public:
-    // Reads what an earlier lol kept for this session; `dir` is created on the first write.
+    // What an earlier lol kept for this session is only listed here, and read by the first
+    // restore(): a resume must not wait for it. `dir` is created on the first write.
     // `locks` = the edit tools' own, so a restore never interleaves with an edit.
     FileSnapshots(std::filesystem::path dir, PathLocks& locks);
 
@@ -71,6 +74,7 @@ public:
                  const std::filesystem::path& path,
                  std::optional<std::string_view> old) override;
     std::expected<void, std::string> written(std::uint64_t record, std::string_view bytes) override;
+    void not_written(std::uint64_t record) override;
     void ran_command(std::string_view agent, std::uint64_t step) override;
     std::expected<Restored, std::string> restore(int steps, std::string_view agent) override;
 
@@ -87,35 +91,54 @@ private:
         bool commands = false;                // the step also ran bash
     };
 
+    // The step an agent is in, so that an edit never searches the steps before it.
+    struct Step {
+        std::string name;
+        std::map<std::filesystem::path, std::uint64_t> records; // the last one of each file
+        bool commands = false;
+    };
+
+    [[nodiscard]] Step& current(std::string_view agent, std::uint64_t step);
+    void read_earlier();
+    [[nodiscard]] std::optional<Entry> read_record(std::uint64_t id) const;
+    void forget(std::uint64_t id);
     [[nodiscard]] std::filesystem::path bytes_of(const Entry& e) const;
     [[nodiscard]] std::filesystem::path record_of(const Entry& e) const;
     [[nodiscard]] std::string step_name(std::uint64_t step) const;
     [[nodiscard]] std::expected<void, std::string> save(const Entry& e) const;
     [[nodiscard]] std::expected<void, std::string> put_back(const Entry& e) const;
-    // The entries of the last `steps` steps, newest first.
+    // Every entry of the last `steps` steps, newest first.
     [[nodiscard]] std::vector<Entry> last(int steps, std::string_view agent) const;
     // The files undoing `entries` would lose a change of, a line each; empty = none.
     [[nodiscard]] std::string changed_since(const std::vector<Entry>& entries) const;
 
     std::filesystem::path dir_;
     PathLocks& locks_;
-    std::mutex mutex_;           // after a path's lock, never before it
-    std::vector<Entry> entries_; // oldest first
-    std::map<std::string, std::string, std::less<>> commands_; // agent → last step that ran bash
+    std::mutex mutex_; // after a path's lock, never before it
+    std::map<std::uint64_t, Entry> entries_;
+    std::vector<std::uint64_t> earlier_;             // an earlier lol's, not read yet
+    std::map<std::string, Step, std::less<>> steps_; // agent → its step
     std::uint64_t next_ = 1;
     std::uint64_t first_ = 1; // next_ when this process opened the session
 };
 
 // Around one write of `path` by edit or write, under its lock. The edit goes ahead whatever
-// happens here; it just cannot be undone then, and the model is told.
+// happens here; it just cannot be undone then, and the model is told. Destroyed without written(),
+// the write failed and leaves no step behind.
 class UndoNote {
 public:
     UndoNote(Ctx& ctx, const std::filesystem::path& path, std::optional<std::string_view> old);
+    ~UndoNote();
+    UndoNote(const UndoNote&) = delete;
+    UndoNote& operator=(const UndoNote&) = delete;
+    UndoNote(UndoNote&&) = delete;
+    UndoNote& operator=(UndoNote&&) = delete;
+
     // After the write: the line for the model, empty when undo can take the edit back.
-    [[nodiscard]] std::string written(std::string_view bytes) const;
+    [[nodiscard]] std::string written(std::string_view bytes);
 
 private:
-    Snapshots* snapshots_; // null when the session keeps none
+    Snapshots* snapshots_; // null when the session keeps none, and after written()
     std::expected<std::uint64_t, std::string> record_ = 0;
 };
 

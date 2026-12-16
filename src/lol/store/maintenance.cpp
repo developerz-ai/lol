@@ -199,15 +199,16 @@ Result<std::string> Maintenance::snapshots() {
     for (const fs::path& dir : dirs) {
         const auto name = dir.filename().string();
         std::int64_t id = 0;
-        const auto [end, bad] = std::from_chars(name.data(), name.data() + name.size(), id);
-        if (bad == std::errc{} && end == name.data() + name.size()) {
-            const auto session = sessions::get(*db_, id);
-            if (session) {
-                continue;
-            }
-            if (session.error().code != Code::not_found) {
-                return std::unexpected(session.error());
-            }
+        std::from_chars(name.data(), name.data() + name.size(), id);
+        if (id <= 0 || std::to_string(id) != name) {
+            continue; // not a session's: whatever the user keeps here is theirs
+        }
+        const auto session = sessions::get(*db_, id);
+        if (session) {
+            continue;
+        }
+        if (session.error().code != Code::not_found) {
+            return std::unexpected(session.error());
         }
         fs::remove_all(dir, ec);
         if (ec) {

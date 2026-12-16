@@ -8,6 +8,7 @@
 #include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <barrier>
 #include <string>
 #include <thread>
 #include <utility>
@@ -270,11 +271,15 @@ TEST_CASE("snapshots: a step that also ran bash says so, before or after the edi
 
 TEST_CASE("snapshots: undo and an edit of the same file at once never deadlock",
           "[tools][undo][concurrency]") {
+    constexpr int kRounds = 200;
     Store s;
     const auto path = put(s.dir, "f", "0");
+    s.write("main", 1, "f", "1"); // so that every undo has an edit to take back
+    std::barrier round{2};
     int edits = 0; // the editor's until it is joined
     std::jthread editor([&] {
-        for (std::uint64_t step = 1; step <= 200; ++step) {
+        for (std::uint64_t step = 2; step < 2 + kRounds; ++step) {
+            round.arrive_and_wait();
             const auto guard = s.locks.lock(path); // as edit holds it around its write
             const auto old = lol::tools::read_file(path);
             const auto text = std::to_string(step);
@@ -285,12 +290,70 @@ TEST_CASE("snapshots: undo and an edit of the same file at once never deadlock",
         }
     });
     int undos = 0;
-    for (int i = 0; i < 200; ++i) {
-        undos += s.snaps.restore(1, "main").has_value() ? 1 : 0;
+    for (int i = 0; i < kRounds; ++i) {
+        round.arrive_and_wait();
+        const auto restored = s.snaps.restore(1, "main");
+        undos += restored && restored->files == Paths{path} ? 1 : 0;
     }
     editor.join();
-    CHECK(edits == 200);
-    CHECK(undos == 200); // under the file's lock, it is always as the last edit left it
-    CHECK(s.snaps.restore(200, "main").has_value()); // the chain is whole
+    CHECK(edits == kRounds);
+    CHECK(undos == kRounds); // under the file's lock, it is always as the last edit left it
+    CHECK(undone(s.snaps, kRounds, "main") == Paths{path}); // the chain is whole
     CHECK(slurp(s.dir, "f") == "0");
+}
+
+TEST_CASE("snapshots: a step goes back whole though another agent's came in between",
+          "[tools][undo]") {
+    Store s;
+    s.write("worker:a", 1, "one", "a");
+    s.write("worker:b", 1, "two", "b");
+    s.write("worker:a", 1, "three", "a");
+    CHECK(undone(s.snaps, 1, "") == Paths{s.dir / "one", s.dir / "three"});
+    CHECK(slurp(s.dir, "two") == "b");
+    CHECK(undone(s.snaps, 1, "") == Paths{s.dir / "two"});
+}
+
+TEST_CASE("undo: an edit that could not be written leaves no step behind", "[tools][undo]") {
+    lol::test::ToolHarness h;
+    lol::tools::FileSnapshots snaps{h.dir.path() / "snap", h.locks};
+    h.services.snapshots = &snaps;
+    const auto good = put(h.dir, "good", "one");
+    const auto bad = put(h.dir, "closed/bad", "one");
+    h.agent.step = 1;
+    h.agent.files.record(good, "one", lol::tools::FileOp::read);
+    h.agent.files.record(bad, "one", lol::tools::FileOp::read);
+    REQUIRE_FALSE(
+        h.call(lol::tools::write_tool(), json::object{{"path", good.string()}, {"content", "two"}})
+            .is_error);
+    h.agent.step = 2;
+    // A second link: write refuses it after the snapshot, whoever runs the test (root too).
+    std::filesystem::create_hard_link(bad, h.dir / "closed/link");
+    REQUIRE(
+        h.call(lol::tools::write_tool(), json::object{{"path", bad.string()}, {"content", "two"}})
+            .is_error);
+    CHECK(undone(snaps, 1, "main") == Paths{good});
+    CHECK(slurp(h.dir, "good") == "one");
+    CHECK(slurp(h.dir, "closed/bad") == "one");
+}
+
+TEST_CASE("snapshots: a failed second write of a step keeps its first", "[tools][undo]") {
+    Store s;
+    const auto path = put(s.dir, "f", "one");
+    s.write("main", 1, "f", "two");
+    const auto again = s.snaps.before_write("main", 1, path, "two");
+    REQUIRE(again);
+    s.snaps.not_written(*again);
+    CHECK(undone(s.snaps, 1, "main") == Paths{path});
+    CHECK(slurp(s.dir, "f") == "one");
+}
+
+TEST_CASE("snapshots: a write that failed after the file changed stays on record",
+          "[tools][undo]") {
+    Store s;
+    const auto path = put(s.dir, "f", "one");
+    const auto record = s.snaps.before_write("main", 1, path, "one");
+    REQUIRE(record);
+    put(s.dir, "f", "two");
+    s.snaps.not_written(*record);
+    CHECK_FALSE(s.snaps.restore(1, "main")); // refused, not "nothing to undo"
 }
