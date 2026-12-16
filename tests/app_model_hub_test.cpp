@@ -12,6 +12,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <string>
 #include <string_view>
@@ -162,10 +163,20 @@ TEST_CASE("hub: an answer cached by a version that probed wrongly is not used", 
     // The key and the value as that version wrote them.
     r.kv.put(std::format("probe:openrouter:{}", provider::endpoint_identity(kBase)),
              R"({"anthropic":true,"openai_chat":false,"openai_responses":false})");
+    r.kv.put(std::format("catalog:openrouter:{}", provider::endpoint_identity(kBase)),
+             std::format(
+                 R"({{"fetched_at":{},"models":[{{"id":"anthropic/z-ai/glm-5.3[1m]"}}]}})",
+                 std::chrono::duration_cast<std::chrono::seconds>(r.clock.now().time_since_epoch())
+                     .count()));
     auto hub = r.hub(false);
     const auto at = run(hub.endpoint("openrouter", "z-ai/glm-5.3"));
     REQUIRE(at.has_value());
     CHECK(at->dialect == provider::Dialect::openai_chat);
+    // Nor is the priceless list that went with it, though it is still fresh.
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    const auto glm = r.catalog.find("openrouter", "z-ai/glm-5.3");
+    REQUIRE(glm.has_value());
+    CHECK(must(glm).pricing.has_value());
 }
 
 TEST_CASE("hub: --max-cost runs a priced model and refuses one without a price",
