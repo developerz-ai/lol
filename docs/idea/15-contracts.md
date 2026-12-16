@@ -125,7 +125,13 @@ Tool-call repair before validation: names matched by alias, then case-, then sep
 
 ## 4. Done-when and the judge
 - `/feature` and `-p` expose the `done_when` tool; the system turn tells the model to call it first. No call by the first `end_turn` → the judge derives the items from the goal inside its own verdict call (no extra round trip).
-- Evidence bundle sent to the judge after each `end_turn`: goal; items; the final assistant text; every `bash` call this run as `cmd → exit code` (last 40); `git diff --stat` vs the run's start commit; PR states (`gh pr list --author @me --json number,state,mergedAt,statusCheckRollup` when `gh` exists); `status.yml` of a plan in the goal; what still runs in the background.
+- Evidence bundle sent to the judge after each `end_turn`: goal; items; the final assistant text; every `bash` call this run as `cmd → exit code` (last 40); every `task` call; what changed vs the run's start commit (`git diff --numstat` and untracked files, 200 lines), without what the user had; what was uncommitted before the request, on its own (50 lines); PR states (`gh pr list --author @me --json number,state,mergedAt,statusCheckRollup` when `gh` exists); `status.yml` of a plan in the goal; what still runs in the background.
+- **The user's uncommitted work.** Before a request can change anything, lol records every path that is modified, staged or untracked, with a hash of its content. It reads only: no index refresh, no file touched.
+  - Limits: 2,000 paths (past that, an untracked directory counts as one path), 64 MiB and 2 s of hashing, 10 to 120 s for git. A path past the hashing limit keeps its place without a hash. Outside git the record is every file there.
+  - A recorded path the run left alone is no change of the run. One that changed further is named in both lists. One without a hash is only listed as the user's, with a note that nobody knows whether it changed.
+  - Still more paths, or git does not answer → no record: the evidence says why, and that who made which change is not known.
+  - The record belongs to the request. It is stored with the unfinished run (`sessions.run_json`), so a run that is continued or resumed, and a run started by background news, keep the one they go on with. What an earlier request of the session left uncommitted is the user's by the next.
+  - `bash` refuses what would lose a recorded file ([09](09-hygiene.md) § Guards).
 - Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` → climb one rung of the escalation ladder ([03](03-agent-loop.md)); progress resets it; stop a thread only after rung 4 also makes no progress, with what was tried in Deferred.
 
 ## 5. Plain-language model selection

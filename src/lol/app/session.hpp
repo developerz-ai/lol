@@ -447,10 +447,12 @@ private:
     struct Baseline {
         std::string commit;
         std::optional<std::vector<guards::Loosening>> loosened; // nullopt: git did not answer
+        guards::UserWork user_work;
     };
 
     static boost::asio::awaitable<Baseline> baseline(agent::Shell& shell,
                                                      std::filesystem::path cwd);
+    [[nodiscard]] std::shared_ptr<const guards::UserWork> user_work() const;
 
     struct RepoProbe {
         std::future<agent::Environment> environment;
@@ -484,10 +486,13 @@ private:
     std::function<void()> stop_compacting_; // set while compact_now() waits
     agent::Agent* agent_ = nullptr;
     std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
-    bool end_saved_ = true;                // the last run's end is in lol.db
-    std::string end_status_;               // what its status is to be, when it is not
-    agent::CompactPolicy autocompact_;     // guarded by agent_mutex_
-    std::function<void()> waker_;          // guarded by agent_mutex_
+    // Of the current request, kept between two: background agents still work then. Guarded by
+    // agent_mutex_.
+    std::shared_ptr<const guards::UserWork> user_work_;
+    bool end_saved_ = true;            // the last run's end is in lol.db
+    std::string end_status_;           // what its status is to be, when it is not
+    agent::CompactPolicy autocompact_; // guarded by agent_mutex_
+    std::function<void()> waker_;      // guarded by agent_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more

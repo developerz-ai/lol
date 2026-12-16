@@ -1,0 +1,159 @@
+#include "lol/guards/user_work.hpp"
+
+#include <fnmatch.h>
+
+#include <algorithm>
+#include <cctype>
+#include <system_error>
+
+namespace lol::guards {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr std::size_t kNamed = 3;
+
+bool has_glob(std::string_view text) {
+    return text.find_first_of("*?[") != std::string_view::npos;
+}
+
+// Is `path` `dir` or in it?
+bool in(const fs::path& path, const fs::path& dir) {
+    return std::ranges::mismatch(dir, path).in1 == dir.end();
+}
+
+// A path split where its first glob is. Links in the directories of `literal` are followed as the
+// kernel would.
+struct Target {
+    fs::path literal;
+    fs::path pattern; // relative to literal; empty without a glob
+};
+
+Target resolve(const fs::path& dir, const fs::path& word, bool globs) {
+    Target out{.literal = word.is_absolute() ? word.root_path() : dir, .pattern = {}};
+    bool last_is_name = false;
+    for (const auto& part : word.relative_path()) {
+        if (part.empty() || part == ".") {
+            continue;
+        }
+        if (!out.pattern.empty() || (globs && has_glob(part.string()))) {
+            out.pattern /= part;
+        } else {
+            out.literal /= part;
+            last_is_name = part != "..";
+        }
+    }
+    std::error_code ec;
+    // The last component is not followed: `rm link` removes the link.
+    const bool own = out.pattern.empty() && last_is_name;
+    if (auto real = fs::weakly_canonical(own ? out.literal.parent_path() : out.literal, ec); !ec) {
+        out.literal = own ? real / out.literal.filename() : real;
+    }
+    return out;
+}
+
+bool is_there(const fs::path& path) {
+    std::error_code ec;
+    return fs::symlink_status(path, ec).type() != fs::file_type::not_found;
+}
+
+bool matches(const Target& target, const fs::path& file, int flags) {
+    if (in(target.literal, file)) {
+        return true; // in a directory that is the user's as a whole
+    }
+    if (!in(file, target.literal)) {
+        return false;
+    }
+    if (target.pattern.empty() || std::ranges::contains(target.pattern, fs::path(".."))) {
+        return true;
+    }
+    for (auto rest = file.lexically_relative(target.literal); !rest.empty();
+         rest = rest.parent_path()) {
+        if (::fnmatch(target.pattern.c_str(), rest.c_str(), flags) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fs::path bare(const UserFile& file) {
+    auto path = std::string_view(file.path);
+    if (path.ends_with('/')) {
+        path.remove_suffix(1);
+    }
+    return path;
+}
+
+std::string lower(std::string_view text) {
+    std::string out(text);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+} // namespace
+
+const UserFile* UserWork::find(std::string_view path) const {
+    const auto at = [this](std::string_view wanted) -> const UserFile* {
+        const auto it = std::ranges::lower_bound(files, wanted, {}, &UserFile::path);
+        return it != files.end() && it->path == wanted ? &*it : nullptr;
+    };
+    if (const auto* file = at(path)) {
+        return file;
+    }
+    for (auto slash = path.find('/'); slash != std::string_view::npos;
+         slash = path.find('/', slash + 1)) {
+        if (const auto* dir = at(path.substr(0, slash + 1))) {
+            return dir;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<std::string> lost_with(const UserWork& work,
+                                   const fs::path& dir,
+                                   const fs::path& word,
+                                   Glob glob,
+                                   bool untracked_only) {
+    std::vector<std::string> out;
+    const int flags = glob == Glob::shell ? FNM_PATHNAME | FNM_PERIOD : 0;
+    // A name may hold a glob's characters and be meant as it is.
+    for (const bool globs : {true, false}) {
+        const auto target = resolve(dir, word, globs);
+        if (!work.incomplete.empty()) {
+            const bool here = in(target.literal, work.root) || in(work.root, target.literal);
+            if (here && (!target.pattern.empty() || is_there(target.literal))) {
+                return {word.empty() ? work.root.string() : word.string()};
+            }
+            continue;
+        }
+        for (const auto& file : work.files) {
+            const auto path = work.root / bare(file);
+            if ((file.untracked || !untracked_only) && matches(target, path, flags) &&
+                is_there(path) && !std::ranges::contains(out, file.path)) {
+                out.push_back(file.path);
+                if (out.size() == kNamed) {
+                    return out;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+bool named_by(const UserFile& file, std::string_view pattern) {
+    const auto wanted = lower(pattern); // -iname too: one match too many refuses, never loses
+    const auto path = bare(file);
+    if (pattern.contains('/')) {
+        // `find .` prints ./a/b, `find src` src/a/b: the pattern is held against any tail of it.
+        const auto slashed = "/" + lower(path.string());
+        const auto tail = wanted.substr(wanted.starts_with('.') ? 1 : 0);
+        return ::fnmatch(("*" + tail + "*").c_str(), slashed.c_str(), 0) == 0;
+    }
+    return std::ranges::any_of(path, [&wanted](const fs::path& part) {
+        return ::fnmatch(wanted.c_str(), lower(part.string()).c_str(), 0) == 0;
+    });
+}
+
+} // namespace lol::guards
