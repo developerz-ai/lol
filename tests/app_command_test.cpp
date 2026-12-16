@@ -7,8 +7,10 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -65,6 +67,43 @@ TEST_CASE("run_command: a child past the deadline is killed and the run is an er
     const auto ran = run_command(argv, {}, 200ms);
     REQUIRE_FALSE(ran.has_value());
     CHECK(ran.error() == "sleep timed out after 200ms");
+}
+
+TEST_CASE("run_command: a stop request kills the child at once", "[app]") {
+    const lol::app::test::TempDir dir;
+    const auto up = dir.path() / "up";
+    std::stop_source source;
+    // Asks for the stop once the child runs, so it always hits a running one.
+    const std::jthread stopper([&](const std::stop_token& over) {
+        while (!std::filesystem::exists(up) && !over.stop_requested()) {
+            std::this_thread::sleep_for(5ms);
+        }
+        source.request_stop();
+    });
+    const auto start = std::chrono::steady_clock::now();
+    SECTION("while it holds its output open") {
+        const std::vector<std::string> argv{"sh", "-c", "touch up; exec sleep 60"};
+        const auto ran = run_command(argv, dir.path(), 30s, {.stop = source.get_token()});
+        REQUIRE_FALSE(ran.has_value());
+        CHECK(ran.error() == "sh stopped");
+    }
+    SECTION("after it closed its output") {
+        const std::vector<std::string> argv{
+            "sh", "-c", "exec >&- 2>&-; sleep 0.3; touch up; exec sleep 60"};
+        const auto ran = run_command(argv, dir.path(), 30s, {.stop = source.get_token()});
+        REQUIRE_FALSE(ran.has_value());
+        CHECK(ran.error() == "sh stopped");
+    }
+    CHECK(std::chrono::steady_clock::now() - start < 15s);
+}
+
+TEST_CASE("run_command: nothing is started after a stop request", "[app]") {
+    const lol::app::test::TempDir dir;
+    std::stop_source source;
+    source.request_stop();
+    const std::vector<std::string> argv{"touch", "started"};
+    CHECK_FALSE(run_command(argv, dir.path(), 30s, {.stop = source.get_token()}).has_value());
+    CHECK_FALSE(std::filesystem::exists(dir.path() / "started"));
 }
 
 TEST_CASE("run_command: captured output is bounded; stderr keeps its tail", "[app]") {

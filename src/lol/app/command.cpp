@@ -1,5 +1,8 @@
 #include "lol/app/command.hpp"
 
+#include "lol/app/guard.hpp"
+#include "lol/app/log.hpp"
+
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
@@ -121,10 +124,12 @@ void keep(CommandResult& result, bool is_out, std::string_view chunk) {
     }
 }
 
-// Reads both pipes to EOF. An error is a deadline ("") or a failed poll (its text).
+// Reads both pipes to EOF. An error is a deadline or a stop request (""), or a failed poll (its
+// text).
 std::expected<void, std::string> drain(int out_fd,
                                        int err_fd,
                                        std::chrono::steady_clock::time_point deadline,
+                                       const std::stop_token& stop,
                                        CommandResult& result) {
     std::array<char, 16384> buf{};
     std::array<pollfd, 2> fds{pollfd{.fd = out_fd, .events = POLLIN, .revents = 0},
@@ -133,10 +138,11 @@ std::expected<void, std::string> drain(int out_fd,
     while (open > 0) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
-        if (left.count() <= 0) {
+        if (left.count() <= 0 || stop.stop_requested()) {
             return std::unexpected(std::string{});
         }
-        if (::poll(fds.data(), fds.size(), static_cast<int>(left.count())) < 0) {
+        const auto wait = stop.stop_possible() ? std::min(left, kStopPoll) : left;
+        if (::poll(fds.data(), fds.size(), static_cast<int>(wait.count())) < 0) {
             if (errno == EINTR) {
                 continue;
             }
@@ -159,9 +165,9 @@ std::expected<void, std::string> drain(int out_fd,
 }
 
 // Waits for `pid` to exit by `deadline` without reaping it: its pid, and so its group id, stays
-// taken. False when it is still running then.
-std::expected<bool, std::string> exits_by(pid_t pid,
-                                          std::chrono::steady_clock::time_point deadline) {
+// taken. False when it is still running then, or at a stop request.
+std::expected<bool, std::string>
+exits_by(pid_t pid, std::chrono::steady_clock::time_point deadline, const std::stop_token& stop) {
     // A child closes its output microseconds before it exits, and the first request waits for
     // several git calls: look again soon, then back off.
     constexpr auto kMaxPause = std::chrono::microseconds{10'000};
@@ -175,7 +181,7 @@ std::expected<bool, std::string> exits_by(pid_t pid,
         } else if (info.si_pid == pid) {
             return true;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (std::chrono::steady_clock::now() >= deadline || stop.stop_requested()) {
             return false;
         }
         std::this_thread::sleep_for(pause);
@@ -187,9 +193,13 @@ std::expected<bool, std::string> exits_by(pid_t pid,
 
 std::expected<CommandResult, std::string> run_command(std::span<const std::string> argv,
                                                       const std::filesystem::path& cwd,
-                                                      std::chrono::milliseconds timeout) {
+                                                      std::chrono::milliseconds timeout,
+                                                      const CommandOwner& owner) {
     if (argv.empty()) {
         return std::unexpected(std::string{"run_command: empty argv"});
+    }
+    if (owner.stop.stop_requested()) {
+        return std::unexpected(std::format("{} stopped", argv[0]));
     }
     std::array<int, 2> out_pipe{-1, -1};
     std::array<int, 2> err_pipe{-1, -1};
@@ -235,22 +245,32 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     if (rc != 0) {
         return std::unexpected(errno_text(std::format("spawn {}", argv[0]), rc));
     }
+    if (owner.guard != nullptr) {
+        if (auto ok = owner.guard->watch(pid); !ok) {
+            log::warn("guard: {}", ok.error());
+        }
+    }
     out_write.reset();
     err_write.reset();
 
     CommandResult result;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    const auto drained = drain(out_read.get(), err_read.get(), deadline, result);
+    const auto drained = drain(out_read.get(), err_read.get(), deadline, owner.stop, result);
     // The exit is bounded by the same deadline: a child that closed its output early (a setup
     // script logging to a file) still cannot outlive it.
     std::expected<bool, std::string> exited = false;
     if (drained) {
-        exited = exits_by(pid, deadline);
+        exited = exits_by(pid, deadline, owner.stop);
     }
     // The child is its own group leader (POSIX_SPAWN_SETPGROUP, pgroup 0) and not reaped yet, so
     // the group is still ours: what it left running in the background ends with it, on success
     // too.
     ::kill(-pid, SIGKILL);
+    if (owner.guard != nullptr) { // before the reap: after it the id may be another group's
+        if (auto ok = owner.guard->unwatch(pid); !ok) {
+            log::warn("guard: {}", ok.error());
+        }
+    }
     int raw = 0;
     while (::waitpid(pid, &raw, 0) < 0) {
         if (errno != EINTR) {
@@ -262,6 +282,9 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     }
     if (!exited) {
         return std::unexpected(exited.error());
+    }
+    if (!*exited && owner.stop.stop_requested()) {
+        return std::unexpected(std::format("{} stopped", argv[0]));
     }
     if (!*exited) {
         return std::unexpected(std::format("{} timed out after {}", argv[0], timeout));

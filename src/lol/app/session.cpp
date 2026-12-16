@@ -76,12 +76,6 @@ std::vector<std::string> secret_env_names(const std::vector<config::Provider>& p
     return names;
 }
 
-// run_command with its default timeout, as the worktree helpers take it.
-std::expected<CommandResult, std::string> run_git(std::span<const std::string> argv,
-                                                  const fs::path& cwd) {
-    return run_command(argv, cwd);
-}
-
 // Every role follows the main model.
 agent::Staff staff_of(const std::string& model) {
     return agent::Staff{
@@ -122,18 +116,18 @@ void sweep_stale_locks(const fs::path& dir) {
 constexpr auto kProbeLimit = std::chrono::seconds{10};
 
 // The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. Blocks: for the pool.
-asio::awaitable<bool> forge_available(fs::path repo_root) {
+asio::awaitable<bool> forge_available(fs::path repo_root, CommandOwner owner) {
     if (repo_root.empty()) {
         co_return false;
     }
     const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
-    const auto url = run_command(remote, repo_root, kProbeLimit);
+    const auto url = run_command(remote, repo_root, kProbeLimit, owner);
     if (!url || url->exit != 0 || !url->out.contains("github.com")) {
         co_return false;
     }
     // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
     const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
-    const auto authed = run_command(gh_auth, repo_root, kProbeLimit);
+    const auto authed = run_command(gh_auth, repo_root, kProbeLimit, owner);
     if (!authed || authed->exit != 0) {
         log::warn("forge tools off: gh auth token: {}", authed ? authed->err : authed.error());
         co_return false;
@@ -268,6 +262,7 @@ Session::Session(Launch launch)
 Session::~Session() {
     // Order: kill what runs (fastest first), stop starting work, then the threads, then members.
     const auto t0 = std::chrono::steady_clock::now();
+    stop_commands_.request_stop(); // a git or gh that hangs must not hold blocking_.join()
     const auto ms = [&t0] {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - t0)
@@ -417,10 +412,16 @@ std::expected<void, Error> Session::open_config() {
         std::fprintf(stderr, "lol: log disabled: %s\n", opened.error().c_str()); // NOLINT
     }
 
+    // run_command as the worktree helpers take it.
+    const auto within = [owner = command_owner()](std::chrono::milliseconds limit) {
+        return [owner, limit](std::span<const std::string> argv, const fs::path& cwd) {
+            return run_command(argv, cwd, limit, owner);
+        };
+    };
     if (auto root = config::repo_root(cwd_); root) {
         repo_root_ = *root;
         // First use in a repo: lol's scratch and worktrees stay invisible to git (09-hygiene).
-        if (auto hidden = exclude_lol_state(repo_root_, run_git); !hidden) {
+        if (auto hidden = exclude_lol_state(repo_root_, within(kProbeLimit)); !hidden) {
             log::warn("info/exclude: {}", hidden.error().message);
         }
     }
@@ -428,7 +429,7 @@ std::expected<void, Error> Session::open_config() {
         if (repo_root_.empty()) {
             return std::unexpected(setup_error("-w needs a git repository", "cd into the repo"));
         }
-        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, run_git);
+        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout));
         if (!wt) {
             return std::unexpected(std::move(wt.error()));
         }
@@ -444,15 +445,20 @@ std::expected<void, Error> Session::open_config() {
     return {};
 }
 
+CommandOwner Session::command_owner() {
+    return {.stop = stop_commands_.get_token(), .guard = guard_ ? &*guard_ : nullptr};
+}
+
 // The git and gh processes the first request waits for, started side by side as soon as the
 // checkout is known: each takes milliseconds, most of the time to the first token.
 void Session::probe_repo() {
-    shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
-    probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kProbeLimit);
+    const auto owner = command_owner();
+    shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kCommandTimeout, owner);
+    probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kProbeLimit, owner);
     repo_probe_.environment = asio::co_spawn(
         io_, agent::probe_environment(*probe_shell_, cwd_, {}, {}), asio::use_future);
-    repo_probe_.forge =
-        asio::co_spawn(blocking_.get_executor(), forge_available(repo_root_), asio::use_future);
+    repo_probe_.forge = asio::co_spawn(
+        blocking_.get_executor(), forge_available(repo_root_, owner), asio::use_future);
     if (launch_.run.headless) { // a REPL's first run may start minutes from now
         repo_probe_.start_commit = asio::co_spawn(
             io_, agent::EvidenceCollector::start_commit(*probe_shell_, cwd_), asio::use_future);
@@ -568,8 +574,20 @@ ModelListing Session::list_models(std::string_view only, std::span<const std::st
         (void)catalog_->find(p.name, model); // a miss the next listing must settle
     }
     auto fresh = list_once(only);
-    // A refetch that fails must not lose the lists the caches still answered with.
-    return fresh.providers.size() < listing.providers.size() ? listing : fresh;
+    // A refetch that fails must not lose the list its provider's cache still answered with.
+    const auto from = [](ModelListing& l, const std::string& name) {
+        return std::ranges::find(l.providers, name, &config::CatalogProvider::name);
+    };
+    std::vector<config::CatalogProvider> merged; // in configured order: the selection order
+    for (const auto& p : providers_) {
+        if (const auto now = from(fresh, p.name); now != fresh.providers.end()) {
+            merged.push_back(std::move(*now));
+        } else if (const auto old = from(listing, p.name); old != listing.providers.end()) {
+            merged.push_back(std::move(*old));
+        }
+    }
+    fresh.providers = std::move(merged);
+    return fresh;
 }
 
 std::expected<void, Error> Session::choose_models() {

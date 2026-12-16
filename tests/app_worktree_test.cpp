@@ -1,6 +1,7 @@
 #include "lol/app/worktree.hpp"
 
 #include "support/app_fakes.hpp"
+#include "support/tools_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -10,6 +11,8 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <span>
+#include <string>
 
 using namespace lol::app;
 using lol::app::test::GitRunner;
@@ -323,6 +326,29 @@ TEST_CASE("app: first use adds tmp/lol/ and .claude/worktrees/ to info/exclude, 
     std::filesystem::create_directories(root / ".claude" / "worktrees" / "w");
     write_file(root / ".claude" / "worktrees" / "w" / "f", "x");
     CHECK(git.git(root, {"status", "--porcelain"}).empty());
+}
+
+TEST_CASE("app: lol state is excluded where GIT_COMMON_DIR or GIT_DIR points git", "[app]") {
+    const TempDir dir;
+    GitRunner git{dir.path()};
+    const auto root = make_repo(git, dir.path(), false);
+    const auto elsewhere = dir.path() / "elsewhere";
+    std::filesystem::copy(root / ".git", elsewhere, std::filesystem::copy_options::recursive);
+    const auto before = slurp(root / ".git" / "info" / "exclude");
+    for (const auto* variable : {"GIT_COMMON_DIR", "GIT_DIR"}) {
+        INFO(variable);
+        write_file(elsewhere / "info" / "exclude", "");
+        const lol::test::ScopedEnv env{{variable, elsewhere.c_str()}};
+        // The fixture's git drops inherited GIT_* variables; this one keeps them, as lol does.
+        const auto hidden = exclude_lol_state(
+            root, [](std::span<const std::string> argv, const std::filesystem::path& cwd) {
+                return run_command(argv, cwd);
+            });
+        REQUIRE(hidden.has_value());
+        CHECK(*hidden);
+        CHECK(slurp(elsewhere / "info" / "exclude") == "tmp/lol/\n.claude/worktrees/\n");
+        CHECK(slurp(root / ".git" / "info" / "exclude") == before);
+    }
 }
 
 TEST_CASE("app: a setup line keeps its quoted arguments", "[app]") {
