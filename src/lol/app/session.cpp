@@ -1088,6 +1088,8 @@ void Session::cancel() {
     const std::scoped_lock lock(agent_mutex_);
     if (agent_ != nullptr) {
         agent_->cancel();
+    } else {
+        cancelled_early_ = true;
     }
 }
 
@@ -1169,6 +1171,10 @@ Outcome Session::run_line(const std::string& line) {
         return Outcome{.exit = Exit::budget,
                        .report = "stopped: --max-cost reached earlier in this session"};
     }
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        cancelled_early_ = false; // an Esc between two lines is not for this one
+    }
     title_session(line);
     if (auto ok = adopt_staff(); !ok) {
         const auto& e = ok.error();
@@ -1229,6 +1235,9 @@ Outcome Session::run_line(const std::string& line) {
         // Spent by a background agent since the check above: its cancel found no run to stop.
         if (over_budget_) {
             return Outcome{.exit = Exit::budget, .report = "stopped: --max-cost reached"};
+        }
+        if (cancelled_early_) {
+            return Outcome{.exit = Exit::stopped, .report = {}}; // as an Esc a moment later ends
         }
         agent_ = &agent;
     }

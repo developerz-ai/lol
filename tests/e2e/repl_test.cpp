@@ -9,7 +9,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
 #include <thread>
 
 using namespace lol::e2e;
@@ -153,4 +158,80 @@ TEST_CASE("e2e: the REPL never shows the provider key, from argv or from a reply
     const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0);
+}
+
+TEST_CASE("e2e: Esc while a line is still being prepared starts no turn", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{"answered anyway\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    // Preparing /held runs this first; it waits for the test.
+    const auto commands = repo->root() / ".claude" / "commands";
+    std::filesystem::create_directories(commands);
+    std::ofstream(commands / "held.md")
+        << "Say hello. !`touch started; while [ ! -e release ]; do sleep 0.05; done`\n";
+    const LolWorld world{(*provider)->base_url()};
+
+    auto lol = world.start(repo->root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
+    REQUIRE(lol->write("/held\r"));
+    const auto within = [](std::chrono::seconds limit, const auto& done) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!done() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(50ms);
+        }
+        return done();
+    };
+    INFO(lol->out());
+    REQUIRE(within(30s, [&] { return std::filesystem::exists(repo->root() / "started"); }));
+    REQUIRE(lol->write("\x1b"));
+    const auto log_has = [&](std::string_view text) {
+        for (const auto& e : std::filesystem::directory_iterator(world.home() / ".lol" / "logs")) {
+            std::ifstream in(e.path());
+            if (std::string{std::istreambuf_iterator<char>(in), {}}.contains(text)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool heard = within(10s, [&] { return log_has("repl: interrupt"); });
+    std::ofstream(repo->root() / "release") << "go";
+    CHECK(heard);
+    CHECK(within(30s, [&] { return log_has("repl: run ended"); }));
+    REQUIRE(quit(*lol).has_value());
+    CHECK_FALSE(lol->out().contains("answered anyway"));
+    for (const auto& r : (*provider)->requests()) {
+        CHECK(r.method == "GET"); // nothing was asked of the model
+    }
+}
+
+TEST_CASE("e2e: main and an agent whose tool calls share an id each keep their line", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({
+        {Call{"same", "task", R"({"role":"worker","prompt":"AGENT-A say where you are"})"}},
+        {Say{"all done\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: "
+             "nothing."}},
+    });
+    model.agent("AGENT-A",
+                {{Call{"same", "bash", R"({"command":"echo from-the-agent"})"}}, {Say{"here"}}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    auto lol = world.start(repo->root(), {"go"}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    const bool done = lol->wait_for_output("judge: met", 60s);
+    INFO(lol->out());
+    INFO(model.misses_text());
+    CHECK(done);
+    CHECK(lol->out().contains("worker:1 bash echo from-the-agent"));
+    CHECK(lol->out().contains(" task"));
+    REQUIRE(quit(*lol).has_value());
 }

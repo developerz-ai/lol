@@ -310,8 +310,9 @@ private:
     // Guards agent_ for cancel() from the UI thread, and main_model_ once the session is open.
     mutable std::mutex agent_mutex_;
     agent::Agent* agent_ = nullptr;
-    bool closing_ = false; // stop_all() ran: no run starts any more
-    std::mutex db_mutex_;  // lol.db is one thread at a time; usage arrives from io threads
+    bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
+    bool closing_ = false;         // stop_all() ran: no run starts any more
+    std::mutex db_mutex_;          // lol.db is one thread at a time; usage arrives from io threads
 
     std::unique_ptr<BackgroundTasks> background_;
     std::atomic<bool> over_budget_{false};

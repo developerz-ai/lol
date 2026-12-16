@@ -210,10 +210,10 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
             std::this_thread::sleep_for(50ms);
         }
         reaper.reap_orphans(lol->pid());
-        left = alive_in(lol->pid(), lol->pid());
+        left = session_members(lol->pid(), lol->pid()); // a zombie is a leftover too
         gone_in_time = left.empty() && std::chrono::steady_clock::now() <= deadline;
     }
-    INFO("alive 3 s after kill -9:\n" << describe(left));
+    INFO("left 3 s after kill -9:\n" << describe(left));
     CHECK(gone_in_time);
     if (!exit) {
         exit = lol->wait(5s); // only its pipes were still open
