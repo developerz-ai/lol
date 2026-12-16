@@ -57,7 +57,7 @@ The first two are fixed on `main` by #49.
 Bold is over budget; two values are two runs.
 
 - The static binary is what users install. It is the CI build of #44 (d091b48), merged as 91a6578. It misses only the first-token budget. In two earlier runs under more load it measured 5.5 and 3.4 ms for `lol -v`, and 96 and 74 ms for the first token.
-- The local build is dynamic glibc. It is what `bench/run.sh` builds and what `bench/baseline.json` holds, so a plain `bench/run.sh` exits red until that build meets the budgets too.
+- The local build is dynamic glibc. It is what `bench/run.sh` builds, so a plain `bench/run.sh` exits red until that build meets the budgets too. `bench/baseline.json` was recorded later, after #52 changed what `first_token_ms` measures: its first-token number is not comparable with this table.
 - The two timings move with the load on the machine, the first token by almost 2x. Compare them only between runs on a quiet one.
 - `bench/memory` on the local build of 6d93112, before #44: 17.8 MiB peak heap (massif) both idle and with 6 subagents, no definite leak.
 

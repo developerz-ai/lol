@@ -9,6 +9,7 @@
 #include <sys/wait.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cerrno>
 #include <format>
@@ -130,14 +131,68 @@ struct Fixture {
         test::write_file(assets / "SHA256SUMS.sig", signer.sign(sums), 0644);
     }
 
-    [[nodiscard]] int run() const {
-        return spawn({"/bin/sh", script.string()},
-                     {"PATH=/usr/bin:/bin",
-                      "HOME=" + home.string(),
-                      "SHELL=/bin/bash",
-                      "LOL_VERSION=v0.2.0",
-                      "LOL_RELEASES_URL=file://" + (tmp.path() / "releases").string()},
-                     log);
+    [[nodiscard]] int run(const std::string& path = "/usr/bin:/bin",
+                          const std::vector<std::string>& extra = {}) const {
+        std::vector<std::string> env{"PATH=" + path,
+                                     "HOME=" + home.string(),
+                                     "SHELL=/bin/bash",
+                                     "LOL_VERSION=v0.2.0",
+                                     "LOL_RELEASES_URL=file://" +
+                                         (tmp.path() / "releases").string()};
+        env.insert(env.end(), extra.begin(), extra.end());
+        return spawn({"/bin/sh", script.string()}, std::move(env), log);
+    }
+
+    // Somebody who can replace the assets but has no release key: a changed binary that says it
+    // ran, with a SHA256SUMS to match. `sums_sig` is whatever signature they can put beside it.
+    void forge(std::string_view sums_sig) const {
+        const auto evil =
+            std::format("#!/bin/sh\ntouch '{}'\necho 'lol 0.2.0'\n", payload_ran().string());
+        publish(evil);
+        test::write_file(assets / "SHA256SUMS.sig", sums_sig, 0644);
+    }
+
+    [[nodiscard]] std::filesystem::path payload_ran() const { return tmp.path() / "payload-ran"; }
+
+    // A PATH with what install.sh uses except openssl; `openssl` is what its version command
+    // prints ("" = there is none), `package_manager` a command that only has to exist.
+    [[nodiscard]] std::string box(std::string_view openssl,
+                                  std::string_view package_manager) const {
+        const auto dir = tmp.path() / "box";
+        std::filesystem::create_directories(dir);
+        for (const std::string_view tool : {"awk",
+                                            "cat",
+                                            "chmod",
+                                            "cp",
+                                            "curl",
+                                            "cut",
+                                            "dirname",
+                                            "grep",
+                                            "gzip",
+                                            "mkdir",
+                                            "mv",
+                                            "rm",
+                                            "sha256sum",
+                                            "sh",
+                                            "timeout",
+                                            "touch",
+                                            "tr",
+                                            "uname",
+                                            "mktemp"}) {
+            const auto usr = std::filesystem::path{"/usr/bin"} / tool;
+            std::filesystem::create_symlink(
+                std::filesystem::exists(usr) ? usr : std::filesystem::path{"/bin"} / tool,
+                dir / tool);
+        }
+        if (!openssl.empty()) {
+            test::write_file(dir / "openssl",
+                             std::format("#!/bin/sh\n[ \"$1\" = version ] && echo '{}'\n", openssl),
+                             0755);
+        }
+        if (!package_manager.empty()) {
+            test::write_file(dir / package_manager, "#!/bin/sh\nexit 1\n", 0755);
+        }
+        return dir.string();
     }
 
     [[nodiscard]] std::string output() const { return test::read_file(log); }
@@ -161,6 +216,27 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
             f.assets / "SHA256SUMS", test::read_file(f.assets / "SHA256SUMS") + "\n", 0644);
         CHECK(f.run() == 1);
         CHECK(f.output().find("not signed by the lol release key") != std::string::npos);
+    }
+    SECTION("binary and sums changed, the old signature kept") {
+        const auto old_signature = test::read_file(f.assets / "SHA256SUMS.sig");
+        f.forge(old_signature);
+        CHECK(f.run() == 1);
+        CHECK(f.output().find("not signed by the lol release key") != std::string::npos);
+    }
+    SECTION("binary and sums changed, signed with another key") {
+        f.forge("");
+        const test::TestSigner other;
+        test::write_file(f.assets / "SHA256SUMS.sig",
+                         other.sign(test::read_file(f.assets / "SHA256SUMS")),
+                         0644);
+        // The way out for boxes without OpenSSL 3 does not weaken one that has it.
+        CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        CHECK(f.output().find("not signed by the lol release key") != std::string::npos);
+    }
+    SECTION("no signature") {
+        std::filesystem::remove(f.assets / "SHA256SUMS.sig");
+        CHECK(f.run() == 1);
+        CHECK(f.output().find("download failed") != std::string::npos);
     }
     SECTION("binary swapped, sums intact") {
         const auto evil = test::fake_binary("6.6.6");
@@ -191,6 +267,66 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
     }
     INFO(f.output());
     CHECK(!std::filesystem::exists(f.bin / "lol"));
+    CHECK(!std::filesystem::exists(f.payload_ran()));
+    CHECK(!std::filesystem::exists(f.home / ".bashrc"));
+}
+
+TEST_CASE("install.sh without OpenSSL 3 installs nothing and says how to get it",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+
+    struct Box {
+        std::string_view openssl;
+        std::string_view package_manager;
+        std::string_view fix;
+    };
+
+    const auto box = GENERATE(Box{"", "apk", "as root: apk add openssl"},
+                              Box{"OpenSSL 1.1.1f  31 Mar 2020",
+                                  "apt-get",
+                                  "as root: apt-get update && apt-get install -y openssl"},
+                              Box{"LibreSSL 4.1.0", "dnf", "as root: dnf install -y openssl"},
+                              Box{"", "", "install OpenSSL 3 or newer with your package manager"});
+    const Fixture f;
+    f.forge("forged");
+    CHECK(f.run(f.box(box.openssl, box.package_manager)) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains(box.fix));
+    CHECK(f.output().contains(box.openssl.empty() ? "no openssl command" : box.openssl));
+    CHECK(f.output().contains("nothing was installed"));
+    CHECK_FALSE(f.output().contains("downloading"));
+    CHECK(!std::filesystem::exists(f.bin / "lol"));
+    CHECK(!std::filesystem::exists(f.payload_ran()));
+    CHECK(!std::filesystem::exists(f.home / ".bashrc"));
+}
+
+TEST_CASE("install.sh LOL_SKIP_SIGNATURE=1 installs on the SHA-256 alone, and says so",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto path = f.box("", "apk");
+    SECTION("any value but 1 is not a yes") {
+        CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=0"}) == 1);
+        CHECK(!std::filesystem::exists(f.bin / "lol"));
+    }
+    SECTION("a binary that does not match SHA256SUMS is still refused") {
+        const auto evil = test::fake_binary("6.6.6");
+        test::write_file(
+            f.assets / binary_asset_name(kTarget), test::gzip(evil, crc32(evil)), 0644);
+        CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        CHECK(f.output().contains("checksum mismatch"));
+        CHECK(!std::filesystem::exists(f.bin / "lol"));
+    }
+    SECTION("an intact release installs, with the warning") {
+        CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
+        CHECK(f.output().contains("the release signature was NOT verified"));
+        CHECK_FALSE(f.output().contains("signature ok"));
+        CHECK(std::filesystem::exists(f.bin / "lol"));
+    }
 }
 
 TEST_CASE("install.sh installs a signed release and puts it on PATH once", "[update][slow]") {

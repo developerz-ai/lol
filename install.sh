@@ -2,13 +2,15 @@
 # Installs lol, the coding agent CLI: curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 #
 # Downloads the static binary for this machine from GitHub Releases, verifies the Ed25519
-# signature on SHA256SUMS (with OpenSSL 3; else SHA-256 only, and says so) and the binary's
-# SHA-256, then installs it to ~/.local/bin/lol and runs `lol init` when on a terminal.
+# signature on SHA256SUMS (this needs OpenSSL 3; without it nothing is installed) and the
+# binary's SHA-256, then installs it to ~/.local/bin/lol and runs `lol init` when on a terminal.
 #
 # Environment:
 #   LOL_VERSION       tag to install, e.g. v0.1.0 (default: the latest release)
 #   LOL_INSTALL_DIR   where lol goes (default: ~/.local/bin)
 #   LOL_RELEASES_URL  releases base URL (default: https://github.com/developerz-ai/lol/releases)
+#   LOL_SKIP_SIGNATURE=1  install without OpenSSL 3, on the SHA-256 alone: that proves the download
+#                     arrived intact, not who made it. Ignored where OpenSSL 3 is installed.
 set -eu
 
 releases=${LOL_RELEASES_URL:-https://github.com/developerz-ai/lol/releases}
@@ -61,6 +63,30 @@ fi
 command -v gzip >/dev/null 2>&1 || die "needs gzip"
 command -v timeout >/dev/null 2>&1 || die "needs timeout (coreutils or busybox)"
 
+# Ed25519 over a file needs OpenSSL 3: 1.1.1 has no command that checks it, nor has LibreSSL.
+openssl_version=$(openssl version 2>/dev/null) || openssl_version="no openssl command"
+case $openssl_version in
+"OpenSSL "[3-9]*) verify=yes ;;
+*)
+    verify=no
+    if [ "${LOL_SKIP_SIGNATURE:-}" != 1 ]; then
+        if command -v apk >/dev/null 2>&1; then
+            get="apk add openssl"
+        elif command -v apt-get >/dev/null 2>&1; then
+            get="apt-get update && apt-get install -y openssl"
+        elif command -v dnf >/dev/null 2>&1; then
+            get="dnf install -y openssl"
+        else
+            get="install OpenSSL 3 or newer with your package manager"
+        fi
+        say "needs OpenSSL 3 to verify who signed the release (found: $openssl_version)"
+        say "as root: $get"
+        say "then run this again. Only where OpenSSL 3 cannot be had: LOL_SKIP_SIGNATURE=1 installs unverified"
+        die "nothing was installed"
+    fi
+    ;;
+esac
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/lol-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
@@ -71,14 +97,14 @@ fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: $base/SHA256
 fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || die "download failed: $base/SHA256SUMS.sig"
 
 # Signature first: a checksum from the same release only proves the bytes arrived intact.
-if command -v openssl >/dev/null 2>&1 && openssl version 2>/dev/null | grep -q '^OpenSSL [3-9]'; then
+if [ "$verify" = yes ]; then
     printf '%s\n' "$pubkey" >"$tmp/pubkey.pem"
     openssl pkeyutl -verify -pubin -inkey "$tmp/pubkey.pem" -rawin \
         -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||
         die "SHA256SUMS is not signed by the lol release key; nothing was installed"
     say "signature ok"
 else
-    say "OpenSSL 3 not found: checking SHA-256 only (the release signature was not verified)"
+    say "WARNING: the release signature was NOT verified (LOL_SKIP_SIGNATURE=1): checking SHA-256 only"
 fi
 
 want=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")

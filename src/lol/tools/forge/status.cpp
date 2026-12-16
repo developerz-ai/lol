@@ -358,7 +358,7 @@ std::string opt_str(const Args& args, std::string_view key) {
 }
 
 ToolResult no_gh() {
-    return fail("gh is not available here (not installed, or `gh auth status` failed); run "
+    return fail("gh is not available here (not installed, or not logged in); run "
                 "`gh auth login`, or use bash with git");
 }
 

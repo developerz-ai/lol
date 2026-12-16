@@ -13,12 +13,14 @@
 //   stream_rss_mb   peak RSS of `lol -p` while 6 subagents stream from the fake provider
 //                   (both on a warm start, see warm_up; the median of up to 5 runs)
 //   first_token_ms  median spawn → first `{"t":"text"` line of `lol -p --json` against a
-//                   zero-latency fake provider: everything in it is lol's own overhead
+//                   zero-latency fake provider, with no program on PATH: lol's own overhead
+//   first_token_repo_ms  the same with git on PATH, as a user has it: also the wait for the git
+//                   calls whose answers are in the first request
 //
 // The fake provider is an OpenAI-compatible server on 127.0.0.1:0 (chat completions, SSE or
 // JSON). lol finds it through OPENAI_BASE_URL, with HOME and XDG dirs in a temp dir: no real key
-// and no real config are ever used. One thing comes from the network: lol's own models.dev catalog,
-// fetched once per sandbox by an unmeasured run. Offline, the numbers leave its cost out.
+// and no real config are ever used. Only the unmeasured warm-up uses the network, for lol's
+// models.dev catalog; measured runs reach nothing but the fake provider.
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -1008,8 +1010,13 @@ public:
         }
         Sandbox sb(std::move(*dir));
         std::error_code ec;
-        for (const auto* sub :
-             {"home", "repo/tmp", "xdg/config", "xdg/cache", "xdg/data", "xdg/state"}) {
+        for (const auto* sub : {"home",
+                                "repo/tmp",
+                                "xdg/config",
+                                "xdg/cache",
+                                "xdg/data",
+                                "xdg/state",
+                                "no-programs"}) {
             std::filesystem::create_directories(sb.root() / sub, ec);
             if (ec) {
                 return std::unexpected(std::format("mkdir {}: {}", sub, ec.message()));
@@ -1041,7 +1048,26 @@ public:
 
     [[nodiscard]] std::filesystem::path repo() const { return root() / "repo"; }
 
+    // For what is measured: anything but the fake provider (models.dev) goes to a dead proxy and
+    // fails at once, so no sample waits on the internet.
     [[nodiscard]] std::vector<std::string> env(uint16_t port) const {
+        auto env = online_env(port);
+        for (const auto* offline : {"HTTPS_PROXY=http://127.0.0.1:9",
+                                    "HTTP_PROXY=http://127.0.0.1:9",
+                                    "NO_PROXY=127.0.0.1,localhost"}) {
+            env.emplace_back(offline);
+        }
+        return env;
+    }
+
+    // The same without a program on PATH, so lol has none to wait for.
+    [[nodiscard]] std::vector<std::string> env_without_programs(uint16_t port) const {
+        auto env = this->env(port);
+        env.front() = std::format("PATH={}", (root() / "no-programs").string());
+        return env;
+    }
+
+    [[nodiscard]] std::vector<std::string> online_env(uint16_t port) const {
         const char* path = std::getenv("PATH");
         std::vector<std::string> env{
             std::format("PATH={}", path != nullptr ? path : "/usr/bin:/bin"),
@@ -1058,6 +1084,7 @@ public:
             "GIT_COMMITTER_EMAIL=bench@example.com",
             "OPENAI_API_KEY=bench-key",
             std::format("OPENAI_BASE_URL=http://127.0.0.1:{}/v1", port),
+            "LOL_NO_UPDATE_CHECK=1",
         };
         return env;
     }
@@ -1080,12 +1107,14 @@ std::chrono::milliseconds scaled(const Options& o, std::chrono::milliseconds bas
         static_cast<std::chrono::milliseconds::rep>(static_cast<double>(base.count()) * o.slow));
 }
 
-// `lol models` fills the probe and model-catalog caches in the sandbox's HOME, without a turn.
-// Every start but a user's very first one is like this; a cold one would measure the models.dev
-// download.
+// `lol models` fills the probe and model-list caches in the sandbox's HOME, without a turn. Every
+// start but a user's very first one is like this; a cold one would measure the models.dev download.
+// Without a network models.dev stays uncached, and each start's failed try is in the numbers.
 Result<void> warm_up(const Options& o, const Sandbox& sb, uint16_t port) {
-    auto child = Child::spawn(
-        {.argv = {o.lol, "models"}, .env = sb.env(port), .cwd = sb.repo(), .out = Output::pipe});
+    auto child = Child::spawn({.argv = {o.lol, "models"},
+                               .env = sb.online_env(port),
+                               .cwd = sb.repo(),
+                               .out = Output::pipe});
     if (!child) {
         return std::unexpected(child.error());
     }
@@ -1324,11 +1353,12 @@ private:
 };
 
 // Spawn → first text event on stdout. Reads in this thread so the timestamp is the read itself.
-Result<double> first_token_once(const Options& o, const Sandbox& sb, uint16_t port) {
+Result<double>
+first_token_once(const Options& o, const Sandbox& sb, const std::vector<std::string>& env) {
     const auto t0 = Clock::now();
     auto child = Child::spawn(
         {.argv = command(o, {"-p", "--json", "-m", std::string(kModel), "reply with the word ok"}),
-         .env = sb.env(port),
+         .env = env,
          .cwd = sb.repo(),
          .out = Output::pipe});
     if (!child) {
@@ -1363,7 +1393,8 @@ Result<double> first_token_once(const Options& o, const Sandbox& sb, uint16_t po
                                        last_lines(scanner.tail(), 20)));
 }
 
-Result<double> measure_first_token(const Options& o) {
+// `programs`: whether lol finds git on PATH.
+Result<double> first_token(const Options& o, bool programs) {
     auto provider = FakeProvider::start(Scenario::text, {});
     if (!provider) {
         return std::unexpected(provider.error());
@@ -1375,11 +1406,13 @@ Result<double> measure_first_token(const Options& o) {
     if (auto warm = warm_up(o, *sb, (*provider)->port()); !warm) {
         return std::unexpected(warm.error());
     }
+    const auto env =
+        programs ? sb->env((*provider)->port()) : sb->env_without_programs((*provider)->port());
     const int warmup = 2; // page cache, as in measure_startup
     const int runs = std::max(3, o.runs / 3);
     std::vector<double> samples;
     for (int i = 0; i < runs + warmup; ++i) {
-        auto ms = first_token_once(o, *sb, (*provider)->port());
+        auto ms = first_token_once(o, *sb, env);
         if (!ms) {
             return std::unexpected(ms.error());
         }
@@ -1405,6 +1438,14 @@ Result<double> median_of(const Options& o) {
     return median(samples);
 }
 
+Result<double> measure_first_token(const Options& o) {
+    return first_token(o, false);
+}
+
+Result<double> measure_first_token_repo(const Options& o) {
+    return first_token(o, true);
+}
+
 struct Metric {
     std::string_view name;
     Result<double> (*measure)(const Options&);
@@ -1416,6 +1457,7 @@ constexpr Metric kMetrics[] = {
     {"idle_rss_mb", median_of<measure_idle_rss>},
     {"stream_rss_mb", median_of<measure_stream_rss>},
     {"first_token_ms", measure_first_token},
+    {"first_token_repo_ms", measure_first_token_repo},
 };
 
 // ---------- JSON in (a flat reader: objects and numbers only, keys joined with '.') ----------
