@@ -15,6 +15,7 @@ on:
       - .github/workflows/release.yml
       - ci/build-musl.sh
       - ci/check-version.sh
+      - ci/triplets/**
       - bench/budgets.json
       - src/**
       - prompts/**
@@ -54,7 +55,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .vcpkg-cache
-          key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/build-musl.sh', '.github/workflows/release.yml') }}
+          key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/build-musl.sh', 'ci/triplets/**', '.github/workflows/release.yml') }}
           restore-keys: vcpkg-musl-${{ matrix.target }}-
       - name: Build (Alpine, musl, fully static)
         run: |
@@ -158,12 +159,16 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
         run: |
           docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e GITHUB_TOKEN "${{ matrix.image }}" sh -euc '
-            # Minimal images: give each the downloader install.sh needs (alpine: busybox wget).
+            # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3
+            # install.sh needs. Never LOL_SKIP_SIGNATURE: the signature is what this job proves.
             case "$(. /etc/os-release && echo "$ID")" in
-              debian) apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null ;;
-              ubuntu) apt-get update -qq && apt-get install -y -qq curl ca-certificates openssl >/dev/null ;;
+              alpine) apk add -q openssl ;;
+              fedora) dnf install -y -q openssl >/dev/null ;;
+              debian | ubuntu) apt-get update -qq && apt-get install -y -qq curl ca-certificates openssl >/dev/null ;;
             esac
-            LOL_VERSION="$TAG" sh /src/install.sh
+            LOL_VERSION="$TAG" sh /src/install.sh >/tmp/install.out 2>&1 || { cat /tmp/install.out; exit 1; }
+            cat /tmp/install.out
+            grep -q "signature ok" /tmp/install.out
             lol=$HOME/.local/bin/lol
             "$lol" -v
             test "$("$lol" -v)" = "lol ${TAG#v}"

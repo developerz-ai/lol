@@ -9,6 +9,7 @@
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -338,7 +339,8 @@ std::filesystem::path fake_gh(const std::filesystem::path& home) {
     const auto bin = home / "fake-bin";
     std::filesystem::create_directories(bin);
     const auto gh = bin / "gh";
-    std::ofstream(gh) << "#!/bin/sh\necho 'Logged in to github.com as e2e'\nexit 0\n";
+    // `auth status` would ask GitHub on every start: only the local `auth token` answers.
+    std::ofstream(gh) << "#!/bin/sh\n[ \"$1 $2\" = 'auth token' ] && echo not-a-token\n";
     std::filesystem::permissions(gh, std::filesystem::perms::owner_all);
     return bin;
 }
@@ -472,4 +474,37 @@ TEST_CASE("e2e: --max-cost counts cached tokens whose price the provider does no
     INFO(show(*ran));
     CHECK(ran->exit.code == 3);
     CHECK_FALSE(ran->out.contains("Ran past the cap"));
+}
+
+TEST_CASE("e2e: a git that hangs costs the first request its answer, not the start",
+          "[e2e][slow]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Nothing to do.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    // Only the start's own question hangs; every other git call is the real one.
+    const auto bin = r.world.home() / "slow-bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "git")
+        << "#!/bin/sh\ncase \"$*\" in *--porcelain=v2*) exec sleep 300;; esac\n"
+           "PATH=${PATH#*:} exec git \"$@\"\n";
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    r.world.set(path_with(bin));
+
+    auto start = std::chrono::steady_clock::now();
+    const auto ran = r.world.run(r.repo.root(), {"-p", "look around"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{25});
+    CHECK(any_request_contains(*r.provider, "unknown (git status:"));
+
+    // Nor does it hold an exit that never gets as far as a request.
+    start = std::chrono::steady_clock::now();
+    const auto refused = r.world.run(r.repo.root(), {"-m", "no-such-model", "-p", "hi"});
+    REQUIRE(refused.has_value());
+    INFO(show(*refused));
+    CHECK(refused->exit.code == 2);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{25});
 }

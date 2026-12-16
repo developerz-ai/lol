@@ -23,6 +23,7 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | tests | **Catch2 v3** (M0: plain asserts) | per-test ctest entries, benchmarks |
 | format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`), **LLVM 19** locally and in CI (pinned in `scripts/lib/llvm.ts`, asserted against `ci.yml`) | in `bin/check`; another major is refused, never used: 22 flags code 19 passes |
 | dev scripts | **Bun + TypeScript** in `scripts/` (devDependencies: typescript, @biomejs/biome, @types/bun, pinned in `bun.lock`) | typed, unit-tested orchestration for `bin/`; nothing of it ships ([decision 008](../decisions/008-dev-scripts-in-bun.md)) |
+| release link | `--gc-sections`, with every dependency compiled one section per function (`ci/triplets/`) | drops the parts of OpenSSL and SQLite lol never calls: 0.78 MiB on x86_64; same code otherwise |
 
 ## Modules
 ```
@@ -57,7 +58,14 @@ Boost.Asio C++20 coroutines on a small pool (cores, max 4). One strand per agent
 | **No third-party source in git** | vcpkg downloads everything, pinned by baseline or SHA512; only port recipes (`vcpkg-ports/`) are tracked |
 | **No exceptions on hot paths** | `std::expected<T, Error>` for every fallible operation; exceptions only at the boundary (config parse, startup) |
 | **Static, stripped, LTO** | release: `-O2 -flto`, `--gc-sections`, stripped; target binary < 15 MB |
-| **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms. `bench/` runs them; CI fails on regression > 20 % |
+| **Budgets, measured in CI** | idle REPL RSS < 25 MB; RSS with 6 subagents streaming < 80 MB; `lol -v` < 5 ms; first token overhead (lol's own) < 10 ms, **not met yet**. `bench/` runs them; CI fails on regression > 20 % |
+
+**First token**, two numbers, both from launch to the first text event of `lol -p --json`, against a provider that answers at once, with the model lists cached as on every start but the first:
+- `first_token_ms`, lol's own overhead: no program on `PATH`, so there is none to wait for. Budget 10 ms. Missed: medians of 33 ms and up, the fastest run 27 ms, on a busy 8-core box.
+  - Without git it is easier than what a user gets in a repo, and than what this metric measured before #52: do not compare it with older numbers.
+- `first_token_repo_ms`, what a user waits: the same with git on `PATH`. Reported without a budget, so a regression in it fails nothing, until a quiet box gives a number to set one from. On the busy box its median was usually 10 to 30 ms higher, although the git calls run beside lol's own start.
+
+A syscall trace of lol's own part shows no single large wait: the process and its threads, opening `lol.db` and writing the session row (two fsyncs), TLS setup, then the request.
 
 ## Allocator
 musl's malloc, no replacement. mimalloc 3.6 was the plan because musl's is known to be slow under string/JSON churn; measured on the static x86_64 binary (`bench/`, busy 8-core box), it bought no speed and broke the memory budgets:

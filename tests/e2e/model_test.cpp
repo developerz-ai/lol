@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -229,6 +231,44 @@ TEST_CASE("e2e: a provider that does not list its models gives no default to a t
     CHECK(refused);
     CHECK_FALSE(lol->out().contains("saved as the default"));
     REQUIRE(quit(*lol).has_value());
+}
+
+TEST_CASE("e2e: -m <name> finds a model that shipped after the lists were cached", "[e2e]") {
+    const auto model = two_models();
+    auto shipped = std::make_shared<std::atomic<bool>>(false);
+    auto lists = std::make_shared<std::atomic<int>>(0);
+    auto provider =
+        FakeProvider::start([answer = model.responder(), shipped, lists](const HttpRequest& r) {
+            if (r.target.contains("/models") && ++*lists > 0 && !*shipped) {
+                return HttpResponse{
+                    .status = 200,
+                    .content_type = "application/json",
+                    .body = R"({"data":[{"type":"model","id":"claude-e2e-one"}],"has_more":false})",
+                    .event_gap = {}};
+            }
+            return answer(r);
+        });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto before = world.run(repo->root(), {"models"});
+    REQUIRE(before.has_value());
+    REQUIRE(before->out.contains("claude-e2e-one"));
+    REQUIRE_FALSE(before->out.contains("claude-e2e-two")); // cached for 24 h
+
+    *shipped = true;
+    const auto result = world.run(repo->root(), {"-m", "e2e two", "-p", "NEW-MODEL go"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    CHECK(ran_on(**provider, 0, "NEW-MODEL", "claude-e2e-two"));
+
+    const int asked = *lists;
+    const auto typo = world.run(repo->root(), {"-m", "no-such-model", "-p", "go"});
+    REQUIRE(typo.has_value());
+    CHECK(typo->exit.code == 2);
+    CHECK(*lists == asked + 1); // one more look, not a loop
 }
 
 TEST_CASE("e2e: a resumed session goes on with its own model", "[e2e]") {

@@ -47,6 +47,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -128,8 +129,10 @@ public:
     [[nodiscard]] std::string model() const;
 
     // `/model`, between runs only, on the thread that calls run_line or while it is idle.
-    // `only`: that provider alone, so a slow one nobody named is not waited for.
-    [[nodiscard]] ModelListing list_models(std::string_view only = {});
+    // `only`: that provider alone, so a slow one nobody named is not waited for. `wanted`: names
+    // the caller will match; one the cached lists lack has the providers asked once more.
+    [[nodiscard]] ModelListing list_models(std::string_view only = {},
+                                           std::span<const std::string> wanted = {});
     // The provider a full ref names; empty when `text` is no full ref.
     [[nodiscard]] std::string provider_of(std::string_view text) const;
     // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
@@ -180,6 +183,7 @@ private:
 
     [[nodiscard]] std::expected<void, Error> open_store();
     [[nodiscard]] std::expected<void, Error> open_config();
+    void probe_repo();
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();
     [[nodiscard]] std::expected<void, Error> open_tools();
@@ -210,8 +214,10 @@ private:
     using ToolRun = decltype(agent::LocalTool::run);
     static boost::asio::awaitable<agent::CallOutcome>
     run_with_catalog(Session& s, ToolRun run, provider::ToolCall call, agent::CallContext ctx);
-    static boost::asio::awaitable<ModelListing> list_on_pool(Session& s);
-    [[nodiscard]] bool names_fuzzy_model(const boost::json::object& args) const;
+    static boost::asio::awaitable<ModelListing> list_on_pool(Session& s,
+                                                             std::vector<std::string> wanted);
+    [[nodiscard]] ModelListing list_once(std::string_view only);
+    [[nodiscard]] std::vector<std::string> fuzzy_models(const boost::json::object& args) const;
     [[nodiscard]] std::string profile_in_use() const;
     void start_background();
     // The first line typed names the session in the `-r` picker.
@@ -240,7 +246,7 @@ private:
     // Threads first in, last out of use: stopped in the destructor before members go.
     boost::asio::io_context io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
-    boost::asio::thread_pool blocking_{2};
+    boost::asio::thread_pool blocking_{3}; // the processes of repo_probe_, side by side
     std::vector<std::jthread> threads_;
 
     store::Paths paths_{};
@@ -288,6 +294,16 @@ private:
     ToolTier main_tools_;
     ToolTier read_only_tools_;
     std::unique_ptr<ProcessShell> shell_;
+    std::unique_ptr<ProcessShell> probe_shell_; // repo_probe_'s: gives up on a hung git soon
+
+    // Started by probe_repo(); each is taken once, a later need probes again.
+    struct RepoProbe {
+        std::future<agent::Environment> environment;
+        std::future<bool> forge;
+        std::future<std::string> start_commit; // headless only
+    };
+
+    RepoProbe repo_probe_;
 
     prompt::Library library_;
     std::unique_ptr<agent::ProjectContext> project_;
