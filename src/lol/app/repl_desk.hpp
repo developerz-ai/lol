@@ -154,7 +154,6 @@ private:
     void resume(const std::string& args);
     void clear();
     void switch_to(std::optional<std::int64_t> id, std::string model);
-    void undo();
     void usage();
     void status();
     void mcp(const std::string& args);

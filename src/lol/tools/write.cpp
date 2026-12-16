@@ -9,7 +9,6 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
-#include "lol/tools/undo.hpp"
 
 #include <format>
 #include <optional>
@@ -99,12 +98,8 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
     if (ec) {
         co_return fail(std::format("{}: {}", target->parent_path().string(), ec.message()));
     }
-    UndoNote undo(ctx, path, exists ? std::optional<std::string_view>{old} : std::nullopt);
     if (auto w = write_atomic(path, content); !w) {
         co_return fail(w.error());
-    }
-    if (const auto line = undo.written(content); !line.empty()) {
-        note += "\n" + line;
     }
     ctx.agent.files.record(path, content, FileOp::write);
     co_return ok(

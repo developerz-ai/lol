@@ -24,11 +24,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Undo's records (contracts § 12): of a file that existed, with a copy beside it, and of a new one.
-constexpr std::string_view kChanged =
-    R"({"agent":"main","step":"1.1","path":"/r/a","mode":420,"after":"00000000000000aa"})";
-constexpr std::string_view kCreated = R"({"agent":"main","step":"1.1","path":"/r/new"})";
-
 struct Fixture {
     TempDir dir;
     FakeClock clock;
@@ -93,103 +88,18 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
     CHECK(f.maintenance.sessions().value() == "pruned 0 sessions, dropped 0 of deleted dirs");
 }
 
-TEST_CASE("maintenance: snapshots of deleted sessions go, live ones stay", "[store]") {
+TEST_CASE("maintenance: ~/.lol/snap of an earlier lol is never touched", "[store]") {
     Fixture f;
-    const auto live = f.session_in(make_repo(f.dir.path() / "repo"));
-    const auto root = f.paths.snapshots();
-    const auto kept = root / std::to_string(live);
-    const auto gone = root / std::to_string(live + 100);
-    const auto backup = root / (std::to_string(live + 100) + ".bak"); // no session's name
-    for (const auto& dir : {kept, gone, backup}) {
-        write_file(dir / "1", "old bytes");
-        write_file(dir / "1.json", kChanged);
-        write_file(dir / "2.json", kCreated);
+    const auto old = f.paths.lol_dir() / "snap" / "900";
+    write_file(old / "1", "old bytes");
+    write_file(old / "1.json", R"({"agent":"main","step":"1.1","path":"/r/a","mode":420})");
+    set_mtime(old / "1", f.clock.at() - std::chrono::days(400));
+    for (const JobResult& job : f.maintenance.run()) {
+        INFO(job.job);
+        CHECK_FALSE(job.error);
     }
-    for (int pass = 0; pass < 2; ++pass) {
-        REQUIRE(f.maintenance.snapshots());
-        CHECK(fs::exists(kept / "1"));
-        CHECK(fs::exists(backup / "1"));
-        CHECK_FALSE(fs::exists(gone));
-    }
-}
-
-TEST_CASE("maintenance: whatever undo did not write in a deleted session's directory stays",
-          "[store]") {
-    Fixture f;
-    const auto dir = f.paths.snapshots() / "900";
-    const auto elsewhere = f.dir.path() / "elsewhere";
-    write_file(elsewhere / "precious", "theirs");
-    write_file(dir / "1", "old bytes");
-    write_file(dir / "1.json", kChanged);
-    write_file(dir / "2", "theirs"); // its record is of a file that was new: undo made no copy
-    write_file(dir / "2.json", kCreated);
-    write_file(dir / "3.json", kChanged); // the user put a link where its copy was
-    fs::create_symlink(elsewhere / "precious", dir / "3");
-    write_file(dir / "7", "theirs"); // named like a copy, in no record
-    write_file(dir / "notes.txt", "theirs");
-    write_file(dir / "8" / "deep", "theirs");
-    fs::create_directory_symlink(elsewhere, dir / "link");
-
-    for (int pass = 0; pass < 2; ++pass) {
-        REQUIRE(f.maintenance.snapshots());
-        for (const auto* left : {"2", "3", "7", "notes.txt", "8/deep", "link/precious"}) {
-            INFO(left);
-            CHECK(fs::exists(dir / left));
-        }
-        CHECK_FALSE(fs::exists(dir / "1"));
-        CHECK_FALSE(fs::exists(dir / "1.json"));
-    }
-}
-
-TEST_CASE("maintenance: a directory with a record nobody can read is left alone", "[store]") {
-    Fixture f;
-    const auto dir = f.paths.snapshots() / "900";
-    write_file(dir / "1", "old bytes");
-    write_file(dir / "1.json", kChanged);
-    bool theirs = false; // the user also has a file where that record's copy would be
-    SECTION("damaged") {
-        write_file(dir / "2.json", "{\"agent\":\"main\",");
-    }
-    SECTION("the user's own") {
-        write_file(dir / "2.json", "{\"mine\":1}");
-    }
-    SECTION("undo's keys with other values") {
-        write_file(dir / "2.json",
-                   GENERATE(R"({"agent":"main","step":"1.1","path":"/r/a","mode":null})",
-                            R"({"agent":null,"step":null,"path":null,"mode":null})",
-                            R"({"agent":"main","step":"1.1","path":"notes","mode":420})",
-                            R"({"agent":"main","step":"1.1","path":"/r/a","mode":420,"mine":1})"));
-        write_file(dir / "2", "theirs");
-        theirs = true;
-    }
-    SECTION("too large to be one") {
-        write_file(dir / "2.json",
-                   std::format(R"({{"agent":"main","step":"1.1","path":"/{}","mode":420}})",
-                               std::string(70'000, 'a')));
-        write_file(dir / "2", "theirs");
-        theirs = true;
-    }
-    SECTION("a link") {
-        fs::create_symlink(dir / "1.json", dir / "2.json");
-    }
-    REQUIRE(f.maintenance.snapshots());
-    for (const auto* left : {"1", "1.json", "2.json"}) {
-        CHECK(fs::exists(dir / left));
-    }
-    CHECK(fs::exists(dir / "2") == theirs);
-}
-
-TEST_CASE("maintenance: a link with a deleted session's name is not followed", "[store]") {
-    Fixture f;
-    const auto elsewhere = f.dir.path() / "elsewhere";
-    write_file(elsewhere / "1", "old bytes");
-    write_file(elsewhere / "1.json", kChanged);
-    fs::create_directories(f.paths.snapshots());
-    fs::create_directory_symlink(elsewhere, f.paths.snapshots() / "900");
-    REQUIRE(f.maintenance.snapshots());
-    CHECK(fs::exists(elsewhere / "1"));
-    CHECK(fs::exists(elsewhere / "1.json"));
-    CHECK(fs::is_symlink(f.paths.snapshots() / "900"));
+    CHECK(fs::exists(old / "1"));
+    CHECK(fs::exists(old / "1.json"));
 }
 
 TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and the cache",

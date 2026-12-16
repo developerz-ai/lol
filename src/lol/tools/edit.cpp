@@ -7,7 +7,6 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
-#include "lol/tools/undo.hpp"
 
 #include <algorithm>
 #include <format>
@@ -256,12 +255,8 @@ boost::asio::awaitable<ToolResult> run_edit(const Args& args, Ctx& ctx) {
         added += edit::count_lines(*p.replacement);
     }
     out.append(*raw, raw_pos);
-    UndoNote undo(ctx, path, *raw);
     if (auto w = write_atomic(path, out); !w) {
         co_return fail(w.error());
-    }
-    if (auto note = undo.written(out); !note.empty()) {
-        notes.push_back(std::move(note));
     }
     ctx.agent.files.record(path, out, FileOp::write);
     std::string text = std::format("ok: {} edits, +{} −{}", planned->size(), added, removed);

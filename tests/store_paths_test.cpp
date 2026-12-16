@@ -14,7 +14,6 @@ TEST_CASE("paths: layout under home, scratch in tmp/lol only when the repo has t
     CHECK(paths.db() == "/h/.lol/lol.db");
     CHECK(paths.locks() == "/h/.lol/locks");
     CHECK(paths.logs() == "/h/.lol/logs");
-    CHECK(paths.snapshots() == "/h/.lol/snap");
     CHECK(paths.cache == "/h/.cache/lol");
 
     const auto repo = dir.path() / "repo";

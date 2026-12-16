@@ -847,7 +847,6 @@ std::expected<void, Error> Session::open_tools() {
         .secret_env = secret_env_names(providers_, config_.search),
         .heavy = heavy_.get(),
         .skills = nullptr, // these three need the project and the session: open_agent()
-        .snapshots = nullptr,
         .summarizer = nullptr,
         .http = web_http_.get(),
         .search = search_.get(),
@@ -973,12 +972,6 @@ std::expected<void, Error> Session::open_record() {
             return std::unexpected(setup_error(created.error().message, created.error().fix));
         }
         session_id_ = created->id;
-        for (const auto gone : created->pruned) {
-            const auto removed = store::remove_snapshots(paths_.snapshots() / std::to_string(gone));
-            if (!removed) { // the daily maintenance tries again
-                log::warn("snapshots of session {}: {}", gone, removed.error().message);
-            }
-        }
     }
     auto held = store::SessionLock::acquire(locks_dir, session_id_);
     if (!held) {
@@ -1048,12 +1041,9 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         return std::unexpected(setup_error("prompts/web.md is not embedded"));
     }
     skills_ = std::make_unique<SkillIndex>(project_->skills, library_);
-    snapshots_ = std::make_unique<tools::FileSnapshots>(
-        paths_.snapshots() / std::to_string(session_id_), locks_);
     page_reader_ = std::make_unique<PageReader>(
         *hub_, [this] { return staff_board_->current().explore; }, std::string{*reader_md});
     tool_services_->skills = skills_.get();
-    tool_services_->snapshots = snapshots_.get();
     tool_services_->summarizer = page_reader_.get();
     for (const auto& file : project_->instructions.always()) {
         std::ranges::move(gate_commands(file.body),
@@ -1415,18 +1405,6 @@ void Session::pause() {
 
 bool Session::open_elsewhere(std::int64_t id) const {
     return store::SessionLock::held(paths_.locks(), id);
-}
-
-std::expected<tools::Restored, std::string> Session::undo(int steps) {
-    auto restored = snapshots_->restore(steps, {});
-    if (restored && !restored->no_step()) {
-        std::string note = "The user undid your last edit. Read a file again before you edit it:";
-        for (const auto& line : tools::undo_lines(*restored)) {
-            note += "\n- " + line;
-        }
-        add_context(std::move(note));
-    }
-    return restored;
 }
 
 std::expected<std::string, std::string> Session::set_autocompact(std::string_view arg) {

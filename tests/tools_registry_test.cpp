@@ -281,7 +281,7 @@ TEST_CASE("built-in registration order is stable", "[tools][registry]") {
 TEST_CASE("the read-only tier registers read tools only", "[tools][registry]") {
     Registry r;
     REQUIRE(register_builtins(r, {.done_when = true, .forge = true, .tier = Tier::read_only}));
-    for (const auto* write : {"bash", "edit", "write", "todo", "undo", "done_when", "pr_write"}) {
+    for (const auto* write : {"bash", "edit", "write", "todo", "done_when", "pr_write"}) {
         INFO(write);
         CHECK(r.find(write) == nullptr);
     }

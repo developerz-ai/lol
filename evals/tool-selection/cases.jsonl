@@ -14,7 +14,6 @@
 {"id": "web-lookup", "prompt": "what's the newest Boost release?", "expect": ["web:search", "web:fetch"], "must_not": ["bash", "pr_write:create"]}
 {"id": "read-a-url", "prompt": "read https://example.com/docs/api and give me the gist", "expect": ["web:fetch"], "args": {"urls": "example\\.com"}}
 {"id": "fan-out", "prompt": "split this refactor across three workers, one each for net, store and ui, at the same time", "expect": ["task"]}
-{"id": "undo-last-edit", "prompt": "undo your last edit", "expect": ["undo"], "must_not": ["write", "edit"]}
 {"id": "use-a-skill", "prompt": "use the release skill to cut the next release", "expect": ["skill"], "args": {"name": "release"}}
 {"id": "track-steps", "prompt": "keep a checklist while you work: bump the version, update the changelog, tag it", "expect": ["todo", "done_when"]}
 {"id": "done-when", "prompt": "add input validation to the config loader; it's done when the tests pass and the README documents the errors", "expect": ["done_when", "read", "grep", "glob", "todo"], "must_not": ["pr_write:merge", "write"]}

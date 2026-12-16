@@ -38,7 +38,7 @@ procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started
 Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover).
 
 ## Retention: latest 4
-- **Sessions: the latest 4 per repo** (per cwd outside a repo). Starting a 5th deletes the oldest's messages and snapshots. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
+- **Sessions: the latest 4 per repo** (per cwd outside a repo). Starting a 5th deletes the oldest's messages. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.
 
 ## Auto maintenance (no command, no config)
@@ -49,7 +49,6 @@ Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is >
 | db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % |
 | logs | no job: the logger itself keeps five files of 5 MB (`lol.log`, `lol.1.log` … `lol.4.log`) in `~/.lol/logs/`, and nothing else there is ever touched |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/`, nor a `kept/` directory in it: files of yours, moved there instead of deleted ([09](09-hygiene.md)) |
-| snapshots | delete `~/.lol/snap/<session>/` of pruned sessions: only the files undo's records name, then the directory if that left it empty. Nothing under `~/.lol/snap/` is ever deleted recursively. Anything else stays: files of yours, a directory with a record that cannot be read, a copy no record names (lol died between writing the two; a known limit), the `*.git` stores of an earlier lol. Nothing proves those are ours to delete, and you can remove those by hand |
 | worktrees | planned, not built: naming the merged ones in `.claude/worktrees/`, and removing them. Startup never deletes a worktree or a branch; removing first needs a quarantine, because a process still inside a checkout can save there at any moment |
 | heavy | delete `heavy_slots` rows whose pid is dead |
 | catalog | refetch model lists older than 24 h, lazily on next `/model` |

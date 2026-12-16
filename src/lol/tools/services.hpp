@@ -24,7 +24,6 @@ class TaskTable;
 class PathLocks;
 class HeavyGate;
 class SkillSource;
-class Snapshots;
 class Summarizer;
 
 namespace web {
@@ -55,7 +54,6 @@ struct Services {
     std::vector<std::string> secret_env{}; // env var names never passed to children (provider keys)
     HeavyGate* heavy = nullptr;
     SkillSource* skills = nullptr;
-    Snapshots* snapshots = nullptr;
     Summarizer* summarizer = nullptr; // fetch's `question` pass (a cheap-model call)
     web::Http* http = nullptr;
     web::SearchBackend* search = nullptr;

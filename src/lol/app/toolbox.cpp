@@ -55,10 +55,6 @@ void RegistryToolbox::begin_turn(std::string_view agent) {
     ++state(agent).turn;
 }
 
-void RegistryToolbox::begin_step(std::string_view agent) {
-    ++state(agent).step;
-}
-
 // A directory that is gone since (a removed worktree) is no place to run anything in.
 std::filesystem::path RegistryToolbox::cwd(std::string_view agent,
                                            const std::filesystem::path& start) {

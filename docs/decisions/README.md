@@ -13,3 +13,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [007](007-admin-merge-opt-in.md) | Admin merge waives only a missing bot review, only on the user's ask; never `gh --admin` |
 | [008](008-dev-scripts-in-bun.md) | The bin/ scripts' logic is Bun TypeScript (scripts/), tested and type-checked; bin/ stays thin |
 | [009](009-few-parameterized-tools.md) | Few parameterized tools split by effect (`pr`/`pr_write`, `web`, a 4-tool MCP gateway) behind a byte budget |
+| [010](010-no-undo.md) | No `/undo` and no copies of edited files: git, branches and PRs protect the work |

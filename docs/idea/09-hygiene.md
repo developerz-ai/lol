@@ -34,6 +34,6 @@ On first use in a repo, lol adds `tmp/lol/` and `.claude/worktrees/` to `.git/in
 `tmp/` and `.claude/worktrees/` to `.gitignore`; an `.editorconfig`; the `AGENTS.md -> CLAUDE.md` symlink.
 
 ## Limits
-The guard on the user's uncommitted work reads the command, not what programs do: a script, `make clean`, an overwrite with `>`, `cp` or `mv`, or the edit tools (which keep a copy for `undo`) get past it. Ignored files are only protected from `git clean -x`.
+The guard on the user's uncommitted work reads the command, not what programs do: a script, `make clean`, an overwrite with `>`, `cp` or `mv`, or the edit tools get past it. Ignored files are only protected from `git clean -x`.
 
 Pattern guards catch the common cases, not every case. Secret detection is a pre-commit backstop, not a scanner.
