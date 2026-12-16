@@ -108,7 +108,11 @@ constexpr std::string_view kPrWriteSchema = R"json({
         },
         "admin": {
             "type": "boolean",
-            "description": "bypass branch rules: only when the repo or the user allows it"
+            "description": "merge without a missing bot review: only when the user asked to"
+        },
+        "waiver": {
+            "type": "string",
+            "description": "admin: the status's waiver line the user agreed to"
         }
     },
     "required": ["action"]
