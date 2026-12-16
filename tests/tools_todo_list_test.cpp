@@ -1,0 +1,99 @@
+#include "lol/tools/todo_list.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+#include <vector>
+
+using namespace lol::tools;
+using enum TodoStatus;
+using Items = std::vector<TodoItem>;
+using Texts = std::vector<std::string>;
+
+namespace {
+
+TodoItem item(std::string text, TodoStatus status = pending, std::string pr = {}) {
+    return {.text = std::move(text), .status = status, .pr = std::move(pr)};
+}
+
+TodoItem lost(std::string text, std::string pr = {}) {
+    return {.text = std::move(text), .status = dropped, .pr = std::move(pr), .left_out = true};
+}
+
+} // namespace
+
+TEST_CASE("todo list: an open item a call leaves out is named and stays as dropped", "[tools]") {
+    const Items old{item("a", done), item("b", in_progress), item("c")};
+    const auto got = update_todo(old, {item("a", done), item("c", in_progress)});
+    CHECK(got.left_out == Texts{"b"});
+    CHECK(got.kept.empty());
+    CHECK(got.items == Items{item("a", done), lost("b"), item("c", in_progress)});
+    // Named once; and back as it was when the model sends it again.
+    const auto again = update_todo(got.items, {item("a", done), item("c", done)});
+    CHECK(again.left_out.empty());
+    CHECK(again.items == Items{item("a", done), lost("b"), item("c", done)});
+    const auto back = update_todo(again.items, {item("a", done), item("b"), item("c", done)});
+    CHECK(back.items == Items{item("a", done), item("b"), item("c", done)});
+}
+
+TEST_CASE("todo list: a done item a call leaves out stays done, in its place", "[tools]") {
+    const Items old{item("a", done), item("b", done), item("c", in_progress), item("d")};
+    const auto got = update_todo(old, {item("c", done), item("d", in_progress)});
+    CHECK(got.kept == Texts{"a", "b"});
+    CHECK(got.items ==
+          Items{item("a", done), item("b", done), item("c", done), item("d", in_progress)});
+}
+
+TEST_CASE("todo list: an item dropped for a reason stays, named again or not", "[tools]") {
+    auto csv = item("export as CSV", dropped);
+    csv.why = "the API has it already";
+    const auto got =
+        update_todo({item("export as CSV"), item("filters")}, {item("filters", in_progress), csv});
+    CHECK(got.left_out.empty());
+    CHECK(got.items == Items{item("filters", in_progress), csv});
+    const auto later = update_todo(got.items, {item("filters", done)});
+    CHECK(later.left_out.empty());
+    CHECK(later.kept.empty());
+    CHECK(later.items == Items{item("filters", done), csv});
+}
+
+TEST_CASE("todo list: new words in the same place of a PR are the same item", "[tools]") {
+    const Items old{
+        item("list", done, "API"), item("write it", pending, "API"), item("x", pending, "UI")};
+    const auto got = update_todo(old,
+                                 {item("list", done, "API"),
+                                  item("page the list, with tests", in_progress, "API"),
+                                  item("x", pending, "UI")});
+    CHECK(got.left_out.empty());
+    CHECK(got.items.size() == 3);
+}
+
+TEST_CASE("todo list: the same text in two PRs is two items", "[tools]") {
+    const Items old{item("tests", done, "A"), item("tests", pending, "B")};
+    const auto got = update_todo(old, {item("tests", in_progress, "B")});
+    CHECK(got.kept == Texts{"tests"});
+    CHECK(got.left_out.empty());
+    CHECK(got.items == Items{item("tests", done, "A"), item("tests", in_progress, "B")});
+}
+
+TEST_CASE("todo list: an empty call clears what is settled, not what is open", "[tools]") {
+    CHECK(update_todo({item("a", done), item("b", dropped)}, {}).items.empty());
+    const auto got = update_todo({item("a", done), item("b")}, {});
+    CHECK(got.left_out == Texts{"b"});
+    CHECK(got.items == Items{lost("b")});
+    CHECK(update_todo({}, {}).items.empty());
+}
+
+TEST_CASE("todo list: grouped by PR in the order they appear", "[tools]") {
+    const auto groups = by_pr({item("1", done, "API"),
+                               item("2", pending, "UI"),
+                               item("3", dropped, "API"),
+                               item("4", dropped, "old")});
+    REQUIRE(groups.size() == 3);
+    CHECK(groups[0].pr == "API");
+    CHECK(groups[0].items.size() == 2);
+    CHECK(groups[0].finished());
+    CHECK_FALSE(groups[1].finished());
+    CHECK_FALSE(groups[2].finished()); // nothing of it was done
+    CHECK(by_pr({item("x")}).at(0).pr.empty());
+}
