@@ -7,7 +7,7 @@ import { run } from './lib/exec';
 const script = join(import.meta.dir, '..', 'ci', 'check-version.sh');
 const code = async (version: string) => (await run(['sh', script, version])).code;
 
-test.each(['0.2.0-rc.01', '01.2.3', '1.2', '1.2.3-', '1.2.3-a..b', '1.2.3-rc.1;id', 'v1.2.3', ''])(
+test.each(['0.2.0-rc.01', '01.2.3', '1.2', '1.2.3-', '1.2.3-a..b', '1.2.3-rc.1;id', '1.2.3\njunk', 'v1.2.3', ''])(
   'refuses %p',
   async (version) => {
     expect(await code(version)).toBe(1);

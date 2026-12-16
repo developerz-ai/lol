@@ -345,7 +345,30 @@ TEST_CASE("catalog: a model cached without a price gets one once models.dev has 
     CHECK(t.requests.size() == 3);
 }
 
-TEST_CASE("catalog: an ambiguous alias is listed, so it never refetches", "[provider][catalog]") {
+TEST_CASE("catalog: finding a listed model without a price does not forget the absent one",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    Catalog catalog(t, kv, clock);
+    t.push(ok(kOpenAiList));
+    t.push(ok(R"({"openai":{"models":{}}})"));
+    REQUIRE(run(catalog.models(openai)).has_value());
+    clock.advance(std::chrono::minutes{1});
+
+    CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
+    CHECK_FALSE(must(catalog.find("openai", "gpt-test")).pricing.has_value());
+    t.push(ok(R"({"data":[{"id":"gpt-test"},{"id":"gpt-new"}]})"));
+    t.push(ok(R"({"openai":{"models":{"gpt-test":{"id":"gpt-test","cost":{"input":1,"output":2}},
+                                      "gpt-new":{"id":"gpt-new","cost":{"input":3,"output":4}}}}})"));
+    REQUIRE(run(catalog.models(openai)).has_value());
+    CHECK(must(catalog.find("openai", "gpt-new")).pricing == Pricing{.in = 3, .out = 4});
+    CHECK(must(catalog.find("openai", "gpt-test")).pricing == Pricing{.in = 1, .out = 2});
+    CHECK(t.requests.size() == 4);
+}
+
+TEST_CASE("catalog: an ambiguous alias is looked up again, at most hourly", "[provider][catalog]") {
     FakeTransport t;
     MemoryKv kv;
     FakeClock clock;
@@ -358,6 +381,13 @@ TEST_CASE("catalog: an ambiguous alias is listed, so it never refetches", "[prov
         REQUIRE(run(catalog.models(local)).has_value());
     }
     CHECK(t.requests.size() == 2);
+
+    clock.advance(std::chrono::hours{1}); // the provider lists the exact id by now
+    CHECK_FALSE(catalog.find("local", "acme/m").has_value());
+    t.push(ok(R"({"data":[{"id":"openai/acme/m"},{"id":"anthropic/acme/m"},{"id":"acme/m"}]})"));
+    REQUIRE(run(catalog.models(local)).has_value());
+    CHECK(must(catalog.find("local", "acme/m")).id == "acme/m");
+    CHECK(t.requests.size() == 3);
 }
 
 TEST_CASE("catalog: Anthropic lists are paged", "[provider][catalog]") {
