@@ -15,6 +15,7 @@ on:
       - .github/workflows/release.yml
       - ci/build-musl.sh
       - ci/check-version.sh
+      - ci/pull-image.sh
       - ci/triplets/**
       - bench/budgets.json
       - src/**
@@ -66,10 +67,12 @@ jobs:
           esac
           mkdir -p build .vcpkg-cache
           trap 'sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache' EXIT # the container writes as root
+          # Pinned, so that no registry or mirror can hand the release build another image.
+          image=$(sh ci/pull-image.sh alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2)
           docker run --rm -v "$PWD:/src" -w /src \
             -e LOL_VERSION="$version" \
             -e VCPKG_BINARY_SOURCES="clear;files,/src/.vcpkg-cache,readwrite" \
-            alpine:3.23 sh ci/build-musl.sh
+            "$image" sh ci/build-musl.sh
       - name: Save vcpkg packages
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -158,7 +161,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
         run: |
-          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e GITHUB_TOKEN "${{ matrix.image }}" sh -euc '
+          image=$(sh ci/pull-image.sh "${{ matrix.image }}")
+          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e GITHUB_TOKEN "$image" sh -euc '
             # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3
             # install.sh needs. Never LOL_SKIP_SIGNATURE: the signature is what this job proves.
             case "$(. /etc/os-release && echo "$ID")" in
