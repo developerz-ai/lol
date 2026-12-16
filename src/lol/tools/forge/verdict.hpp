@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -59,8 +60,9 @@ struct Reviewer {
     bool absent = false;        // it let an earlier head of this PR pass: not waited for again
 };
 
-// A bot that only comments on PRs, so it may be a review bot: it did on most of the last merged
-// ones, the last of them `pr`, and not on this one.
+// A bot without a check of its own that reviewed or commented on most of the last merged PRs, the
+// last of them `pr`, and not yet on this one. Its words there must say whether it reviews:
+// coverage, preview and approval bots do not.
 struct Commenter {
     std::string login;
     std::int64_t pr = 0;
@@ -89,6 +91,7 @@ struct PrFacts {
     std::vector<std::string> bots_here;    // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     int review_rounds = 0;            // heads of this PR that bots reviewed
+    std::set<std::string> outside;    // who said something outside threads
     std::vector<std::string> changed; // the paths it changes; empty when not all were read
 };
 
@@ -97,10 +100,12 @@ struct Decision {
     std::string reason; // one line: why this verdict
     // Non-empty: everything else is green and only the reviews of these bots ("a, b") are missing.
     std::string missing_reviews{};
+    std::vector<std::string> missing{}; // the same, one by one
 };
 
 inline constexpr auto kNoChecksStall = std::chrono::minutes(15);
-inline constexpr auto kNoReviewStall = std::chrono::minutes(15); // after the last check finished
+inline constexpr auto kNoReviewStall = std::chrono::minutes(15);   // after the last check finished
+inline constexpr auto kSlowReviewStall = std::chrono::minutes(30); // when its own check runs
 inline constexpr std::size_t kHistory = 5;
 inline constexpr auto kPendingStall = std::chrono::hours(2);
 inline constexpr int kLastRound = 3; // from here on only what breaks normal use is fixed
@@ -117,8 +122,8 @@ inline constexpr int kLastRound = 3; // from here on only what breaks normal use
 // Adds the review bots that take part in more than half of the kHistory PRs merged last (`merged`:
 // their nodes, any order): on a new PR that history is the only sign one is still to come.
 // `complete` is false when those PRs may not all be in the list: then any bot that reviewed one in
-// it is expected, so evidence cut short never reads as green. Returns the bots that only comment:
-// their words must say whether they review (expect_commenter).
+// it is expected, so evidence cut short never reads as green. Returns the bots without a check of
+// their own: their words must say whether they review (expect_commenter).
 [[nodiscard]] std::vector<Commenter>
 expect_usual_reviewers(PrFacts& facts, const boost::json::value& merged, bool complete);
 void expect_commenter(PrFacts& facts, const Commenter& bot);

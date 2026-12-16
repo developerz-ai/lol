@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <deque>
 #include <format>
 #include <system_error>
 #include <utility>
@@ -231,14 +232,13 @@ std::string stem(std::string_view path) {
 }
 
 bool names_outage(std::string_view line) {
-    static constexpr std::array<std::string_view, 22> kMarks{"toomanyrequests",
+    static constexpr std::array<std::string_view, 21> kMarks{"toomanyrequests",
                                                              "pull rate limit",
                                                              "rate limit exceeded",
                                                              "error response from daemon",
                                                              "tls handshake timeout",
                                                              "connection reset by peer",
                                                              "connection timed out",
-                                                             "connection refused",
                                                              "network is unreachable",
                                                              "temporary failure in name resolution",
                                                              "could not resolve host",
@@ -253,41 +253,60 @@ bool names_outage(std::string_view line) {
                                                              "received a shutdown signal",
                                                              "lost communication with the server",
                                                              "no space left on device"};
-    return std::ranges::any_of(kMarks, [&line](auto mark) { return line.contains(mark); });
+    // A server the tests start themselves is the change's own.
+    return !line.contains("localhost") && !line.contains("127.0.0.1") &&
+           std::ranges::any_of(kMarks, [&line](auto mark) { return line.contains(mark); });
 }
+
+// Compilers, linters and test runners name the file some lines before or after the error.
+constexpr std::size_t kAround = 12;
 
 } // namespace
 
 Blame blame(std::string_view log, const std::vector<std::string>& changed) {
+    std::deque<std::string> before; // the last lines not yet in `around`
+    std::vector<std::string> around;
     std::vector<std::string> errors;
+    std::size_t after = 0;
     while (!log.empty()) {
         const auto nl = log.find('\n');
         const auto line = strip_stamp(log.substr(0, nl));
         log = nl == std::string_view::npos ? std::string_view{} : log.substr(nl + 1);
+        auto low = lower(line);
         // "##[error]Process completed with exit code 1." ends every failed step: it says nothing
         // about why.
-        if (interesting(line) || names_outage(lower(line))) {
-            if (auto l = lower(line); !(l.contains("##[error]") && l.contains("exit code"))) {
-                errors.push_back(std::move(l));
+        const bool end_of_step = low.contains("##[error]") && low.contains("exit code");
+        if (!end_of_step && (interesting(line) || names_outage(low))) {
+            errors.push_back(low);
+            after = kAround + 1;
+            around.insert(around.end(), before.begin(), before.end());
+            before.clear();
+        }
+        if (after > 0) {
+            --after;
+            around.push_back(std::move(low));
+        } else {
+            before.push_back(std::move(low));
+            if (before.size() > kAround) {
+                before.pop_front();
             }
         }
     }
     if (errors.empty()) {
         return Blame::change;
     }
+    const auto named_in = [&changed](const std::vector<std::string>& lines) {
+        return std::ranges::any_of(changed, [&lines](const std::string& path) {
+            const auto name = stem(path);
+            return name.empty() || std::ranges::any_of(lines, [&name](const std::string& line) {
+                       return names(line, name);
+                   });
+        });
+    };
     if (names_outage(errors.back())) {
-        return Blame::infrastructure;
+        return named_in(errors) ? Blame::change : Blame::infrastructure;
     }
-    if (changed.empty()) {
-        return Blame::change;
-    }
-    const bool named = std::ranges::any_of(changed, [&errors](const std::string& path) {
-        const auto name = stem(path);
-        return name.empty() || std::ranges::any_of(errors, [&name](const std::string& line) {
-                   return names(line, name);
-               });
-    });
-    return named ? Blame::change : Blame::unrelated;
+    return changed.empty() || named_in(around) ? Blame::change : Blame::unrelated;
 }
 
 asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {

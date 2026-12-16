@@ -33,7 +33,7 @@ std::string opening(std::string_view body, std::size_t max) {
 
 constexpr std::size_t kOpening = 300;
 
-constexpr std::array<std::string_view, 25> kRefusals{"unable to review",
+constexpr std::array<std::string_view, 30> kRefusals{"unable to review",
                                                      "didn't review",
                                                      "did not review",
                                                      "couldn't review",
@@ -41,7 +41,9 @@ constexpr std::array<std::string_view, 25> kRefusals{"unable to review",
                                                      "cannot review",
                                                      "can't review",
                                                      "will not review",
-                                                     "not reviewed",
+                                                     "pr not reviewed",
+                                                     "pull request not reviewed",
+                                                     "was not reviewed",
                                                      "not automatically reviewed",
                                                      "too large to review",
                                                      "review skipped",
@@ -57,7 +59,10 @@ constexpr std::array<std::string_view, 25> kRefusals{"unable to review",
                                                      "reviews are disabled",
                                                      "not receive automatic reviews",
                                                      "remaining quota",
-                                                     "quota exceeded"};
+                                                     "quota exceeded",
+                                                     "usage limits for code review",
+                                                     "usage limit reached",
+                                                     "out of credits"};
 
 } // namespace
 
@@ -130,6 +135,19 @@ std::string refusal(std::string_view body) {
         return text.substr(begin, end == std::string::npos ? end : end - begin);
     }
     return {};
+}
+
+bool in_progress(std::string_view body) {
+    const auto text = opening(body, kOpening);
+    static constexpr std::array<std::string_view, 8> kMarks{"looking for bugs",
+                                                            "back in a few minutes",
+                                                            "again in a few minutes",
+                                                            "currently processing",
+                                                            "review in progress",
+                                                            "review queued",
+                                                            "analysing this pull request",
+                                                            "analyzing this pull request"};
+    return std::ranges::any_of(kMarks, [&text](auto mark) { return text.contains(mark); });
 }
 
 bool speaks_of_review(std::string_view body) {

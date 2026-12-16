@@ -65,10 +65,11 @@ public:
     // now); a request gh refused gives the claim back so a later status retries.
     struct Rerun {
         std::chrono::system_clock::time_point at;
-        std::string jobs; // what was red: "test (linux), lint"
+        std::string jobs;           // what was red: "test (linux), lint"
+        std::set<std::int64_t> ids; // the same as job ids: a re-run job gets a new one
     };
 
-    [[nodiscard]] bool claim_rerun(std::int64_t run, std::string jobs);
+    [[nodiscard]] bool claim_rerun(std::int64_t run, std::string jobs, std::set<std::int64_t> ids);
     void release_rerun(std::int64_t run);
     [[nodiscard]] std::optional<Rerun> rerun_of(std::int64_t run) const;
 

@@ -42,6 +42,7 @@ fragment reviews on PullRequest {
 }
 fragment reviewed on PullRequestReview {
   author { __typename login }
+  comments(first: 1) { nodes { replyTo { id } } }
   commit { oid status { contexts { creator { __typename login } } } checkSuites(first: 100) {
     pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } }
   } }
@@ -64,10 +65,13 @@ std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
   number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
-  reviews(last: 100) {{ nodes {{ ...reviewed }} }}
+  reviews(last: 50) {{ nodes {{ ...reviewed }} }}
   files(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ path }} }}
-  said: latestReviews(first: 50) {{ nodes {{ author {{ __typename login }} body }} }}
-  comments(last: 30) {{ nodes {{ author {{ __typename login }} updatedAt body }} }}
+  said: reviews(last: 50) {{ nodes {{
+    author {{ __typename login }} viewerDidAuthor body commit {{ oid }}
+    comments(first: 1) {{ nodes {{ replyTo {{ id }} }} }}
+  }} }}
+  comments(last: 30) {{ nodes {{ author {{ __typename login }} viewerDidAuthor updatedAt body }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
@@ -212,26 +216,50 @@ recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd)
     }
 }
 
-constexpr std::string_view kCommentsQuery =
+constexpr std::string_view kWordsQuery =
     "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: "
     "$name) { pullRequest(number: $number) { comments(first: 30) { nodes { author { __typename "
-    "login } body } } } } }";
+    "login } body } } reviews(last: 30) { nodes { author { __typename login } body comments(first: "
+    "1) { nodes { replyTo { id } } } } } } } }";
 
-// Of the bots that usually only comment and have not here, the ones whose comment on the last PR
-// speaks of a review. One call per such PR, so nearly always none.
+// Did `bot` review this PR? In a comment it must say so. A review has findings on lines, or more to
+// say than the line or nothing of a bot that only approves.
+bool did_review(const json::value& pr, std::string_view bot) {
+    constexpr std::size_t kMoreThanALine = 200;
+    const auto by_bot = [&](std::string_view list, auto&& counts) {
+        const auto* nodes = at(pr, {list, "nodes"});
+        return nodes != nullptr && nodes->is_array() &&
+               std::ranges::any_of(nodes->as_array(), [&](const auto& n) {
+                   return str_at(n, {"author", "login"}).starts_with(bot) &&
+                          counts(n, str_at(n, {"body"}));
+               });
+    };
+    return by_bot("comments",
+                  [](const auto&, const std::string& body) { return speaks_of_review(body); }) ||
+           by_bot("reviews", [](const auto& review, const std::string& body) {
+               const auto* on_lines = at(review, {"comments", "nodes"});
+               return speaks_of_review(body) || visible_text(body).size() > kMoreThanALine ||
+                      (on_lines != nullptr && on_lines->is_array() &&
+                       !on_lines->as_array().empty() &&
+                       str_at(on_lines->as_array().front(), {"replyTo", "id"}).empty());
+           });
+}
+
+// Of the bots without a check that usually come and have not yet, the ones that reviewed the last
+// PR they were on. One call per such PR, so nearly always none.
 asio::awaitable<std::expected<void, std::string>>
 expect_commenters(GhRunner& gh,
                   PrFacts& facts,
                   const std::vector<Commenter>& bots,
                   const std::filesystem::path& cwd) {
-    std::map<std::int64_t, json::value> comments; // by PR
+    std::map<std::int64_t, json::value> merged; // by number
     for (const auto& bot : bots) {
         if (std::ranges::contains(
                 facts.refusals, bot.login, &std::pair<std::string, std::string>::first)) {
             expect_commenter(facts, bot); // it spoke of a review here
             continue;
         }
-        if (!comments.contains(bot.pr)) {
+        if (!merged.contains(bot.pr)) {
             std::vector<std::string> argv{"api",
                                           "graphql",
                                           "-F",
@@ -241,19 +269,18 @@ expect_commenters(GhRunner& gh,
                                           "-F",
                                           std::format("number={}", bot.pr),
                                           "-f",
-                                          "query=" + std::string(kCommentsQuery)};
+                                          "query=" + std::string(kWordsQuery)};
             auto v = co_await run_json(gh, std::move(argv), cwd);
             if (!v) {
                 co_return std::unexpected(v.error());
             }
-            const auto* nodes = at(*v, {"data", "repository", "pullRequest", "comments", "nodes"});
-            comments.emplace(bot.pr, nodes != nullptr ? *nodes : json::value());
+            if (auto whole = refuse_partial(*v); !whole) {
+                co_return std::unexpected(whole.error());
+            }
+            const auto* node = at(*v, {"data", "repository", "pullRequest"});
+            merged.emplace(bot.pr, node != nullptr ? *node : json::value());
         }
-        const auto& said = comments.at(bot.pr);
-        if (said.is_array() && std::ranges::any_of(said.as_array(), [&bot](const auto& c) {
-                return str_at(c, {"author", "login"}).starts_with(bot.login) &&
-                       speaks_of_review(str_at(c, {"body"}));
-            })) {
+        if (did_review(merged.at(bot.pr), bot.login)) {
             expect_commenter(facts, bot);
         }
     }
@@ -350,7 +377,8 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     for (const auto& r : s.facts.reviewers) {
         if (r.reviewed_head) {
             gh.state().note_absent(s.facts.number, r.login, false);
-        } else if (s.decision.verdict == Verdict::unreviewed && r.refused.empty()) {
+        } else if (s.decision.verdict == Verdict::unreviewed && r.refused.empty() &&
+                   std::ranges::contains(s.decision.missing, r.login)) {
             gh.state().note_absent(s.facts.number, r.login, true);
         }
     }
@@ -417,7 +445,7 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
             } else {
                 // GitHub may still show the result from before the re-run; but one that never
                 // starts is not waited for for ever.
-                const bool before = !c.completed || *c.completed <= rerun->at;
+                const bool before = rerun->ids.contains(c.job_id);
                 const bool soon = gh.state().now() - rerun->at < kNoChecksStall;
                 (before && soon ? waiting : again) = true;
             }
@@ -426,7 +454,7 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
         }
     }
     const auto verdict = s.decision.verdict;
-    if (verdict == Verdict::green) {
+    if (verdict == Verdict::green || verdict == Verdict::unreviewed) {
         for (const auto& jobs : flaky) {
             out.text += std::format("\nred first, then green on the same commit: {}. Say so in the "
                                     "report (flaky, or an outage)",
@@ -456,17 +484,29 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
     if (why.empty()) {
         co_return out;
     }
+    // GitHub refuses to re-run jobs of a workflow run that is not over.
+    if (std::ranges::any_of(s.facts.checks, [&runs](const Check& c) {
+            return c.state == CheckState::pending && runs.contains(c.run_id);
+        })) {
+        out.rerunning = true;
+        out.text += std::format("\nthe failed jobs will be re-run once when the rest of their run "
+                                "is over ({}): pr {{action: \"wait\"}}",
+                                why);
+        co_return out;
+    }
     std::string note;
     for (const auto run : runs) {
         std::string jobs;
+        std::set<std::int64_t> ids;
         for (const auto* c : fresh) {
             if (c->run_id == run) {
                 jobs += (jobs.empty() ? "" : ", ") + c->name;
+                ids.insert(c->job_id);
             }
         }
         // Claimed before the request, so a wait and a status that both see the failure never both
         // restart it.
-        if (!gh.state().claim_rerun(run, std::move(jobs))) {
+        if (!gh.state().claim_rerun(run, std::move(jobs), std::move(ids))) {
             note += std::format(" run {} was already re-run once;", run);
             out.rerunning = true;
             continue;

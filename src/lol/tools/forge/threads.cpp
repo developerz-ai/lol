@@ -27,7 +27,7 @@ constexpr std::string_view kQuery =
     "$owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: "
     "$cursor) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line "
     "originalLine comments(first: 50) { totalCount nodes { author { login } body diffHunk } } } } "
-    "latestReviews(first: 50) { nodes { author { __typename login } viewerDidAuthor state body "
+    "reviews(last: 50) { nodes { author { __typename login } viewerDidAuthor state body "
     "commit { oid } } } comments(last: 20) { nodes { author { __typename login } viewerDidAuthor "
     "body } } } } }";
 
@@ -186,6 +186,9 @@ std::vector<Said> parse_said(const json::value& response) {
                 continue;
             }
             auto author = str_at(n, {"author", "login"});
+            if (bot && list == "reviews") { // its latest review replaces the ones before
+                std::erase_if(out, [&author](const Said& s) { return s.author == author; });
+            }
             out.push_back({.author = author.empty() ? "ghost" : std::move(author),
                            .what = list == "comments"
                                        ? "comment"
@@ -195,25 +198,26 @@ std::vector<Said> parse_said(const json::value& response) {
                            .body = std::move(body)});
         }
     };
-    read("latestReviews");
+    read("reviews");
     read("comments");
     return out;
 }
 
-std::string render_said(const std::vector<Said>& said) {
+std::string render_said(const std::vector<Said>& said, bool all) {
     std::string out;
     for (const auto& s : said) {
-        std::size_t end = std::min(s.body.size(), kSaidMax);
+        std::size_t end = all ? s.body.size() : std::min(s.body.size(), kSaidMax);
         while (end < s.body.size() && end > 0 &&
                (static_cast<unsigned char>(s.body[end]) & 0xC0U) == 0x80U) {
             --end; // not inside a UTF-8 character
         }
-        out += std::format(
-            "\n\n- {} ({}): {}{}",
-            s.author,
-            s.what,
-            std::string_view{s.body}.substr(0, end),
-            end < s.body.size() ? std::format(" [… {} more bytes]", s.body.size() - end) : "");
+        out += std::format("\n\n- {} ({}): {}{}",
+                           s.author,
+                           s.what,
+                           std::string_view{s.body}.substr(0, end),
+                           end < s.body.size()
+                               ? std::format(" [… {} more bytes: all: true]", s.body.size() - end)
+                               : "");
     }
     return out.empty() ? out
                        : "\n\nsaid outside threads (nothing to resolve: check each claim, fix what "
@@ -280,8 +284,10 @@ asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
     if (!threads) {
         co_return fail(threads.error());
     }
-    co_return ok(std::format(
-        "PR #{}\n{}{}", *pr, render_threads(*threads, opt_bool(args, "all")), render_said(said)));
+    co_return ok(std::format("PR #{}\n{}{}",
+                             *pr,
+                             render_threads(*threads, opt_bool(args, "all")),
+                             render_said(said, opt_bool(args, "all"))));
 }
 
 } // namespace lol::tools::forge

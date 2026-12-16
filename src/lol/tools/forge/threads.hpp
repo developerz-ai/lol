@@ -46,9 +46,9 @@ parse_thread_page(const boost::json::value& response);
 // and empty bodies left out.
 [[nodiscard]] std::vector<Said> parse_said(const boost::json::value& response);
 
-// What they say, as a reader sees it, each cut to kSaidMax. Empty for none.
+// What they say, as a reader sees it, each cut to kSaidMax unless `all`. Empty for none.
 inline constexpr std::size_t kSaidMax = 4000;
-[[nodiscard]] std::string render_said(const std::vector<Said>& said);
+[[nodiscard]] std::string render_said(const std::vector<Said>& said, bool all);
 
 // The pr threads text for these threads (the hunk cut to its last 15 lines).
 [[nodiscard]] std::string render_threads(const std::vector<ReviewThread>& threads, bool all);

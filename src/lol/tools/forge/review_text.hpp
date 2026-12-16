@@ -15,6 +15,9 @@ namespace lol::tools::forge {
 // counts: a real review also names files it did not look at, further down.
 [[nodiscard]] std::string refusal(std::string_view body);
 
+// A bot's placeholder: its review is on the way ("Looking for bugs? Check back in a few minutes").
+[[nodiscard]] bool in_progress(std::string_view body);
+
 // Is this a review, or word of one? A coverage or preview bot's comment is not.
 [[nodiscard]] bool speaks_of_review(std::string_view body);
 

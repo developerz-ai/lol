@@ -1359,6 +1359,20 @@ boost::json::object words(std::string_view body, std::string_view login = "revue
             {"body", body}};
 }
 
+// The same as the body of a review of `oid`.
+boost::json::object review_words(std::string_view body, std::string_view oid = kHead) {
+    auto r = words(body);
+    r["commit"] = boost::json::object{{"oid", oid}};
+    return r;
+}
+
+// GitHub's wrapper around an answer in a thread.
+boost::json::object reply(boost::json::object review) {
+    review["comments"] = boost::json::object{
+        {"nodes", boost::json::array{boost::json::object{{"replyTo", {{"id", "PRRC_1"}}}}}}};
+    return review;
+}
+
 struct Seen {
     ForgeHarness f;
 
@@ -1373,6 +1387,15 @@ struct Seen {
 
     std::string status() { return f.h.call(forge::pr_tool(), {{"pr", 12}}).content; }
 };
+
+// The answer about what was written on one merged PR.
+std::string last_pr(std::string_view list, boost::json::object said) {
+    const boost::json::object pr{{list, {{"nodes", boost::json::array{std::move(said)}}}}};
+    return boost::json::serialize(
+        boost::json::object{{"data", {{"repository", {{"pullRequest", pr}}}}}});
+}
+
+const std::string kLongReview = "I've found 2 issues: " + std::string(300, 'x');
 
 constexpr std::string_view kNoQuota =
     "Bot was unable to review this pull request because the user who requested the review has "
@@ -1401,7 +1424,7 @@ TEST_CASE("recorded words of review bots: who refuses, who reviewed", "[tools][f
 TEST_CASE("a refusal posted as a review of the head is none, and ends the wait", "[tools][forge]") {
     const boost::json::array old{bot_review(kOldHead, 0)};
     Seen s(with_words({.here = {bot_review(kHead, 0)}, .merged = {old, old}, .check = {}},
-                      {words(kNoQuota)},
+                      {review_words(kNoQuota)},
                       {}));
     const auto status = s.status();
     CHECK(has(status, "verdict: unreviewed"));
@@ -1429,17 +1452,133 @@ TEST_CASE("a check or comment that says so ends the wait too", "[tools][forge]")
         Seen stale(with_words(missing, {}, {before}));
         CHECK(has(stale.status(), "verdict: pending"));
         Seen done(with_words({.here = {bot_review(kHead)}, .merged = {old}, .check = {}},
-                             {words("Fine.")},
+                             {review_words("Fine.")},
                              {limit}));
         CHECK(has(done.status(), "verdict: green"));
     }
+}
+
+TEST_CASE("a green check that says the review did not happen is no review", "[tools][forge]") {
+    auto limited = bot_check("SUCCESS");
+    limited["title"] = "Review rate limited";
+    const boost::json::array old{bot_review(kOldHead)};
+    Seen s(with_words({.here = old, .merged = {}, .check = limited}, {}, {}));
+    const auto status = s.status();
+    CHECK(has(status, "verdict: unreviewed"));
+    CHECK(has(status, "review rate limited"));
+    Seen done(with_words({.here = {bot_review(kHead)}, .merged = {}, .check = limited}, {}, {}));
+    CHECK(has(done.status(), "verdict: green"));
+}
+
+TEST_CASE("a refusal of an earlier head is no sign of a review", "[tools][forge]") {
+    const boost::json::array usual{bot_review(kOldHead, 0)};
+    const ReviewCase none{.here = {}, .merged = {usual, usual}, .check = {}};
+    auto before = words(kNoQuota);
+    before["updatedAt"] = "2026-01-01T10:00:00Z";
+    Seen comment(with_words(none, {}, {before}));
+    comment.f.gh.on_json({"api", "graphql", "number=7"}, last_pr("reviews", words(kLongReview)));
+    CHECK(has(comment.status(), "verdict: pending"));
+    const ReviewCase refused{
+        .here = {bot_review(kOldHead, 0)}, .merged = {usual, usual}, .check = {}};
+    Seen review(with_words(refused, {review_words(kNoQuota, kOldHead)}, {}));
+    review.f.gh.on_json({"api", "graphql", "number=7"}, last_pr("reviews", words(kLongReview)));
+    CHECK(has(review.status(), "verdict: pending"));
+}
+
+TEST_CASE("a placeholder is no review yet", "[tools][forge]") {
+    const boost::json::array usual{bot_review(kOldHead, 0)};
+    const auto soon = words("<h3>Looking for bugs?</h3>\nCheck back in a few minutes. Revue's "
+                            "review agents are on it.");
+    Seen s(with_words({.here = {}, .merged = {usual, usual}, .check = {}}, {}, {soon}));
+    s.f.gh.on_json({"api", "graphql", "number=7"}, last_pr("reviews", words(kLongReview)));
+    CHECK(has(s.status(), "verdict: pending"));
+}
+
+TEST_CASE("an answer in a thread is no review of the head", "[tools][forge]") {
+    const ReviewCase c{.here = {reply(bot_review(kHead))}, .merged = {}, .check = {}};
+    auto v = boost::json::parse(c.json());
+    auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+    pr["reviews"] = boost::json::object{
+        {"nodes", boost::json::array{bot_review(kOldHead), reply(bot_review(kHead))}}};
+    CHECK(has(Seen(boost::json::serialize(v)).status(), "verdict: pending"));
+}
+
+TEST_CASE("what was said outside threads is named before a merge", "[tools][forge]") {
+    const ReviewCase done{.here = {bot_review(kHead)}, .merged = {}, .check = {}};
+    auto person = words("This breaks the import.", "ann");
+    person.at("author").at("__typename") = "User";
+    auto own = words("Ready.", "dev");
+    own.at("author").at("__typename") = "User";
+    own["viewerDidAuthor"] = true;
+    Seen s(with_words(done,
+                      {review_words("Outside the diff: a.cpp:3 leaks"), reply(review_words(""))},
+                      {person, own, words("Coverage 81 %", "covers")}));
+    const auto status = s.status();
+    CHECK(has(status, "verdict: green"));
+    CHECK(has(status, "said outside threads, by ann, revue: "));
+    Seen quiet(with_words(done, {review_words("")}, {own}));
+    CHECK_FALSE(has(quiet.status(), "said outside threads"));
+}
+
+TEST_CASE("a bot whose own check runs is waited for, but not for hours", "[tools][forge]") {
+    auto running = bot_check("");
+    running["status"] = "IN_PROGRESS";
+    running["completedAt"] = nullptr;
+    const ReviewCase c{.here = {bot_review(kOldHead)}, .merged = {}, .check = running};
+    CHECK(has(status_of(c, "2026-12-14T10:22:00Z"), "its check is still running"));
+    CHECK(has(status_of(c, "2026-12-14T10:22:00Z"), "verdict: pending"));
+    CHECK(has(status_of(c, "2026-12-14T10:40:00Z"), "verdict: unreviewed"));
+}
+
+TEST_CASE("a review GitHub requires may still come from the bot", "[tools][forge]") {
+    auto v = boost::json::parse(
+        ReviewCase{.here = {bot_review(kOldHead)}, .merged = {}, .check = {}}.json());
+    auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+    pr["reviewDecision"] = "REVIEW_REQUIRED";
+    pr["mergeStateStatus"] = "BLOCKED";
+    Seen s(boost::json::serialize(v));
+    CHECK(has(s.status(), "verdict: pending"));
+    s.at(kLater);
+    CHECK(has(s.status(), "verdict: unmergeable"));
+}
+
+TEST_CASE("a bot that only approves is not waited for", "[tools][forge]") {
+    const boost::json::array usual{bot_review("feed", 0)};
+    const auto asked = with_words({.here = {}, .merged = {usual, usual}, .check = {}}, {}, {});
+    const auto with = [&asked](const std::string& last) {
+        Seen s(asked);
+        s.f.gh.on_json({"api", "graphql", "number=7"}, last);
+        return s.status();
+    };
+    CHECK(has(with(last_pr("reviews", words(""))), "verdict: green"));
+    CHECK(has(with(last_pr("reviews", words("Automatically approved"))), "verdict: green"));
+    CHECK(has(with(last_pr("reviews", words(kLongReview))), "verdict: pending"));
+    auto on_lines = words("");
+    on_lines["comments"] = boost::json::object{
+        {"nodes", boost::json::array{boost::json::object{{"replyTo", nullptr}}}}};
+    CHECK(has(with(last_pr("reviews", on_lines)), "verdict: pending"));
+    CHECK(has(with(last_pr("reviews", reply(words("")))), "verdict: green"));
+}
+
+TEST_CASE("a bot whose check passed was there", "[tools][forge]") {
+    const ReviewCase passed{.here = {bot_review(kOldHead), bot_review(kOldHead, 1, "other")},
+                            .merged = {},
+                            .check = bot_check("SUCCESS")};
+    Seen s(passed.json(), kLater); // `other` did not come
+    s.f.gh.on_json({"api", "graphql", "number=12"},
+                   ReviewCase{.here = {bot_review(kOldHead)}, .merged = {}, .check = {}}.json());
+    CHECK(has(s.status(), "verdict: unreviewed"));
+    s.at("2026-12-14T10:05:00Z");
+    CHECK(has(s.status(), "verdict: pending"));
 }
 
 TEST_CASE("a bot without a check is waited for until its first review of the PR",
           "[tools][forge]") {
     const boost::json::array usual{bot_review("feed", 0)}; // at any commit, not the merged head
     const ReviewCase missing{.here = {}, .merged = {usual, usual, {}}, .check = {}};
-    const auto s = status_of(missing);
+    Seen waiting(with_words(missing, {}, {}));
+    waiting.f.gh.on_json({"api", "graphql", "number=7"}, last_pr("reviews", words(kLongReview)));
+    const auto s = waiting.status();
     CHECK(has(s, "verdict: pending"));
     CHECK(has(s, "2 of the last 3 merged PRs"));
     auto once = missing;
@@ -1525,7 +1664,10 @@ TEST_CASE("pr threads also shows what was said outside threads", "[tools][forge]
     auto own = words("mine", "dev");
     own.at("author").at("__typename") = "User";
     own["viewerDidAuthor"] = true;
-    pr["latestReviews"] = boost::json::object{{"nodes", boost::json::array{review, words("")}}};
+    auto before = review;
+    before["body"] = "an earlier summary";
+    pr["reviews"] =
+        boost::json::object{{"nodes", boost::json::array{before, review, reply(review_words(""))}}};
     pr["comments"] = boost::json::object{
         {"nodes", boost::json::array{own, words(std::string(5000, 'y'), "greta")}}};
     ForgeHarness f;
@@ -1534,7 +1676,11 @@ TEST_CASE("pr threads also shows what was said outside threads", "[tools][forge]
     CAPTURE(s);
     CHECK(has(s, "revue (review, COMMENTED, of a1b2c3d): Summary\n\n1. `a.cpp:3` leaks"));
     CHECK(has(s, "greta (comment): yyy"));
-    CHECK(has(s, "[… 1000 more bytes]"));
+    CHECK(has(s, "[… 1000 more bytes: all: true]"));
+    CHECK_FALSE(has(s, "an earlier summary"));
+    const auto whole =
+        f.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}, {"all", true}}).content;
+    CHECK_FALSE(has(whole, "more bytes"));
     CHECK_FALSE(has(s, "mine"));
 }
 
@@ -1558,6 +1704,14 @@ TEST_CASE("blame: what a failed job's log says about whose fault it is", "[tools
           infrastructure);
     CHECK(of("parser.cpp: warning\nfatal: unable to access: Could not resolve host: x\n") ==
           infrastructure);
+    // The file is named near the error, not in it: rustc, jest, eslint, ruff.
+    CHECK(of("error[E0425]: cannot find value `x`\n --> src/net/parser.cpp:3:5\n") == change);
+    CHECK(of("src/net/parser.cpp\n  3:5  error  'x' is not defined  no-undef\n") == change);
+    CHECK(of("src/net/parser.cpp:3:1: F401 unused import\nFound 1 error.\n") == change);
+    CHECK(of("FAILED: clock\n" + std::string(30, '\n') + "parser_test passed\n") == unrelated);
+    // A server the tests start themselves is no outage.
+    CHECK(of("Error: connection reset by peer 127.0.0.1:5432\n") == unrelated);
+    CHECK(of("Error: connect ECONNREFUSED: connection refused\n") == unrelated);
     // A retry that worked is not what it died of.
     CHECK(of("curl: connection reset by peer, retrying\nparser.cpp:3: error: no member\n") ==
           change);
@@ -1565,8 +1719,9 @@ TEST_CASE("blame: what a failed job's log says about whose fault it is", "[tools
 
 namespace {
 
-// status_failing.json whose PR changes `path`, with the failed job finished at `done`.
-std::string red(std::string_view path, std::string_view done = "2026-12-14T10:03:12Z") {
+// status_failing.json whose PR changes `path`, with the failed job re-run as `job`. The recorded
+// run still has a job going; without `busy` that one is over.
+std::string red(std::string_view path, int job = 102, bool busy = false) {
     auto v = boost::json::parse(gh_fixture("status_failing.json"));
     auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
     pr["files"] =
@@ -1580,7 +1735,13 @@ std::string red(std::string_view path, std::string_view done = "2026-12-14T10:03
                        .at("contexts")
                        .at("nodes")
                        .as_array()) {
-        c.as_object()["completedAt"] = done;
+        auto& check = c.as_object();
+        if (check.at("name").as_string() == "test") {
+            check["databaseId"] = job;
+        } else if (!busy) {
+            check["status"] = "COMPLETED";
+            check["conclusion"] = "SUCCESS";
+        }
     }
     return boost::json::serialize(v);
 }
@@ -1602,7 +1763,7 @@ TEST_CASE("a failure that names the change is never re-run", "[tools][forge]") {
 TEST_CASE("a failure elsewhere is re-run once, and red again it is real", "[tools][forge]") {
     Seen s(red("src/other.cpp"));
     s.f.gh.on_json({"api", "graphql", "number=12"}, red("src/other.cpp"));
-    s.f.gh.on_json({"api", "graphql", "number=12"}, red("src/other.cpp", "2026-12-14T10:20:00Z"));
+    s.f.gh.on_json({"api", "graphql", "number=12"}, red("src/other.cpp", 202));
     s.f.gh.on({"actions/jobs/102/logs"},
               {.exit_code = 0, .out = gh_fixture("job_log.txt"), .err = {}});
     s.f.gh.on({"run", "rerun", "9001", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
@@ -1612,10 +1773,21 @@ TEST_CASE("a failure elsewhere is re-run once, and red again it is real", "[tool
     CHECK(s.f.gh.count("run rerun 9001 --failed") == 1);
 }
 
+TEST_CASE("a re-run waits until the rest of the workflow run is over", "[tools][forge]") {
+    Seen s(red("src/other.cpp", 102, true));
+    s.f.gh.on_json({"api", "graphql", "number=12"}, red("src/other.cpp"));
+    s.f.gh.on({"actions/jobs/102/logs"},
+              {.exit_code = 0, .out = gh_fixture("job_log.txt"), .err = {}});
+    s.f.gh.on({"run", "rerun", "9001", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
+    CHECK(has(s.status(), "will be re-run once when the rest of their run is over"));
+    CHECK(s.f.gh.count("run rerun") == 0);
+    CHECK(has(s.status(), "re-ran the failed jobs once"));
+}
+
 TEST_CASE("what was red first is named once it is green on the same commit", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
-    REQUIRE(f.gh.state().claim_rerun(9001, "test"));
+    REQUIRE(f.gh.state().claim_rerun(9001, "test", {}));
     const auto s = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
     CHECK(has(s, "verdict: green"));
     CHECK(has(s, "red first, then green on the same commit: test"));
