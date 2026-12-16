@@ -28,8 +28,6 @@ public:
         }
         return std::string(ref);
     }
-
-    bool mentions_model(std::string_view) const override { return false; }
 };
 
 // The brief's TASK line names what each scripted agent does.

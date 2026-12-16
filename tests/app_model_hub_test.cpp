@@ -2,6 +2,7 @@
 // where prices come from, and that --max-cost still refuses what has none.
 
 #include "lol/app/model_hub.hpp"
+#include "lol/app/observers.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/provider/probe.hpp"
 
@@ -205,4 +206,19 @@ TEST_CASE("hub: a list that fails leaves the cost unknown and the turn running",
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
     REQUIRE(r.usage.records.size() == 1);
     CHECK_FALSE(r.usage.records[0].cost_usd.has_value());
+}
+
+TEST_CASE("ledger: a reply of unknown cost blanks the total and still counts toward the cap",
+          "[app]") {
+    int tripped = 0;
+    app::Ledger ledger{1.0, [&tripped](double) { ++tripped; }, {}};
+    ledger.on_usage({.usage = {.in = 10}, .cost_usd = 0.25, .ceiling_usd = 0.25});
+    CHECK(ledger.totals().cost_usd == 0.25);
+    // Cached tokens without a listed price: at most $0.80, shown as unknown.
+    ledger.on_usage({.usage = {.cache_read = 10}, .cost_usd = {}, .ceiling_usd = 0.8});
+    CHECK_FALSE(ledger.totals().cost_usd.has_value());
+    CHECK(tripped == 1);
+    ledger.on_usage({.usage = {.in = 10}, .cost_usd = 0.25, .ceiling_usd = 0.25});
+    CHECK_FALSE(ledger.totals().cost_usd.has_value()); // a part never passes for the whole
+    CHECK(tripped == 1);
 }

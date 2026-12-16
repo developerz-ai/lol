@@ -436,3 +436,40 @@ TEST_CASE("e2e: --json usage has the cost when the provider lists a price, for a
     }
     CHECK(priced == 1);
 }
+
+TEST_CASE("e2e: --max-cost counts cached tokens whose price the provider does not list", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({
+        {Call{"t0", "bash", R"({"command":"echo one"})"}},
+        {Say{"Ran past the cap.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+             "nothing.\nNext: nothing."}},
+    });
+    model.judge({ScriptedModel::met()});
+    const auto provider =
+        FakeProvider::start([answer = model.responder()](const HttpRequest& request) {
+            if (request.method == "GET") { // $100 a million in, no cache price
+                return HttpResponse{
+                    .status = 200,
+                    .content_type = "application/json",
+                    .body = R"({"data":[{"type":"model","id":"claude-e2e-1","pricing":)"
+                            R"({"prompt":"0.0001","completion":"0.0005"}}],"has_more":false})",
+                    .event_gap = {}};
+            }
+            auto reply = answer(request);
+            const std::string_view in = R"("input_tokens":120,)";
+            if (const auto at = reply.body.find(in); at != std::string::npos) {
+                reply.body.insert(at + in.size(), R"("cache_read_input_tokens":20000,)"); // ≤ $2
+            }
+            return reply;
+        });
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto ran =
+        world.run(repo->root(), {"--json", "--max-cost", "0.5", "-p", "run one command"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 3);
+    CHECK_FALSE(ran->out.contains("Ran past the cap"));
+}

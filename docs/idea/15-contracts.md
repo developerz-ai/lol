@@ -123,7 +123,7 @@ Tool-call repair before validation: names matched by alias, then case-, then sep
 - Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` → climb one rung of the escalation ladder ([03](03-agent-loop.md)); progress resets it; stop a thread only after rung 4 also makes no progress, with what was tried in Deferred.
 
 ## 5. Plain-language model selection
-The `main` model gets a `set_models` tool, only when the user's message mentions a model or provider:
+The `main` model always gets a `set_models` tool, and its description says to call it only when the user's message names a model or provider. It is not hidden otherwise: hiding it means guessing which words name a model ("just opus", "using glm 5.4"), a wrong guess silently ignores what the user asked for, and a tool that comes and goes re-bills the whole cached prompt each time:
 `{roles: {main?: ref, worker?: [ref], explore?: ref, judge?: ref, compact?: ref}, scope: "command" | "session" | "persist", only?: ref}`. `only` = every role uses that model ("with just opus"). The running command's main agent, judge and compactor do not switch: `session` and `persist` move them from the next user message, and the result names every role that did not change and `/model`. "using/with X" maps to `worker` only; `main` changes only when the words name the orchestrator ("X orchestrates", "main X") or say "just/only X" ([04](04-commands.md) § Dynamic). Default scope `command`: the override ends when the current `/planx`/`/feature`/prompt finishes; `session` until exit; `persist` writes the main model as the default like `/model` (the other roles last until exit). lol resolves each `ref` against the catalog (aliases → exact id → fuzzy: normalize case/punctuation, `kimi k3` matches `moonshotai/kimi-k3`, the provider word narrows by provider id/name, e.g. "from z.ai" → provider `zai`). Ambiguous → picks the match from the default profile, then the newest; reports the resolution in one line. 
 
 ## 6. `--json` events (one JSON object per line, stdout)
@@ -139,9 +139,10 @@ The `main` model gets a `set_models` tool, only when the user's message mentions
 {"t":"judge","verdict":"not_met","gaps":[…]}
 {"t":"done","exit":0,"report":"…"}
 ```
+`usage` events cover the agents only (main and subagents), one per reply; the reply that reaches `--max-cost` ends the run without one. The judge and the compactor spend too and send none, so the events add up to less than the run cost; the status line and `--max-cost` count every call. `cost_usd` is null when the price is unknown.
 
 ## 7. Pricing
-From the provider's model list when it publishes prices (OpenRouter `pricing`, routers that pass them through), else unknown: the status line shows blank, never `$0`. A router that reports usage as subscription shows `sub`.
+From the provider's model list when it publishes prices (OpenRouter `pricing`, routers that pass them through), else unknown: the status line shows blank, never `$0`, also when the cost of only some replies is unknown. `--max-cost` refuses a model without a price. When only a cache price is missing, the cap counts the most those tokens can cost: a cached read at the input price, a cache write at 1.25 times it (the five-minute cache, the only kind lol asks for). Limit: a reply for which the provider reports no token usage cannot be counted; `--max-turns` bounds that. A router that reports usage as subscription shows `sub`.
 
 ## 8. Heavy queue
 Slots = `max(1, min(cores / 4, (RAM_GB - 4) / 8))` (8 GB per gate, 4 GB kept for the desktop),  Ledger table `heavy_slots`; acquire = `BEGIN IMMEDIATE`, delete rows whose `pid` is dead (`kill(pid, 0)`), insert if count < slots, else wait on a 2 s timer (internal, not a model poll). External `heavy` on PATH → lol prefixes the command with `heavy --label lol` instead and skips its own ledger. Heavy classification: the command matches the repo's gate (from CLAUDE.md "Commands" block) or the built-in pattern (regex: `\b(test|check|verify|build|tsc|typecheck|cargo (test|build)|ctest|pytest|rspec|jest|vitest|go test|make)\b`).
