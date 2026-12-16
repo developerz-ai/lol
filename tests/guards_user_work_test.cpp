@@ -249,7 +249,11 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                              "don't touch calc.py, but delete notes.txt",
                              "drop notes.txt",
                              "drop calc.py and test.sh",
-                             "if you don't need it, delete it"}) {
+                             "if you don't need it, delete it",
+                             "Don't forget to delete notes.txt",
+                             "fix the parser and don't forget to remove the old files",
+                             "Don't stop until the old files are deleted",
+                             "Don't ask, delete a.txt or b.txt"}) {
         INFO(asks);
         CHECK(asks_to_remove(asks));
     }

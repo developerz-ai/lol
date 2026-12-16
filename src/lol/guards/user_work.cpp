@@ -214,6 +214,9 @@ bool asks_to_remove(std::string_view words) {
                                                              "please do not",
                                                              "please never"};
     static constexpr std::array<std::string_view, 2> kOr{"or", "oder"};
+    // "Don't forget to delete it" asks for it.
+    static constexpr std::array<std::string_view, 7> kGoAhead{
+        "forget", "hesitate", "stop", "ask", "wait", "worry", "mind"};
     const auto text = lower(words);
     bool forbidding = false; // the part before was, and its list goes on
     for (std::string_view rest = text; !rest.empty();) {
@@ -221,8 +224,8 @@ bool asks_to_remove(std::string_view words) {
         auto part = next_part(rest);
         const bool goes_on = from_here.substr(part.size()).starts_with(", ");
         part.remove_prefix(std::min(part.size(), part.find_first_not_of(" \t")));
-        const bool forbidden =
-            holds(part, kForbid, true) || (forbidding && holds(part, kOr, false));
+        const bool forbidden = (holds(part, kForbid, true) && !holds(part, kGoAhead, false)) ||
+                               (forbidding && holds(part, kOr, false));
         forbidding = (forbidden || forbidding) && goes_on;
         if (forbidden) {
             continue;

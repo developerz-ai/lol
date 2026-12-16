@@ -10,6 +10,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -325,6 +326,28 @@ TEST_CASE("e2e: what a run committed before it stopped is its work, later commit
     REQUIRE(r.result_of("w").starts_with("exit=0"));
     CHECK(run_part(judged.front()).contains("made.txt | +1 -0") == !pulled);
     CHECK_FALSE(run_part(judged.front()).contains("theirs.txt"));
+}
+
+TEST_CASE("e2e: what a run committed before lol was closed is its work, too", "[e2e]") {
+    const Rig r = rig({{bash("add", "echo made > made.txt && git add made.txt")},
+                       {bash("w", "git commit -qm made")},
+                       {bash("long", "touch started; sleep 60")},
+                       {report("Done.")}},
+                      {ScriptedModel::met()});
+    auto lol = r.world.start(r.repo.root(), {"-p", "make made.txt"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    for (int i = 0; i < 3000 && r.text("started") == "<gone>"; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    REQUIRE(r.text("started") != "<gone>");
+    lol->signal(SIGTERM);
+    REQUIRE(lol->wait(std::chrono::seconds{20}).has_value());
+    const auto again = r.run({"-c", "-p", "go on"});
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    const auto judged = r.judged();
+    REQUIRE(judged.size() == 1);
+    CHECK(run_part(judged.front()).contains("made.txt | +1 -0"));
 }
 
 TEST_CASE("e2e: what the user asks to be deleted or reset is, at once", "[e2e]") {

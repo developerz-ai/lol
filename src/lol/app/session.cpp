@@ -1681,6 +1681,17 @@ std::shared_ptr<const guards::UserWork> Session::user_work() const {
     return asked_to_remove_ ? nullptr : user_work_;
 }
 
+namespace {
+
+// Is `commit` HEAD or one before it?
+asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string commit) {
+    const auto r = co_await shell.run(std::format("git merge-base --is-ancestor {} HEAD", commit),
+                                      std::move(cwd));
+    co_return r && r->exit_code == 0;
+}
+
+} // namespace
+
 asio::awaitable<Session::Baseline> Session::baseline(agent::Shell& shell, fs::path cwd) {
     auto user_work = co_await agent::record_user_work(shell, cwd);
     auto commit = co_await agent::EvidenceCollector::start_commit(shell, cwd);
@@ -1936,8 +1947,13 @@ Outcome Session::run(Work work) {
         work.run.user_work = std::move(before.user_work);
     }
     // What it committed before it stopped is its work, too. Commits since then are not, and a
-    // rebase may have dropped the old start: then it counts from here.
-    if (work.run.start_commit.empty() || work.run.stop_commit != before.commit) {
+    // rebase may have dropped the old start: then it counts from here. A run that was closed or
+    // killed could not say where it stopped: its start holds while HEAD still builds on it.
+    const bool still_there = work.run.stop_commit.empty()
+                                 ? !work.run.start_commit.empty() &&
+                                       block_on(builds_on(*shell_, cwd_, work.run.start_commit))
+                                 : work.run.stop_commit == before.commit;
+    if (!still_there && !before.commit.empty()) {
         work.run.start_commit = before.commit;
     }
     work.run.stop_commit.clear();
@@ -2037,11 +2053,17 @@ Outcome Session::run(Work work) {
             set_unfinished(std::move(open));
         }
     }
-    if (auto open = unfinished(); open && !closing) {
+    if (auto open = unfinished()) {
         if (work.wake) {
             open->user_work = work.run.user_work; // what this one changed is not the user's
+            if (!open->stop_commit.empty() && open->stop_commit != before.commit) {
+                open->start_commit = before.commit; // the user committed before the news came
+            }
         }
-        open->stop_commit = block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
+        // Nothing waits for git while lol closes.
+        open->stop_commit = closing
+                                ? std::string{}
+                                : block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
         set_unfinished(std::move(open));
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
