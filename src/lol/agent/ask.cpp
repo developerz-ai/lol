@@ -121,13 +121,13 @@ std::string decision_line(const Decision& decision) {
 Asking::Asking(Asker& asker,
                bool may_ask,
                std::vector<Decision> earlier,
+               std::function<bool()> work_begun,
                std::function<std::string(std::string_view)> scrub)
-    : asker_(asker), may_ask_(may_ask), scrub_(std::move(scrub)), decisions_(std::move(earlier)) {
-}
-
-void Asking::changed() {
-    const std::scoped_lock lock(mutex_);
-    changed_ = true;
+    : asker_(asker)
+    , may_ask_(may_ask)
+    , work_begun_(std::move(work_begun))
+    , scrub_(std::move(scrub))
+    , decisions_(std::move(earlier)) {
 }
 
 std::vector<Decision> Asking::decisions() const {
@@ -143,7 +143,7 @@ boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
     bool screen = false;
     {
         const std::scoped_lock lock(mutex_);
-        if (asked_ || changed_) {
+        if (asked_ || work_begun_()) {
             co_return reply(call,
                             std::format("not asked: {}. Decide it yourself and name the decision "
                                         "in the report.",

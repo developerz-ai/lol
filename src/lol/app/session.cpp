@@ -7,7 +7,6 @@
 #include "lol/app/log.hpp"
 #include "lol/app/reaper.hpp"
 #include "lol/app/redact.hpp"
-#include "lol/app/tool_facts.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
@@ -154,33 +153,21 @@ public:
 
     using Judged = std::function<void(const agent::Verdict&)>;
 
-    // `changed`: main began the work (changes_something).
-    Checkpointing(agent::Observer& inner,
-                  Save save,
-                  std::function<void()> compacted,
-                  Judged judged,
-                  std::function<void()> changed)
+    Checkpointing(agent::Observer& inner, Save save, std::function<void()> compacted, Judged judged)
         : inner_(inner)
         , save_(std::move(save))
         , compacted_(std::move(compacted))
-        , judged_(std::move(judged))
-        , changed_(std::move(changed)) {}
+        , judged_(std::move(judged)) {}
 
     void on_text(std::string_view agent, std::string_view delta) override {
         inner_.on_text(agent, delta);
     }
 
     void on_tool(std::string_view agent, const provider::ToolCall& call) override {
-        if (changes_something(call)) {
-            changing_.insert(call.id);
-        }
         inner_.on_tool(agent, call);
     }
 
     void on_tool_result(std::string_view agent, const provider::ToolResult& result) override {
-        if (changing_.erase(result.call_id) > 0 && !result.is_error) {
-            changed_();
-        }
         inner_.on_tool_result(agent, result);
     }
 
@@ -223,8 +210,6 @@ private:
     Save save_;
     std::function<void()> compacted_;
     Judged judged_;
-    std::function<void()> changed_;
-    std::set<std::string> changing_; // calls in flight that will have begun the work
 };
 
 // User turns never stand side by side: what comes after an unanswered one joins it.
@@ -1076,6 +1061,7 @@ std::expected<void, Error> Session::resume_model(const std::string& model) {
 
 std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     fanout_.scrub_with(*scrubber_);
+    fanout_.add(facts_); // first: what the others show may follow from it
     if (ui != nullptr) {
         fanout_.add(*ui);
     }
@@ -1865,11 +1851,15 @@ Outcome Session::run(Work work) {
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
     bool at_work = false; // its record is complete, so what changes from here on is the run's
+    facts_.begin();
     std::optional<agent::Asking> asking;
     if (asker_ != nullptr) {
-        asking.emplace(*asker_, work.fresh, work.run.decided, [this](std::string_view text) {
-            return scrub_text(*scrubber_, text);
-        });
+        asking.emplace(
+            *asker_,
+            work.fresh,
+            work.run.decided,
+            [this] { return facts_.work_begun(); },
+            [this](std::string_view text) { return scrub_text(*scrubber_, text); });
     }
     const auto decided = [&asking] {
         return asking ? asking->decisions() : std::vector<agent::Decision>{};
@@ -1911,11 +1901,6 @@ Outcome Session::run(Work work) {
         [&](const agent::Verdict& verdict) {
             mark(verdict.gaps);
             save_work();
-        },
-        [&asking] {
-            if (asking) {
-                asking->changed();
-            }
         });
     agent::AgentSpec spec;
     spec.models = {model};

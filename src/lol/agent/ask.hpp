@@ -50,17 +50,17 @@ public:
 // The state of `ask` in one run. Any thread.
 class Asking {
 public:
-    // `may_ask`: the user just started this run. Otherwise the recommended options are taken at
-    // once, or `earlier`, when this run was asked before. `scrub` takes keys out of the answers.
+    // `work_begun`: too late to ask. `may_ask`: the user just started this run. Otherwise the
+    // recommended options are taken at once, or `earlier`, when this run was asked before. `scrub`
+    // takes keys out of the answers.
     Asking(Asker& asker,
            bool may_ask,
            std::vector<Decision> earlier,
+           std::function<bool()> work_begun,
            std::function<std::string(std::string_view)> scrub);
 
     [[nodiscard]] LocalTool tool();
 
-    // The run changed something: it is too late to ask.
-    void changed();
     [[nodiscard]] std::vector<Decision> decisions() const;
 
 private:
@@ -68,11 +68,11 @@ private:
 
     Asker& asker_;
     bool may_ask_;
+    std::function<bool()> work_begun_;
     std::function<std::string(std::string_view)> scrub_;
     mutable std::mutex mutex_;
     std::vector<Decision> decisions_;
     bool asked_ = false; // in this run, since it last started
-    bool changed_ = false;
 };
 
 } // namespace lol::agent

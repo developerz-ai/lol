@@ -51,11 +51,15 @@ std::string same(std::string_view text) {
     return std::string{text};
 }
 
+bool not_yet() {
+    return false;
+}
+
 } // namespace
 
 TEST_CASE("ask: what is no question is refused and leaves the one chance", "[agent]") {
     FakeAsker asker;
-    Asking asking{asker, true, {}, same};
+    Asking asking{asker, true, {}, not_yet, same};
     for (const std::string_view bad :
          {R"({})",
           R"({"questions":[]})",
@@ -78,7 +82,7 @@ TEST_CASE("ask: what is no question is refused and leaves the one chance", "[age
 
 TEST_CASE("ask: once, and not after a change", "[agent]") {
     FakeAsker asker;
-    Asking asking{asker, true, {}, same};
+    Asking asking{asker, true, {}, not_yet, same};
     const auto first = call(asking, kOne);
     CHECK(first.result.content.starts_with("1. Color?: red (chosen by the user)"));
     CHECK(asking.decisions().size() == 1);
@@ -87,8 +91,7 @@ TEST_CASE("ask: once, and not after a change", "[agent]") {
     CHECK_FALSE(second.malformed);
     CHECK(second.result.content.contains("a run asks once"));
 
-    Asking late{asker, true, {}, same};
-    late.changed();
+    Asking late{asker, true, {}, [] { return true; }, same};
     CHECK(call(late, kOne).result.content.contains("the work has begun"));
     CHECK(asker.asked == 1);
     CHECK(late.decisions().empty());
@@ -97,11 +100,11 @@ TEST_CASE("ask: once, and not after a change", "[agent]") {
 TEST_CASE("ask: a run nobody just started takes the first options, or the earlier answers",
           "[agent]") {
     FakeAsker asker;
-    Asking wake{asker, false, {}, same};
+    Asking wake{asker, false, {}, not_yet, same};
     CHECK(call(wake, kOne).result.content.starts_with("1. Color?: blue (default, no answer)"));
     CHECK(asker.last == wake.decisions());
     const std::vector<Decision> earlier{{.question = "Size?", .answer = "big", .by_user = true}};
-    Asking resumed{asker, false, earlier, same};
+    Asking resumed{asker, false, earlier, not_yet, same};
     CHECK(call(resumed, kOne).result.content.starts_with("1. Size?: big (chosen by the user)"));
     CHECK(resumed.decisions() == earlier);
     CHECK(asker.asked == 0);
@@ -109,7 +112,7 @@ TEST_CASE("ask: a run nobody just started takes the first options, or the earlie
 
 TEST_CASE("ask: an answer is scrubbed before anyone gets it", "[agent]") {
     FakeAsker asker;
-    Asking asking{asker, true, {}, [](std::string_view) { return std::string{"CLEAN"}; }};
+    Asking asking{asker, true, {}, not_yet, [](std::string_view) { return std::string{"CLEAN"}; }};
     CHECK_FALSE(call(asking, kOne).result.content.contains("red"));
     CHECK(asker.last.at(0).answer == "CLEAN");
     CHECK(asking.decisions().at(0).answer == "CLEAN");

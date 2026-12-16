@@ -103,7 +103,7 @@ PicksForm::render(std::size_t width, std::chrono::seconds left, const Style& sty
         out.push_back(
             "     " +
             style.paint(Tone::bold,
-                        "▸ " + text::truncate(one_line(p.answer()), width > 17 ? width - 7 : 10)) +
+                        "▸ " + text::truncate(one_line(p.answer()), width > 22 ? width - 12 : 8)) +
             style.paint(Tone::dim,
                         p.own.empty() ? std::format("  {}/{}", p.chosen + 1, p.options.size())
                                       : ""));

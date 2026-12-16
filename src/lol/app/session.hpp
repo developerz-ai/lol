@@ -16,6 +16,7 @@
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/run_facts.hpp"
 #include "lol/app/shell.hpp"
 #include "lol/app/startup.hpp"
 #include "lol/app/tool_services.hpp"
@@ -489,6 +490,7 @@ private:
     prompt::Library library_;
     std::unique_ptr<agent::ProjectContext> project_;
     std::unique_ptr<SkillIndex> skills_; // reads project_ and library_
+    RunFacts facts_;
     Fanout fanout_;
     class Resolver;
     std::unique_ptr<Resolver> resolver_;
