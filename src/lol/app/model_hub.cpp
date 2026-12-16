@@ -1,13 +1,28 @@
 #include "lol/app/model_hub.hpp"
 
+#include "lol/app/log.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/probe.hpp"
 #include "lol/provider/quirks.hpp"
 
+#include <boost/asio/cancel_after.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
+#include <chrono>
 #include <format>
 #include <utility>
 
 namespace lol::app {
+
+namespace asio = boost::asio;
+
+namespace {
+
+constexpr auto kPriceWait = std::chrono::seconds{5};
+
+} // namespace
 
 std::optional<ModelRef> split_ref(std::string_view ref) {
     const auto slash = ref.find('/');
@@ -141,6 +156,11 @@ ModelHub::router(const ModelRef& ref) {
     co_return raw;
 }
 
+bool ModelHub::first_listing(std::string_view provider_name) {
+    const std::scoped_lock lock(mutex_);
+    return listed_.emplace(provider_name).second;
+}
+
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     const auto ref = split_ref(request.model);
@@ -149,8 +169,18 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         e.message = std::format("model {} is not provider/model", request.model);
         co_return std::unexpected(std::move(e));
     }
+    auto info = deps_.catalog.find(ref->provider, ref->model);
+    if (!deps_.priced_only && !info && first_listing(ref->provider)) {
+        // The reply's cost comes from the catalog, which an exact ref has not loaded yet. Once
+        // per provider and bounded: without a price the cost stays blank, the turn still runs.
+        auto listed = co_await asio::co_spawn(co_await asio::this_coro::executor,
+                                              models(ref->provider),
+                                              asio::cancel_after(kPriceWait, asio::use_awaitable));
+        if (!listed) {
+            log::warn("no prices for {}: {}", ref->provider, listed.error().message);
+        }
+    }
     if (deps_.priced_only) {
-        auto info = deps_.catalog.find(ref->provider, ref->model);
         if (!info || !info->pricing) {
             // Not listed or priced yet: list the provider once, then look again.
             if (auto listed = co_await models(ref->provider); !listed) {

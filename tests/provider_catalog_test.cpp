@@ -426,10 +426,19 @@ TEST_CASE("probe: list shapes and dialect choice", "[provider][probe]") {
 TEST_CASE("probe: a refused key is an error and is not cached", "[provider][probe]") {
     FakeTransport t;
     MemoryKv kv;
+    const auto router = ep("mar", "https://router.example.test");
     t.push(response(401, "invalid key"));
-    const auto r = run(probe(t, kv, ep("mar", "https://router.example.test")));
+    t.push(response(401, "invalid x-api-key"));
+    const auto r = run(probe(t, kv, router));
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().status == 401);
+    CHECK(kv.values.empty());
+
+    t.push(response(401, "invalid key")); // and no list at all the Anthropic way: still refused
+    t.push(response(404, "not found"));
+    const auto again = run(probe(t, kv, router));
+    REQUIRE_FALSE(again.has_value());
+    CHECK(again.error().status == 401);
     CHECK(kv.values.empty());
 }
 
@@ -458,9 +467,20 @@ TEST_CASE("probe: Anthropic itself, OpenAI itself, and a list that is missing",
           "[provider][probe]") {
     FakeTransport t;
     MemoryKv kv;
+    t.push(response(401, R"({"type":"error","error":{"type":"authentication_error"}})"));
     t.push(ok(kAnthropicPage2));
     CHECK(*run(probe(t, kv, ep("anthropic", "https://api.anthropic.com"))) ==
           Capabilities{.anthropic = true});
+    // One way at a time: a router that speaks both answers in the shape the headers ask for.
+    REQUIRE(t.requests.size() == 2);
+    const auto has = [](const lol::net::Request& q, std::string_view name) {
+        return std::ranges::any_of(q.headers, [&](const auto& h) { return h.name == name; });
+    };
+    CHECK(has(t.requests[0], "authorization"));
+    CHECK_FALSE(has(t.requests[0], "anthropic-version"));
+    CHECK_FALSE(has(t.requests[0], "x-api-key"));
+    CHECK(has(t.requests[1], "anthropic-version"));
+    CHECK_FALSE(has(t.requests[1], "authorization"));
 
     t.push(ok(kOpenAiList));
     CHECK(*run(probe(t, kv, ep("openai", "https://api.openai.com/v1"))) ==

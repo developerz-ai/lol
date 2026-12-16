@@ -176,3 +176,79 @@ TEST_CASE("the DOM exposes classes and attributes for the search parsers", "[too
     CHECK(links[0]->attr("href") == "h");
     CHECK(text_of(*doc) == "T");
 }
+
+TEST_CASE("a template inside a template stays inert to the outer end tag", "[tools][web][html]") {
+    const auto md = extract("<template x-for=\"a in b\"><template x-if=\"a\"></template>"
+                            "<p>Draft</p></template><p>real</p>",
+                            "https://a.example/",
+                            false)
+                        .markdown;
+    CHECK(md == "real");
+}
+
+TEST_CASE("only real template tags nest", "[tools][web][html]") {
+    const auto md = [](std::string_view inert) {
+        return extract(std::format("<div><template>{}</template><p>real</p></div>", inert),
+                       "https://a.example/",
+                       false)
+            .markdown;
+    };
+    CHECK(md("<!-- <template> -->") == "real");
+    CHECK(md("<i title=\"<template>\">x</i>") == "real");
+    CHECK(md("<script>var t = '<template>';</script>") == "real");
+    CHECK(md("<script>var t = '</script-x><template>';</script>") == "real");
+    CHECK(md("<iframe><template></iframe>") == "real"); // an iframe's fallback is raw text
+    CHECK(md("<!-- </template> --><p>Draft</p>") == "real");
+    CHECK(md("</div><p>Draft</p>") == "real");
+}
+
+TEST_CASE("links in dropped chrome do not count against the block around them",
+          "[tools][web][html]") {
+    std::string toc;
+    for (int i = 0; i < 40; ++i) {
+        toc += "<a href=\"/s\">A section of this long guide</a> ";
+    }
+    const auto page =
+        extract("<body><div><div><nav>" + toc +
+                    "</nav><p>The guide itself, which is long, detailed, and what the reader came "
+                    "for, with several clauses, so it wins the vote.</p></div></div><section><div>"
+                    "<p>A short teaser for something else entirely.</p></div></section></body>",
+                "https://a.example/");
+    CHECK(page.markdown.find("The guide itself") != std::string::npos);
+}
+
+TEST_CASE("hidden text casts no vote", "[tools][web][html]") {
+    constexpr std::string_view kList = "a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t";
+    for (const auto& hidden :
+         {std::format("<p hidden>{}</p>", kList),
+          std::format("<p>And a second one.<span hidden>{}</span></p>", kList)}) {
+        CAPTURE(hidden);
+        const auto page = extract(
+            std::format("<body><section><div><p>A short visible teaser line here.</p>{}</div>"
+                        "</section><article-body><div><p>The real text of the page, in one longer "
+                        "visible paragraph.</p></div></article-body></body>",
+                        hidden),
+            "https://a.example/");
+        CHECK(page.markdown.find("The real text of the page") != std::string::npos);
+    }
+}
+
+TEST_CASE("hidden list items, rows, cells and code parts are dropped", "[tools][web][html]") {
+    const auto md = [](std::string_view html) {
+        return extract(html, "https://a.example/", false).markdown;
+    };
+    CHECK(md("<ul><li>a</li><li hidden>no</li><li>b</li></ul>") == "- a\n- b");
+    CHECK(md("<table><tr><td>a</td><td style=\"display:none\">no</td><td>b</td></tr>"
+             "<tr hidden><td>no</td><td>no</td></tr></table>") == "| a | b |\n| --- | --- |");
+    CHECK(md("<table><tbody><tr><td>a</td></tr></tbody><tbody hidden><tr><td>no</td></tr></tbody>"
+             "</table>") == "| a |\n| --- |");
+    // aria-hidden hides a cell from readers, not from the layout: the next one keeps its column
+    CHECK(md("<table><tr><th>a</th><th>b</th><th>c</th></tr><tr><td>1</td>"
+             "<td aria-hidden=\"true\">no</td><td>3</td></tr></table>") ==
+          "| a | b | c |\n| --- | --- | --- |\n| 1 |  | 3 |");
+    CHECK(md("<pre><button>Copy</button>x = 1</pre>") == "```\nx = 1\n```");
+    CHECK(md("<pre><span aria-hidden=\"true\">12</span>x = 1</pre>") == "```\nx = 1\n```");
+    CHECK(md("<p><code>a<span hidden>no</span>b</code></p>") == "`ab`");
+    // a highlighter's class names are not chrome
+    CHECK(md("<pre><span class=\"related\">kept</span></pre>") == "```\nkept\n```");
+}

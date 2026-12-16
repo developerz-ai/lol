@@ -294,6 +294,7 @@ private:
     ToolTier main_tools_;
     ToolTier read_only_tools_;
     std::unique_ptr<ProcessShell> shell_;
+    std::unique_ptr<ProcessShell> probe_shell_; // repo_probe_'s: gives up on a hung git soon
 
     // Started by probe_repo(); each is taken once, a later need probes again.
     struct RepoProbe {

@@ -117,19 +117,23 @@ void sweep_stale_locks(const fs::path& dir) {
     }
 }
 
+// One git or gh call the start waits for. A slower one costs the first request its answer, not the
+// start: the model is told that git did not answer, or has no pr tools.
+constexpr auto kProbeLimit = std::chrono::seconds{10};
+
 // The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. Blocks: for the pool.
 asio::awaitable<bool> forge_available(fs::path repo_root) {
     if (repo_root.empty()) {
         co_return false;
     }
     const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
-    const auto url = run_command(remote, repo_root, std::chrono::seconds{10});
+    const auto url = run_command(remote, repo_root, kProbeLimit);
     if (!url || url->exit != 0 || !url->out.contains("github.com")) {
         co_return false;
     }
     // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
     const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
-    const auto authed = run_command(gh_auth, repo_root, std::chrono::seconds{10});
+    const auto authed = run_command(gh_auth, repo_root, kProbeLimit);
     if (!authed || authed->exit != 0) {
         log::warn("forge tools off: gh auth token: {}", authed ? authed->err : authed.error());
         co_return false;
@@ -222,12 +226,6 @@ public:
             return std::unexpected(found.error().message);
         }
         return found->ref();
-    }
-
-    [[nodiscard]] bool mentions_model(std::string_view text) const override {
-        return std::ranges::any_of(providers_,
-                                   [&](const auto& p) { return text.contains(p.name); }) ||
-               text.contains("model");
     }
 
 private:
@@ -450,13 +448,14 @@ std::expected<void, Error> Session::open_config() {
 // checkout is known: each takes milliseconds, most of the time to the first token.
 void Session::probe_repo() {
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
-    repo_probe_.environment =
-        asio::co_spawn(io_, agent::probe_environment(*shell_, cwd_, {}, {}), asio::use_future);
+    probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kProbeLimit);
+    repo_probe_.environment = asio::co_spawn(
+        io_, agent::probe_environment(*probe_shell_, cwd_, {}, {}), asio::use_future);
     repo_probe_.forge =
         asio::co_spawn(blocking_.get_executor(), forge_available(repo_root_), asio::use_future);
     if (launch_.run.headless) { // a REPL's first run may start minutes from now
         repo_probe_.start_commit = asio::co_spawn(
-            io_, agent::EvidenceCollector::start_commit(*shell_, cwd_), asio::use_future);
+            io_, agent::EvidenceCollector::start_commit(*probe_shell_, cwd_), asio::use_future);
     }
 }
 
