@@ -13,7 +13,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::app {
@@ -67,6 +69,8 @@ private:
     [[nodiscard]] const config::Provider* find(std::string_view name) const;
     boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
     router(const ModelRef& ref);
+    // True once per provider: stream() lists it for its prices.
+    [[nodiscard]] bool first_listing(std::string_view provider_name);
 
     std::vector<config::Provider> providers_;
     config::KeyResolver& keys_;
@@ -75,6 +79,7 @@ private:
     std::map<std::string, std::string, std::less<>> resolved_keys_;                 // provider →
     std::map<std::string, std::unique_ptr<provider::Provider>, std::less<>> live_;  // name|dialect
     std::map<std::string, std::unique_ptr<provider::Router>, std::less<>> routers_; // ref →
+    std::set<std::string, std::less<>> listed_; // asked for prices once, whatever the answer
 };
 
 // "anthropic/claude-x: …" style config error for a provider name that is not configured.
