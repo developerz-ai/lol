@@ -466,6 +466,7 @@ private:
     mutable std::mutex agent_mutex_;
     agent::Agent* agent_ = nullptr;
     std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
+    bool end_saved_ = true;                // the last run's end is in lol.db
     agent::CompactPolicy autocompact_;     // guarded by agent_mutex_
     std::function<void()> waker_;          // guarded by agent_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check

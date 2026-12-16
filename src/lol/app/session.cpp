@@ -423,7 +423,8 @@ Session::~Session() {
     // mark the live window's session done.
     if (session_id_ != 0 && lock_) {
         const std::scoped_lock lock(db_mutex_);
-        if (!unfinished_) { // else the status says how its run ended
+        // Else the status says how its run ended, or that its end is not in lol.db.
+        if (!unfinished_ && end_saved_) {
             if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
                 log::warn("session status: {}", ok.error().message);
             }
@@ -1776,7 +1777,9 @@ Outcome Session::run(Work work) {
     }
     resumed_ = false;
     mark(work.run.gaps);
-    save_work("active");
+    // News about a run that stopped does not end that run: its status stays what it was.
+    const bool aside = work.wake && before_run;
+    save_work(aside ? "" : "active");
 
     // A headless run asked while lol opened. Complete before the model can edit anything.
     const auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
@@ -1847,7 +1850,8 @@ Outcome Session::run(Work work) {
         }
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
-    if (!save_messages(history_, work_json(), status)) {
+    end_saved_ = save_messages(history_, work_json(), aside ? "" : status);
+    if (!end_saved_) {
         fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
                           "step that was (see ~/.lol/logs/)");
     }

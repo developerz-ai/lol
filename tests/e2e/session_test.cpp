@@ -545,7 +545,7 @@ TEST_CASE("session: pruning an old session takes its snapshots and nothing else"
 
 TEST_CASE("session: a run whose end cannot be saved is not marked done", "[app][e2e]") {
     const Rig r({{Call{"a", "read", R"({"path":"calc.sh"})"}}, {report("THE-END")}});
-    const auto session = open_session(r.repo.root());
+    auto session = open_session(r.repo.root());
     auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
     REQUIRE(db.has_value());
     // As a full disk does: the last message does not fit, a smaller write still would.
@@ -553,8 +553,51 @@ TEST_CASE("session: a run whose end cannot be saved is not marked done", "[app][
                      "WHEN NEW.content_json LIKE '%THE-END%' "
                      "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
     CHECK(session->run_line("THE-GOAL").exit == app::Exit::done);
-    const auto stored = store::sessions::get(*db, session->id());
-    REQUIRE(stored.has_value());
-    CHECK(stored->run_json.contains("THE-GOAL")); // a resume goes on with it
-    CHECK(stored->status == "active");
+    const auto id = session->id();
+    for (const bool closed : {false, true}) {
+        INFO("closed " << closed);
+        if (closed) {
+            session.reset();
+        }
+        const auto stored = store::sessions::get(*db, id);
+        REQUIRE(stored.has_value());
+        CHECK(stored->run_json.contains("THE-GOAL")); // a resume goes on with it
+        CHECK(stored->status == "active");
+    }
+}
+
+TEST_CASE("session: news after a run that stopped does not mark that run done", "[app][e2e]") {
+    const ScriptedModel::Turn start{
+        Call{"b", "bash", R"({"command":"cat pipe","background":true})"}};
+    Rig r({start}); // the next request gets a 500
+    const auto pipe = r.repo.root() / "pipe";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    auto session = open_session(r.repo.root());
+    std::binary_semaphore woken{0};
+    std::atomic_flag once; // it may be called more than once
+    session->on_wake([&] {
+        if (!once.test_and_set()) {
+            woken.release();
+        }
+    });
+    REQUIRE(session->run_line("THE-GOAL").exit == app::Exit::config);
+    r.model.main({start, {report("heard it")}});
+    std::ofstream(pipe) << "LATE\n";
+    REQUIRE(woken.try_acquire_for(20s));
+    CHECK(session->run_wake().exit == app::Exit::done);
+    CHECK(r.requests_with("LATE\\n") >= 1);
+
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto id = session->id();
+    for (const bool closed : {false, true}) {
+        INFO("closed " << closed);
+        if (closed) {
+            session.reset();
+        }
+        const auto stored = store::sessions::get(*db, id);
+        REQUIRE(stored.has_value());
+        CHECK(stored->run_json.contains("THE-GOAL"));
+        CHECK(stored->status.starts_with("stopped: "));
+    }
 }
