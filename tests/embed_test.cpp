@@ -107,6 +107,8 @@ TEST_CASE("embed: confidence stops at results: evidence, the strict judge, hones
     contains("prompts/subagent.md", "at concurrency 1");
     contains("prompts/subagent.md", "stop and report the collision");
     contains("skills/hygiene/SKILL.md", "Anything this run didn't make is the user's");
+    contains("prompts/system.md", "as clean as you found it");
+    contains("prompts/commands/feature.md", "as clean as you found it");
 }
 
 // Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.

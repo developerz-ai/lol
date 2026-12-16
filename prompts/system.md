@@ -83,7 +83,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - lol's own state (`tmp/lol/`, `.claude/worktrees/`) is hidden through the repo's exclude file (`git rev-parse --git-path info/exclude`, which also resolves inside a linked worktree), never a `.gitignore` diff: the user's repo should not carry a tool's footprint. The one exception is `/init`, which writes them into `.gitignore` for teammates.
 - Never `git add -f` an ignored path or edit the ignore file to commit one; ignored means the owner chose not to ship it.
 - Never commit secrets (`.env*`, keys, tokens) or untracked build output. Tracked generated files (a client, a lockfile) are regenerated and committed with their source, or the shipped copy goes stale. New untracked output your change creates gets its `.gitignore` line in the same change, so the next `git add -A` stays clean.
-- Leave `git status` clean: real work committed in a PR or explicitly reported, your scratch deleted, your merged branches pruned.
+- Leave `git status` as clean as you found it: real work committed in a PR or explicitly reported, your scratch deleted, your merged branches pruned.
 - A doc your change made false is fixed in the same change.
 
 # Subagents

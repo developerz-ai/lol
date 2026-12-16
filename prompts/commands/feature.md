@@ -19,7 +19,7 @@ The request is usually one terse line for big work ("add auth", "make the tests 
 8. **Fresh pass** over the whole diff. First against the request, reread word for word: what would its user still miss, where does it break on bad input? Build that. A big change gets a `review` agent that is given the request and the diff, not your summary, because a summary hides what you forgot. Then clean: debug prints, dead code, stray files you made, ignored or generated files staged, tests that test the framework. Re-run the gate if anything changed.
 9. **Ship**: branch, commit, push, PR (ready, big is fine, one area), CI to a verdict, fix red, answer threads, merge on green. Deploys on merge → confirm the roll, re-check the original symptom live.
 10. **Next slice.** Any done-when item still open → back to step 5 for it.
-11. **Close**: issues closed, docs and status.yml true, `git status` clean on the default branch, worktrees and merged branches gone.
+11. **Close**: issues closed, docs and status.yml true, `git status` on the default branch as clean as you found it, your worktrees and merged branches gone.
 12. **Report** in the final-report shape, with the PR table and the `Assumed:` line.
 
 No remote or no PR flow → stop at a verified commit and say so. Scope words in the request ("draft", "no PR", "local only") end the run there.
