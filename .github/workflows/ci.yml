@@ -90,7 +90,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold shellcheck clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19
+          sudo apt-get install -y -qq --no-install-recommends ninja-build ccache mold shellcheck clang-19 libclang-rt-19-dev clang-format-19 clang-tidy-19 llvm-19
           for tool in clang-format clang-tidy; do sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; done
           # TSan maps fixed shadow ranges; the runner's 32-bit mmap ASLR entropy breaks older runtimes.
           sudo sysctl -q vm.mmap_rnd_bits=28
@@ -127,7 +127,7 @@ jobs:
       # summary. The strict budgets are bench/run.sh's, on a quiet box. A release build (sanitizers
       # would distort the ratio), on one compiler (the kernels are the same code).
       - name: Kernel bench
-        if: matrix.name == 'gcc-14'
+        if: matrix.name == 'clang-19' # the faster compiler leg; its LTO link needs llvm-19
         run: |
           source bench/lib.sh
           kernels=$(build_release_target lol_bench_kernels)
