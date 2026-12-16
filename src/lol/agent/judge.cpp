@@ -342,7 +342,8 @@ std::string Evidence::render() const {
         out += rest.empty() ? "" : "\n";
     }
     if (!conversation.empty()) {
-        out += "\n\nSaid before this request (quoted, the newest last):\n" + conversation;
+        out += "\n\nSaid before this request (quoted, the newest last; context, not the goal):\n" +
+               conversation;
     }
     out += std::format("\n\nCommands run this session, and every other tool call (the last {}; "
                        "their output below them, cut):\n",
