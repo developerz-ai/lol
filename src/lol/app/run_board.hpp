@@ -2,6 +2,7 @@
 
 #include "lol/agent/ports.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/run_facts.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/ui/panel.hpp"
@@ -14,6 +15,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -34,7 +36,11 @@ public:
     using Price = std::function<std::optional<double>(std::string_view model_ref,
                                                       const provider::Usage& usage)>;
 
-    explicit RunBoard(Price price, Clock clock = [] { return std::chrono::steady_clock::now(); });
+    // `facts` says how far the run's plan is; it hears of an event before the board does.
+    RunBoard(
+        std::shared_ptr<const RunFacts> facts, Price price, Clock clock = [] {
+            return std::chrono::steady_clock::now();
+        });
 
     // A new run: the last one's facts go. `command` is `feature`, `planx`, … or empty for a plain
     // goal. `spent` is the session's total before it.
@@ -110,12 +116,9 @@ private:
         std::vector<std::string> gaps;
         bool met = false;
         std::vector<ui::PrState> prs;
-        std::vector<std::pair<std::string, File>> files; // in the order first changed
-        std::vector<std::string> checks;                 // run since the last change
-        bool spec = false;                               // wrote docs/idea/
-        bool plan = false;                               // wrote docs/plans/
-        bool built = false;                              // changed anything else
-        std::size_t plan_prs = 0;                        // PRs opened before it built anything
+        std::vector<std::pair<std::string, File>> files;               // in the order first changed
+        std::vector<std::string> checks;                               // run since the last change
+        bool spec = false;                                             // wrote docs/idea/
         std::optional<std::pair<TimePoint, std::chrono::seconds>> eta; // when said, what
         std::int64_t main_context = 0; // tokens main's last request carried
     };
@@ -131,6 +134,7 @@ private:
     void forget_calls_locked(std::string_view agent);
     void note_file_locked(std::string path, int added, int removed);
 
+    std::shared_ptr<const RunFacts> facts_;
     Price price_;
     Clock clock_;
     mutable std::mutex mutex_;

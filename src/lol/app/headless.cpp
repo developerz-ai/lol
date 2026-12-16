@@ -224,10 +224,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                           return session_ptr->price(model_ref, usage);
                       });
 
-    RunBoard board([&session_ptr](std::string_view model_ref,
-                                  const provider::Usage& usage) -> std::optional<double> {
-        return session_ptr == nullptr ? std::nullopt : session_ptr->price(model_ref, usage);
-    }); // outlives the session, whose agents report to it to the end
+    std::optional<RunBoard> opened_board; // outlives the session, whose agents report to the end
     auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = {}, .resume_id = {}},
                                  run.json ? &json : nullptr);
     if (!session) {
@@ -246,6 +243,11 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                                          .judge = staff.judge});
     }
 
+    auto& board = opened_board.emplace(
+        (*session)->facts(),
+        [&session = **session](std::string_view model_ref, const provider::Usage& usage) {
+            return session.price(model_ref, usage);
+        });
     (*session)->observers().add(board);
     const auto invocation = agent::parse_input(prompt, agent::imports::CommandCatalog{});
     board.begin(std::string{agent::first_line((*session)->scrubber().scrub(prompt))},

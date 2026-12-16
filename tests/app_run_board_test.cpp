@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,7 +18,9 @@ namespace {
 
 struct Rig {
     std::chrono::steady_clock::time_point now{};
-    RunBoard board{[](std::string_view model, const provider::Usage&) {
+    std::shared_ptr<RunFacts> facts = std::make_shared<RunFacts>("/repo");
+    RunBoard board{facts,
+                   [](std::string_view model, const provider::Usage&) {
                        return model == "p/priced" ? std::optional{0.5} : std::nullopt;
                    },
                    [this] { return now; }};
@@ -32,9 +35,12 @@ struct Rig {
         c.id = std::to_string(++next_id);
         c.name = std::move(name);
         c.args = boost::json::parse(args).as_object();
+        const provider::ToolResult result{
+            .call_id = c.id, .content = std::move(text), .is_error = error};
+        facts->on_tool(agent, c);
+        facts->on_tool_result(agent, result);
         board.on_tool(agent, c);
-        board.on_tool_result(agent,
-                             {.call_id = c.id, .content = std::move(text), .is_error = error});
+        board.on_tool_result(agent, result);
     }
 
     void todo(std::string_view items) {
@@ -47,6 +53,10 @@ struct Rig {
 
     void bash(std::string_view command, std::string text) {
         tool("main", "bash", R"({"command":")" + std::string{command} + "\"}", std::move(text));
+    }
+
+    void write(std::string_view path) {
+        tool("main", "write", R"({"path":")" + std::string{path} + "\"}", "wrote 3 lines to it");
     }
 
     [[nodiscard]] std::string stages() {
@@ -83,7 +93,7 @@ TEST_CASE("app board: what is not known is left out", "[app]") {
 TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     Rig r;
     r.board.begin("add auth", "", {});
-    r.edit("docs/plans/2026/12/16/101-auth/overview.md");
+    r.write("docs/plans/2026/12/16/101-auth/overview.md");
     CHECK(r.stages() == "plan* build  ship  ");
     r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
     CHECK(r.stages() == "plan+ merged* build  ship  ");
@@ -97,9 +107,11 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan+ merged+ build+ ship+ ");
     CHECK(r.board.view({}, std::nullopt).prs_merged == 2);
 
+    r.facts->begin({});
     r.board.begin("docs/plans/x", "feature", {});
     r.edit("docs/plans/x/status.yml"); // keeping a plan true is not planning
     CHECK(r.stages() == "build* ship  ");
+    r.facts->begin({});
     r.board.begin("price page", "planx", {});
     CHECK(r.stages() == "plan* ");
 }

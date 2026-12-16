@@ -29,7 +29,7 @@ heavy_queue(id, pid, pid_start, host, repo, cmd, requested_at)   -- FIFO waiters
 procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started_at)  -- child groups to reap after a crash
 ```
 `scope` is the retention key (repo root, else cwd). `cost_usd` is NULL while no price is known (shown blank, never `$0`); on a session it includes its subagents, and `tokens_subs` is their tokens.
-- `run_json` = the unfinished run (goal, done-when, gaps, its command's model, paused or not) and the todo list ([04](04-commands.md) § `/resume`).
+- `run_json` = the unfinished run (goal, done-when, gaps, its command's model, how far its plan got, paused or not) and the todo list ([04](04-commands.md) § `/resume`).
 - Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned: the live stream writer, which stores a reply while it streams (checkpoint every 2 s; `complete` = 0 until it ends).
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
 - Migrations: `PRAGMA user_version`, forward-only, run on open. One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused).

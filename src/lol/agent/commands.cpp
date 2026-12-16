@@ -78,7 +78,8 @@ file_block(const fs::path& root, std::string_view rel, std::size_t& budget, bool
     return std::format("<file path=\"{}\">\n{}{}\n</file>", rel, head->text, note);
 }
 
-// An argument inside a shell span: one single-quoted word, so it is data, never shell source.
+} // namespace
+
 std::string shell_quote(std::string_view arg) {
     std::string out = "'";
     for (char c : arg) {
@@ -91,8 +92,6 @@ std::string shell_quote(std::string_view arg) {
     out += '\'';
     return out;
 }
-
-} // namespace
 
 std::expected<std::string, std::string> attach_files(std::string_view text, const fs::path& root) {
     const auto typed = text.substr(0, text.find("<stdin>\n"));

@@ -174,6 +174,8 @@ public:
     [[nodiscard]] bool agents_at_work() const;
     // Subagents and background commands still running, for the judge.
     [[nodiscard]] std::vector<std::string> at_work() const;
+    // The todo list and at_work(), as the next phase of a run is told.
+    [[nodiscard]] std::string under_way();
     // Between runs: stops the subagents and waits, at most `limit`, until they spend no more.
     void halt_agents(std::chrono::milliseconds limit = std::chrono::seconds{5});
 
@@ -244,6 +246,9 @@ public:
                                               const provider::Usage& usage) const;
 
     [[nodiscard]] Fanout& observers() { return fanout_; }
+
+    // How far the run is, by what it did.
+    [[nodiscard]] std::shared_ptr<const RunFacts> facts() const { return facts_; }
 
     [[nodiscard]] const agent::Staff& staff() const { return staff_; }
 
@@ -466,6 +471,7 @@ private:
     Fanout fanout_;
     class Resolver;
     std::unique_ptr<Resolver> resolver_;
+    std::shared_ptr<RunFacts> facts_; // fanout_'s first sink; the board reads it, too
     std::unique_ptr<agent::StaffBoard> staff_board_;
     std::unique_ptr<agent::PostOffice> post_;
     std::unique_ptr<agent::Ownership> ownership_;

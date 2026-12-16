@@ -43,6 +43,9 @@ struct Invocation {
                                      const imports::CommandCatalog& catalog,
                                      const tools::SkillSource* skills = nullptr);
 
+// One single-quoted shell word, so `arg` is data, never shell source.
+[[nodiscard]] std::string shell_quote(std::string_view arg);
+
 // A prompt-bearing invocation, ready to run.
 struct Prepared {
     std::string prompt;

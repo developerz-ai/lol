@@ -6,6 +6,7 @@
 #include <charconv>
 #include <format>
 #include <map>
+#include <ranges>
 
 namespace lol::agent {
 
@@ -228,7 +229,19 @@ std::string Pins::render() const {
             out += std::format("- {}\n", gap);
         }
     }
+    out += brief;
     return out;
+}
+
+std::int64_t last_exchange_tokens(std::span<const provider::Message> history) {
+    std::int64_t sum = 0;
+    for (const auto& message : std::views::reverse(history)) {
+        sum += bytes_to_tokens(wire_bytes(message));
+        if (message.role == provider::Role::assistant) {
+            break;
+        }
+    }
+    return sum;
 }
 
 std::size_t verbatim_tail_start(std::span<const provider::Message> history, std::int64_t budget) {

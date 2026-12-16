@@ -2,6 +2,7 @@
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
+#include <boost/json/value_from.hpp>
 
 #include <format>
 #include <utility>
@@ -11,18 +12,6 @@ namespace lol::app {
 namespace json = boost::json;
 
 namespace {
-
-std::string_view name_of(tools::TodoStatus status) {
-    switch (status) {
-    case tools::TodoStatus::in_progress:
-        return "in_progress";
-    case tools::TodoStatus::done:
-        return "done";
-    case tools::TodoStatus::pending:
-        break;
-    }
-    return "pending";
-}
 
 tools::TodoStatus status_of(std::string_view name) {
     if (name == "in_progress") {
@@ -58,7 +47,46 @@ std::vector<std::string> list_at(const json::object& o, std::string_view key) {
     return out;
 }
 
+std::vector<int> numbers_at(const json::object& o, std::string_view key) {
+    std::vector<int> out;
+    if (const auto* v = o.if_contains(key); v != nullptr && v->is_array()) {
+        for (const auto& item : v->get_array()) {
+            if (const auto n = item.try_to_number<int>(); n) {
+                out.push_back(*n);
+            }
+        }
+    }
+    return out;
+}
+
+// A run stored by a lol that did not keep it: nobody knows how far its plan got.
+PlanProgress plan_at(const json::object& run) {
+    const auto* v = run.if_contains("plan");
+    if (v == nullptr || !v->is_object()) {
+        return {.handed_over = true};
+    }
+    const auto& plan = v->get_object();
+    return {.dir = text_at(plan, "dir"),
+            .open_prs = numbers_at(plan, "open_prs"),
+            .merged_prs = numbers_at(plan, "merged_prs"),
+            .landed = flag_at(plan, "landed"),
+            .built = flag_at(plan, "built"),
+            .handed_over = flag_at(plan, "handed_over")};
+}
+
 } // namespace
+
+std::string_view name_of(tools::TodoStatus status) {
+    switch (status) {
+    case tools::TodoStatus::in_progress:
+        return "in_progress";
+    case tools::TodoStatus::done:
+        return "done";
+    case tools::TodoStatus::pending:
+        break;
+    }
+    return "pending";
+}
 
 std::string to_json(const WorkState& state) {
     json::object o;
@@ -67,6 +95,13 @@ std::string to_json(const WorkState& state) {
                                 {"done_when", array_of(run->done_when)},
                                 {"gaps", array_of(run->gaps)},
                                 {"model", run->model},
+                                {"plan",
+                                 {{"dir", run->plan.dir},
+                                  {"open_prs", json::value_from(run->plan.open_prs)},
+                                  {"merged_prs", json::value_from(run->plan.merged_prs)},
+                                  {"landed", run->plan.landed},
+                                  {"built", run->plan.built},
+                                  {"handed_over", run->plan.handed_over}}},
                                 {"judged", run->judged},
                                 {"paused", run->paused}};
     }
@@ -93,6 +128,7 @@ WorkState work_state_from(std::string_view text) {
                                    .done_when = list_at(run, "done_when"),
                                    .gaps = list_at(run, "gaps"),
                                    .model = text_at(run, "model"),
+                                   .plan = plan_at(run),
                                    .judged = flag_at(run, "judged"),
                                    .paused = flag_at(run, "paused")};
         }
