@@ -110,9 +110,9 @@ constexpr std::string_view kPrWriteSchema = R"json({
             "type": "boolean",
             "description": "merge without a missing bot review: only when the user asked to"
         },
-        "head": {
+        "waiver": {
             "type": "string",
-            "description": "admin: the head sha the user saw"
+            "description": "admin: the status's waiver line the user agreed to"
         }
     },
     "required": ["action"]

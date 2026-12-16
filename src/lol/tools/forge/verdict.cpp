@@ -124,6 +124,8 @@ std::int64_t int_at(const json::value& v, std::initializer_list<std::string_view
     return p != nullptr && p->is_int64() ? p->as_int64() : 0;
 }
 
+constexpr std::string_view kUnread = "any bot past the first 50 reviewers";
+
 struct BotReview {
     std::string login;
     std::string oid; // the commit it reviewed
@@ -429,7 +431,7 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     }
     if (const auto* reviews = at(pr, {"latestReviews"});
         reviews != nullptr && cut_short(*reviews)) {
-        f.reviewers.push_back(Reviewer{.login = "any bot past the first 50 reviewers",
+        f.reviewers.push_back(Reviewer{.login = std::string(kUnread),
                                        .evidence = "the list of reviewers was cut there"});
     }
     // A review counts as soon as it is there, even before the bot's check registers on the head.
@@ -465,6 +467,13 @@ void expect_usual_reviewers(PrFacts& facts, const json::value& merged, bool comp
         prs.resize(std::min(prs.size(), kHistory));
     }
     std::map<std::string, std::size_t> reviewed;
+    // PRs whose reviewer list was cut short: any bot may be in the rest of it, so each counts for
+    // every bot, and for one that was never read.
+    const auto cut = static_cast<std::size_t>(std::ranges::count_if(prs, [](const auto& pr) {
+        const auto* reviews = at(*pr.second, {"latestReviews"});
+        return reviews != nullptr && cut_short(*reviews);
+    }));
+    reviewed.emplace(kUnread, 0);
     for (const auto& [merged_at, pr] : prs) {
         for (const auto& r : bot_reviews(*pr)) {
             if (r.oid == str_at(*pr, {"headRefOid"})) {
@@ -473,12 +482,18 @@ void expect_usual_reviewers(PrFacts& facts, const json::value& merged, bool comp
         }
     }
     for (const auto& [login, n] : reviewed) {
-        if ((n * 2 > prs.size() || !complete) &&
+        if (((n + cut) * 2 > prs.size() || (!complete && n > 0)) &&
             std::ranges::find(facts.reviewers, login, &Reviewer::login) == facts.reviewers.end()) {
             facts.reviewers.push_back(Reviewer{
                 .login = login,
                 .evidence =
-                    complete
+                    cut > 0
+                        ? std::format("it reviewed {} of {} merged PRs, and {} of them had more "
+                                      "reviewers than were read",
+                                      n,
+                                      prs.size(),
+                                      cut)
+                    : complete
                         ? std::format("it reviewed {} of the last {} merged PRs", n, prs.size())
                         : std::format("it reviewed {} of the {} merged PRs read, and the "
                                       "ones merged last may not be among them",
@@ -487,6 +502,12 @@ void expect_usual_reviewers(PrFacts& facts, const json::value& merged, bool comp
                 .reviewed_head = std::ranges::contains(facts.bots_on_head, login)});
         }
     }
+}
+
+std::string waiver(const PrFacts& f, const Decision& d) {
+    return d.verdict == Verdict::stalled && !d.missing_reviews.empty()
+               ? std::format("{} {}", f.head_sha, d.missing_reviews)
+               : std::string();
 }
 
 std::string render_status(const PrFacts& f, const Decision& d) {
@@ -536,6 +557,9 @@ std::string render_status(const PrFacts& f, const Decision& d) {
                        f.merge_state.empty() ? "UNKNOWN" : f.merge_state);
     out += std::format("review: {}\n", f.review_decision.empty() ? "none" : f.review_decision);
     out += std::format("unresolved threads: {}", f.unresolved_threads);
+    if (const auto w = waiver(f, d); !w.empty()) {
+        out += "\nwaiver: " + w;
+    }
     return out;
 }
 

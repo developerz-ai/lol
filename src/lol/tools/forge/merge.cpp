@@ -17,12 +17,6 @@ namespace lol::tools::forge {
 
 namespace asio = boost::asio;
 
-namespace {
-
-constexpr std::size_t kMinShaPrefix = 7; // git's own short form
-
-} // namespace
-
 asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
     auto pr = co_await resolve_pr(*gh, opt_int(args, "pr"), ctx.cwd);
@@ -42,19 +36,14 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         co_return fail(std::format("not merged: PR #{} is not green\n{}", *pr, block));
     }
     const auto sha = s->facts.head_sha;
-    // The user waived the review of the head they were shown, not of one pushed since.
-    if (const auto shown = opt_str(args, "head");
-        waivable && (shown.size() < kMinShaPrefix || !sha.starts_with(shown))) {
+    // The user agreed to merge what they were shown: not a head pushed since, nor without the
+    // review of a bot that was not missing then.
+    if (waivable && opt_str(args, "waiver") != waiver(s->facts, s->decision)) {
         co_return fail(
-            shown.empty()
-                ? std::format("not merged: admin needs `head`, the sha the user agreed to merge "
-                              "without the review of {}",
-                              unreviewed)
-                : std::format("not merged: the user's go-ahead was for head {}, and the head is "
-                              "now {}: report it and ask again\n{}",
-                              shown,
-                              sha,
-                              block));
+            std::format("not merged: admin needs `waiver`, the waiver line of the status "
+                        "the user agreed to, and it must still match. Report the status "
+                        "below and ask the user again\n{}",
+                        block));
     }
     std::string method = opt_str(args, "method");
     if (method.empty()) {
