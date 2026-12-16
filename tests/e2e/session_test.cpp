@@ -479,6 +479,11 @@ TEST_CASE("session: pruning an old session leaves ~/.lol/snap of an earlier lol 
     for (int i = 0; i < 6; ++i) { // the latest four stay: 1 and 2 go
         REQUIRE(open_session(r.repo.root()) != nullptr);
     }
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto owner = store::sessions::get(*db, 1);
+    REQUIRE_FALSE(owner.has_value()); // pruned: its files would have gone with it
+    CHECK(owner.error().code == store::Code::not_found);
     CHECK(std::filesystem::exists(old / "1"));
     CHECK(std::filesystem::exists(old / "1.json"));
 }
