@@ -42,6 +42,8 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
     no_or_reasoning.thinking = ThinkingFormat::none;
     auto no_replay = zai;
     no_replay.replay_reasoning = false;
+    auto replay = generic;
+    replay.replay_reasoning = true;
     auto back_to_max_tokens = openai;
     back_to_max_tokens.max_tokens_field = MaxTokensField::max_tokens;
 
@@ -60,12 +62,31 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
         Case{"Unknown parameter: 'prompt_cache_key'.", openai, no_cache_key},
         Case{"Unrecognized request argument supplied: reasoning_effort", generic, no_effort},
         Case{"reasoning is not supported for this model", openrouter, no_or_reasoning},
-        Case{"Invalid request: reasoning_content is not allowed in messages", zai, no_replay});
+        Case{"Invalid request: reasoning_content is not allowed in messages", zai, no_replay},
+        // A gateway hides the vendor's host; the vendor's own words still ask for the reasoning.
+        Case{"The `reasoning_content` in the thinking mode must be passed back to the API.",
+             generic,
+             replay},
+        Case{"thinking is enabled but reasoning_content is missing in assistant tool call message "
+             "at index 2",
+             generic,
+             replay});
     Quirks q = c.start;
     CAPTURE(c.body);
     CHECK(learn_from_400(c.body, q));
     CHECK(q == c.want);
     CHECK_FALSE(learn_from_400(c.body, q)); // a second time changes nothing: no retry loop
+}
+
+TEST_CASE("learn_from_400 never turns replay off when the body asks for the reasoning",
+          "[provider][quirks]") {
+    Quirks q = quirks_for_host("api.deepseek.com");
+    const Quirks before = q;
+    CHECK_FALSE(learn_from_400(
+        R"({"error":{"message":"The `reasoning_content` in the thinking mode must be passed back )"
+        R"(to the API.","type":"invalid_request_error"}})",
+        q));
+    CHECK(q == before);
 }
 
 TEST_CASE("host defaults", "[provider][quirks]") {

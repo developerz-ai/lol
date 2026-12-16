@@ -71,6 +71,13 @@ bool mentions(std::string_view body, std::string_view param) {
     return body.find(param) != std::string_view::npos;
 }
 
+// Asked for, not refused: "The `reasoning_content` in the thinking mode must be passed back to the
+// API." (DeepSeek), "reasoning_content is missing in assistant tool call message" (Moonshot).
+bool wants_reasoning_back(std::string_view body) {
+    return mentions(body, "reasoning_content") &&
+           (mentions(body, "passed back") || mentions(body, "is missing"));
+}
+
 } // namespace
 
 Quirks quirks_for_host(std::string_view host) {
@@ -105,10 +112,15 @@ Quirks quirks_for_host(std::string_view host) {
 
 bool learn_from_400(std::string_view raw_body, Quirks& quirks) {
     const std::string body = lower(raw_body);
+    const Quirks before = quirks;
+    if (wants_reasoning_back(body)) {
+        // Behind a gateway the host does not say which vendor answers; its 400 does.
+        quirks.replay_reasoning = true;
+        return quirks != before;
+    }
     if (!names_a_bad_parameter(body)) {
         return false;
     }
-    const Quirks before = quirks;
 
     // "'max_tokens' is not supported … use 'max_completion_tokens'": the first named is the bad
     // one. Only a refused name switches fields: "invalid value for max_completion_tokens: must
