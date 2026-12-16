@@ -1419,11 +1419,10 @@ bool Session::open_elsewhere(std::int64_t id) const {
 
 std::expected<tools::Restored, std::string> Session::undo(int steps) {
     auto restored = snapshots_->restore(steps, {});
-    if (restored && !restored->files.empty()) {
-        std::string note = "The user undid your last edit. Restored, so read them again before "
-                           "you edit them:";
-        for (const auto& path : restored->files) {
-            note += "\n- " + path.string();
+    if (restored && !restored->no_step()) {
+        std::string note = "The user undid your last edit. Read a file again before you edit it:";
+        for (const auto& line : tools::undo_lines(*restored)) {
+            note += "\n- " + line;
         }
         add_context(std::move(note));
     }

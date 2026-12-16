@@ -20,13 +20,26 @@ namespace lol::tools {
 struct Ctx;
 
 struct Restored {
-    std::vector<std::filesystem::path> files;
-    bool ran_commands = false; // a step also ran bash: what that changed stays
+    std::vector<std::filesystem::path> files; // written back
+    // What lol had created and undo took away.
+    std::vector<std::filesystem::path> removed{};
+    // Nothing to do, as a command or the user was there first: no longer there (lol had created
+    // it), or already as it was before lol's edit.
+    std::vector<std::filesystem::path> gone{};
+    std::vector<std::filesystem::path> unchanged{};
+    bool ran_commands = false; // bash ran in such a step or since: what that changed stays
+
+    [[nodiscard]] bool no_step() const {
+        return files.empty() && removed.empty() && gone.empty() && unchanged.empty();
+    }
 };
 
-// The line to show under what was undone, when a step ran commands.
+// The line to show under what was undone, or not, when commands ran.
 inline constexpr std::string_view kCommandsStay =
-    "a step also ran commands (bash): what they changed is not undone";
+    "commands (bash) ran in that step or since: what they changed or deleted is not undone";
+
+// What undo did to each file, a line each, and kCommandsStay when it applies. Empty without a step.
+[[nodiscard]] std::vector<std::string> undo_lines(const Restored& restored);
 
 class Snapshots {
 public:
@@ -49,7 +62,8 @@ public:
                                                                    std::string_view bytes) = 0;
     // The write did not happen: forgets the record, unless it is also an earlier write's.
     virtual void not_written(std::uint64_t record) = 0;
-    // `agent`'s step runs a command, whose changes are not kept.
+    // `agent`'s step runs a command, whose changes are not kept: undoing it, or a step before it,
+    // says so.
     virtual void ran_command(std::string_view agent, std::uint64_t step) = 0;
 
     // Puts back what the last `steps` steps that edited files changed, `agent`'s own ones or, when
@@ -88,7 +102,7 @@ private:
         bool existed = false;
         unsigned mode = 0;
         std::optional<std::uint64_t> after{}; // hash of what lol wrote; none = it never said
-        bool commands = false;                // the step also ran bash
+        bool commands = false;                // bash ran in the step or after this write
     };
 
     // The step an agent is in, so that an edit never searches the steps before it.
@@ -106,7 +120,11 @@ private:
     [[nodiscard]] std::filesystem::path record_of(const Entry& e) const;
     [[nodiscard]] std::string step_name(std::uint64_t step) const;
     [[nodiscard]] std::expected<void, std::string> save(const Entry& e) const;
+    // The file is as it was before `e`'s write: nothing to put back.
+    [[nodiscard]] bool as_before(const Entry& e) const;
     [[nodiscard]] std::expected<void, std::string> put_back(const Entry& e) const;
+    // Which file undoing `entries` will change, and how; `ran_commands` is set too.
+    [[nodiscard]] Restored outcome(const std::vector<Entry>& entries) const;
     // put_back() for every file of `entries`, newest first. All or nothing.
     [[nodiscard]] std::expected<void, std::string>
     put_back_all(const std::vector<Entry>& entries) const;
@@ -124,7 +142,8 @@ private:
     std::map<std::filesystem::path, std::uint64_t> newest_; // file → its last record, any agent's
     std::map<std::string, Step, std::less<>> steps_;        // agent → its step
     std::uint64_t next_ = 1;
-    std::uint64_t first_ = 1; // next_ when this process opened the session
+    std::uint64_t commands_at_ = 0; // next_ when bash last ran
+    std::uint64_t first_ = 1;       // next_ when this process opened the session
 };
 
 // Around one write of `path` by edit or write, under its lock. The edit goes ahead whatever

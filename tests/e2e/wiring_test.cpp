@@ -215,7 +215,8 @@ TEST_CASE("e2e: undo takes back the last editing step, a created file included",
     const auto undone = r.result_of("u");
     INFO(undone.text);
     CHECK_FALSE(undone.is_error);
-    CHECK(undone.text.contains("restored 2 files"));
+    CHECK(undone.text.contains("restored "));
+    CHECK(undone.text.contains("removed "));
     CHECK(r.repo.read("calc.sh").value_or("").contains("$1 + $2")); // the step before stays
     CHECK_FALSE(std::filesystem::exists(r.repo.root() / "new.sh"));
 }
