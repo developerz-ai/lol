@@ -17,6 +17,8 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 
 **It sees problems before they appear.** Before building it looks for what will break the change: other callers and readers, data in the old form, a second run, a failure halfway, huge or hostile input. It prefers the design in which the problem can't occur, tests the costly rest, and follows an odd result to its cause. In proportion to the task, and the report names only what was really found.
 
+**It goes all the way.** Its users hand a job over and do something else, so a change ends merged, deployed where the repo deploys, and checked live, unless their words end it earlier. Independent parts are built side by side. Two things stay strict because nobody is watching: a claim needs proof from the run, and the user's own uncommitted work is not touched.
+
 **Ready, then hands off.** Before the first change of a bigger goal lol works back from done and checks, for real, what every step up to landing needs: tools, services, access, keys. It fixes what it can, then says in one or two lines what it will build, what is missing if anything (by name, with the step that supplies it, never asking for a secret's value) and that the dev can leave it. In `-p` it is the same check; a gap that keeps the goal from working also opens the final report. Small tasks skip it.
 
 This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
