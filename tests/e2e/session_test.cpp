@@ -486,3 +486,57 @@ TEST_CASE("session: /model takes over a paused run for good, also after a resume
     CHECK(r.requests_with(R"("model":"claude-e2e-2")") == before);
     CHECK(r.requests_with(R"("model":"claude-e2e-3")") > 0);
 }
+
+TEST_CASE("session: an Esc before a run starts does not lose the news of older work",
+          "[app][e2e]") {
+    const Rig r({{Call{"b", "bash", R"({"command":"cat pipe","background":true})"}},
+                 {report("started it")},
+                 {report("heard it")}});
+    const auto pipe = r.repo.root() / "pipe";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    const auto session = open_session(r.repo.root());
+    std::binary_semaphore woken{0};
+    std::atomic_flag once; // it may be called more than once
+    session->on_wake([&] {
+        if (!once.test_and_set()) {
+            woken.release();
+        }
+    });
+    REQUIRE(session->run_line("start it").exit == app::Exit::done);
+    session->cancel();
+    CHECK(session->run_line("never mind").exit == app::Exit::stopped);
+    session->clear_cancel();
+    std::ofstream(pipe) << "LATE\n"; // the command ends now
+    REQUIRE(woken.try_acquire_for(20s));
+    CHECK(session->run_wake().exit == app::Exit::done);
+    CHECK(r.requests_with("LATE\\n") >= 1);
+}
+
+TEST_CASE("session: pruning an old session takes its snapshots and nothing else", "[app][e2e]") {
+    const Rig r({});
+    const auto snapshots = r.world.home() / ".lol" / "snap";
+    const auto put = [](const std::filesystem::path& file, std::string_view text) {
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream(file) << text;
+    };
+    const std::string_view changed = R"({"agent":"main","step":"1.1","path":"/r/a","mode":420})";
+    for (const auto* id : {"1", "2"}) {
+        put(snapshots / id / "1", "old bytes");
+        put(snapshots / id / "1.json", changed);
+    }
+    const auto elsewhere = r.world.home() / "elsewhere";
+    put(elsewhere / "precious", "theirs");
+    put(snapshots / "1" / "notes.txt", "theirs");
+    put(snapshots / "1" / "8" / "deep", "theirs");
+    put(snapshots / "1" / "7", "theirs"); // named like a copy, in no record
+    std::filesystem::create_directory_symlink(elsewhere, snapshots / "1" / "link");
+    for (int i = 0; i < 6; ++i) { // the latest four stay: 1 and 2 go
+        REQUIRE(open_session(r.repo.root()) != nullptr);
+    }
+    for (const auto* left : {"notes.txt", "8/deep", "7", "link/precious"}) {
+        INFO(left);
+        CHECK(std::filesystem::exists(snapshots / "1" / left));
+    }
+    CHECK_FALSE(std::filesystem::exists(snapshots / "1" / "1.json"));
+    CHECK_FALSE(std::filesystem::exists(snapshots / "2"));
+}

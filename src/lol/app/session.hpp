@@ -301,7 +301,9 @@ private:
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);
-    // Stores unfinished() and the todo list with the session, and its status when given.
+    // unfinished() and the todo list as lol.db keeps them, keys scrubbed.
+    [[nodiscard]] std::string work_json();
+    // Stores work_json() with the session, and its status when given.
     void save_work(std::string_view status = {});
     // Subagents and background commands still running, for the judge.
     [[nodiscard]] std::vector<std::string> at_work() const;
@@ -340,8 +342,10 @@ private:
     [[nodiscard]] Error scrubbed(Error error) const;
     // Appends what `history` holds past the saved prefix, keys scrubbed; when a compaction or an
     // extended last message changed that prefix, the stored messages are replaced (any thread;
-    // under db_mutex_).
-    void save_messages(const std::vector<provider::Message>& history);
+    // under db_mutex_). `work` (work_json()) goes into the same transaction: a crash never leaves
+    // a todo or done-when call in the transcript without what it set.
+    void save_messages(const std::vector<provider::Message>& history,
+                       const std::optional<std::string>& work = {});
 
     // A context that can let go of its coroutines before it goes itself.
     struct Io : boost::asio::io_context { // not final: asio derives from it

@@ -575,7 +575,23 @@ TEST_CASE("e2e: a context overflow does not cost the pictures in the history", "
     INFO(show(result));
     CHECK(result.exit.code == 0);
     CHECK(refused->load() >= 2); // the retry still shows it
-    CHECK(r.requests_with("image left out") == 0);
+    CHECK(r.requests_with("image left out: this model") == 0);
+}
+
+TEST_CASE("e2e: a model that is away for a moment does not cost the pictures", "[e2e]") {
+    const auto r =
+        rig({{Call{"i", "read", R"({"path":"shot.png"})"}}, {report("done")}},
+            [](const HttpRequest& q) -> std::optional<HttpResponse> {
+                return q.body.contains(R"("media_type":"image/png")")
+                           ? std::optional{error_of(
+                                 404, "not_found_error", "model temporarily unavailable")}
+                           : std::nullopt;
+            });
+    r.put("shot.png", std::string("\x89PNG\r\n\x1a\n", 8));
+    const auto result = r.run({"-p", "look"});
+    INFO(show(result));
+    CHECK(result.exit.code == 2); // the provider's doing, and said so
+    CHECK(r.requests_with("image left out: this model") == 0);
 }
 
 TEST_CASE("e2e: web answers a question from the page, the page stays out of the context", "[e2e]") {

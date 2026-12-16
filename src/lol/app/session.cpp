@@ -961,8 +961,10 @@ std::expected<void, Error> Session::open_record() {
         }
         session_id_ = created->id;
         for (const auto gone : created->pruned) {
-            std::error_code ec; // what stays, the daily maintenance takes
-            fs::remove_all(paths_.snapshots() / std::to_string(gone), ec);
+            const auto removed = store::remove_snapshots(paths_.snapshots() / std::to_string(gone));
+            if (!removed) { // the daily maintenance tries again
+                log::warn("snapshots of session {}: {}", gone, removed.error().message);
+            }
         }
     }
     auto held = store::SessionLock::acquire(locks_dir, session_id_);
@@ -1698,7 +1700,7 @@ Outcome Session::run(Work work) {
     // Its own model goes with the run until it is done, however often it stops.
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
-    const auto keep = [&](const std::vector<std::string>& gaps) {
+    const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
         }
@@ -1708,7 +1710,6 @@ Outcome Session::run(Work work) {
                                   .gaps = gaps,
                                   .model = own_model,
                                   .judged = judged});
-        save_work();
     };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (judged) {
@@ -1719,11 +1720,14 @@ Outcome Session::run(Work work) {
     Checkpointing observer(
         fanout_,
         [&](const std::vector<provider::Message>& history) {
-            save_messages(history);
-            keep(goal.pins().gaps);
+            mark(goal.pins().gaps);
+            save_messages(history, work_json());
         },
         [this] { compacted_ = true; },
-        [&](const agent::Verdict& verdict) { keep(verdict.gaps); });
+        [&](const agent::Verdict& verdict) {
+            mark(verdict.gaps);
+            save_work();
+        });
     agent::AgentSpec spec;
     spec.models = {model};
     spec.system = system_;
@@ -1745,11 +1749,12 @@ Outcome Session::run(Work work) {
                                        .pins = [&goal] { return goal.pins(); }});
     agent.on_cancel([this] { hive_->cancel_all(); });
     if (auto ok = agent.restore(history_); !ok) {
+        listen_for_news(); // the agent had taken it over
         return Outcome{.exit = Exit::stopped, .report = ok.error()};
     }
+    std::optional<Outcome> refused;
     {
         const std::scoped_lock lock(agent_mutex_);
-        std::optional<Outcome> refused;
         if (closing_) {
             refused = Outcome{.exit = Exit::stopped, .report = "stopped: lol is exiting"};
         } else if (over_budget_) {
@@ -1760,15 +1765,18 @@ Outcome Session::run(Work work) {
             refused = Outcome{
                 .exit = Exit::stopped, .report = {}, .paused = before_run && before_run->paused};
         }
-        if (refused) {
-            staff_board_->end_command();
-            return std::move(*refused);
+        if (!refused) {
+            agent_ = &agent;
         }
-        agent_ = &agent;
+    }
+    if (refused) {
+        staff_board_->end_command();
+        listen_for_news(); // the agent had taken it over
+        return std::move(*refused);
     }
     resumed_ = false;
+    mark(work.run.gaps);
     save_work("active");
-    keep(work.run.gaps);
 
     // A headless run asked while lol opened. Complete before the model can edit anything.
     const auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
@@ -1797,7 +1805,6 @@ Outcome Session::run(Work work) {
     fanout_.finish_text("main");
     history_ = agent.history();
     staff_board_->end_command();
-    save_history();
 
     using S = agent::RunResult::Status;
     using Cause = agent::Failure::Cause;
@@ -1839,6 +1846,7 @@ Outcome Session::run(Work work) {
             set_unfinished(std::move(left));
         }
     }
+    save_messages(history_, work_json());
     save_work(status);
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
@@ -1868,7 +1876,7 @@ std::vector<std::string> Session::at_work() const {
     return out;
 }
 
-void Session::save_work(std::string_view status) {
+std::string Session::work_json() {
     WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
     if (state.run) {
@@ -1879,8 +1887,13 @@ void Session::save_work(std::string_view status) {
     for (auto& item : state.todo) {
         scrub(item.text);
     }
+    return to_json(state);
+}
+
+void Session::save_work(std::string_view status) {
+    const auto work = work_json();
     const std::scoped_lock lock(db_mutex_);
-    auto ok = store::sessions::set_run(*db_, session_id_, to_json(state));
+    auto ok = store::sessions::set_run(*db_, session_id_, work);
     if (ok && !status.empty()) {
         ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
     }
@@ -1970,7 +1983,8 @@ void Session::save_history() {
     save_messages(history_);
 }
 
-void Session::save_messages(const std::vector<provider::Message>& history) {
+void Session::save_messages(const std::vector<provider::Message>& history,
+                            const std::optional<std::string>& work) {
     const std::scoped_lock lock(db_mutex_);
     const auto now = std::chrono::system_clock::now();
     auto last_id = saved_last_id_;
@@ -2015,6 +2029,11 @@ void Session::save_messages(const std::vector<provider::Message>& history) {
                 return std::unexpected(ok.error());
             }
             last_id = *ok;
+        }
+        if (work) {
+            if (auto ok = store::sessions::set_run(*db_, session_id_, *work); !ok) {
+                return ok;
+            }
         }
         return txn->commit();
     };
