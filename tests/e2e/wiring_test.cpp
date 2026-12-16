@@ -492,7 +492,6 @@ TEST_CASE("e2e: a model nobody described that refuses a picture goes on without 
 }
 
 TEST_CASE("e2e: web answers a question from the page, the page stays out of the context", "[e2e]") {
-    const auto url = std::make_shared<std::string>();
     ScriptedModel model{kModel};
     model.judge({ScriptedModel::met()});
     auto provider = FakeProvider::start([=](const HttpRequest& q) {
