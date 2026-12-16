@@ -82,6 +82,9 @@ public:
     // /exit, and whether lol left with 0.
     [[nodiscard]] bool quit();
 
+    // kill -9, as a closed machine or an OOM does it.
+    void kill();
+
     // The model requests so far (the model list not counted), and those that hold `text`.
     [[nodiscard]] std::vector<std::string> asked() const;
     [[nodiscard]] std::size_t asked_with(std::string_view text) const;

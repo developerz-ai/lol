@@ -3,9 +3,12 @@
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sql.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <string>
+#include <thread>
+#include <utility>
 
 namespace lol::store {
 
@@ -25,6 +28,9 @@ namespace {
     "id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, "        \
     "updated_at, status, message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, "       \
     "cost_usd, run_json"
+
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define LOL_SESSION_USED "(message_count > 0 OR run_json != '')"
 
 Session read_session(SQLite::Statement& q) {
     const auto parent = q.getColumn(1);
@@ -97,17 +103,24 @@ Result<std::vector<std::int64_t>> remove_in_txn(Db& db, std::int64_t id) {
     return ids;
 }
 
-// `claims` keeps every candidate's lock until the caller commits.
+// `claims` keeps every candidate's lock until the caller commits. `fresh`: a session that stays
+// though it is not used yet; 0 = none.
 Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
                                                std::string_view scope,
+                                               std::int64_t fresh,
                                                int keep,
                                                const fs::path& locks_dir,
                                                std::vector<SessionLock>& claims) {
     auto victims = guard([&] {
-        auto q = db.stmt("SELECT id FROM sessions WHERE scope = ? AND parent_id IS NULL"
-                         " ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?");
+        auto q = db.stmt("SELECT id FROM (SELECT id FROM sessions"
+                         " WHERE scope = ?1 AND parent_id IS NULL AND " LOL_SESSION_USED
+                         " ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?2)"
+                         " UNION ALL SELECT id FROM sessions"
+                         " WHERE scope = ?1 AND parent_id IS NULL AND id != ?3"
+                         " AND NOT " LOL_SESSION_USED);
         q->bind(1, std::string(scope));
         q->bind(2, keep);
+        q->bind(3, fresh);
         std::vector<std::int64_t> ids;
         while (q->executeStep()) {
             ids.push_back(q->getColumn(0).getInt64());
@@ -133,6 +146,19 @@ Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
         pruned.insert(pruned.end(), removed->begin(), removed->end());
     }
     return pruned;
+}
+
+// The lock of a session that was just made. Another lol can hold it for a moment: one that sweeps
+// the locks directory as it starts, or one that has just deleted the last session of that id.
+Result<SessionLock> lock_new(const fs::path& locks_dir, std::int64_t id) {
+    constexpr int kTries = 50;
+    for (int i = 1;; ++i) {
+        auto lock = SessionLock::acquire(locks_dir, id);
+        if (lock || lock.error().code != Code::locked || i == kTries) {
+            return lock;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
 }
 
 Result<void> update_column(Db& db, std::string_view sql, std::int64_t id, std::string_view value) {
@@ -189,9 +215,16 @@ create(Db& db, const NewSession& session, TimePoint now, const fs::path& locks_d
     if (!id) {
         return std::unexpected(id.error());
     }
-    Created created{.id = *id, .pruned = {}};
+    Created created{.id = *id, .pruned = {}, .lock = {}};
     if (!session.parent_id) {
-        auto pruned = prune_in_txn(db, scope, kSessionsKept, locks_dir, claims);
+        if (!locks_dir.empty()) {
+            auto lock = lock_new(locks_dir, *id);
+            if (!lock) {
+                return std::unexpected(lock.error());
+            }
+            created.lock.emplace(std::move(*lock));
+        }
+        auto pruned = prune_in_txn(db, scope, *id, kSessionsKept, locks_dir, claims);
         if (!pruned) {
             return std::unexpected(pruned.error());
         }
@@ -217,7 +250,7 @@ Result<Session> get(Db& db, std::int64_t id) {
 Result<std::vector<Session>> latest(Db& db, std::string_view scope, int limit) {
     return guard([&] {
         auto q = db.stmt("SELECT " LOL_SESSION_COLUMNS " FROM sessions"
-                         " WHERE scope = ? AND parent_id IS NULL"
+                         " WHERE scope = ? AND parent_id IS NULL AND " LOL_SESSION_USED
                          " ORDER BY updated_at DESC, id DESC LIMIT ?");
         q->bind(1, std::string(scope));
         q->bind(2, limit);
@@ -295,7 +328,7 @@ prune(Db& db, std::string_view scope, int keep, const fs::path& locks_dir) {
     if (!txn) {
         return std::unexpected(txn.error());
     }
-    auto pruned = prune_in_txn(db, scope, keep, locks_dir, claims);
+    auto pruned = prune_in_txn(db, scope, 0, keep, locks_dir, claims);
     if (!pruned) {
         return pruned;
     }
@@ -318,6 +351,29 @@ Result<std::vector<std::int64_t>> remove(Db& db, std::int64_t id) {
         return std::unexpected(committed.error());
     }
     return removed;
+}
+
+Result<bool> remove_if_unused(Db& db, std::int64_t id, std::optional<SessionLock>& lock) {
+    auto txn = Txn::begin(db);
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    auto unused = guard([&] {
+        auto q = db.stmt("SELECT 1 FROM sessions WHERE id = ? AND NOT " LOL_SESSION_USED);
+        q->bind(1, id);
+        return q->executeStep();
+    });
+    if (!unused || !*unused) {
+        return unused;
+    }
+    if (auto removed = remove_in_txn(db, id); !removed) {
+        return std::unexpected(removed.error());
+    }
+    lock.reset();
+    if (auto committed = txn->commit(); !committed) {
+        return std::unexpected(committed.error());
+    }
+    return true;
 }
 
 } // namespace lol::store::sessions

@@ -7,7 +7,9 @@
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
 #include <format>
+#include <optional>
 #include <random>
 
 using namespace lol::store;
@@ -40,6 +42,13 @@ struct Fixture {
     FakeClock clock;
     Db db = Db::open(dir.path() / "lol.db").value();
 };
+
+// A session with a message in it: the only kind a resume and retention count.
+std::int64_t used(Fixture& f, const NewSession& session, const std::filesystem::path& locks = {}) {
+    const auto id = sessions::create(f.db, session, f.clock.at(), locks).value().id;
+    REQUIRE(messages::append(f.db, id, {.role = "user", .content_json = "{}"}, f.clock.at()));
+    return id;
+}
 
 } // namespace
 
@@ -84,9 +93,9 @@ TEST_CASE("sessions: create, read back, scope is the repo root (else cwd)", "[st
 
 TEST_CASE("sessions: latest lists the newest first, by last use", "[store]") {
     Fixture f;
-    const auto a = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto a = used(f, in_repo("/r"));
     f.clock.advance(std::chrono::seconds(1));
-    const auto b = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto b = used(f, in_repo("/r"));
     f.clock.advance(std::chrono::seconds(1));
     REQUIRE(messages::append(f.db, a, {.role = "user", .content_json = "{}"}, f.clock.at()));
     const auto latest = sessions::latest(f.db, "/r").value();
@@ -101,7 +110,7 @@ TEST_CASE("retention: 6 sessions in one repo leave the latest 4, usage totals un
     Fixture f;
     std::vector<std::int64_t> ids;
     for (int i = 0; i < 6; ++i) {
-        const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+        const auto id = used(f, in_repo("/r"));
         ids.push_back(id);
         const auto sub = sessions::create(f.db, in_repo("/r", id), f.clock.at()).value().id;
         REQUIRE(usage::record(f.db, usage_of(id, 100, 0.5), f.clock.at()));
@@ -110,7 +119,8 @@ TEST_CASE("retention: 6 sessions in one repo leave the latest 4, usage totals un
         f.clock.advance(std::chrono::hours(1));
     }
     // An unrelated repo is untouched.
-    REQUIRE(sessions::create(f.db, in_repo("/other"), f.clock.at()));
+    (void)used(f, in_repo("/other"));
+    REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at())); // a lol starts
 
     const auto kept = sessions::latest(f.db, "/r", 10).value();
     REQUIRE(kept.size() == 4);
@@ -130,39 +140,37 @@ TEST_CASE("retention: 6 sessions in one repo leave the latest 4, usage totals un
                               "SELECT (SELECT COUNT(*) FROM sessions WHERE scope = '/r'),"
                               " (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM usage)");
     REQUIRE(orphans.executeStep());
-    CHECK(orphans.getColumn(0).getInt() == 8); // 4 kept + their 4 subagents
-    CHECK(orphans.getColumn(1).getInt() == 4);
+    CHECK(orphans.getColumn(0).getInt() == 9); // 4 kept + their 4 subagents + the new one
+    CHECK(orphans.getColumn(1).getInt() == 9); // theirs, and the other repo's
     CHECK(orphans.getColumn(2).getInt() == 8);
 }
 
 TEST_CASE("retention: create reports the pruned ids, subagents included", "[store]") {
     Fixture f;
-    const auto first = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto first = used(f, in_repo("/r"));
     const auto sub = sessions::create(f.db, in_repo("/r", first), f.clock.at()).value().id;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         f.clock.advance(std::chrono::seconds(1));
-        CHECK(sessions::create(f.db, in_repo("/r"), f.clock.at()).value().pruned.empty());
+        (void)used(f, in_repo("/r"));
     }
     f.clock.advance(std::chrono::seconds(1));
-    const auto fifth = sessions::create(f.db, in_repo("/r"), f.clock.at()).value();
-    CHECK(fifth.pruned == std::vector<std::int64_t>{first, sub});
+    const auto next = sessions::create(f.db, in_repo("/r"), f.clock.at()).value();
+    CHECK(next.pruned == std::vector<std::int64_t>{first, sub});
 }
 
 TEST_CASE("retention: sessions held by live windows survive four newer sessions", "[store]") {
     Fixture f;
     const auto locks = f.dir.path() / "locks";
     // Two windows, each idle in a long tool call, hold the two oldest sessions.
-    const auto first = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value().id;
+    const auto first = used(f, in_repo("/r"), locks);
     auto first_lock = SessionLock::acquire(locks, first).value();
     f.clock.advance(std::chrono::seconds(1));
-    const auto second = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value().id;
+    const auto second = used(f, in_repo("/r"), locks);
     auto second_lock = SessionLock::acquire(locks, second).value();
     std::vector<std::int64_t> newer;
     for (int i = 0; i < 4; ++i) {
         f.clock.advance(std::chrono::seconds(1));
-        const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
-        CHECK(made.pruned.empty());
-        newer.push_back(made.id);
+        newer.push_back(used(f, in_repo("/r"), locks));
     }
     CHECK(sessions::get(f.db, first));
     CHECK(sessions::get(f.db, second));
@@ -173,16 +181,19 @@ TEST_CASE("retention: sessions held by live windows survive four newer sessions"
     }
     f.clock.advance(std::chrono::seconds(1));
     const auto after = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
-    CHECK(after.pruned == std::vector<std::int64_t>{newer[0], first}); // newest first
+    CHECK(after.pruned == std::vector<std::int64_t>{first});
     CHECK(sessions::get(f.db, second));
+    for (const auto id : newer) {
+        CHECK(sessions::get(f.db, id));
+    }
 }
 
 TEST_CASE("retention claims each candidate's lock until the delete commits", "[store]") {
     Fixture f;
     const auto locks = f.dir.path() / "locks";
     std::vector<std::int64_t> ids;
-    for (int i = 0; i < 4; ++i) {
-        ids.push_back(sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value().id);
+    for (int i = 0; i < 5; ++i) {
+        ids.push_back(used(f, in_repo("/r"), locks));
         f.clock.advance(std::chrono::seconds(1));
     }
     const auto oldest = ids.front();
@@ -208,6 +219,59 @@ TEST_CASE("retention claims each candidate's lock until the delete commits", "[s
         REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at()).value().pruned ==
                 std::vector<std::int64_t>{oldest});
     }
+}
+
+TEST_CASE("retention: sessions nobody used cost no conversation and are not resumed", "[store]") {
+    Fixture f;
+    const auto locks = f.dir.path() / "locks";
+    const auto talk = used(f, in_repo("/r"), locks);
+    // What an earlier lol, or a killed one, left behind.
+    for (int i = 0; i < 6; ++i) {
+        f.clock.advance(std::chrono::seconds(1));
+        REQUIRE(f.db.exec("INSERT INTO sessions (cwd, repo_root, scope, created_at, updated_at)"
+                          " VALUES ('/r', '/r', '/r', 9999999999999, 9999999999999)"));
+    }
+    const auto listed = sessions::latest(f.db, "/r").value();
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].id == talk);
+
+    const auto opened = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+    CHECK(opened.pruned.size() == 6);
+    CHECK(sessions::get(f.db, talk));
+    CHECK(sessions::get(f.db, opened.id));
+}
+
+TEST_CASE("retention: a new session is locked before another lol can see it", "[store]") {
+    Fixture f;
+    const auto locks = f.dir.path() / "locks";
+    const auto first = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+    REQUIRE(first.lock.has_value());
+    CHECK(SessionLock::held(locks, first.id));
+    // A second lol in the same repo, both still empty.
+    auto second = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+    CHECK(second.pruned.empty());
+    CHECK(sessions::get(f.db, first.id));
+
+    // The second one leaves: its id is free for the next lol at once, the first is untouched.
+    CHECK(sessions::remove_if_unused(f.db, second.id, second.lock).value());
+    CHECK_FALSE(second.lock.has_value());
+    const auto third = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+    CHECK(third.id == second.id);
+    CHECK(third.lock.has_value());
+    CHECK(sessions::get(f.db, first.id));
+}
+
+TEST_CASE("sessions: one with a message or a run is never removed as unused", "[store]") {
+    Fixture f;
+    std::optional<SessionLock> lock;
+    const auto talk = used(f, in_repo("/r"));
+    CHECK_FALSE(sessions::remove_if_unused(f.db, talk, lock).value());
+    // Killed before the first reply was saved: the goal is all there is.
+    const auto run = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    REQUIRE(sessions::set_run(f.db, run, R"({"run":{"goal":"g"},"todo":[]})"));
+    CHECK_FALSE(sessions::remove_if_unused(f.db, run, lock).value());
+    CHECK(sessions::latest(f.db, "/r").value().size() == 2);
+    CHECK(sessions::create(f.db, in_repo("/r"), f.clock.at()).value().pruned.empty());
 }
 
 TEST_CASE("counter caches equal SUM() over rows after 1k random inserts, with subagent rollup",
@@ -271,10 +335,10 @@ FROM sessions s)sql");
 
 TEST_CASE("messages: clear empties one session, and seq starts over", "[store]") {
     Fixture f;
-    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto id = used(f, in_repo("/r"));
     const auto other = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
     const NewMessage message{.role = "user", .content_json = "{}"};
-    for (const auto session : {id, id, other}) {
+    for (const auto session : {id, other}) {
         REQUIRE(messages::append(f.db, session, message, f.clock.at()));
     }
     REQUIRE(messages::clear(f.db, id));

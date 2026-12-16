@@ -274,6 +274,25 @@ TEST_CASE("session: quitting while paused is a run the next lol finds paused", "
     CHECK(here->front().status == "paused");
 }
 
+TEST_CASE("session: of two open in one repo, the empty one leaves the other alone", "[app][e2e]") {
+    const Rig r({{report("first")}, {report("second")}});
+    auto talk = open_session(r.repo.root());
+    REQUIRE(talk->run_line("THE-TALK").exit == app::Exit::done);
+    auto empty = open_session(r.repo.root());
+    const auto later = open_session(r.repo.root()); // opens while both are live, one still empty
+    CHECK(empty->recent().value().size() == 1);
+    empty.reset();
+    REQUIRE(talk->run_line("go on").exit == app::Exit::done);
+    const auto id = talk->id();
+    talk.reset();
+    const auto left = later->recent().value();
+    REQUIRE(left.size() == 1);
+    CHECK(left[0].id == id);
+    CHECK(left[0].message_count == 4);
+    REQUIRE(later->run_line("hello").exit == app::Exit::done); // its row is still there
+    CHECK(later->recent().value().size() == 2);
+}
+
 TEST_CASE("session: Esc stops a foreground subagent and its command", "[app][e2e]") {
     EscOnBash esc{"worker"};
     Rig r({{Call{"t", "task", R"({"prompt":"SLOW-ONE","why":"test"})"}}, {report("done")}});

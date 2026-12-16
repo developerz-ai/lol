@@ -31,9 +31,12 @@ struct Fixture {
     Maintenance maintenance{db, paths, clock.now()};
 
     std::int64_t session_in(const fs::path& repo) {
-        return sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
-            .value()
-            .id;
+        const auto id =
+            sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
+                .value()
+                .id;
+        REQUIRE(messages::append(db, id, {.role = "user", .content_json = "{}"}, clock.at()));
+        return id;
     }
 };
 
@@ -72,8 +75,8 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
     // Insert 6 directly, as an older lol without retention would have left them.
     for (int i = 0; i < 6; ++i) {
         REQUIRE(f.db.exec(
-            std::format("INSERT INTO sessions (cwd, repo_root, scope, created_at, updated_at)"
-                        " VALUES ('{0}', '{0}', '{0}', {1}, {1})",
+            std::format("INSERT INTO sessions (cwd, repo_root, scope, created_at, updated_at,"
+                        " message_count) VALUES ('{0}', '{0}', '{0}', {1}, {1}, 1)",
                         kept.string(),
                         i)));
     }
