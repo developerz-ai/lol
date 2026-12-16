@@ -20,8 +20,7 @@
     "tomlplusplus",
     "md4c",
     "highway",
-    "isocline",
-    { "name": "mimalloc", "platform": "linux" }
+    "isocline"
   ],
   "features": {
     "tests": { "description": "Unit tests", "dependencies": ["catch2"] }

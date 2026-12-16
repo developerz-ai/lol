@@ -7,7 +7,7 @@
 
 ## Stack
 
-lol is a coding agent CLI: one static C++23 binary, Linux first (`docs/decisions/005-linux-first.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, CLI11, fmt, spdlog, toml++, md4c, mimalloc, Catch2 v3; isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
+lol is a coding agent CLI: one static C++23 binary, Linux first (`docs/decisions/005-linux-first.md`). GCC 14+ / Clang 19+ with libstdc++, CMake 3.28+ presets, Ninja, deps only from the vcpkg manifest (`vcpkg.json`, pinned baseline): Boost.Asio/Beast/JSON/URL/Process, OpenSSL, SQLiteCpp, CLI11, fmt, spdlog, toml++, md4c, Catch2 v3; isocline as a vcpkg overlay port (`vcpkg-ports/isocline`). Module layout and the dependency rule: `docs/idea/12-architecture.md`. Exact types and signatures: `docs/idea/15-contracts.md`.
 
 The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change that does not pass it is not proven, whatever its description says.
 
@@ -71,7 +71,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 - A hygiene-guard bypass that needs a deliberately crafted command (shell tricks around `git commit`, rewritten git diff config, a secret split on purpose): the guards catch an honest model's accidents, not an adversary (`docs/idea/09-hygiene.md` § What the guards are for). Do flag a guard that misses a mistake a careful model plausibly makes, such as a path with a space or a common git invocation.
 - Linux-only APIs (`inotify`, `PR_SET_PDEATHSIG`, `close_range`, `/proc`, `malloc_trim`) used behind a small wrapper: Linux first by decision.
 - Exceptions thrown and caught at a boundary (config parse, startup, `main`).
-- `-static-libstdc++`, static linking, mimalloc, LTO in release: measured choices.
+- `-static-libstdc++`, static linking, musl's own malloc (docs/idea/12), LTO in release: measured choices.
 - Dense, imperative prose in `prompts/` and `skills/`: written for models on purpose.
 - Big PRs: a slice lands whole, by owner choice.
 - Hardcoded expectations in tests, recorded SSE fixtures under `tests/fixtures/`, the planted bugs in `tests/canary/`.
