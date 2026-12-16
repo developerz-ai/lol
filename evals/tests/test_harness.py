@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,35 @@ class TestHarness(unittest.TestCase):
                     mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(body)), \
                     mock.patch("time.sleep"), contextlib.redirect_stderr(io.StringIO()):
                 self.assertIsNone(harness.Spend._key_usage())
+
+    def ledger(self, *costs):
+        """A HOME whose lol.db holds one call per cost."""
+        os.environ["HOME"] = str(self.fx.tmp)
+        (self.fx.tmp / ".lol").mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(self.fx.tmp / ".lol/lol.db")) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS usage (cost_usd REAL)")
+            db.executemany("INSERT INTO usage VALUES (?)", [(c,) for c in costs])
+
+    def test_the_ledger_counts_calls_the_events_leave_out_and_only_this_runs(self):
+        self.ledger(2.0)  # an earlier run
+        spend = harness.Spend(1.0, "ledger")
+        self.ledger(0.3, 0.2)  # main and the judge
+        spend.record(harness.Usage(cost_usd=0.3))
+        self.assertAlmostEqual(spend.remaining(), 0.5)
+        self.ledger(0.6)
+        with self.assertRaisesRegex(harness.SpendCapError, "exceeded"):
+            spend.reconcile()
+
+    def test_a_ledger_that_cannot_tell_the_cost_stops_the_run(self):
+        self.ledger(0.1)
+        spend = harness.Spend(1.0, "ledger")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.ledger(None)
+            with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+                spend.remaining()
+            (self.fx.tmp / ".lol/lol.db").write_text("not a database, but long enough to look at")
+            with self.assertRaisesRegex(harness.SpendCapError, "cannot be read"):
+                harness.Spend(1.0, "ledger")
 
     def test_a_capped_lol_run_without_billing_is_refused(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:

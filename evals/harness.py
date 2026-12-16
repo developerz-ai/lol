@@ -65,6 +65,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -983,13 +984,15 @@ class Spend:
     """The run's money. Counts what agents report. With `billing="openrouter"` (lol on an
     OpenRouter key: the account that pays) it also reads that key's usage before the run and
     around every attempt, and trusts the larger number; a failed reading stops the run, because
-    lol's own events add up to less than it spent. Without a billing source an attempt whose cost
+    lol's own events add up to less than it spent. `billing="ledger"` reads lol's own ledger
+    instead, which has every call: for a key others spend from meanwhile, whose total would count
+    their money too. It needs a HOME only this run's lol uses. Without a billing source an attempt whose cost
     is unknown stops a capped run: a cap it cannot see is no cap."""
 
     def __init__(self, cap: float | None, billing: str | None = None):
         if cap is not None and not (math.isfinite(cap) and cap > 0):
             raise EvalError(f"--max-cost must be a positive number of dollars, not {cap}")
-        if billing not in (None, "openrouter"):
+        if billing not in (None, "openrouter", "ledger"):
             raise EvalError(f"unknown billing source {billing!r}")
         self.cap = cap
         self.billing = billing
@@ -997,9 +1000,31 @@ class Spend:
         self.unknown = False  # some attempt's cost was not reported
         self._key_start = None
         if billing:
-            self._key_start = self._key_usage()
+            self._key_start = self._billed()
             if self._key_start is None:
-                raise SpendCapError("--billing openrouter: the key's usage cannot be read")
+                raise SpendCapError(f"--billing {billing}: the usage cannot be read")
+
+    def _billed(self) -> float | None:
+        return self._ledger_usage() if self.billing == "ledger" else self._key_usage()
+
+    @staticmethod
+    def _ledger_usage() -> float | None:
+        """Every call in ~/.lol/lol.db; None when it cannot be read or one has no cost."""
+        db = Path(os.environ.get("HOME", "")) / ".lol" / "lol.db"
+        if not db.exists():
+            return 0.0  # no lol has run here yet
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=15)) as c:
+                total, unpriced = c.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) - COUNT(cost_usd) FROM usage"
+                ).fetchone()
+        except sqlite3.Error as e:
+            print(f"evals: could not read lol's ledger ({e})", file=sys.stderr)
+            return None
+        if unpriced:
+            print(f"evals: {unpriced} calls in lol's ledger have no cost", file=sys.stderr)
+            return None
+        return float(total)
 
     @staticmethod
     def _key_usage() -> float | None:
@@ -1031,9 +1056,9 @@ class Spend:
     def spent(self) -> float:
         """What the run has cost so far; raises when that cannot be established."""
         if self._key_start is not None:
-            now = self._key_usage()
+            now = self._billed()
             if now is None:
-                raise SpendCapError("the paying key's usage cannot be read: the --max-cost cap "
+                raise SpendCapError("what was billed cannot be read: the --max-cost cap "
                                     "cannot be enforced, run stopped")
             return max(self.reported, now - self._key_start)
         if self.unknown:
@@ -1284,8 +1309,9 @@ def main(argv: list[str]) -> int:
     r.add_argument("--k", type=int, default=1)
     r.add_argument("--model")
     r.add_argument("--max-cost", type=float)
-    r.add_argument("--billing", choices=("openrouter",),
-                   help="also read spend from this billing source (lol on an OpenRouter key)")
+    r.add_argument("--billing", choices=("openrouter", "ledger"),
+                   help="also read lol's spend from here: its OpenRouter key's total, or lol's own "
+                        "ledger (a HOME only this run uses) when others spend from that key too")
     r.add_argument("--nudges", type=int, default=3)
     r.add_argument("--timeout", type=float, default=45, help="minutes per attempt")
     r.add_argument("--cache", default=str(ROOT / "tmp/lol/evals/cache"), help="shared clone cache")
@@ -1326,11 +1352,11 @@ def main(argv: list[str]) -> int:
                 raise EvalError("--k must be >= 1 and --nudges >= 0")
             agent = make_agent(args.agent, args.model)
             if args.billing and args.agent != "lol":
-                raise EvalError("--billing openrouter reads the key lol spends from; "
+                raise EvalError(f"--billing {args.billing} reads what lol spends; "
                                 f"{args.agent} is billed elsewhere")
             spend = Spend(args.max_cost, args.billing)
             if args.agent == "lol" and args.max_cost is not None and not args.billing:
-                raise EvalError("a capped lol run needs --billing openrouter: lol's usage events "
+                raise EvalError("a capped lol run needs --billing openrouter (or ledger): lol's usage events "
                                 "leave out the judge and compactor, so they cannot enforce a cap")
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
             out = Path(args.out or ws.shared.parent / f"results-{args.agent}-{stamp}.jsonl")
