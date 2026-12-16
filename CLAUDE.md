@@ -34,7 +34,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | Build | CMake 3.28+ presets, Ninja; shared ccache, mold else lld, split DWARF in debug |
 | Scripts | Bun 1.4.5 + TypeScript in `scripts/` (typescript, @biomejs/biome, @types/bun pinned in `bun.lock`); `bin/*` are thin entry points ([decision 008](docs/decisions/008-dev-scripts-in-bun.md)) |
 | Format / lint | clang-format + clang-tidy **19**, LLVM major pinned in `scripts/lib/llvm.ts`; `bin/check` refuses another with exit 75 |
-| Dependencies | `vcpkg.json` manifest, builtin-baseline `773a86e49d7871ac9fecb13203558f6ab02161e5`, all static: Boost.Asio/Beast/JSON/Process/Regex/Container/Describe/URL, OpenSSL, SQLiteCpp, CLI11, fmt, spdlog, toml++, md4c, Highway, isocline (overlay port in `vcpkg-ports/`, SHA512-pinned), mimalloc (Linux), Catch2 v3 (tests feature) |
+| Dependencies | [`vcpkg.json`](vcpkg.json) manifest; see [architecture](docs/idea/12-architecture.md) for the stack |
 | Tests | Catch2 v3, one ctest entry per `TEST_CASE`; tags are the labels gates select by |
 
 ## Map
