@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <span>
+#include <stop_token>
 #include <string>
 
 namespace lol::app {
@@ -14,6 +15,15 @@ namespace lol::app {
 // diagnostics are last). The rest is read and dropped, so a verbose child cannot grow lol.
 inline constexpr std::size_t kOutputCap = 4UZ * 1024 * 1024;
 inline constexpr std::size_t kErrorTail = 64UZ * 1024;
+
+class ProcessGuard;
+
+// Who a command belongs to. `guard`, when there is one, kills its process group should lol die
+// before it; a stop request ends it.
+struct CommandOwner {
+    std::stop_token stop{};
+    ProcessGuard* guard = nullptr;
+};
 
 struct CommandResult {
     int exit = -1; // exit status; -1 when killed by a signal
@@ -27,15 +37,17 @@ struct CommandResult {
 // outlives the call); stdout and stderr are captured within kOutputCap / kErrorTail. Errors
 // are spawn failures and timeouts only: a non-zero exit is a result, for the caller to judge.
 // `timeout` bounds the whole run, output and exit: past it the group is killed (SIGKILL) and
-// reaped, and the run is an error.
+// reaped, and the run is an error. A stop request ends it the same way, within kStopPoll.
 using RunCommand = std::function<std::expected<CommandResult, std::string>(
     std::span<const std::string> argv, const std::filesystem::path& cwd)>;
 
 inline constexpr std::chrono::milliseconds kCommandTimeout{std::chrono::minutes{2}};
+inline constexpr std::chrono::milliseconds kStopPoll{20};
 
 [[nodiscard]] std::expected<CommandResult, std::string>
 run_command(std::span<const std::string> argv,
             const std::filesystem::path& cwd,
-            std::chrono::milliseconds timeout = kCommandTimeout);
+            std::chrono::milliseconds timeout = kCommandTimeout,
+            const CommandOwner& owner = {});
 
 } // namespace lol::app

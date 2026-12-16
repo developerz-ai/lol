@@ -310,6 +310,34 @@ TEST_CASE("catalog: a model the cached list lacks is looked up at once, with its
         CHECK(t.requests.size() == 3);
         CHECK_FALSE(catalog.find("openai", "typo").has_value());
     }
+    SECTION("the same wrong name again within a minute costs no request, another name does") {
+        CHECK_FALSE(catalog.find("openai", "typo").has_value());
+        t.push(ok(kOpenAiList));
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK_FALSE(catalog.find("openai", "typo").has_value());
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK(t.requests.size() == 3);
+
+        // Two wrong names in turn: one request each.
+        t.push(ok(kOpenAiList));
+        for (const auto* name : {"typo-2", "typo", "typo-2"}) {
+            CHECK_FALSE(catalog.find("openai", name).has_value());
+            REQUIRE(run(catalog.models(openai)).has_value());
+        }
+        CHECK(t.requests.size() == 4);
+
+        CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
+        t.push(ok(kNewList));
+        t.push(ok(kNewDev));
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK(must(catalog.find("openai", "gpt-new")).pricing.has_value());
+
+        clock.advance(std::chrono::minutes{1});
+        CHECK_FALSE(catalog.find("openai", "typo").has_value());
+        t.push(ok(kNewList));
+        REQUIRE(run(catalog.models(openai)).has_value());
+        CHECK(t.requests.size() == 7);
+    }
     SECTION("the list cannot be refetched: an error, and the cached list stays") {
         CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
         t.push(net_error(lol::net::Code::resolve, "no dns"));
@@ -343,6 +371,62 @@ TEST_CASE("catalog: a model cached without a price gets one once models.dev has 
     REQUIRE(run(catalog.models(openai)).has_value());
     CHECK(must(catalog.find("openai", "gpt-test")).pricing == Pricing{.in = 2, .out = 20});
     CHECK(t.requests.size() == 3);
+}
+
+TEST_CASE("catalog: a price its own provider adds later is found, asking at most hourly",
+          "[provider][catalog]") {
+    constexpr std::string_view kFree = R"({"data":[{"id":"acme/m"}]})";
+    constexpr std::string_view kPriced =
+        R"({"data":[{"id":"acme/m","pricing":{"prompt":"0.000001","completion":"0.000002"}}]})";
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto local =
+        ep("local", "https://models.example.test/v1"); // models.dev has no such seller
+    {
+        Catalog catalog(t, kv, clock);
+        t.push(ok(kFree));
+        t.push(ok(kModelsDev));
+        REQUIRE(run(catalog.models(local)).has_value());
+    }
+    // A new process, as `lol --max-cost` is: it looks the model up before any list is loaded.
+    Catalog catalog(t, kv, clock);
+    const auto price = [&] {
+        (void)catalog.find("local", "acme/m");
+        REQUIRE(run(catalog.models(local)).has_value());
+        return must(catalog.find("local", "acme/m")).pricing;
+    };
+    clock.advance(std::chrono::minutes{59});
+    CHECK_FALSE(price().has_value());
+    CHECK(t.requests.size() == 2);
+
+    clock.advance(std::chrono::minutes{1});
+    SECTION("the list has it now") {
+        t.push(ok(kPriced));
+        CHECK(price() == Pricing{.in = 1, .out = 2});
+        CHECK(t.requests.size() == 3);
+        CHECK(price().has_value());
+        CHECK(t.requests.size() == 3);
+    }
+    SECTION("still none: the next hour costs nothing") {
+        t.push(ok(kFree));
+        CHECK_FALSE(price().has_value());
+        CHECK_FALSE(price().has_value());
+        CHECK(t.requests.size() == 3);
+    }
+    SECTION("the provider is down: the cached list answers, and it is asked again in an hour") {
+        t.push(net_error(lol::net::Code::resolve, "no dns"));
+        CHECK_FALSE(price().has_value());
+        CHECK_FALSE(price().has_value());
+        Catalog restarted(t, kv, clock);
+        CHECK_FALSE(restarted.find("local", "acme/m").has_value());
+        REQUIRE(run(restarted.models(local)).has_value());
+        CHECK(t.requests.size() == 3);
+
+        clock.advance(std::chrono::hours{1});
+        t.push(ok(kPriced));
+        CHECK(price() == Pricing{.in = 1, .out = 2});
+    }
 }
 
 TEST_CASE("catalog: finding a listed model without a price does not forget the absent one",
