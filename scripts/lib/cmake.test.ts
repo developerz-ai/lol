@@ -24,8 +24,10 @@ describe('configure', () => {
     cxx: Bun.which('g++-14') ?? 'g++-14',
     cc: Bun.which('gcc-14') ?? 'gcc-14',
   };
+  // A held slot, so the command is the same on a box with `heavy` and on one without.
+  const env = { ULTIMATE_HEAVY_HOLD: '/x' };
   const harness = (fake: ReturnType<typeof fakeRunner>) =>
-    new Steps({ script: 'bin/t', root, run: fake.run, env: {}, write: (t) => out.push(t) });
+    new Steps({ script: 'bin/t', root, run: fake.run, env, write: (t) => out.push(t) });
 
   /** A cache whose compiler paths match the probe, so only the toolchain decides freshness. */
   const cache = (toolchain: string): string =>
