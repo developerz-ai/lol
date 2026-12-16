@@ -129,7 +129,14 @@ struct BotReview {
     std::string oid; // the commit it reviewed
 };
 
-// The latest reviews of a PR by bots whose app posted a check of its own on the reviewed commit.
+// GitHub holds more of this list than the response does.
+bool cut_short(const json::value& list) {
+    const auto* more = at(list, {"pageInfo", "hasNextPage"});
+    return more != nullptr && more->is_bool() && more->as_bool();
+}
+
+// The latest reviews of a PR by bots whose app posted a check of its own on the reviewed commit,
+// or may have: its check suites were not all read.
 std::vector<BotReview> bot_reviews(const json::value& pr) {
     std::vector<BotReview> out;
     const auto* reviews = at(pr, {"latestReviews", "nodes"});
@@ -148,7 +155,7 @@ std::vector<BotReview> bot_reviews(const json::value& pr) {
             return str_at(s, {"app", "slug"}) == login &&
                    int_at(s, {"checkRuns", "totalCount"}) > 0;
         });
-        if (own_check) {
+        if (own_check || cut_short(*at(r, {"commit", "checkSuites"}))) {
             out.push_back({.login = std::move(login), .oid = str_at(r, {"commit", "oid"})});
         }
     }
@@ -420,6 +427,11 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     if (f.number == 0 || f.head_sha.empty()) {
         return std::unexpected(std::string("the response has no PR number or head sha"));
     }
+    if (const auto* reviews = at(pr, {"latestReviews"});
+        reviews != nullptr && cut_short(*reviews)) {
+        f.reviewers.push_back(Reviewer{.login = "any bot past the first 50 reviewers",
+                                       .evidence = "the list of reviewers was cut there"});
+    }
     // A review counts as soon as it is there, even before the bot's check registers on the head.
     if (const auto* reviews = at(pr, {"latestReviews", "nodes"});
         reviews != nullptr && reviews->is_array()) {
@@ -439,7 +451,7 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     return f;
 }
 
-void expect_usual_reviewers(PrFacts& facts, const json::value& merged) {
+void expect_usual_reviewers(PrFacts& facts, const json::value& merged, bool complete) {
     if (!merged.is_array()) {
         return;
     }
@@ -449,7 +461,9 @@ void expect_usual_reviewers(PrFacts& facts, const json::value& merged) {
     }
     std::ranges::stable_sort(
         prs, std::ranges::greater{}, &std::pair<std::string, const json::value*>::first);
-    prs.resize(std::min(prs.size(), kHistory));
+    if (complete) {
+        prs.resize(std::min(prs.size(), kHistory));
+    }
     std::map<std::string, std::size_t> reviewed;
     for (const auto& [merged_at, pr] : prs) {
         for (const auto& r : bot_reviews(*pr)) {
@@ -459,11 +473,17 @@ void expect_usual_reviewers(PrFacts& facts, const json::value& merged) {
         }
     }
     for (const auto& [login, n] : reviewed) {
-        if (n * 2 > prs.size() &&
+        if ((n * 2 > prs.size() || !complete) &&
             std::ranges::find(facts.reviewers, login, &Reviewer::login) == facts.reviewers.end()) {
             facts.reviewers.push_back(Reviewer{
                 .login = login,
-                .evidence = std::format("it reviewed {} of the last {} merged PRs", n, prs.size()),
+                .evidence =
+                    complete
+                        ? std::format("it reviewed {} of the last {} merged PRs", n, prs.size())
+                        : std::format("it reviewed {} of the {} merged PRs read, and the "
+                                      "ones merged last may not be among them",
+                                      n,
+                                      prs.size()),
                 .reviewed_head = std::ranges::contains(facts.bots_on_head, login)});
         }
     }

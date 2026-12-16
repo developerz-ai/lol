@@ -99,8 +99,9 @@ inline constexpr auto kPendingStall = std::chrono::hours(2);
 
 // Adds the review bots that reviewed the merged head of more than half of the kHistory PRs merged
 // last (`merged`: their nodes, any order): on a new PR that history is the only sign one is still
-// to come.
-void expect_usual_reviewers(PrFacts& facts, const boost::json::value& merged);
+// to come. `complete` is false when those PRs may not all be in the list: then any review bot seen
+// in it is expected, so evidence cut short never reads as green.
+void expect_usual_reviewers(PrFacts& facts, const boost::json::value& merged, bool complete);
 
 // One statusCheckRollup context (a CheckRun or a StatusContext) as a Check.
 [[nodiscard]] Check check_from_json(const boost::json::value& node);

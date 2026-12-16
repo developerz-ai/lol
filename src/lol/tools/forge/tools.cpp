@@ -109,6 +109,10 @@ constexpr std::string_view kPrWriteSchema = R"json({
         "admin": {
             "type": "boolean",
             "description": "merge without a missing bot review: only when the user asked to"
+        },
+        "head": {
+            "type": "string",
+            "description": "admin: the head sha the user saw"
         }
     },
     "required": ["action"]

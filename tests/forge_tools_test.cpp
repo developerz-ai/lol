@@ -988,6 +988,53 @@ TEST_CASE("older merged PRs touched today do not hide the ones merged last", "[t
     CHECK(has(r.content, "partial data"));
 }
 
+TEST_CASE("evidence cut short never reads as green while a review bot may be in it",
+          "[tools][forge]") {
+    const auto cut = [](boost::json::value& list) {
+        list.as_object()["pageInfo"] =
+            boost::json::object{{"hasNextPage", true}, {"endCursor", "PAGE2"}};
+    };
+    auto v = boost::json::parse(ReviewCase{.here = {}, .merged = {}, .check = {}}.json());
+    auto& repo = v.at("data").at("repository").as_object();
+    const auto verdict = [&v, &repo] {
+        ForgeHarness f;
+        f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+        f.gh.on_json({"api", "graphql", "cursor=PAGE2"},
+                     boost::json::serialize(boost::json::object{
+                         {"data", {{"repository", {{"recent", repo.at("recent")}}}}}}));
+        return f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    };
+    SECTION("every page of merged PRs was touched after the last merges") {
+        auto& recent = repo.at("recent");
+        for (int i = 0; i < 10; ++i) {
+            recent.at("nodes").as_array().push_back(
+                boost::json::object{{"mergedAt", "2026-01-01T10:00:00Z"},
+                                    {"updatedAt", "2026-12-14T09:00:00Z"},
+                                    {"headRefOid", kOldHead},
+                                    {"latestReviews", {{"nodes", boost::json::array{}}}}});
+        }
+        cut(recent);
+        CHECK(has(verdict(), "verdict: green")); // a repo without a review bot is not held up
+        recent.at("nodes").as_array().back().at("latestReviews").at("nodes") =
+            boost::json::array{bot_review(kOldHead)};
+        const auto s = verdict();
+        CHECK(has(s, "verdict: pending"));
+        CHECK(has(s, "revue"));
+    }
+    SECTION("the PR has more reviewers than were read") {
+        cut(repo.at("pullRequest").at("latestReviews"));
+        const auto s = verdict();
+        CHECK(has(s, "verdict: pending"));
+        CHECK(has(s, "past the first 50"));
+    }
+    SECTION("the commit a bot reviewed has more check suites than were read") {
+        auto review = bot_review(kOldHead, 0);
+        cut(review.at("commit").at("checkSuites"));
+        repo.at("pullRequest").at("latestReviews").at("nodes") = boost::json::array{review};
+        CHECK(has(verdict(), "verdict: pending"));
+    }
+}
+
 TEST_CASE("pr_merge refuses a head its review bot has not reviewed", "[tools][forge]") {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"},
@@ -1017,14 +1064,16 @@ TEST_CASE("the wait for a review bot starts when the other checks finish", "[too
 namespace {
 
 // pr_merge admin:true on this status at `now`, after a pr_status at 10:05.
-lol::tools::ToolResult admin_merge(const std::string& status, std::string_view now) {
+lol::tools::ToolResult
+admin_merge(const std::string& status, std::string_view now, std::string_view head = kHead) {
     ForgeHarness f;
     f.gh.on_json({"api", "graphql", "number=12"}, status);
     f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
     f.gh.on_json({"pr view 12"}, R"({"state":"MERGED","mergeCommit":{"oid":"feed"},"url":"u"})");
     (void)f.h.call(forge::pr_tool(), {{"pr", 12}});
     f.gh.state().now = [t = lol::test::must(forge::parse_time(now))] { return t; };
-    auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}, {"admin", true}});
+    auto r = f.h.call(forge::pr_write_tool(),
+                      {{"action", "merge"}, {"pr", 12}, {"admin", true}, {"head", head}});
     CHECK(r.is_error == (f.gh.count("pr merge") == 0));
     // a required check that turns red after the status was read must still stop the merge
     CHECK(f.gh.count("--admin") == 0);
@@ -1054,12 +1103,24 @@ TEST_CASE("a queued merge without the bot's review is not reported as merged", "
                  ReviewCase{.here = {bot_review(kOldHead)}, .merged = {}, .check = {}}.json());
     f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
     f.gh.on_json({"pr view 12"}, R"({"state":"OPEN","mergeCommit":null,"url":"u"})");
-    const auto r =
-        f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}, {"admin", true}});
+    const auto r = f.h.call(forge::pr_write_tool(),
+                            {{"action", "merge"}, {"pr", 12}, {"admin", true}, {"head", kHead}});
     REQUIRE_FALSE(r.is_error);
     CHECK(has(r.content, "not merged yet"));
     CHECK(has(r.content, "without the review of revue"));
     CHECK_FALSE(has(r.content, "merged without"));
+}
+
+TEST_CASE("pr_merge admin covers only the head the user was shown", "[tools][forge]") {
+    const ReviewCase missing{.here = {bot_review(kOldHead)}, .merged = {}, .check = {}};
+    const auto moved = admin_merge(missing.json(), kLater, kOldHead);
+    CHECK(moved.is_error);
+    CHECK(has(moved.content, "the head is now a1b2c3d4"));
+    const auto unnamed = admin_merge(missing.json(), kLater, "");
+    CHECK(unnamed.is_error);
+    CHECK(has(unnamed.content, "`head`"));
+    CHECK(admin_merge(missing.json(), kLater, "a").is_error); // too short to name one commit
+    CHECK_FALSE(admin_merge(missing.json(), kLater, kHead.substr(0, 8)).is_error);
 }
 
 TEST_CASE("every missing review bot is named, in the verdict and after the merge",

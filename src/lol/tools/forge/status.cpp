@@ -35,9 +35,9 @@ constexpr std::string_view kContextFields = R"(
 // (every workflow run is a suite of its own, so a commit easily has dozens).
 constexpr std::string_view kReviewsFragment = R"(
 fragment reviews on PullRequest {
-  latestReviews(first: 50) { nodes {
+  latestReviews(first: 50) { pageInfo { hasNextPage } nodes {
     author { __typename login }
-    commit { oid checkSuites(first: 100) { nodes { app { slug } checkRuns { totalCount } } } }
+    commit { oid checkSuites(first: 100) { pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } } } }
   } }
 })";
 
@@ -49,8 +49,7 @@ constexpr std::string_view kRecentMerged =
     "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { mergedAt updatedAt headRefOid "
     "...reviews } }";
 
-// Past this many pages (a bulk edit touched every old PR) the PRs seen so far are the sample: no
-// verdict at all until those edits age would be worse than a slightly older history.
+// Past this many pages (a bulk edit touched every old PR) the history counts as incomplete.
 constexpr int kMaxRecentPages = 5;
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
@@ -154,8 +153,14 @@ bool holds_last_merged(const json::array& prs) {
     return merged.size() >= kHistory && merged[kHistory - 1] >= str_at(prs.back(), {"updatedAt"});
 }
 
-// The merged PRs to judge the repo's review habits by; `first` is the page the status query read.
-asio::awaitable<std::expected<json::value, std::string>>
+// The merged PRs to judge the repo's review habits by.
+struct History {
+    json::value prs;
+    bool complete = false; // the kHistory PRs merged last are surely among them
+};
+
+// `first` is the page the status query read.
+asio::awaitable<std::expected<History, std::string>>
 recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd) {
     json::array prs;
     auto recent = std::move(first);
@@ -166,9 +171,10 @@ recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd)
         }
         prs.insert(prs.end(), nodes->as_array().begin(), nodes->as_array().end());
         const auto* more = at(recent, {"pageInfo", "hasNextPage"});
-        if (more == nullptr || !more->is_bool() || !more->as_bool() || page == kMaxRecentPages ||
-            holds_last_merged(prs)) {
-            co_return json::value(std::move(prs));
+        const bool complete =
+            more == nullptr || !more->is_bool() || !more->as_bool() || holds_last_merged(prs);
+        if (complete || page == kMaxRecentPages) {
+            co_return History{.prs = std::move(prs), .complete = complete};
         }
         std::vector<std::string> argv{
             "api",
@@ -256,11 +262,11 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     }
     facts->head_seen = gh.state().first_seen(facts->number, facts->head_sha);
     if (const auto* first = at(*v, {"data", "repository", "recent"}); first != nullptr) {
-        const auto merged = co_await recent_merged(gh, *first, cwd);
-        if (!merged) {
-            co_return std::unexpected(merged.error());
+        const auto history = co_await recent_merged(gh, *first, cwd);
+        if (!history) {
+            co_return std::unexpected(history.error());
         }
-        expect_usual_reviewers(*facts, *merged);
+        expect_usual_reviewers(*facts, history->prs, history->complete);
     }
     // Over 100 checks: page the rest, so a long check list can still be judged green.
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
