@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/agent/ports.hpp"
+#include "lol/guards/user_work.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -33,7 +34,8 @@ struct CommandRecord {
     std::uint64_t epoch = 0; // the change epoch when it started; an edit after it → stale
 };
 
-// Every `bash` call of the run, from every agent, with the exit code its result reported.
+// Every `bash` call of the run, from every agent, with the exit code its result reported, and every
+// `task` call (0 = it was not refused).
 class CommandLog {
 public:
     void record(CommandRecord record);
@@ -58,7 +60,9 @@ inline constexpr std::size_t kEvidenceCommands = 40;
 struct Evidence {
     std::string final_text;
     std::vector<CommandRecord> commands; // last 40
-    std::string diff_stat;               // `git diff --stat <start>` + untracked files
+    std::string diff_stat;               // what changed since the request started, or since the
+                                         // start commit when nobody knows what was there before
+    std::string user_work;               // what was uncommitted before it, and what became of it
     std::string pr_states;               // `gh pr list --author @me …`, or why it is missing
     std::string status_yml;              // of a plan named in the goal
     std::vector<std::string> running;    // background commands and agents still at work
@@ -74,8 +78,16 @@ struct Evidence {
 // reported inside the evidence ("unavailable: <why>"), never dropped.
 class EvidenceCollector {
 public:
-    EvidenceCollector(Shell& shell, std::filesystem::path cwd, std::string start_commit)
-        : shell_(shell), cwd_(std::move(cwd)), start_commit_(std::move(start_commit)) {}
+    // `user_work`: what was uncommitted when the request started. It is set apart from what the run
+    // did.
+    EvidenceCollector(Shell& shell,
+                      std::filesystem::path cwd,
+                      std::string start_commit,
+                      guards::UserWork user_work = {})
+        : shell_(shell)
+        , cwd_(std::move(cwd))
+        , start_commit_(std::move(start_commit))
+        , user_work_(std::move(user_work)) {}
 
     // HEAD at run start; git's empty tree in a repo with no commit yet; empty outside a repo.
     [[nodiscard]] static boost::asio::awaitable<std::string>
@@ -88,6 +100,7 @@ private:
     Shell& shell_;
     std::filesystem::path cwd_;
     std::string start_commit_;
+    guards::UserWork user_work_;
 };
 
 // A plan dir named in the goal (`docs/plans/…/101-x/` or a file inside it) → its status.yml.

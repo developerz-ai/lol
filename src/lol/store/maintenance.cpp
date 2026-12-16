@@ -70,6 +70,10 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         const auto type = it->symlink_status(ec).type();
         if (type == fs::file_type::directory) {
+            if (it->path().filename() == "kept") {
+                it.disable_recursion_pending(); // the user's files, moved there instead of deleted
+                continue;
+            }
             dirs.push_back(it->path());
         } else if (const auto at = modified(it->path()); at && *at < cutoff) {
             files.push_back(it->path());

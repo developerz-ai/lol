@@ -39,7 +39,7 @@ struct Rig {
     Goal goal{"make the tests pass"};
 
     Rig() {
-        shell.on("git diff --stat", 0, "");
+        shell.on("git diff --numstat", 0, "");
         shell.on("git status --porcelain", 0, "");
         shell.on("command -v gh", 127, "");
         tools.add("bash", [this](const auto& c, const auto&) {
@@ -137,7 +137,9 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
     TempDir dir;
     dir.write("docs/plans/2026/12/14/101-x/status.yml", "percent: 40\n");
     FakeShell shell;
-    shell.on("git diff --stat abc", 0, " a.cpp | 2 +-\n 1 file changed\n");
+    shell.on("git diff --numstat -z --no-renames --no-relative abc",
+             0,
+             std::string("1\t1\ta.cpp\0", 10));
     shell.on("git status --porcelain", 0, porcelain_z({" M a.cpp", "?? new.cpp"}));
     shell.on("command -v gh", 0, "[{\"number\":3,\"state\":\"OPEN\"}]");
     CommandLog log;
@@ -149,7 +151,7 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
         shell,
         dir,
         log);
-    CHECK(ev.diff_stat == "a.cpp | 2 +-\n 1 file changed\nnew file new.cpp");
+    CHECK(ev.diff_stat == "a.cpp | +1 -1\nnew file new.cpp");
     CHECK(ev.pr_states == "[{\"number\":3,\"state\":\"OPEN\"}]");
     CHECK(ev.status_yml == "percent: 40\n");
     CHECK(ev.render().find("(none: no command was run in this session)") != std::string::npos);
@@ -461,7 +463,7 @@ TEST_CASE("evidence: a repo with no commit yet lists staged files; PRs of every 
           "[agent][judge]") {
     TempDir dir;
     FakeShell shell;
-    shell.on("git diff --stat", 0, "");
+    shell.on("git diff --numstat", 0, "");
     shell.on("git status --porcelain", 0, porcelain_z({"A  src/new.cpp", "?? notes.txt"}));
     shell.on("command -v gh", 0, "[]");
     CommandLog log;
@@ -530,7 +532,7 @@ TEST_CASE("evidence: a status.yml symlinked out of the checkout is not read", "[
     std::filesystem::create_symlink(outside.path() / "private.yml",
                                     dir.path() / "docs/plans/2026/12/14/101-x/status.yml");
     FakeShell shell;
-    shell.on("git diff --stat", 0, "");
+    shell.on("git diff --numstat", 0, "");
     shell.on("git status --porcelain", 0, "");
     shell.on("command -v gh", 127, "");
     CommandLog log;
