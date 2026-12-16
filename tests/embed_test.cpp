@@ -111,6 +111,17 @@ TEST_CASE("embed: confidence stops at results: evidence, the strict judge, hones
     contains("prompts/commands/feature.md", "as clean as you found it");
 }
 
+// Foresight is behaviour with limits: proportional, and only real problems reach the report.
+TEST_CASE("embed: the prompts look for the problem before it appears", "[embed]") {
+    contains("prompts/system.md",
+             "in proportion to the task. Before building, ask what will break");
+    contains("prompts/system.md", "Prefer the design in which the problem can't occur");
+    contains("prompts/system.md", "Follow it to its cause now if it bears on the goal");
+    contains("prompts/commands/planx.md", "Risks lists only what is real here");
+    contains("prompts/commands/feature.md", "Fix what you can make fail.");
+    contains("skills/review/SKILL.md", "callers and readers outside the diff");
+}
+
 // Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.
 // 15,600 bytes is the size of the v0.1.0 prompt, about 3,650 tokens.
 TEST_CASE("embed: the system prompt stays within its size budget", "[embed]") {

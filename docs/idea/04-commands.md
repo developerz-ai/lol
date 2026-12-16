@@ -15,6 +15,8 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 
 **It aims high.** The done-when list says what an excellent version contains (failure cases, empty states, tests, docs, the finish), not the smallest thing the line could mean, and all of it gets built. Confidence is about ability, never about results: the judge and the evidence rule stay as strict as ever, and a small fix stays small.
 
+**It sees problems before they appear.** Before building it looks for what will break the change: other callers and readers, data in the old form, a second run, a failure halfway, huge or hostile input. It prefers the design in which the problem can't occur, tests the costly rest, and follows an odd result to its cause. In proportion to the task, and the report names only what was really found.
+
 **Ready, then hands off.** Before the first change of a bigger goal lol works back from done and checks, for real, what every step up to landing needs: tools, services, access, keys. It fixes what it can, then says in one or two lines what it will build, what is missing if anything (by name, with the step that supplies it, never asking for a secret's value) and that the dev can leave it. In `-p` it is the same check; a gap that keeps the goal from working also opens the final report. Small tasks skip it.
 
 This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
