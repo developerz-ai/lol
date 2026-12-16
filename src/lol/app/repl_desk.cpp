@@ -783,13 +783,12 @@ void ReplDesk::undo() {
         say("/undo: " + restored.error());
         return;
     }
-    std::string files;
-    for (const auto& path : restored->files) {
-        files += (files.empty() ? "" : ", ") + path.string();
+    if (restored->no_step()) {
+        say("/undo: lol has no edit left to undo; what commands (bash) changed is never undone");
+        return;
     }
-    say(files.empty() ? "/undo: nothing to undo" : "undone: " + files);
-    if (restored->ran_commands) {
-        say(std::string{tools::kCommandsStay});
+    for (const auto& line : tools::undo_lines(*restored)) {
+        say("/undo: " + line);
     }
 }
 

@@ -62,8 +62,7 @@ TEST_CASE("undo: restores, lists the files and makes the agent re-read them", "[
     const auto r = h.call(lol::tools::undo_tool(), json::object{{"steps", 2}});
     REQUIRE_FALSE(r.is_error);
     CHECK(snaps.calls == std::vector<int>{2});
-    CHECK(r.content ==
-          "restored 1 files:\n- " + a.string() + "\n" + std::string(lol::tools::kCommandsStay));
+    CHECK(r.content == "restored " + a.string() + "\n" + std::string(lol::tools::kCommandsStay));
     CHECK_FALSE(h.agent.files.seen(a));
 }
 
@@ -104,7 +103,12 @@ Paths undone(lol::tools::FileSnapshots& snaps, int steps, std::string_view agent
     auto restored = snaps.restore(steps, agent);
     INFO(restored.error_or(""));
     REQUIRE(restored);
-    return std::move(restored->files);
+    auto all = std::move(restored->files);
+    for (const auto* more : {&restored->removed, &restored->gone, &restored->unchanged}) {
+        all.insert(all.end(), more->begin(), more->end());
+    }
+    std::ranges::sort(all);
+    return all;
 }
 
 } // namespace
@@ -289,7 +293,7 @@ TEST_CASE("snapshots: a step that also ran bash says so, before or after the edi
         CHECK(newest->ran_commands);
         const auto older = later.restore(1, "main");
         REQUIRE(older);
-        CHECK_FALSE(older->ran_commands);
+        CHECK(older->ran_commands); // the command ran after this step too
     }
 }
 
@@ -425,4 +429,62 @@ TEST_CASE("snapshots: an undo that fails halfway puts everything back, and can b
     CHECK(undone(s.snaps, 1, "main") == Paths{s.dir / "last", s.dir / "made", first});
     CHECK(slurp(s.dir, "sub/first") == "one");
     CHECK_FALSE(std::filesystem::exists(s.dir / "made"));
+}
+
+TEST_CASE("snapshots: undo says what it did to each file, and what was there before it",
+          "[tools][undo]") {
+    Store s;
+    for (const auto* name : {"edited", "reverted"}) {
+        put(s.dir, name, "before");
+    }
+    for (const auto* name : {"edited", "reverted", "made", "deleted"}) {
+        s.write("main", 1, name, "by lol");
+    }
+    // In its next step lol runs `git restore reverted; rm deleted`.
+    s.snaps.ran_command("main", 2);
+    put(s.dir, "reverted", "before");
+    std::filesystem::remove(s.dir / "deleted");
+    const auto untouched = std::filesystem::last_write_time(s.dir / "reverted");
+
+    const auto restored = s.snaps.restore(1, "");
+    REQUIRE(restored);
+    CHECK(restored->files == Paths{s.dir / "edited"});
+    CHECK(restored->removed == Paths{s.dir / "made"});
+    CHECK(restored->unchanged == Paths{s.dir / "reverted"});
+    CHECK(restored->gone == Paths{s.dir / "deleted"});
+    CHECK(restored->ran_commands);
+    CHECK(std::filesystem::last_write_time(s.dir / "reverted") == untouched);
+    CHECK(lol::tools::undo_lines(*restored) ==
+          std::vector<std::string>{
+              "restored " + (s.dir / "edited").string(),
+              "removed " + (s.dir / "made").string() + " (lol had created it)",
+              "nothing to undo, already gone: " + (s.dir / "deleted").string() +
+                  " (lol had created it)",
+              "nothing to undo, already as before lol's edit: " + (s.dir / "reverted").string(),
+              std::string(lol::tools::kCommandsStay)});
+}
+
+TEST_CASE("snapshots: a refusal says so when a command may have done it", "[tools][undo]") {
+    Store s;
+    put(s.dir, "f", "before");
+    s.write("main", 1, "f", "by lol");
+    s.snaps.ran_command("worker:a", 7); // anyone's
+    std::filesystem::remove(s.dir / "f");
+    lol::tools::FileSnapshots later{s.dir.path() / "snap", s.locks};
+    for (auto* snaps : {&s.snaps, &later}) {
+        const auto refused = snaps->restore(1, "");
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().contains("f: deleted since"));
+        CHECK(refused.error().contains(lol::tools::kCommandsStay));
+    }
+}
+
+TEST_CASE("snapshots: an edit after the last command has nothing to say about it",
+          "[tools][undo]") {
+    Store s;
+    s.snaps.ran_command("main", 1);
+    s.write("main", 2, "f", "by lol");
+    const auto restored = s.snaps.restore(1, "");
+    REQUIRE(restored);
+    CHECK_FALSE(restored->ran_commands);
 }

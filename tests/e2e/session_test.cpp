@@ -347,7 +347,7 @@ TEST_CASE("session: /undo restores the last step, also after a resume, and tells
     CHECK(r.repo.read("calc.sh").value_or("").contains("$1 - $2"));
     const auto again_undone = session->undo();
     REQUIRE(again_undone.has_value());
-    CHECK(again_undone->files.empty());
+    CHECK(again_undone->no_step());
     REQUIRE(session->run_line("go on").exit == app::Exit::done);
     CHECK(r.requests_with("The user undid your last edit") >= 1);
 }

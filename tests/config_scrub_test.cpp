@@ -5,6 +5,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cstddef>
+#include <numeric>
 #include <random>
 #include <string>
 #include <string_view>
@@ -358,5 +361,91 @@ TEST_CASE("scrub: every SIMD implementation of the start prefilter scrubs like s
         INFO(name);
         const lol::test::ScopedImplementation use(name);
         CHECK(run() == want);
+    }
+}
+
+namespace {
+
+// Nothing but whole UTF-8 characters, for text that has no broken bytes to begin with.
+bool whole_characters(std::string_view text) {
+    for (std::size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        const std::size_t length = lead >= 0xF0U ? 4 : lead >= 0xE0U ? 3 : lead >= 0xC0U ? 2 : 1;
+        if ((lead & 0xC0U) == 0x80U || i + length > text.size()) {
+            return false;
+        }
+        for (std::size_t k = 1; k < length; ++k) {
+            if ((static_cast<unsigned char>(text[i + k]) & 0xC0U) != 0x80U) {
+                return false;
+            }
+        }
+        i += length;
+    }
+    return true;
+}
+
+} // namespace
+
+TEST_CASE("scrub stream: every chunk is whole characters, wherever the text is split",
+          "[config][scrub]") {
+    const std::string key = "Zq9wErTy7uIoPa5s";
+    const std::string wide = "пароль-日本-🔑";
+    const std::string shape = std::string{"ghp_"} + "abcdefghijklmnopqrstuvwxyz0123456789";
+    const std::vector<std::string> secrets{key, wide};
+    const Scrubber scrubber{secrets};
+    const std::vector<std::string> texts{
+        "calc.py → 2 functions — `mean` and `clamp` → done — nothing else → ✓",
+        "→" + key + "—" + key + "🙂",
+        "é" + wide + "é→" + wide,
+        "—" + shape + " → " + shape + "—日本",
+        std::string{"→ -----BEGIN RSA "} +
+            "PRIVATE KEY-----\nMIIé\n-----END RSA PRIVATE KEY----- → —",
+        "🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂 ghp_🙂 sk-→ " + key.substr(0, 9) + "→",
+    };
+    const auto check = [&](const std::string& text, const std::vector<std::size_t>& cuts) {
+        ScrubStream stream{scrubber};
+        std::string all;
+        std::size_t from = 0;
+        for (const auto cut : cuts) {
+            const auto out = stream.push(std::string_view{text}.substr(from, cut - from));
+            from = cut;
+            INFO(text << " split at " << cut << " gave [" << out << "]");
+            REQUIRE(whole_characters(out));
+            all += out;
+        }
+        all += stream.push(std::string_view{text}.substr(from));
+        REQUIRE(whole_characters(all));
+        all += stream.finish();
+        CHECK(all == scrubber.scrub(text));
+        for (const auto& secret : {key, wide, shape}) {
+            CHECK_FALSE(all.contains(secret));
+        }
+    };
+    for (const auto& text : texts) {
+        for (std::size_t a = 0; a <= text.size(); ++a) {
+            for (std::size_t b = a; b <= text.size(); ++b) {
+                check(text, {a, b});
+            }
+        }
+        std::vector<std::size_t> bytes(text.size());
+        std::ranges::iota(bytes, std::size_t{1});
+        check(text, bytes); // byte by byte
+    }
+}
+
+TEST_CASE("scrub stream: broken UTF-8 is passed on, never held for good", "[config][scrub]") {
+    const Scrubber scrubber{std::vector<std::string>{"Zq9wErTy7uIoPa5s"}};
+    for (const std::string_view broken : {"\x92", "\xe2", "\xe2\x86", "\xff"}) {
+        std::string text;
+        while (text.size() < 4096) {
+            text += broken;
+        }
+        ScrubStream stream{scrubber};
+        std::size_t out = 0;
+        for (std::size_t at = 0; at < text.size(); at += 16) {
+            out += stream.push(std::string_view{text}.substr(at, 16)).size();
+        }
+        CHECK(text.size() - out < 256);
+        CHECK(out + stream.finish().size() == text.size());
     }
 }

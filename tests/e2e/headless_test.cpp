@@ -197,6 +197,31 @@ TEST_CASE("e2e: piped stdin reaches the model as a <stdin> block", "[e2e]") {
     CHECK(result->exit.code == 0);
     CHECK(any_request_contains(
         *r.provider, R"(summarise this\n\n<stdin>\ndiff --git a/x b/x\n+hello-stdin\n</stdin>)"));
+    CHECK_FALSE(result->err.contains("waiting for stdin")); // only a slow one is worth a line
+}
+
+TEST_CASE("e2e: lol -p says that it waits for stdin, and still reads a slow producer", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Read it.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result =
+        run_capture({"/bin/sh",
+                     "-c",
+                     R"((sleep 4; echo late-text) | "$0" -p --json 'summarise this')",
+                     lol_binary().string()},
+                    r.repo.root(),
+                    r.world.env());
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    const auto told = result->err.find("waiting for stdin");
+    REQUIRE(told != std::string::npos);
+    CHECK(result->err.contains("</dev/null"));
+    CHECK(result->err.find("waiting for stdin", told + 1) == std::string::npos); // once
+    CHECK_FALSE(result->out.contains("waiting for stdin"));
+    CHECK(any_request_contains(*r.provider, R"(<stdin>\nlate-text\n</stdin>)"));
 }
 
 TEST_CASE("e2e: --max-turns stops a run that is not done with exit 3", "[e2e]") {
