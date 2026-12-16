@@ -300,7 +300,8 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(bool force) {
     if (force || (threshold && after >= *threshold)) {
         if (services_.compactor != nullptr) {
             const auto pins = services_.pins ? services_.pins() : Pins{};
-            auto done = co_await services_.compactor->summarise(history_, spec_.system, pins);
+            auto done = co_await services_.compactor->summarise(
+                history_, spec_.system, pins, verbatim_budget(window));
             if (!done) {
                 co_return std::unexpected(std::move(done.error()));
             }
@@ -600,9 +601,10 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         auto& reply = *streamed;
         if (!reply) {
             // Neither is the end of the run the first time; asking again is not another turn.
-            const bool again = may_refuse_images(reply.error()) && limits_.images != true &&
-                               drop_all_images(history_, kNoImages);
-            if (!again && overflowed(reply.error()) && !std::exchange(overflow_tried_, true) &&
+            const bool overflow = overflowed(reply.error()); // the pictures are not to blame
+            const bool again = !overflow && may_refuse_images(reply.error()) &&
+                               limits_.images != true && drop_all_images(history_, kNoImages);
+            if (overflow && !std::exchange(overflow_tried_, true) &&
                 spec_.compact.mode != CompactPolicy::Mode::off && services_.compactor != nullptr) {
                 if (auto end = co_await compact_for_request(true)) {
                     co_return std::move(*end);

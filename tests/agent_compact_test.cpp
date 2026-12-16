@@ -383,3 +383,23 @@ TEST_CASE("summary: a reply cut at max_tokens or failed never replaces the histo
     CHECK(r.error().cause == (broken_off ? Failure::Cause::provider : Failure::Cause::other));
     CHECK(h == before);
 }
+
+TEST_CASE("summary: what stays verbatim fits a small model's window", "[agent][compact]") {
+    CHECK(verbatim_budget(0) == kKeepVerbatimTokens);
+    CHECK(verbatim_budget(200'000) == kKeepVerbatimTokens);
+    CHECK(verbatim_budget(16'000) == 4'000);
+    FakeProvider p;
+    p.push(say("summary"));
+    auto h = rounds(30, std::string(2000, 'z')); // ~15k tokens, all of it within 20k
+    auto r = run_co(
+        [](FakeProvider& model,
+           std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
+            Compactor c(model, "cheap", "SUMMARISE", 0);
+            co_return co_await c.summarise(history, "sys", Pins{}, verbatim_budget(16'000));
+        },
+        p,
+        h);
+    REQUIRE(r);
+    CHECK(estimate_tokens(h) < 5'000);
+    CHECK(h.size() > 2); // and the newest rounds are still there
+}

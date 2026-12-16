@@ -246,9 +246,12 @@ std::size_t verbatim_tail_start(std::span<const provider::Message> history, std:
     return start;
 }
 
-boost::asio::awaitable<std::expected<void, Failure>> Compactor::summarise(
-    std::vector<provider::Message>& history, std::string_view system, const Pins& pins) {
-    auto tail = verbatim_tail_start(history);
+boost::asio::awaitable<std::expected<void, Failure>>
+Compactor::summarise(std::vector<provider::Message>& history,
+                     std::string_view system,
+                     const Pins& pins,
+                     std::int64_t keep) {
+    auto tail = verbatim_tail_start(history, keep);
     // The summary request: the history (the cached prefix; past the compact model's input, the
     // newest part that fits next to the prompt and system text), then the compact prompt last.
     const auto reserved = bytes_to_tokens(prompt_.size() + system.size()) + 16;
