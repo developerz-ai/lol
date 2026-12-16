@@ -195,7 +195,19 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             if (self->stopped || it == self->servers.end() || it->second.gen != gen) {
                 co_return;
             }
-            config = it->second.config;
+            auto& s = it->second;
+            // While it waited, a newer config the reload has not read yet may have dropped or
+            // changed it: then its command must not start. Idle, so it dials again on use should
+            // that config bring it back.
+            if (std::ranges::none_of(self->desired, [&s](const ServerConfig& c) {
+                    return c.name == s.config.name && fingerprint(c) == s.fp;
+                })) {
+                s.connecting = false;
+                s.state = State::idle;
+                self->wake(s);
+                co_return;
+            }
+            config = s.config;
         }
         auto transport = self->open(config);
         if (!transport) {

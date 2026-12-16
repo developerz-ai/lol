@@ -6,6 +6,9 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
 
+#include <unistd.h>
+
+#include <atomic>
 #include <charconv>
 #include <format>
 #include <system_error>
@@ -77,9 +80,10 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     if (ec) {
         co_return fail(std::format("{}: {}", dir.string(), ec.message()));
     }
-    // The call id comes from the provider: made path-safe before it names a file.
-    const TempBody body(
-        dir / std::format("pr-body-{}.md", ctx.call_id.empty() ? "call" : safe_stem(ctx.call_id)));
+    // Never named by the call id: some providers number ids per answer, and subagents share the
+    // scratch dir, so two calls could write one file and post each other's text.
+    static std::atomic<unsigned> seq{0};
+    const TempBody body(dir / std::format("pr-body-{}-{}.md", ::getpid(), ++seq));
     if (auto w = write_atomic(body.path(), opt_str(args, "body")); !w) {
         co_return fail(w.error());
     }

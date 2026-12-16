@@ -3,6 +3,7 @@
 #include "lol/tools/tasks.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -198,6 +199,9 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
     };
     const auto tool = bash_tool();
     auto ctx = h.ctx();
+    // Searched for in all of /proc below: the harness's "call_1" also names the calls of every
+    // other test process running now.
+    ctx.call_id = std::format("cancelled_{}", ::getpid());
     auto args = cmd("echo pid=$$; sleep 30 & echo pid=$!; sleep 30");
     asio::cancellation_signal cancel;
     bool done = false;
