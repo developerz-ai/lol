@@ -22,6 +22,7 @@ test('only an approval with no findings may leave the counts out', () => {
     body('Changes requested.', zero),
     body('Not approved.', zero),
     body('Approved.', '**Review summary**: 4 file(s), 2 finding(s).'),
+    body('Approved.', 'Critical 0 · Major 1'),
   ])
     expect(parseDzReview(unreadable)).toBeUndefined();
   for (const clean of [body('Approved.', zero), body('Approved.', '')])

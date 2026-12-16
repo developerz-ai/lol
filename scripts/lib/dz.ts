@@ -22,7 +22,8 @@ export function parseDzReview(body: string): DzReview | undefined {
   if (head === undefined || verdict === undefined) return undefined;
   if (counts === null) {
     const found = /(\d+) finding\(s\)/.exec(body)?.[1] ?? '0';
-    if (!/^approved\.?$/i.test(verdict) || Number(found) > 0) return undefined;
+    const broken = /\b(Critical|Major|Minor|Nit) \d/.test(body); // a counts line, cut or reworded
+    if (!/^approved\.?$/i.test(verdict) || Number(found) > 0 || broken) return undefined;
     return { head, verdict, critical: 0, major: 0, minor: 0, nit: 0 };
   }
   return {

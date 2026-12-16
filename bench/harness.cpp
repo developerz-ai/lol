@@ -47,13 +47,13 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <print>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1574,8 +1574,11 @@ Result<std::map<std::string, double>> read_json(const std::string& path) {
     if (!f) {
         return std::unexpected(errno_text("open " + path));
     }
-    const std::string text{std::istreambuf_iterator<char>(f), {}};
-    auto parsed = FlatJson::parse(text);
+    std::ostringstream text;
+    if (!(text << f.rdbuf())) { // a directory opens, and fails only here
+        return std::unexpected(std::format("{}: unreadable or empty", path));
+    }
+    auto parsed = FlatJson::parse(text.view());
     if (!parsed) {
         return std::unexpected(std::format("{}: {}", path, parsed.error()));
     }
