@@ -105,6 +105,10 @@ public:
     [[nodiscard]] virtual bool leaving() const { return false; }
 };
 
+// Whether the line editor works on a terminal of this kind (the raw getenv("TERM")). Where it does
+// not, it reads plain lines, which the terminal itself echoes and edits.
+[[nodiscard]] bool can_edit(const char* term) noexcept;
+
 // NOLINTBEGIN(readability-redundant-member-init)
 struct ReplOptions {
     std::filesystem::path history{}; // ~/.lol/history; empty = no history file

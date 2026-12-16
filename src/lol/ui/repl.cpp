@@ -125,6 +125,12 @@ Input classify(std::string_view line, std::span<const std::string> agents) {
     return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{body}};
 }
 
+bool can_edit(const char* term) noexcept {
+    // isocline's own rule (term_is_interactive), an empty TERM included.
+    return term == nullptr ||
+           !std::string_view{"dumb|DUMB|cons25|CONS25|emacs|EMACS"}.contains(term);
+}
+
 std::vector<Completion> complete(std::string_view before_cursor, const CompletionSource& source) {
     std::vector<Completion> out;
     const auto lead = trim_left(before_cursor);

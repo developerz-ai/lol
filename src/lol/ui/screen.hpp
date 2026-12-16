@@ -78,7 +78,8 @@ public:
     [[nodiscard]] std::expected<void, Error> open(std::size_t cursor_row);
     [[nodiscard]] std::expected<void, Error> close();
 
-    // Appends lines to the scrollback, above the live area. Immediate (not rate-limited).
+    // Appends lines to the scrollback, above the live area. Immediate (not rate-limited); before
+    // open() they wait for it.
     [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines);
 
     // Replaces the preview rows (the open markdown block); painted by the next tick().
@@ -147,6 +148,8 @@ private:
     Sink& sink_;
     Options options_;
     bool open_ = false;
+    bool closed_ = false;
+    std::vector<std::string> early_; // printed before open()
 
     // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // blank rows between the live area and the screen's bottom
