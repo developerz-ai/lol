@@ -226,6 +226,19 @@ class TestCommittedSuite(unittest.TestCase):
                                  ("pr_write", {"action": "create"}, True)):
             self.assertEqual(ts.score(c, ts.Call(name, args), schemas)[0], want, args)
 
+    def test_a_look_around_first_is_accepted_but_an_edit_through_bash_is_not(self):
+        schemas = ts.schemas_of(ts.load_surface())
+        cases = {c.id: c for c in ts.load_cases()}
+        for case, command, want in (
+                ("run-tests", "rm -rf build", False),
+                ("run-tests", "ls -la && cat README.md 2>/dev/null | head -50", True),
+                ("done-when", "sed -i s/a/b/ src/config.py", False),
+                ("done-when", "cat > src/config.py <<EOF", False),
+                ("done-when", "find . -type f | head -50 && cat README.md 2>/dev/null", True),
+                ("fan-out", "ls -la", False)):
+            call = ts.Call("bash", {"command": command})
+            self.assertEqual(ts.score(cases[case], call, schemas)[0], want, (case, command))
+
     def test_the_default_actions_are_the_ones_the_surface_states(self):
         """ts.action_of copies these defaults: a changed one fails here, not as a silent mis-score."""
         stated = {t["name"]: t["input_schema"]["properties"]["action"].get("description")
