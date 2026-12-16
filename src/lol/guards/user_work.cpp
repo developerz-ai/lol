@@ -93,30 +93,84 @@ std::string lower(std::string_view text) {
     return out;
 }
 
+// Is it a word that asks, at text[at]? Not `delete_user`, `clean.ts` or `src/reset`: those are
+// names.
+bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
+    const auto part_of_name = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view("_./-").contains(c);
+    };
+    if (at > 0 &&
+        (part_of_name(text[at - 1]) || static_cast<unsigned char>(text[at - 1]) >= 0x80)) {
+        return false;
+    }
+    auto end = at + stem.size();
+    while (end < text.size() && (std::isalpha(static_cast<unsigned char>(text[end])) != 0 ||
+                                 static_cast<unsigned char>(text[end]) >= 0x80)) {
+        ++end;
+    }
+    if (stem == "rm" && end != at + stem.size()) {
+        return false; // "rm", not "rmdir"
+    }
+    const auto rest = text.substr(end);
+    return rest.empty() || !(rest[0] == '_' || rest[0] == '(' || rest[0] == '/' ||
+                             (rest[0] == '.' && rest.size() > 1 && part_of_name(rest[1])));
+}
+
+// The part of a request up to where the next one may start: a sentence, a line, an "and".
+std::string_view next_part(std::string_view& text) {
+    static constexpr std::array<std::string_view, 8> kEnds{
+        ". ", "? ", "! ", "; ", "\n", " and ", " then ", " und "};
+    auto end = text.size();
+    std::size_t skip = 0;
+    for (const auto stop : kEnds) {
+        if (const auto at = text.find(stop); at < end) {
+            end = at;
+            skip = stop.size();
+        }
+    }
+    const auto part = text.substr(0, end);
+    text.remove_prefix(end + skip);
+    return part;
+}
+
 } // namespace
 
 bool asks_to_remove(std::string_view words) {
-    // Starts of words, so "deletes" and "cleanup" count. English, German, Spanish, French.
     static constexpr std::array<std::string_view, 37> kStems{
         "delet",   "remov",   "rm",      "clean",      "clear", "reset",   "revert", "restor",
         "discard", "undo",    "wipe",    "drop",       "purge", "erase",   "trash",  "prune",
         "get rid", "throw",   "nuke",    "start over", "lösch", "entfern", "räum",   "aufräum",
         "verwirf", "zurücks", "wegwerf", "rückgängig", "borra", "elimin",  "limpi",  "descart",
         "supprim", "efface",  "nettoi",  "annul",      "réinit"};
+    // "What does reset do?" asks for an answer.
+    static constexpr std::array<std::string_view, 11> kAsking{"explain",
+                                                              "describe",
+                                                              "what",
+                                                              "how",
+                                                              "why",
+                                                              "where",
+                                                              "which",
+                                                              "who",
+                                                              "does",
+                                                              "erkl",
+                                                              "was "};
     const auto text = lower(words);
-    return std::ranges::any_of(kStems, [&text](std::string_view stem) {
-        for (auto at = text.find(stem); at != std::string::npos; at = text.find(stem, at + 1)) {
-            const auto before = at == 0 ? ' ' : text[at - 1];
-            // A short one is a word of its own: "rm", not "rmdir" or "format".
-            const bool whole = stem != "rm" || at + 2 == text.size() ||
-                               std::isalpha(static_cast<unsigned char>(text[at + 2])) == 0;
-            if (static_cast<unsigned char>(before) < 0x80 &&
-                std::isalpha(static_cast<unsigned char>(before)) == 0 && whole) {
-                return true;
+    for (std::string_view rest = text; !rest.empty();) {
+        auto part = next_part(rest);
+        part.remove_prefix(std::min(part.size(), part.find_first_not_of(" \t")));
+        if (std::ranges::any_of(kAsking, [part](auto w) { return part.starts_with(w); })) {
+            continue;
+        }
+        for (const auto stem : kStems) {
+            for (auto at = part.find(stem); at != part.npos; at = part.find(stem, at + 1)) {
+                if (a_word_at(part, at, stem)) {
+                    return true;
+                }
             }
         }
-        return false;
-    });
+    }
+    return false;
 }
 
 const UserFile* UserWork::find(std::string_view path) const {

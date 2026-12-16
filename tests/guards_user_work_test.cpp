@@ -227,7 +227,11 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                              "Lösch notes.txt",
                              "räum hier auf",
                              "borra notes.txt",
-                             "supprime notes.txt"}) {
+                             "supprime notes.txt",
+                             "Explain what calc.py does. Then delete notes.txt.",
+                             "Why does the build fail? Reset it to main",
+                             "When you are done, delete notes.txt",
+                             "Throw away my changes to calc.py."}) {
         INFO(asks);
         CHECK(asks_to_remove(asks));
     }
@@ -236,6 +240,11 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                                "add a form to the page",
                                "fix the firmware build",
                                "make the tests pass",
+                               "Explain what the reset function does",
+                               "What does delete do here?",
+                               "Fix the bug in delete_user",
+                               "speed up reset() in src/clean/remove.ts",
+                               "fix clean.ts",
                                ""}) {
         INFO(not_so);
         CHECK_FALSE(asks_to_remove(not_so));
