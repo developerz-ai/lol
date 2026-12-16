@@ -19,6 +19,7 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <format>
 
@@ -120,9 +121,18 @@ bool overflowed(const provider::Error& error) {
             provider::context_limit_from_error(error.message));
 }
 
-// How providers answer a picture sent to a model that takes none.
+// How providers answer a picture sent to a model that takes none. A 404 is also a model that is
+// gone or away for a moment, so that one has to name pictures.
 bool may_refuse_images(const provider::Error& error) {
-    return error.status == 400 || error.status == 404 || error.status == 415 || error.status == 422;
+    if (error.status == 404) {
+        const auto names = [](std::string_view text) {
+            return std::ranges::any_of(
+                std::array{"image", "Image", "vision", "Vision", "multimodal", "modalit"},
+                [&](std::string_view word) { return text.contains(word); });
+        };
+        return names(error.body) || names(error.message);
+    }
+    return error.status == 400 || error.status == 415 || error.status == 422;
 }
 
 bool drop_all_images(std::vector<provider::Message>& history, std::string_view note) {

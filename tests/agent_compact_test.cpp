@@ -7,6 +7,13 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
 namespace {
 
 using namespace lol::agent;
@@ -402,4 +409,35 @@ TEST_CASE("summary: what stays verbatim fits a small model's window", "[agent][c
     REQUIRE(r);
     CHECK(estimate_tokens(h) < 5'000);
     CHECK(h.size() > 2); // and the newest rounds are still there
+}
+
+TEST_CASE("summary: a compact model not known to see gets no pictures", "[agent][compact]") {
+    for (const auto sees : {std::optional<bool>{true}, std::optional<bool>{false}, {}}) {
+        FakeProvider p;
+        p.known = {.window = 200'000, .images = sees};
+        p.push(say("summary"));
+        auto h = rounds(3, "z");
+        h[2].parts.emplace_back(
+            lol::provider::Image{.media_type = "image/png", .base64 = "cGljdHVyZQ=="});
+        auto r = run_co(
+            [](FakeProvider& model,
+               std::vector<Message>& history) -> asio::awaitable<std::expected<void, Failure>> {
+                Compactor c(model, "cheap", "SUMMARISE");
+                co_return co_await c.summarise(history, "sys", Pins{});
+            },
+            p,
+            h);
+        REQUIRE(r);
+        const auto sent = p.requests();
+        REQUIRE(sent.size() == 1);
+        const auto pictures = [](const std::vector<Message>& messages) {
+            return std::ranges::any_of(messages, [](const Message& m) {
+                return std::ranges::any_of(m.parts, [](const auto& part) {
+                    return std::holds_alternative<lol::provider::Image>(part);
+                });
+            });
+        };
+        CHECK(pictures(sent.front().messages) == (sees == true));
+        CHECK(pictures(h)); // the history keeps it
+    }
 }

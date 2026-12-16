@@ -257,8 +257,10 @@ Compactor::summarise(std::vector<provider::Message>& history,
     const auto reserved = bytes_to_tokens(prompt_.size() + system.size()) + 16;
     provider::Request req;
     auto budget = input_budget_;
+    bool sees = false; // pictures go only to a model known to take them: a refusal ends the run
     if (budget == 0) {
         const auto limits = co_await provider_.limits(model_);
+        sees = limits.images == true;
         if (limits.max_output > 0) {
             req.max_tokens = std::min(req.max_tokens, limits.max_output);
         }
@@ -270,6 +272,11 @@ Compactor::summarise(std::vector<provider::Message>& history,
     }
     auto request_msgs =
         fit_input(history, budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1));
+    if (!sees) {
+        for (auto& m : request_msgs) {
+            (void)drop_images(m, "[image left out of what is summarised]");
+        }
+    }
     if (!request_msgs.empty() && request_msgs.back().role == provider::Role::user) {
         request_msgs.back().parts.emplace_back(provider::Text{"\n\n" + prompt_});
     } else {

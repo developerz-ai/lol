@@ -238,6 +238,10 @@ public:
         co_return step.reply;
     }
 
+    ModelLimits known; // what limits() answers, for every model
+
+    asio::awaitable<ModelLimits> limits(std::string /*model*/) override { co_return known; }
+
 private:
     struct Step {
         Reply reply;
