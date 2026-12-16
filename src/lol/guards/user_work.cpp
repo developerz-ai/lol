@@ -109,8 +109,8 @@ bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
                                  static_cast<unsigned char>(text[end]) >= 0x80)) {
         ++end;
     }
-    if (stem == "rm" && end != at + stem.size()) {
-        return false; // "rm", not "rmdir"
+    if ((stem == "rm" || stem == "undo") && end != at + stem.size()) {
+        return false; // not "rmdir", not "undocumented"
     }
     const auto rest = text.substr(end);
     return rest.empty() || !(rest[0] == '_' || rest[0] == '(' ||
