@@ -29,11 +29,11 @@ export const isTooling = (path: string): boolean =>
 const INCLUDE = /^[ \t]*#[ \t]*include[ \t]*"([^"]+)"/gm;
 
 /**
- * Every .cpp under src/ and tests/ that includes one of `targets`, directly or through other
+ * Every .cpp under src/, tests/ and bench/ that includes one of `targets`, directly or through other
  * headers of ours (a .cpp in `targets` counts too). lol's own includes are quoted and resolve next
  * to the including file, then under src/, then under tests/: that is the whole graph.
  *
- * `sources` maps each repo-relative src/ or tests/ path to its text.
+ * `sources` maps each repo-relative src/, tests/ or bench/ path to its text.
  */
 export function includers(
   targets: readonly string[],

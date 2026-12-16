@@ -64,6 +64,10 @@ describe('prStatus: everything that is not green', () => {
     expect(verdict({ dzBody: undefined })).toBe('pending');
     expect(verdict({ dzBody: dzBody('c'.repeat(40)) })).toBe('pending');
     expect(verdict({ dzBody: dzBody(head, 0, 2) })).toBe('threads');
+    const approved = (h: string): string =>
+      `<!-- dz-reviewed-head: ${h} -->\n**Verdict: Approved.**\n4 file(s), 0 finding(s).`;
+    expect(verdict({ dzBody: approved(head) })).toBe('green');
+    expect(verdict({ dzBody: approved('c'.repeat(40)) })).toBe('pending');
     expect(
       verdict({ dzBody: `<!-- dz-reviewed-head: ${head} -->\n**Verdict: Changes requested.**` }),
     ).toBe('threads');

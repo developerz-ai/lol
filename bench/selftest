@@ -46,6 +46,7 @@ echo '{}' >"$tmp/empty.json"
 expect 1 "no baseline, could not compare" "$tmp/empty.json" "$tmp/budgets.json"
 echo '{"startup_ms":{"budget":0.001}}' >"$tmp/tight.json"
 expect 1 "over budget" "$tmp/results.json" "$tmp/tight.json"
+expect 1 "unreadable or empty" "$tmp" "$tmp/budgets.json"  # a directory
 expect 1 "nothing compared is never green" "$tmp/results.json" "$tmp/empty.json"
 echo '{"stream_rss_mb":{"budget":100000},"never_measured":{"budget":1}}' >"$tmp/extra.json"
 expect 1 "not measured" "$tmp/results.json" "$tmp/extra.json"
