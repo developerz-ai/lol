@@ -28,12 +28,19 @@ struct UserWork {
     std::vector<UserFile> files{}; // sorted by path
     // Why there is no list. Then any file in `root` may be the user's.
     std::string incomplete{};
+    // Nanoseconds since the epoch, the last time the run it belongs to was at work. What changed
+    // later is the user's too.
+    std::int64_t as_of = 0;
 
     bool operator==(const UserWork&) const = default;
 
     // The file itself, or the directory entry it is in; nullptr = not the user's.
     [[nodiscard]] const UserFile* find(std::string_view path) const;
 };
+
+// Do the user's own words ask for something to go: a deletion, a clean-up, a reset? Then it goes,
+// and nothing is refused for their uncommitted work.
+[[nodiscard]] bool asks_to_remove(std::string_view words);
 
 enum class Glob : std::uint8_t {
     shell,    // `*` stays in one path component

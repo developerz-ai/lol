@@ -56,7 +56,7 @@ struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
     CommandLog& commands;
-    // What still works in the background when the agent reports; the judge is told.
+    // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
 };
 
