@@ -305,7 +305,7 @@ Session::~Session() {
                    std::chrono::steady_clock::now() - t0)
             .count();
     };
-    // A wait still pending dies with io_, after the members news() reads: it must not call back.
+    // The end of a wait is no news any more.
     if (inbox_) {
         inbox_->on_post({});
     }
@@ -348,6 +348,9 @@ Session::~Session() {
     io_.stop();
     threads_.clear(); // joins
     blocking_.join();
+    // What is still suspended (a kill in its grace, a `pr` wait) is destroyed here and not with
+    // io_: its destructors report to members that are gone by then.
+    io_.drop_pending();
     // Only the instance that holds the session may close it: a refused second `lol -c` must not
     // mark the live window's session done.
     if (session_id_ != 0 && lock_) {
@@ -938,8 +941,11 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     }
     {
         const std::scoped_lock lock(db_mutex_);
-        if (const auto saved = store::kv::get(*db_, kAutocompactKey); saved && *saved) {
-            if (const auto policy = agent::CompactPolicy::parse(**saved)) {
+        const auto saved = store::kv::get(*db_, kAutocompactKey);
+        if (!saved) {
+            log::warn("autocompact setting: {}", saved.error().message);
+        } else if (const auto& text = *saved; text) {
+            if (const auto policy = agent::CompactPolicy::parse(*text)) {
                 autocompact_ = *policy;
             }
         }

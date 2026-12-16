@@ -188,6 +188,23 @@ TEST_CASE("session: an Esc before the run starts leaves a paused run paused", "[
     CHECK(session->unfinished().has_value());
 }
 
+TEST_CASE("session: quitting right after Esc, while a command that ignores it is being killed",
+          "[app][e2e]") {
+    EscOnBash esc{"main"};
+    const Rig r(
+        {{Call{"t", "bash", R"({"command":"trap '' TERM; while :; do sleep 0.1; done"})"}}});
+    {
+        const auto session = open_session(r.repo.root(), &esc);
+        esc.session = session.get();
+        CHECK(session->run_line("go").paused);
+    } // the kill still waits out its grace
+    esc.session = nullptr;
+    cli::Run again;
+    again.resume = "last";
+    const auto session = open_session(r.repo.root(), nullptr, again); // lol.db is whole
+    CHECK(session->unfinished().has_value());
+}
+
 TEST_CASE("session: quitting while paused is a run the next lol finds paused", "[app][e2e]") {
     EscOnBash esc{"main"};
     const Rig r(kPausedThenDone);

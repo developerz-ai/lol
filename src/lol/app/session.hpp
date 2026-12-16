@@ -324,6 +324,12 @@ private:
     // extended last message changed that prefix, the stored messages are replaced (any thread;
     // under db_mutex_).
     void save_messages(const std::vector<provider::Message>& history);
+
+    // A context that can let go of its coroutines before it goes itself.
+    struct Io final : boost::asio::io_context {
+        void drop_pending() { shutdown(); }
+    };
+
     std::map<std::uint64_t, pid_t> spawned_; // guarded by db_mutex_
 
     Launch launch_;
@@ -336,7 +342,7 @@ private:
     std::string guard_error_;
 
     // Threads first in, last out of use: stopped in the destructor before members go.
-    boost::asio::io_context io_;
+    Io io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
     boost::asio::thread_pool blocking_{2};
     std::vector<std::jthread> threads_;
