@@ -77,6 +77,12 @@ describe("rendering", () => {
   test("landing never claims the installer before install.sh exists", () => {
     const t = "{{status}}|{{site}}install.sh|{{install_note}}";
     expect(landing(t, "**Status:** M0.", false)).toContain("Not live yet");
+    // The README's links are written for the repo root; as they are, they 404 on the site.
+    const linked = landing(t, "[a](docs/idea/00-thesis.md#limits) [b](docs/idea/README.md) [c](LICENSE) [d](https://example.com/x.md)", true, new Set(["00-thesis.md", "README.md"]));
+    expect(linked).toContain('href="docs/00-thesis.html#limits"');
+    expect(linked).toContain('href="docs/index.html"');
+    expect(linked).toContain('href="https://github.com/developerz-ai/lol/blob/main/LICENSE"');
+    expect(linked).toContain('href="https://example.com/x.md"');
     expect(landing(t, "**Status:** M0.", true)).not.toContain("Not live yet");
     expect(landing(t, "**Status:** M0.", true)).toStartWith("<strong>Status:</strong> M0.|https://developerz-ai.github.io/lol/install.sh");
   });
@@ -117,6 +123,11 @@ describe("build", () => {
     expect(existsSync(join(out, "stale.html"))).toBe(false);
     for (const p of [...pages, "docs/index.html", "favicon.svg", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
     expect(existsSync(join(out, "install.sh"))).toBe(existsSync(join(import.meta.dir, "..", "install.sh")));
+    // The README's status links, as the site build renders them: docs pages that exist.
+    const status = readFileSync(join(out, "index.html"), "utf8").match(/<p class="status">.*/)?.[0] ?? "";
+    const links = [...status.matchAll(/href="([^"#]*)/g)].map((m) => m[1]);
+    expect(links).toEqual(["docs/00-thesis.html", "docs/13-roadmap.html"]);
+    for (const l of links) expect(existsSync(join(out, l))).toBe(true);
     const sitemap = readFileSync(join(out, "sitemap.xml"), "utf8");
     expect(sitemap).toContain(`<loc>${SITE}</loc>`);
     expect(sitemap).not.toContain("404");
