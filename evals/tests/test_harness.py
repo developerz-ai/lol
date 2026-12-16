@@ -170,13 +170,31 @@ class TestHarness(unittest.TestCase):
             spend.record(harness.Usage(cost_usd=None))
             self.assertAlmostEqual(spend.remaining(), 4.5)
 
-    def test_unknown_cost_when_billing_reads_start_failing_stops(self):
-        readings = iter([10.0, None])
-        with mock.patch.object(harness.Spend, "_key_usage", staticmethod(lambda: next(readings))):
-            spend = harness.Spend(5.0, "openrouter")
-            spend.record(harness.Usage(cost_usd=None))
-            with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
-                spend.remaining()
+    def test_billing_reads_that_start_failing_stop_the_run_even_with_a_reported_cost(self):
+        # lol's reported cost leaves out the judge and compactor: it is no substitute.
+        for cost in (None, 0.01):
+            readings = iter([10.0, None])
+            with mock.patch.object(harness.Spend, "_key_usage",
+                                   staticmethod(lambda: next(readings))):
+                spend = harness.Spend(5.0, "openrouter")
+                spend.record(harness.Usage(cost_usd=cost))
+                with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+                    spend.remaining()
+
+    def test_a_usage_reading_that_is_no_amount_is_a_failed_reading(self):
+        for usage in ('"NaN"', "-1"):
+            body = f'{{"data": {{"usage": {usage}}}}}'.encode()
+            with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "k"}), \
+                    mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(body)), \
+                    mock.patch("time.sleep"), contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(harness.Spend._key_usage())
+
+    def test_a_capped_lol_run_without_billing_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = harness.main(["run", "lol", "--max-cost", "1",
+                                 "--tasks-dir", str(self.fx.tasks)])
+        self.assertEqual(code, 1)
+        self.assertIn("needs --billing", err.getvalue())
 
     def test_unpriced_claude_attempt_without_billing_stops_a_capped_run(self):
         path = self.fx.tmp / "fake-claude"
