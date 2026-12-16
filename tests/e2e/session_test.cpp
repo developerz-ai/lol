@@ -190,15 +190,23 @@ TEST_CASE("session: an Esc before the run starts leaves a paused run paused", "[
 
 TEST_CASE("session: quitting right after Esc, while a command that ignores it is being killed",
           "[app][e2e]") {
-    EscOnBash esc{"main"};
-    const Rig r(
-        {{Call{"t", "bash", R"({"command":"trap '' TERM; while :; do sleep 0.1; done"})"}}});
+    const Rig r({{Call{
+        "t",
+        "bash",
+        R"({"command":"trap '' TERM; mkdir -p tmp; echo up > tmp/up; exec tail -f /dev/null"})"}}});
+    const auto up = r.repo.root() / "tmp" / "up";
     {
-        const auto session = open_session(r.repo.root(), &esc);
-        esc.session = session.get();
+        const auto session = open_session(r.repo.root());
+        std::jthread esc([&] { // once the command runs, so that there is something to kill
+            for (int i = 0; i < 2000 && !std::filesystem::exists(up); ++i) {
+                std::this_thread::sleep_for(10ms);
+            }
+            session->cancel();
+        });
         CHECK(session->run_line("go").paused);
+        esc.join();
     } // the kill still waits out its grace
-    esc.session = nullptr;
+    CHECK(std::filesystem::exists(up));
     cli::Run again;
     again.resume = "last";
     const auto session = open_session(r.repo.root(), nullptr, again); // lol.db is whole

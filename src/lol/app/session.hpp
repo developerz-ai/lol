@@ -326,7 +326,8 @@ private:
     void save_messages(const std::vector<provider::Message>& history);
 
     // A context that can let go of its coroutines before it goes itself.
-    struct Io final : boost::asio::io_context {
+    struct Io : boost::asio::io_context { // not final: asio derives from it
+
         void drop_pending() { shutdown(); }
     };
 
