@@ -62,7 +62,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     }
     const auto waived = unreviewed.empty()
                             ? std::string()
-                            : std::format("\nmerged without the review of {} (admin): say so, and "
+                            : std::format("\nwithout the review of {} (admin): say so, and "
                                           "why, in the report",
                                           unreviewed);
     // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.

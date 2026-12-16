@@ -197,6 +197,7 @@ TEST_CASE("only real template tags nest", "[tools][web][html]") {
     CHECK(md("<i title=\"<template>\">x</i>") == "real");
     CHECK(md("<script>var t = '<template>';</script>") == "real");
     CHECK(md("<script>var t = '</script-x><template>';</script>") == "real");
+    CHECK(md("<iframe><template></iframe>") == "real"); // an iframe's fallback is raw text
     CHECK(md("<!-- </template> --><p>Draft</p>") == "real");
     CHECK(md("</div><p>Draft</p>") == "real");
 }
@@ -241,6 +242,10 @@ TEST_CASE("hidden list items, rows, cells and code parts are dropped", "[tools][
              "<tr hidden><td>no</td><td>no</td></tr></table>") == "| a | b |\n| --- | --- |");
     CHECK(md("<table><tbody><tr><td>a</td></tr></tbody><tbody hidden><tr><td>no</td></tr></tbody>"
              "</table>") == "| a |\n| --- |");
+    // aria-hidden hides a cell from readers, not from the layout: the next one keeps its column
+    CHECK(md("<table><tr><th>a</th><th>b</th><th>c</th></tr><tr><td>1</td>"
+             "<td aria-hidden=\"true\">no</td><td>3</td></tr></table>") ==
+          "| a | b | c |\n| --- | --- | --- |\n| 1 |  | 3 |");
     CHECK(md("<pre><button>Copy</button>x = 1</pre>") == "```\nx = 1\n```");
     CHECK(md("<pre><span aria-hidden=\"true\">12</span>x = 1</pre>") == "```\nx = 1\n```");
     CHECK(md("<p><code>a<span hidden>no</span>b</code></p>") == "`ab`");

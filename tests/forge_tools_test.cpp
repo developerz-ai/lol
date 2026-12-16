@@ -977,6 +977,15 @@ TEST_CASE("older merged PRs touched today do not hide the ones merged last", "[t
     const auto s = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
     CHECK(has(s, "verdict: pending"));
     CHECK(has(s, "5 of the last 5 merged PRs"));
+
+    auto partial = second; // the page GitHub could only answer in part proves nothing
+    partial["errors"] = boost::json::array{boost::json::object{{"message", "timed out"}}};
+    ForgeHarness g;
+    g.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(first));
+    g.gh.on_json({"api", "graphql", "cursor=PAGE2"}, boost::json::serialize(partial));
+    const auto r = g.h.call(forge::pr_tool(), {{"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(has(r.content, "partial data"));
 }
 
 TEST_CASE("pr_merge refuses a head its review bot has not reviewed", "[tools][forge]") {
@@ -1036,6 +1045,21 @@ TEST_CASE("pr_merge admin never outruns a review bot that may still start", "[to
     const auto merged = admin_merge(missing.json(), kLater);
     CHECK_FALSE(merged.is_error);
     CHECK(has(merged.content, "without the review of revue")); // the report must say so
+}
+
+TEST_CASE("a queued merge without the bot's review is not reported as merged", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.state().now = [t = lol::test::must(forge::parse_time(kLater))] { return t; };
+    f.gh.on_json({"api", "graphql", "number=12"},
+                 ReviewCase{.here = {bot_review(kOldHead)}, .merged = {}, .check = {}}.json());
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on_json({"pr view 12"}, R"({"state":"OPEN","mergeCommit":null,"url":"u"})");
+    const auto r =
+        f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}, {"admin", true}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(has(r.content, "not merged yet"));
+    CHECK(has(r.content, "without the review of revue"));
+    CHECK_FALSE(has(r.content, "merged without"));
 }
 
 TEST_CASE("every missing review bot is named, in the verdict and after the merge",

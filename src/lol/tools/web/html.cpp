@@ -64,8 +64,8 @@ constexpr std::array<std::string_view, 14> kVoid{"area",
                                                  "wbr"};
 
 // Content kept as text (title, textarea) or dropped (script, style …) without parsing tags inside.
-constexpr std::array<std::string_view, 6> kRaw{
-    "script", "style", "title", "textarea", "xmp", "noscript"};
+constexpr std::array<std::string_view, 9> kRaw{
+    "script", "style", "title", "textarea", "xmp", "noscript", "iframe", "noembed", "noframes"};
 
 constexpr std::array<std::string_view, 41> kBlock{
     "address", "article", "aside", "blockquote", "body",     "center",     "dd",
@@ -492,19 +492,18 @@ bool content_header(const Node& n) {
     return false;
 }
 
+// Not laid out at all: it takes no space, not even a table column.
+bool not_rendered(const Node& n) {
+    const auto style = lower(n.attr("style"));
+    return n.has_attr("hidden") || style.find("display:none") != std::string::npos ||
+           style.find("display: none") != std::string::npos;
+}
+
 // Never shown, or page chrome by its tag alone: dropped inside lists, tables and code too, where a
 // class name says nothing (a highlighter's token, a menu-like list that is the content).
 bool unseen(const Node& n) {
-    if (n.is_text()) {
-        return false;
-    }
-    if ((in(n.tag, kDrop) && !content_header(n)) || n.has_attr("hidden") ||
-        n.attr("aria-hidden") == "true") {
-        return true;
-    }
-    const auto style = lower(n.attr("style"));
-    return style.find("display:none") != std::string::npos ||
-           style.find("display: none") != std::string::npos;
+    return !n.is_text() && ((in(n.tag, kDrop) && !content_header(n)) ||
+                            n.attr("aria-hidden") == "true" || not_rendered(n));
 }
 
 bool boilerplate(const Node& n) {
@@ -829,7 +828,7 @@ private:
             }
             std::vector<std::string> cells;
             for (const auto& td : tr->children) {
-                if ((td->tag != "td" && td->tag != "th") || unseen(*td)) {
+                if ((td->tag != "td" && td->tag != "th") || not_rendered(*td)) {
                     continue;
                 }
                 if (cells.size() >= kMaxTableColumns) {
@@ -837,8 +836,10 @@ private:
                     break;
                 }
                 std::string cell;
-                for (const auto& k : td->children) {
-                    cell += inline_text(*k);
+                if (!unseen(*td)) { // else (aria-hidden) it is blank but keeps its column
+                    for (const auto& k : td->children) {
+                        cell += inline_text(*k);
+                    }
                 }
                 cell = collapse(cell);
                 std::string escaped;

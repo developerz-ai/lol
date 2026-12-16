@@ -130,6 +130,18 @@ page_contexts(GhRunner& gh, PrFacts& facts, const std::filesystem::path& cwd) {
     co_return std::expected<void, std::string>{};
 }
 
+// A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a verdict: a
+// missing thread list would read as "no open threads".
+std::expected<void, std::string> refuse_partial(const json::value& response) {
+    if (const auto* errors = at(response, {"errors"});
+        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
+        return std::unexpected(
+            std::format("GitHub returned partial data ({}); no verdict from it, try again",
+                        str_at(errors->as_array().front(), {"message"})));
+    }
+    return {};
+}
+
 // True when the kHistory PRs merged last are surely among `prs` (by last update, newest first): an
 // unseen one was updated, so merged, no later than the last one here.
 bool holds_last_merged(const json::array& prs) {
@@ -175,6 +187,9 @@ recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd)
         auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
             co_return std::unexpected(v.error());
+        }
+        if (auto whole = refuse_partial(*v); !whole) {
+            co_return std::unexpected(whole.error());
         }
         const auto* next = at(*v, {"data", "repository", "recent"});
         recent = next != nullptr ? *next : json::value();
@@ -227,13 +242,8 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
                : std::string(
                      "no PR for the current branch; open one with pr_write {action: \"create\"}"));
     }
-    // A partial answer (GraphQL errors beside data, or a list GitHub nulled) never becomes a
-    // verdict: a missing thread list would read as "no open threads".
-    if (const auto* errors = at(*v, {"errors"});
-        errors != nullptr && errors->is_array() && !errors->as_array().empty()) {
-        co_return std::unexpected(
-            std::format("GitHub returned partial data ({}); no verdict from it, try again",
-                        str_at(errors->as_array().front(), {"message"})));
+    if (auto whole = refuse_partial(*v); !whole) {
+        co_return std::unexpected(whole.error());
     }
     if (const auto* nodes = at(*node, {"reviewThreads", "nodes"});
         nodes == nullptr || !nodes->is_array()) {
