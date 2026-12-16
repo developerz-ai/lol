@@ -12,6 +12,7 @@
 #include <boost/system/system_error.hpp>
 
 #include <chrono>
+#include <exception>
 #include <format>
 #include <utility>
 
@@ -222,6 +223,7 @@ asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
             co_return;
         }
     }
+    std::exception_ptr stopped;
     try {
         auto listed = co_await asio::co_spawn(co_await asio::this_coro::executor,
                                               models(ref.provider),
@@ -230,11 +232,12 @@ asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
             log::warn("limits of {}: {}", ref.str(), listed.error().message);
         }
     } catch (const boost::system::system_error& e) {
-        const auto state = co_await asio::this_coro::cancellation_state;
-        if (state.cancelled() != asio::cancellation_type::none) {
-            throw; // Esc, not the time limit
-        }
+        stopped = std::current_exception();
         log::warn("limits of {}: {}", ref.str(), e.what());
+    }
+    if (stopped && (co_await asio::this_coro::cancellation_state).cancelled() !=
+                       asio::cancellation_type::none) {
+        std::rethrow_exception(stopped); // Esc, not the time limit
     }
 }
 

@@ -1167,8 +1167,8 @@ std::string Session::model() const {
 }
 
 void Session::start_background() {
-    background_ = std::make_unique<BackgroundTasks>(
-        [this](std::string_view task, std::string_view err) {
+    background_ =
+        std::make_unique<BackgroundTasks>([this](std::string_view task, std::string_view err) {
             log::warn("{}: {}", task, err);
             if (!launch_.run.headless) { // a script has no use for it
                 fanout_.on_notice(std::format("{} failed: {}", task, err));
@@ -1685,9 +1685,10 @@ Outcome Session::run(Work work) {
             set_unfinished(std::nullopt);
         }
     } else {
-        status = out.paused ? "paused"
-                 : closing  ? "stopped: lol was closed"
-                            : std::format("stopped: {}", agent::first_line(out.report, 80));
+        status = out.paused     ? "paused"
+                 : closing      ? "stopped: lol was closed"
+                 : over_budget_ ? "stopped: --max-cost"
+                                : std::format("stopped: {}", agent::first_line(out.report, 80));
         auto pins = goal.pins();
         Unfinished left{.goal = std::move(pins.goal),
                         .done_when = std::move(pins.done_when),

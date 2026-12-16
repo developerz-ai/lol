@@ -125,7 +125,7 @@ bool may_refuse_images(const provider::Error& error) {
     return error.status == 400 || error.status == 404 || error.status == 415 || error.status == 422;
 }
 
-bool drop_images(std::vector<provider::Message>& history, std::string_view note) {
+bool drop_all_images(std::vector<provider::Message>& history, std::string_view note) {
     bool dropped = false;
     for (auto& m : history) {
         dropped = drop_images(m, note) || dropped;
@@ -551,7 +551,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             co_return std::move(*end);
         }
         if (limits_.images == false) {
-            (void)drop_images(history_, kNoImages); // taken in by a model that could see them
+            (void)drop_all_images(history_, kNoImages); // taken in by a model that could see them
         }
 
         const auto defs = services_.tools.defs();
@@ -584,7 +584,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (!reply) {
             // Neither is the end of the run the first time; asking again is not another turn.
             const bool again = may_refuse_images(reply.error()) && limits_.images != true &&
-                               drop_images(history_, kNoImages);
+                               drop_all_images(history_, kNoImages);
             if (!again && overflowed(reply.error()) && !std::exchange(overflow_tried_, true) &&
                 spec_.compact.mode != CompactPolicy::Mode::off && services_.compactor != nullptr) {
                 if (auto end = co_await compact_for_request(true)) {
