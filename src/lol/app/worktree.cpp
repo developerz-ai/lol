@@ -160,11 +160,19 @@ is_ignored(const RunCommand& run, const fs::path& dir, const std::string& name) 
 } // namespace
 
 std::expected<bool, Error> exclude_lol_state(const fs::path& root, const RunCommand& run) {
-    auto common = rev_parse_path(run, root, "--git-common-dir");
-    if (!common) {
-        return std::unexpected(common.error());
+    // A main checkout's .git is its common dir: only a linked worktree or a submodule, where it
+    // is a file, needs git to say. This runs on every start, before the first request.
+    std::optional<fs::path> git_dir;
+    std::error_code ec;
+    if (fs::is_regular_file(root / ".git" / "HEAD", ec)) {
+        git_dir = root / ".git";
+    } else {
+        auto common = rev_parse_path(run, root, "--git-common-dir");
+        if (!common) {
+            return std::unexpected(common.error());
+        }
+        git_dir = std::move(*common);
     }
-    const std::optional<fs::path> git_dir = std::move(*common);
     if (!git_dir) {
         return false; // not a git repository: nothing to hide, nothing written
     }
