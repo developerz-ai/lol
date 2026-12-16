@@ -39,9 +39,6 @@ find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
 find_package(hwy CONFIG REQUIRED)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_package(mimalloc CONFIG REQUIRED)
-endif()
 
 # isocline is not in the vcpkg registry: vcpkg-ports/isocline is an overlay port pinned by SHA512.
 find_package(isocline CONFIG REQUIRED)
@@ -109,11 +106,6 @@ target_link_libraries(lol_core
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core)
-# mimalloc replaces malloc; sanitizers need their own allocator, so it is release-path only.
-if(TARGET mimalloc-static AND NOT LOL_SANITIZE)
-  target_link_libraries(lol PRIVATE mimalloc-static)
-endif()
-
 if(LOL_FULLY_STATIC)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "LOL_FULLY_STATIC is Linux/musl only")
