@@ -32,6 +32,12 @@ describe('tidyScope', () => {
     expect(tidyScope({ scope: 'all', changed: [], deleted: [], sources })).toEqual(all);
   });
 
+  test('a bench file is checked like any other', () => {
+    expect(
+      tidyScope({ scope: 'changed', changed: ['bench/harness.cpp'], deleted: [], sources }),
+    ).toEqual(['bench/harness.cpp']);
+  });
+
   test('a changed header reaches its includers only; docs reach nothing', () => {
     expect(
       tidyScope({ scope: 'changed', changed: ['src/lol/a/a.hpp'], deleted: [], sources }),
