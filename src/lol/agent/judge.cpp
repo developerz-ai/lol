@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstddef>
 #include <format>
+#include <map>
 #include <ranges>
 #include <set>
 
@@ -39,6 +40,7 @@ std::string one_line(std::string_view command) {
     return out;
 }
 
+constexpr std::size_t kOutputsKept = 400; // records whose output is kept: what may still be shown
 constexpr std::size_t kCommandMax = 1000;
 constexpr std::size_t kArgsMax = 300;
 
@@ -70,20 +72,36 @@ std::string middle_cut(std::string text, std::size_t max) {
     return std::format("{} … {}", head_of(text, max - max / 3), tail_of(text, max / 3));
 }
 
-// Which outputs fit kEvidenceOutput: of failed calls first, then of the others, newest first.
-std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls) {
+// Which outputs fit kEvidenceOutput: those of this request first, then of failed calls, then the
+// newest.
+std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls, std::size_t earlier) {
     std::vector<bool> shown(calls.size(), false);
     std::size_t left = kEvidenceOutput;
-    for (const bool failed : {true, false}) {
-        for (std::size_t i = calls.size(); i-- > 0;) {
+    const auto serve = [&](std::size_t from, std::size_t to, bool failed, std::size_t share) {
+        for (std::size_t i = to; i-- > from;) {
             const auto size = calls[i].output.size();
-            if ((calls[i].exit_code != 0) == failed && size > 0 && size <= left) {
+            if (!shown[i] && (calls[i].exit_code != 0) == failed && size > 0 && size <= left &&
+                size <= share) {
                 left -= size;
+                share -= size;
                 shown[i] = true;
             }
         }
-    }
+    };
+    // Failures may take half of it: many of them must not hide what the answer rests on.
+    serve(earlier, calls.size(), true, kEvidenceOutput / 2);
+    serve(earlier, calls.size(), false, kEvidenceOutput);
+    serve(earlier, calls.size(), true, kEvidenceOutput);
+    serve(0, earlier, true, kEvidenceOutput);
+    serve(0, earlier, false, kEvidenceOutput);
     return shown;
+}
+
+// Reading and searching; everything else did something.
+bool only_looked(std::string_view tool) {
+    static constexpr std::array<std::string_view, 8> kLooking{
+        "read", "grep", "glob", "web", "skill", "todo", "pr", "mcp_list_tools"};
+    return std::ranges::find(kLooking, tool) != kLooking.end();
 }
 
 // A plan's status.yml is a few hundred bytes; more is shown cut, never loaded whole.
@@ -155,13 +173,19 @@ void set_apart(Evidence& ev,
                                    mine.incomplete);
         return;
     }
-    const auto same = [&mine](const guards::UserFile& file) {
+    std::map<std::string_view, bool> compared; // each file is read once
+    const auto unchanged = [&mine](const guards::UserFile& file) {
         std::error_code ec;
         const auto path = mine.root / file.path;
         // A file that grew past what is ever hashed has changed: never read whole for that.
         const bool grown = fs::is_regular_file(fs::symlink_status(path, ec)) &&
                            fs::file_size(path, ec) > UserWorkLimits{}.hashed;
         return !grown && file.hash == entry_fingerprint(path);
+    };
+    const auto same = [&](const guards::UserFile& file) {
+        const auto it = compared.find(file.path);
+        return it != compared.end() ? it->second
+                                    : compared.emplace(file.path, unchanged(file)).first->second;
     };
     std::set<std::string_view> changed;
     for (const auto& c : changes) {
@@ -286,8 +310,8 @@ std::string excerpt(std::string_view tool, std::string_view result) {
 void CommandLog::record(CommandRecord record) {
     std::scoped_lock lock(mu_);
     records_.push_back(std::move(record));
-    if (records_.size() > kEvidenceCommands) { // never shown again
-        auto& old = records_[records_.size() - kEvidenceCommands - 1];
+    if (records_.size() > kOutputsKept) {
+        auto& old = records_[records_.size() - kOutputsKept - 1];
         old.output.clear();
         old.output.shrink_to_fit();
     }
@@ -317,6 +341,28 @@ std::vector<CommandRecord> CommandLog::last(std::size_t n) const {
     std::scoped_lock lock(mu_);
     auto from = records_.size() > n ? records_.size() - n : 0;
     return {records_.begin() + static_cast<std::ptrdiff_t>(from), records_.end()};
+}
+
+std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
+    std::scoped_lock lock(mu_);
+    std::vector<bool> keep(records_.size(), false);
+    auto left = n;
+    for (const bool looked : {false, true}) {
+        for (std::size_t i = records_.size(); i-- > 0 && left > 0;) {
+            if (only_looked(records_[i].tool) == looked) {
+                keep[i] = true;
+                --left;
+            }
+        }
+    }
+    std::vector<CommandRecord> out;
+    for (std::size_t i = 0; i < records_.size(); ++i) {
+        if (keep[i]) {
+            out.push_back(records_[i]);
+            out.back().earlier = i < earlier_;
+        }
+    }
+    return out;
 }
 
 std::size_t CommandLog::size() const {
@@ -364,9 +410,10 @@ std::string Evidence::render() const {
         out += "(none: no command was run in this session)\n";
     }
     if (left_out > 0) {
-        out += std::format("({} older calls are not listed)\n", left_out);
+        out += std::format(
+            "({} more calls were made and are not listed, mostly reads and searches)\n", left_out);
     }
-    const auto shown = outputs_shown(commands);
+    const auto shown = outputs_shown(commands, earlier);
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& c = commands[i];
         if (earlier > 0 && i == 0) {
@@ -404,7 +451,12 @@ std::string Evidence::render() const {
     }
     out += "\nPR states:\n" + pr_states + "\n";
     if (!status_yml.empty()) {
-        out += "\nstatus.yml:\n" + status_yml + "\n";
+        out += "\nstatus.yml (quoted):\n";
+        for (std::string_view rest = status_yml; !rest.empty();) {
+            const auto line = rest.substr(0, rest.find('\n'));
+            rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+            out += std::format("> {}\n", line);
+        }
     }
     if (!running.empty()) {
         out += "\nIn the background:\n";
@@ -425,11 +477,19 @@ std::uint64_t Evidence::fingerprint() const {
     // new evidence.
     std::set<std::string> outcomes;
     for (const auto& c : commands) {
-        outcomes.insert(std::format(
-            "{}\x1f{}\x1f{}\x1f{}\x1f{}", c.agent, c.tool, c.command, c.exit_code, c.epoch));
+        outcomes.insert(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                                    c.agent,
+                                    c.tool,
+                                    c.command,
+                                    c.exit_code,
+                                    c.epoch,
+                                    c.result));
     }
     for (const auto& o : outcomes) {
         h = fnv1a(o, h);
+    }
+    for (const auto& what : running) { // a command that ended is news
+        h = fnv1a(what, h);
     }
     return h;
 }
@@ -481,9 +541,10 @@ boost::asio::awaitable<Evidence>
 EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::string_view goal) {
     Evidence ev;
     ev.final_text = std::move(final_text);
-    ev.commands = log.last(kEvidenceCommands);
+    ev.commands = log.shown(kEvidenceCommands);
     ev.left_out = log.size() - ev.commands.size();
-    ev.earlier = log.earlier() - std::min(log.earlier(), ev.left_out);
+    ev.earlier = static_cast<std::size_t>(
+        std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 
     auto describe = [](const std::expected<ShellResult, std::string>& r) -> std::string {
         if (!r) {
@@ -553,6 +614,11 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         set_apart(ev, changes, dirty, user_work_);
     } else {
         ev.diff_stat = describe(diff);
+        std::vector<std::string> theirs;
+        for (const auto& file : user_work_.files) {
+            theirs.push_back("- " + one_line(file.path));
+        }
+        ev.user_work = lines_of(theirs, kUserWorkShown);
     }
 
     auto prs = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
@@ -646,7 +712,7 @@ std::string gaps_turn(const std::vector<std::string>& gaps) {
 
 std::string not_proven(const std::vector<std::string>& gaps) {
     std::string out =
-        "Not proven: the judge asked twice for the same and nothing new came of it, so "
+        "Not proven: the judge asked again, and since its last question nothing new came in, so "
         "the run ends here. Open:\n";
     for (const auto& g : gaps) {
         out += std::format("- {}\n", g);

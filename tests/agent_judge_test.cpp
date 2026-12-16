@@ -429,7 +429,7 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     ev.left_out = 20;
     const auto text = ev.render();
     CHECK(text.size() < 2 * kEvidenceOutput);
-    CHECK(text.contains("(20 older calls are not listed)"));
+    CHECK(text.contains("(20 more calls were made and are not listed"));
     CHECK(text.contains("tail25\n")); // failed, long ago
     CHECK(text.contains("tail99\n"));
     CHECK_FALSE(text.contains("head99"));
@@ -454,13 +454,78 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
                          "a"));
 }
 
+TEST_CASE("evidence: the proof stays listed however much was read after it", "[agent][judge]") {
+    CommandLog log;
+    log.record({.agent = "main", .command = "bin/check", .output = "all green"});
+    for (int i = 0; i < 100; ++i) {
+        log.record({.agent = "explore", .command = std::format("f{}", i), .tool = "read"});
+    }
+    const auto shown = log.shown(kEvidenceCommands);
+    REQUIRE(shown.size() == kEvidenceCommands);
+    CHECK(shown.front().command == "bin/check");
+    CHECK(shown.front().output == "all green");
+    CHECK(shown.back().command == "f99");
+}
+
+TEST_CASE("evidence: old failures do not hide what this request read", "[agent][judge]") {
+    CommandLog log;
+    for (int i = 0; i < 40; ++i) {
+        log.record({.agent = "main",
+                    .command = "x",
+                    .exit_code = 1,
+                    .tool = "grep",
+                    .output = std::string(1200, 'o')});
+    }
+    log.begin_request();
+    for (int i = 0; i < 20; ++i) {
+        log.record({.agent = "main",
+                    .command = "y",
+                    .exit_code = 1,
+                    .tool = "grep",
+                    .output = std::string(1200, 'n')});
+    }
+    log.record({.agent = "main", .command = "calc.py", .tool = "read", .output = "def clamp"});
+    Evidence ev;
+    ev.commands = log.shown(kEvidenceCommands);
+    ev.earlier = 40;
+    CHECK(ev.render().contains("  | def clamp\n"));
+}
+
+TEST_CASE("evidence: another result of the same call, and a command that ended, are new facts",
+          "[agent][judge]") {
+    Evidence a;
+    a.commands = {{.agent = "main", .command = "curl health", .output = "40%", .result = 1}};
+    a.running = {"command bg_1 still runs"};
+    auto b = a;
+    CHECK(a.fingerprint() == b.fingerprint());
+    b.commands.front().result = 2;
+    CHECK(a.fingerprint() != b.fingerprint());
+    b = a;
+    b.running = {"command bg_1 ended, exit 1: FAILED"};
+    CHECK(a.fingerprint() != b.fingerprint());
+}
+
+TEST_CASE("run: an answer may be reworded once when other gaps are named, not for ever",
+          "[agent][judge]") {
+    Rig rig;
+    int n = 0;
+    rig.judge_model.respond([&n](const auto&) {
+        return FakeProvider::Reply(say(verdict_json(false, {std::format("gap {}", ++n)}, true)));
+    });
+    for (int i = 0; i < 3; ++i) {
+        rig.model.push(say(std::format("Answer {}.\n{}", i, kReport)));
+    }
+    CHECK(drive_with_judge(rig, "explain").status == RunResult::Status::deferred);
+    CHECK(rig.judge_model.requests().size() == 3);
+}
+
 TEST_CASE("evidence: calls of earlier requests are told apart from this one's", "[agent][judge]") {
     CommandLog log;
     log.record({.agent = "main", .command = "make test"});
     log.begin_request();
     log.record({.agent = "main", .command = "ls"});
     Evidence ev;
-    ev.commands = log.last(9);
+    ev.commands = log.shown(9);
     ev.earlier = log.earlier();
     const auto text = ev.render();
     const auto old = text.find("From earlier requests:\n- [main] make test");

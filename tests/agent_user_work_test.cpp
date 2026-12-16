@@ -227,6 +227,9 @@ TEST_CASE("user work: what changed while the run stood still joins its record",
     CHECK(work.files[2].path == "user.txt");
     CHECK(work.find("run.txt") == nullptr);
 
+    std::filesystem::remove(dir.path() / "run.txt");
+    add_later(work, record(shell, dir.path()));
+    CHECK(work.find("run.txt") != nullptr); // they deleted it
     add_later(work, {.root = work.root, .incomplete = "git: timed out"});
     CHECK(work.incomplete == "git: timed out"); // nobody knows what changed
 }

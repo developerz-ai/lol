@@ -142,7 +142,7 @@ public:
     void stop_all(std::chrono::milliseconds grace = std::chrono::seconds{1});
 
     // Enter while the agent works: delivered at the next tool boundary.
-    void queue(std::string text);
+    void queue(std::string text, std::string_view typed);
 
     // ↑ on an empty prompt: takes the last queued line back, if the agent has not read it yet.
     [[nodiscard]] std::optional<std::string> recall();

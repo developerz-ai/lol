@@ -378,20 +378,25 @@ void Agent::record_call(const provider::ToolCall& call,
     auto output = excerpt(call.name, outcome.result.content);
     if (outcome.image) {
         output += limits_.images == false ? "\n[the model cannot see pictures: not shown to it]"
-                                          : "\n[the picture itself was shown to the model]";
+                  : limits_.images        ? "\n[the picture itself was shown to the model]"
+                                          : "\n[the picture was sent; whether the model can see "
+                                            "pictures is not known]";
     }
+    // `exit=0 (12 ms)`: the same result took another time.
+    const std::string_view text = outcome.result.content;
+    const auto timed = bash ? std::min(text.size(), text.find('\n')) : 0;
+    const bool looked = call.name == "read" || call.name == "grep" || call.name == "glob" || bash;
     const auto code = bash ? bash_exit_code(outcome.result.content) : std::nullopt;
     services_.commands->record(CommandRecord{
         .agent = spec_.name,
         .command = bash ? string_arg(call, "command") : boost::json::serialize(call.args),
         .exit_code = code.value_or(outcome.result.is_error ? 1 : 0),
-        // Only what was looked up in the tree can be out of date.
-        .epoch = is_edit_tool(call.name) || call.name == "task" || call.name == "web"
-                     ? std::numeric_limits<std::uint64_t>::max()
-                     : started,
+        // Only what was looked up in the tree, or ran on it, can be out of date.
+        .epoch = looked ? started : std::numeric_limits<std::uint64_t>::max(),
         // A command that went to the background has no exit code yet.
         .tool = bash && !code ? "bash (no exit code)" : call.name,
-        .output = std::move(output)});
+        .output = std::move(output),
+        .result = fnv1a(text.substr(timed))});
 }
 
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {

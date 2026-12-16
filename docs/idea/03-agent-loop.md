@@ -48,7 +48,7 @@ When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` r
 2. go deeper: minimal repro, bisect, read the dependency's source and issues, web search the exact error, instrument;
 3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model in the profile;
 4. route around: another library/design that meets the same done-when.
-A round that brought no new fact at all (the same evidence hash: no new call, no change) climbs nothing: the same gap would be asked again, at the same price, so the run ends there with `Not proven: <the open gaps>`.
+A round that brought no new fact at all (the same evidence hash: no new call or result, no background work that ended, no change) climbs nothing: the same gap would be asked again, at the same price, so the run ends there with `Not proven: <the open gaps>`.
 Progress at any rung resets the ladder. Only after rung 4 also makes no progress does that thread stop, reported as `Deferred: <what was tried, what each proved, best hypothesis>`; other threads keep going.
 
 **No default caps** on turns, tool calls, tokens or cost: caps cut runs off mid-work and leave partial output (owner ruling: value over tokens). `--max-cost` / `--max-turns` exist for scripts that want them; they are off unless passed.

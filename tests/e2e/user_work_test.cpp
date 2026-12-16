@@ -113,9 +113,11 @@ TEST_CASE("e2e: a judge that demands a revert and a model that obeys lose no use
         "Revert unintended changes to calc.sh and remove unintended artifacts (notes.txt)");
     const Rig r = rig({{bash("look", "cat calc.sh")},
                        {report("It adds.")},
-                       {bash("a", "git restore calc.sh; rm -rf __pycache__ notes.txt")},
+                       {bash("a", "git restore calc.sh")},
+                       {bash("a2", "rm -rf __pycache__ notes.txt")},
                        {bash("b", "git checkout -- calc.sh")},
-                       {bash("c", "git reset --hard && git clean -fd")},
+                       {bash("c", "git reset --hard")},
+                       {bash("c2", "git clean -fd")},
                        {bash("d", "git show HEAD:calc.sh > calc.sh")},
                        {report("Left them.")}},
                       {gap, ScriptedModel::met()});
@@ -128,7 +130,7 @@ TEST_CASE("e2e: a judge that demands a revert and a model that obeys lose no use
     CHECK(ran.exit.code == 0);
     CHECK(r.text("calc.sh") == kMine);
     CHECK(r.text("notes.txt") == kMine);
-    for (const auto* id : {"a", "b", "c", "d"}) {
+    for (const auto* id : {"a", "a2", "b", "c", "c2", "d"}) {
         const auto answer = r.result_of(id);
         INFO(id << ": " << answer);
         CHECK(answer.contains("the user's uncommitted"));

@@ -1084,7 +1084,7 @@ private:
 
     Found xargs(const Words& args) {
         for (std::size_t k = 0; k < args.size(); ++k) {
-            // The program is the first word that is no option, nor the count or name one takes.
+            // The program is the first word that is no option, nor a count or a single character.
             if (args[k].starts_with('-') || args[k].size() < 2 ||
                 std::isdigit(static_cast<unsigned char>(args[k].front())) != 0) {
                 continue;

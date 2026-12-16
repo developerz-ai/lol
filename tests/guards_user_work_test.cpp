@@ -231,7 +231,22 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                              "Explain what calc.py does. Then delete notes.txt.",
                              "Why does the build fail? Reset it to main",
                              "When you are done, delete notes.txt",
-                             "Throw away my changes to calc.py."}) {
+                             "Throw away my changes to calc.py.",
+                             "whatever is left in out/, delete it",
+                             "However, clean up the old logs first",
+                             "where possible, remove the old logs",
+                             "What a mess, clean it up",
+                             "explain what build/ is, delete it afterwards",
+                             "which files are unused: delete them",
+                             "delete/remove the old files",
+                             "\xc2\xa1"
+                             "Borra notes.txt!",
+                             "fix the build\xe2\x80\x94"
+                             "delete the rest",
+                             "/cleanup",
+                             "delete the files that are not needed",
+                             "remove what nobody uses, no questions",
+                             "don't touch calc.py, but delete notes.txt"}) {
         INFO(asks);
         CHECK(asks_to_remove(asks));
     }
@@ -245,6 +260,13 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
                                "Fix the bug in delete_user",
                                "speed up reset() in src/clean/remove.ts",
                                "fix clean.ts",
+                               "Don't delete anything",
+                               "never revert my changes",
+                               "do not delete notes.txt",
+                               "/feature speed up src/clean/all.ts",
+                               "look around without removing anything",
+                               "fix the dropdown menu",
+                               "document the undocumented flags",
                                ""}) {
         INFO(not_so);
         CHECK_FALSE(asks_to_remove(not_so));

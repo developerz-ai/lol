@@ -789,10 +789,12 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
 
 TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",
           "[e2e]") {
-    const Rig r = rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
-                       {Call{"bg", "bash", R"({"command":"echo READY-77","background":true})"}},
-                       {report("The codeword is PINEAPPLE-42.")},
-                       {report("It was PINEAPPLE-42.")}});
+    const Rig r =
+        rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
+             {Call{"bg", "bash", R"({"command":"sleep 2; echo READY-77","background":true})"}},
+             {Say{"Waiting for it."}},
+             {report("The codeword is PINEAPPLE-42.")},
+             {report("It was PINEAPPLE-42.")}});
     REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
     const auto again = r.run({"-c", "-p", "no tools: what was the codeword?"});
     INFO(show(again));

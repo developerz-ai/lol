@@ -39,16 +39,20 @@ std::vector<guards::UserFile> listed(std::string_view status) {
 void every_file(guards::UserWork& work, std::size_t limit) {
     std::error_code ec;
     const auto options = fs::directory_options::skip_permission_denied;
+    std::size_t seen = 0; // directories too: a tree of empty ones is walked no further
     for (fs::recursive_directory_iterator it(work.root, options, ec), end; !ec && it != end;
          it.increment(ec)) {
         std::error_code unknown;
         if (it->symlink_status(unknown).type() == fs::file_type::directory) {
+            if (++seen > 10 * limit) {
+                break;
+            }
             if (it->path() == work.root / "tmp" / "lol") {
                 it.disable_recursion_pending(); // lol's own scratch
             }
             continue;
         }
-        if (work.files.size() == limit) {
+        if (work.files.size() == limit || ++seen > 10 * limit) {
             work.files.clear();
             work.incomplete =
                 std::format("git lists nothing here, and there are more than {} files", limit);
@@ -114,7 +118,10 @@ void add_later(guards::UserWork& record, const guards::UserWork& now) {
         return;
     }
     for (const auto& file : now.files) {
-        if (changed_ns(now.root / file.path) <= record.as_of) {
+        // A path that is gone has no time of its own: its directory's says when.
+        const auto path = now.root / file.path;
+        if (std::max(changed_ns(path), file.hash == 0 ? changed_ns(path.parent_path()) : 0) <=
+            record.as_of) {
             continue;
         }
         const auto at =

@@ -36,7 +36,9 @@ struct CommandRecord {
     int exit_code = 0;       // of bash; of any other tool 1 = it failed
     std::uint64_t epoch = 0; // the change epoch when it started; an edit after it → stale
     std::string tool = "bash";
-    std::string output{}; // bounded (excerpt())
+    std::string output{};     // bounded (excerpt())
+    std::uint64_t result = 0; // hash of what came back, without how long it took: a new fact or not
+    bool earlier = false;     // from before the current request
 };
 
 inline constexpr std::size_t kExcerptMax = 1200;
@@ -53,6 +55,9 @@ public:
     void note_change();
     [[nodiscard]] std::uint64_t epoch() const;
     [[nodiscard]] std::vector<CommandRecord> last(std::size_t n) const;
+    // At most `n`, in order. What proves work (commands, edits, agents, PRs) goes before what only
+    // looked; of either the newest.
+    [[nodiscard]] std::vector<CommandRecord> shown(std::size_t n) const;
     [[nodiscard]] std::size_t size() const;
     // What was recorded so far belongs to earlier requests of the session.
     void begin_request();
@@ -89,7 +94,7 @@ struct Evidence {
     std::uint64_t diff_hash = 0;         // of the full diff: a new attempt the stat cannot show
 
     [[nodiscard]] std::string render() const;
-    // Over everything but the final text: talking is not progress.
+    // Over everything but the final text and what was said before: a new fact, or none.
     [[nodiscard]] std::uint64_t fingerprint() const;
 };
 

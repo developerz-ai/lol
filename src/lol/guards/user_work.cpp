@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <span>
 #include <system_error>
 
 namespace lol::guards {
@@ -100,8 +101,7 @@ bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
         return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
                std::string_view("_./-").contains(c);
     };
-    if (at > 0 &&
-        (part_of_name(text[at - 1]) || static_cast<unsigned char>(text[at - 1]) >= 0x80)) {
+    if (at > 0 && part_of_name(text[at - 1]) && (at != 1 || text[0] != '/')) { // "/cleanup" is one
         return false;
     }
     auto end = at + stem.size();
@@ -113,14 +113,26 @@ bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
         return false; // "rm", not "rmdir"
     }
     const auto rest = text.substr(end);
-    return rest.empty() || !(rest[0] == '_' || rest[0] == '(' || rest[0] == '/' ||
+    return rest.empty() || !(rest[0] == '_' || rest[0] == '(' ||
                              (rest[0] == '.' && rest.size() > 1 && part_of_name(rest[1])));
 }
 
-// The part of a request up to where the next one may start: a sentence, a line, an "and".
+// The part of a request up to where the next one may start.
 std::string_view next_part(std::string_view& text) {
-    static constexpr std::array<std::string_view, 8> kEnds{
-        ". ", "? ", "! ", "; ", "\n", " and ", " then ", " und "};
+    static constexpr std::array<std::string_view, 14> kEnds{". ",
+                                                            "? ",
+                                                            "! ",
+                                                            "; ",
+                                                            ", ",
+                                                            ": ",
+                                                            "\n",
+                                                            " - ",
+                                                            "–",
+                                                            "—",
+                                                            " and ",
+                                                            " then ",
+                                                            " und ",
+                                                            " but "};
     auto end = text.size();
     std::size_t skip = 0;
     for (const auto stop : kEnds) {
@@ -134,37 +146,74 @@ std::string_view next_part(std::string_view& text) {
     return part;
 }
 
+// The two words before text[at]: "do not ever delete" is close enough, "the files that are not
+// needed are to be deleted" is not.
+std::string_view words_before(std::string_view text, std::size_t at) {
+    auto from = at;
+    for (int words = 0; from > 0 && words < 3; --from) {
+        words += text[from - 1] == ' ' ? 1 : 0;
+    }
+    return text.substr(from, at - from);
+}
+
+// Does `part` hold one of `words`, whole?
+bool holds(std::string_view part, std::span<const std::string_view> words, bool first) {
+    return std::ranges::any_of(words, [part, first](std::string_view word) {
+        for (auto at = part.find(word); at != part.npos; at = part.find(word, at + 1)) {
+            const auto letter = [part](std::size_t i) {
+                return i < part.size() && (std::isalpha(static_cast<unsigned char>(part[i])) != 0 ||
+                                           static_cast<unsigned char>(part[i]) >= 0x80);
+            };
+            if ((at == 0 || (!first && !letter(at - 1))) && !letter(at + word.size())) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
 } // namespace
 
 bool asks_to_remove(std::string_view words) {
     static constexpr std::array<std::string_view, 37> kStems{
         "delet",   "remov",   "rm",      "clean",      "clear", "reset",   "revert", "restor",
-        "discard", "undo",    "wipe",    "drop",       "purge", "erase",   "trash",  "prune",
+        "discard", "undo",    "wipe",    "drop ",      "purge", "erase",   "trash",  "prune",
         "get rid", "throw",   "nuke",    "start over", "lösch", "entfern", "räum",   "aufräum",
         "verwirf", "zurücks", "wegwerf", "rückgängig", "borra", "elimin",  "limpi",  "descart",
         "supprim", "efface",  "nettoi",  "annul",      "réinit"};
-    // "What does reset do?" asks for an answer.
-    static constexpr std::array<std::string_view, 11> kAsking{"explain",
+    // "What does reset do?" asks for an answer, "don't delete anything" for care.
+    static constexpr std::array<std::string_view, 10> kAsking{"explain",
                                                               "describe",
-                                                              "what",
-                                                              "how",
+                                                              "what does",
+                                                              "what is",
+                                                              "what do",
+                                                              "how do",
+                                                              "how does",
                                                               "why",
-                                                              "where",
-                                                              "which",
                                                               "who",
-                                                              "does",
-                                                              "erkl",
-                                                              "was "};
+                                                              "does"};
+    static constexpr std::array<std::string_view, 12> kNot{"don't",
+                                                           "dont",
+                                                           "don’t",
+                                                           "do not",
+                                                           "never",
+                                                           "without",
+                                                           "not",
+                                                           "nicht",
+                                                           "ohne",
+                                                           "no",
+                                                           "sans",
+                                                           "sin"};
     const auto text = lower(words);
     for (std::string_view rest = text; !rest.empty();) {
         auto part = next_part(rest);
         part.remove_prefix(std::min(part.size(), part.find_first_not_of(" \t")));
-        if (std::ranges::any_of(kAsking, [part](auto w) { return part.starts_with(w); })) {
+        if (holds(part, kAsking, true)) {
             continue;
         }
         for (const auto stem : kStems) {
             for (auto at = part.find(stem); at != part.npos; at = part.find(stem, at + 1)) {
-                if (a_word_at(part, at, stem)) {
+                if (a_word_at(part, at, stem) && !holds(words_before(part, at), kNot, false)) {
                     return true;
                 }
             }

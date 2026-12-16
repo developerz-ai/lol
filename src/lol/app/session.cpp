@@ -1539,10 +1539,10 @@ void Session::news() {
     }
 }
 
-void Session::queue(std::string text) {
+void Session::queue(std::string text, std::string_view typed) {
     {
         const std::scoped_lock lock(agent_mutex_);
-        asked_to_remove_ = asked_to_remove_ || guards::asks_to_remove(text);
+        asked_to_remove_ = asked_to_remove_ || guards::asks_to_remove(typed);
     }
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
 }
@@ -1832,7 +1832,8 @@ Outcome Session::run(Work work) {
                                   .gaps = gaps,
                                   .model = own_model,
                                   .judged = judged,
-                                  .user_work = work.run.user_work});
+                                  .user_work = work.run.user_work,
+                                  .start_commit = work.run.start_commit});
     };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (judged) {
@@ -1934,6 +1935,10 @@ Outcome Session::run(Work work) {
     } else {
         work.run.user_work = std::move(before.user_work);
     }
+    // What it committed before it stopped is its work, too.
+    if (work.run.start_commit.empty()) {
+        work.run.start_commit = before.commit;
+    }
     share_user_work(*work.run.user_work,
                     work.wake && before_run ? before_run->goal : work.run.goal);
     at_work = true;
@@ -1962,7 +1967,7 @@ Outcome Session::run(Work work) {
                                                      observer,
                                                      std::move(work.prompt),
                                                      judged,
-                                                     before.commit,
+                                                     work.run.start_commit,
                                                      *work.run.user_work));
 
     bool closing = false;
@@ -2021,13 +2026,18 @@ Outcome Session::run(Work work) {
                         .judged = judged,
                         // A cap is the user's: a resume must not spend past it by itself.
                         .paused = out.paused || out.exit == Exit::budget,
-                        .user_work = work.run.user_work};
+                        .user_work = work.run.user_work,
+                        .start_commit = work.run.start_commit};
         if (!work.wake) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {
             open->paused = true; // the Esc holds for the run that waits, too
             set_unfinished(std::move(open));
         }
+    }
+    if (auto open = unfinished(); work.wake && open) {
+        open->user_work = work.run.user_work; // what this one changed is not the user's
+        set_unfinished(std::move(open));
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
     // An Esc on news paused the run beside it, and that is what its status says from now on.
@@ -2048,28 +2058,24 @@ Outcome Session::run(Work work) {
 }
 
 std::vector<std::string> Session::at_work() const {
+    auto out = background_work();
+    std::erase_if(out, [](const std::string& line) { return !line.contains(" still "); });
+    return out;
+}
+
+std::vector<std::string> Session::background_work() const {
     std::vector<std::string> out;
     for (const auto& name : agents()) {
         out.push_back(std::format("agent {} still works", name));
     }
     for (const auto& task : tasks_.list()) {
-        if (task.running) {
-            out.push_back(std::format("command {} {} still runs", task.id, task.description));
-        }
-    }
-    return out;
-}
-
-std::vector<std::string> Session::background_work() const {
-    auto out = at_work();
-    for (const auto& task : tasks_.list()) {
-        if (!task.running) {
-            out.push_back(std::format("command {} {} ended, exit {}: {}",
-                                      task.id,
-                                      task.description,
-                                      task.exit_code,
-                                      task.tail));
-        }
+        out.push_back(task.running
+                          ? std::format("command {} {} still runs", task.id, task.description)
+                          : std::format("command {} {} ended, exit {}: {}",
+                                        task.id,
+                                        task.description,
+                                        task.exit_code,
+                                        task.tail));
     }
     return out;
 }

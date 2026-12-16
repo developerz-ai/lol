@@ -140,6 +140,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     RunResult result;
     Ladder ladder;
     std::optional<std::uint64_t> last_fingerprint;
+    std::string last_text;
+    std::vector<std::string> last_gaps;
+    bool talked = false;
     int shape_nudges = 0;
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
     for (;;) {
@@ -225,7 +228,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         const auto fp = evidence.fingerprint();
         goal.set_gaps(verdict->gaps);
-        if (last_fingerprint == fp) {
+        // No new fact, and the same words or the same gaps again: another round would bring the
+        // same.
+        const bool repeats = end.text == last_text || verdict->gaps == last_gaps;
+        const bool stuck = last_fingerprint == fp && (repeats || talked);
+        talked = last_fingerprint == fp; // one round of mere rewording may fix an answer
+        last_text = end.text;
+        last_gaps = verdict->gaps;
+        if (stuck) {
             result.status = RunResult::Status::deferred;
             result.report = end.text + "\n\n" + not_proven(verdict->gaps);
             co_return result;

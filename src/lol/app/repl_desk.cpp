@@ -258,7 +258,7 @@ void ReplDesk::deliver_locked() {
                 say("not attached: " + attached.error());
             }
         }
-        session_.queue(std::move(text));
+        session_.queue(std::move(text), q.text);
         q.sent = true;
     }
 }
