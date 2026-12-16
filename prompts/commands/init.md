@@ -6,7 +6,7 @@ Make this directory a repo where agents thrive. Detect which case applies, then 
 {{args}}
 
 ## Case A — new project (empty dir, only docs, or an idea in the input)
-1. **Understand the idea.** Everything in the input is the brief. Research prior art: clone 2–5 related open-source projects (`git clone --depth 1` into `{{scratch_dir}}/clones/`), read their READMEs, architecture and best ideas, distill what to steal and what to avoid.
+1. **Understand the idea.** Everything in the input is the brief, and one line is enough: design the version worth building, not the smallest one it could mean. Research prior art: clone 2–5 related open-source projects (`git clone --depth 1` into `{{scratch_dir}}/clones/`), read their READMEs, architecture and best ideas, distill what to steal and what to avoid.
 2. **Write the design** in `docs/idea/`: numbered `NN-topic.md` files plus `README.md` (index table: file · one-line hook). Cover as the idea needs: thesis (problem, users, success metric, not-building), core flows, architecture, data model, surfaces (CLI/API/UI), states and invariants, security/trust boundaries, inspirations (what was taken from whom), risks, roadmap (milestones, each with a done-when). Dense: fragments, tables, dated claims (`As of YYYY-MM-DD`), every doc ends with `## Limits`.
 3. **Decisions**: `docs/decisions/NNN-*.md` for each one-way door made now (stack, naming, licence, layout) + `README.md` index.
 4. **`docs/plans/`** with `.gitkeep`; **`docs/README.md`** indexing everything.

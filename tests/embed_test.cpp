@@ -17,6 +17,14 @@ constexpr std::array<std::string_view, 21> kAllowedPlaceholders{
     "question",    "recent", "role",      "roster",  "scratch_dir",          "skills_index",
     "task",        "todo",   "why"};
 
+void contains(std::string_view path, std::string_view needle) {
+    const auto text = lol::embedded::get(path);
+    INFO(path);
+    INFO(needle);
+    REQUIRE(text.has_value());
+    CHECK(text->find(needle) != std::string_view::npos);
+}
+
 } // namespace
 
 TEST_CASE("embed: an unknown path is nullopt", "[embed]") {
@@ -63,18 +71,12 @@ TEST_CASE("embed: every placeholder is in the allowed set", "[embed]") {
 // Real asks are one vague line for big work; these anchors keep the built-in prompts on that
 // path (infer scope, never ask, whole ask or not met) and keep lol's state out of .gitignore.
 TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules", "[embed]") {
-    const auto contains = [](std::string_view path, std::string_view needle) {
-        const auto text = lol::embedded::get(path);
-        INFO(path);
-        INFO(needle);
-        REQUIRE(text.has_value());
-        CHECK(text->find(needle) != std::string_view::npos);
-    };
     contains("prompts/system.md", "Never ask a clarifying question");
     contains("prompts/system.md", "Deliver the whole ask");
     contains("prompts/system.md", "`git rev-parse --git-path info/exclude`");
     contains("prompts/system.md", "never a `.gitignore` diff");
     contains("prompts/system.md", "Assumed:");
+    contains("prompts/system.md", "Never ask for approval or confirmation");
     contains("prompts/commands/feature.md", "Record it with `done_when`");
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
     contains("prompts/judge.md", "delivering one slice of it is `not_met`");
@@ -83,4 +85,26 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");
     contains("prompts/compact.md", "`<redacted>`");
     contains("skills/pr-land/SKILL.md", "Never `admin: true` by default");
+}
+
+// The prompts ask the model to aim high and trust its ability. These are the limits of that:
+// results are claimed from evidence only, the judge is strict, and a missing piece is said early.
+TEST_CASE("embed: confidence stops at results: evidence, the strict judge, honest gaps",
+          "[embed]") {
+    contains("prompts/system.md", "never for results: what you report comes from a tool result");
+    contains("prompts/system.md", "proven by a tool result from this run");
+    contains("prompts/system.md", "never ask for a secret's value");
+    contains("prompts/system.md", "Deferred:");
+    contains("prompts/system.md", "The opposite failure is scope creep");
+    contains("prompts/judge.md", "An item is met only when the evidence contains a tool result");
+    contains("prompts/judge.md", "If it covers only part of the goal");
+    contains("prompts/judge.md", "A question to the user in the final message is not a valid stop");
+    contains("prompts/judge.md", "Be strict and brief.");
+    contains("prompts/subagent.md", "what each attempt proved");
+}
+
+// Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.
+// 15,600 bytes is the size of the v0.1.0 prompt, about 3,650 tokens.
+TEST_CASE("embed: the system prompt stays within its size budget", "[embed]") {
+    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 15'600);
 }

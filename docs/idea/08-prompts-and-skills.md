@@ -3,7 +3,7 @@
 ## Built-in prompts (embedded in the binary, from `prompts/`)
 | File | Used for |
 |---|---|
-| [`prompts/system.md`](../../prompts/system.md) | every main session: the big-vague-ask path (explore, infer scope, assume, decompose), autonomy, done-means, root cause, how to work, git, hygiene, subagents, report shape |
+| [`prompts/system.md`](../../prompts/system.md) | every main session: the big-vague-ask path (explore, aim for the excellent version, assume, readiness check, decompose), autonomy, done-means, root cause, how to work, git, hygiene, subagents, report shape |
 | [`prompts/commands/feature.md`](../../prompts/commands/feature.md) | `/feature`: idea → merged, with the judge loop |
 | [`prompts/commands/planx.md`](../../prompts/commands/planx.md) | `/planx`: plan dir + status.yml |
 | [`prompts/commands/init.md`](../../prompts/commands/init.md) | `/init`: new project vs existing project |
@@ -20,6 +20,8 @@ Prompt rules:
 - Per-model add-ons, small: `prompts/models/<family>.md` appended when the family needs it (e.g. apply_patch for GPT-family, tool-call discipline for weaker open models). Strong models get less prompt, not more.
 - A tool's guidance lives in its tool description, and only loaded tools are described.
 - Each rule carries its reason in a few words; no pressure framing, no emojis.
+- Ambition is written as behaviour, not praise: what an excellent version contains, change the approach and not the goal, reread the request before finishing. Trust in the model's ability is always paired with the evidence rule.
+- `system.md` is paid for on every request: it has a size budget (`tests/embed_test.cpp`), so a new rule replaces a weaker one.
 
 ## Auto-detect: any repo, any agent's standards
 lol walks into a repo set up for **any** agent and loads its files as-is. No migration, no config, no `lol`-specific files required. Detection is by file presence; everything found is used.

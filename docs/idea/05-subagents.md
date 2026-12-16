@@ -41,7 +41,7 @@ Default max 6 concurrent; `--width N`. Machine load is the real limit: heavy com
 9. Final message is the report, in a fixed shape (status · findings · changed · ran · assumed · not done · collisions); never end on "waiting".
 
 ## When to hive
-Only for **searching** (broad sweep, you want conclusions not dumps) or **scale** (path-separable work that would take hours serially). A one-file fix is one worker, or the coordinator itself in `-p` small mode.
+For **searching** (broad sweep, you want conclusions not dumps), **scale** (path-separable parts of a big ask) or **fresh eyes** (a `review` agent on a big change). A one-file fix is the coordinator's own: the brief costs more than it saves.
 
 ## Coordinator duties
 Owns git, the ledger (`todo`), the gate, the merge. Keeps roster == dispatched set (a named slice nobody runs vanishes). Keeps an UNOWNED bucket for findings outside every set, assigns them at once. After reports land: one pass asking "does A explain B?".

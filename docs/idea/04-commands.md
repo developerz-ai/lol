@@ -13,6 +13,10 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 | a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
 **The lazy path is the designed path.** Real asks are one terse, big, vague line ("add auth", "make the tests fast", "clean up this repo"). lol never asks what it means: it explores first (CLAUDE.md, README, docs, tests, CI, open issues, TODOs, `git log`), writes the inferred scope, the assumptions and done-when for the **whole** ask, picks the reasonable default for every gap, decomposes into path-disjoint slices (a hive when there are several), and reports the assumptions in the final report (`Assumed:`). One merged slice of a big ask is not done.
 
+**It aims high.** The done-when list says what an excellent version contains (failure cases, empty states, tests, docs, the finish), not the smallest thing the line could mean, and all of it gets built. Confidence is about ability, never about results: the judge and the evidence rule stay as strict as ever, and a small fix stays small.
+
+**Ready, then hands off.** Before the first change of a bigger goal lol works back from done and checks, for real, what every step up to landing needs: tools, services, access, keys. It fixes what it can, then says in one or two lines what it will build, what is missing if anything (by name, with the step that supplies it, never asking for a secret's value) and that the dev can leave it. In `-p` it is the same check; a gap that keeps the goal from working also opens the final report. Small tasks skip it.
+
 This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
 
 ## `/planx <goal>` — plan only
@@ -36,14 +40,14 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 ## `/feature <goal>` — idea to merged, never stops early
 `/feature` = Claude Code's `/feature` + `/goal`. There is no separate `/goal`.
 
-1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a clarifying question.
+1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for an excellent version of the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a clarifying question.
 2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
 3. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
 4. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.
 5. **Slice** into path-disjoint sets; small → do it with one worker; big → hive ([05](05-subagents.md)).
 6. **Build primitive-first**, failing test first.
 7. **Gate**: the repo's own check (`bin/check`, `make check`, `bun run verify`, `cargo test`…, discovered from CLAUDE.md/README/CI config), wrapped in the heavy queue ([06](06-worktrees-and-queues.md)). Red → fix the cause; never loosen a lint rule, skip a test, or narrow the gate.
-8. **Clean-up pass** on the diff with a fresh context: debug prints, dead code, tests of the framework, stray files.
+8. **Fresh pass** on the diff: first against the request (what is missing, where does it break; a big change gets a `review` agent that sees the request and the diff, not a summary), then clean-up: debug prints, dead code, tests of the framework, stray files.
 9. **Ship**: branch, commit, push, one PR (big PRs fine; one area per PR), watch CI, fix red, merge on green when the repo allows it. No git remote/PR flow → stop at a commit.
 10. **Re-check** the original symptom after merge; leave docs and status.yml true.
 11. **Next slice** until every done-when item is met, then **report**: changed · verified (commands run) · PR/merge · assumed · deferred + why (never omitted).
