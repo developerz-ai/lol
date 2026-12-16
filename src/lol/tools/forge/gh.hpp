@@ -60,11 +60,17 @@ public:
     [[nodiscard]] std::chrono::system_clock::time_point first_seen(std::int64_t pr,
                                                                    const std::string& sha);
 
-    // infra verdict: a workflow run's failed jobs are re-run once, never twice. claim_rerun
-    // reserves the run before the request (false: already re-run, or another call is re-running
-    // it now); a request gh refused gives the claim back so a later status retries.
-    [[nodiscard]] bool claim_rerun(std::int64_t run);
+    // A workflow run's failed jobs are re-run once, never twice. claim_rerun reserves the run
+    // before the request, for these jobs (false: already re-run, or another call is re-running it
+    // now); a request gh refused gives the claim back so a later status retries.
+    struct Rerun {
+        std::chrono::system_clock::time_point at;
+        std::string jobs; // what was red: "test (linux), lint"
+    };
+
+    [[nodiscard]] bool claim_rerun(std::int64_t run, std::string jobs);
     void release_rerun(std::int64_t run);
+    [[nodiscard]] std::optional<Rerun> rerun_of(std::int64_t run) const;
 
     // Did this review bot let a head of the PR pass? It is not waited for again then.
     void note_absent(std::int64_t pr, const std::string& bot, bool absent);
@@ -86,7 +92,7 @@ public:
 private:
     mutable std::mutex mutex_;
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
-    std::set<std::int64_t> reran_; // claimed or done: either way, never requested a second time
+    std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::set<std::pair<std::int64_t, std::string>> absent_;
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };

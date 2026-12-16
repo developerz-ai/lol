@@ -70,9 +70,15 @@ std::chrono::system_clock::time_point ForgeState::first_seen(std::int64_t pr,
     return seen_.try_emplace(std::pair{pr, sha}, t).first->second;
 }
 
-bool ForgeState::claim_rerun(std::int64_t run) {
+bool ForgeState::claim_rerun(std::int64_t run, std::string jobs) {
     const std::scoped_lock lock(mutex_);
-    return reran_.insert(run).second;
+    return reran_.try_emplace(run, Rerun{.at = now(), .jobs = std::move(jobs)}).second;
+}
+
+std::optional<ForgeState::Rerun> ForgeState::rerun_of(std::int64_t run) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = reran_.find(run);
+    return it == reran_.end() ? std::nullopt : std::optional{it->second};
 }
 
 void ForgeState::release_rerun(std::int64_t run) {

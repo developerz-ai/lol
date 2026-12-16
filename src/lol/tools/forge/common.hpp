@@ -45,12 +45,14 @@ fetch_threads(GhRunner& gh,
 // The status GraphQL document (exposed for the fixture test).
 [[nodiscard]] std::string status_query(bool by_branch);
 
-// infra verdict: `gh run rerun <run> --failed` once per head sha; the note says what happened.
-[[nodiscard]] boost::asio::awaitable<std::string>
-rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
+// What the status says, after lol did what it can do by itself about a red one: re-run once what
+// failed for a reason that is not the change (contracts § 3b).
+struct Settled {
+    std::string text;
+    bool rerunning = false; // the result of a re-run is still to come
+};
 
-// Renders the block; on an infra verdict re-runs the failed jobs once first.
-[[nodiscard]] boost::asio::awaitable<std::string>
+[[nodiscard]] boost::asio::awaitable<Settled>
 settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd);
 
 [[nodiscard]] std::optional<std::int64_t> opt_int(const Args& args, std::string_view key);

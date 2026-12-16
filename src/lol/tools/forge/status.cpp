@@ -2,6 +2,7 @@
 // review threads).
 
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/review_text.hpp"
 #include "lol/tools/services.hpp"
@@ -64,6 +65,7 @@ std::string status_fragment() {
 fragment pr on PullRequest {{
   number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
   reviews(last: 100) {{ nodes {{ ...reviewed }} }}
+  files(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ path }} }}
   said: latestReviews(first: 50) {{ nodes {{ author {{ __typename login }} body }} }}
   comments(last: 30) {{ nodes {{ author {{ __typename login }} updatedAt body }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
@@ -353,50 +355,132 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     co_return s;
 }
 
-asio::awaitable<std::string>
-rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
+namespace {
+
+constexpr std::size_t kMaxJudged = 5; // more red jobs than this are the change's fault
+
+// Why these failed jobs may be re-run: the words for the status; empty when one of them is the
+// change's fault.
+asio::awaitable<std::string> excuse(GhRunner& gh,
+                                    const Status& s,
+                                    const std::vector<const Check*>& failed,
+                                    const std::filesystem::path& cwd) {
+    if (s.decision.verdict == Verdict::infra) {
+        co_return "they never ran";
+    }
+    if (failed.size() > kMaxJudged) {
+        co_return std::string();
+    }
+    bool outage = true;
+    for (const auto* c : failed) {
+        if (c->steps == 0) {
+            continue;
+        }
+        std::vector<std::string> argv{
+            "api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", c->job_id)};
+        const auto log = co_await run_text(gh, std::move(argv), cwd);
+        if (!log) {
+            co_return std::string(); // nothing is known, so nothing is excused
+        }
+        const auto why = blame(*log, s.facts.changed);
+        if (why == Blame::change) {
+            co_return std::string();
+        }
+        outage = outage && why == Blame::infrastructure;
+    }
+    co_return outage ? "they ended on an outage, not on the code"
+                     : "no error line names a file this PR changes, so it may be a flaky test. "
+                       "When your change can be the cause all the same, fix it now";
+}
+
+} // namespace
+
+asio::awaitable<Settled>
+settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
+    Settled out{.text = render_status(s.facts, s.decision)};
+    std::vector<const Check*> fresh;
     std::set<std::int64_t> runs;
-    bool any = false;
+    std::set<std::string> flaky;
+    bool external = false;
+    bool waiting = false;
+    bool again = false;
     for (const auto& c : s.facts.checks) {
-        if (c.state == CheckState::failure && c.run_id != 0) {
-            any = true;
-            runs.insert(c.run_id);
+        const auto rerun = c.run_id != 0 ? gh.state().rerun_of(c.run_id) : std::nullopt;
+        if (c.state == CheckState::failure) {
+            if (c.run_id == 0) {
+                external = true;
+            } else if (!rerun) {
+                fresh.push_back(&c);
+                runs.insert(c.run_id);
+            } else if (c.completed && *c.completed > rerun->at) {
+                again = true;
+            } else if (gh.state().now() - rerun->at < kNoChecksStall) {
+                waiting = true; // GitHub still shows the result from before the re-run
+            } else {
+                again = true; // it never started: not waited for for ever
+            }
+        } else if (c.state == CheckState::success && rerun) {
+            flaky.insert(rerun->jobs);
         }
     }
-    if (!any) {
-        co_return "infra: no workflow run to re-run (failed checks are external statuses)";
+    const auto verdict = s.decision.verdict;
+    if (verdict == Verdict::green) {
+        for (const auto& jobs : flaky) {
+            out.text += std::format("\nred first, then green on the same commit: {}. Say so in the "
+                                    "report (flaky, or an outage)",
+                                    jobs);
+        }
+        co_return out;
     }
-    // Claimed before any request, so a pr_wait and a pr_status that both see the failure never
-    // both restart it.
-    std::erase_if(runs, [&gh](std::int64_t run) { return !gh.state().claim_rerun(run); });
-    if (runs.empty()) {
-        co_return "infra: failed jobs were already re-run once; not a code problem — report it "
-                  "(runner, quota or outage)";
+    if (verdict != Verdict::infra && verdict != Verdict::failing) {
+        co_return out;
     }
-    std::string note = "infra: re-ran the failed jobs once (no fix attempted):";
+    if (again || external || fresh.empty()) {
+        out.rerunning = waiting && !again && !external;
+        out.text += out.rerunning ? "\nthe failed jobs were already re-run once; their result is "
+                                    "still to come: pr {action: \"wait\"}"
+                    : again       ? "\nthe failed jobs were already re-run once and are red again: "
+                                    "real, or the outage lasts. pr {action: \"logs\"}"
+                    : verdict == Verdict::infra
+                        ? "\nno workflow run to re-run (failed checks are external statuses)"
+                        : "";
+        co_return out;
+    }
+    const auto why = co_await excuse(gh, s, fresh, cwd);
+    if (why.empty()) {
+        co_return out;
+    }
+    std::string note;
     for (const auto run : runs) {
+        std::string jobs;
+        for (const auto* c : fresh) {
+            if (c->run_id == run) {
+                jobs += (jobs.empty() ? "" : ", ") + c->name;
+            }
+        }
+        // Claimed before the request, so a wait and a status that both see the failure never both
+        // restart it.
+        if (!gh.state().claim_rerun(run, std::move(jobs))) {
+            note += std::format(" run {} was already re-run once;", run);
+            out.rerunning = true;
+            continue;
+        }
         // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
         std::vector<std::string> argv{"run", "rerun", std::to_string(run), "--failed"};
-        auto r = co_await run_text(gh, std::move(argv), cwd);
-        if (r) {
+        if (auto r = co_await run_text(gh, std::move(argv), cwd)) {
             note += std::format(" run {} restarted;", run);
+            out.rerunning = true;
         } else {
             gh.state().release_rerun(run); // only an accepted restart uses up the one re-run
             note += std::format(
                 " run {}: {} (not counted; the next status check retries);", run, r.error());
         }
     }
-    note += " wait with pr {action: \"wait\"}";
-    co_return note;
-}
-
-asio::awaitable<std::string>
-settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
-    auto text = render_status(s.facts, s.decision);
-    if (s.decision.verdict == Verdict::infra) {
-        text += "\n" + co_await rerun_infra_once(gh, s, cwd);
-    }
-    co_return text;
+    out.text += std::format("\nre-ran the failed jobs once ({}):{} wait with pr {{action: "
+                            "\"wait\"}}",
+                            why,
+                            note);
+    co_return out;
 }
 
 std::optional<std::int64_t> opt_int(const Args& args, std::string_view key) {
@@ -431,7 +515,7 @@ asio::awaitable<ToolResult> pr_status_action(const Args& args, Ctx& ctx) {
     if (!s) {
         co_return fail(s.error());
     }
-    co_return ok(co_await settle_status(*gh, *s, ctx.cwd));
+    co_return ok((co_await settle_status(*gh, *s, ctx.cwd)).text);
 }
 
 } // namespace lol::tools::forge

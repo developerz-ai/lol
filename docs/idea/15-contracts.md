@@ -84,7 +84,7 @@ The PR loop is where agents waste the most turns, polling and guessing. Two tool
 
 | Action | Uses | Result |
 |---|---|---|
-| `status` | `pr?` | one block: `verdict` (green · pending · failing · **infra** · threads · unmergeable · unreviewed · stalled; `infra` = every failed job recorded zero steps, i.e. never ran: lol re-runs only the failed jobs itself, once per head, no fix attempt (the one thing a `pr` read ever starts: it repeats work GitHub dropped and changes neither the PR nor the repo); a GitHub annotation naming a billing/account lock → `blocked: billing` = a money stop) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count (every thread, paged past 100) · PR url |
+| `status` | `pr?` | one block: `verdict` (green · pending · failing · **infra** · threads · unmergeable · unreviewed · stalled; `infra` = every failed job recorded zero steps, i.e. never ran, and is re-run (below); a GitHub annotation naming a billing/account lock → `blocked: billing` = a money stop) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count (every thread, paged past 100) · PR url |
 | `threads` | `pr?`, `all?` | unresolved review threads (all with `all`): `thread_id`, `path:line`, the diff hunk (≤ 15 lines), every comment (author, body), outdated flag. GraphQL, 100 per page, cursor-checked, deduped by id. Then what reviewers said outside threads: the body of each reviewer's latest review and the last 20 comments, without HTML, 4,000 characters each at most. Some bots put findings only there. They have nothing to resolve: fix them, or list them in the report |
 | `logs` | `pr?`, `run?`, `job?` | for each failed job: the error lines (lines matching `error|failed|panic|assert|✗` ± 5 lines context, deduped), then the last 100 lines, without colours and other escape sequences; full log saved to `tmp/lol/ci/<run>-<job>.log` + path |
 | `wait` | `pr?` | always background: returns `task_id`; wakes the agent once, with the new status, when the verdict leaves `pending`. Stalled = no checks registered for 15 min, or pending > 2 h. The agent never polls |
@@ -111,6 +111,13 @@ Until then the verdict is `pending`, with the minutes left. With several such bo
 - What GitHub's rules require stays required. A red check, requested changes, an open thread or a missing required review is another verdict, and `reviewed` does not change it.
 - Evidence cut short is never green while a bot may be in it. lol reads 50 reviewers per PR, 100 check suites per commit and the 50 merged PRs updated last (more pages only while a later merge could be missing). When the PRs merged last may not be among those, every review bot seen in them is expected; when this PR has more than 50 reviewers, the rest count as a missing review; a merged PR with more than 50 counts as reviewed by every bot, read or not.
 - A repo without a review bot goes green on its checks, however many PRs it has. `NEUTRAL` from any other app and people are no missing review: GitHub's review decision covers people.
+
+**Red that is not the change's fault.** When checks fail, `status` and `wait` read the logs of up to 5 failed jobs and re-run the failed jobs of those workflow runs once by themselves, when every one of them
+- never ran (zero steps), or
+- ended on an infrastructure error: the last error line names a registry or server that refuses (`toomanyrequests`, 502 to 504), the network, a lost runner or a full disk, or
+- names no file the PR changed, nor its test or source twin (`x_test` for `x`), in any error line. That may be a flaky test.
+
+One job that fails for another reason means no re-run: it is the change's fault until shown otherwise. `wait` goes on waiting during a re-run. Green then: the status names what was red first on the same commit, for the report. Red again: it is real, or the outage lasts; no second re-run. This is the one thing a `pr` read ever starts: it repeats work and changes neither the PR nor the repo.
 
 **Rounds.** A reviewer can find something new every time. The status counts the heads of the PR that bots reviewed. From the third on, `threads` says: fix only what breaks normal use, answer and resolve the rest, and list it in the report.
 

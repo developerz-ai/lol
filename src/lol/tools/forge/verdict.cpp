@@ -550,6 +550,11 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     if (f.number == 0 || f.head_sha.empty()) {
         return std::unexpected(std::string("the response has no PR number or head sha"));
     }
+    if (!cut_short(at_or_null(pr, "files"))) {
+        for (const auto& file : nodes_of(pr, "files")) {
+            f.changed.push_back(str_at(file, {"path"}));
+        }
+    }
     if (cut_short(at_or_null(pr, "latestReviews"))) {
         f.reviewers.push_back(Reviewer{.login = std::string(kUnread),
                                        .evidence = "the list of reviewers was cut there"});

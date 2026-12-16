@@ -210,7 +210,7 @@ TEST_CASE("pr status is one GraphQL call and renders the block", "[tools][forge]
     f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_failing.json"));
     const auto r = f.h.call(forge::pr_tool(), {{"pr", 12}});
     REQUIRE_FALSE(r.is_error);
-    CHECK(f.gh.calls.size() == 1);
+    CHECK(f.gh.count("api graphql") == 1);
     CHECK(has(r.content, "verdict: failing"));
     CHECK(has(r.content, "head: a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"));
     CHECK(has(r.content, "failed jobs: test"));
@@ -263,10 +263,10 @@ TEST_CASE("two concurrent infra checks restart a run once", "[tools][forge][conc
     std::vector<std::string> notes;
     for (int i = 0; i < 2; ++i) {
         boost::asio::co_spawn(f.h.io,
-                              forge::rerun_infra_once(f.gh, *s, cwd),
-                              [&notes](const std::exception_ptr& e, std::string note) {
+                              forge::settle_status(f.gh, *s, cwd),
+                              [&notes](const std::exception_ptr& e, forge::Settled settled) {
                                   REQUIRE_FALSE(e);
-                                  notes.push_back(std::move(note));
+                                  notes.push_back(std::move(settled.text));
                               });
     }
     f.h.io.restart();
@@ -1536,4 +1536,87 @@ TEST_CASE("pr threads also shows what was said outside threads", "[tools][forge]
     CHECK(has(s, "greta (comment): yyy"));
     CHECK(has(s, "[… 1000 more bytes]"));
     CHECK_FALSE(has(s, "mine"));
+}
+
+// ---- red that is not the change's fault ----------------------------------------------------
+
+TEST_CASE("blame: what a failed job's log says about whose fault it is", "[tools][forge]") {
+    using enum forge::Blame;
+    const auto of = [&](std::string_view log) { return forge::blame(log, {"src/net/parser.cpp"}); };
+    CHECK(of("src/net/parser.cpp:3: error: no member\n") == change);
+    CHECK(of("FAILED: parser_test: wrong token\n") == change); // its test
+    CHECK(of("all good\n") == change);                         // nothing to go by
+    CHECK(of("tests/clock_test.cpp:9: FAILED: too slow\n") == unrelated);
+    CHECK(of("FAILED: parsers of another kind\n") == unrelated);
+    CHECK(forge::blame("FAILED: clock\n", {}) == change);         // the files are not known
+    CHECK(forge::blame("FAILED: clock\n", {"a/ab.c"}) == change); // a name too short to look for
+    // As Docker Hub refuses a pull, with the runner's own last word under it.
+    CHECK(of("2026-12-16T10:00:00.1234567Z Error response from daemon: toomanyrequests: You have "
+             "reached your unauthenticated pull rate limit.\n"
+             "2026-12-16T10:00:01.1234567Z ##[error]Docker pull failed with exit code 1\n"
+             "2026-12-16T10:00:01.1234567Z ##[error]Process completed with exit code 1.\n") ==
+          infrastructure);
+    CHECK(of("parser.cpp: warning\nfatal: unable to access: Could not resolve host: x\n") ==
+          infrastructure);
+    // A retry that worked is not what it died of.
+    CHECK(of("curl: connection reset by peer, retrying\nparser.cpp:3: error: no member\n") ==
+          change);
+}
+
+namespace {
+
+// status_failing.json whose PR changes `path`, with the failed job finished at `done`.
+std::string red(std::string_view path, std::string_view done = "2026-12-14T10:03:12Z") {
+    auto v = boost::json::parse(gh_fixture("status_failing.json"));
+    auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+    pr["files"] =
+        boost::json::object{{"nodes", boost::json::array{boost::json::object{{"path", path}}}}};
+    for (auto& c : pr.at("commits")
+                       .at("nodes")
+                       .as_array()
+                       .back()
+                       .at("commit")
+                       .at("statusCheckRollup")
+                       .at("contexts")
+                       .at("nodes")
+                       .as_array()) {
+        c.as_object()["completedAt"] = done;
+    }
+    return boost::json::serialize(v);
+}
+
+} // namespace
+
+TEST_CASE("a failure that names the change is never re-run", "[tools][forge]") {
+    Seen s(red("tests/x_test.cpp")); // job_log.txt: tests/x_test.cpp:12: FAILED
+    s.f.gh.on({"actions/jobs/102/logs"},
+              {.exit_code = 0, .out = gh_fixture("job_log.txt"), .err = {}});
+    CHECK(has(s.status(), "verdict: failing"));
+    CHECK(s.f.gh.count("run rerun") == 0);
+    Seen unread(red("src/other.cpp")); // nor one whose log cannot be read
+    unread.f.gh.on({"actions/jobs/102/logs"}, {.exit_code = 1, .out = "", .err = "HTTP 410"});
+    CHECK(has(unread.status(), "verdict: failing"));
+    CHECK(unread.f.gh.count("run rerun") == 0);
+}
+
+TEST_CASE("a failure elsewhere is re-run once, and red again it is real", "[tools][forge]") {
+    Seen s(red("src/other.cpp"));
+    s.f.gh.on_json({"api", "graphql", "number=12"}, red("src/other.cpp"));
+    s.f.gh.on_json({"api", "graphql", "number=12"}, red("src/other.cpp", "2026-12-14T10:20:00Z"));
+    s.f.gh.on({"actions/jobs/102/logs"},
+              {.exit_code = 0, .out = gh_fixture("job_log.txt"), .err = {}});
+    s.f.gh.on({"run", "rerun", "9001", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
+    CHECK(has(s.status(), "may be a flaky test"));
+    CHECK(has(s.status(), "still to come"));
+    CHECK(has(s.status(), "red again"));
+    CHECK(s.f.gh.count("run rerun 9001 --failed") == 1);
+}
+
+TEST_CASE("what was red first is named once it is green on the same commit", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    REQUIRE(f.gh.state().claim_rerun(9001, "test"));
+    const auto s = f.h.call(forge::pr_tool(), {{"pr", 12}}).content;
+    CHECK(has(s, "verdict: green"));
+    CHECK(has(s, "red first, then green on the same commit: test"));
 }

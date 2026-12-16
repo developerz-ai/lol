@@ -188,6 +188,108 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
     return out;
 }
 
+namespace {
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+bool word_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+// `name` in `line` as a whole word: `parse` is not in `parser`, and is in `parse_test`.
+bool names(std::string_view line, std::string_view name) {
+    for (auto at = line.find(name); at != std::string_view::npos; at = line.find(name, at + 1)) {
+        const auto after = at + name.size();
+        const bool starts = at == 0 || !word_char(line[at - 1]) || line[at - 1] == '_';
+        const bool ends = after == line.size() || !word_char(line[after]) || line[after] == '_';
+        if (starts && ends) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// What a file and its test share: `foo` of `src/foo.cpp`, `tests/foo_test.cpp`, `test_foo.py`,
+// `foo.spec.ts`. Empty when too short to tell anything.
+std::string stem(std::string_view path) {
+    auto name = lower(path.substr(path.rfind('/') + 1));
+    name.resize(std::min(name.find('.', 1), name.size()));
+    for (const std::string_view mark : {"_test", "_spec", "-test", "-spec"}) {
+        if (name.ends_with(mark)) {
+            name.resize(name.size() - mark.size());
+        }
+    }
+    if (name.starts_with("test_")) {
+        name.erase(0, 5);
+    }
+    return name.size() >= 3 ? name : std::string{};
+}
+
+bool names_outage(std::string_view line) {
+    static constexpr std::array<std::string_view, 22> kMarks{"toomanyrequests",
+                                                             "pull rate limit",
+                                                             "rate limit exceeded",
+                                                             "error response from daemon",
+                                                             "tls handshake timeout",
+                                                             "connection reset by peer",
+                                                             "connection timed out",
+                                                             "connection refused",
+                                                             "network is unreachable",
+                                                             "temporary failure in name resolution",
+                                                             "could not resolve host",
+                                                             "econnreset",
+                                                             "etimedout",
+                                                             "502 bad gateway",
+                                                             "503 service unavailable",
+                                                             "504 gateway",
+                                                             "error: 502",
+                                                             "error: 503",
+                                                             "error: 504",
+                                                             "received a shutdown signal",
+                                                             "lost communication with the server",
+                                                             "no space left on device"};
+    return std::ranges::any_of(kMarks, [&line](auto mark) { return line.contains(mark); });
+}
+
+} // namespace
+
+Blame blame(std::string_view log, const std::vector<std::string>& changed) {
+    std::vector<std::string> errors;
+    while (!log.empty()) {
+        const auto nl = log.find('\n');
+        const auto line = strip_stamp(log.substr(0, nl));
+        log = nl == std::string_view::npos ? std::string_view{} : log.substr(nl + 1);
+        // "##[error]Process completed with exit code 1." ends every failed step: it says nothing
+        // about why.
+        if (interesting(line) || names_outage(lower(line))) {
+            if (auto l = lower(line); !(l.contains("##[error]") && l.contains("exit code"))) {
+                errors.push_back(std::move(l));
+            }
+        }
+    }
+    if (errors.empty()) {
+        return Blame::change;
+    }
+    if (names_outage(errors.back())) {
+        return Blame::infrastructure;
+    }
+    if (changed.empty()) {
+        return Blame::change;
+    }
+    const bool named = std::ranges::any_of(changed, [&errors](const std::string& path) {
+        const auto name = stem(path);
+        return name.empty() || std::ranges::any_of(errors, [&name](const std::string& line) {
+                   return names(line, name);
+               });
+    });
+    return named ? Blame::change : Blame::unrelated;
+}
+
 asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
     const auto filter = opt_str(args, "job");

@@ -26,7 +26,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     if (!s) {
         co_return fail(std::format("not merged: {}", s.error()));
     }
-    const auto block = co_await settle_status(*gh, *s, ctx.cwd);
+    const auto block = (co_await settle_status(*gh, *s, ctx.cwd)).text;
     const auto& unreviewed = s->decision.missing_reviews;
     const auto sha = s->facts.head_sha;
     const bool by_lol = s->decision.verdict == Verdict::unreviewed;
@@ -58,7 +58,7 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         auto now_status = co_await fetch_status(*gh, *pr, ctx.cwd);
         std::string now = "status unavailable: ";
         if (now_status) {
-            now = co_await settle_status(*gh, *now_status, ctx.cwd);
+            now = (co_await settle_status(*gh, *now_status, ctx.cwd)).text;
         } else {
             now += now_status.error();
         }
