@@ -123,6 +123,11 @@ describe("build", () => {
     expect(existsSync(join(out, "stale.html"))).toBe(false);
     for (const p of [...pages, "docs/index.html", "favicon.svg", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
     expect(existsSync(join(out, "install.sh"))).toBe(existsSync(join(import.meta.dir, "..", "install.sh")));
+    // The README's status links, as the site build renders them: docs pages that exist.
+    const status = readFileSync(join(out, "index.html"), "utf8").match(/<p class="status">.*/)?.[0] ?? "";
+    const links = [...status.matchAll(/href="([^"#]*)/g)].map((m) => m[1]);
+    expect(links).toEqual(["docs/00-thesis.html", "docs/13-roadmap.html"]);
+    for (const l of links) expect(existsSync(join(out, l))).toBe(true);
     const sitemap = readFileSync(join(out, "sitemap.xml"), "utf8");
     expect(sitemap).toContain(`<loc>${SITE}</loc>`);
     expect(sitemap).not.toContain("404");
