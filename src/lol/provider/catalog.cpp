@@ -662,8 +662,22 @@ Catalog::models(const Endpoint& endpoint) {
         }
         return {};
     };
-    if (auto enriched = cached_list(enriched_key(endpoint), endpoint, missed.unlisted);
-        enriched && to_price(enriched->value).empty()) {
+    auto listed = cached_list(list_key(endpoint), endpoint, missed.unlisted);
+    auto enriched = cached_list(enriched_key(endpoint), endpoint, missed.unlisted);
+    // Listed without a price, by a provider that prices its own models or that models.dev does not
+    // know: its list may have the price by now.
+    const auto unpriced = [&](std::string_view model) {
+        const auto& models = enriched ? enriched->value : listed->value;
+        const auto* match = model.empty() ? nullptr : lookup(models, model).match;
+        return match != nullptr && !match->pricing;
+    };
+    const bool relist =
+        listed && clock_.now() - listed->fetched >= kRetry &&
+        (unpriced(missed.unlisted) || unpriced(missed.unpriced)) &&
+        (seller.empty() || std::ranges::any_of(listed->value, [](const ModelInfo& m) {
+             return m.pricing.has_value();
+         }));
+    if (enriched && !relist && to_price(enriched->value).empty()) {
         apply_learned(endpoint, enriched->value);
         remember(endpoint.name, enriched->value);
         co_return CatalogResult{.models = std::move(enriched->value)};
@@ -671,15 +685,20 @@ Catalog::models(const Endpoint& endpoint) {
     // The raw list is cached apart from the enriched one, which is stored only when models.dev
     // answered: an outage during one refetch does not leave the list unenriched for a day.
     Stamped<std::vector<ModelInfo>> list{};
-    if (auto cached = cached_list(list_key(endpoint), endpoint, missed.unlisted)) {
-        list = std::move(*cached);
-    } else {
-        auto fetched = co_await fetch_list(endpoint);
-        if (!fetched) {
-            co_return std::unexpected(std::move(fetched.error()));
-        }
+    if (listed && !relist) {
+        list = std::move(*listed);
+    } else if (auto fetched = co_await fetch_list(endpoint); fetched) {
         list = {.value = std::move(*fetched), .fetched = clock_.now()};
         cache_list(list_key(endpoint), endpoint, list);
+        if (!missed.unlisted.empty() && !lookup(list.value, missed.unlisted).listed) {
+            const std::scoped_lock lock(mutex_);
+            absent_[endpoint.name] = {.model = missed.unlisted, .since = list.fetched};
+        }
+    } else if (listed && fetched.error().kind != ErrorKind::cancelled) {
+        list = std::move(*listed);       // asked only for a price: the list still answers
+        put_back(endpoint.name, missed); // and the next models() asks again
+    } else {
+        co_return std::unexpected(std::move(fetched.error()));
     }
 
     CatalogResult result{};
@@ -774,6 +793,11 @@ Catalog::Missed Catalog::take_missed(std::string_view provider) {
     }
     auto missed = std::move(it->second);
     missed_.erase(it);
+    if (const auto absent = absent_.find(provider); absent != absent_.end() &&
+                                                    absent->second.model == missed.unlisted &&
+                                                    clock_.now() - absent->second.since < kAbsent) {
+        missed.unlisted.clear();
+    }
     return missed;
 }
 
