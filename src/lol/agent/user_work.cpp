@@ -2,6 +2,8 @@
 
 #include "lol/agent/files.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <format>
 #include <string>
@@ -87,7 +89,42 @@ void hash_files(guards::UserWork& work, const UserWorkLimits& limits) {
     }
 }
 
+// When the entry last changed, its name and place included: an edit, but also a move into place.
+std::int64_t changed_ns(const fs::path& path) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1'000'000'000 + st.st_ctim.tv_nsec;
+}
+
 } // namespace
+
+std::int64_t wall_clock_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+void add_later(guards::UserWork& record, const guards::UserWork& now) {
+    if (record.incomplete.empty()) {
+        record.incomplete = now.incomplete;
+    }
+    if (record.as_of == 0 || !record.incomplete.empty() || record.root != now.root) {
+        return;
+    }
+    for (const auto& file : now.files) {
+        if (changed_ns(now.root / file.path) <= record.as_of) {
+            continue;
+        }
+        const auto at = std::ranges::lower_bound(record.files, file.path, {}, &guards::UserFile::path);
+        if (at != record.files.end() && at->path == file.path) {
+            *at = file;
+        } else {
+            record.files.insert(at, file);
+        }
+    }
+}
 
 boost::asio::awaitable<guards::UserWork>
 record_user_work(Shell& shell, fs::path cwd, UserWorkLimits limits) {

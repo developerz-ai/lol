@@ -130,8 +130,8 @@ Tool-call repair before validation: names matched by alias, then case-, then sep
   - Limits: 2,000 paths (past that, an untracked directory counts as one path), 64 MiB and 2 s of hashing, 10 to 120 s for git. A path past the hashing limit keeps its place without a hash. Outside git the record is every file there.
   - A recorded path the run left alone is no change of the run. One that changed further is named in both lists. One without a hash is only listed as the user's, with a note that nobody knows whether it changed.
   - Still more paths, or git does not answer → no record: the evidence says why, and that who made which change is not known.
-  - The record belongs to the request. It is stored with the unfinished run (`sessions.run_json`), so a run that is continued or resumed, and a run started by background news, keep the one they go on with. What an earlier request of the session left uncommitted is the user's by the next.
-  - `bash` refuses what would lose a recorded file ([09](09-hygiene.md) § Guards).
+  - The record belongs to the request. It is stored with the unfinished run (`sessions.run_json`), so a run that is continued or resumed, and a run started by background news, keep the one they go on with. What changed while that run stood still (by the file's change time) is added to it as the user's: they, not the run, were at the keyboard. What an earlier request of the session left uncommitted is the user's by the next.
+  - `bash` refuses what would lose a recorded file, unless the user's words ask for it ([09](09-hygiene.md) § Guards).
 - Verdict JSON per [`prompts/judge.md`](../../prompts/judge.md). `not_met` → a user turn: `Not done yet. Gaps:\n- …\nContinue.` `progress=false` → climb one rung of the escalation ladder ([03](03-agent-loop.md)); progress resets it; stop a thread only after rung 4 also makes no progress, with what was tried in Deferred.
 
 ## 5. Plain-language model selection

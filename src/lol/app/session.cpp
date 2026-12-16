@@ -1537,6 +1537,10 @@ void Session::news() {
 }
 
 void Session::queue(std::string text) {
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        asked_to_remove_ = asked_to_remove_ || guards::asks_to_remove(text);
+    }
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
 }
 
@@ -1662,9 +1666,17 @@ std::expected<void, std::string> Session::compact_now() {
     return done;
 }
 
+void Session::share_user_work(guards::UserWork work, std::string_view goal) {
+    work.as_of = agent::wall_clock_ns();
+    auto shared = std::make_shared<const guards::UserWork>(std::move(work));
+    const std::scoped_lock lock(agent_mutex_);
+    user_work_ = std::move(shared);
+    asked_to_remove_ = guards::asks_to_remove(goal);
+}
+
 std::shared_ptr<const guards::UserWork> Session::user_work() const {
     const std::scoped_lock lock(agent_mutex_);
-    return user_work_;
+    return asked_to_remove_ ? nullptr : user_work_;
 }
 
 asio::awaitable<Session::Baseline> Session::baseline(agent::Shell& shell, fs::path cwd) {
@@ -1803,11 +1815,15 @@ Outcome Session::run(Work work) {
     // Its own model goes with the run until it is done, however often it stops.
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
+    bool at_work = false; // its record is complete, so what changes from here on is the run's
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
         }
         auto pins = goal.pins();
+        if (at_work) {
+            work.run.user_work->as_of = agent::wall_clock_ns();
+        }
         set_unfinished(Unfinished{.goal = std::move(pins.goal),
                                   .done_when = std::move(pins.done_when),
                                   .gaps = gaps,
@@ -1899,24 +1915,25 @@ Outcome Session::run(Work work) {
     // A headless run asked while lol opened. Complete before the model can edit anything.
     auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
                                                : block_on(baseline(*shell_, cwd_));
-    // A run that goes on keeps its own record, or its changes so far would pass for the user's;
-    // so does news about one.
-    if (work.wake && before_run) {
-        work.run.user_work = before_run->user_work;
-    }
-    if (const auto last = user_work(); work.wake && !work.run.user_work && last) {
-        work.run.user_work = *last;
-    }
-    if (!work.run.user_work) {
-        work.run.user_work = std::move(before.user_work);
-        mark(work.run.gaps);
-        save_work();
-    }
-    {
-        auto shared = std::make_shared<const guards::UserWork>(*work.run.user_work);
+    // A run that goes on keeps its own record, or its changes so far would pass for the user's; so
+    // does news about one. What the user changed while it stood still is added.
+    if (work.wake) {
         const std::scoped_lock lock(agent_mutex_);
-        user_work_ = std::move(shared);
+        work.run.user_work = before_run && before_run->user_work ? before_run->user_work
+                             : user_work_                        ? std::optional(*user_work_)
+                                                                 : std::nullopt;
     }
+    if (work.run.user_work) {
+        agent::add_later(*work.run.user_work, before.user_work);
+    } else {
+        work.run.user_work = std::move(before.user_work);
+    }
+    share_user_work(*work.run.user_work,
+                    work.wake && before_run ? before_run->goal : work.run.goal);
+    at_work = true;
+    mark(work.run.gaps);
+    save_work();
+
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
                               agent::Agent& a,
@@ -1947,8 +1964,13 @@ Outcome Session::run(Work work) {
         agent_ = nullptr;
         closing = closing_;
     }
+    work.run.user_work->as_of = agent::wall_clock_ns();
     fanout_.finish_text("main");
     history_ = agent.history();
+    if (auto kept = std::make_shared<const guards::UserWork>(*work.run.user_work); kept) {
+        const std::scoped_lock lock(agent_mutex_);
+        user_work_ = std::move(kept); // as of now: the run stands still
+    }
     if (!agent.heard() && !asked.empty()) {
         // An Esc before the first request. What goes on from here speaks of "the goal", so it has
         // to be in the conversation, as it is when the Esc comes a moment later.
