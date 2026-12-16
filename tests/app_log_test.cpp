@@ -2,6 +2,8 @@
 #include "lol/config/scrub.hpp"
 
 #include "support/temp_dir.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -10,6 +12,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
@@ -17,11 +21,12 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace log = lol::app::log;
+namespace applog = lol::app::log; // not `log`: GCC 16 takes that for the C function
 using lol::config::Scrubber;
 
 namespace {
@@ -59,7 +64,7 @@ struct Closer {
     Closer(Closer&&) = delete;
     Closer& operator=(Closer&&) = delete;
 
-    ~Closer() { log::close(); }
+    ~Closer() { applog::close(); }
 };
 
 } // namespace
@@ -68,22 +73,22 @@ TEST_CASE("log: a directory that cannot be created is an error; lines are droppe
     const lol::test::TempDir dir;
     const Closer closer;
     std::ofstream(dir / "file") << "x";
-    const auto opened = log::open(dir / "file" / "logs", no_secrets());
+    const auto opened = applog::open(dir / "file" / "logs", no_secrets());
     REQUIRE_FALSE(opened.has_value());
     CHECK(opened.error().contains("cannot create"));
-    log::info("nowhere to go");
+    applog::info("nowhere to go");
 }
 
 TEST_CASE("log: one line per call, stamped, scrubbed, readable before close()", "[app]") {
     const lol::test::TempDir dir;
     const Closer closer;
     const auto file = dir / "logs" / "lol.log";
-    REQUIRE(log::open(dir / "logs", Scrubber{std::vector<std::string>{"first-secret"}}));
-    log::info("key {}", "first-secret");
+    REQUIRE(applog::open(dir / "logs", Scrubber{std::vector<std::string>{"first-secret"}}));
+    applog::info("key {}", "first-secret");
     // A second session in the same process: same file, its own keys, and the first one's too.
-    REQUIRE(log::open(dir / "elsewhere", Scrubber{std::vector<std::string>{"second-secret"}}));
-    log::warn("key {}", "second-secret");
-    log::info("key {}", "first-secret");
+    REQUIRE(applog::open(dir / "elsewhere", Scrubber{std::vector<std::string>{"second-secret"}}));
+    applog::warn("key {}", "second-secret");
+    applog::info("key {}", "first-secret");
     CHECK_FALSE(fs::exists(dir / "elsewhere"));
 
     const auto lines = lines_of(file);
@@ -96,17 +101,18 @@ TEST_CASE("log: one line per call, stamped, scrubbed, readable before close()", 
         REQUIRE(boost::regex_match(line, m, shape));
         CHECK(m[1] == std::to_string(::getpid()));
     }
-    log::close();
-    log::info("after close");
+    applog::close();
+    applog::info("after close");
     CHECK(lines_of(file).size() == 3);
 }
 
 TEST_CASE("log: keys of two sessions that overlap are redacted whole", "[app]") {
     const lol::test::TempDir dir;
     const Closer closer;
-    REQUIRE(log::open(dir.path(), Scrubber{std::vector<std::string>{"abcdefgh"}}));
-    REQUIRE(log::open(dir.path(), Scrubber{std::vector<std::string>{"abcdefgh-the-longer-key"}}));
-    log::info("[abcdefgh-the-longer-key] [abcdefgh] [plain]");
+    REQUIRE(applog::open(dir.path(), Scrubber{std::vector<std::string>{"abcdefgh"}}));
+    REQUIRE(
+        applog::open(dir.path(), Scrubber{std::vector<std::string>{"abcdefgh-the-longer-key"}}));
+    applog::info("[abcdefgh-the-longer-key] [abcdefgh] [plain]");
     CHECK(slurp(dir / "lol.log").ends_with(" info [«redacted»] [«redacted»] [plain]\n"));
 }
 
@@ -116,8 +122,8 @@ TEST_CASE("log: a process killed right after a line keeps it", "[app]") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        if (log::open(logs, no_secrets())) {
-            log::info("last words");
+        if (applog::open(logs, no_secrets())) {
+            applog::info("last words");
         }
         (void)::kill(::getpid(), SIGKILL);
     }
@@ -133,12 +139,12 @@ TEST_CASE("log: rotates at 5 MB and keeps five files", "[app]") {
     const auto name = [&](int i) {
         return dir / (i == 0 ? std::string{"lol.log"} : std::format("lol.{}.log", i));
     };
-    REQUIRE(log::open(dir.path(), no_secrets()));
+    REQUIRE(applog::open(dir.path(), no_secrets()));
     for (int i = 0; i < 6; ++i) {
-        log::info("generation {}", i);
+        applog::info("generation {}", i);
         std::ofstream(name(0), std::ios::app) << std::string(kFileBytes, 'x') << '\n';
     }
-    log::info("generation 6");
+    applog::info("generation 6");
     for (int i = 0; i < 5; ++i) {
         INFO(i);
         REQUIRE(fs::exists(name(i)));
@@ -150,11 +156,11 @@ TEST_CASE("log: rotates at 5 MB and keeps five files", "[app]") {
 TEST_CASE("log: follows a rotation another lol made, without a second one", "[app]") {
     const lol::test::TempDir dir;
     const Closer closer;
-    REQUIRE(log::open(dir.path(), no_secrets()));
+    REQUIRE(applog::open(dir.path(), no_secrets()));
     fill(dir / "lol.log", kFileBytes);
     fs::rename(dir / "lol.log", dir / "lol.1.log");
     std::ofstream(dir / "lol.log") << "from the other lol\n";
-    log::info("from this one");
+    applog::info("from this one");
     const auto lines = lines_of(dir / "lol.log");
     REQUIRE(lines.size() == 2);
     CHECK(lines[0] == "from the other lol");
@@ -165,13 +171,63 @@ TEST_CASE("log: follows a rotation another lol made, without a second one", "[ap
 TEST_CASE("log: a short line follows a rotation too, though the old file had room", "[app]") {
     const lol::test::TempDir dir;
     const Closer closer;
-    REQUIRE(log::open(dir.path(), no_secrets()));
-    log::info("old");
+    REQUIRE(applog::open(dir.path(), no_secrets()));
+    applog::info("old");
     fs::rename(dir / "lol.log", dir / "lol.1.log");
-    log::info("new");
+    applog::info("new");
     CHECK(lines_of(dir / "lol.1.log").size() == 1);
     REQUIRE(fs::exists(dir / "lol.log"));
     CHECK(lines_of(dir / "lol.log").back().ends_with("info new"));
+}
+
+TEST_CASE("log: a stopped lol that holds the lock stops nobody", "[app]") {
+    const lol::test::TempDir dir;
+    const Closer closer;
+    fill(dir / "lol.log", kFileBytes - 16);
+    REQUIRE(applog::open(dir.path(), no_secrets()));
+    const int held = ::open(dir.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(held >= 0);
+    SECTION("while it was writing: the log grows until it goes on") {
+        REQUIRE(::flock(held, LOCK_SH) == 0);
+    }
+    SECTION("while it was rotating: lines are still written") {
+        REQUIRE(::flock(held, LOCK_EX) == 0);
+    }
+    applog::info("meanwhile");
+    CHECK(lines_of(dir / "lol.log").back().ends_with("info meanwhile"));
+    CHECK_FALSE(fs::exists(dir / "lol.1.log"));
+    REQUIRE(::close(held) == 0);
+    applog::info("then");
+    CHECK(lines_of(dir / "lol.1.log").back().ends_with("info meanwhile"));
+    CHECK(lines_of(dir / "lol.log").size() == 1);
+}
+
+TEST_CASE("log: once open() returned, a line already on its way hides the new key too",
+          "[app][concurrency]") {
+    // The line almost matches a key at every byte, so scrubbing it takes a while; the second
+    // open() comes a little later each time, to land in the middle of that.
+    const Scrubber slow{std::vector<std::string>{std::string(64, 'x') + "y"}};
+    const std::string line = std::string(32UZ * 1024, 'x') + " late-secret";
+    for (int delay = 0; delay < 10; ++delay) {
+        const lol::test::TempDir dir;
+        const Closer closer;
+        REQUIRE(applog::open(dir.path(), slow));
+        std::atomic<bool> started{false};
+        std::jthread writer([&] {
+            started = true;
+            applog::info("{}", line);
+        });
+        while (!started) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{delay});
+        REQUIRE(applog::open(dir.path(), Scrubber{std::vector<std::string>{"late-secret"}}));
+        const auto written_before = fs::file_size(dir / "lol.log");
+        writer.join();
+        const auto text = slurp(dir / "lol.log");
+        INFO("delay " << delay << " ms");
+        CHECK_FALSE(std::string_view{text}.substr(written_before).contains("late-secret"));
+    }
 }
 
 TEST_CASE("log: several lols at the limit rotate once and lose nothing", "[app][concurrency]") {
@@ -184,11 +240,11 @@ TEST_CASE("log: several lols at the limit rotate once and lose nothing", "[app][
         const pid_t pid = ::fork();
         REQUIRE(pid >= 0);
         if (pid == 0) {
-            if (!log::open(dir.path(), no_secrets())) {
+            if (!applog::open(dir.path(), no_secrets())) {
                 ::_exit(1);
             }
             for (int i = 0; i < kLines; ++i) {
-                log::info("process {} line {} end", p, i);
+                applog::info("process {} line {} end", p, i);
             }
             ::_exit(0);
         }
@@ -209,8 +265,8 @@ TEST_CASE("log: several lols at the limit rotate once and lose nothing", "[app][
 TEST_CASE("log: a full disk loses lines, never stderr; the next line that fits says so", "[app]") {
     const lol::test::TempDir dir;
     const Closer closer;
-    REQUIRE(log::open(dir.path(), no_secrets()));
-    log::info("before");
+    REQUIRE(applog::open(dir.path(), no_secrets()));
+    applog::info("before");
 
     // Files may not grow past a few bytes into the next line: what a disk filling up looks like.
     (void)::signal(SIGXFSZ, SIG_IGN); // ctest runs each case in its own process
@@ -222,14 +278,14 @@ TEST_CASE("log: a full disk loses lines, never stderr; the next line that fits s
     rlimit full = old;
     full.rlim_cur = fs::file_size(dir / "lol.log") + 10;
     REQUIRE(::setrlimit(RLIMIT_FSIZE, &full) == 0);
-    log::info("lost one");
-    log::info("lost two");
+    applog::info("lost one");
+    applog::info("lost two");
     // Room for one short line, not for the note about the lost ones: the line wins.
     full.rlim_cur = fs::file_size(dir / "lol.log") + 60;
     REQUIRE(::setrlimit(RLIMIT_FSIZE, &full) == 0);
-    log::info("fits");
+    applog::info("fits");
     REQUIRE(::setrlimit(RLIMIT_FSIZE, &old) == 0);
-    log::info("after");
+    applog::info("after");
     (void)std::fflush(stderr);
     (void)::dup2(saved, STDERR_FILENO);
     (void)::close(saved);
@@ -250,7 +306,7 @@ TEST_CASE("log: lines of many threads stay whole across a rotation", "[app][conc
     const lol::test::TempDir dir;
     const Closer closer;
     fill(dir / "lol.log", kFileBytes - 4096);
-    REQUIRE(log::open(dir.path(), no_secrets()));
+    REQUIRE(applog::open(dir.path(), no_secrets()));
     constexpr int kThreads = 8;
     constexpr int kLines = 200;
     {
@@ -258,7 +314,7 @@ TEST_CASE("log: lines of many threads stay whole across a rotation", "[app][conc
         for (int t = 0; t < kThreads; ++t) {
             threads.emplace_back([t] {
                 for (int i = 0; i < kLines; ++i) {
-                    log::info("thread {} line {} end", t, i);
+                    applog::info("thread {} line {} end", t, i);
                 }
             });
         }

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,10 @@ public:
         if (const int err = file.reopen(); err != 0) {
             return std::unexpected(errno_text(err));
         }
+        file.lock_ = config::Fd{::open(file.dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+        if (!file.lock_) {
+            return std::unexpected(errno_text(errno));
+        }
         return file;
     }
 
@@ -70,6 +75,7 @@ public:
     // why; it comes second so it never takes the room the line needed.
     void append(std::string_view line) {
         const auto text = std::format("{}{}\n", prefix(), line);
+        const Shared no_rotation(lock_.get());
         rotate_before(text.size());
         if (const int err = write(text); err != 0) {
             ++lost_;
@@ -85,6 +91,29 @@ public:
     }
 
 private:
+    // The lock on the log directory that all lols share: held shared from checking the file to the
+    // end of the append, exclusively to rotate, so no line goes to a file that is rotated away.
+    // Nobody waits long: a stopped lol may hold it. Past the wait the line is written without it,
+    // which is safe: only the one holder could still rotate, once, and that keeps the line.
+    class Shared {
+    public:
+        explicit Shared(int fd) : fd_(fd) {
+            for (int i = 0; i < 20 && ::flock(fd_, LOCK_SH | LOCK_NB) != 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::microseconds{500});
+            }
+        }
+
+        Shared(const Shared&) = delete;
+        Shared& operator=(const Shared&) = delete;
+        Shared(Shared&&) = delete;
+        Shared& operator=(Shared&&) = delete;
+
+        ~Shared() { ::flock(fd_, LOCK_UN); }
+
+    private:
+        int fd_;
+    };
+
     explicit File(fs::path dir) : dir_(std::move(dir)) {}
 
     [[nodiscard]] fs::path path(int index) const {
@@ -146,16 +175,19 @@ private:
         return size && *size > 0 && *size + bytes > kFileBytes;
     }
 
-    // Keeps kFiles files of kFileBytes. One lol rotates at a time, under a lock on the directory;
-    // nobody waits for it, as a stopped holder would stop every lol. Without the lock, or when a
-    // step fails, the current file just grows: an oversized log is better than none.
+    // Keeps kFiles files of kFileBytes. While another lol is writing or rotating, or when a step
+    // fails, the current file just grows: an oversized log is better than none.
     void rotate_before(std::size_t bytes) {
         if (!full(bytes)) {
             return;
         }
-        const config::Fd lock{::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-        if (!lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0 || !full(bytes)) {
-            return; // the last check: another lol may have rotated before we got the lock
+        if (::flock(lock_.get(), LOCK_EX | LOCK_NB) != 0) {
+            (void)::flock(lock_.get(), LOCK_SH | LOCK_NB); // a failed upgrade drops the shared one
+            (void)full(bytes);                             // so follow a rotation made in between
+            return;
+        }
+        if (!full(bytes)) {
+            return; // another lol rotated before we got the lock
         }
         std::error_code ignored; // a missing older file is the normal case
         for (int i = kFiles - 1; i > 0; --i) {
@@ -166,6 +198,7 @@ private:
 
     fs::path dir_;
     config::Fd fd_;
+    config::Fd lock_; // the directory, for flock
     bool torn_ = false;
     std::size_t lost_ = 0;
     int why_ = 0;
@@ -234,17 +267,22 @@ void close() {
 
 void write(std::string_view level, std::string_view line) {
     std::shared_ptr<const Scrubbers> scrubbers;
-    {
-        const std::scoped_lock lock(g_mutex);
-        scrubbers = g_scrubbers;
-    }
-    if (!scrubbers) {
-        return;
-    }
-    const auto text = std::format("{} {}", level, scrub(*scrubbers, line)); // not under the lock
-    const std::scoped_lock lock(g_mutex);
-    if (g_file) {
-        g_file->append(text);
+    std::string text;
+    // Scrubbed outside the lock, and again when a session added its keys meanwhile: once open()
+    // has returned, none of them is written.
+    for (;;) {
+        {
+            const std::scoped_lock lock(g_mutex);
+            if (!g_file || !g_scrubbers) {
+                return;
+            }
+            if (scrubbers == g_scrubbers) {
+                g_file->append(text);
+                return;
+            }
+            scrubbers = g_scrubbers;
+        }
+        text = std::format("{} {}", level, scrub(*scrubbers, line));
     }
 }
 
