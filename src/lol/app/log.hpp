@@ -16,7 +16,8 @@ class Scrubber;
 // dropped.
 namespace lol::app::log {
 
-// Opens the log under `dir`, with a copy of the scrubber; when it is open, only that changes.
+// Opens the log under `dir`. When it is open already, only the scrubber counts: it is added to the
+// ones before it, so no session's key is logged, whichever session logs it.
 [[nodiscard]] std::expected<void, std::string> open(const std::filesystem::path& dir,
                                                     const config::Scrubber& scrubber);
 // Later lines are dropped. Idempotent.

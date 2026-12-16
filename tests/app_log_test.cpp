@@ -80,13 +80,14 @@ TEST_CASE("log: one line per call, stamped, scrubbed, readable before close()", 
     const auto file = dir / "logs" / "lol.log";
     REQUIRE(log::open(dir / "logs", Scrubber{std::vector<std::string>{"first-secret"}}));
     log::info("key {}", "first-secret");
-    // A second session in the same process: same file, its own keys.
+    // A second session in the same process: same file, its own keys, and the first one's too.
     REQUIRE(log::open(dir / "elsewhere", Scrubber{std::vector<std::string>{"second-secret"}}));
     log::warn("key {}", "second-secret");
+    log::info("key {}", "first-secret");
     CHECK_FALSE(fs::exists(dir / "elsewhere"));
 
     const auto lines = lines_of(file);
-    REQUIRE(lines.size() == 2);
+    REQUIRE(lines.size() == 3);
     const boost::regex shape(
         R"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3} (\d+) (info|warn) key «redacted»)");
     for (const auto& line : lines) {
@@ -97,7 +98,16 @@ TEST_CASE("log: one line per call, stamped, scrubbed, readable before close()", 
     }
     log::close();
     log::info("after close");
-    CHECK(lines_of(file).size() == 2);
+    CHECK(lines_of(file).size() == 3);
+}
+
+TEST_CASE("log: keys of two sessions that overlap are redacted whole", "[app]") {
+    const lol::test::TempDir dir;
+    const Closer closer;
+    REQUIRE(log::open(dir.path(), Scrubber{std::vector<std::string>{"abcdefgh"}}));
+    REQUIRE(log::open(dir.path(), Scrubber{std::vector<std::string>{"abcdefgh-the-longer-key"}}));
+    log::info("[abcdefgh-the-longer-key] [abcdefgh] [plain]");
+    CHECK(slurp(dir / "lol.log").ends_with(" info [«redacted»] [«redacted»] [plain]\n"));
 }
 
 TEST_CASE("log: a process killed right after a line keeps it", "[app]") {
@@ -152,6 +162,50 @@ TEST_CASE("log: follows a rotation another lol made, without a second one", "[ap
     CHECK_FALSE(fs::exists(dir / "lol.2.log"));
 }
 
+TEST_CASE("log: a short line follows a rotation too, though the old file had room", "[app]") {
+    const lol::test::TempDir dir;
+    const Closer closer;
+    REQUIRE(log::open(dir.path(), no_secrets()));
+    log::info("old");
+    fs::rename(dir / "lol.log", dir / "lol.1.log");
+    log::info("new");
+    CHECK(lines_of(dir / "lol.1.log").size() == 1);
+    REQUIRE(fs::exists(dir / "lol.log"));
+    CHECK(lines_of(dir / "lol.log").back().ends_with("info new"));
+}
+
+TEST_CASE("log: several lols at the limit rotate once and lose nothing", "[app][concurrency]") {
+    const lol::test::TempDir dir;
+    fill(dir / "lol.log", kFileBytes - 64);
+    constexpr int kProcesses = 8;
+    constexpr int kLines = 200;
+    std::vector<pid_t> children;
+    for (int p = 0; p < kProcesses; ++p) {
+        const pid_t pid = ::fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            if (!log::open(dir.path(), no_secrets())) {
+                ::_exit(1);
+            }
+            for (int i = 0; i < kLines; ++i) {
+                log::info("process {} line {} end", p, i);
+            }
+            ::_exit(0);
+        }
+        children.push_back(pid);
+    }
+    for (const pid_t pid : children) {
+        int status = 0;
+        REQUIRE(::waitpid(pid, &status, 0) == pid);
+        REQUIRE(WIFEXITED(status));
+        REQUIRE(WEXITSTATUS(status) == 0);
+    }
+    const auto archived = lines_of(dir / "lol.1.log");
+    const auto active = lines_of(dir / "lol.log");
+    CHECK(archived.size() + active.size() == 1 + std::size_t{kProcesses} * kLines);
+    CHECK_FALSE(fs::exists(dir / "lol.2.log"));
+}
+
 TEST_CASE("log: a full disk loses lines, never stderr; the next line that fits says so", "[app]") {
     const lol::test::TempDir dir;
     const Closer closer;
@@ -170,6 +224,10 @@ TEST_CASE("log: a full disk loses lines, never stderr; the next line that fits s
     REQUIRE(::setrlimit(RLIMIT_FSIZE, &full) == 0);
     log::info("lost one");
     log::info("lost two");
+    // Room for one short line, not for the note about the lost ones: the line wins.
+    full.rlim_cur = fs::file_size(dir / "lol.log") + 60;
+    REQUIRE(::setrlimit(RLIMIT_FSIZE, &full) == 0);
+    log::info("fits");
     REQUIRE(::setrlimit(RLIMIT_FSIZE, &old) == 0);
     log::info("after");
     (void)std::fflush(stderr);
@@ -179,11 +237,13 @@ TEST_CASE("log: a full disk loses lines, never stderr; the next line that fits s
     CHECK(slurp(captured).empty());
     const auto lines = lines_of(dir / "lol.log");
     INFO(slurp(dir / "lol.log"));
-    REQUIRE(lines.size() == 4); // before, the torn start of "lost one", the note, after
+    // before, the torn start of "lost one", fits, the torn start of the note, after, the note
+    REQUIRE(lines.size() == 6);
     CHECK(lines[0].ends_with("info before"));
     CHECK(lines[1].size() == 10);
-    CHECK(lines[2].contains("warn 2 log lines lost: "));
-    CHECK(lines[3].ends_with("info after"));
+    CHECK(lines[2].ends_with("info fits"));
+    CHECK(lines[4].ends_with("info after"));
+    CHECK(lines[5].contains("warn 2 log lines lost before the one above: "));
 }
 
 TEST_CASE("log: lines of many threads stay whole across a rotation", "[app][concurrency]") {

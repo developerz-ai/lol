@@ -4,9 +4,11 @@
 #include "lol/config/scrub.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +18,7 @@
 #include <optional>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace lol::app::log {
 
@@ -63,20 +66,22 @@ public:
     }
 
     // A line that cannot be written (a full disk) is dropped: there is nowhere to report it but
-    // the log, so the next line that fits says how many are missing, and why.
+    // the log. Once a line fits again, a note after it says how many are missing before it, and
+    // why; it comes second so it never takes the room the line needed.
     void append(std::string_view line) {
-        std::string text;
-        if (lost_ > 0) {
-            text = std::format("{}warn {} log lines lost: {}\n", prefix(), lost_, errno_text(why_));
-        }
-        text += std::format("{}{}\n", prefix(), line);
+        const auto text = std::format("{}{}\n", prefix(), line);
         rotate_before(text.size());
         if (const int err = write(text); err != 0) {
             ++lost_;
             why_ = err;
             return;
         }
-        lost_ = 0;
+        if (lost_ > 0 && write(std::format("{}warn {} log lines lost before the one above: {}\n",
+                                           prefix(),
+                                           lost_,
+                                           errno_text(why_))) == 0) {
+            lost_ = 0;
+        }
     }
 
 private:
@@ -121,22 +126,40 @@ private:
         return 0;
     }
 
-    // Keeps kFiles files of kFileBytes. When a step fails the current file just grows: an
-    // oversized log is better than none.
-    void rotate_before(std::size_t bytes) {
+    // Bytes in our file; nullopt when it is no longer lol.log, as another lol rotated it.
+    [[nodiscard]] std::optional<std::size_t> active_size() const {
         struct stat mine{};
-        if (::fstat(fd_.get(), &mine) != 0 || mine.st_size == 0 ||
-            static_cast<std::size_t>(mine.st_size) + bytes <= kFileBytes) {
+        struct stat current{};
+        if (::fstat(fd_.get(), &mine) != 0 || ::stat(path(0).c_str(), &current) != 0 ||
+            current.st_ino != mine.st_ino || current.st_dev != mine.st_dev) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(mine.st_size);
+    }
+
+    [[nodiscard]] bool full(std::size_t bytes) {
+        auto size = active_size();
+        if (!size) {
+            (void)reopen(); // when that fails, the line still goes to the file we hold
+            size = active_size();
+        }
+        return size && *size > 0 && *size + bytes > kFileBytes;
+    }
+
+    // Keeps kFiles files of kFileBytes. One lol rotates at a time, under a lock on the directory;
+    // nobody waits for it, as a stopped holder would stop every lol. Without the lock, or when a
+    // step fails, the current file just grows: an oversized log is better than none.
+    void rotate_before(std::size_t bytes) {
+        if (!full(bytes)) {
             return;
         }
-        struct stat current{};
-        const bool still_ours = ::stat(path(0).c_str(), &current) == 0 &&
-                                current.st_ino == mine.st_ino && current.st_dev == mine.st_dev;
-        if (still_ours) {            // else another lol rotated it already: only follow
-            std::error_code ignored; // a missing older file is the normal case
-            for (int i = kFiles - 1; i > 0; --i) {
-                fs::rename(path(i - 1), path(i), ignored);
-            }
+        const config::Fd lock{::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+        if (!lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0 || !full(bytes)) {
+            return; // the last check: another lol may have rotated before we got the lock
+        }
+        std::error_code ignored; // a missing older file is the normal case
+        for (int i = kFiles - 1; i > 0; --i) {
+            fs::rename(path(i - 1), path(i), ignored);
         }
         (void)reopen();
     }
@@ -148,16 +171,38 @@ private:
     int why_ = 0;
 };
 
+using Scrubbers = std::vector<config::Scrubber>;
+
 std::mutex g_mutex;
-std::optional<File> g_file;                         // guarded by g_mutex
-std::shared_ptr<const config::Scrubber> g_scrubber; // guarded by g_mutex
+std::optional<File> g_file;                   // guarded by g_mutex
+std::shared_ptr<const Scrubbers> g_scrubbers; // guarded by g_mutex; replaced, never changed
+
+// Every scrubber sees the original line: after another one's cut, a longer key that holds a
+// shorter one would no longer be recognised.
+std::string scrub(const Scrubbers& scrubbers, std::string_view line) {
+    std::vector<config::Scrubber::Span> spans;
+    for (const auto& scrubber : scrubbers) {
+        const auto found = scrubber.find(line);
+        spans.insert(spans.end(), found.spans.begin(), found.spans.end());
+    }
+    std::ranges::sort(spans, {}, &config::Scrubber::Span::begin);
+    std::string out;
+    std::size_t at = 0; // everything before it is written or redacted
+    for (const auto& span : spans) {
+        if (span.begin >= at) {
+            out.append(line.substr(at, span.begin - at));
+            out.append(config::kRedacted);
+        }
+        at = std::max(at, span.end);
+    }
+    out.append(line.substr(at));
+    return out;
+}
 
 } // namespace
 
 std::expected<void, std::string> open(const fs::path& dir, const config::Scrubber& scrubber) {
-    // A copy: /resume opens a session beside the one that opened the log, and outlives it.
-    auto copy = std::make_shared<const config::Scrubber>(scrubber);
-    const std::lock_guard lock(g_mutex);
+    const std::scoped_lock lock(g_mutex);
     if (!g_file) {
         std::error_code ec;
         fs::create_directories(dir, ec);
@@ -171,27 +216,33 @@ std::expected<void, std::string> open(const fs::path& dir, const config::Scrubbe
         }
         g_file = std::move(*file);
     }
-    g_scrubber = std::move(copy);
+    // Copies, and all of them: /resume opens a session beside the one that opened the log, and
+    // either may outlive the other or still log the other's key.
+    auto all = g_scrubbers ? *g_scrubbers : Scrubbers{};
+    if (!std::ranges::contains(all, scrubber)) {
+        all.push_back(scrubber);
+        g_scrubbers = std::make_shared<const Scrubbers>(std::move(all));
+    }
     return {};
 }
 
 void close() {
-    const std::lock_guard lock(g_mutex);
+    const std::scoped_lock lock(g_mutex);
     g_file.reset();
-    g_scrubber.reset();
+    g_scrubbers.reset();
 }
 
 void write(std::string_view level, std::string_view line) {
-    std::shared_ptr<const config::Scrubber> scrubber;
+    std::shared_ptr<const Scrubbers> scrubbers;
     {
-        const std::lock_guard lock(g_mutex);
-        scrubber = g_scrubber;
+        const std::scoped_lock lock(g_mutex);
+        scrubbers = g_scrubbers;
     }
-    if (!scrubber) {
+    if (!scrubbers) {
         return;
     }
-    const auto text = std::format("{} {}", level, scrubber->scrub(line)); // not under the lock
-    const std::lock_guard lock(g_mutex);
+    const auto text = std::format("{} {}", level, scrub(*scrubbers, line)); // not under the lock
+    const std::scoped_lock lock(g_mutex);
     if (g_file) {
         g_file->append(text);
     }
