@@ -58,7 +58,7 @@ bin/setup                                  # toolchain + bun check, vcpkg bootst
 bin/doctor [--prune]                       # after a reboot or a weird failure: toolchain, caches, stale build dirs and worktrees
 bin/dev -v                                 # debug build + run with args
 bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests; --changed = touched modules only
-bin/test -R <name>                         # one area by ctest label/tag (e.g. -R store): debug build + just that area's tests
+bin/test -L '^store$'                      # select the exact store ctest label: debug build + its tests
 bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
 bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan
 bun test scripts                           # script unit tests (package.json: test); bun install required by setup
