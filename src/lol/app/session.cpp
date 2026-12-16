@@ -1870,7 +1870,7 @@ Outcome Session::run(Work work) {
     // A headless run asked while lol opened. Complete before the model can edit anything.
     const auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
                                                      : block_on(baseline(*shell_, cwd_));
-    const auto prompt = work.prompt;
+    const auto asked = work.prompt;
     auto result = block_on([](Session& s,
                               agent::Agent& a,
                               agent::Goal& g,
@@ -1894,10 +1894,10 @@ Outcome Session::run(Work work) {
     }
     fanout_.finish_text("main");
     history_ = agent.history();
-    if (!agent.heard() && !prompt.empty()) {
+    if (!agent.heard() && !asked.empty()) {
         // An Esc before the first request. What goes on from here speaks of "the goal", so it has
         // to be in the conversation, as it is when the Esc comes a moment later.
-        append_user(history_, prompt);
+        append_user(history_, asked);
     }
     staff_board_->end_command();
 
