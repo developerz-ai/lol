@@ -41,6 +41,31 @@ std::optional<std::string_view> command_args(std::string_view line, std::string_
     return line.substr(at + name.size());
 }
 
+// Whether exit 0 of `line` means that every command in it succeeded: one command, or several
+// joined by `&&`. After `;`, `||`, `|`, `&` or a new line it can be another command's.
+bool exits_as_one(std::string_view line) {
+    while (!line.empty() && std::string_view{" \t\n"}.contains(line.back())) {
+        line.remove_suffix(1);
+    }
+    char quote = 0;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        const char next = i + 1 < line.size() ? line[i + 1] : '\0';
+        if ((c == '\\' && quote != '\'') || (c == '&' && next == '&' && quote == 0)) {
+            ++i; // the next one is escaped, or the rest of `&&`
+        } else if (quote != 0) {
+            quote = c == quote ? '\0' : quote;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '&' && (next == '>' || (i > 0 && line[i - 1] == '>'))) {
+            continue; // `&>file`, `2>&1`
+        } else if (std::string_view{";|&\n"}.contains(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool edits(const provider::ToolCall& call) {
     return call.name == "edit" || call.name == "write";
 }
@@ -81,8 +106,9 @@ std::optional<PrEvent> pr_event(const provider::ToolCall& call,
         const auto n = number_after(said, "/pull/");
         return n > 0 ? std::optional{PrEvent{.number = n, .merged = false}} : std::nullopt;
     }
-    if (const auto rest = command_args(command, "gh pr merge");
-        rest && !rest->contains("--auto") && agent::bash_exit_code(said) == 0) {
+    if (const auto rest = command_args(command, "gh pr merge"); rest && !rest->contains("--auto") &&
+                                                                exits_as_one(command) &&
+                                                                agent::bash_exit_code(said) == 0) {
         return PrEvent{.number = number_after(*rest, " "), .merged = true};
     }
     return std::nullopt;
@@ -110,10 +136,14 @@ std::optional<std::string> check_fact(const provider::ToolCall& call,
     if (call.name != "bash" || !exit) {
         return std::nullopt;
     }
-    auto command = std::string{agent::first_line(arg(call, "command"), 80)};
+    const auto line = arg(call, "command");
+    if (!exits_as_one(line)) {
+        return std::nullopt;
+    }
+    auto command = std::string_view{line};
     if (const auto cd = command.find(" && ");
-        command.starts_with("cd ") && cd != std::string::npos) {
-        command.erase(0, cd + 4);
+        command.starts_with("cd ") && cd != std::string_view::npos) {
+        command.remove_prefix(cd + 4);
     }
     // Reading `test/x.sh` is not running it.
     static constexpr std::array<std::string_view, 14> kReaders{"cat",
@@ -130,11 +160,12 @@ std::optional<std::string> check_fact(const provider::ToolCall& call,
                                                                "cd",
                                                                "wc",
                                                                "touch"};
-    const auto first = std::string_view{command}.substr(0, command.find(' '));
+    const auto first = command.substr(0, command.find(' '));
     if (std::ranges::contains(kReaders, first) || !tools::is_heavy(command, {})) {
         return std::nullopt;
     }
-    return std::format("{} (exit {})", command, *exit);
+    // With its `cd`: the same check in another directory is another check.
+    return std::format("{} (exit {})", agent::first_line(line, 80), *exit);
 }
 
 ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolResult& result) {

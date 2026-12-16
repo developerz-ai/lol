@@ -15,6 +15,7 @@
 #include <csignal>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -25,6 +26,9 @@ extern char** environ;
 namespace lol::app {
 
 namespace {
+
+// What a command wrote just before it exited, through a filter it did not wait for.
+constexpr std::chrono::milliseconds kLastOutput{200};
 
 // When a run has to be over: at its timeout, or once a stop request and the owner's grace passed.
 class Deadline {
@@ -45,8 +49,6 @@ public:
     }
 
     [[nodiscard]] bool stopped() const { return stopped_; }
-
-    [[nodiscard]] bool stop_possible() const { return stop_.stop_possible(); }
 
     [[nodiscard]] std::chrono::milliseconds left() const {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -158,21 +160,45 @@ void keep(CommandResult& result, bool is_out, std::string_view chunk) {
     }
 }
 
-// Reads both pipes to EOF. An error is a deadline or a stop request (""), or a failed poll (its
-// text).
+// Whether `pid` ended. It is not reaped: its pid, and so its group id, stays taken.
+std::expected<bool, std::string> has_exited(pid_t pid) {
+    siginfo_t info{};
+    while (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        if (errno != EINTR) {
+            return std::unexpected(errno_text("waitid", errno));
+        }
+    }
+    return info.si_pid == pid;
+}
+
+// Reads both pipes to EOF, or until kLastOutput after `group`'s leader exited: a helper it left
+// running (`server &`) may hold them for ever. An error is a deadline or a stop request (""), or a
+// failed poll (its text).
 std::expected<void, std::string>
 drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, CommandResult& result) {
     std::array<char, 16384> buf{};
     std::array<pollfd, 2> fds{pollfd{.fd = out_fd, .events = POLLIN, .revents = 0},
                               pollfd{.fd = err_fd, .events = POLLIN, .revents = 0}};
     int open = 2;
+    std::optional<std::chrono::steady_clock::time_point> last;
     while (open > 0) {
         deadline.enforce(group);
+        if (!last) {
+            const auto over = has_exited(group);
+            if (!over) {
+                return std::unexpected(over.error());
+            }
+            if (*over) {
+                last = std::chrono::steady_clock::now() + kLastOutput;
+            }
+        } else if (std::chrono::steady_clock::now() >= *last) {
+            return {};
+        }
         const auto left = deadline.left();
         if (left.count() <= 0) {
             return std::unexpected(std::string{});
         }
-        const auto wait = deadline.stop_possible() ? std::min(left, kStopPoll) : left;
+        const auto wait = std::min(left, kStopPoll);
         if (::poll(fds.data(), fds.size(), static_cast<int>(wait.count())) < 0) {
             if (errno == EINTR) {
                 continue;
@@ -195,21 +221,16 @@ drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, CommandResult& re
     return {};
 }
 
-// Waits for `pid` to exit by `deadline` without reaping it: its pid, and so its group id, stays
-// taken. False when it is still running then, or at a stop request.
+// Waits for `pid` to exit by `deadline`, without reaping it. False when it is still running then,
+// or at a stop request.
 std::expected<bool, std::string> exits_by(pid_t pid, Deadline& deadline) {
     // A child closes its output microseconds before it exits, and the first request waits for
     // several git calls: look again soon, then back off.
     constexpr auto kMaxPause = std::chrono::microseconds{10'000};
     auto pause = std::chrono::microseconds{50};
     for (;;) {
-        siginfo_t info{};
-        if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
-            if (errno != EINTR) {
-                return std::unexpected(errno_text("waitid", errno));
-            }
-        } else if (info.si_pid == pid) {
-            return true;
+        if (auto over = has_exited(pid); !over || *over) {
+            return over;
         }
         deadline.enforce(pid);
         if (deadline.left().count() <= 0) {

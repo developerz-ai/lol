@@ -83,6 +83,7 @@ void RunBoard::stop() {
     const std::scoped_lock lock(mutex_);
     before_pause_ = elapsed_locked();
     since_.reset();
+    forget_calls_locked(kMain);
 }
 
 std::chrono::seconds RunBoard::elapsed_locked() const {
@@ -390,6 +391,11 @@ void RunBoard::note_file_locked(std::string path, int added, int removed) {
     it->second.removed += removed;
 }
 
+// An Esc cuts calls off: their results never come.
+void RunBoard::forget_calls_locked(std::string_view agent) {
+    std::erase_if(calls_, [&](const auto& entry) { return entry.first.first == agent; });
+}
+
 void RunBoard::on_tool(std::string_view agent, const provider::ToolCall& call) {
     const std::scoped_lock lock(mutex_);
     const auto what = call_summary(call);
@@ -460,6 +466,7 @@ void RunBoard::on_agent(std::string_view name,
         a.row.finished_at.reset(); // back for a follow-up
         return;
     }
+    forget_calls_locked(name);
     a.row.state =
         state == agent::AgentPhase::failed ? ui::AgentState::failed : ui::AgentState::done;
     a.row.action = state == agent::AgentPhase::failed ? "stopped before it finished" : "done";

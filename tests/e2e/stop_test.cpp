@@ -3,10 +3,13 @@
 #include "lol/store/db.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/ui/text.hpp"
 
 #include "support/repl.hpp"
+#include <fcntl.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): kill(2)
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -70,7 +73,16 @@ public:
         });
     }
 
-    void release() const { std::ofstream(dir_ / "go") << "go\n"; }
+    // Opens the pipe only once the script reads it: a plain open would wait for ever if it died.
+    void release() const {
+        int fd = -1;
+        REQUIRE(within(20s, [&] {
+            fd = ::open((dir_ / "go").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+            return fd >= 0;
+        }));
+        CHECK(::write(fd, "go\n", 3) == 3);
+        ::close(fd);
+    }
 
 private:
     std::filesystem::path dir_;
@@ -102,6 +114,52 @@ TEST_CASE("e2e: Esc right after Enter keeps the goal and its files for the next 
     repl.type("NEXT-LINE");
     REQUIRE(repl.shows("judge: met"));
     CHECK(repl.asked_with("NOTE-CONTENT") > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: Esc while a command's template is prepared keeps its run for the next line",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("went on")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    const Gate here{repl.root(), "prep"};
+    std::filesystem::create_directories(repl.root() / ".claude" / "commands");
+    std::ofstream(repl.root() / ".claude" / "commands" / "slow.md")
+        << "THE-TASK !`" << here.command() << "`\n";
+    repl.start();
+    repl.type("/slow");
+    REQUIRE(repl.reaches(here));
+    repl.esc();
+    here.open();
+    REQUIRE(repl.shows("⏸ paused"));
+    CHECK(repl.asked().empty());
+    repl.type("NEXT-LINE");
+    REQUIRE(repl.shows("went on"));
+    CHECK(repl.asked_with("THE-TASK") > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a summary that cannot be saved changes nothing", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("first")}}, {Say{report("second")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start({"FIRST-GOAL"});
+    REQUIRE(repl.done());
+    auto db = open_db(repl);
+    REQUIRE(db.exec("CREATE TRIGGER full BEFORE INSERT ON messages "
+                    "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
+    repl.mark();
+    repl.type("/compact");
+    CHECK(repl.shows("/compact: the summary could not be saved"));
+    REQUIRE(db.exec("DROP TRIGGER full"));
+    repl.mark();
+    repl.type("SECOND-GOAL");
+    REQUIRE(repl.shows("judge: met"));
+    CHECK(std::ranges::any_of(repl.asked(), [](const std::string& body) {
+        return body.contains("FIRST-GOAL") && body.contains("SECOND-GOAL");
+    }));
     CHECK(repl.quit());
 }
 
@@ -403,8 +461,8 @@ TEST_CASE("e2e: Esc while lol compacts keeps the line it had just taken", "[e2e]
     model.main(
         {{Call{"t0", "bash", gate.bash()}}, {Say{report("second")}}, {Say{report("third")}}});
     model.judge({ScriptedModel::met()});
-    model.cached(900'000); // past every threshold: main compacts before its second request
-    model.compact_gap(500ms);
+    model.cached(900'000);  // past every threshold: main compacts before its second request
+    model.compact_gap(60s); // only the Esc ends it in time
     Repl repl{model};
     const Gate here{repl.root(), "step"};
     repl.start({"go"});
@@ -454,8 +512,10 @@ TEST_CASE("e2e: what a model, a provider or an argument says never drives the te
 TEST_CASE("e2e: a key split by colour codes is redacted all the same", "[e2e]") {
     const std::string split =
         R"(k=$ANTHROPIC_API_KEY; printf '%s\033[31m%s\n' "${k:0:9}" "${k:9}")";
+    // A model's command has no key in its environment: this one read it in a file.
+    const std::string told = R"(printf '%s\033[31m%s\n' e2e-not-a -real-key; false)";
     ScriptedModel model{kModel};
-    model.main({{Call{"t0", "bash", R"({"command":)" + json_quote(split + "; false") + "}"}},
+    model.main({{Call{"t0", "bash", R"({"command":)" + json_quote(told) + "}"}},
                 {Say{report("ran it")}},
                 {Say{report("saw it")}}});
     model.judge({ScriptedModel::met()});
@@ -464,15 +524,26 @@ TEST_CASE("e2e: a key split by colour codes is redacted all the same", "[e2e]") 
     REQUIRE(repl.shows("judge: met"));
     repl.mark();
     repl.press("\x0f"); // Ctrl-O: the last tool with its output
-    CHECK(repl.shows("bash k="));
+    CHECK(repl.shows("bash printf"));
+    CHECK(repl.shows("«redacted»"));
     repl.mark();
     repl.type("!" + split);
     REQUIRE(repl.shows("(exit 0, "));
+    CHECK(repl.shows("«redacted»"));
     repl.mark();
     repl.type("and?");
     REQUIRE(repl.shows("judge: met"));
-    CHECK_FALSE(repl.out().contains("e2e-not-a-real-key"));
-    CHECK(repl.asked_with("e2e-not-a-real-key") == 0);
+    CHECK_FALSE(lol::ui::text::sanitize(repl.out()).contains("e2e-not-a-real-key"));
+    CHECK(repl.asked_with("«redacted»") > 0);
+    for (auto body : repl.asked()) {
+        for (auto at = body.find("\\u001b"); at != std::string::npos;
+             at = body.find("\\u001b", at)) {
+            body.replace(at, 6, "\x1b");
+        }
+        // What lol adds itself; a model's own command answers that model as it is.
+        const auto note = std::min(body.find("The user ran `"), body.size());
+        CHECK_FALSE(lol::ui::text::sanitize(body.substr(note)).contains("e2e-not-a-real-key"));
+    }
     CHECK(repl.quit());
 }
 

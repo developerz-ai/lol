@@ -192,3 +192,13 @@ TEST_CASE("run_command: a stop with a grace lets the command end, and keeps its 
     CHECK(ran->out == "before\nasked\n");
     CHECK(std::chrono::steady_clock::now() - begun < 15s);
 }
+
+TEST_CASE("run_command: a helper that keeps the output open does not keep the run", "[app]") {
+    const std::vector<std::string> argv{"sh", "-c", "sleep 600 & echo started"};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto ran = run_command(argv, {}, 20s);
+    REQUIRE(ran.has_value());
+    CHECK(ran->exit == 0);
+    CHECK(ran->out == "started\n");
+    CHECK(std::chrono::steady_clock::now() - t0 < 10s);
+}

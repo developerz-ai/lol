@@ -39,6 +39,18 @@ TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[ap
     CHECK_FALSE(check_fact(bash("cat test/x.sh"), result("exit=0 (3 ms)")));
     CHECK_FALSE(check_fact(bash("ls"), result("exit=0 (3 ms)")));
     CHECK_FALSE(check_fact(bash("make test"), result("task t1 started (pgid 9)")));
+    // The exit code is another command's.
+    const auto green = result("exit=0 (3 ms)");
+    for (const auto* const masked : {"make test || true",
+                                     "make test; echo $?",
+                                     "make test | tail -5",
+                                     "make test & echo started",
+                                     "make test\\ntrue"}) {
+        INFO(masked);
+        CHECK_FALSE(check_fact(bash(masked), green));
+    }
+    CHECK_FALSE(pr_event(bash("gh pr merge 7 || gh pr view 7"), green));
+    CHECK_FALSE(pr_event(bash("gh pr merge 7; gh pr view 7"), green));
     CHECK_FALSE(worth_showing(bash("make test"), result("exit=0 (3 ms)")));
     CHECK_FALSE(worth_showing(call("read", R"({"path":"a"})"), result("1 x")));
 }
@@ -77,5 +89,14 @@ TEST_CASE("app facts: tool lines", "[app]") {
     CHECK(merged.name == "PR");
     CHECK(merged.summary == "#7 merged");
     CHECK(check_fact(call("bash", R"({"command":"cd app && make test"})"), red) ==
-          "make test (exit 2)");
+          "cd app && make test (exit 2)"); // which one failed, when two directories have one
+    for (const auto* const own : {"make test 2>&1",
+                                  "make test &> out.log",
+                                  "make test ARGS='a|b;c'",
+                                  "make test ARGS=a\\\\;b",
+                                  "make test\\n"}) {
+        INFO(own);
+        CHECK(check_fact(call("bash", R"({"command":")" + std::string{own} + "\"}"),
+                         result("exit=0 (3 ms)")));
+    }
 }

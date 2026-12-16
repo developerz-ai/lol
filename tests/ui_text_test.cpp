@@ -87,6 +87,9 @@ TEST_CASE("ui text: open_escape finds a sequence that a chunk cuts", "[ui]") {
 
 TEST_CASE("ui text: sanitize keeps untrusted text from driving the terminal", "[ui]") {
     CHECK(text::sanitize("ok\x1b]2;pwned\a then \x1b[2J") == "ok then ");
+    CHECK(text::sanitize("a\x1b(B\x1b[mb") == "ab"); // `tput sgr0`
+    CHECK(text::open_escape("ab\x1b(") == 2);
+    CHECK(text::open_escape("ab\x1b(B") == 5);
     CHECK(text::sanitize("tab\tand\nnewline") == "tab    and\nnewline");
     CHECK(text::sanitize("bell\a") == "bell�");
     CHECK(text::sanitize("c1 \xc2\x9b") == "c1 �"); // U+009B is a one-byte CSI on some terms

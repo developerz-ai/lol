@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <format>
 #include <optional>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -96,27 +97,30 @@ std::string shell_quote(std::string_view arg) {
 std::expected<std::string, std::string> attach_files(std::string_view text, const fs::path& root) {
     const auto typed = text.substr(0, text.find("<stdin>\n"));
     std::string blocks;
-    std::vector<std::string_view> seen;
+    std::set<std::string_view> seen;
     std::size_t budget = kIncludeTotalCap;
+    const auto there = [&root](std::string_view rel) {
+        const auto head = read_head_inside(root, rel, 0);
+        return head || head.error().kind != ContainedError::Kind::missing;
+    };
     for (std::size_t i = 0; i < typed.size(); ++i) {
         const bool word_start = i == 0 || std::string_view{" \t\n"}.contains(typed[i - 1]);
         if (typed[i] != '@' || !word_start) {
             continue;
         }
-        auto end = i + 1;
-        while (end < typed.size() && path_char(typed[end])) {
-            ++end;
-        }
-        auto rel = typed.substr(i + 1, end - i - 1);
-        while (rel.ends_with('.')) { // the sentence's full stop
+        // The whole word (`@app/[id].tsx`), without the punctuation the sentence put after it, or
+        // else what it starts with (`@notes.txt's`).
+        const auto word = typed.substr(i + 1, typed.find_first_of(" \t\n", i) - i - 1);
+        auto rel = word;
+        while (!rel.empty() && std::string_view{".,;:!?)]}>'\""}.contains(rel.back()) &&
+               !there(rel)) {
             rel.remove_suffix(1);
         }
-        if (rel.empty() || std::ranges::contains(seen, rel)) {
-            continue;
+        if (!there(rel)) {
+            const auto* const end = std::ranges::find_if_not(word, path_char);
+            rel = word.substr(0, static_cast<std::size_t>(end - word.begin()));
         }
-        seen.push_back(rel);
-        auto head = read_head_inside(root, rel, 0);
-        if (!head && head.error().kind == ContainedError::Kind::missing) {
+        if (rel.empty() || !there(rel) || !seen.insert(rel).second) {
             continue; // `@someone`, a decorator, a typo: a word
         }
         auto block = file_block(root, rel, budget, true);

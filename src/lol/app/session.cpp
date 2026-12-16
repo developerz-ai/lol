@@ -1642,11 +1642,20 @@ std::expected<void, std::string> Session::compact_now() {
     {
         const std::scoped_lock lock(agent_mutex_);
         stop_compacting_ = {};
+        if (done && cancelled_early_) { // an Esc as the summary came in
+            done = std::unexpected(std::string{"stopped"});
+        }
     }
-    if (done) {
+    if (!done) {
+        return done;
+    }
+    std::swap(history_, history);
+    const bool rewrite = compacted_.exchange(true);
+    if (!save_history()) {
         history_ = std::move(history);
-        compacted_ = true;
-        save_history();
+        compacted_ = rewrite;
+        return std::unexpected(std::string{"the summary could not be saved, so the conversation "
+                                           "stays as it was (see ~/.lol/logs/)"});
     }
     return done;
 }
@@ -1845,9 +1854,10 @@ Outcome Session::run(Work work) {
             // Spent by a background agent since the check above: its cancel found no run to stop.
             refused = Outcome{.exit = Exit::budget, .report = "stopped: --max-cost reached"};
         } else if (cancelled_early_) {
-            // As an Esc a moment later ends: a run that was paused before stays paused.
-            refused = Outcome{
-                .exit = Exit::stopped, .report = {}, .paused = before_run && before_run->paused};
+            // As an Esc a moment later ends, when what runs is the user's.
+            refused = Outcome{.exit = Exit::stopped,
+                              .report = {},
+                              .paused = !work.wake || (before_run && before_run->paused)};
         }
         if (!refused) {
             agent_ = &agent;
@@ -1857,6 +1867,14 @@ Outcome Session::run(Work work) {
         staff_board_->end_command();
         if (work.wake) {
             add_context(std::move(work.prompt)); // the news left the mailbox: keep it
+        } else if (refused->paused) {
+            append_user(history_, work.prompt); // "the goal" that the next line speaks of
+            work.run.model = own_model;
+            work.run.paused = true;
+            set_unfinished(std::move(work.run));
+            resumed_ = false;
+            end_status_ = "paused";
+            end_saved_ = save_messages(history_, work_json(), end_status_);
         }
         listen_for_news(); // the agent had taken it over
         return std::move(*refused);

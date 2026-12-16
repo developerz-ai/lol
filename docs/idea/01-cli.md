@@ -40,9 +40,9 @@ Housekeeping, not features: `/exit`, `/clear`, `/compact` (now; refused once `--
 | Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
 | Esc | interrupt the current step and **pause** the run: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent sees "interrupted by user" and your line, and replans. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
 | Ctrl-C ×2 | quit (session is saved continuously) |
-| `@path` | attach a file (relative to the repo root); anything that is no file there stays a plain word |
+| `@path` | attach a file (relative to the repo root); the path ends at a space, and Tab offers no name with one; anything that is no file there stays a plain word |
 | `@<agent> text` | message one running subagent directly (e.g. `@worker:src/net use the pool`) |
-| `!cmd` | run a shell command and show its output; the model sees it with whatever it reads next. No model call by itself; Esc stops it |
+| `!cmd` | run a shell command and show its output; the model sees it with whatever it reads next. No model call by itself; Esc stops it. It is over when the command is: what it left in the background (`server &`) ends with it |
 
 ## Output
 Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). Final report always ends with: what changed, what was verified (the commands), what was deferred and why.

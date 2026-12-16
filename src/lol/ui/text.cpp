@@ -106,6 +106,11 @@ Decoded decode(std::string_view s, std::size_t i) noexcept {
     return {.cp = cp, .len = len};
 }
 
+// `(` in `ESC ( B`: more of the sequence follows.
+bool intermediate(char c) noexcept {
+    return c >= 0x20 && c <= 0x2F;
+}
+
 // Length of the escape sequence starting at `s[i]` (s[i] == ESC).
 std::size_t escape_len(std::string_view s, std::size_t i) noexcept {
     if (i + 1 >= s.size()) {
@@ -135,6 +140,14 @@ std::size_t escape_len(std::string_view s, std::size_t i) noexcept {
             ++j;
         }
         return j - i;
+    }
+    if (intermediate(kind)) {
+        auto j = i + 2;
+        while (j < s.size() && intermediate(s[j])) {
+            ++j;
+        }
+        const bool ends = j < s.size() && s[j] >= 0x30 && s[j] < 0x7F;
+        return j + (ends ? 1 : 0) - i;
     }
     return 2;
 }
@@ -427,7 +440,7 @@ std::size_t open_escape(std::string_view s) noexcept {
         const bool ended = kind == '['
                                ? seq.size() > 2 && seq.back() >= '\x40' && seq.back() != '\x7f'
                            : kind == ']' ? seq.back() == '\a' || seq.ends_with("\x1b\\")
-                                         : seq.size() > 1;
+                                         : seq.size() > 1 && !intermediate(seq.back());
         return ended || seq.size() > kLongest ? s.size() : i;
     }
     return s.size();

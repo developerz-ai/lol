@@ -12,6 +12,8 @@ TEST_CASE("ui format: unknown and zero values", "[ui]") {
     CHECK(show::duration(-5s) == "0s");
     CHECK(show::money(0.0) == "<$0.01");
     CHECK(show::money_short(0.2) == "<$1");
+    CHECK(show::money_short(0.5) == "<$1"); // never "$0"
+    CHECK(show::money_short(1.0) == "$1");
 }
 
 TEST_CASE("ui format: tokens keep at most 3 significant digits", "[ui]") {

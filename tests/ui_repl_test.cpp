@@ -66,6 +66,9 @@ TEST_CASE("ui repl: completion for /commands, @agents and @paths", "[ui]") {
           C{{"@src/lol/", "lol/", 5}, {"@src/main.cpp", "main.cpp", 5}});
     CHECK(complete("@", source).size() == 4); // two agents, README.md, src/ (no dotfiles)
     CHECK(complete("@.h", source) == C{{"@.hidden", ".hidden", 3}});
+    // `@READ me.txt` would attach another file, or none: a path ends at the space.
+    test::touch(dir.path(), "READ me.txt");
+    CHECK(complete("@READ", source) == C{{"@README.md", "README.md", 5}});
 }
 
 namespace {

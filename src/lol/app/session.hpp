@@ -172,6 +172,8 @@ public:
     [[nodiscard]] bool open_elsewhere(std::int64_t id) const;
     // Is a subagent running? Any thread.
     [[nodiscard]] bool agents_at_work() const;
+    // Subagents and background commands still running, for the judge.
+    [[nodiscard]] std::vector<std::string> at_work() const;
     // Between runs: stops the subagents and waits, at most `limit`, until they spend no more.
     void halt_agents(std::chrono::milliseconds limit = std::chrono::seconds{5});
 
@@ -316,8 +318,6 @@ private:
     [[nodiscard]] std::string work_json();
     // Stores work_json() with the session, and its status when given.
     void save_work(std::string_view status = {});
-    // Subagents and background commands still running, for the judge.
-    [[nodiscard]] std::vector<std::string> at_work() const;
 
     [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
 

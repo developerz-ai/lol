@@ -73,7 +73,8 @@ std::string scrub_id(const std::string& id, const Scrub& scrub) {
 void scrub_args(provider::ToolCall& call, const Scrub& scrub) {
     auto args = scrub_json(json::value(call.args), scrub).as_object();
     // In the raw text an escape code is spelled out (`\\u001b`), so a key it splits hides there.
-    call.raw_args = args == call.args ? scrub(call.raw_args) : json::serialize(args);
+    call.raw_args =
+        args == call.args || call.raw_args.empty() ? scrub(call.raw_args) : json::serialize(args);
     call.args = std::move(args);
 }
 

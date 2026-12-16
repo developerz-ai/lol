@@ -124,6 +124,15 @@ TEST_CASE("e2e: /clear starts a new session, /resume goes back to the old one", 
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: the line after lol \"/clear\" runs in the new session", "[e2e]") {
+    Repl repl{answers({"an answer"})};
+    repl.start({"/clear"});
+    REQUIRE(repl.shows("· session "));
+    repl.type("FIRST-GOAL say hello");
+    CHECK(repl.shows("an answer", 20s));
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: /resume shows the sessions and goes on in the picked one", "[e2e]") {
     Repl repl{answers({"an answer", "answer after resume"})};
     for (const auto* goal : {"OLDER-GOAL say hello", "NEWER-GOAL say hello"}) {
@@ -208,6 +217,31 @@ TEST_CASE("e2e: !cmd shows its output and the model sees it with the next line",
     CHECK(repl.asked().empty()); // no run, nothing spent
     repl.type("what did I run?");
     REQUIRE(repl.shows("saw it"));
+    CHECK(repl.asked_with("from-the-shell-42") > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a !cmd that leaves a helper behind is over, and Up still finds the line", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("saw it")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    const Gate here{repl.root(), "step"};
+    repl.start({"go"});
+    REQUIRE(repl.reaches(here));
+    repl.type("TYPED-LINE");
+    REQUIRE(repl.shows("⧗ queued  TYPED-LINE"));
+    repl.type("!sleep 600 & echo from-the-shell-$((40 + 2))");
+    REQUIRE(repl.shows("(exit 0, ", 20s));
+    repl.mark();
+    repl.press("\x1b[A"); // Up takes the line back from behind the output's note
+    CHECK(repl.shows("❯ TYPED-LINE", 20s));
+    repl.press(" AGAIN\r");
+    REQUIRE(repl.shows("⧗ queued  TYPED-LINE AGAIN"));
+    here.open();
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("TYPED-LINE AGAIN") > 0);
     CHECK(repl.asked_with("from-the-shell-42") > 0);
     CHECK(repl.quit());
 }

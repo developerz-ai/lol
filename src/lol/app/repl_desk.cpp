@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <iterator>
+#include <ranges>
 
 namespace lol::app {
 
@@ -240,12 +242,13 @@ void ReplDesk::start_locked(Job job) {
 
 // Plain lines go to the run in flight; behind a queued command they belong to that command's run.
 void ReplDesk::deliver_locked() {
-    for (auto& q : queued_) {
+    auto first = queued_.end(); // unsent: the sent ones are a prefix
+    while (first != queued_.begin() && !std::prev(first)->sent) {
+        --first;
+    }
+    for (auto& q : std::ranges::subrange(first, queued_.end())) {
         if (q.kind == Queued::Kind::command) {
             return;
-        }
-        if (q.sent) {
-            continue;
         }
         auto text = q.text;
         if (q.kind == Queued::Kind::line) {
@@ -279,23 +282,35 @@ void ReplDesk::sync_locked() {
 std::optional<std::string> ReplDesk::recall() {
     const std::scoped_lock lock(mutex_);
     sync_locked();
-    if (queued_.empty() || queued_.back().kind == Queued::Kind::note) {
+    // A `!cmd`'s output behind the line goes to the agent all the same.
+    auto line = queued_.end();
+    while (line != queued_.begin() && std::prev(line)->kind == Queued::Kind::note) {
+        --line;
+    }
+    if (line == queued_.begin()) {
         return std::nullopt;
     }
-    if (queued_.back().sent && !session_.recall()) {
-        sync_locked(); // the agent read it just now
-        return std::nullopt;
+    --line;
+    for (auto q = queued_.end(); q != line;) {
+        --q;
+        if (q->sent && !session_.recall()) { // the agent read it just now
+            sync_locked();
+            deliver_locked();
+            return std::nullopt;
+        }
+        q->sent = false;
     }
-    auto typed = std::move(queued_.back().typed);
-    queued_.pop_back();
+    auto typed = std::move(line->typed);
+    queued_.erase(line);
+    deliver_locked();
     poke_locked();
     return typed;
 }
 
 void ReplDesk::interrupt() {
     log::info("repl: interrupt");
-    std::vector<std::string> dropped;
     std::optional<std::string> paused;
+    bool ends_run = false;
     {
         const std::scoped_lock lock(mutex_);
         if (shell_command_) {
@@ -304,34 +319,29 @@ void ReplDesk::interrupt() {
         const bool agents = session_.agents_at_work();
         // Nothing goes to a model until the user types, whatever the stopped ones still report.
         quiet_ = quiet_ || has_run_locked() || agents;
-        if (running_ || agents) {
-            session_.cancel();
+        if (has_run_locked() || agents) {
+            session_.cancel(); // one the worker has not taken yet, too: it pauses before it asks
         }
-        if (agents && (!running_ || compacting_) && !paused_) {
+        const bool compacts = compacting_ || (!running_ && !jobs_.empty() &&
+                                              jobs_.front().kind == Job::Kind::compact);
+        ends_run = has_run_locked() && !compacts;
+        if (running_ && !compacts) {
+            ending_ = true; // no pulse from here on
+        }
+        if (agents && !ends_run && !paused_) {
             session_.pause(); // the run they belong to is over, and waits too
             if (const auto open = session_.unfinished(); open && !session_.over_budget()) {
                 paused = paused_ = open->goal;
                 state_ = RunState::paused;
             }
         }
-        if (!running_) {
-            for (const auto& job : jobs_) { // accepted a moment ago, not started yet
-                dropped.push_back(job.line);
-            }
-            jobs_.clear();
-            take_back_locked();
-            for (const auto& q : queued_) {
-                dropped.push_back(q.typed);
-            }
-            queued_.clear();
-        }
         poke_locked();
+    }
+    if (ends_run) {
+        pulser_.cancel();
     }
     if (paused) {
         say_paused(*paused);
-    }
-    for (const auto& line : dropped) {
-        say("not started: " + brief(line));
     }
 }
 
@@ -924,15 +934,17 @@ void ReplDesk::run_shell(const std::stop_token& stop, const std::string& command
         std::chrono::steady_clock::now() - started);
     line.name = clean(line.name);
     line.note = std::format("({}, {})", how, ui::show::duration(took));
+    {
+        // Before it shows: a line typed at the sight of it must come after it.
+        const std::scoped_lock lock(mutex_);
+        shell_command_.reset();
+        add_note_locked(std::format("The user ran `{}` themselves ({}). Its output:\n{}",
+                                    line.name.substr(1),
+                                    how,
+                                    middle_cut(line.output, kNoteCap)));
+        poke_locked();
+    }
     out_.say_all(ui::tool_detail(line, width(), kDetailLines, style_));
-
-    const std::scoped_lock lock(mutex_);
-    shell_command_.reset();
-    add_note_locked(std::format("The user ran `{}` themselves ({}). Its output:\n{}",
-                                line.name.substr(1),
-                                how,
-                                middle_cut(line.output, kNoteCap)));
-    poke_locked();
 }
 
 // Output the model sees with whatever it reads next; it starts nothing by itself.

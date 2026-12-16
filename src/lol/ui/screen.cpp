@@ -217,7 +217,8 @@ std::expected<void, Error> Screen::close() {
     const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_);
     blank_below_ += drawn_height_;
     drawn_height_ = 0;
-    const std::string title = drawn_title_.empty() ? "" : "\x1b]2;\x07"; // the shell's again
+    // The title from before lol, or none where the terminal keeps no stack of them.
+    const std::string title = drawn_title_.empty() ? "" : "\x1b]2;\x07\x1b[23;2t";
     drawn_title_.clear();
     return emit(title + cup(top, 1) + std::string{kEraseBelow} + "\x1b[?25h");
 }
@@ -267,7 +268,8 @@ void Screen::set_title(std::string_view title) {
 
 std::expected<void, Error> Screen::paint_locked() {
     if (title_ != drawn_title_) {
-        auto osc = "\x1b]2;" + title_ + "\x07";
+        const std::string keep = drawn_title_.empty() ? "\x1b[22;2t" : "";
+        auto osc = keep + "\x1b]2;" + title_ + "\x07";
         if (auto r = emit(osc); !r) {
             return r;
         }

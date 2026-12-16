@@ -76,7 +76,8 @@ void add_paths(std::vector<Completion>& out,
     std::vector<std::string> names;
     for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
         auto name = it->path().filename().string();
-        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden) || !plain(name)) {
+        if (!name.starts_with(base) || (name.starts_with('.') && !show_hidden) || !plain(name) ||
+            name.contains(' ')) { // `@a b.txt` is the file `a`
             continue;
         }
         if (names.size() == slots) {

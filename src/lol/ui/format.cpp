@@ -93,7 +93,7 @@ std::string money(double usd) {
 }
 
 std::string money_short(double usd) {
-    if (usd < 0.5) {
+    if (usd < 1) {
         return "<$1";
     }
     return std::format("${:.0f}", usd);

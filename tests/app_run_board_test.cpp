@@ -245,3 +245,23 @@ TEST_CASE("app board: the report says what was measured, and checks of an older 
     r.board.on_judge(yes);
     CHECK(r.board.report("done", {}).deferred.empty());
 }
+
+TEST_CASE("app board: a call cut off by an Esc is forgotten, another agent's is not", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    provider::ToolCall call;
+    call.id = "c1";
+    call.name = "bash";
+    call.args = {{"command", "make test"}};
+    const provider::ToolResult result{.call_id = "c1", .content = "exit=0 (3 ms)"};
+    r.board.on_tool("main", call);
+    r.board.on_tool("worker:1", call);
+    r.board.on_tool("worker:2", call);
+    r.board.on_agent("worker:2", "worker", agent::AgentPhase::failed, "m", {});
+    r.board.stop();
+    r.board.on_tool_result("main", result);
+    r.board.on_tool_result("worker:2", result);
+    CHECK(r.board.recent().empty());
+    r.board.on_tool_result("worker:1", result);
+    CHECK(r.board.recent().size() == 1);
+}

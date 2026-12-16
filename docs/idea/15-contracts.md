@@ -148,7 +148,7 @@ The `main` model always gets a `set_models` tool, and its description says to ca
 {"t":"done","exit":0,"report":"…"}
 ```
 `usage` events cover the agents only (main and subagents), one per reply; the reply that reaches `--max-cost` ends the run without one. The judge, the compactor and the pulse spend too and send none, so the events add up to less than the run cost; the status line and `--max-cost` count every call. `cost_usd` is null when the price is unknown.
-`status` comes every 30 s and once before `done`; `prs` is `[merged, opened]`, `progress` the todo list's `[done, total]`. `pulse` comes every 10 minutes when something changed. A number lol does not know is `null`.
+`status` comes every 30 s and once before `done`; `prs` is `[merged, all]` of the PRs the run opened or merged, `progress` the todo list's `[done, total]`. `pulse` comes every 10 minutes when something changed. A number lol does not know is `null`.
 
 ## 7. Pricing
 From the provider's model list when it publishes prices (OpenRouter `pricing`, routers that pass them through), else unknown: the status line shows blank, never `$0`, also when the cost of only some replies is unknown. `--max-cost` refuses a model without a price. When only a cache price is missing, the cap counts the most those tokens can cost: a cached read at the input price, a cache write at 1.25 times it (the five-minute cache, the only kind lol asks for). Limit: a reply for which the provider reports no token usage cannot be counted; `--max-turns` bounds that. A router that reports usage as subscription shows `sub`.

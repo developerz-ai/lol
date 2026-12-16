@@ -171,7 +171,7 @@ HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
     }
     if (body.find(kCompactMarker) != std::string_view::npos) {
         auto reply = sse({Say{"## Goal\ne2e run\n## Next step\ncontinue"}}, state.model_id);
-        reply.event_gap = state.compact_gap;
+        reply.event_gap = std::exchange(state.compact_gap, std::chrono::milliseconds{2});
         return reply;
     }
     const auto turn = assistant_turns(body);

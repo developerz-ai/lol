@@ -118,6 +118,16 @@ TEST_CASE("attach_files: @path brings the file along, once", "[agent][commands]"
     CHECK(out->starts_with("compare @src/a.txt. Then @src/a.txt again\n"));
     CHECK(out->contains("<file path=\"src/a.txt\">\nALPHA\n</file>"));
     CHECK(out->find("ALPHA") == out->rfind("ALPHA"));
+    // Any name without a space in it, whatever punctuation the sentence puts after it.
+    for (const std::string name : {"[id].tsx", "+page.svelte", "(group)/x.ts", "caf\u00e9.txt"}) {
+        d.write(name, "INSIDE");
+        for (const auto* const after : {"", ", please", ")", "?"}) {
+            const auto got = attach_files("read @" + name + after, d.path());
+            REQUIRE(got);
+            CHECK(got->contains("<file path=\"" + name + "\">\nINSIDE"));
+        }
+    }
+    CHECK(attach_files("what is @src/a.txt's use", d.path())->contains("ALPHA"));
     imports::CommandCatalog cat;
     FakeShell sh;
     const auto goal = prep(parse_input("explain @src/a.txt", cat), cat, sh, d.path());

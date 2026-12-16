@@ -122,6 +122,9 @@ TEST_CASE("app: a key split by colour codes is found in a stream and in what is 
     m.parts.emplace_back(std::move(call));
     const auto kept = scrub_message(m, secrets);
     CHECK(std::get<provider::ToolCall>(kept.parts[2]).raw_args == R"({"command":"«redacted»"})");
+    m.parts = {provider::ToolCall{.id = "v", .name = "bash", .args = {{"command", split}}}};
+    // Contracts § 1: only arguments that were no JSON object have a raw text.
+    CHECK(std::get<provider::ToolCall>(scrub_message(m, secrets).parts[0]).raw_args.empty());
     CHECK(std::get<provider::ToolResult>(kept.parts[0]).content == "out: «redacted»");
     CHECK(std::get<provider::ToolResult>(kept.parts[1]).content == "\x1b[31mred\x1b[0m");
 }

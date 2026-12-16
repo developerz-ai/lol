@@ -128,6 +128,7 @@ private:
     Agent& agent_locked(std::string_view name);
     void set_todo_locked(const provider::ToolCall& call);
     void set_pr_locked(int number, bool merged);
+    void forget_calls_locked(std::string_view agent);
     void note_file_locked(std::string path, int added, int removed);
 
     Price price_;

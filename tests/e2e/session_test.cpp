@@ -197,19 +197,21 @@ TEST_CASE("session: /goal replaces a paused run", "[app][e2e]") {
     }
 }
 
-TEST_CASE("session: an Esc before the run starts leaves a paused run paused", "[app][e2e]") {
+TEST_CASE("session: an Esc before the run starts leaves it paused, new or not", "[app][e2e]") {
     EscOnBash esc{"main"};
     const Rig r(kPausedThenDone);
     const auto session = open_session(r.repo.root(), &esc);
     esc.session = session.get();
     session->cancel();
-    CHECK_FALSE(session->run_line("FIRST").paused); // a new goal: nothing is unfinished
-    CHECK_FALSE(session->unfinished().has_value());
+    CHECK(session->run_line("FIRST").paused); // a new goal: the next line continues it
+    CHECK(r.requests_with("FIRST") == 0);
     session->clear_cancel();
     REQUIRE(session->run_line("SECOND").paused);
+    CHECK(r.requests_with("FIRST") >= 1);
     session->cancel();
     CHECK(session->run_line("go on").paused);
-    CHECK(session->unfinished().has_value());
+    const auto open = session->unfinished();
+    CHECK((open && open->goal.starts_with("FIRST")));
 }
 
 // For TSan, the only one to see it fail: the wait ~Session ends with, nested as it is there. On the
@@ -493,24 +495,23 @@ TEST_CASE("session: an Esc before a run starts does not lose the news of older w
           "[app][e2e]") {
     const Rig r({{Call{"b", "bash", R"({"command":"cat pipe","background":true})"}},
                  {report("started it")},
-                 {report("heard it")}});
+                 {report("went on")},
+                 {report("heard it")}}); // the news may come just after the line
     const auto pipe = r.repo.root() / "pipe";
     REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
     const auto session = open_session(r.repo.root());
-    std::binary_semaphore woken{0};
-    std::atomic_flag once; // it may be called more than once
-    session->on_wake([&] {
-        if (!once.test_and_set()) {
-            woken.release();
-        }
-    });
     REQUIRE(session->run_line("start it").exit == app::Exit::done);
     session->cancel();
-    CHECK(session->run_line("never mind").exit == app::Exit::stopped);
+    CHECK(session->run_line("never mind").paused);
     session->clear_cancel();
     std::ofstream(pipe) << "LATE\n"; // the command ends now
-    REQUIRE(woken.try_acquire_for(20s));
-    CHECK(session->run_wake().exit == app::Exit::done);
+    for (int i = 0; i < 2000 && !session->at_work().empty(); ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+    REQUIRE(session->at_work().empty());
+    (void)session->run_wake(); // the run is paused: nothing goes to a model until a line
+    CHECK(r.requests_with("LATE\\n") == 0);
+    CHECK(session->run_line("go on").exit == app::Exit::done);
     CHECK(r.requests_with("LATE\\n") >= 1);
 }
 

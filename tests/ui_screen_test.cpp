@@ -212,6 +212,7 @@ TEST_CASE("ui screen: title, bell, synchronized output, close", "[ui]") {
     test::VtSink sink{6, 20};
     auto o = opts(6, 20);
     o.sync = true;
+    sink.vt().feed("\x1b]2;my shell\x07");
     Screen screen{sink, o};
     REQUIRE(screen.open(1));
     screen.set_title("lol · sales · \x1b[2Jbuild 60%");
@@ -227,7 +228,7 @@ TEST_CASE("ui screen: title, bell, synchronized output, close", "[ui]") {
     REQUIRE(screen.paint_now());
     CHECK(sink.vt().title() == "lol · sales · build 60%");
     REQUIRE(screen.close());
-    CHECK(sink.vt().title().empty()); // the shell's again
+    CHECK(sink.vt().title() == "my shell"); // as before lol
     CHECK(sink.vt().screen() == V{"kept", "", "", "", "", ""});
     CHECK(sink.vt().cursor_row() == 1);
     const auto writes = sink.writes();
