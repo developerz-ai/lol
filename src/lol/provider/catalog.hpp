@@ -96,7 +96,7 @@ struct CatalogResult {
 class Catalog {
 public:
     static constexpr std::chrono::hours kTtl{24};
-    static constexpr std::chrono::hours kPriceRetry{1}; // between lookups of one missing price
+    static constexpr std::chrono::hours kRetry{1}; // between looks for a missing price or exact id
     static constexpr std::string_view kModelsDevUrl = "https://models.dev/api.json";
 
     Catalog(Transport& transport, KvCache& cache, const Clock& clock)
@@ -107,7 +107,7 @@ public:
     // A cached list is refetched before its 24 h are up when the endpoint's URL, dialect or key
     // changed, or when find() missed a model it does not have: a provider's new model is usable
     // the day it ships. A listed model find() saw without a price has models.dev asked again, at
-    // most once per kPriceRetry; a failed ask is a metadata_error, is not cached, and is retried.
+    // most once per kRetry; a failed ask is a metadata_error, is not cached, and is retried.
     // Caches are keyed by provider name and endpoint_identity(): a changed URL refetches.
     [[nodiscard]] boost::asio::awaitable<std::expected<CatalogResult, Error>>
     models(const Endpoint& endpoint);
@@ -133,6 +133,12 @@ private:
         SystemTime fetched;
     };
 
+    // What find() could not answer since the last models(), the latest of each kind.
+    struct Missed {
+        std::string unlisted{}; // absent, or an ambiguous alias
+        std::string unpriced{}; // listed without a price
+    };
+
     // The cached list under `key`, when fresh, fetched with this endpoint's API key, and holding
     // `wanted` (empty: any list will do).
     [[nodiscard]] std::optional<Stamped<std::vector<ModelInfo>>>
@@ -142,8 +148,8 @@ private:
                     const Stamped<std::vector<ModelInfo>>& list);
     [[nodiscard]] boost::asio::awaitable<std::expected<Stamped<ModelsDev>, Error>>
     stamped_models_dev(bool refetch = false);
-    void miss(std::string_view provider, std::string_view model);
-    [[nodiscard]] std::string take_missed(std::string_view provider);
+    void put_back(std::string_view provider, const Missed& missed);
+    [[nodiscard]] Missed take_missed(std::string_view provider);
     void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
     fetch_list(const Endpoint& endpoint);
@@ -154,7 +160,7 @@ private:
     const Clock& clock_;
     mutable std::mutex mutex_;
     std::map<std::string, std::vector<ModelInfo>, std::less<>> known_{};
-    mutable std::map<std::string, std::string, std::less<>> missed_{}; // provider → model
+    mutable std::map<std::string, Missed, std::less<>> missed_{}; // by provider
 };
 
 } // namespace lol::provider

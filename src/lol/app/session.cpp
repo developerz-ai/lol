@@ -121,6 +121,30 @@ void sweep_stale_locks(const fs::path& dir) {
     }
 }
 
+// One git or gh call the start waits for. A slower one costs the first request its answer, not the
+// start: the model is told that git did not answer, or has no pr tools.
+constexpr auto kProbeLimit = std::chrono::seconds{10};
+
+// The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. Blocks: for the pool.
+asio::awaitable<bool> forge_available(fs::path repo_root) {
+    if (repo_root.empty()) {
+        co_return false;
+    }
+    const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
+    const auto url = run_command(remote, repo_root, kProbeLimit);
+    if (!url || url->exit != 0 || !url->out.contains("github.com")) {
+        co_return false;
+    }
+    // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
+    const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
+    const auto authed = run_command(gh_auth, repo_root, kProbeLimit);
+    if (!authed || authed->exit != 0) {
+        log::warn("forge tools off: gh auth token: {}", authed ? authed->err : authed.error());
+        co_return false;
+    }
+    co_return true;
+}
+
 // The main agent's observer: everything goes to the session's fanout, and each completed tool
 // exchange is checkpointed to lol.db, so a kill mid-run keeps what already happened on disk.
 class Checkpointing final : public agent::Observer {
@@ -484,7 +508,23 @@ std::expected<void, Error> Session::open_config() {
         return std::unexpected(setup_error(scratch.error().message, scratch.error().fix));
     }
     scratch_dir_ = std::move(*scratch);
+    probe_repo();
     return {};
+}
+
+// The git and gh processes the first request waits for, started side by side as soon as the
+// checkout is known: each takes milliseconds, most of the time to the first token.
+void Session::probe_repo() {
+    shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
+    probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kProbeLimit);
+    repo_probe_.environment = asio::co_spawn(
+        io_, agent::probe_environment(*probe_shell_, cwd_, {}, {}), asio::use_future);
+    repo_probe_.forge =
+        asio::co_spawn(blocking_.get_executor(), forge_available(repo_root_), asio::use_future);
+    if (launch_.run.headless) { // a REPL's first run may start minutes from now
+        repo_probe_.start_commit = asio::co_spawn(
+            io_, agent::EvidenceCollector::start_commit(*probe_shell_, cwd_), asio::use_future);
+    }
 }
 
 std::expected<void, Error> Session::open_net() {
@@ -548,7 +588,7 @@ std::string Session::provider_of(std::string_view text) const {
 
 // Every provider is asked at once (one request each), so slow ones do not stack; the answers are
 // read back in configured order, which is the selection order.
-ModelListing Session::list_models(std::string_view only) {
+ModelListing Session::list_once(std::string_view only) {
     using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
     std::vector<std::future<Listing>> pending;
     std::vector<config::Provider> asked;
@@ -584,6 +624,26 @@ ModelListing Session::list_models(std::string_view only) {
     return out;
 }
 
+// A name nothing matches may be newer than the cached lists: the providers are asked once more.
+ModelListing Session::list_models(std::string_view only, std::span<const std::string> wanted) {
+    auto listing = list_once(only);
+    const auto unmatched = [&](const std::string& name) {
+        return !config::resolve(name, listing.providers, "");
+    };
+    const auto missing = std::ranges::find_if(wanted, unmatched);
+    if (missing == wanted.end() || listing.providers.empty()) {
+        return listing;
+    }
+    const auto named = provider_of(*missing);
+    const auto model = named.empty() ? *missing : missing->substr(named.size() + 1);
+    for (const auto& p : listing.providers) {
+        (void)catalog_->find(p.name, model); // a miss the next listing must settle
+    }
+    auto fresh = list_once(only);
+    // A refetch that fails must not lose the lists the caches still answered with.
+    return fresh.providers.size() < listing.providers.size() ? listing : fresh;
+}
+
 std::expected<void, Error> Session::choose_models() {
     std::string wanted = launch_.run.model;
     if (resuming()) {
@@ -610,7 +670,8 @@ std::expected<void, Error> Session::choose_models() {
         main_model_ = wanted;
     } else {
         // Fuzzy `-m opus`, or no default yet: match against what the providers list.
-        const auto listing = list_models();
+        const auto names = wanted.empty() ? std::vector<std::string>{} : std::vector{wanted};
+        const auto listing = list_models({}, names);
         const auto& listed = listing.providers;
         if (listed.empty()) {
             return std::unexpected(setup_error(
@@ -653,8 +714,9 @@ std::expected<void, Error> Session::choose_models() {
 std::expected<void, Error> Session::check_price(const std::string& model) {
     if (launch_.run.max_cost_usd) {
         const auto ref = split_ref(model);
-        if (ref && !catalog_->find(ref->provider, ref->model)) {
-            // Fills the catalog; a model that is still unknown is refused just below.
+        const auto known = ref ? catalog_->find(ref->provider, ref->model) : std::nullopt;
+        if (ref && (!known || !known->pricing)) {
+            // Fills the catalog; a model that still has no price is refused just below.
             if (auto listed = block_on(hub_->models(ref->provider)); !listed) {
                 log::warn(
                     "--max-cost: listing {} failed: {}", ref->provider, listed.error().message);
@@ -716,21 +778,7 @@ std::expected<void, Error> Session::open_tools() {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); }});
 
-    // The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh.
-    bool forge = false;
-    if (!repo_root_.empty()) {
-        const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
-        const auto url = run_command(remote, repo_root_, std::chrono::seconds{10});
-        if (url && url->exit == 0 && url->out.contains("github.com")) {
-            const std::vector<std::string> gh_auth{"gh", "auth", "status"};
-            const auto authed = run_command(gh_auth, cwd_, std::chrono::seconds{10});
-            forge = authed && authed->exit == 0;
-            if (!forge) {
-                log::warn("forge tools off: gh auth status: {}",
-                          authed ? authed->err : authed.error());
-            }
-        }
-    }
+    const bool forge = repo_probe_.forge.get();
     log::info("forge tools {}", forge ? "on" : "off");
     const auto mcp_files =
         tools::mcp::default_files(repo_root_.empty() ? cwd_ : repo_root_, home_dir());
@@ -767,7 +815,6 @@ std::expected<void, Error> Session::open_tools() {
             RegistryToolbox::Where{
                 .repo_root = repo_root_, .scratch_dir = scratch_dir_, .session_id = {}});
     }
-    shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
     return {};
 }
 
@@ -1002,7 +1049,11 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
 }
 
 std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff) {
-    auto env = block_on(agent::probe_environment(*shell_, cwd_, staff.main, staff.line()));
+    auto env = repo_probe_.environment.valid()
+                   ? repo_probe_.environment.get()
+                   : block_on(agent::probe_environment(*shell_, cwd_, {}, {}));
+    env.model = staff.main;
+    env.staff = staff.line();
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
     auto system = agent::system_prompt(library_, env, *project_, scratch_rel.string());
@@ -1074,25 +1125,27 @@ std::string Session::profile_in_use() const {
     return p == providers_.end() ? std::string{} : p->profile;
 }
 
-// `task {model}` and `set_models {only, roles}`: is any ref not a full one?
-bool Session::names_fuzzy_model(const boost::json::object& args) const {
-    const auto fuzzy = [this](const boost::json::value* v) {
-        return v != nullptr && v->is_string() && !v->get_string().empty() &&
-               provider_of(v->get_string()).empty();
+// The refs in `task {model}` and `set_models {only, roles}` that are not full ones.
+std::vector<std::string> Session::fuzzy_models(const boost::json::object& args) const {
+    std::vector<std::string> names;
+    const auto add = [&](const boost::json::value* v) {
+        if (v != nullptr && v->is_string() && !v->get_string().empty() &&
+            provider_of(v->get_string()).empty()) {
+            names.emplace_back(v->get_string());
+        }
     };
-    if (fuzzy(args.if_contains("model")) || fuzzy(args.if_contains("only"))) {
-        return true;
+    add(args.if_contains("model"));
+    add(args.if_contains("only"));
+    if (const auto* roles = args.if_contains("roles"); roles != nullptr && roles->is_object()) {
+        for (const auto& role : roles->get_object()) {
+            if (const auto* list = role.value().if_array()) {
+                std::ranges::for_each(*list, [&](const auto& ref) { add(&ref); });
+            } else {
+                add(&role.value());
+            }
+        }
     }
-    const auto* roles = args.if_contains("roles");
-    if (roles == nullptr || !roles->is_object()) {
-        return false;
-    }
-    return std::ranges::any_of(roles->get_object(), [&](const auto& role) {
-        const auto* list = role.value().if_array();
-        return list == nullptr
-                   ? fuzzy(&role.value())
-                   : std::ranges::any_of(*list, [&](const auto& ref) { return fuzzy(&ref); });
-    });
+    return names;
 }
 
 agent::LocalTool Session::with_catalog(agent::LocalTool tool) {
@@ -1109,16 +1162,16 @@ asio::awaitable<agent::CallOutcome> Session::run_with_catalog(Session& s,
                                                               ToolRun run,
                                                               provider::ToolCall call,
                                                               agent::CallContext ctx) {
-    if (s.names_fuzzy_model(call.args)) {
+    if (auto names = s.fuzzy_models(call.args); !names.empty()) {
         auto listing = co_await asio::co_spawn(
-            s.blocking_.get_executor(), list_on_pool(s), asio::use_awaitable);
+            s.blocking_.get_executor(), list_on_pool(s, std::move(names)), asio::use_awaitable);
         s.resolver_->use(std::move(listing.providers), s.profile_in_use());
     }
     co_return co_await run(call, ctx);
 }
 
-asio::awaitable<ModelListing> Session::list_on_pool(Session& s) {
-    co_return s.list_models();
+asio::awaitable<ModelListing> Session::list_on_pool(Session& s, std::vector<std::string> wanted) {
+    co_return s.list_models({}, wanted);
 }
 
 std::expected<std::string, Error> Session::match_model(std::string_view text,
@@ -1538,7 +1591,7 @@ std::string Session::command_model(const std::string& named) {
     if (!provider_of(named).empty()) {
         return named;
     }
-    const auto found = match_model(named, list_models());
+    const auto found = match_model(named, list_models({}, std::span{&named, 1}));
     if (!found) {
         // Another tool's id, in a file written for that tool (08 § Commands).
         fanout_.on_notice(std::format(
@@ -1631,7 +1684,10 @@ Outcome Session::run(Work work) {
     save_work("active");
     keep(work.run.gaps);
 
-    const auto commit = block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
+    // A headless run asked while lol opened. The report's diff and loosened_since() must use one.
+    const auto commit = repo_probe_.start_commit.valid()
+                            ? repo_probe_.start_commit.get()
+                            : block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
     auto loosened_before =
         asio::co_spawn(io_, loosened_since(*shell_, cwd_, commit), asio::use_future);
     auto result = block_on([](Session& s,

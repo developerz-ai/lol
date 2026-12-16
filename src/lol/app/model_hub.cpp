@@ -172,8 +172,8 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     }
     if (deps_.priced_only) {
         auto info = deps_.catalog.find(ref->provider, ref->model);
-        if (!info) {
-            // Not listed yet: list the provider once, then look again.
+        if (!info || !info->pricing) {
+            // Not listed or priced yet: list the provider once, then look again.
             if (auto listed = co_await models(ref->provider); !listed) {
                 co_return std::unexpected(std::move(listed.error()));
             }

@@ -162,7 +162,10 @@ std::expected<void, std::string> drain(int out_fd,
 // taken. False when it is still running then.
 std::expected<bool, std::string> exits_by(pid_t pid,
                                           std::chrono::steady_clock::time_point deadline) {
-    constexpr auto kPoll = std::chrono::milliseconds{10};
+    // A child closes its output microseconds before it exits, and the first request waits for
+    // several git calls: look again soon, then back off.
+    constexpr auto kMaxPause = std::chrono::microseconds{10'000};
+    auto pause = std::chrono::microseconds{50};
     for (;;) {
         siginfo_t info{};
         if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
@@ -175,7 +178,8 @@ std::expected<bool, std::string> exits_by(pid_t pid,
         if (std::chrono::steady_clock::now() >= deadline) {
             return false;
         }
-        std::this_thread::sleep_for(kPoll);
+        std::this_thread::sleep_for(pause);
+        pause = std::min(pause * 2, kMaxPause);
     }
 }
 

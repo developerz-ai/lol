@@ -42,7 +42,7 @@ inline constexpr std::size_t kToolCountBudget = 19;
 
 struct BuiltinOptions {
     bool done_when = false; // /feature and -p only
-    bool forge = false;     // the repo has a GitHub remote and `gh auth status` passed
+    bool forge = false;     // the repo has a GitHub remote and gh is logged in to github.com
     Tier tier = Tier::main; // read_only: read tools and read actions only
 };
 

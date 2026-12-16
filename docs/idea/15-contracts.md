@@ -74,7 +74,7 @@ Every tool definition is re-sent on every model step, so the tool block is a sta
 All `queries` run in parallel (max 4 in flight); results deduped by URL across queries. `web {}` is an error that says what to pass (`urls` to read pages, `queries` to search).
 
 ### 3b. Forge: `pr` and `pr_write` (built in, GitHub via `gh`)
-The PR loop is where agents waste the most turns, polling and guessing. Two tools do it, split by effect so a read-only agent can be given the reads alone. They use `gh`'s existing login: no token, no MCP server to configure. Loaded only when the repo has a GitHub remote and `gh auth status` passes. Shapes after developerz.ai `scripts/pr-watch.ts` and ai-task-master `src/github/review-threads.ts`.
+The PR loop is where agents waste the most turns, polling and guessing. Two tools do it, split by effect so a read-only agent can be given the reads alone. They use `gh`'s existing login: no token, no MCP server to configure. Loaded only when the repo has a GitHub remote and `gh auth token` has a login (a local read: `gh auth status` asks GitHub, and the first request would wait for it). Shapes after developerz.ai `scripts/pr-watch.ts` and ai-task-master `src/github/review-threads.ts`.
 
 | Tool | Args | Result |
 |---|---|---|

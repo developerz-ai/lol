@@ -85,25 +85,38 @@ TEST_CASE("tree: two levels, opaque dirs named not entered, capped", "[agent][co
 
 TEST_CASE("environment: git summary from the shell, or why there is none", "[agent][context]") {
     TempDir d;
-    FakeShell git;
-    git.on("git rev-parse --abbrev-ref HEAD", 0, "feat/x\n");
-    git.on("git status --porcelain", 0, " M a.cpp\n?? b.cpp\n?? c.cpp\n");
+    const fs::path root = d.path();
+    const auto probe = [&root](FakeShell& git) {
+        return run_co(
+            [](FakeShell& shell, const fs::path& dir) -> asio::awaitable<Environment> {
+                co_return co_await probe_environment(shell, dir, "m", "m");
+            },
+            git,
+            root);
+    };
+    FakeShell slow;
+    slow.fail("git", "timed out");
+    CHECK(probe(slow).git == "unknown (git status: timed out)");
+
     FakeShell none;
     none.on("git", 128, "fatal: not a git repository");
-    const fs::path root = d.path();
-    auto envs = run_co(
-        [](FakeShell& with_git,
-           FakeShell& without,
-           const fs::path& r) -> asio::awaitable<std::pair<Environment, Environment>> {
-            auto a = co_await probe_environment(with_git, r, "m", "m");
-            auto b = co_await probe_environment(without, r, "m", "m");
-            co_return std::pair{a, b};
-        },
-        git,
-        none,
-        root);
-    CHECK(envs.first.git == "branch feat/x, 1 changed, 2 untracked");
-    CHECK(envs.second.git == "not a git repository");
-    CHECK(envs.first.date.size() == 10);
-    CHECK(envs.first.render().find("- staff: m") != std::string::npos);
+    CHECK(probe(none).git == "not a git repository");
+
+    FakeShell git;
+    git.on("git status --porcelain=v2 --branch",
+           0,
+           "# branch.oid 1234\n# branch.head feat/x\n# branch.ab +1 -0\n"
+           "1 .M N... 100644 100644 100644 12 12 a.cpp\n"
+           "2 R. N... 100644 100644 100644 12 12 R100 new.cpp\told.cpp\n"
+           "u UU N... 100644 100644 100644 100644 12 12 12 c.cpp\n"
+           "? d.cpp\n? e.cpp\nwarning: a line git prints on stderr\n");
+    const auto env = probe(git);
+    CHECK(env.git == "branch feat/x, 3 changed, 2 untracked");
+    CHECK(env.date.size() == 10);
+    CHECK(env.render().find("- staff: m") != std::string::npos);
+    CHECK(git.commands().size() == 1); // the first request waits for each one
+
+    FakeShell detached;
+    detached.on("git status", 0, "# branch.oid 1234\n# branch.head (detached)\n");
+    CHECK(probe(detached).git == "branch HEAD, 0 changed, 0 untracked");
 }
