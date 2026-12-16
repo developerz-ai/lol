@@ -27,7 +27,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 - A one-line goal is the normal input: the plan writes what it means in this repo (`overview.md` § Scope: in / out / assumptions, each with the file that suggested it). Scope is never an up-front pick.
 - Explore read-only first with `explore` subagents in parallel; every claim in the ask is a premise to check against code + `git log`; a disproved one goes under Risks with the `file:line`.
 - **Preflight**: tools, dependencies, credentials, `gh` auth, a green default branch, services, disk/RAM are checked and fixed now, so `/feature` never stops halfway. Recorded in `overview.md` § Preflight.
-- **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money or real taste goes to the user: one screen of up-front picks, defaults after 60 s ([10](10-ui.md) § Up-front picks).
+- **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money or real taste would go to the user: one screen of up-front picks, defaults after 60 s (planned, not built: [10](10-ui.md) § Up-front picks; today the agent takes its default and reports it).
 - Slice = exclusive file set = what one subagent owns in `/feature`. Two slices needing one file are one slice.
 - Reference, never paste code. Fragments, tables. No checkboxes in `.md`.
 - `status.yml`: `plan, title, status, owner, worked_by, percent, current_focus, slices[], evidence[], works[], tried_failed[], deviations[], next_step, last_updated`.
@@ -80,16 +80,17 @@ Claude Code's `/init`, done properly: read the tree, build files, CI config, tes
 Existing `.claude/` content is kept; lol merges, and reports what it added or changed.
 
 ## `/resume [1-4]` — back to where it was
-Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -r`) shows them, newest first:
+Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -r`) shows them, newest first; `/resume` leaves out the one you are in:
 ```
-1  12 min ago  /feature backups to 3 clouds     stopped: Esc · 2/5 done · PRs 1/3 · 1.2M tok
-2  3 h ago     /planx pricing page              done · plan 2026/12/14/102-pricing-page
-3  yesterday   fix flaky auth test              done · PR #88 merged
-4  2 days ago  /init                            done
+1  12 min ago    /feature backups to 3 clouds    stopped · 1.2M tok
+2  3 h ago       /planx pricing page             done · 310k tok
+3  yesterday     fix flaky auth test             done · 95k tok
 ```
+Planned: progress, PRs and the plan's name per row.
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest.
-- Restores the full history (compacted as stored), the model staff, the cwd/worktree, the todo list, and live background state it can re-attach to (an open PR is re-read with `pr {}`).
-- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed.
+- Restores the full history (compacted as stored, pictures left out), the model, the todo list and the `/undo` steps. An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
+- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. The same holds for a plain goal. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
+- The picker shows how a session ended: `done`, `paused`, or `stopped: <why>`.
 - A finished session resumes as a plain conversation with all its context.
 
 ## `/model [ref]` — pick once, every role follows

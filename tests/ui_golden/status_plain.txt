@@ -1,8 +1,8 @@
 width 200
- spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 3 left · 2.4M tok · ~$3.10 → ~$7
+ spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10 → ~$7
  /goal MCP + web search · opus + glm · 28m · ETA ~40m · PRs 1/4 · 6/9 done · 2.4M tok (subs 860k) · $3.10
 width 100
- spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 3 left · 2.4M tok
+ spec ✓ ── plan ✓ ── merged ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok
  /goal MCP + web… · opus + glm · 28m · ETA ~40m · PRs 1/4 · 6/9 done · 2.4M tok (subs 860k) · $3.10
 width 60
  spec ✓ ─ plan ✓ ─ merged ✓ ─ build ━━━░ ─ ship ○   2.4M tok

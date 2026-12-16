@@ -24,7 +24,7 @@ namespace {
 #define LOL_SESSION_COLUMNS                                                                        \
     "id, parent_id, cwd, repo_root, branch, scope, title, models_json, model, created_at, "        \
     "updated_at, status, message_count, tokens_in, tokens_out, tokens_cached, tokens_subs, "       \
-    "cost_usd"
+    "cost_usd, run_json"
 
 Session read_session(SQLite::Statement& q) {
     const auto parent = q.getColumn(1);
@@ -48,6 +48,7 @@ Session read_session(SQLite::Statement& q) {
                          .cached = q.getColumn(15).getInt64()},
         .tokens_subs = q.getColumn(16).getInt64(),
         .cost_usd = cost.isNull() ? std::nullopt : std::optional(cost.getDouble()),
+        .run_json = q.getColumn(18).getString(),
     };
 }
 
@@ -265,6 +266,10 @@ Result<void> set_status(Db& db, std::int64_t id, std::string_view status) {
     return update_column(db, "UPDATE sessions SET status = ? WHERE id = ?", id, status);
 }
 
+Result<void> set_run(Db& db, std::int64_t id, std::string_view run_json) {
+    return update_column(db, "UPDATE sessions SET run_json = ? WHERE id = ?", id, run_json);
+}
+
 Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json) {
     auto txn = Txn::begin(db);
@@ -340,8 +345,8 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
         bump->reset();
 
         auto q = db.stmt("INSERT INTO messages (session_id, seq, role, content_json, model,"
-                         " tokens_in, tokens_out, tokens_cached, snapshot_tree, complete,"
-                         " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                         " tokens_in, tokens_out, tokens_cached, complete, created_at)"
+                         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
         q->bind(1, session_id);
         q->bind(2, seq);
         q->bind(3, message.role);
@@ -350,13 +355,8 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
         q->bind(6, message.tokens.in);
         q->bind(7, message.tokens.out);
         q->bind(8, message.tokens.cached);
-        if (message.snapshot_tree) {
-            q->bind(9, *message.snapshot_tree);
-        } else {
-            q->bind(9);
-        }
-        q->bind(10, message.complete ? 1 : 0);
-        q->bind(11, to_ms(now));
+        q->bind(9, message.complete ? 1 : 0);
+        q->bind(10, to_ms(now));
         q->exec();
         return db.raw().getLastInsertRowid();
     });
@@ -405,22 +405,6 @@ Result<void> update(Db& db,
     return txn->commit();
 }
 
-Result<void> set_snapshot(Db& db, std::int64_t message_id, std::string_view tree) {
-    auto changed = guard([&] {
-        auto q = db.stmt("UPDATE messages SET snapshot_tree = ? WHERE id = ?");
-        q->bind(1, std::string(tree));
-        q->bind(2, message_id);
-        return q->exec();
-    });
-    if (!changed) {
-        return std::unexpected(changed.error());
-    }
-    if (*changed == 0) {
-        return fail(Code::not_found, std::format("message {} does not exist", message_id));
-    }
-    return {};
-}
-
 Result<void> clear(Db& db, std::int64_t session_id) {
     auto txn = Txn::begin(db);
     if (!txn) {
@@ -444,12 +428,11 @@ Result<void> clear(Db& db, std::int64_t session_id) {
 Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
     return guard([&] {
         auto q = db.stmt("SELECT id, seq, role, content_json, model, tokens_in, tokens_out,"
-                         " tokens_cached, snapshot_tree, complete, created_at FROM messages"
+                         " tokens_cached, complete, created_at FROM messages"
                          " WHERE session_id = ? ORDER BY seq");
         q->bind(1, session_id);
         std::vector<StoredMessage> out;
         while (q->executeStep()) {
-            const auto tree = q->getColumn(8);
             out.push_back(StoredMessage{
                 .id = q->getColumn(0).getInt64(),
                 .seq = q->getColumn(1).getInt64(),
@@ -459,9 +442,8 @@ Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
                 .tokens = Tokens{.in = q->getColumn(5).getInt64(),
                                  .out = q->getColumn(6).getInt64(),
                                  .cached = q->getColumn(7).getInt64()},
-                .snapshot_tree = tree.isNull() ? std::nullopt : std::optional(tree.getString()),
-                .complete = q->getColumn(9).getInt() != 0,
-                .created_at = from_ms(q->getColumn(10).getInt64()),
+                .complete = q->getColumn(8).getInt() != 0,
+                .created_at = from_ms(q->getColumn(9).getInt64()),
             });
         }
         return out;

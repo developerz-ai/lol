@@ -3,18 +3,26 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
-#include "lol/store/snapshots.hpp"
 #include "lol/store/sql.hpp"
 
 #include <sys/stat.h>
+#include <unistd.h>
+
+#include <boost/json/parse.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <format>
-#include <set>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 namespace lol::store {
 
@@ -90,10 +98,94 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
     return removed;
 }
 
+// Exactly what undo writes (FileSnapshots::save, contracts § 12): these keys with these types, and
+// no other. Anything else is someone else's file.
+bool is_undo_record(const boost::json::object& o) {
+    const auto* agent = o.if_contains("agent");
+    const auto* step = o.if_contains("step");
+    const auto* path = o.if_contains("path");
+    if (agent == nullptr || !agent->is_string() || step == nullptr || !step->is_string() ||
+        path == nullptr || !path->is_string() || !path->get_string().starts_with('/')) {
+        return false;
+    }
+    return std::ranges::all_of(o, [](const auto& member) {
+        const auto key = member.key();
+        const auto& value = member.value();
+        return key == "agent" || key == "step" || key == "path" ||
+               (key == "mode" && value.is_int64()) || (key == "after" && value.is_string()) ||
+               (key == "bash" && value.is_bool());
+    });
+}
+
+// What one of undo's records names in its directory: itself, and the copy of the old bytes when
+// the file existed. nullopt = not a record of undo's, or unreadable.
+std::optional<std::vector<fs::path>> named_by(const fs::path& record) {
+    constexpr std::size_t kLargest = std::size_t{64} << 10U; // a path and a few short fields
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(record, ec))) {
+        return std::nullopt;
+    }
+    std::ifstream in(record, std::ios::binary);
+    std::string text(kLargest + 1, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+    if (text.size() > kLargest) {
+        return std::nullopt;
+    }
+    const auto json = boost::json::parse(text, ec);
+    const auto* o = ec ? nullptr : json.if_object();
+    if (o == nullptr || !is_undo_record(*o)) {
+        return std::nullopt;
+    }
+    std::vector<fs::path> names;
+    if (o->contains("mode")) { // last, so that a copy never outlives what names it
+        names.push_back(fs::path(record).replace_extension());
+    }
+    names.push_back(record);
+    return names;
+}
+
 } // namespace
 
-Maintenance::Maintenance(Db& db, Runner& runner, Paths paths, Now now)
-    : db_(&db), runner_(&runner), paths_(std::move(paths)), now_(std::move(now)) {
+Result<bool> remove_snapshots(const fs::path& dir) {
+    if (!real_dir(dir)) {
+        return false;
+    }
+    std::vector<fs::path> ours;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const auto number = entry.path().stem().string();
+        if (entry.path().extension() != ".json" || number.empty() ||
+            !std::ranges::all_of(number, [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        const auto names = named_by(entry.path());
+        if (!names) {
+            return false; // nobody knows what it stands for
+        }
+        ours.insert(ours.end(), names->begin(), names->end());
+    }
+    if (ec) {
+        return fail(Code::io, std::format("cannot list {}: {}", dir.string(), ec.message()));
+    }
+    // One by one and by name, so that nothing else can go: unlink takes no directory and follows
+    // no link, and rmdir takes only an empty one.
+    for (const fs::path& file : ours) {
+        if (!fs::is_regular_file(fs::symlink_status(file, ec))) {
+            continue; // gone, or something the user put there
+        }
+        if (::unlink(file.c_str()) != 0 && errno != ENOENT) {
+            return fail(Code::io,
+                        std::format("cannot remove {}: {}",
+                                    file.string(),
+                                    std::generic_category().message(errno)));
+        }
+    }
+    return !ours.empty() && ::rmdir(dir.c_str()) == 0;
+}
+
+Maintenance::Maintenance(Db& db, Paths paths, Now now)
+    : db_(&db), paths_(std::move(paths)), now_(std::move(now)) {
 }
 
 Result<bool> Maintenance::claim() {
@@ -118,11 +210,10 @@ std::vector<JobResult> Maintenance::run() {
     using Job = Result<std::string> (Maintenance::*)();
     // Order matters: snapshots after sessions (drops what retention pruned), database last
     // (vacuums what the others freed).
-    constexpr std::array<std::pair<std::string_view, Job>, 6> kJobs{{
+    constexpr std::array<std::pair<std::string_view, Job>, 5> kJobs{{
         {"sessions", &Maintenance::sessions},
         {"snapshots", &Maintenance::snapshots},
         {"scratch", &Maintenance::scratch},
-        {"logs", &Maintenance::logs},
         {"heavy", &Maintenance::heavy},
         {"database", &Maintenance::database},
     }};
@@ -187,52 +278,37 @@ Result<std::string> Maintenance::snapshots() {
     const fs::path root = paths_.snapshots();
     std::error_code ec;
     if (!fs::is_directory(root, ec)) {
-        return std::string("no snapshot stores");
+        return std::string("no snapshots");
     }
-    std::vector<fs::path> stores;
+    std::vector<fs::path> dirs;
     for (const auto& entry : fs::directory_iterator(root, ec)) {
-        if (entry.path().extension() == ".git" && entry.is_directory(ec)) {
-            stores.push_back(entry.path());
-        }
+        dirs.push_back(entry.path());
     }
     if (ec) {
         return fail(Code::io, std::format("cannot list {}: {}", root.string(), ec.message()));
     }
     int dropped = 0;
-    int deleted = 0;
-    for (const fs::path& store : stores) {
-        Snapshots snaps(*runner_, store, store.parent_path());
-        auto ids = snaps.sessions();
-        if (!ids) {
-            return std::unexpected(ids.error());
+    for (const fs::path& dir : dirs) {
+        const auto name = dir.filename().string();
+        std::int64_t id = 0;
+        std::from_chars(name.data(), name.data() + name.size(), id);
+        if (id <= 0 || std::to_string(id) != name) {
+            continue; // not a session's: whatever the user keeps here is theirs
         }
-        int kept = 0;
-        for (const std::int64_t id : *ids) {
-            auto session = sessions::get(*db_, id);
-            if (session) {
-                ++kept;
-                continue;
-            }
-            if (session.error().code != Code::not_found) {
-                return std::unexpected(session.error());
-            }
-            if (auto done = snaps.drop_session(id); !done) {
-                return std::unexpected(done.error());
-            }
-            ++dropped;
+        const auto session = sessions::get(*db_, id);
+        if (session) {
+            continue;
         }
-        if (kept == 0) {
-            fs::remove_all(store, ec);
-            if (ec) {
-                return fail(Code::io,
-                            std::format("cannot remove {}: {}", store.string(), ec.message()));
-            }
-            ++deleted;
-        } else if (auto done = snaps.gc(); !done) {
-            return std::unexpected(done.error());
+        if (session.error().code != Code::not_found) {
+            return std::unexpected(session.error());
         }
+        const auto removed = remove_snapshots(dir);
+        if (!removed) {
+            return std::unexpected(removed.error());
+        }
+        dropped += *removed ? 1 : 0;
     }
-    return std::format("dropped {} session snapshots, deleted {} empty stores", dropped, deleted);
+    return std::format("dropped the snapshots of {} deleted sessions", dropped);
 }
 
 Result<std::string> Maintenance::scratch() {
@@ -258,34 +334,6 @@ Result<std::string> Maintenance::scratch() {
         removed += *swept;
     }
     return std::format("removed {} scratch files", removed);
-}
-
-Result<std::string> Maintenance::logs() {
-    const fs::path dir = paths_.logs();
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) {
-        return std::string("no logs");
-    }
-    std::vector<std::pair<TimePoint, fs::path>> files;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (entry.is_regular_file(ec) && !entry.is_symlink(ec)) {
-            files.emplace_back(modified(entry.path()).value_or(TimePoint{}), entry.path());
-        }
-    }
-    if (ec) {
-        return fail(Code::io, std::format("cannot list {}: {}", dir.string(), ec.message()));
-    }
-    std::ranges::sort(files, std::ranges::greater{});
-    int removed = 0;
-    for (std::size_t i = kLogsKept; i < files.size(); ++i) {
-        if (!fs::remove(files[i].second, ec) || ec) {
-            return fail(
-                Code::io,
-                std::format("cannot remove {}: {}", files[i].second.string(), ec.message()));
-        }
-        ++removed;
-    }
-    return std::format("removed {} old logs", removed);
 }
 
 Result<std::string> Maintenance::heavy() {

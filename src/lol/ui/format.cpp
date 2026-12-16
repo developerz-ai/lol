@@ -93,7 +93,7 @@ std::string money(double usd) {
 }
 
 std::string money_short(double usd) {
-    if (usd < 0.5) {
+    if (usd < 1) {
         return "<$1";
     }
     return std::format("${:.0f}", usd);
@@ -119,27 +119,6 @@ std::string ago(std::chrono::seconds d) {
 std::string clock_hm(std::chrono::system_clock::time_point t) {
     const auto tm = local_tm(t);
     return std::format("{:02}:{:02}", tm.tm_hour, tm.tm_min);
-}
-
-std::string clock_hms(std::chrono::system_clock::time_point t) {
-    const auto tm = local_tm(t);
-    return std::format("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
-}
-
-std::string log_line(const LogLine& line, const Style& style) {
-    std::string head = "[";
-    head += line.model;
-    head += ' ';
-    head += style.paint(Tone::cyan, line.agent);
-    if (!line.step.empty()) {
-        head += ' ';
-        head += style.paint(Tone::magenta, line.step);
-    }
-    head += ' ';
-    head += style.paint(Tone::dim, line.time);
-    head += "] ";
-    head += line.text;
-    return head;
 }
 
 } // namespace lol::ui::show

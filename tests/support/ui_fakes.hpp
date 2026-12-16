@@ -209,6 +209,18 @@ private:
         case 'r':
         case 'n':
             break;
+        case 't': // the stack of window titles
+            REQUIRE(ps.size() == 2);
+            REQUIRE(ps.at(1) == 2);
+            if (ps.at(0) == 22) {
+                kept_titles_.push_back(title_);
+            } else {
+                REQUIRE(ps.at(0) == 23);
+                REQUIRE_FALSE(kept_titles_.empty());
+                title_ = kept_titles_.back();
+                kept_titles_.pop_back();
+            }
+            break;
         default:
             FAIL("unexpected CSI final byte: " << final);
         }
@@ -294,6 +306,7 @@ private:
     bool wrap_pending_ = false;
     std::pair<std::size_t, std::size_t> saved_{0, 0};
     std::string title_;
+    std::vector<std::string> kept_titles_;
     std::string pending_;
     int bells_ = 0;
     int sync_begins_ = 0;

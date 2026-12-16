@@ -1,15 +1,27 @@
+#include "lol/agent/commands.hpp"
+#include "lol/agent/history.hpp"
 #include "lol/app/input.hpp"
 #include "lol/app/json_events.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/pulser.hpp"
 #include "lol/app/run.hpp"
+#include "lol/app/run_board.hpp"
 #include "lol/app/session.hpp"
 #include "lol/provider/router.hpp"
+#include "lol/ui/format.hpp"
+#include "lol/ui/pulse.hpp"
+#include "lol/ui/status.hpp"
+#include "lol/ui/terminal.hpp"
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <condition_variable>
 #include <cstdio>
-#include <print>
+#include <format>
+#include <mutex>
+#include <thread>
 
 namespace lol::app {
 
@@ -18,20 +30,163 @@ namespace {
 constexpr std::size_t kMaxStdin = 8UZ * 1024 * 1024;
 
 void print_error(const Error& e) {
-    std::println(stderr, "lol: {}", e.message);
+    tell_stderr(std::format("lol: {}\n", e.message));
     if (!e.fix.empty()) {
-        std::println(stderr, "fix: {}", e.fix);
+        tell_stderr(std::format("fix: {}\n", e.fix));
     }
 }
 
 // A run whose --json stream lost an event did not deliver its result: never exit 0 then.
 int finish(const JsonEvents& events, const cli::Run& run, Exit exit) {
     if (run.json && events.failed()) {
-        std::println(stderr, "lol: --json: an event could not be written to stdout");
+        tell_stderr("lol: --json: an event could not be written to stdout\n");
         return exit == Exit::done ? code(Exit::stopped) : code(exit);
     }
     return code(exit);
 }
+
+// `done` as its fragments: `net merged (#12) · config green`.
+std::vector<std::string> fragments(std::string_view text) {
+    constexpr std::string_view kSeparator = " · ";
+    std::vector<std::string> out;
+    while (!text.empty()) {
+        const auto at = std::min(text.find(kSeparator), text.size());
+        if (at > 0) {
+            out.emplace_back(text.substr(0, at));
+        }
+        text.remove_prefix(std::min(at + kSeparator.size(), text.size()));
+    }
+    return out;
+}
+
+std::int64_t seconds_of(std::chrono::minutes m) {
+    return std::chrono::duration_cast<std::chrono::seconds>(m).count();
+}
+
+JsonEvents::Pulse event_of(const Pulser::Written& written) {
+    const auto& [pulse, state] = written;
+    JsonEvents::Pulse e;
+    e.done = fragments(pulse.done);
+    e.now = fragments(pulse.now);
+    e.next = fragments(pulse.next);
+    e.eta_s = pulse.eta.transform(seconds_of);
+    e.eta_range_s = pulse.range.transform(seconds_of);
+    for (const auto& pr : state.prs) {
+        ++(pr.state == "merged" ? e.prs_merged : e.prs_open);
+    }
+    return e;
+}
+
+// What a run without a terminal UI still tells: the status every 30 s and the 10-minute pulse, as
+// --json events or on stderr (the status only when someone watches it there). From its
+// construction to its end, on a thread of its own.
+class Beacon {
+public:
+    Beacon(Session& session, RunBoard& board, JsonObserver* json)
+        : session_(session)
+        , board_(board)
+        , json_(json)
+        , watched_(::isatty(STDERR_FILENO) != 0)
+        , pulser_(session.io().get_executor(),
+                  session.hub(),
+                  [this](auto written) { pulse_written(written); })
+        , ticker_([this](const std::stop_token& stop) { work(stop); }) {}
+
+    // The run is over: no pulse of it, and the --json stream gets its last numbers.
+    void end() {
+        ticker_.request_stop();
+        ticker_.join();
+        pulser_.cancel();
+        if (json_ != nullptr) {
+            status();
+        }
+    }
+
+private:
+    void work(const std::stop_token& stop) {
+        std::mutex mutex;
+        std::condition_variable_any wait;
+        std::unique_lock lock(mutex);
+        auto schedule = ui::PulseSchedule{pulse_interval()};
+        for (int tick = 1; !wait.wait_for(
+                 lock, stop, std::chrono::seconds{1}, [&] { return stop.stop_requested(); });
+             ++tick) {
+            if (tick % kStatusEvery == 0) {
+                status();
+            }
+            const auto state = board_.pulse_state();
+            if (schedule.due(state.elapsed, ui::fingerprint(state)) && !session_.over_budget()) {
+                (void)pulser_.start(session_.compact_model(), state, board_.pace());
+            }
+        }
+    }
+
+    void status() {
+        const auto v = view();
+        if (json_ != nullptr) {
+            json_->status({.tokens = static_cast<std::int64_t>(v.tokens),
+                           .tokens_subs = static_cast<std::int64_t>(v.tokens_subs),
+                           .cost_usd = v.cost.usd,
+                           .eta_s = v.eta.transform([](auto d) { return std::int64_t{d.count()}; }),
+                           .prs_merged = v.prs_merged,
+                           .prs_opened = v.prs_opened,
+                           .done_items = v.done,
+                           .total_items = v.total});
+        } else if (watched_) {
+            say({ui::status_line(v, width(), ui::Style{})});
+        }
+    }
+
+    void pulse_written(const std::expected<Pulser::Written, std::string>& written) {
+        if (!written) {
+            log::warn("pulse: {}", written.error());
+            return;
+        }
+        if (const auto& eta = written->pulse.eta) {
+            board_.set_eta(*eta);
+        }
+        if (json_ != nullptr) {
+            json_->pulse(event_of(*written));
+            return;
+        }
+        const auto v = view();
+        say(ui::render_pulse(
+            written->pulse,
+            written->state,
+            {.tokens = v.tokens, .tokens_subs = v.tokens_subs, .cost_usd = v.cost.usd},
+            ui::show::clock_hm(std::chrono::system_clock::now()),
+            width(),
+            ui::Style{}));
+    }
+
+    [[nodiscard]] ui::RunView view() {
+        auto v = board_.view(session_.ledger().totals(), session_.compact_at());
+        v.fuel = session_.fuel();
+        return v;
+    }
+
+    [[nodiscard]] static std::size_t width() {
+        return ui::terminal_size(STDERR_FILENO).value_or(ui::Size{}).cols;
+    }
+
+    // One write per block, so a status and a pulse never mix.
+    void say(const std::vector<std::string>& lines) const {
+        std::string text;
+        for (const auto& l : lines) {
+            text += session_.scrubber().scrub(l) + "\n";
+        }
+        tell_stderr(text);
+    }
+
+    static constexpr int kStatusEvery = 30; // seconds
+
+    Session& session_;
+    RunBoard& board_;
+    JsonObserver* json_;
+    bool watched_;
+    Pulser pulser_;
+    std::jthread ticker_; // last: stops before the rest goes
+};
 
 } // namespace
 
@@ -69,12 +224,18 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                           return session_ptr->price(model_ref, usage);
                       });
 
-    auto session =
-        Session::open(Launch{.run = run, .cwd = cwd, .pick = {}}, run.json ? &json : nullptr);
+    RunBoard board([&session_ptr](std::string_view model_ref,
+                                  const provider::Usage& usage) -> std::optional<double> {
+        return session_ptr == nullptr ? std::nullopt : session_ptr->price(model_ref, usage);
+    }); // outlives the session, whose agents report to it to the end
+    auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = {}, .resume_id = {}},
+                                 run.json ? &json : nullptr);
     if (!session) {
         return setup_failed(session.error());
     }
     session_ptr = session->get();
+    StderrObserver standstill; // a parked run looks hung otherwise
+    (*session)->observers().add(standstill);
     scrubber = &(*session)->scrubber();
     if (run.json) {
         const auto& staff = (*session)->staff();
@@ -85,8 +246,18 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                                          .judge = staff.judge});
     }
 
-    auto outcome = (*session)->run_line(prompt);
-    (*session)->stop_agents(); // nothing speaks after the report or the `done` event
+    (*session)->observers().add(board);
+    const auto invocation = agent::parse_input(prompt, agent::imports::CommandCatalog{});
+    board.begin(std::string{agent::first_line((*session)->scrubber().scrub(prompt))},
+                invocation.name,
+                (*session)->ledger().totals());
+    Outcome outcome;
+    {
+        Beacon beacon(**session, board, run.json ? &json : nullptr); // gone before the session
+        outcome = (*session)->run_line(prompt);
+        (*session)->stop_agents(); // nothing speaks after the report or the `done` event
+        beacon.end();
+    }
     if ((*session)->over_budget() && outcome.exit == Exit::done) {
         outcome.exit = Exit::budget; // a background agent spent past the cap meanwhile
     }
@@ -101,12 +272,12 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         delivered = std::fflush(stdout) == 0 && delivered;
     }
     if (outcome.exit == Exit::budget) {
-        std::println(stderr, "lol: stopped at a budget cap (--max-turns / --max-cost)");
+        tell_stderr("lol: stopped at a budget cap (--max-turns / --max-cost)\n");
     }
     session->reset();
     log::close();
     if (!delivered) {
-        std::println(stderr, "lol: the report could not be written to stdout");
+        tell_stderr("lol: the report could not be written to stdout\n");
         return outcome.exit == Exit::done ? code(Exit::stopped) : code(outcome.exit);
     }
     return finish(events, run, outcome.exit);

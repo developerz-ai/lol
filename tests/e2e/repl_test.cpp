@@ -210,15 +210,16 @@ TEST_CASE("e2e: Esc while a line is still being prepared starts no turn", "[e2e]
     }
 }
 
-TEST_CASE("e2e: main and an agent whose tool calls share an id each keep their line", "[e2e]") {
+TEST_CASE("e2e: main and an agent whose tool calls share an id are told apart", "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
     model.main({
         {Call{"same", "task", R"({"role":"worker","prompt":"AGENT-A say where you are"})"}},
         {Say{"all done\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: "
              "nothing."}},
     });
-    model.agent("AGENT-A",
-                {{Call{"same", "bash", R"({"command":"echo from-the-agent"})"}}, {Say{"here"}}});
+    model.agent(
+        "AGENT-A",
+        {{Call{"same", "bash", R"({"command":"echo from-the-agent; exit 4"})"}}, {Say{"here"}}});
     model.judge({ScriptedModel::met()});
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
@@ -231,7 +232,12 @@ TEST_CASE("e2e: main and an agent whose tool calls share an id each keep their l
     INFO(lol->out());
     INFO(model.misses_text());
     CHECK(done);
-    CHECK(lol->out().contains("worker:1 bash echo from-the-agent"));
-    CHECK(lol->out().contains(" task"));
+    // The agent's failed call is its own: no line of main's says it, and main's `task` did not
+    // fail.
+    CHECK_FALSE(lol->out().contains("✗ bash"));
+    CHECK_FALSE(lol->out().contains("✗ task"));
+    CHECK(lol->write("\x0f")); // Ctrl-O lists both
+    CHECK(lol->wait_for_output("✗ bash echo from-the-agent; exit 4 (exit 4)", 30s));
+    CHECK(lol->wait_for_output("✓ task worker", 30s));
     REQUIRE(quit(*lol).has_value());
 }

@@ -6,22 +6,26 @@
 
 using namespace lol::app;
 
-TEST_CASE("app: osc_title strips control characters so a title cannot inject escapes", "[app]") {
-    CHECK(osc_title("a\x1b]0;evil\x07z\n") == "\x1b]0;a]0;evilz\a");
-}
-
 TEST_CASE("app: title_text follows the fleet layout", "[app]") {
-    TitleState s{.repo = "treasury",
-                 .state = RunState::working,
-                 .stage = "build",
-                 .percent = 60,
-                 .eta_s = 25 * 60,
-                 .prs_left = 2,
-                 .reason = {}};
-    CHECK(title_text(s) == "lol · treasury · build 60% · ~25m · 2 PRs");
-    s.prs_left = 1;
-    s.eta_s = 2 * 3600 + 10;
-    CHECK(title_text(s) == "lol · treasury · build 60% · ~2h · 1 PR");
+    TitleState s;
+    s.repo = "treasury";
+    s.state = RunState::working;
+    CHECK(title_text(s) == "lol · treasury"); // nothing known yet: nothing made up
+    s.stage = "build";
+    s.percent = 60;
+    s.eta_s = 25 * 60;
+    s.prs_open = 2;
+    s.cost_usd = 3.1;
+    CHECK(title_text(s) == "lol · treasury · build 60% · ~25m · 2 PRs · ~$3");
+    s.prs_open = 1;
+    s.eta_s = 2 * 3600;
+    s.cost_usd.reset();
+    CHECK(title_text(s) == "lol · treasury · build 60% · ~2h00m · 1 PR");
+    s.state = RunState::paused;
+    CHECK(title_text(s) == "⏸ lol · treasury · paused");
+    s.state = RunState::parked;
+    s.reason = "14:05";
+    CHECK(title_text(s) == "⏸ lol · treasury · resumes 14:05");
     s.state = RunState::done;
     CHECK(title_text(s) == "✓ lol · treasury · done");
     s.state = RunState::blocked;
@@ -36,37 +40,4 @@ TEST_CASE("app: the bell rings once on entering a final state", "[app]") {
     CHECK(rings_bell(RunState::working, RunState::blocked));
     CHECK(rings_bell(RunState::working, RunState::stopped));
     CHECK_FALSE(rings_bell(RunState::done, RunState::done));
-}
-
-TEST_CASE("app: TitleWriter writes only changes, and nothing when disabled", "[app]") {
-    std::string out;
-    TitleWriter off{[&](std::string_view s) { out += s; }, false};
-    off.update(TitleState{.repo = "r",
-                          .state = RunState::done,
-                          .stage = {},
-                          .percent = {},
-                          .eta_s = {},
-                          .prs_left = 0,
-                          .reason = {}});
-    CHECK(out.empty());
-
-    TitleWriter on{[&](std::string_view s) { out += s; }, true};
-    TitleState s{.repo = "r",
-                 .state = RunState::working,
-                 .stage = {},
-                 .percent = {},
-                 .eta_s = {},
-                 .prs_left = 0,
-                 .reason = {}};
-    on.update(s);
-    CHECK(out == "\x1b]0;lol · r\a");
-    out.clear();
-    on.update(s);
-    CHECK(out.empty());
-    s.state = RunState::done;
-    on.update(s);
-    CHECK(out == "\x1b]0;✓ lol · r · done\a\a");
-    out.clear();
-    on.reset();
-    CHECK(out == "\x1b]0;lol\a");
 }

@@ -919,6 +919,25 @@ TEST_CASE("client: TLS with a trusted CA, then session resumption", "[net][clien
     CHECK(client.stats().tls_resumed == 1);
 }
 
+TEST_CASE("client: connections that resume one TLS session at a time each get a copy",
+          "[net][client][tls][concurrency]") {
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok("secure", "Connection: close\r\n"); },
+                            &ca);
+    const TempDir dir;
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = ca.write_ca(dir.path())});
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value()); // leaves its session
+    // OpenSSL marks a session it resumed as used up. While this connection lives, that must be its
+    // own copy: the cached one, which other threads resume too, is never written to.
+    const auto open = run(ioc, client.open({.url = server.url()}));
+    REQUIRE(open.has_value());
+    CHECK(client.stats().tls_resumed == 1);
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().tls_handshakes == 3);
+    CHECK(client.stats().tls_resumed == 2);
+}
+
 TEST_CASE("client: TLS by host name through the DNS cache and happy eyeballs",
           "[net][client][tls]") {
     const auto ca = TestCa::generate();

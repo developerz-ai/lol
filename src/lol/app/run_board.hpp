@@ -1,0 +1,145 @@
+#pragma once
+
+#include "lol/agent/ports.hpp"
+#include "lol/app/observers.hpp"
+#include "lol/provider/message.hpp"
+#include "lol/tools/state.hpp"
+#include "lol/ui/panel.hpp"
+#include "lol/ui/pulse.hpp"
+#include "lol/ui/report.hpp"
+#include "lol/ui/status.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace lol::app {
+
+// What is known about the run in flight, gathered from the agents' events: the one source of the
+// status line, the flight map, the agent rows, the pulse's state, the title and the done report.
+// It holds facts only (what a tool, a provider or the judge said); what it does not know stays
+// unset. Any thread.
+class RunBoard final : public agent::Observer {
+public:
+    using Clock = std::function<std::chrono::steady_clock::time_point()>;
+    // The price of a usage on a model ref, when the catalog knows it.
+    using Price = std::function<std::optional<double>(std::string_view model_ref,
+                                                      const provider::Usage& usage)>;
+
+    explicit RunBoard(Price price, Clock clock = [] { return std::chrono::steady_clock::now(); });
+
+    // A new run: the last one's facts go. `command` is `feature`, `planx`, … or empty for a plain
+    // goal. `spent` is the session's total before it.
+    void begin(std::string goal, std::string_view command, const Ledger::Totals& spent);
+    // The run goes on after a pause: its facts and its time stay.
+    void go_on();
+    // The checklist a resumed run already had.
+    void seed_todo(const std::vector<tools::TodoItem>& items);
+    // The run stopped or paused: its clock stops.
+    void stop();
+
+    // The running totals are the session's; everything else is this run's.
+    // `compact_at`: the context size main compacts at, for the `ctx ↻` mark just before it.
+    [[nodiscard]] ui::RunView view(const Ledger::Totals& spent,
+                                   std::optional<std::int64_t> compact_at);
+    // Subagents in the order they started; with `main`, the main agent first (the Ctrl-T table).
+    [[nodiscard]] std::vector<ui::AgentRow> rows(bool main = false) const;
+    [[nodiscard]] ui::PulseSnapshot pulse_state() const;
+    // The pace estimate: items left × the time a finished one took. Unset until one finished.
+    [[nodiscard]] std::optional<std::chrono::seconds> pace() const;
+    // The pulse's estimate replaces the pace from now on.
+    void set_eta(std::optional<std::chrono::seconds> eta);
+    // The done report: what this run used, changed, checked and left open.
+    [[nodiscard]] ui::Report report(std::string outcome, const Ledger::Totals& spent) const;
+    // The last tool calls, newest last (Ctrl-O).
+    [[nodiscard]] std::vector<ui::ToolLine> recent() const;
+    // Out of fuel until then; unset when the time has passed or nothing is parked.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> parked_until() const;
+
+    void on_tool(std::string_view agent, const provider::ToolCall& call) override;
+    void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
+    void on_agent(std::string_view name,
+                  std::string_view role,
+                  agent::AgentPhase state,
+                  std::string_view model,
+                  const std::vector<std::string>& files) override;
+    void
+    on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
+    void on_judge(const agent::Verdict& verdict) override;
+    void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
+    void on_park(std::chrono::system_clock::time_point until) override;
+
+private:
+    using TimePoint = std::chrono::steady_clock::time_point;
+
+    struct Agent {
+        ui::AgentRow row;
+        TimePoint started;
+        bool unpriced = false; // a reply of unknown cost: a sum without it would mislead
+    };
+
+    struct File {
+        int added = 0;
+        int removed = 0;
+    };
+
+    struct Todo {
+        std::string text;
+        std::string status;
+    };
+
+    // All of one run; begin() starts over with a fresh one.
+    struct Run {
+        std::string goal;
+        std::string command;
+        Ledger::Totals before{};
+        std::vector<Agent> agents; // main first
+        std::vector<Todo> todo;
+        std::vector<std::pair<std::string, std::chrono::seconds>> finished; // items, with time
+        ui::PaceEta pace;
+        ui::CostProjection projection;
+        std::vector<std::string> done_when;
+        std::vector<std::string> gaps;
+        bool met = false;
+        std::vector<ui::PrState> prs;
+        std::vector<std::pair<std::string, File>> files; // in the order first changed
+        std::vector<std::string> checks;                 // run since the last change
+        bool spec = false;                               // wrote docs/idea/
+        bool plan = false;                               // wrote docs/plans/
+        bool built = false;                              // changed anything else
+        std::size_t plan_prs = 0;                        // PRs opened before it built anything
+        std::optional<std::pair<TimePoint, std::chrono::seconds>> eta; // when said, what
+        std::int64_t main_context = 0; // tokens main's last request carried
+    };
+
+    [[nodiscard]] std::chrono::seconds elapsed_locked() const;
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> parked_locked() const;
+    [[nodiscard]] std::vector<ui::Stage> stages_locked() const;
+    [[nodiscard]] std::pair<int, int> progress_locked() const;
+    [[nodiscard]] std::uint64_t subs_tokens_locked() const;
+    Agent& agent_locked(std::string_view name);
+    void set_todo_locked(const provider::ToolCall& call);
+    void set_pr_locked(int number, bool merged);
+    void forget_calls_locked(std::string_view agent);
+    void note_file_locked(std::string path, int added, int removed);
+
+    Price price_;
+    Clock clock_;
+    mutable std::mutex mutex_;
+    Run run_;
+    std::chrono::seconds before_pause_{};
+    std::optional<TimePoint> since_; // unset: the clock stands still
+    std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent, call id
+    std::deque<ui::ToolLine> recent_;
+    std::optional<std::chrono::system_clock::time_point> parked_;
+};
+
+} // namespace lol::app

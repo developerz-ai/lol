@@ -55,10 +55,27 @@ void RegistryToolbox::begin_turn(std::string_view agent) {
     ++state(agent).turn;
 }
 
+void RegistryToolbox::begin_step(std::string_view agent) {
+    ++state(agent).step;
+}
+
+// A directory that is gone since (a removed worktree) is no place to run anything in.
+std::filesystem::path RegistryToolbox::cwd(std::string_view agent,
+                                           const std::filesystem::path& start) {
+    const auto& moved = state(agent).cwd;
+    std::error_code ec;
+    return !moved.empty() && std::filesystem::is_directory(moved, ec) ? moved : start;
+}
+
+std::shared_ptr<tools::Reminders> RegistryToolbox::reminders(std::string_view agent) {
+    return state(agent).reminders;
+}
+
 boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider::ToolCall& call,
                                                                  const agent::CallContext& ctx) {
     auto& agent_state = state(ctx.agent);
-    tools::Ctx tool_ctx{.cwd = ctx.cwd,
+    const auto dir = cwd(ctx.agent, ctx.cwd);
+    tools::Ctx tool_ctx{.cwd = dir,
                         .repo_root = where_.repo_root,
                         .scratch_dir = where_.scratch_dir,
                         .session_id = where_.session_id,
@@ -72,13 +89,22 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
         call.raw_args.empty() ? boost::json::value(call.args) : boost::json::value(call.raw_args);
     const bool known = registry_.find(call.name) != nullptr;
     auto result = co_await executor_.call(call.name, args, tool_ctx);
+    if (tool_ctx.cwd != dir) { // only bash moves it, and bash runs alone in its step
+        agent_state.cwd = tool_ctx.cwd;
+    }
     // Unknown tools and args that fail schema repair count toward the agent's model switch.
     const bool malformed = result.is_error && (!known || !call.raw_args.empty());
+    std::optional<provider::Image> image;
+    if (result.image) {
+        image = provider::Image{.media_type = std::move(result.image->media_type),
+                                .base64 = std::move(result.image->base64)};
+    }
     co_return agent::CallOutcome{.result =
                                      provider::ToolResult{.call_id = call.id,
                                                           .content = std::move(result.content),
                                                           .is_error = result.is_error},
-                                 .malformed = malformed};
+                                 .malformed = malformed,
+                                 .image = std::move(image)};
 }
 
 } // namespace lol::app

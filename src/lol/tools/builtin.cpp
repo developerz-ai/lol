@@ -1,5 +1,10 @@
 #include "lol/tools/builtin.hpp"
 
+#include "lol/tools/services.hpp"
+
+#include <array>
+#include <format>
+#include <string_view>
 #include <utility>
 
 namespace lol::tools {
@@ -43,6 +48,32 @@ std::expected<void, std::string> register_builtins(Registry& registry, BuiltinOp
         }
     }
     return {};
+}
+
+std::vector<std::string> unmet_needs(const Registry& registry, const Services& services) {
+    struct Need {
+        std::string_view tool;
+        std::string_view service;
+        bool met;
+    };
+
+    const std::array needs{
+        Need{"bash", "the heavy queue", services.heavy != nullptr || services.bash.external_heavy},
+        Need{"skill", "the skills index", services.skills != nullptr},
+        Need{"undo", "snapshots", services.snapshots != nullptr},
+        Need{"web", "an HTTP client", services.http != nullptr},
+        Need{"web", "a search backend", services.search != nullptr},
+        Need{"web", "a summarizer", services.summarizer != nullptr},
+        Need{"pr", "gh", services.gh != nullptr},
+        Need{"pr_write", "gh", services.gh != nullptr},
+    };
+    std::vector<std::string> missing;
+    for (const auto& need : needs) {
+        if (!need.met && registry.find(need.tool) != nullptr) {
+            missing.push_back(std::format("{} needs {}", need.tool, need.service));
+        }
+    }
+    return missing;
 }
 
 } // namespace lol::tools

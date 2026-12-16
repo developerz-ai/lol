@@ -9,16 +9,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-// The few screens lol drives itself: the fuzzy picker (`/model`, `/resume`) and the up-front
-// picks (10-ui § Up-front picks). Each is a pure state machine (keys in, rows out) plus a small
-// loop that runs it on a Screen with a KeySource.
+// The one screen lol drives itself: the fuzzy picker (`/model`, `/resume`), a pure state machine
+// (keys in, rows out) plus a small loop that runs it on a Screen with a KeySource.
 namespace lol::ui {
 
 // fzf-style score of `candidate` for `query`: every space-separated term must match as an ordered
@@ -65,59 +63,15 @@ private:
     std::optional<std::size_t> picked_;
 };
 
-// One question asked before a run starts; options[0] is the recommended default.
+// A `/resume` row: `1  12 min ago  /feature backups   stopped · 1.2M tok`.
 // `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
 // leave fields out; clang-tidy calls it redundant.
-// NOLINTBEGIN(readability-redundant-member-init)
-struct Pick {
-    std::string question{};
-    std::vector<std::string> options{};
-    std::size_t chosen = 0;
-};
-
-// NOLINTEND(readability-redundant-member-init)
-
-class PicksForm {
-public:
-    explicit PicksForm(std::vector<Pick> picks);
-
-    // ←/→ change the current row's answer, ↑/↓ or 1–9 move between rows, Enter or Esc accept
-    // everything as shown, Ctrl-C cancels.
-    FormState key(const Key& key);
-
-    // True for a key that does something (an arrow, a digit naming a row, Enter, Esc, Ctrl-C/D):
-    // only those mark the form touched and restart the idle deadline of `run_picks`.
-    [[nodiscard]] bool acts(const Key& key) const noexcept;
-
-    [[nodiscard]] const std::vector<Pick>& picks() const noexcept { return picks_; }
-
-    [[nodiscard]] bool touched() const noexcept { return touched_; }
-
-    // `accept_in`: the countdown to the automatic accept, shown as `defaults in N s` while
-    // untouched and `accepting in N s` after a key acted; nullopt shows none.
-    [[nodiscard]] std::vector<std::string> render(std::size_t width,
-                                                  std::optional<std::chrono::seconds> accept_in,
-                                                  const Style& style) const;
-
-private:
-    std::vector<Pick> picks_;
-    std::size_t row_ = 0;
-    bool touched_ = false;
-};
-
-// A `/resume` row: `1  12 min ago  /feature backups   stopped: Esc · 2/5 done · PRs 1/3 · 1.2M
-// tok`.
 // NOLINTBEGIN(readability-redundant-member-init)
 struct SessionSummary {
     std::chrono::seconds age{};
     std::string title{};
     std::string status{}; // done · stopped: Esc · failed
-    int done = 0;
-    int total = 0;
-    int prs_merged = 0;
-    int prs_planned = 0;
     std::uint64_t tokens = 0;
-    std::string note{}; // `PR #88 merged`, `plan 2026/12/14/102-pricing-page`
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -151,18 +105,5 @@ run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style);
                                                                  KeySource& keys,
                                                                  std::span<const ModelChoice> all,
                                                                  const Style& style);
-
-using Clock = std::function<std::chrono::steady_clock::time_point()>;
-
-// Shows the up-front picks; untouched for `timeout` → the defaults, and `timeout` idle after the
-// last key that acted → the picks as shown, so the wait always ends. Returns the chosen index per
-// pick. Ctrl-C → Code::cancelled.
-[[nodiscard]] std::expected<std::vector<std::size_t>, Error> run_picks(
-    Screen& screen,
-    KeySource& keys,
-    PicksForm& form,
-    const Style& style,
-    std::chrono::seconds timeout = std::chrono::seconds{60},
-    const Clock& now = [] { return std::chrono::steady_clock::now(); });
 
 } // namespace lol::ui

@@ -18,13 +18,16 @@
 #include "lol/app/observers.hpp"
 #include "lol/app/shell.hpp"
 #include "lol/app/startup.hpp"
+#include "lol/app/tool_services.hpp"
 #include "lol/app/toolbox.hpp"
+#include "lol/app/unfinished.hpp"
 #include "lol/app/web_http.hpp"
 #include "lol/cli.hpp"
 #include "lol/config/config.hpp"
 #include "lol/config/keys.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/guards/guards.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/prompt/library.hpp"
 #include "lol/provider/net_transport.hpp"
@@ -32,14 +35,18 @@
 #include "lol/store/paths.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/store/usage.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/tasks.hpp"
+#include "lol/tools/undo.hpp"
 #include "lol/tools/web/search.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 
@@ -73,12 +80,15 @@ struct Launch {
     cli::Run run;
     std::filesystem::path cwd;
     PickSession pick; // empty without a terminal: a bare `-r` then lists the choices
+    std::optional<std::int64_t> resume_id{}; // exactly this session (/resume), whatever `run` says
 };
 
 // The outcome of one judged or plain run, mapped to lol's exit codes (contracts § 13).
 struct Outcome {
     Exit exit = Exit::done;
     std::string report;
+    bool paused = false;   // Esc ended the step: the next plain line goes on with the same run
+    std::string blocked{}; // only a person can fix it (payment, a refused key), and what it is
 };
 
 // What the configured providers serve now (cached 24 h).
@@ -106,10 +116,26 @@ public:
 
     // One line of input (a goal, `/feature …`, `/planx …`): prepares it and drives the agent
     // to the end (judged runs to a verdict). Blocks the calling thread, never an io thread.
+    // A plain line while a run is unfinished() goes on with that run, its goal unchanged;
+    // `/goal`, any other command and a skill replace it.
     [[nodiscard]] Outcome run_line(const std::string& line);
 
-    // Esc: aborts the running turn (any thread).
+    // The run in progress, or the one that Esc, an error, a cap or a crash left. Any thread.
+    [[nodiscard]] std::optional<Unfinished> unfinished() const;
+    // Goes on with it when nobody typed anything: after a resume, when it is not paused.
+    [[nodiscard]] Outcome continue_run();
+
+    // `waker` is called (any thread) when a background command, a `pr` wait or a subagent has
+    // something for main and no run is in flight to hear it. run_wake() is the turn that hears
+    // it; while a run is paused it does nothing, and the next line brings the news instead.
+    void on_wake(std::function<void()> waker);
+    [[nodiscard]] Outcome run_wake();
+
+    // Esc: aborts the running turn or /compact and stops every subagent, also one whose run is
+    // over (any thread). Background commands and `pr` waits go on. With no run in flight the next
+    // one starts cancelled, until clear_cancel(): the caller clears it when it accepts a line.
     void cancel();
+    void clear_cancel();
 
     // Leaving lol: cancels the run and ends every process group a tool started (TERM, then KILL
     // after `grace`), so a foreground command cannot hold the exit. Any thread.
@@ -120,9 +146,69 @@ public:
 
     // ↑ on an empty prompt: takes the last queued line back, if the agent has not read it yet.
     [[nodiscard]] std::optional<std::string> recall();
+    // How many queued lines the agent has not read. Any thread.
+    [[nodiscard]] std::size_t queued() const;
 
-    // `/compact`.
+    // Live subagents, and mail to one of them (or "main", "all") from the user. Any thread.
+    [[nodiscard]] std::vector<std::string> agents() const;
+    [[nodiscard]] std::expected<std::string, std::string> mail(std::string_view to,
+                                                               std::string_view text);
+
+    // Between runs: text the next run's model reads, without a turn of its own (`!cmd`).
+    // Whether lol.db has it too.
+    bool add_context(std::string text);
+
+    // `/undo`, between runs: what the last `steps` editing steps of any agent changed goes back.
+    // No files = nothing to undo. When a file is not as lol left it, nothing
+    // changes and the error names it.
+    [[nodiscard]] std::expected<tools::Restored, std::string> undo(int steps = 1);
+
+    // The sessions `/resume` offers here, newest first.
+    [[nodiscard]] std::expected<std::vector<store::Session>, Error> recent();
+
+    // Between runs: an unfinished run waits for the user's next line, after a resume too.
+    void pause();
+    // Does another lol have that session open?
+    [[nodiscard]] bool open_elsewhere(std::int64_t id) const;
+    // Is a subagent running? Any thread.
+    [[nodiscard]] bool agents_at_work() const;
+    // Subagents and background commands still running, for the judge.
+    [[nodiscard]] std::vector<std::string> at_work() const;
+    // Between runs: stops the subagents and waits, at most `limit`, until they spend no more.
+    void halt_agents(std::chrono::milliseconds limit = std::chrono::seconds{5});
+
+    // `/compact`, between runs; cancel() ends it. Refused once --max-cost is spent.
     [[nodiscard]] std::expected<void, std::string> compact_now();
+    // `/autocompact N% | auto | off`, between runs: saved in lol.db for every session. The policy
+    // as it now is.
+    [[nodiscard]] std::expected<std::string, std::string> set_autocompact(std::string_view arg);
+    // The tokens at which main compacts; nullopt = never (`off`). Any thread.
+    [[nodiscard]] std::optional<std::int64_t> compact_at() const;
+
+    // One line per MCP server. Any thread.
+    [[nodiscard]] std::vector<std::string> mcp_status() const { return mcp_->status(); }
+
+    // Main's checklist. Between runs.
+    [[nodiscard]] const std::vector<tools::TodoItem>& todo() {
+        return main_tools_.toolbox->state("main").todo;
+    }
+
+    // Repo commands and skills, for Tab.
+    [[nodiscard]] std::vector<std::string> command_names() const;
+    // The project has instruction files of its own.
+    [[nodiscard]] bool has_instructions() const;
+    // True the first time `key` is asked about on this machine.
+    [[nodiscard]] bool once(std::string_view key);
+
+    // Totals per model since `since`, deleted sessions included. Any thread.
+    [[nodiscard]] std::expected<std::vector<store::UsageTotal>, std::string>
+    usage_since(store::TimePoint since);
+
+    // What is left at the main model's provider ("82% left"); empty without a reading. Any thread.
+    [[nodiscard]] std::string fuel() const;
+
+    // The compact role's model. Any thread.
+    [[nodiscard]] std::string compact_model() const { return staff_board_->base().compact; }
 
     [[nodiscard]] std::int64_t id() const { return session_id_; }
 
@@ -174,9 +260,21 @@ public:
     // Waits for the startup tasks (maintenance) before exit.
     void finish_background();
 
+    // Of every command this session runs itself, the REPL's `!cmd` included.
+    [[nodiscard]] CommandOwner command_owner();
+
+    // On a strand of its own: several threads run io_. Where `task` races two waits (`||`,
+    // cancel_after), both can end on other threads, and the task resume, while this thread is
+    // still setting the race up.
+    template <class T>
+    std::future<T> start(boost::asio::awaitable<T> task) {
+        return boost::asio::co_spawn(
+            boost::asio::make_strand(io_), std::move(task), boost::asio::use_future);
+    }
+
     template <class T>
     T block_on(boost::asio::awaitable<T> task) {
-        return boost::asio::co_spawn(io_, std::move(task), boost::asio::use_future).get();
+        return start(std::move(task)).get();
     }
 
 private:
@@ -184,7 +282,10 @@ private:
 
     [[nodiscard]] std::expected<void, Error> open_store();
     [[nodiscard]] std::expected<void, Error> open_config();
-    [[nodiscard]] CommandOwner command_owner(); // of every command this session runs itself
+    // tools::Services hooks: every process group a tool starts, recorded in lol.db (the next start
+    // reaps it after a crash) and told to the guard (kill -9 of this lol).
+    std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
+    void on_exit(std::uint64_t token) noexcept;
     void probe_repo();
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();
@@ -199,6 +300,30 @@ private:
         std::unique_ptr<agent::Judge> judge;
         std::unique_ptr<agent::Compactor> compactor;
     };
+
+    // One run, ready to go: what the model is told, and what the judge holds it to.
+    struct Work {
+        std::string prompt;
+        Unfinished run;
+        bool wake = false; // run_wake(): never takes the place of an unfinished run
+    };
+
+    [[nodiscard]] Outcome run(Work work);
+    // What every run checks before anything is prepared; an Outcome = do not start.
+    [[nodiscard]] std::optional<Outcome> refuse_run();
+    // The ref a command file's `model:` names, else the main model and a notice.
+    [[nodiscard]] std::string command_model(const std::string& named);
+    void set_unfinished(std::optional<Unfinished> run);
+    // unfinished() and the todo list as lol.db keeps them, keys scrubbed.
+    [[nodiscard]] std::string work_json();
+    // Stores work_json() with the session, and its status when given.
+    void save_work(std::string_view status = {});
+
+    [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
+
+    // Called when something arrives for main; tells the waker unless a run hears it.
+    void news();
+    void listen_for_news();
 
     [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff);
     // Moves the session to `staff`: the next run and the agents it spawns use it. Background
@@ -216,6 +341,8 @@ private:
     using ToolRun = decltype(agent::LocalTool::run);
     static boost::asio::awaitable<agent::CallOutcome>
     run_with_catalog(Session& s, ToolRun run, provider::ToolCall call, agent::CallContext ctx);
+    static boost::asio::awaitable<std::expected<void, std::string>>
+    compact_history(Session& s, std::vector<provider::Message>& history);
     static boost::asio::awaitable<ModelListing> list_on_pool(Session& s,
                                                              std::vector<std::string> wanted);
     [[nodiscard]] ModelListing list_once(std::string_view only);
@@ -224,16 +351,27 @@ private:
     void start_background();
     // The first line typed names the session in the `-r` picker.
     void title_session(std::string_view line);
-    void save_history();
+    // With the last run's end, when that could not be saved then. False = nothing was saved.
+    bool save_history();
+    // What a run leaves: the messages, the run state and its status, together. Says so if it
+    // cannot.
+    void save_end(std::string status);
     [[nodiscard]] Error scrubbed(Error error) const;
     // Appends what `history` holds past the saved prefix, keys scrubbed; when a compaction or an
     // extended last message changed that prefix, the stored messages are replaced (any thread;
-    // under db_mutex_).
-    void save_messages(const std::vector<provider::Message>& history);
-    // tools::Services hooks: every process group a tool starts, recorded in lol.db (the next
-    // start reaps it after a crash) and told to the guard (kill -9 of this lol).
-    std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
-    void on_exit(std::uint64_t token) noexcept;
+    // under db_mutex_). `work` (work_json()) goes into the same transaction: a crash never leaves
+    // a todo or done-when call in the transcript without what it set.
+    // So does `status`, when given. False = nothing was saved, and the log says why.
+    bool save_messages(const std::vector<provider::Message>& history,
+                       const std::optional<std::string>& work = {},
+                       std::string_view status = {});
+
+    // A context that can let go of its coroutines before it goes itself.
+    struct Io : boost::asio::io_context { // not final: asio derives from it
+
+        void drop_pending() { shutdown(); }
+    };
+
     std::map<std::uint64_t, pid_t> spawned_; // guarded by db_mutex_
 
     Launch launch_;
@@ -246,7 +384,7 @@ private:
     std::string guard_error_;
 
     // Threads first in, last out of use: stopped in the destructor before members go.
-    boost::asio::io_context io_;
+    Io io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
     boost::asio::thread_pool blocking_{3}; // the processes of repo_probe_, side by side
     std::vector<std::jthread> threads_;
@@ -285,6 +423,7 @@ private:
     tools::PathLocks locks_;
     std::unique_ptr<tools::Services> tool_services_;
     std::unique_ptr<tools::mcp::Manager> mcp_;
+    std::unique_ptr<tools::mcp::ConfigWatch> mcp_watch_;
 
     // One tier's tools (contracts § 3c): what its agents see, and what runs the calls.
     struct ToolTier {
@@ -293,6 +432,10 @@ private:
         std::unique_ptr<RegistryToolbox> toolbox;
     };
 
+    std::unique_ptr<HeavyQueue> heavy_;
+    std::unique_ptr<tools::FileSnapshots> snapshots_;
+    std::unique_ptr<PageReader> page_reader_;
+
     ToolTier main_tools_;
     ToolTier read_only_tools_;
     std::unique_ptr<ProcessShell> shell_;
@@ -300,16 +443,26 @@ private:
     std::stop_source stop_commands_;            // ends what command_owner() runs
 
     // Started by probe_repo(); each is taken once, a later need probes again.
+    // The checkout before a run: what its report and the gate check compare with.
+    struct Baseline {
+        std::string commit;
+        std::optional<std::vector<guards::Loosening>> loosened; // nullopt: git did not answer
+    };
+
+    static boost::asio::awaitable<Baseline> baseline(agent::Shell& shell,
+                                                     std::filesystem::path cwd);
+
     struct RepoProbe {
         std::future<agent::Environment> environment;
         std::future<bool> forge;
-        std::future<std::string> start_commit; // headless only
+        std::future<Baseline> baseline; // headless only
     };
 
     RepoProbe repo_probe_;
 
     prompt::Library library_;
     std::unique_ptr<agent::ProjectContext> project_;
+    std::unique_ptr<SkillIndex> skills_; // reads project_ and library_
     Fanout fanout_;
     class Resolver;
     std::unique_ptr<Resolver> resolver_;
@@ -328,7 +481,14 @@ private:
     std::vector<provider::Message> history_;
     // Guards agent_ for cancel() from the UI thread, and main_model_ once the session is open.
     mutable std::mutex agent_mutex_;
+    std::function<void()> stop_compacting_; // set while compact_now() waits
     agent::Agent* agent_ = nullptr;
+    std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
+    bool end_saved_ = true;                // the last run's end is in lol.db
+    std::string end_status_;               // what its status is to be, when it is not
+    agent::CompactPolicy autocompact_;     // guarded by agent_mutex_
+    std::function<void()> waker_;          // guarded by agent_mutex_
+    bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more
     std::mutex db_mutex_;          // lol.db is one thread at a time; usage arrives from io threads

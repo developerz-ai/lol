@@ -3,9 +3,11 @@
 #include "lol/agent/imports.hpp"
 #include "lol/agent/ports.hpp"
 #include "lol/prompt/library.hpp"
+#include "lol/tools/skill.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
+#include <array>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -13,18 +15,33 @@
 #include <vector>
 
 // What a typed line means (docs/idea/04): a plain goal, one of lol's commands, a repo command,
-// or housekeeping. The REPL's own commands (/model, /resume, /undo, …) come back as `unknown`.
+// or housekeeping, which the REPL answers itself: no prompt, and never sent to a model.
 namespace lol::agent {
 
+// The commands that start a run.
+inline constexpr std::array<std::string_view, 4> kRunCommands{"goal", "feature", "planx", "init"};
+inline constexpr std::array<std::string_view, 10> kHousekeeping{
+    "autocompact", "clear", "compact", "exit", "mcp", "model", "resume", "status", "undo", "usage"};
+
+// `text` with each `@path` at a word start followed by that file's content in <file> blocks at
+// the end (capped per file and in total). Paths are relative to `root`; one that is no file stays
+// a plain word, one outside `root` is named as not included. A `<stdin>` block is data and is not
+// searched.
+[[nodiscard]] std::expected<std::string, std::string>
+attach_files(std::string_view text, const std::filesystem::path& root);
+
 struct Invocation {
-    enum class Kind { goal, feature, planx, init, compact, autocompact, repo, unknown };
+    enum class Kind { goal, feature, planx, init, housekeeping, repo, skill, unknown };
 
     Kind kind = Kind::goal;
     std::string name; // without the slash
     std::string args;
 };
 
-[[nodiscard]] Invocation parse_input(std::string_view line, const imports::CommandCatalog& catalog);
+// A built-in wins over a repo command, which wins over a skill of the same name.
+[[nodiscard]] Invocation parse_input(std::string_view line,
+                                     const imports::CommandCatalog& catalog,
+                                     const tools::SkillSource* skills = nullptr);
 
 // A prompt-bearing invocation, ready to run.
 struct Prepared {
@@ -34,7 +51,7 @@ struct Prepared {
     std::string model; // a repo command's `model:`; empty = staff default
 };
 
-// goal / feature / planx / init / repo. A repo `feature`, `planx` or `init` overrides the
+// goal / feature / planx / init / repo / skill. A repo `feature`, `planx` or `init` overrides the
 // built-in and gets lol's footer.
 [[nodiscard]] boost::asio::awaitable<std::expected<Prepared, std::string>>
 prepare(const Invocation& inv,
@@ -42,7 +59,8 @@ prepare(const Invocation& inv,
         const imports::CommandCatalog& catalog,
         Shell& shell,
         std::filesystem::path root,
-        std::string_view scratch_dir);
+        std::string_view scratch_dir,
+        const tools::SkillSource* skills = nullptr);
 
 // Shell-like split: whitespace separates, quotes group, backslash escapes.
 [[nodiscard]] std::vector<std::string> split_args(std::string_view args);

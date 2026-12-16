@@ -1,5 +1,7 @@
 #include "lol/app/shell.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
@@ -11,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <expected>
 #include <string>
 
@@ -37,6 +40,10 @@ asio::awaitable<void> tick(const std::atomic<bool>* done, std::atomic<int>* tick
     }
 }
 
+asio::awaitable<void> run_to_the_end(lol::app::ProcessShell* shell) {
+    static_cast<void>(co_await shell->run("exit 0", {}));
+}
+
 } // namespace
 
 TEST_CASE("shell: a running command never blocks the caller's executor", "[app]") {
@@ -56,4 +63,26 @@ TEST_CASE("shell: a running command never blocks the caller's executor", "[app]"
     CHECK(ran->exit_code == 0);
     CHECK(ran->output == "ok\n");
     CHECK(ticks >= 10); // 500 ms at 20 ms per tick; a blocked io thread ticks at most once
+}
+
+// For TSan: the cancel and the command's coroutine meet on the pool, which has several threads.
+TEST_CASE("shell: a cancel that meets a starting command is not a data race",
+          "[app][concurrency]") {
+    asio::thread_pool blocking{3};
+    lol::app::ProcessShell shell{blocking.get_executor()};
+
+    int ended = 0;
+    for (int round = 0; round < 200; ++round) {
+        asio::io_context io;
+        asio::cancellation_signal esc;
+        asio::co_spawn(io,
+                       run_to_the_end(&shell),
+                       asio::bind_cancellation_slot(
+                           esc.slot(), [&ended](const std::exception_ptr&) { ++ended; }));
+        io.poll(); // the command is handed to the pool
+        esc.emit(asio::cancellation_type::terminal);
+        io.run();
+    }
+    blocking.join();
+    CHECK(ended == 200);
 }

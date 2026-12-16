@@ -224,7 +224,7 @@ TEST_CASE("e2e: a line that joined an unanswered one is there after a resume", "
     const auto failed = world.run(repo->root(), {"-p", "UNANSWERED-LINE go"});
     REQUIRE(failed.has_value());
     INFO(show(*failed));
-    CHECK(failed->exit.code == 1);
+    CHECK(failed->exit.code == 2); // the provider refused, the work did not fail
     const auto unanswered = stored_messages(world);
     REQUIRE(unanswered.size() == 1);
     const auto joined = world.run(repo->root(), {"-c", "-p", "JOINED-LINE go"});

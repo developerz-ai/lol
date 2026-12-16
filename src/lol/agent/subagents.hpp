@@ -73,6 +73,7 @@ public:
 
     // Members spawned from here on use these; `compactor` must outlive the hive.
     void use(Compactor& compactor, std::string system);
+    void use(CompactPolicy policy);
 
     // Esc on main: every member stops its model stream and tools.
     void cancel_all();
@@ -97,7 +98,8 @@ private:
     static boost::asio::awaitable<void> run_background(std::shared_ptr<Hive> self,
                                                        std::shared_ptr<Member> member,
                                                        std::string brief,
-                                                       std::string parent);
+                                                       std::string parent,
+                                                       std::shared_ptr<void> held);
     boost::asio::awaitable<std::expected<std::shared_ptr<Member>, std::string>>
     spawn(const boost::json::object& args);
 

@@ -3,8 +3,11 @@
 #include "anthropic_sse.hpp"
 #include "fake_provider.hpp"
 
+#include <chrono>
+#include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,12 +28,26 @@ public:
 
     explicit ScriptedModel(std::string model_id);
 
+    // The script may still change while the provider runs, between two runs of lol.
     // Another id GET …/models lists after the first; the same script answers for it.
     ScriptedModel& also_lists(std::string model_id);
     ScriptedModel& main(std::vector<Turn> turns);
     ScriptedModel& agent(std::string marker, std::vector<Turn> turns);
     // Raw judge JSON answers, in order; the last one repeats.
     ScriptedModel& judge(std::vector<std::string> verdicts);
+
+    // What a progress pulse is answered with (the four lines of prompts/pulse.md).
+    ScriptedModel& pulse(std::string reply);
+    // USD per million tokens, in and out alike, that GET …/models lists for every model; without
+    // it the price is unknown.
+    ScriptedModel& priced(double usd_per_million);
+    // Every reply also read this many cached tokens; priced() lists no price for those.
+    ScriptedModel& cached(int tokens);
+    // Main's first request with `turn` assistant turns is refused (a 400 that says `why`); the
+    // next one gets that turn's reply.
+    ScriptedModel& refuses_once(std::size_t turn, std::string why);
+    // The pause between the pieces of a compaction's summary.
+    ScriptedModel& compact_gap(std::chrono::milliseconds gap);
 
     // Shares the script's state; safe to hand to FakeProvider::start.
     [[nodiscard]] Responder responder() const;
@@ -55,6 +72,12 @@ private:
         std::vector<Turn> main;
         std::vector<Agent> agents;
         std::vector<std::string> verdicts;
+        std::string pulse = "done nothing yet\nnow e2e run\nnext the rest\nETA ~30 min (±5)";
+        std::optional<double> usd_per_million;
+        int cached_tokens = 0;
+        std::size_t refused_turn = 0;
+        std::string refusal; // empty: none, or said already
+        std::chrono::milliseconds compact_gap{2};
         mutable std::mutex mutex;
         int judge_calls = 0;
         std::vector<std::string> misses;

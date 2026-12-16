@@ -5,6 +5,7 @@
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <array>
@@ -281,6 +282,11 @@ bool Child::write(std::string_view bytes) {
         bytes.remove_prefix(static_cast<std::size_t>(n));
     }
     return true;
+}
+
+bool Child::raw_terminal() const {
+    termios t{};
+    return in_fd_ >= 0 && ::tcgetattr(in_fd_, &t) == 0 && (t.c_lflag & ECHO) == 0;
 }
 
 void Child::signal(int sig) const {

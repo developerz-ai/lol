@@ -1,0 +1,266 @@
+#include "lol/agent/judge.hpp"
+#include "lol/app/run_board.hpp"
+
+#include <boost/json/parse.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace lol;
+using namespace lol::app;
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Rig {
+    std::chrono::steady_clock::time_point now{};
+    RunBoard board{[](std::string_view model, const provider::Usage&) {
+                       return model == "p/priced" ? std::optional{0.5} : std::nullopt;
+                   },
+                   [this] { return now; }};
+    int next_id = 0;
+
+    void tool(std::string_view agent,
+              std::string name,
+              std::string_view args,
+              std::string text,
+              bool error = false) {
+        provider::ToolCall c;
+        c.id = std::to_string(++next_id);
+        c.name = std::move(name);
+        c.args = boost::json::parse(args).as_object();
+        board.on_tool(agent, c);
+        board.on_tool_result(agent,
+                             {.call_id = c.id, .content = std::move(text), .is_error = error});
+    }
+
+    void todo(std::string_view items) {
+        tool("main", "todo", R"({"items":)" + std::string{items} + "}", "ok");
+    }
+
+    void edit(std::string_view path) {
+        tool("main", "edit", R"({"path":")" + std::string{path} + "\"}", "ok: 1 edits, +2 −1");
+    }
+
+    void bash(std::string_view command, std::string text) {
+        tool("main", "bash", R"({"command":")" + std::string{command} + "\"}", std::move(text));
+    }
+
+    [[nodiscard]] std::string stages() {
+        std::string out;
+        for (const auto& s : board.view({}, std::nullopt).stages) {
+            constexpr std::string_view kMarks = " *+"; // ahead, active, done
+            out += s.name + kMarks[static_cast<std::size_t>(s.state)] + ' ';
+        }
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("app board: what is not known is left out", "[app]") {
+    Rig r;
+    r.board.begin("why is it slow?", "", {});
+    r.bash("grep -r slow src", "exit=0 (3 ms)");
+    const auto v = r.board.view({.tokens = 12, .cost_usd = std::nullopt}, std::nullopt);
+    CHECK(v.stages.empty()); // a question builds nothing: no map
+    CHECK_FALSE(v.eta);
+    CHECK_FALSE(v.cost.usd);
+    CHECK_FALSE(v.cost.projected_usd);
+    CHECK(v.prs_opened == 0);
+    CHECK(v.total == 0);
+    CHECK_FALSE(v.compacting);
+    CHECK(r.board.rows().empty());
+    const auto report = r.board.report("done", {.tokens = 12, .cost_usd = {}});
+    CHECK(report.changed.empty());
+    CHECK(report.verified.empty());
+    CHECK(report.prs.empty());
+}
+
+TEST_CASE("app board: stages follow from files and PRs", "[app]") {
+    Rig r;
+    r.board.begin("add auth", "", {});
+    r.edit("docs/plans/2026/12/16/101-auth/overview.md");
+    CHECK(r.stages() == "plan* build  ship  ");
+    r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
+    CHECK(r.stages() == "plan+ merged* build  ship  ");
+    r.bash("gh pr merge 1 --squash", "exit=0 (9 ms)");
+    CHECK(r.stages() == "plan+ merged+ build  ship  ");
+    r.edit("src/auth.cpp");
+    CHECK(r.stages() == "plan+ merged+ build* ship  ");
+    r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/2");
+    CHECK(r.stages() == "plan+ merged+ build* ship* ");
+    r.bash("gh pr merge 2 --squash", "exit=0 (9 ms)");
+    CHECK(r.stages() == "plan+ merged+ build+ ship+ ");
+    CHECK(r.board.view({}, std::nullopt).prs_merged == 2);
+
+    r.board.begin("docs/plans/x", "feature", {});
+    r.edit("docs/plans/x/status.yml"); // keeping a plan true is not planning
+    CHECK(r.stages() == "build* ship  ");
+    r.board.begin("price page", "planx", {});
+    CHECK(r.stages() == "plan* ");
+}
+
+TEST_CASE("app board: gh pr merge without a number says nothing about a PR", "[app]") {
+    Rig r;
+    r.board.begin("g", "feature", {});
+    r.bash("gh pr create --fill", "exit=0 (9 ms)\nhttps://github.com/o/r/pull/1");
+    r.bash("gh pr merge", "exit=0 (9 ms)"); // it may be another branch's
+    CHECK(r.board.view({}, std::nullopt).prs_merged == 0);
+}
+
+TEST_CASE("app board: pace, ETA and the projected cost come from finished items", "[app]") {
+    Rig r;
+    r.board.begin("g", "feature", {.tokens = 100, .cost_usd = 1.0});
+    r.todo(R"([{"text":"a","status":"in_progress"},{"text":"b","status":"pending"},)"
+           R"({"text":"c","status":"pending"},{"text":"d","status":"pending"}])");
+    r.now += 10min;
+    CHECK_FALSE(r.board.view({}, std::nullopt).eta);
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"in_progress"},)"
+           R"({"text":"c","status":"pending"},{"text":"d","status":"pending"}])");
+    const auto v = r.board.view({.tokens = 500, .cost_usd = 2.0}, std::nullopt);
+    CHECK(v.done == 1);
+    CHECK(v.total == 4);
+    CHECK(v.eta == 30min);
+    CHECK(v.cost.projected_usd == 5.0); // $1 before the run + $1 for a quarter of it
+    r.board.set_eta(20min);             // a pulse said so
+    r.now += 5min;
+    CHECK(r.board.view({}, std::nullopt).eta == 15min);
+    CHECK(r.board.pulse_state().finished ==
+          std::vector<std::pair<std::string, std::chrono::seconds>>{{"a", 10min}});
+}
+
+TEST_CASE("app board: an agent's cost is blank once one reply of it has no price", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "p/priced", {});
+    r.board.on_usage("worker:1", "p/priced", {.in = 10});
+    CHECK(r.board.rows().at(0).cost_usd == 0.5);
+    r.board.on_usage("worker:1", "p/free", {.in = 10});
+    r.board.on_usage("worker:1", "p/priced", {.in = 10});
+    CHECK_FALSE(r.board.rows().at(0).cost_usd); // a part never passes for the whole
+
+    r.board.begin("next", "", {}); // counts from here
+    r.board.on_usage("worker:1", "p/priced", {.in = 10});
+    CHECK(r.board.rows().at(0).cost_usd == 0.5);
+}
+
+TEST_CASE("app board: agents, their tokens and their end", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "p/priced", {});
+    r.tool("worker:1", "bash", R"({"command":"make test"})", "exit=0 (3 ms)");
+    r.board.on_usage("worker:1", "p/priced", {.in = 10, .out = 5, .cache_read = 100});
+    r.board.on_usage("main", "p/free", {.in = 7, .out = 1});
+    r.now += 3min;
+    auto rows = r.board.rows();
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].action == "bash make test");
+    CHECK(rows[0].tokens == 115);
+    CHECK(rows[0].cost_usd == 0.5);
+    CHECK(rows[0].elapsed == 3min);
+    const auto v = r.board.view({.tokens = 123, .cost_usd = {}}, 10);
+    CHECK(v.tokens_subs == 115);
+    CHECK(v.models == std::vector<std::string>{"free", "priced"});
+    CHECK_FALSE(v.compacting); // main holds 8 of 10
+    CHECK(r.board.view({}, 8).compacting);
+
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::failed, "p/priced", {});
+    r.now += 1min;
+    rows = r.board.rows(true);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].name == "main");
+    CHECK_FALSE(rows[0].cost_usd);
+    CHECK(rows[1].state == ui::AgentState::failed);
+    CHECK(rows[1].elapsed == 3min); // its clock stopped
+}
+
+TEST_CASE("app board: a background agent goes on into the next run, counted from there", "[app]") {
+    Rig r;
+    r.board.begin("one", "", {});
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "m", {});
+    r.board.on_agent("explore:1", "explore", agent::AgentPhase::start, "m", {});
+    r.board.on_agent("explore:1", "explore", agent::AgentPhase::done, "m", {});
+    r.board.on_usage("worker:1", "m", {.in = 50});
+    r.now += 1min;
+    r.board.begin("two", "", {});
+    const auto rows = r.board.rows();
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].name == "worker:1");
+    CHECK(rows[0].elapsed == 1min);
+    CHECK(rows[0].tokens == 0);
+}
+
+TEST_CASE("app board: parked agents wait until the fuel is back", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "m", {});
+    r.board.on_park(std::chrono::system_clock::now() - 1s);
+    CHECK(r.board.view({}, std::nullopt).resumes_at.empty());
+    r.board.on_park(std::chrono::system_clock::now() + 1h);
+    CHECK_FALSE(r.board.view({}, std::nullopt).resumes_at.empty());
+    CHECK(r.board.rows()[0].state == ui::AgentState::waiting);
+}
+
+TEST_CASE("app board: a pause stops the clock, and the run goes on with its facts", "[app]") {
+    Rig r;
+    r.board.begin("g", "feature", {});
+    r.edit("src/a.cpp");
+    r.now += 5min;
+    r.board.stop();
+    r.now += 1h;
+    CHECK(r.board.view({}, std::nullopt).elapsed == 5min);
+    r.board.go_on();
+    r.now += 2min;
+    CHECK(r.board.view({}, std::nullopt).elapsed == 7min);
+    CHECK(r.board.report("done", {}).changed.size() == 1);
+}
+
+TEST_CASE("app board: the report says what was measured, and checks of an older tree are gone",
+          "[app]") {
+    Rig r;
+    r.board.begin("g", "", {.tokens = 100, .cost_usd = 1.0});
+    r.bash("make test", "exit=0 (3 ms)");
+    r.edit("src/a.cpp");
+    CHECK(r.board.report("done", {}).verified.empty());
+    r.edit("src/a.cpp");
+    r.edit("src/b.cpp");
+    r.bash("make test", "exit=2 (3 ms)");
+    r.bash("make test", "exit=0 (3 ms)");
+    agent::Verdict no;
+    no.gaps = {"the docs"};
+    r.board.on_judge(no);
+    auto report = r.board.report("stopped", {.tokens = 400, .cost_usd = 1.5});
+    CHECK(report.tokens == 300);
+    CHECK(report.cost.usd == 0.5);
+    CHECK(report.changed == std::vector<std::string>{"src/a.cpp, src/b.cpp (+6 −3, 2 files)"});
+    CHECK(report.verified == std::vector<std::string>{"make test (exit 0)"});
+    CHECK(report.deferred == std::vector<std::string>{"the docs"});
+    agent::Verdict yes;
+    yes.met = true;
+    r.board.on_judge(yes);
+    CHECK(r.board.report("done", {}).deferred.empty());
+}
+
+TEST_CASE("app board: a call cut off by an Esc is forgotten, another agent's is not", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    provider::ToolCall call;
+    call.id = "c1";
+    call.name = "bash";
+    call.args = {{"command", "make test"}};
+    const provider::ToolResult result{.call_id = "c1", .content = "exit=0 (3 ms)"};
+    r.board.on_tool("main", call);
+    r.board.on_tool("worker:1", call);
+    r.board.on_tool("worker:2", call);
+    r.board.on_agent("worker:2", "worker", agent::AgentPhase::failed, "m", {});
+    r.board.stop();
+    r.board.on_tool_result("main", result);
+    r.board.on_tool_result("worker:2", result);
+    CHECK(r.board.recent().empty());
+    r.board.on_tool_result("worker:1", result);
+    CHECK(r.board.recent().size() == 1);
+}

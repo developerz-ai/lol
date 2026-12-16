@@ -59,7 +59,7 @@ struct Rig {
                         &commands,
                         nullptr,
                         nullptr,
-                        &goal.live_pins()};
+                        [this] { return goal.pins(); }};
     }
 };
 
@@ -599,13 +599,16 @@ TEST_CASE("judge: a verdict cut at max_tokens or failed is no verdict", "[agent]
         reply.stop = stop;
         model.push(reply);
         auto v = run_co(
-            [](FakeProvider& m) -> asio::awaitable<std::expected<Verdict, std::string>> {
+            [](FakeProvider& m) -> asio::awaitable<std::expected<Verdict, Failure>> {
                 Judge judge(m, "judge-model", std::string(kJudgePrompt));
                 co_return co_await judge.judge("goal", {"tests pass"}, Evidence{});
             },
             model);
         REQUIRE_FALSE(v);
-        CHECK(v.error().starts_with("judge reply ended with"));
+        CHECK(v.error().message.starts_with("judge reply ended with"));
+        CHECK(v.error().cause == (stop == lol::provider::StopReason::error
+                                      ? Failure::Cause::provider
+                                      : Failure::Cause::other));
     }
 }
 

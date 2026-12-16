@@ -7,26 +7,17 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <variant>
+#include <string_view>
 #include <vector>
 
-// The always-on rows a busy dev glances at (10-ui § Status line, § Flight map) and the terminal
-// title (18-fleet). Pure: a RunView in, strings out. The app fills the RunView from the run.
+// The always-on rows a busy dev glances at (10-ui § Status line, § Flight map). Pure: a RunView in,
+// strings out. The app fills the RunView from the run.
 namespace lol::ui {
-
-enum class RunState : std::uint8_t {
-    running,
-    done,
-    blocked, // stopped on something only a human can fix (`needs payment`)
-    failed,
-    paused, // out of fuel; resumes by itself
-};
 
 enum class StageState : std::uint8_t {
     ahead,
     active,
     done,
-    failed,
 };
 
 // One flight-map stage: spec · plan · merged · build · ship (small tasks: build · ship).
@@ -42,58 +33,31 @@ struct Stage {
 
 // NOLINTEND(readability-redundant-member-init)
 
-// Fuel left, as the source reports it (02 § Fuel).
-struct PoolFuel {
-    int ready = 0;
-    int total = 0;
-};
-
-struct CreditFuel {
-    double usd = 0;
-};
-
-struct PercentFuel {
-    int percent = 0;
-};
-
-// NOLINTBEGIN(readability-redundant-member-init)
-struct PausedFuel {
-    std::string resumes_at{}; // "14:05"
-};
-
-// NOLINTEND(readability-redundant-member-init)
-
-using Fuel = std::variant<std::monostate, PoolFuel, CreditFuel, PercentFuel, PausedFuel>;
-
 // NOLINTBEGIN(readability-redundant-member-init)
 struct Cost {
     std::optional<double> usd{};           // so far; unset = unpriced: shown blank, never `$0`
     std::optional<double> projected_usd{}; // at landing; set once the run is ≥ 20 % done
-    bool subscription = false;             // tokens are the headline: `2.4M tok · sub`
-    std::optional<double> api_usd{};       // a subscription's list-price equivalent: `≈ $9 API`
 };
 
 // NOLINTEND(readability-redundant-member-init)
 
 // NOLINTBEGIN(readability-redundant-member-init)
 struct RunView {
-    std::string project{}; // repo or directory name, for the terminal title
     std::string goal{};
     std::vector<std::string> models{}; // orchestrator first, then worker models
     std::chrono::seconds elapsed{};
     std::optional<std::chrono::seconds> eta{};
     int prs_merged = 0;
-    int prs_planned = 0;
-    int done = 0; // the run's todo items / status.yml slices
+    int prs_opened = 0;
+    int done = 0; // the run's todo items
     int total = 0;
-    std::uint64_t tokens = 0;      // main + subagents, in + out
+    std::uint64_t tokens = 0;      // main + subagents, in + out + cached
     std::uint64_t tokens_subs = 0; // the subagents' share
     Cost cost{};
-    Fuel fuel{};
-    std::vector<Stage> stages{}; // empty = no flight map (not a /goal-style run)
+    std::string fuel{};          // what the provider says is left: `82% left`, `OR $41 left`
+    std::string resumes_at{};    // out of fuel until then: "14:05"
+    std::vector<Stage> stages{}; // empty = no flight map (nothing built or planned yet)
     bool compacting = false;     // `ctx ↻`, only right before a compaction
-    RunState state = RunState::running;
-    std::string blocked_reason{}; // RunState::blocked: `needs payment`
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -102,12 +66,13 @@ struct RunView {
 // `width` columns: the goal shrinks first, then the least useful fields drop.
 [[nodiscard]] std::string status_line(const RunView& run, std::size_t width, const Style& style);
 
-// ` spec ✓ ── plan ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 3 left · 2.4M tok · ~$3.10`.
+// ` spec ✓ ── plan ✓ ── build ━━━━━━░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10`.
 // Empty when the run has no stages.
 [[nodiscard]] std::string flight_map(const RunView& run, std::size_t width, const Style& style);
 
-// The terminal title: `lol · sales · build 60% · ~40m · 3 PRs · ~$3`, `✓ lol · sales · done`.
-[[nodiscard]] std::string title(const RunView& run);
+// ` ⏸ paused · <goal> · your next line continues it, /clear drops it`: Esc stopped the run and
+// nothing is sent until the user types.
+[[nodiscard]] std::string paused_line(std::string_view goal, std::size_t width, const Style& style);
 
 // A progress bar of `cells` cells: `━━━━━━░░░`.
 [[nodiscard]] std::string bar(int done, int total, std::size_t cells);

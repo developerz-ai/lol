@@ -1,7 +1,10 @@
 #include "lol/app/redact.hpp"
 
+#include "lol/ui/text.hpp"
+
 #include <boost/json/array.hpp>
 #include <boost/json/object.hpp>
+#include <boost/json/serialize.hpp>
 
 #include <format>
 #include <functional>
@@ -11,6 +14,17 @@
 namespace lol::app {
 
 namespace json = boost::json;
+
+std::string scrub_text(const config::Scrubber& scrubber, std::string_view text) {
+    auto out = scrubber.scrub(text);
+    if (out.contains('\x1b')) {
+        const auto plain = ui::text::sanitize(out);
+        if (auto again = scrubber.scrub(plain); again != plain) {
+            return again;
+        }
+    }
+    return out;
+}
 
 json::value scrub_json(const json::value& v, const Scrub& scrub) {
     switch (v.kind()) {
@@ -56,8 +70,16 @@ std::string scrub_id(const std::string& id, const Scrub& scrub) {
 
 } // namespace
 
+void scrub_args(provider::ToolCall& call, const Scrub& scrub) {
+    auto args = scrub_json(json::value(call.args), scrub).as_object();
+    // In the raw text an escape code is spelled out (`\\u001b`), so a key it splits hides there.
+    call.raw_args =
+        args == call.args || call.raw_args.empty() ? scrub(call.raw_args) : json::serialize(args);
+    call.args = std::move(args);
+}
+
 provider::Message scrub_message(provider::Message message, const config::Scrubber& scrubber) {
-    const Scrub scrub = [&scrubber](std::string_view s) { return scrubber.scrub(s); };
+    const Scrub scrub = [&scrubber](std::string_view s) { return scrub_text(scrubber, s); };
     std::erase_if(message.parts, [&](const provider::Part& part) {
         const auto* thinking = std::get_if<provider::Thinking>(&part);
         return thinking != nullptr && scrub(thinking->text) != thinking->text;
@@ -68,8 +90,7 @@ provider::Message scrub_message(provider::Message message, const config::Scrubbe
         } else if (auto* call = std::get_if<provider::ToolCall>(&part)) {
             call->id = scrub_id(call->id, scrub);
             call->name = scrub(call->name);
-            call->args = scrub_json(json::value(call->args), scrub).as_object();
-            call->raw_args = scrub(call->raw_args);
+            scrub_args(*call, scrub);
         } else if (auto* result = std::get_if<provider::ToolResult>(&part)) {
             result->call_id = scrub_id(result->call_id, scrub);
             result->content = scrub(result->content);

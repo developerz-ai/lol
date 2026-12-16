@@ -1,11 +1,11 @@
 #pragma once
 
-// Test doubles for src/lol/store: the store layout in a temp dir, a fake clock, a runner that fakes
-// gh, a forked child owned by an object. Every resource here is released by its destructor.
+// Test doubles for src/lol/store: the store layout in a temp dir, a fake clock, a
+// forked child owned by an object. Every resource here is released by its destructor.
 
+#include "lol/app/command.hpp"
 #include "lol/store/clock.hpp"
 #include "lol/store/paths.hpp"
-#include "lol/store/runner.hpp"
 
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
@@ -21,7 +21,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -54,33 +53,6 @@ public:
 
 private:
     std::shared_ptr<TimePoint> now_;
-};
-
-// Runs real commands, except gh: answers come from a script keyed by the joined argv, so
-// maintenance tests never reach the network. Unscripted gh calls fail like a missing binary.
-class FakeGhRunner final : public Runner {
-public:
-    // Scripts the answer to one gh invocation, keyed by its argv joined with spaces.
-    void script(const std::string& command, Output output) { gh_[command] = std::move(output); }
-
-    [[nodiscard]] Result<Output> run(const std::vector<std::string>& argv,
-                                     const std::filesystem::path& cwd) override {
-        std::string joined;
-        for (const std::string& a : argv) {
-            joined += joined.empty() ? a : " " + a;
-        }
-        if (!argv.empty() && argv.front() == "gh") {
-            if (const auto it = gh_.find(joined); it != gh_.end()) {
-                return it->second;
-            }
-            return fail(Code::io, "cannot run gh: No such file or directory");
-        }
-        return real_.run(argv, cwd);
-    }
-
-private:
-    std::map<std::string, Output> gh_;
-    SystemRunner real_;
 };
 
 // A forked child running `body`, killed (SIGKILL) and reaped when the object dies unless the
@@ -147,16 +119,13 @@ inline std::string read_file(const std::filesystem::path& path) {
 }
 
 // Runs git in `cwd` with a fixed identity; aborts the test binary if git itself cannot start.
-inline Output git(const std::filesystem::path& cwd, std::vector<std::string> args) {
+inline void git(const std::filesystem::path& cwd, std::vector<std::string> args) {
     args.insert(
         args.begin(),
         {"git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"});
-    SystemRunner runner;
-    auto out = runner.run(args, cwd);
-    if (!out) {
+    if (!app::run_command(args, cwd)) {
         std::abort();
     }
-    return *out;
 }
 
 // A repo with one commit on main.

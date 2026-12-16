@@ -804,7 +804,11 @@ ClientCore::handshake(beast::tcp_stream stream, const Url& url) {
     {
         const std::scoped_lock lock(mutex);
         if (auto it = sessions.find(url.host); it != sessions.end()) {
-            SSL_set_session(native, it->second.get());
+            // A copy of its own: a handshake writes to the session it resumes, and other
+            // connections may be resuming this one on other threads.
+            if (const SessionPtr own(SSL_SESSION_dup(it->second.get())); own) {
+                SSL_set_session(native, own.get());
+            }
         }
     }
     tls->next_layer().expires_after(options.connect_timeout);

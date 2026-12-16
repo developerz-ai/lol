@@ -146,13 +146,28 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
                      .cost_usd = 0.5,
                      .eta_s = std::nullopt,
                      .prs_merged = 1,
-                     .prs_planned = 3,
+                     .prs_opened = 3,
                      .done_items = 2,
                      .total_items = 5});
     e = s.last();
     CHECK(e.at("prs").as_array()[1].as_int64() == 3);
     CHECK(e.at("progress").as_array()[0].as_int64() == 2);
     CHECK(e.at("eta_s").is_null());
+
+    s.events.pulse({.done = {"net merged (#12)", "config green"},
+                    .now = {"provider"},
+                    .next = {},
+                    .eta_s = 2700,
+                    .eta_range_s = std::nullopt,
+                    .prs_merged = 1,
+                    .prs_open = 0});
+    e = s.last();
+    CHECK(e.at("t").as_string() == "pulse");
+    CHECK(e.at("done").as_array().size() == 2);
+    CHECK(e.at("next").as_array().empty());
+    CHECK(e.at("eta_s").as_int64() == 2700);
+    CHECK(e.at("eta_range_s").is_null());
+    CHECK(e.at("prs").at("merged").as_int64() == 1);
 
     s.events.judge(false, {"run the test"});
     e = s.last();

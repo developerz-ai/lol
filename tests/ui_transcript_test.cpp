@@ -35,7 +35,6 @@ struct Run {
             rows.push_back(std::move(r));
         }
         screen.set_frame(std::move(rows));
-        screen.set_title(title(view));
         screen.set_preview(std::vector<std::string>{std::string{text.pending()}});
     }
 
@@ -67,10 +66,9 @@ TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz"
     Run run;
     REQUIRE(run.screen.open(1));
     run.view =
-        RunView{.project = "lol",
-                .goal = "/goal MCP + web search",
+        RunView{.goal = "/goal MCP + web search",
                 .models = {"opus", "glm"},
-                .prs_planned = 4,
+                .prs_opened = 4,
                 .total = 5,
                 .stages = {{.name = "plan", .state = StageState::done},
                            {.name = "merged", .state = StageState::done},
@@ -122,11 +120,9 @@ TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz"
     REQUIRE(pulse.has_value());
     PulseSnapshot snap;
     snap.elapsed = 32min;
-    snap.prs = {{.number = 12, .state = "merged", .ci = ""}};
-    snap.prs_planned = 4;
+    snap.prs = {{.number = 12, .state = "merged"}};
     run.print(
         render_pulse(*pulse, snap, {.tokens = 2'400'000, .cost_usd = 3.10}, "21:40", 100, Style{}));
-    run.view.state = RunState::done;
     Report report;
     report.elapsed = 41min;
     report.tokens = 2'400'000;
@@ -137,7 +133,6 @@ TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz"
     run.advance(200ms);
     REQUIRE(run.screen.bell());
 
-    CHECK(run.sink.vt().title() == "✓ lol · lol · done");
     CHECK(run.sink.vt().bells() == 1);
     const auto seconds = std::chrono::duration<double>(run.clock.now - run.start).count();
     CHECK(run.painted <= static_cast<int>(seconds * 10) + 1);

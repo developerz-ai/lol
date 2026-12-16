@@ -41,11 +41,7 @@ joined(const Range& items, std::string_view sep, std::string_view none, const Fn
 }
 
 std::string pr_text(const PrState& pr) {
-    auto s = std::format("#{} {}", pr.number, pr.state);
-    if (!pr.ci.empty()) {
-        s += " (CI " + pr.ci + ")";
-    }
-    return s;
+    return std::format("#{} {}", pr.number, pr.state);
 }
 
 std::string_view trim(std::string_view s) noexcept {
@@ -163,14 +159,10 @@ PromptVars pulse_vars(const PulseSnapshot& s) {
     vars.emplace_back("done_when", joined(s.done_when, " · ", "none stated", [](const auto& d) {
                           return std::string{d.second ? "met: " : "open: "} + d.first;
                       }));
-    vars.emplace_back("slices", joined(s.slices, " · ", "no plan slices", [](const auto& sl) {
-                          return sl.first + " " + sl.second;
+    vars.emplace_back("todo", joined(s.todo, " · ", "none", [](const auto& item) {
+                          return item.second + ": " + item.first;
                       }));
-    auto prs = joined(s.prs, " · ", "none opened yet", pr_text);
-    if (s.prs_planned > 0) {
-        prs += std::format(" · {} planned", s.prs_planned);
-    }
-    vars.emplace_back("prs", std::move(prs));
+    vars.emplace_back("prs", joined(s.prs, " · ", "none opened yet", pr_text));
     vars.emplace_back("agents", joined(s.agents, " · ", "none", [](const auto& a) {
                           return a.first + ": " + a.second;
                       }));
@@ -187,11 +179,11 @@ std::uint64_t fingerprint(const PulseSnapshot& s) noexcept {
     for (const auto& [item, met] : s.done_when) {
         h = fnv(fnv(h, item), met ? "1" : "0");
     }
-    for (const auto& [name, status] : s.slices) {
+    for (const auto& [name, status] : s.todo) {
         h = fnv(fnv(h, name), status);
     }
     for (const auto& pr : s.prs) {
-        h = fnv(fnv(fnv(h, std::to_string(pr.number)), pr.state), pr.ci);
+        h = fnv(fnv(h, std::to_string(pr.number)), pr.state);
     }
     for (const auto& [item, took] : s.finished) {
         h = fnv(h, item);
@@ -236,8 +228,8 @@ Pulse clamp_eta(Pulse pulse, std::optional<std::chrono::seconds> pace) {
     }
     const auto pace_min = static_cast<double>(pace->count()) / 60.0;
     const auto lo = std::chrono::minutes{static_cast<int>(std::floor(pace_min * 0.5))};
-    const auto hi = std::chrono::minutes{static_cast<int>(std::ceil(pace_min * 2.0))};
-    pulse.eta = std::clamp(*pulse.eta, lo, std::max(lo, hi));
+    const auto hi = std::chrono::minutes{std::max(1, static_cast<int>(std::ceil(pace_min * 2.0)))};
+    pulse.eta = std::clamp(*pulse.eta, lo, hi);
     return pulse;
 }
 
@@ -267,21 +259,18 @@ std::vector<std::string> render_pulse(const Pulse& pulse,
     }
     int merged = 0;
     int open = 0;
-    std::string ci;
     for (const auto& pr : snapshot.prs) {
         if (pr.state == "merged") {
             ++merged;
         } else if (pr.state == "open") {
             ++open;
-            if (!pr.ci.empty()) {
-                ci = ci.empty() || ci == pr.ci ? pr.ci : "mixed";
-            }
         }
     }
-    eta += std::format(
-        " · PRs {} merged / {} planned", merged, std::max(snapshot.prs_planned, merged + open));
+    if (merged + open > 0) {
+        eta += std::format(" · PRs {} merged / {} opened", merged, merged + open);
+    }
     if (open > 0) {
-        eta += std::format(" · {} open", open) + (ci.empty() ? "" : " (CI " + ci + ")");
+        eta += std::format(" · {} open", open);
     }
     eta += " · " + show::tokens(totals.tokens) + " tok";
     if (totals.tokens_subs > 0) {

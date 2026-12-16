@@ -8,6 +8,7 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/tools/tasks.hpp"
+#include "lol/tools/undo.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -235,6 +236,9 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
         .pipe_drain = svc.bash.pipe_drain,
         .heavy = std::move(lease),
     };
+    if (svc.snapshots != nullptr) {
+        svc.snapshots->ran_command(ctx.agent.name, ctx.agent.step);
+    }
     auto job = Job::start(svc.executor, std::move(spec));
     if (!job) {
         co_return fail(job.error());

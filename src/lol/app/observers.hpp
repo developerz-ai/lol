@@ -7,6 +7,7 @@
 #include "lol/provider/router.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -42,6 +43,8 @@ public:
     void on_judge(const agent::Verdict& verdict) override;
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
+    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_notice(std::string_view text) override;
 
 private:
     [[nodiscard]] std::string clean(std::string_view text) const;
@@ -50,7 +53,14 @@ private:
     const config::Scrubber* scrubber_ = nullptr;
     std::vector<agent::Observer*> sinks_;
     std::mutex mutex_; // guards held_: agents stream from their own strands
-    std::map<std::string, config::ScrubStream, std::less<>> held_; // agent → its open text
+
+    // An agent's open text: what may be the start of a key, and of an escape code.
+    struct Held {
+        config::ScrubStream keys;
+        std::string code;
+    };
+
+    std::map<std::string, Held, std::less<>> held_;
 };
 
 // Tokens and money of the session. Fed by the router (cost, known only there) and checked
@@ -67,7 +77,12 @@ public:
     using OverBudget = std::function<void(double spent)>;
     using Record = std::function<void(const provider::UsageRecord&)>;
 
-    Ledger(std::optional<double> max_cost_usd, OverBudget over_budget, Record record);
+    using Parked = std::function<void(provider::SystemTime until)>;
+
+    Ledger(std::optional<double> max_cost_usd,
+           OverBudget over_budget,
+           Record record,
+           Parked parked = {});
 
     void on_usage(const provider::UsageRecord& record) override;
     void on_park(provider::SystemTime until) override;
@@ -75,17 +90,34 @@ public:
 
     [[nodiscard]] Totals totals() const;
 
+    // What --max-cost still allows; nullopt without a cap. It goes by what the cap counts, which
+    // is more than `cost_usd` says when a price is missing.
+    [[nodiscard]] std::optional<double> left_usd() const;
+
     [[nodiscard]] bool over_budget() const { return tripped_; }
 
 private:
     std::optional<double> max_cost_usd_;
     OverBudget over_budget_;
     Record record_;
+    Parked parked_;
     mutable std::mutex mutex_;
     Totals totals_;
     bool unpriced_ = false;  // some reply had no known cost
     double ceiling_usd_ = 0; // what the cap compares with
     std::atomic<bool> tripped_{false};
+};
+
+// Writes `text` to stderr in one piece. A stderr that takes nothing (its reader is gone, a full
+// disk) is no reason to end a run, so nothing is thrown, as std::print would.
+void tell_stderr(std::string_view text) noexcept;
+
+// `lol -p` on stderr: why the run stands still, and what the user should know. stdout stays the
+// report's, or the --json stream's.
+class StderrObserver final : public agent::Observer {
+public:
+    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_notice(std::string_view text) override;
 };
 
 // `lol -p --json`: agent events as contracts § 6 lines.
@@ -108,9 +140,15 @@ public:
     void
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_judge(const agent::Verdict& verdict) override;
+    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_notice(std::string_view text) override;
+
+    // The run's numbers and its pulse, between the agents' events.
+    void status(const JsonEvents::Status& status);
+    void pulse(const JsonEvents::Pulse& pulse);
 
 private:
-    std::mutex mutex_; // one line at a time from any agent's strand
+    std::mutex mutex_; // one line at a time from any thread
     JsonEvents& events_;
     Price price_;
 };

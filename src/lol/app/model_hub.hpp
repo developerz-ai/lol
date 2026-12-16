@@ -10,6 +10,9 @@
 #include "lol/provider/router.hpp"
 #include "lol/provider/seams.hpp"
 
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+
 #include <map>
 #include <memory>
 #include <mutex>
@@ -65,21 +68,34 @@ public:
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     stream(const provider::Request& request, provider::EventSink& sink) override;
 
+    // From the catalog, which is read once per provider when it is not loaded yet, for at most a
+    // few seconds: an endpoint that lists nothing must not hold a turn.
+    boost::asio::awaitable<agent::ModelLimits> limits(std::string model) override;
+    // The same without asking anyone.
+    [[nodiscard]] agent::ModelLimits known_limits(std::string_view model) const;
+
 private:
+    using Done = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
+
+    // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
+    // who asks while it loads waits for it too.
+    boost::asio::awaitable<void> list_once(const ModelRef& ref);
+    // A context-overflow error states the real window: remembered for the model.
+    boost::asio::awaitable<void> learn(const ModelRef& ref, const provider::Error& error);
     [[nodiscard]] const config::Provider* find(std::string_view name) const;
     boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
     router(const ModelRef& ref);
-    // True once per provider: stream() lists it for its prices.
-    [[nodiscard]] bool first_listing(std::string_view provider_name);
 
     std::vector<config::Provider> providers_;
     config::KeyResolver& keys_;
     HubDeps deps_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::map<std::string, std::string, std::less<>> resolved_keys_;                 // provider →
     std::map<std::string, std::unique_ptr<provider::Provider>, std::less<>> live_;  // name|dialect
     std::map<std::string, std::unique_ptr<provider::Router>, std::less<>> routers_; // ref →
-    std::set<std::string, std::less<>> listed_; // asked for prices once, whatever the answer
+    std::set<std::string, std::less<>> listed_; // providers asked once for their list
+    std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
+    std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
 };
 
 // "anthropic/claude-x: …" style config error for a provider name that is not configured.
