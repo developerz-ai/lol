@@ -46,14 +46,17 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <print>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -72,7 +75,7 @@ constexpr std::string_view kJudgeMarker = "You are the judge of an autonomous en
 constexpr int kSubagents = 6;
 
 std::string errno_text(std::string_view what) {
-    return std::format("{}: {}", what, std::strerror(errno));
+    return std::format("{}: {}", what, std::generic_category().message(errno));
 }
 
 double ms_between(Clock::time_point a, Clock::time_point b) {
@@ -1068,6 +1071,7 @@ public:
     }
 
     [[nodiscard]] std::vector<std::string> online_env(uint16_t port) const {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing in this process changes the environment
         const char* path = std::getenv("PATH");
         std::vector<std::string> env{
             std::format("PATH={}", path != nullptr ? path : "/usr/bin:/bin"),
@@ -1566,18 +1570,15 @@ private:
 };
 
 Result<std::map<std::string, double>> read_json(const std::string& path) {
-    std::FILE* f = std::fopen(path.c_str(), "re");
-    if (f == nullptr) {
+    std::ifstream f(path);
+    if (!f) {
         return std::unexpected(errno_text("open " + path));
     }
-    std::string text;
-    char buf[4096];
-    size_t n = 0;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) {
-        text.append(buf, n);
+    std::ostringstream text;
+    if (!(text << f.rdbuf())) { // a directory opens, and fails only here
+        return std::unexpected(std::format("{}: unreadable or empty", path));
     }
-    std::fclose(f);
-    auto parsed = FlatJson::parse(text);
+    auto parsed = FlatJson::parse(text.view());
     if (!parsed) {
         return std::unexpected(std::format("{}: {}", path, parsed.error()));
     }

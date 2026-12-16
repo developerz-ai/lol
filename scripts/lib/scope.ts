@@ -28,7 +28,7 @@ export function tidyScope(i: TidyInputs): string[] {
   const all = [...i.sources.keys()].filter((f) => f.endsWith('.cpp')).sort();
   if (i.scope === 'all' || i.changed === undefined) return all;
   if ([...i.changed, ...i.deleted].some((f) => GLOBAL_TIDY_INPUTS.test(f))) return all;
-  const cxx = i.changed.filter((f) => /^(src|tests)\/.*\.[ch]pp$/.test(f));
+  const cxx = i.changed.filter((f) => /^(src|tests|bench)\/.*\.[ch]pp$/.test(f));
   return includers(cxx, i.sources);
 }
 

@@ -5,7 +5,7 @@
 #
 # Usage: bin/tidy [--preset <name>] [--all] [file...] | bin/tidy --self-test
 #   file...        exactly these files
-#   --all          every src/ and tests/ .cpp (the default on main)
+#   --all          every src/, tests/ and bench/ .cpp (the default on main)
 #   (neither)      the .cpp files changed against the base: the PR's base in CI, the merge base
 #                  with origin/main locally; a changed header widens the run to --all
 #   --preset       compile database to use (default: debug); configure it first
@@ -102,7 +102,7 @@ db=build/$preset
 [[ -f $db/compile_commands.json ]] || { echo "bin/tidy: no $db/compile_commands.json: cmake --preset $preset" >&2; exit 75; }
 
 # Our translation units; boost_impl.cpp only includes Boost's implementation.
-all_sources() { git ls-files -- 'src/*.cpp' 'tests/*.cpp' | grep -vxF src/boost_impl.cpp || true; }
+all_sources() { git ls-files -- 'src/*.cpp' 'tests/*.cpp' 'bench/*.cpp' | grep -vxF src/boost_impl.cpp || true; }
 
 if [[ ${#files[@]} -eq 0 ]]; then
     if [[ -z $scope ]]; then
@@ -119,8 +119,8 @@ if [[ ${#files[@]} -eq 0 ]]; then
             scope=all
         else
             mapfile -t changed < <({
-                git diff --name-only --diff-filter=d "$base" -- src tests .clang-tidy
-                git ls-files --others --exclude-standard -- src tests
+                git diff --name-only --diff-filter=d "$base" -- src tests bench .clang-tidy
+                git ls-files --others --exclude-standard -- src tests bench
             } | sort -u)
             # A header or the rules themselves reach every translation unit.
             if printf '%s\n' "${changed[@]}" | grep -qE '\.hpp$|^\.clang-tidy$'; then

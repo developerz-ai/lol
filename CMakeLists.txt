@@ -123,6 +123,10 @@ endif()
 add_executable(lol_bench_kernels bench/kernels.cpp)
 target_link_libraries(lol_bench_kernels PRIVATE lol_core)
 
+# Here only for its compile database entry, so clang-tidy checks it: no build makes this target.
+# bench/lib.sh compiles the harness on its own, in seconds and without vcpkg.
+add_executable(lol_bench_harness EXCLUDE_FROM_ALL bench/harness.cpp)
+
 include(GNUInstallDirs)
 install(TARGETS lol RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

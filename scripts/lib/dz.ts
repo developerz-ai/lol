@@ -10,12 +10,22 @@ export interface DzReview {
   readonly nit: number;
 }
 
-/** undefined when the body lacks the head marker, the verdict line or the counts line. */
+/**
+ * undefined when the body lacks the head marker, the verdict line or the counts line. Only an
+ * approval that finds nothing may leave the counts out: the reviewer then writes just
+ * "0 finding(s)", or no number at all.
+ */
 export function parseDzReview(body: string): DzReview | undefined {
   const head = /<!-- dz-reviewed-head: ([0-9a-f]{7,40}) -->/.exec(body)?.[1];
   const verdict = /\*\*Verdict: ([^*]+)\*\*/.exec(body)?.[1]?.trim();
   const counts = /Critical (\d+) · Major (\d+) · Minor (\d+) · Nit (\d+)/.exec(body);
-  if (head === undefined || verdict === undefined || counts === null) return undefined;
+  if (head === undefined || verdict === undefined) return undefined;
+  if (counts === null) {
+    const found = /(\d+) finding\(s\)/.exec(body)?.[1] ?? '0';
+    const broken = /\b(Critical|Major|Minor|Nit) \d/.test(body); // a counts line, cut or reworded
+    if (!/^approved\.?$/i.test(verdict) || Number(found) > 0 || broken) return undefined;
+    return { head, verdict, critical: 0, major: 0, minor: 0, nit: 0 };
+  }
   return {
     head,
     verdict,
