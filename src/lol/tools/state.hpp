@@ -65,7 +65,6 @@ public:
     // no second read can disagree with them.
     [[nodiscard]] std::expected<void, std::string> check_fresh(const std::filesystem::path& path,
                                                                std::string_view content) const;
-    void forget(const std::filesystem::path& path);
 
 private:
     struct Entry {
@@ -86,15 +85,12 @@ struct TodoItem {
 };
 
 struct AgentState {
-    std::string name = "main";
     FileState files{};
     std::vector<TodoItem> todo{};
     std::vector<std::string> done_when{};
     std::shared_ptr<Reminders> reminders = std::make_shared<Reminders>();
     // Bumped by the agent loop at each user (or judge) message: per-turn guards key on it.
     std::uint64_t turn = 0;
-    // Bumped at each model reply that calls tools: `undo` takes back a whole step.
-    std::uint64_t step = 0;
     // Where bash left the shell (`cd` persists); empty until a command has moved it.
     std::filesystem::path cwd{};
 

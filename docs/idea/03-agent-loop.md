@@ -19,7 +19,6 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `glob` | path patterns, mtime-sorted |
 | `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents.md)) |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
-| `undo` (REPL `/undo`) | restore the files the last step edited, from the copies `edit` and `write` keep under `~/.lol/snap/`; the repo's own git is never touched ([15 § 12](15-contracts.md)) |
 | `web` | read-only: many URLs in parallel (real-browser headers + cookies, main content → markdown, optional `question` filter) or many search queries (DuckDuckGo by default, no key; SearXNG / Brave / Tavily / Exa / Jina / provider search optional) ([15 § 3a](15-contracts.md)) |
 | `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |

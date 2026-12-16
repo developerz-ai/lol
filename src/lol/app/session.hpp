@@ -40,7 +40,6 @@
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/tasks.hpp"
-#include "lol/tools/undo.hpp"
 #include "lol/tools/web/search.hpp"
 
 #include <boost/asio/co_spawn.hpp>
@@ -157,11 +156,6 @@ public:
     // Between runs: text the next run's model reads, without a turn of its own (`!cmd`).
     // Whether lol.db has it too.
     bool add_context(std::string text);
-
-    // `/undo`, between runs: what the last `steps` editing steps of any agent changed goes back.
-    // No files = nothing to undo. When a file is not as lol left it, nothing
-    // changes and the error names it.
-    [[nodiscard]] std::expected<tools::Restored, std::string> undo(int steps = 1);
 
     // The sessions `/resume` offers here, newest first.
     [[nodiscard]] std::expected<std::vector<store::Session>, Error> recent();
@@ -435,7 +429,6 @@ private:
     };
 
     std::unique_ptr<HeavyQueue> heavy_;
-    std::unique_ptr<tools::FileSnapshots> snapshots_;
     std::unique_ptr<PageReader> page_reader_;
 
     ToolTier main_tools_;

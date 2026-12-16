@@ -56,7 +56,7 @@ struct Session {
 
 struct Created {
     std::int64_t id = 0;
-    std::vector<std::int64_t> pruned; // sessions deleted by retention (their snapshots go too)
+    std::vector<std::int64_t> pruned; // sessions deleted by retention
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)

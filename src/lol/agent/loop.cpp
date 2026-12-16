@@ -717,7 +717,6 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         for (const auto& c : calls) {
             ptrs.push_back(&c);
         }
-        services_.tools.begin_step(spec_.name);
         auto outcomes = co_await run_calls(ptrs);
 
         std::vector<std::string> reminders;
