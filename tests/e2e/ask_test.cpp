@@ -41,8 +41,7 @@ TEST_CASE("e2e: the picks at the start: Enter takes them as they stand", "[e2e]"
     CHECK(repl.out().contains('\a'));
     repl.press("\r");
     REQUIRE(repl.done());
-    CHECK(
-        repl.shows("decided   Pay for a plan?: no, use the router · Page style?: match the docs"));
+    CHECK(repl.shows("decided   Pay for a plan? no, use the router · Page style? match the docs"));
     CHECK(repl.asked_with("1. Pay for a plan?: no, use the router (chosen by the user)") > 0);
     CHECK(repl.asked_with("2. Page style?: match the docs (chosen by the user)") > 0);
     CHECK(repl.quit());
@@ -72,7 +71,7 @@ TEST_CASE("e2e: the picks: nobody answers, and the run goes on with the defaults
     repl.start({"a bigger goal"});
     REQUIRE(repl.done());
     CHECK(repl.asked_with("1. Pay for a plan?: no, use the router (default, no answer)") > 0);
-    CHECK(repl.shows("Page style?: match the docs (default)"));
+    CHECK(repl.shows("Page style? match the docs (default)"));
     CHECK(repl.quit());
 }
 
@@ -140,7 +139,7 @@ TEST_CASE("e2e: the picks stay with the run in a later lol", "[e2e]") {
     repl.type("go on");
     REQUIRE(repl.done());
     CHECK_FALSE(repl.since().contains("Before I start"));
-    CHECK(repl.shows("decided   Pay for a plan?: yes"));
+    CHECK(repl.shows("decided   Pay for a plan? yes"));
     CHECK(repl.asked_with("Again?: ") == 0); // the earlier answers, not new defaults
     CHECK(repl.quit());
 }
@@ -179,7 +178,7 @@ TEST_CASE("e2e: a key typed as an answer reaches no model, no file and no report
     REQUIRE(repl.shows("1 pick"));
     repl.type("use e2e-not-a-real-key");
     REQUIRE(repl.done());
-    CHECK(repl.shows("decided   Again?: use «redacted»"));
+    CHECK(repl.shows("decided   Again? use «redacted»"));
     CHECK(repl.asked_with("Again?: use «redacted» (chosen by the user)") > 0);
     CHECK(repl.asked_with("e2e-not-a-real-key") == 0);
     CHECK(repl.quit());

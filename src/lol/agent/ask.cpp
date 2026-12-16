@@ -114,8 +114,11 @@ std::string told(const std::vector<Decision>& decisions) {
 } // namespace
 
 std::string decision_line(const Decision& decision) {
-    return std::format(
-        "{}: {}{}", decision.question, decision.answer, decision.by_user ? "" : " (default)");
+    return std::format("{}{} {}{}",
+                       decision.question,
+                       decision.question.ends_with('?') ? "" : ":",
+                       decision.answer,
+                       decision.by_user ? "" : " (default)");
 }
 
 Asking::Asking(Asker& asker,
