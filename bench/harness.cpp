@@ -1056,6 +1056,12 @@ public:
             "GIT_COMMITTER_EMAIL=bench@example.com",
             "OPENAI_API_KEY=bench-key",
             std::format("OPENAI_BASE_URL=http://127.0.0.1:{}/v1", port),
+            // Anything but the fake provider (models.dev, the update check) goes to a dead proxy
+            // and fails at once: no sample may wait on the internet.
+            "LOL_NO_UPDATE_CHECK=1",
+            "HTTPS_PROXY=http://127.0.0.1:9",
+            "HTTP_PROXY=http://127.0.0.1:9",
+            "NO_PROXY=127.0.0.1,localhost",
         };
         return env;
     }

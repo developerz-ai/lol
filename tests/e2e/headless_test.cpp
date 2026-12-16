@@ -337,7 +337,8 @@ std::filesystem::path fake_gh(const std::filesystem::path& home) {
     const auto bin = home / "fake-bin";
     std::filesystem::create_directories(bin);
     const auto gh = bin / "gh";
-    std::ofstream(gh) << "#!/bin/sh\necho 'Logged in to github.com as e2e'\nexit 0\n";
+    // `auth status` would ask GitHub on every start: only the local `auth token` answers.
+    std::ofstream(gh) << "#!/bin/sh\n[ \"$1 $2\" = 'auth token' ] && echo not-a-token\n";
     std::filesystem::permissions(gh, std::filesystem::perms::owner_all);
     return bin;
 }

@@ -128,8 +128,10 @@ public:
     [[nodiscard]] std::string model() const;
 
     // `/model`, between runs only, on the thread that calls run_line or while it is idle.
-    // `only`: that provider alone, so a slow one nobody named is not waited for.
-    [[nodiscard]] ModelListing list_models(std::string_view only = {});
+    // `only`: that provider alone, so a slow one nobody named is not waited for. `wanted`: names
+    // the caller will match; one the cached lists lack has the providers asked once more.
+    [[nodiscard]] ModelListing list_models(std::string_view only = {},
+                                           std::span<const std::string> wanted = {});
     // The provider a full ref names; empty when `text` is no full ref.
     [[nodiscard]] std::string provider_of(std::string_view text) const;
     // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
@@ -210,8 +212,10 @@ private:
     using ToolRun = decltype(agent::LocalTool::run);
     static boost::asio::awaitable<agent::CallOutcome>
     run_with_catalog(Session& s, ToolRun run, provider::ToolCall call, agent::CallContext ctx);
-    static boost::asio::awaitable<ModelListing> list_on_pool(Session& s);
-    [[nodiscard]] bool names_fuzzy_model(const boost::json::object& args) const;
+    static boost::asio::awaitable<ModelListing> list_on_pool(Session& s,
+                                                             std::vector<std::string> wanted);
+    [[nodiscard]] ModelListing list_once(std::string_view only);
+    [[nodiscard]] std::vector<std::string> fuzzy_models(const boost::json::object& args) const;
     [[nodiscard]] std::string profile_in_use() const;
     void start_background();
     // The first line typed names the session in the `-r` picker.
