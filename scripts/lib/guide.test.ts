@@ -1,0 +1,94 @@
+// docs/guide names only commands, flags and variables that exist, and every one `lol -h` shows.
+
+import { describe, expect, test } from 'bun:test';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const root = join(import.meta.dir, '../..');
+const read = (path: string) => readFileSync(join(root, path), 'utf8');
+
+const help = read('src/lol/cli.cpp').split('R"(')[1]?.split(')"')[0] ?? '';
+const usage = help.split('\n').filter((line) => line.startsWith('  lol '));
+const flags = new Set(usage.flatMap((line) => line.match(/(?<= \[?)--?[a-z][\w-]*/g) ?? []));
+const subcommands = new Set(usage.flatMap((line) => line.match(/^ {2}lol ([a-z]+) /)?.[1] ?? []));
+const quoted = (source: string, name: string) =>
+  source
+    .split(name)[1]
+    ?.split('}')[0]
+    ?.match(/(?<=")[a-z]+(?=")/g) ?? [];
+const commandsHpp = read('src/lol/agent/commands.hpp');
+const slash = new Set([
+  ...quoted(commandsHpp, 'kRunCommands{'),
+  ...quoted(commandsHpp, 'kHousekeeping{'),
+]);
+
+type Found = { flags: string[]; subcommands: string[]; slash: string[]; env: string[] };
+
+// What one page names in code: `lol …` as a command line, `/name`, and LOL_… variables.
+function named(md: string): Found {
+  const fences = [...md.matchAll(/```[a-z]*\n([\s\S]*?)```/g)].map((m) => m[1] ?? '');
+  const spans = [...md.replace(/```[\s\S]*?```/g, '').matchAll(/`([^`\n]+)`/g)].map(
+    (m) => m[1] ?? '',
+  );
+  const lines = [...spans, ...fences.flatMap((f) => f.split('\n'))];
+  // Without what is quoted (the task is free text) and without a comment, each side of a pipe.
+  const calls = lines
+    .map((line) => line.replace(/(["']).*?\1/g, 'TEXT').split(' #')[0] ?? '')
+    .flatMap((line) => line.replace(/^\$ /, '').split(' | '))
+    .flatMap((call) => call.match(/^lol( .*)/)?.[1] ?? []);
+  return {
+    flags: calls.flatMap((args) => args.match(/(?<= )--?[a-z][\w-]*/g) ?? []),
+    subcommands: calls.flatMap((args) => args.match(/^ ([a-z]+)\b/)?.[1] ?? []),
+    slash: lines.flatMap((line) => line.match(/^(?:❯ )?\/([a-z]+)(?= |$)/)?.[1] ?? []),
+    env: md.match(/\bLOL_[A-Z_]+/g) ?? [],
+  };
+}
+
+const pages = readdirSync(join(root, 'docs/guide')).map((file) => ({
+  file,
+  md: read(`docs/guide/${file}`),
+}));
+
+describe('the guide', () => {
+  test('what is read from the sources is there', () => {
+    expect(flags).toContain('--max-cost');
+    expect(flags).toContain('-p');
+    expect(subcommands).toContain('init');
+    expect(slash).toContain('feature');
+    expect(slash).toContain('compact');
+  });
+
+  test('named() finds a made-up flag, command and variable', () => {
+    const md =
+      'Run `lol --nope "with -x"` or `/nope now`.\n```\n$ lol nope | lol -z # -y\n```\nLOL_NOPE';
+    expect(named(md)).toEqual({
+      flags: ['--nope', '-z'],
+      subcommands: ['nope'],
+      slash: ['nope'],
+      env: ['LOL_NOPE'],
+    });
+    expect(named('`lol nope`').subcommands).toEqual(['nope']);
+  });
+
+  for (const { file, md } of pages) {
+    test(`${file} names only what exists`, () => {
+      const found = named(md);
+      // Commands and skills the page itself defines as an example.
+      const own = [...md.matchAll(/\.claude\/(?:commands|skills)\/([a-z]+)/g)].map((m) => m[1]);
+      const sources = read('install.sh') + read('src/lol/update/self_update.hpp');
+      expect(found.flags.filter((f) => !flags.has(f))).toEqual([]);
+      expect(found.subcommands.filter((s) => !subcommands.has(s))).toEqual([]);
+      expect(found.slash.filter((s) => !slash.has(s) && !own.includes(s))).toEqual([]);
+      expect(found.env.filter((e) => !sources.includes(e))).toEqual([]);
+    });
+  }
+
+  test('every flag, subcommand and slash command is in it', () => {
+    const all = pages.map(({ md }) => named(md));
+    const missing = (known: Set<string>, kind: keyof Found) =>
+      [...known].filter((name) => !all.some((found) => found[kind].includes(name)));
+    expect(missing(flags, 'flags')).toEqual([]);
+    expect(missing(subcommands, 'subcommands')).toEqual([]);
+    expect(missing(slash, 'slash')).toEqual([]);
+  });
+});

@@ -1,4 +1,4 @@
-// Renders the lol site to site/dist/: landing, docs/idea/*.md, changelog, install.sh.
+// Renders the lol site to site/dist/: landing, docs/guide/*.md, docs/idea/*.md, changelog, install.sh.
 // Usage: bun site/build.ts [--offline]   (--offline skips the GitHub releases fetch)
 // Why a script and not a framework: docs/decisions/006-site-generator.md
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -7,7 +7,11 @@ import { join, posix } from "node:path";
 export const SITE = "https://developerz-ai.github.io/lol/";
 export const REPO = "https://github.com/developerz-ai/lol";
 const ROOT = join(import.meta.dir, "..");
-const IDEA = "docs/idea";
+
+// A directory of Markdown files in the repo and the site directory its pages go to.
+export type Section = { dir: string; out: "guide" | "docs"; label: string };
+export const GUIDE: Section = { dir: "docs/guide", out: "guide", label: "guide" };
+export const IDEA: Section = { dir: "docs/idea", out: "docs", label: "design docs" };
 
 export type Doc = { file: string; slug: string; title: string; md: string };
 export type Release = { tag_name: string; name: string | null; published_at: string; html_url: string; body: string | null; draft: boolean };
@@ -15,7 +19,7 @@ export type Release = { tag_name: string; name: string | null; published_at: str
 export const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
 
-export function loadDocs(dir = join(ROOT, IDEA)): Doc[] {
+export function loadDocs(dir = join(ROOT, IDEA.dir)): Doc[] {
   const files = readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
   if (!files.includes("README.md")) throw new Error(`${dir}: no README.md to use as the docs index`);
   return files.map((file) => {
@@ -26,32 +30,48 @@ export function loadDocs(dir = join(ROOT, IDEA)): Doc[] {
   });
 }
 
-// A link inside docs/idea becomes a sibling page; anything else in the repo goes to GitHub.
-export function rewriteHref(href: string, docs: Set<string>): string {
+// The guide's README lists its pages: that is their order, and a page it leaves out is an error.
+export function inReadmeOrder(docs: Doc[]): Doc[] {
+  const index = docs.find((d) => d.slug === "index");
+  const listed = [...(index?.md.matchAll(/\]\(([\w-]+\.md)\)/g) ?? [])].map((m) => m[1]);
+  const place = (d: Doc) => (d === index ? -1 : listed.indexOf(d.file));
+  for (const d of docs) if (d !== index && place(d) < 0) throw new Error(`${d.file}: the README does not link it`);
+  return [...docs].sort((a, b) => place(a) - place(b));
+}
+
+// Repo path of every rendered Markdown file → its page on the site.
+export type Pages = Map<string, string>;
+export const pagesOf = (section: Section, docs: Pick<Doc, "file" | "slug">[]): [string, string][] =>
+  docs.map((d) => [`${section.dir}/${d.file}`, `${section.out}/${d.slug}.html`]);
+
+// A link written in the repo directory `from`, as a page in the site directory `at` needs it: to
+// the page of a rendered file, and to GitHub for anything else in the repo.
+export function rewriteHref(href: string, from: string, at: string, pages: Pages): string {
   if (/^([a-z]+:|#|\/\/)/i.test(href)) return href;
   const [path, hash] = href.split("#", 2);
-  const target = posix.normalize(posix.join(IDEA, path));
-  const name = posix.basename(target);
-  if (posix.dirname(target) === IDEA && docs.has(name)) {
-    const page = name === "README.md" ? "index.html" : `${name.slice(0, -3)}.html`;
-    return hash ? `${page}#${hash}` : page;
-  }
+  const target = posix.normalize(posix.join(from, path));
   if (target.startsWith("..")) throw new Error(`link escapes the repo: ${href}`);
-  return `${REPO}/blob/main/${target}${hash ? `#${hash}` : ""}`;
+  const page = pages.get(target);
+  return (page ? posix.relative(at, page) : `${REPO}/blob/main/${target}`) + (hash ? `#${hash}` : "");
 }
 
-// The same for a link written at the repo root (the README's), seen from the landing page.
-export function rewriteRootHref(href: string, docs: Set<string>): string {
-  if (/^([a-z]+:|#|\/\/)/i.test(href)) return href;
-  const [path, hash] = href.split("#", 2);
-  const page = rewriteHref(posix.relative(IDEA, path) + (hash ? `#${hash}` : ""), docs);
-  return page.startsWith(REPO) ? page : `docs/${page}`;
+const rewriteLinks = (html: string, from: string, at: string, pages: Pages) =>
+  html.replace(/href="([^"]*)"/g, (_, h: string) => `href="${esc(rewriteHref(h.replace(/&amp;/g, "&"), from, at, pages))}"`);
+
+// Heading ids as GitHub makes them, so one `#anchor` works there and here.
+function githubIds(html: string): string {
+  const seen = new Map<string, number>();
+  return html.replace(/<(h[1-6])>(.*?)<\/\1>/gs, (_, tag: string, inner: string) => {
+    const text = inner.replace(/<[^>]*>/g, "").replace(/&[a-z]+;|&#\d+;/g, "");
+    const slug = text.toLowerCase().replace(/[^\p{L}\p{N}\p{M} _-]/gu, "").replaceAll(" ", "-");
+    const n = seen.get(slug) ?? 0;
+    seen.set(slug, n + 1);
+    return `<${tag} id="${n === 0 ? slug : `${slug}-${n}`}">${inner}</${tag}>`;
+  });
 }
 
-export const renderMd = (md: string, docs = new Set<string>()) =>
-  Bun.markdown
-    .html(md, { headings: { ids: true }, autolinks: true })
-    .replace(/href="([^"]*)"/g, (_, h: string) => `href="${esc(rewriteHref(h.replace(/&amp;/g, "&"), docs))}"`);
+export const renderMd = (md: string, section = IDEA, pages: Pages = new Map()) =>
+  rewriteLinks(githubIds(Bun.markdown.html(md, { autolinks: true })), section.dir, section.out, pages);
 
 // The status line is the README's, so the site never claims more than the repo does.
 export function readStatus(readme: string): string {
@@ -60,7 +80,7 @@ export function readStatus(readme: string): string {
   return line.slice(2);
 }
 
-type Page = { path: string; title: string; description: string; body: string; nav: "home" | "docs" | "changelog" | "" };
+type Page = { path: string; title: string; description: string; body: string; nav: "home" | "guide" | "docs" | "changelog" | "" };
 
 export function layout(p: Page, css: string): string {
   // 404.html is served at any depth, so it links absolutely.
@@ -86,7 +106,8 @@ export function layout(p: Page, css: string): string {
 <a class="skip" href="#main">Skip to content</a>
 <header class="top"><nav aria-label="Site">
 <a class="brand" href="${up || "./"}"${cur("home")}>lol</a>
-<a href="${up}docs/"${cur("docs")}>Docs</a>
+<a href="${up}guide/"${cur("guide")}>Guide</a>
+<a href="${up}docs/"${cur("docs")}>Design</a>
 <a href="${up}changelog.html"${cur("changelog")}>Changelog</a>
 <a href="${REPO}">GitHub</a>
 <button type="button" class="theme" aria-label="Toggle dark mode" onclick="var d=document.documentElement,n=(d.dataset.theme||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))==='dark'?'light':'dark';d.dataset.theme=n;try{localStorage.setItem('theme',n)}catch(e){}">◐</button>
@@ -94,19 +115,18 @@ export function layout(p: Page, css: string): string {
 <main id="main">
 ${p.body}
 </main>
-<footer class="foot"><p>MIT · <a href="${REPO}">developerz-ai/lol</a> · built from <a href="${REPO}/tree/main/docs/idea">docs/idea</a></p></footer>
+<footer class="foot"><p>MIT · <a href="${REPO}">developerz-ai/lol</a> · built from <a href="${REPO}/tree/main/docs">docs</a></p></footer>
 </body>
 </html>
 `;
 }
 
 // site/landing.html holds the copy; {{status}}, {{install_note}} and {{site}} are filled here.
-export function landing(template: string, status: string, hasInstall: boolean, docs = new Set<string>()): string {
+export function landing(template: string, status: string, hasInstall: boolean, pages: Pages = new Map()): string {
   const note = hasInstall
     ? "Installs to <code>~/.local/bin/lol</code>. Linux x86_64 and aarch64."
     : `Not live yet: the installer ships with the first release (milestone M6). Until then, <a href="${REPO}#build-from-source">build from source</a>.`;
-  const html = Bun.markdown.html(status).trim().replace(/^<p>|<\/p>$/g, "")
-    .replace(/href="([^"]*)"/g, (_, h: string) => `href="${esc(rewriteRootHref(h.replace(/&amp;/g, "&"), docs))}"`);
+  const html = rewriteLinks(Bun.markdown.html(status).trim().replace(/^<p>|<\/p>$/g, ""), "", "", pages);
   return template.replaceAll("{{status}}", html).replaceAll("{{install_note}}", note).replaceAll("{{site}}", SITE);
 }
 
@@ -130,23 +150,26 @@ async function fetchReleases(): Promise<Release[]> {
 export function build(out: string, releases: Release[] | null): string[] {
   const read = (f: string) => readFileSync(join(import.meta.dir, f), "utf8");
   const css = read("style.css");
-  const docs = loadDocs();
-  const names = new Set(docs.map((d) => d.file));
+  const sections = [
+    { section: GUIDE, docs: inReadmeOrder(loadDocs(join(ROOT, GUIDE.dir))) },
+    { section: IDEA, docs: loadDocs() },
+  ];
+  const links: Pages = new Map(sections.flatMap(({ section, docs }) => pagesOf(section, docs)));
   const hasInstall = existsSync(join(ROOT, "install.sh"));
   const desc = "lol: the autonomous coding agent CLI. One C++23 binary, any OpenAI/Anthropic-compatible provider, never asks.";
-  const toc = (cur: Doc) =>
+  const toc = (docs: Doc[], cur: Doc) =>
     docs.map((d) => `<li><a href="${d.slug}.html"${d === cur ? ' aria-current="page"' : ""}>${esc(d.title)}</a></li>`).join("");
   const pages: Page[] = [
-    { path: "index.html", title: "lol: the coding agent CLI for busy devs", description: desc, nav: "home", body: landing(read("landing.html"), readStatus(readFileSync(join(ROOT, "README.md"), "utf8")), hasInstall, names) },
+    { path: "index.html", title: "lol: the coding agent CLI for busy devs", description: desc, nav: "home", body: landing(read("landing.html"), readStatus(readFileSync(join(ROOT, "README.md"), "utf8")), hasInstall, links) },
     { path: "changelog.html", title: "Changelog · lol", description: "lol releases.", nav: "changelog", body: changelog(releases) },
-    { path: "404.html", title: "Not found · lol", description: desc, nav: "", body: `<h1>Not found</h1><p>No page here. Try <a href="${SITE}docs/">the docs</a>.</p>` },
-    ...docs.map((d): Page => ({
-      path: `docs/${d.slug}.html`, title: `${d.title} · lol docs`, description: `lol design docs: ${d.title}.`, nav: "docs",
-      body: `<div class="docs"><nav class="toc" aria-label="Docs"><ol>${toc(d)}</ol></nav><article class="prose">${renderMd(d.md, names)}<p class="muted"><a href="${REPO}/edit/main/${IDEA}/${d.file}">Edit this page</a></p></article></div>`,
-    })),
+    { path: "404.html", title: "Not found · lol", description: desc, nav: "", body: `<h1>Not found</h1><p>No page here. Try <a href="${SITE}guide/">the guide</a>.</p>` },
+    ...sections.flatMap(({ section, docs }) => docs.map((d): Page => ({
+      path: `${section.out}/${d.slug}.html`, title: `${d.title} · lol ${section.label}`, description: `lol ${section.label}: ${d.title}.`, nav: section.out,
+      body: `<div class="docs"><nav class="toc" aria-label="Pages"><ol>${toc(docs, d)}</ol></nav><article class="prose">${renderMd(d.md, section, links)}<p class="muted"><a href="${REPO}/edit/main/${section.dir}/${d.file}">Edit this page</a></p></article></div>`,
+    }))),
   ];
   rmSync(out, { recursive: true, force: true });
-  mkdirSync(join(out, "docs"), { recursive: true });
+  for (const { section } of sections) mkdirSync(join(out, section.out), { recursive: true });
   for (const p of pages) writeFileSync(join(out, p.path), layout(p, css));
   copyFileSync(join(import.meta.dir, "favicon.svg"), join(out, "favicon.svg"));
   writeFileSync(join(out, ".nojekyll"), "");

@@ -13,8 +13,8 @@
 - Passive check once a day (timestamp in `lol.db kv`), one dim line in the REPL banner: `lol 0.4.0 available · lol update`. Never auto-installs. Off with `LOL_NO_UPDATE_CHECK=1`.
 
 ## Site — GitHub Pages, a Bun script
-- `site/build.ts` renders static HTML to `site/dist/`, deployed to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` touching `site/`, `docs/idea/`, `install.sh` or `README.md`, and on every published release. Not Ultimate: its static export can't serve under `/lol/` ([decision 006](../decisions/006-site-generator.md)).
-- Pages: landing (what, status line from `README.md`, install line; a demo cast once the agent runs), docs (rendered from `docs/idea/*.md`, so the docs are the single source), `install.sh`, changelog from releases.
+- `site/build.ts` renders static HTML to `site/dist/`, deployed to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` touching `site/`, `docs/guide/`, `docs/idea/`, `install.sh` or `README.md`, and on every published release. Not Ultimate: its static export can't serve under `/lol/` ([decision 006](../decisions/006-site-generator.md)).
+- Pages: landing (what, status line from `README.md`, install line; a demo cast once the agent runs), guide (`docs/guide/*.md`, in the order its README links them) and design docs (`docs/idea/*.md`), rendered from the repo, so the docs are the single source, `install.sh`, changelog from releases.
 - URL: `https://developerz-ai.github.io/lol/` (repo homepage). Custom domain later.
 - Build-time only: no server, no analytics.
 
