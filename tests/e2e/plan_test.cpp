@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -55,11 +56,12 @@ Turn plan() {
 }
 
 Turn create() {
-    return bash("create", "PATH=$PWD/bin:$PATH gh pr create --fill");
+    return {
+        {Call{"create", "pr_write", R"({"action":"create","title":"plan","body":"The plan."})"}}};
 }
 
 Turn merge(int context = kBig) {
-    return bash("merge", "PATH=$PWD/bin:$PATH gh pr merge 7 --squash", context);
+    return {{Call{"merge", "pr_write", R"({"action":"merge","pr":12})"}}, context};
 }
 
 Turn done() {
@@ -147,13 +149,30 @@ struct Rig {
     SealedEnv env{world};
     Watch watch; // outlives the sessions
 
-    explicit Rig(std::vector<Turn> turns)
-        : provider(start(*this, std::move(turns))), repo(make_repo()), world(provider->base_url()) {
-        const auto bin = repo.root() / "bin";
+    explicit Rig(std::vector<Turn> turns, bool forge = true)
+        : provider(start(*this, std::move(turns)))
+        , repo(make_repo(forge))
+        , world(make_world(provider->base_url())) {}
+
+    // With a logged-in `gh` whose PR #12 is open and green, and merges.
+    static LolWorld make_world(const std::string& url) {
+        LolWorld world{url};
+        const auto bin = world.home() / "bin";
         std::filesystem::create_directories(bin);
-        std::ofstream(bin / "gh") << "#!/bin/sh\n"
-                                     "echo https://github.com/o/r/pull/7\n";
+        std::ofstream(bin / "gh")
+            << "#!/bin/sh\n"
+               "case \"$*\" in\n"
+               "*graphql*) cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json' ;;\n"
+               "'pr create '*) echo https://github.com/acme/widget/pull/12 ;;\n"
+               "'pr merge '*) ;;\n"
+               "'pr view '*) echo '{\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"abc\"},"
+               "\"url\":\"https://github.com/acme/widget/pull/12\"}' ;;\n"
+               "*) echo 'Logged in to github.com as e2e' ;;\n"
+               "esac\n";
         std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+        const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): no session yet
+        world.set(std::format("PATH={}:{}", bin.string(), path ? path : "/usr/bin:/bin"));
+        return world;
     }
 
     static std::unique_ptr<FakeProvider> start(Rig& rig, std::vector<Turn> turns) {
@@ -165,9 +184,12 @@ struct Rig {
         return std::move(*provider);
     }
 
-    static FixtureRepo make_repo() {
+    static FixtureRepo make_repo(bool forge) {
         auto repo = FixtureRepo::create("calc", {.with_origin = false});
         REQUIRE(repo.has_value());
+        if (forge) {
+            REQUIRE(repo->git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
+        }
         return std::move(*repo);
     }
 
@@ -226,7 +248,7 @@ TEST_CASE("e2e: a plan whose PR merged is compacted once, before the first slice
     CHECK(next.contains("THE-SUMMARY"));
     CHECK(next.contains("build THE-GOAL"));
     CHECK(next.contains(kPlanDir));
-    CHECK(next.contains("PR #7 merged"));
+    CHECK(next.contains("PR #12 merged"));
     CHECK(next.contains("QUEUED-LINE"));
     CHECK_FALSE(next.contains("PLANNING-CHATTER"));
 }
@@ -236,7 +258,8 @@ TEST_CASE("e2e: without a PR flow the plan's commit is the moment", "[e2e][plan]
            bash("look", "git add docs", kBig), // not committed yet
            bash("commit", "git commit -qm plan", kBig),
            write("slice", "src/a.txt"),
-           done()});
+           done()},
+          false);
     const auto session = r.open();
     const auto out = session->run_line("build THE-GOAL");
     INFO(out.report);
@@ -268,6 +291,7 @@ TEST_CASE("e2e: no compaction after a plan when it does not pay, is off, or no b
     const auto session = r.open();
     REQUIRE(session->set_autocompact(autocompact));
     CHECK(session->run_line(line).exit == app::Exit::done);
+    CHECK(r.after("merge").contains("PR #12 merged"));
     CHECK(r.compactions() == 0);
     CHECK(r.watch.notices.empty());
     CHECK(r.after("merge").contains("PLANNING-CHATTER"));
