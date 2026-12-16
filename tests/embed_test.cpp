@@ -107,6 +107,9 @@ TEST_CASE("embed: confidence stops at results: evidence, the strict judge, hones
     contains("prompts/subagent.md", "at concurrency 1");
     contains("prompts/subagent.md", "Never edit outside your file set");
     contains("prompts/system.md", "Take it all the way yourself.");
+    contains("prompts/system.md", "the first slice builds the smallest real gate");
+    contains("prompts/commands/init.md", "CI runs it on every PR");
+    contains("prompts/commands/feature.md", "never installed on your own");
     contains("skills/hygiene/SKILL.md", "Anything this run didn't make is the user's");
     contains("prompts/system.md", "as clean as you found it");
     contains("prompts/commands/feature.md", "as clean as you found it");

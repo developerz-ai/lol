@@ -21,6 +21,6 @@ Make this directory a repo where agents thrive. Detect which case applies, then 
 2. **`CLAUDE.md`**: create, or correct in place (never clobber, keep the owner's rules). Contents: identity + dated status · stack with versions · **exact** commands found in the repo (setup, dev, test one file, test all, lint, typecheck, full gate) · structure map with dependency rules · conventions read from the code, not invented · preventive rules: bugs an agent would write without the rule (shared fixtures, generated files not to hand-edit, migration rules, env quirks). Unknowns → `TODO(setup): …`, never guessed. Index, don't inline: ≤ 200 lines, link deeper docs.
 3. `AGENTS.md` ↔ `CLAUDE.md` symlink (whichever exists is the real file).
 4. `.claude/commands/planx.md` and `feature.md` with this repo's real gate; `docs/plans/`; `tmp/` and `.claude/worktrees/` in `.gitignore`.
-5. A single-command gate: name the existing one, or add `bin/check` wrapping the repo's real lint + typecheck + test.
+5. A single-command gate: name the existing one, or add `bin/check` wrapping the repo's real lint + typecheck + test. CI runs it on every PR: extend the workflow that exists, or add one in the stack's own way, because later changes are only as safe as this net.
 6. Change no behaviour. Hygiene fixes you notice go in the report's Next list (or a separate PR), not in the init.
 7. Ship it: branch `chore/agent-setup`, commit, and PR + merge on green when the repo uses PRs; else commit. Report which existing doc claims you found false.
