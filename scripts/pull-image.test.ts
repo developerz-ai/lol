@@ -1,4 +1,4 @@
-// ci/pull-image.sh with a fake `docker` and `sleep` on PATH: which registries it asks, in what
+// ci/pull-image.sh with fake `docker`, `timeout` and `sleep` on PATH: which registries it asks, in what
 // order, and what it prints for `docker run`.
 
 import { afterAll, expect, test } from 'bun:test';
@@ -21,10 +21,8 @@ async function pull(image: string, succeedsAt: number) {
     chmodSync(join(dir, name), 0o755);
   };
   // Like the real one, `docker pull -q` writes the image name to stdout.
-  fake(
-    'docker',
-    `echo "$*" >> '${calls}'; echo pulled; [ "$(grep -c pull '${calls}')" -ge ${succeedsAt} ]`,
-  );
+  fake('docker', `echo pulled; [ "$(grep -c pull '${calls}')" -ge ${succeedsAt} ]`);
+  fake('timeout', `echo "timeout $*" >> '${calls}'; shift; exec "$@"`);
   fake('sleep', `echo "sleep $1" >> '${calls}'`);
   const r = await run(['sh', script, image], { env: { PATH: `${dir}:${process.env['PATH']}` } });
   return { ...r, calls: readFileSync(calls, 'utf8').trim().split('\n') };
@@ -32,7 +30,7 @@ async function pull(image: string, succeedsAt: number) {
 
 const round = (image: string) =>
   ['docker.io', 'mirror.gcr.io', 'public.ecr.aws/docker'].map(
-    (registry) => `pull -q ${registry}/library/${image}`,
+    (registry) => `timeout 300 docker pull -q ${registry}/library/${image}`,
   );
 
 test('fails after three rounds when every registry refuses, with nothing to run on stdout', async () => {
@@ -58,7 +56,7 @@ test('comes back to Docker Hub after a round in which all refused', async () => 
   expect(r.calls).toEqual([
     ...round('debian:12'),
     'sleep 15',
-    'pull -q docker.io/library/debian:12',
+    'timeout 300 docker pull -q docker.io/library/debian:12',
   ]);
 });
 

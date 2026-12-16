@@ -9,7 +9,7 @@ image=${1:?usage: pull-image.sh <name:tag[@digest]>}
 for pause in 15 45 0; do # seconds to wait after a round in which all three refused
     for registry in docker.io mirror.gcr.io public.ecr.aws/docker; do
         ref=$registry/library/$image
-        if docker pull -q "$ref" >&2; then
+        if timeout 300 docker pull -q "$ref" >&2; then # a stalled pull counts as a refusal
             echo "$ref"
             exit 0
         fi
