@@ -700,21 +700,24 @@ Catalog::models(const Endpoint& endpoint) {
     // The raw list is cached apart from the enriched one, which is stored only when models.dev
     // answered: an outage during one refetch does not leave the list unenriched for a day.
     Stamped<std::vector<ModelInfo>> list{};
-    if (listed && !relist) {
+    const bool ask = !listed || relist;
+    if (listed) {
         list = std::move(*listed);
-    } else if (auto fetched = co_await fetch_list(endpoint); fetched) {
-        list = {.value = std::move(*fetched), .fetched = clock_.now()};
-        cache_list(list_key(endpoint), endpoint, list);
-        if (!missed.unlisted.empty() && !lookup(list.value, missed.unlisted).listed) {
-            const std::scoped_lock lock(mutex_);
-            std::erase_if(absent_,
-                          [&](const auto& a) { return list.fetched - a.second >= kAbsent; });
-            absent_[{endpoint.name, missed.unlisted}] = list.fetched;
-        }
-    } else if (listed && fetched.error().kind != ErrorKind::cancelled) {
-        list = std::move(*listed); // asked only for a price: the list still answers
-    } else {
-        co_return std::unexpected(std::move(fetched.error()));
+    }
+    if (ask) {
+        auto fetched = co_await fetch_list(endpoint);
+        if (fetched) {
+            list = {.value = std::move(*fetched), .fetched = clock_.now()};
+            cache_list(list_key(endpoint), endpoint, list);
+            if (!missed.unlisted.empty() && !lookup(list.value, missed.unlisted).listed) {
+                const std::scoped_lock lock(mutex_);
+                std::erase_if(absent_,
+                              [&](const auto& a) { return list.fetched - a.second >= kAbsent; });
+                absent_[{endpoint.name, missed.unlisted}] = list.fetched;
+            }
+        } else if (!relist || fetched.error().kind == ErrorKind::cancelled) {
+            co_return std::unexpected(std::move(fetched.error()));
+        } // else asked only for a price: the cached list still answers
     }
 
     CatalogResult result{};
