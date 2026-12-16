@@ -45,6 +45,7 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 
@@ -250,9 +251,18 @@ public:
     std::uint64_t on_spawn(pid_t pgid, std::string_view cmd) noexcept;
     void on_exit(std::uint64_t token) noexcept;
 
+    // On a strand of its own: several threads run io_. Where `task` races two waits (`||`,
+    // cancel_after), both can end on other threads, and the task resume, while this thread is
+    // still setting the race up.
+    template <class T>
+    std::future<T> start(boost::asio::awaitable<T> task) {
+        return boost::asio::co_spawn(
+            boost::asio::make_strand(io_), std::move(task), boost::asio::use_future);
+    }
+
     template <class T>
     T block_on(boost::asio::awaitable<T> task) {
-        return boost::asio::co_spawn(io_, std::move(task), boost::asio::use_future).get();
+        return start(std::move(task)).get();
     }
 
 private:

@@ -517,13 +517,12 @@ std::expected<void, Error> Session::open_config() {
 void Session::probe_repo() {
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
     probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kProbeLimit);
-    repo_probe_.environment = asio::co_spawn(
-        io_, agent::probe_environment(*probe_shell_, cwd_, {}, {}), asio::use_future);
+    repo_probe_.environment = start(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
     repo_probe_.forge =
         asio::co_spawn(blocking_.get_executor(), forge_available(repo_root_), asio::use_future);
     if (launch_.run.headless) { // a REPL's first run may start minutes from now
-        repo_probe_.start_commit = asio::co_spawn(
-            io_, agent::EvidenceCollector::start_commit(*probe_shell_, cwd_), asio::use_future);
+        repo_probe_.start_commit =
+            start(agent::EvidenceCollector::start_commit(*probe_shell_, cwd_));
     }
 }
 
@@ -599,7 +598,7 @@ ModelListing Session::list_once(std::string_view only) {
     }
     pending.reserve(asked.size());
     for (const auto& p : asked) {
-        pending.push_back(asio::co_spawn(io_, hub_->models(p.name), asio::use_future));
+        pending.push_back(start(hub_->models(p.name)));
     }
     ModelListing out;
     for (std::size_t i = 0; i < asked.size(); ++i) {
@@ -1688,8 +1687,7 @@ Outcome Session::run(Work work) {
     const auto commit = repo_probe_.start_commit.valid()
                             ? repo_probe_.start_commit.get()
                             : block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
-    auto loosened_before =
-        asio::co_spawn(io_, loosened_since(*shell_, cwd_, commit), asio::use_future);
+    auto loosened_before = start(loosened_since(*shell_, cwd_, commit));
     auto result = block_on([](Session& s,
                               agent::Agent& a,
                               agent::Goal& g,

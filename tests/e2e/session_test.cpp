@@ -187,6 +187,14 @@ TEST_CASE("session: an Esc before the run starts leaves a paused run paused", "[
     CHECK(session->unfinished().has_value());
 }
 
+// For the sanitizers: closing races the MCP shutdown against its time limit, on several threads.
+TEST_CASE("session: opening and closing, over and over", "[app][e2e][concurrency]") {
+    const Rig r({});
+    for (int i = 0; i < 25; ++i) {
+        CHECK(open_session(r.repo.root())->agents().empty());
+    }
+}
+
 TEST_CASE("session: quitting right after Esc, while a command that ignores it is being killed",
           "[app][e2e]") {
     const Rig r({{Call{
