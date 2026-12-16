@@ -463,3 +463,26 @@ TEST_CASE("session: a wake that fails leaves no unfinished run behind", "[app][e
     CHECK(session->run_wake().exit == app::Exit::config);
     CHECK_FALSE(session->unfinished().has_value());
 }
+
+TEST_CASE("session: /model takes over a paused run for good, also after a resume", "[app][e2e]") {
+    EscOnBash esc{"main"};
+    Rig r({{Call{"t", "bash", R"({"command":"exec sleep 60"})"}}, {report("finished")}});
+    r.model.also_lists("claude-e2e-2").also_lists("claude-e2e-3");
+    const auto dir = r.repo.root() / ".claude" / "commands";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "ship.md") << "---\nmodel: env.anthropic/claude-e2e-2\n---\nSHIP-IT\n";
+    cli::Run run;
+    run.model = "env.anthropic/claude-e2e-1";
+    auto session = open_session(r.repo.root(), &esc, run);
+    esc.session = session.get();
+    REQUIRE(session->run_line("/ship").paused);
+    REQUIRE(session->switch_model("env.anthropic/claude-e2e-3").has_value());
+    session.reset();
+    run.resume = "last";
+    run.model.clear();
+    session = open_session(r.repo.root(), nullptr, run);
+    const auto before = r.requests_with(R"("model":"claude-e2e-2")");
+    CHECK(session->run_line("go on").exit == app::Exit::done);
+    CHECK(r.requests_with(R"("model":"claude-e2e-2")") == before);
+    CHECK(r.requests_with(R"("model":"claude-e2e-3")") > 0);
+}

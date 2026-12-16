@@ -88,6 +88,7 @@ struct Loosening {
     std::string file{};
     std::uint64_t line = 0;
     std::string what{};
+    std::string text{}; // the line itself, trimmed: which test, which rule
 };
 
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);

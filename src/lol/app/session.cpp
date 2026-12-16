@@ -39,6 +39,7 @@
 #include <format>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -215,16 +216,17 @@ provider::Message stored_form(const provider::Message& message, const config::Sc
     return m;
 }
 
-// The untracked files of the checkout as a diff that adds them, which `git diff` leaves out.
-// `listing`: the checkout's root on a line, then their names, each ended by a NUL.
-std::string new_files_diff(std::string_view listing) {
+// The same for the files git does not track yet, which `git diff` leaves out: each as a diff that
+// adds it, one at a time. `listing`: the checkout's root on a line, then their names, each ended
+// by a NUL.
+std::vector<guards::Loosening> loosened_in_new_files(std::string_view listing) {
     constexpr std::size_t kLargest = std::size_t{1} << 20U; // of a source file; data is skipped
+    std::vector<guards::Loosening> out;
     const auto eol = listing.find('\n');
     if (eol == std::string_view::npos) {
-        return {};
+        return out;
     }
     const fs::path root{listing.substr(0, eol)};
-    std::string out;
     for (const auto part : std::views::split(listing.substr(eol + 1), '\0')) {
         const std::string_view name{part};
         std::error_code ec;
@@ -239,12 +241,14 @@ std::string new_files_diff(std::string_view listing) {
         if (body.ends_with('\n')) {
             body.remove_suffix(1);
         }
-        out += std::format("diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
-                           name,
-                           std::ranges::count(body, '\n') + 1);
+        auto diff =
+            std::format("diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
+                        name,
+                        std::ranges::count(body, '\n') + 1);
         for (const auto line : std::views::split(body, '\n')) {
-            out += std::format("+{}\n", std::string_view{line});
+            diff += std::format("+{}\n", std::string_view{line});
         }
+        std::ranges::move(guards::loosened(diff), std::back_inserter(out));
     }
     return out;
 }
@@ -267,14 +271,18 @@ loosened_since(agent::Shell& shell, fs::path cwd, std::string commit) {
             co_return std::nullopt;
         }
     }
-    co_return guards::loosened(diff->output + new_files_diff(fresh->output));
+    auto out = guards::loosened(diff->output);
+    std::ranges::move(loosened_in_new_files(fresh->output), std::back_inserter(out));
+    co_return out;
 }
 
 // The section the report gets, empty when the run loosened nothing. What was already there is
-// matched by file and kind, since its line may have moved.
+// matched by file, kind and text, since its line may have moved.
 std::string loosened_section(const std::vector<guards::Loosening>& before,
                              const std::vector<guards::Loosening>& after) {
-    const auto key = [](const guards::Loosening& l) { return l.file + '\0' + l.what; };
+    const auto key = [](const guards::Loosening& l) {
+        return l.file + '\0' + l.what + '\0' + l.text;
+    };
     std::multiset<std::string> seen;
     for (const auto& l : before) {
         seen.insert(key(l));
@@ -1275,6 +1283,7 @@ std::expected<void, Error> Session::switch_model(const std::string& ref) {
     if (auto open = unfinished()) { // the user's pick also goes for a run that had its own
         open->model.clear();
         set_unfinished(std::move(open));
+        save_work();
     }
     return {};
 }
@@ -1544,8 +1553,11 @@ std::optional<std::string> Session::recall() {
 
 std::expected<void, std::string> Session::compact_now() {
     auto done = block_on([](Session& s) -> asio::awaitable<std::expected<void, std::string>> {
-        auto summarised =
-            co_await s.compactors_.back()->summarise(s.history_, s.system_, agent::Pins{});
+        auto summarised = co_await s.compactors_.back()->summarise(
+            s.history_,
+            s.system_,
+            agent::Pins{},
+            agent::verbatim_budget(s.hub_->known_limits(s.model()).window));
         co_return std::move(summarised).transform_error([](agent::Failure why) {
             return std::move(why.message);
         });
@@ -1787,18 +1799,6 @@ Outcome Session::run(Work work) {
     staff_board_->end_command();
     save_history();
 
-    std::string loosened;
-    if (before.loosened && !closing) {
-        if (const auto now = block_on(loosened_since(*shell_, cwd_, before.commit))) {
-            loosened = loosened_section(*before.loosened, *now);
-        }
-    }
-    if (!loosened.empty()) {
-        result.report += loosened;
-        fanout_.on_text("main", loosened);
-        fanout_.finish_text("main");
-    }
-
     using S = agent::RunResult::Status;
     using Cause = agent::Failure::Cause;
     Outcome out{.exit = Exit::stopped, .report = std::move(result.report)};
@@ -1840,6 +1840,17 @@ Outcome Session::run(Work work) {
         }
     }
     save_work(status);
+
+    // Last: a lol that dies while git answers must not leave a finished run to be done again.
+    if (before.loosened && !closing) {
+        const auto now = block_on(loosened_since(*shell_, cwd_, before.commit));
+        if (const auto section = now ? loosened_section(*before.loosened, *now) : std::string{};
+            !section.empty()) {
+            out.report += section;
+            fanout_.on_text("main", section);
+            fanout_.finish_text("main");
+        }
+    }
     listen_for_news();
     return out;
 }

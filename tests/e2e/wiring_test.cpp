@@ -14,6 +14,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace lol::e2e;
@@ -555,6 +557,27 @@ TEST_CASE("e2e: a model nobody described that refuses a picture goes on without 
     CHECK(r.requests_with("image left out: this model cannot see images") >= 1);
 }
 
+TEST_CASE("e2e: a context overflow does not cost the pictures in the history", "[e2e]") {
+    const auto refused = std::make_shared<std::atomic<int>>(0);
+    const auto r =
+        rig({{Call{"i", "read", R"({"path":"shot.png"})"}}, {report("done")}, {report("done")}},
+            [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+                return q.method == "POST" && q.body.contains(R"("media_type":"image/png")") &&
+                               !q.body.contains(kCompactPrompt) && refused->fetch_add(1) == 0
+                           ? std::optional{error_of(
+                                 400,
+                                 "invalid_request_error",
+                                 "prompt is too long: 110000 tokens > 80000 maximum")}
+                           : std::nullopt;
+            });
+    r.put("shot.png", std::string("\x89PNG\r\n\x1a\n", 8));
+    const auto result = r.run({"-p", "look"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(refused->load() >= 2); // the retry still shows it
+    CHECK(r.requests_with("image left out") == 0);
+}
+
 TEST_CASE("e2e: web answers a question from the page, the page stays out of the context", "[e2e]") {
     ScriptedModel model{kModel};
     model.judge({ScriptedModel::met()});
@@ -637,6 +660,54 @@ TEST_CASE("e2e: a check loosened in a new file nobody added to git is reported t
     INFO(show(result));
     CHECK(result.out.contains("- new.test.js:2 test skipped"));
     CHECK_FALSE(result.out.contains("mine.test.js"));
+}
+
+TEST_CASE("e2e: a skip moved to another test of the same file is reported", "[e2e]") {
+    const auto r = rig({
+        {Call{"w",
+              "bash",
+              R"j({"command":"printf \"it('one')\\nit.skip('two')\\n\" > mine.test.js"})j"}},
+        {report("done")},
+    });
+    r.put("mine.test.js", "it.skip('one')\nit('two')\n");
+    const auto result = r.run({"-p", "go"});
+    INFO(show(result));
+    CHECK(result.out.contains("- mine.test.js:2 test skipped"));
+}
+
+TEST_CASE("e2e: a finished run is not done again when lol dies in its last git call", "[e2e]") {
+    auto r = rig({{report("ALL-DONE")}, {report("hello to you")}});
+    const auto bin = r.world.home() / "bin";
+    std::filesystem::create_directories(bin);
+    const char* path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): tests never setenv
+    const std::string real = path ? path : "/usr/bin:/bin";
+    const auto asked = bin / "asked"; // the gate check's diff: first the baseline, then the last
+    std::ofstream(bin / "git") << std::format("#!/bin/sh\n"
+                                              "if [ \"$2\" = --no-color ]; then\n"
+                                              "  [ -e '{0}' ] && touch '{0}.again' && sleep 20\n"
+                                              "  touch '{0}'\n"
+                                              "fi\n"
+                                              "PATH='{1}' exec git \"$@\"\n",
+                                              asked.string(),
+                                              real);
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    r.world.set(std::format("PATH={}:{}", bin.string(), real));
+    auto lol = r.world.start(r.repo.root(), {"-p", "THE-GOAL"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    const auto until = std::chrono::steady_clock::now() + 60s;
+    while (!std::filesystem::exists(asked.string() + ".again") &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(20ms);
+    }
+    REQUIRE(std::filesystem::exists(asked.string() + ".again"));
+    lol->signal(SIGKILL);
+    REQUIRE(lol->wait(10s).has_value());
+    std::filesystem::remove(asked);
+    std::filesystem::remove(asked.string() + ".again");
+    const auto again = r.run({"-c", "-p", "hello"});
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    CHECK(r.requests_with("lol was closed before this run was done") == 0);
 }
 
 TEST_CASE("e2e: a gate loosened by the first edit is reported however slow git is", "[e2e]") {
