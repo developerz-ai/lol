@@ -15,8 +15,6 @@
     "openssl",
     { "name": "sqlitecpp", "default-features": false, "features": ["sqlite"] },
     "cli11",
-    "fmt",
-    "spdlog",
     "tomlplusplus",
     "md4c",
     "highway",

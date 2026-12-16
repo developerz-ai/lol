@@ -10,16 +10,18 @@ namespace lol::config {
 class Scrubber;
 }
 
-// lol's own log: ~/.lol/logs/lol.log, rotated 5 × 5 MB, written by a background thread, every
-// line scrubbed of keys. Never stdout or stderr: in the REPL that would corrupt the status line
-// (CLAUDE.md § Preventive rules). Before open() (and when it failed) lines are dropped.
+// lol's own log: ~/.lol/logs/lol.log, rotated 5 × 5 MB, every line scrubbed of keys and written
+// at once, so a killed lol keeps its log. Never stdout or stderr: in the REPL that would corrupt
+// the status line (CLAUDE.md § Preventive rules). Before open() (and when it failed) lines are
+// dropped.
 namespace lol::app::log {
 
-// Opens the log under `dir`. When it is open, the file stays and the scrubber joins the earlier
-// ones: every key any session of this process had is redacted.
+// Opens the log under `dir`. When it is open already, only the scrubber counts: it is added to the
+// ones before it, so no session's key is logged, whichever session logs it. They stay
+// after close(), for lines already on their way.
 [[nodiscard]] std::expected<void, std::string> open(const std::filesystem::path& dir,
                                                     const config::Scrubber& scrubber);
-// Flushes and stops the writer thread. Idempotent.
+// Later lines are dropped. Idempotent.
 void close();
 
 void write(std::string_view level, std::string_view line);
