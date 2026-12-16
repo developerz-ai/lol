@@ -40,6 +40,14 @@ export function rewriteHref(href: string, docs: Set<string>): string {
   return `${REPO}/blob/main/${target}${hash ? `#${hash}` : ""}`;
 }
 
+// The same for a link written at the repo root (the README's), seen from the landing page.
+export function rewriteRootHref(href: string, docs: Set<string>): string {
+  if (/^([a-z]+:|#|\/\/)/i.test(href)) return href;
+  const [path, hash] = href.split("#", 2);
+  const page = rewriteHref(posix.relative(IDEA, path) + (hash ? `#${hash}` : ""), docs);
+  return page.startsWith(REPO) ? page : `docs/${page}`;
+}
+
 export const renderMd = (md: string, docs = new Set<string>()) =>
   Bun.markdown
     .html(md, { headings: { ids: true }, autolinks: true })
@@ -93,11 +101,12 @@ ${p.body}
 }
 
 // site/landing.html holds the copy; {{status}}, {{install_note}} and {{site}} are filled here.
-export function landing(template: string, status: string, hasInstall: boolean): string {
+export function landing(template: string, status: string, hasInstall: boolean, docs = new Set<string>()): string {
   const note = hasInstall
     ? "Installs to <code>~/.local/bin/lol</code>. Linux x86_64 and aarch64."
     : `Not live yet: the installer ships with the first release (milestone M6). Until then, <a href="${REPO}#build-from-source">build from source</a>.`;
-  const html = Bun.markdown.html(status).trim().replace(/^<p>|<\/p>$/g, "");
+  const html = Bun.markdown.html(status).trim().replace(/^<p>|<\/p>$/g, "")
+    .replace(/href="([^"]*)"/g, (_, h: string) => `href="${esc(rewriteRootHref(h.replace(/&amp;/g, "&"), docs))}"`);
   return template.replaceAll("{{status}}", html).replaceAll("{{install_note}}", note).replaceAll("{{site}}", SITE);
 }
 
@@ -128,7 +137,7 @@ export function build(out: string, releases: Release[] | null): string[] {
   const toc = (cur: Doc) =>
     docs.map((d) => `<li><a href="${d.slug}.html"${d === cur ? ' aria-current="page"' : ""}>${esc(d.title)}</a></li>`).join("");
   const pages: Page[] = [
-    { path: "index.html", title: "lol: the coding agent CLI for busy devs", description: desc, nav: "home", body: landing(read("landing.html"), readStatus(readFileSync(join(ROOT, "README.md"), "utf8")), hasInstall) },
+    { path: "index.html", title: "lol: the coding agent CLI for busy devs", description: desc, nav: "home", body: landing(read("landing.html"), readStatus(readFileSync(join(ROOT, "README.md"), "utf8")), hasInstall, names) },
     { path: "changelog.html", title: "Changelog · lol", description: "lol releases.", nav: "changelog", body: changelog(releases) },
     { path: "404.html", title: "Not found · lol", description: desc, nav: "", body: `<h1>Not found</h1><p>No page here. Try <a href="${SITE}docs/">the docs</a>.</p>` },
     ...docs.map((d): Page => ({
