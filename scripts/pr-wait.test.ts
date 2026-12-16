@@ -9,6 +9,7 @@ const review = (h: string, major = 0): string =>
   `<!-- dz-reviewed-head: ${h} -->\n**Verdict: Commented.**\nCritical 0 · Major ${major} · Minor 0 · Nit 0`;
 
 interface World {
+  head: string;
   checks: { name: string; bucket: string; link: string }[];
   reviews: { user: { login: string }; body: string }[];
   threads: { id: string; isResolved: boolean; path: string; line: number; comments: number }[];
@@ -17,6 +18,7 @@ interface World {
 }
 
 const world = (over: Partial<World> = {}): World => ({
+  head,
   checks: [
     { name: 'check', bucket: 'pass', link: 'https://github.com/o/r/actions/runs/5/job/6' },
     { name: 'developerz.ai review', bucket: 'pass', link: 'https://www.example.com' },
@@ -39,7 +41,7 @@ function deps(w: World, listen?: Listen): { deps: Deps; out: string[]; listens: 
         stdout: JSON.stringify({
           number: 7,
           url: 'https://github.com/o/r/pull/7',
-          headRefOid: head,
+          headRefOid: w.head,
           headRefName: 'feat/x',
           state: 'OPEN',
           mergeable: 'MERGEABLE',
@@ -136,6 +138,24 @@ describe('waitPr: failures first', () => {
     expect(d.listens).toEqual([300, 300]);
     expect(d.out.join('')).toContain('timed out, still pending');
     expect(d.out.join('')).toContain('an older head eeeeeeeee');
+  });
+
+  test('a push late in the wait starts the 15 minutes without a check again', async () => {
+    const w = world({ checks: [{ name: 'check', bucket: 'pending', link: '' }] });
+    let minutes = 0;
+    const listen: Listen = () => {
+      minutes += 5;
+      // 20 minutes in, a push: the new head has no check registered yet.
+      if (minutes === 20) {
+        w.head = 'e'.repeat(40);
+        w.checks = [];
+      }
+      return { attached: Promise.resolve(), done: Promise.resolve(8), stop: () => undefined };
+    };
+    const d = deps(w, listen);
+    expect(await waitPr({ ...d.deps, now: () => minutes * 60_000 }, 7, 3_600_000)).toBe(1);
+    expect(d.out.join('')).toContain('at eeeeeeeee: stalled');
+    expect(minutes).toBe(35);
   });
 
   test('no event stream: a slow jittered read, not a busy loop', async () => {
