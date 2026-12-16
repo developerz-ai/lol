@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <chrono>
 #include <string_view>
 
 using namespace lol::ui;
@@ -178,8 +179,12 @@ TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
                                  return 90;
                              }
                              FdSink out{STDOUT_FILENO};
-                             const auto row = cursor_row(STDIN_FILENO, out, 5s);
-                             const auto none = cursor_row(STDIN_FILENO, out, 50ms);
+                             const auto now = [] { return std::chrono::steady_clock::now(); };
+                             if (!ask_cursor(out)) {
+                                 return 92;
+                             }
+                             const auto row = cursor_row(STDIN_FILENO, now() + 5s);
+                             const auto none = cursor_row(STDIN_FILENO, now() + 50ms);
                              if (!row || none.has_value() || none.error().code != Code::io) {
                                  return 91;
                              }
@@ -193,6 +198,30 @@ TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
     const auto size = terminal_size(child.slave());
     REQUIRE(size.has_value());
     CHECK(size.value_or(Size{}).cols == 80);
+}
+
+TEST_CASE("ui terminal: a cursor report that is there counts past the deadline, none is an error",
+          "[ui]") {
+    const Pipe p;
+    const auto past = std::chrono::steady_clock::now() - 1s;
+    const auto none = cursor_row(p.r, past);
+    REQUIRE_FALSE(none.has_value());
+    CHECK(none.error().code == Code::io);
+    REQUIRE(::write(p.w, "\x1b[7;1R", 6) == 6);
+    CHECK(cursor_row(p.r, past).value_or(0) == 7);
+}
+
+TEST_CASE("ui terminal: quiet mode drops the echo and keeps Ctrl-C", "[ui]") {
+    const Pty pty;
+    {
+        const auto quiet = RawMode::quiet(pty.slave);
+        REQUIRE(quiet.has_value());
+        termios t{};
+        REQUIRE(::tcgetattr(pty.slave, &t) == 0);
+        CHECK((t.c_lflag & (ECHO | ICANON)) == 0);
+        CHECK((t.c_lflag & ISIG) != 0);
+    }
+    CHECK(echo_on(pty.slave));
 }
 
 TEST_CASE("ui terminal: read_keys decodes, times out, and reports a closed input", "[ui]") {

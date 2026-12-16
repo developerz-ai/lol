@@ -118,14 +118,23 @@ std::optional<Size> terminal_size(int fd) noexcept {
 }
 
 std::expected<RawMode, Error> RawMode::enter(int fd) {
+    return change(fd, BRKINT | ICRNL | INPCK | ISTRIP | IXON, ECHO | ICANON | IEXTEN | ISIG);
+}
+
+std::expected<RawMode, Error> RawMode::quiet(int fd) {
+    return change(fd, 0, ECHO | ICANON);
+}
+
+// Turns those flags off.
+std::expected<RawMode, Error> RawMode::change(int fd, tcflag_t input, tcflag_t local) {
     termios saved{};
     if (::tcgetattr(fd, &saved) != 0) {
         return std::unexpected(
             Error{.code = Code::not_tty, .message = "raw mode needs a terminal", .fix = ""});
     }
     termios raw = saved;
-    raw.c_iflag &= ~static_cast<tcflag_t>(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
-    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_iflag &= ~input;
+    raw.c_lflag &= ~local;
     raw.c_cflag |= CS8;
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
@@ -246,28 +255,29 @@ std::expected<bool, Error> wait_readable(int fd, std::chrono::milliseconds timeo
 
 } // namespace
 
-std::expected<std::size_t, Error> cursor_row(int in, Sink& out, std::chrono::milliseconds timeout) {
-    if (auto w = out.write("\x1b[6n"); !w) {
-        return std::unexpected(std::move(w.error()));
-    }
+std::expected<void, Error> ask_cursor(Sink& out) {
+    return out.write("\x1b[6n");
+}
+
+std::expected<std::size_t, Error> cursor_row(int in,
+                                             std::chrono::steady_clock::time_point deadline) {
     std::string reply;
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
         if (const auto row = parse_cursor_report(reply)) {
             return *row;
         }
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
-        if (left.count() <= 0) {
-            return std::unexpected(Error{
-                .code = Code::io, .message = "the terminal did not report the cursor", .fix = ""});
-        }
         const auto ready = wait_readable(in, left);
         if (!ready) {
             return std::unexpected(ready.error());
         }
         if (!*ready) {
-            continue;
+            if (left.count() > 0) {
+                continue;
+            }
+            return std::unexpected(Error{
+                .code = Code::io, .message = "the terminal did not report the cursor", .fix = ""});
         }
         std::array<char, 64> buf{};
         const auto n = ::read(in, buf.data(), buf.size());

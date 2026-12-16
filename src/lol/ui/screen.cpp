@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <format>
 #include <iterator>
+#include <utility>
 
 namespace lol::ui {
 
@@ -204,7 +205,8 @@ std::expected<void, Error> Screen::open(std::size_t cursor_row) {
     drawn_height_ = 0;
     drawn_block_top_ = 0;
     open_ = true;
-    return redraw({}, Cursor::end);
+    closed_ = false;
+    return redraw(std::exchange(early_, {}), Cursor::end);
 }
 
 std::expected<void, Error> Screen::close() {
@@ -213,6 +215,7 @@ std::expected<void, Error> Screen::close() {
         return {};
     }
     open_ = false;
+    closed_ = true;
     const auto rows = options_.size.rows;
     const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_);
     blank_below_ += drawn_height_;
@@ -225,12 +228,16 @@ std::expected<void, Error> Screen::close() {
 
 std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
     const std::scoped_lock lock{mutex_};
-    if (!open_ || lines.empty()) {
-        return {};
-    }
     std::vector<std::string> safe;
     safe.reserve(lines.size());
     std::ranges::transform(lines, std::back_inserter(safe), text::printable);
+    if (!open_ && !closed_) {
+        std::ranges::move(safe, std::back_inserter(early_));
+        return {};
+    }
+    if (!open_ || safe.empty()) {
+        return {};
+    }
     return redraw(safe, input_active_ ? Cursor::keep : Cursor::end);
 }
 

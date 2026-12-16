@@ -43,6 +43,51 @@ TEST_CASE("e2e: the REPL answers a prompt and /exit quits with 0", "[e2e]") {
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 }
 
+TEST_CASE("e2e: the REPL starts where the cursor is, and the terminal's answer never shows",
+          "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+
+    // lol does not wait for a slow answer, and this process can be one on a busy machine: so one
+    // start of a few has to be in time, but none may show it.
+    bool at_cursor = false;
+    for (int i = 0; i < 5 && !at_cursor; ++i) {
+        auto lol = world.start(repo->root(), {}, /*pty=*/true);
+        REQUIRE(lol.has_value());
+        REQUIRE(lol->wait_for_output("\x1b[6n", 60s));
+        REQUIRE(lol->write("\x1b[5;1R"));
+        REQUIRE(lol->wait_for_output("❯", 60s, 2));
+        INFO(lol->out());
+        CHECK_FALSE(lol->out().contains("^[["));
+        at_cursor = lol->out().contains("\x1b[5;1H");
+        CHECK(quit(*lol).has_value());
+    }
+    CHECK(at_cursor);
+}
+
+TEST_CASE("e2e: a cursor answer that comes too late is no input", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    auto lol = world.start(repo->root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2));
+    REQUIRE(lol->write("\x1b[5;1R/status\r"));
+    const bool answered = lol->wait_for_output("idle · ", 30s);
+    INFO(lol->out());
+    CHECK(answered);
+    CHECK_FALSE(lol->out().contains("^[["));
+    CHECK_FALSE(lol->out().contains("5;1R"));
+    CHECK(quit(*lol).has_value());
+}
+
 TEST_CASE("e2e: Enter while the agent works queues the message for the next tool boundary",
           "[e2e]") {
     ScriptedModel model{"claude-e2e-1"};
