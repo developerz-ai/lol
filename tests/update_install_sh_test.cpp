@@ -296,6 +296,8 @@ TEST_CASE("install.sh without OpenSSL 3 installs nothing and says how to get it"
     CHECK(f.output().contains(box.fix));
     CHECK(f.output().contains(box.openssl.empty() ? "no openssl command" : box.openssl));
     CHECK(f.output().contains("nothing was installed"));
+    CHECK(f.output().contains("the distro has to be upgraded") ==
+          box.openssl.starts_with("OpenSSL"));
     CHECK_FALSE(f.output().contains("downloading"));
     CHECK(!std::filesystem::exists(f.bin / "lol"));
     CHECK(!std::filesystem::exists(f.payload_ran()));
@@ -321,7 +323,8 @@ TEST_CASE("install.sh LOL_SKIP_SIGNATURE=1 installs on the SHA-256 alone, and sa
         CHECK(f.output().contains("checksum mismatch"));
         CHECK(!std::filesystem::exists(f.bin / "lol"));
     }
-    SECTION("an intact release installs, with the warning") {
+    SECTION("an intact release installs, with the warning; nobody reads the signature") {
+        std::filesystem::remove(f.assets / "SHA256SUMS.sig");
         CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
         CHECK(f.output().contains("the release signature was NOT verified"));
         CHECK_FALSE(f.output().contains("signature ok"));
