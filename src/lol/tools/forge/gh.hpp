@@ -66,6 +66,10 @@ public:
     [[nodiscard]] bool claim_rerun(std::int64_t run);
     void release_rerun(std::int64_t run);
 
+    // Did this review bot let a head of the PR pass? It is not waited for again then.
+    void note_absent(std::int64_t pr, const std::string& bot, bool absent);
+    [[nodiscard]] bool was_absent(std::int64_t pr, const std::string& bot) const;
+
     [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
     [[nodiscard]] std::size_t live_waits() const;
     // Tells every pr wait to stop at its next wake (session end).
@@ -83,6 +87,7 @@ private:
     mutable std::mutex mutex_;
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
     std::set<std::int64_t> reran_; // claimed or done: either way, never requested a second time
+    std::set<std::pair<std::int64_t, std::string>> absent_;
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };
 

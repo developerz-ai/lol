@@ -80,6 +80,20 @@ void ForgeState::release_rerun(std::int64_t run) {
     reran_.erase(run);
 }
 
+void ForgeState::note_absent(std::int64_t pr, const std::string& bot, bool absent) {
+    const std::scoped_lock lock(mutex_);
+    if (absent) {
+        absent_.emplace(pr, bot);
+    } else {
+        absent_.erase({pr, bot});
+    }
+}
+
+bool ForgeState::was_absent(std::int64_t pr, const std::string& bot) const {
+    const std::scoped_lock lock(mutex_);
+    return absent_.contains({pr, bot});
+}
+
 std::shared_ptr<WaitHandle> ForgeState::add_wait(std::string id) {
     auto h = std::make_shared<WaitHandle>();
     h->id = std::move(id);

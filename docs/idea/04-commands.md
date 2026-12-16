@@ -142,4 +142,4 @@ from now on use kimi k3 for explore
 The status line always shows the live staff (`opus + glm`), and each subagent row in the agent panel shows its model, so nothing is hidden.
 
 ## Limits
-`/feature` merges only when the forge lets it (required checks, reviews). A protection refusal is a signal to fix (the failing check, the missing review), not to bypass: only the user's explicit ask waives anything, and only the review of a bot that never came, said in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)). Otherwise a refused merge is reported as blocked.
+`/feature` merges only when the forge lets it (required checks, reviews). A protection refusal is a signal to fix (the failing check, the open thread), not to bypass; nothing waives it, and what lol cannot fix is reported as blocked. A review bot that does not come, or says that it will not review, stops nothing: lol reviews the diff itself with a fresh agent, merges, and says so in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)).

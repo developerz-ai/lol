@@ -35,7 +35,10 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
 // Every review thread of the PR: 100 per page, following cursors to the end (a repeated cursor or
 // more than 50 pages is an error, never a short list), deduped by id.
 [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>>
-fetch_threads(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd);
+fetch_threads(GhRunner& gh,
+              std::int64_t pr,
+              const std::filesystem::path& cwd,
+              std::vector<Said>* said = nullptr); // also what was said outside threads
 
 [[nodiscard]] int unresolved_count(const std::vector<ReviewThread>& threads);
 

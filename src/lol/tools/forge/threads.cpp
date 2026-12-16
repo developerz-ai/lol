@@ -4,6 +4,7 @@
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
+#include "lol/tools/forge/review_text.hpp"
 #include "lol/tools/services.hpp"
 
 #include <algorithm>
@@ -26,8 +27,9 @@ constexpr std::string_view kQuery =
     "$owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: "
     "$cursor) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line "
     "originalLine comments(first: 50) { totalCount nodes { author { login } body diffHunk } } } } "
-    "} } "
-    "}";
+    "latestReviews(first: 50) { nodes { author { __typename login } viewerDidAuthor state body "
+    "commit { oid } } } comments(last: 20) { nodes { author { __typename login } viewerDidAuthor "
+    "body } } } } }";
 
 std::string last_lines(std::string_view text, std::size_t n) {
     std::size_t count = 0;
@@ -47,8 +49,8 @@ std::string last_lines(std::string_view text, std::size_t n) {
 
 } // namespace
 
-asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>>
-fetch_threads(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
+asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>> fetch_threads(
+    GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd, std::vector<Said>* said) {
     std::vector<ReviewThread> threads;
     std::set<std::string> ids;
     std::set<std::string> cursors;
@@ -74,6 +76,9 @@ fetch_threads(GhRunner& gh, std::int64_t pr, const std::filesystem::path& cwd) {
         auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
             co_return std::unexpected(v.error());
+        }
+        if (said != nullptr && page == 0) {
+            *said = parse_said(*v);
         }
         auto parsed = parse_thread_page(*v);
         if (!parsed) {
@@ -166,6 +171,56 @@ std::expected<ThreadPage, std::string> parse_thread_page(const json::value& resp
     return page;
 }
 
+std::vector<Said> parse_said(const json::value& response) {
+    std::vector<Said> out;
+    const auto read = [&](std::string_view list) {
+        const auto* nodes = at(response, {"data", "repository", "pullRequest", list, "nodes"});
+        if (nodes == nullptr || !nodes->is_array()) {
+            return;
+        }
+        for (const auto& n : nodes->as_array()) {
+            const auto* own = at(n, {"viewerDidAuthor"});
+            const bool bot = str_at(n, {"author", "__typename"}) == "Bot";
+            auto body = visible_text(str_at(n, {"body"}));
+            if (body.empty() || (!bot && own != nullptr && own->is_bool() && own->as_bool())) {
+                continue;
+            }
+            auto author = str_at(n, {"author", "login"});
+            out.push_back({.author = author.empty() ? "ghost" : std::move(author),
+                           .what = list == "comments"
+                                       ? "comment"
+                                       : std::format("review, {}, of {}",
+                                                     str_at(n, {"state"}),
+                                                     str_at(n, {"commit", "oid"}).substr(0, 7)),
+                           .body = std::move(body)});
+        }
+    };
+    read("latestReviews");
+    read("comments");
+    return out;
+}
+
+std::string render_said(const std::vector<Said>& said) {
+    std::string out;
+    for (const auto& s : said) {
+        std::size_t end = std::min(s.body.size(), kSaidMax);
+        while (end < s.body.size() && end > 0 &&
+               (static_cast<unsigned char>(s.body[end]) & 0xC0U) == 0x80U) {
+            --end; // not inside a UTF-8 character
+        }
+        out += std::format(
+            "\n\n- {} ({}): {}{}",
+            s.author,
+            s.what,
+            std::string_view{s.body}.substr(0, end),
+            end < s.body.size() ? std::format(" [… {} more bytes]", s.body.size() - end) : "");
+    }
+    return out.empty() ? out
+                       : "\n\nsaid outside threads (nothing to resolve: check each claim, fix what "
+                         "is right, list the rest in the report):" +
+                             out;
+}
+
 std::string render_threads(const std::vector<ReviewThread>& threads, bool all) {
     std::string out;
     std::size_t shown = 0;
@@ -220,11 +275,13 @@ asio::awaitable<ToolResult> pr_threads_action(const Args& args, Ctx& ctx) {
     if (!pr) {
         co_return fail(pr.error());
     }
-    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd);
+    std::vector<Said> said;
+    auto threads = co_await fetch_threads(*gh, *pr, ctx.cwd, &said);
     if (!threads) {
         co_return fail(threads.error());
     }
-    co_return ok(std::format("PR #{}\n{}", *pr, render_threads(*threads, opt_bool(args, "all"))));
+    co_return ok(std::format(
+        "PR #{}\n{}{}", *pr, render_threads(*threads, opt_bool(args, "all")), render_said(said)));
 }
 
 } // namespace lol::tools::forge

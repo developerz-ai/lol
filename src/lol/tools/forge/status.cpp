@@ -3,11 +3,13 @@
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
+#include "lol/tools/forge/review_text.hpp"
 #include "lol/tools/services.hpp"
 
 #include <algorithm>
 #include <format>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -25,11 +27,11 @@ constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
-        checkSuite { app { slug } workflowRun { databaseId } }
+        title checkSuite { app { slug } workflowRun { databaseId } }
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
-      ... on StatusContext { context state createdAt })";
+      ... on StatusContext { context state createdAt description creator { __typename login } })";
 
 // The latest review of each reviewer, with the apps that ran checks on the commit it reviewed
 // (every workflow run is a suite of its own, so a commit easily has dozens).
@@ -39,7 +41,7 @@ fragment reviews on PullRequest {
 }
 fragment reviewed on PullRequestReview {
   author { __typename login }
-  commit { oid checkSuites(first: 100) {
+  commit { oid status { contexts { creator { __typename login } } } checkSuites(first: 100) {
     pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } }
   } }
 })";
@@ -49,8 +51,8 @@ fragment reviewed on PullRequestReview {
 // no unseen PR can have merged later (recent_merged).
 constexpr std::string_view kRecentMerged =
     "recent: pullRequests(states: MERGED, first: 10, after: $cursor, orderBy: {field: UPDATED_AT, "
-    "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { mergedAt updatedAt headRefOid "
-    "...reviews } }";
+    "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { number mergedAt updatedAt "
+    "headRefOid comments(first: 30) { nodes { author { __typename login } } } ...reviews } }";
 
 // Past this many pages (a bulk edit touched every old PR) the history counts as incomplete.
 constexpr int kMaxRecentPages = 5;
@@ -62,6 +64,8 @@ std::string status_fragment() {
 fragment pr on PullRequest {{
   number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
   reviews(last: 100) {{ nodes {{ ...reviewed }} }}
+  said: latestReviews(first: 50) {{ nodes {{ author {{ __typename login }} body }} }}
+  comments(last: 30) {{ nodes {{ author {{ __typename login }} updatedAt body }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
@@ -206,6 +210,52 @@ recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd)
     }
 }
 
+// Of the bots that usually only comment and have not here, the ones whose comment on the last PR
+// speaks of a review. One call per such PR, so nearly always none.
+asio::awaitable<std::expected<void, std::string>>
+expect_commenters(GhRunner& gh,
+                  PrFacts& facts,
+                  const std::vector<Commenter>& bots,
+                  const std::filesystem::path& cwd) {
+    std::map<std::int64_t, json::value> comments; // by PR
+    for (const auto& bot : bots) {
+        if (std::ranges::contains(
+                facts.refusals, bot.login, &std::pair<std::string, std::string>::first)) {
+            expect_commenter(facts, bot); // it spoke of a review here
+            continue;
+        }
+        if (!comments.contains(bot.pr)) {
+            std::vector<std::string> argv{
+                "api",
+                "graphql",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "name={repo}",
+                "-F",
+                std::format("number={}", bot.pr),
+                "-f",
+                "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: "
+                "$owner, name: $name) { pullRequest(number: $number) { comments(first: 30) { nodes "
+                "{ author { __typename login } body } } } } }"};
+            auto v = co_await run_json(gh, std::move(argv), cwd);
+            if (!v) {
+                co_return std::unexpected(v.error());
+            }
+            const auto* nodes = at(*v, {"data", "repository", "pullRequest", "comments", "nodes"});
+            comments.emplace(bot.pr, nodes != nullptr ? *nodes : json::value());
+        }
+        const auto& said = comments.at(bot.pr);
+        if (said.is_array() && std::ranges::any_of(said.as_array(), [&bot](const auto& c) {
+                return str_at(c, {"author", "login"}).starts_with(bot.login) &&
+                       speaks_of_review(str_at(c, {"body"}));
+            })) {
+            expect_commenter(facts, bot);
+        }
+    }
+    co_return std::expected<void, std::string>{};
+}
+
 } // namespace
 
 std::string status_query(bool by_branch) {
@@ -270,7 +320,10 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         if (!history) {
             co_return std::unexpected(history.error());
         }
-        expect_usual_reviewers(*facts, history->prs, history->complete);
+        const auto commenters = expect_usual_reviewers(*facts, history->prs, history->complete);
+        if (auto read = co_await expect_commenters(gh, *facts, commenters, cwd); !read) {
+            co_return std::unexpected(read.error());
+        }
     }
     // Over 100 checks: page the rest, so a long check list can still be judged green.
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
@@ -286,7 +339,17 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         facts->unresolved_threads = unresolved_count(*threads);
     }
     Status s{.facts = std::move(*facts), .decision = {}};
+    for (auto& r : s.facts.reviewers) {
+        r.absent = gh.state().was_absent(s.facts.number, r.login);
+    }
     s.decision = decide(s.facts, gh.state().now());
+    for (const auto& r : s.facts.reviewers) {
+        if (r.reviewed_head) {
+            gh.state().note_absent(s.facts.number, r.login, false);
+        } else if (s.decision.verdict == Verdict::unreviewed && r.refused.empty()) {
+            gh.state().note_absent(s.facts.number, r.login, true);
+        }
+    }
     co_return s;
 }
 

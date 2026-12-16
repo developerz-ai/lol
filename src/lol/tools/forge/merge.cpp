@@ -1,8 +1,7 @@
 // pr_write merge (contracts § 3b): checks the PR's status right before every merge and merges only
 // that green head (--match-head-commit), so neither a push nor a regressed check, review or thread
-// between the check and the merge can land. admin waives one thing of that gate, the review of a
-// bot that had its 15 minutes and never reviewed the head (decision 007: a review rule, never a red
-// check or an open finding). Before that the review may still come, so admin waits too.
+// between the check and the merge can land. When all that is missing is the review of a bot that
+// will not come, `reviewed` merges the head lol reviewed itself (decision 007).
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
@@ -28,22 +27,18 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
         co_return fail(std::format("not merged: {}", s.error()));
     }
     const auto block = co_await settle_status(*gh, *s, ctx.cwd);
-    const bool admin = opt_bool(args, "admin");
     const auto& unreviewed = s->decision.missing_reviews;
-    const bool waivable = s->decision.verdict == Verdict::stalled && !unreviewed.empty();
-    const bool mergeable = s->decision.verdict == Verdict::green || (admin && waivable);
-    if (!mergeable || s->facts.state != "OPEN") {
+    const auto sha = s->facts.head_sha;
+    const bool by_lol = s->decision.verdict == Verdict::unreviewed;
+    if (s->facts.state != "OPEN" || (s->decision.verdict != Verdict::green && !by_lol)) {
         co_return fail(std::format("not merged: PR #{} is not green\n{}", *pr, block));
     }
-    const auto sha = s->facts.head_sha;
-    // The user agreed to merge what they were shown: not a head pushed since, nor without the
-    // review of a bot that was not missing then. A green head needs no waiver.
-    if (waivable && opt_str(args, "waiver") != waiver(s->facts, s->decision)) {
-        co_return fail(
-            std::format("not merged: admin needs `waiver`, the waiver line of the status "
-                        "the user agreed to, and it must still match. Report the status "
-                        "below and ask the user again\n{}",
-                        block));
+    // The head that was looked at, not one pushed since.
+    if (by_lol && opt_str(args, "reviewed") != sha) {
+        co_return fail(std::format(
+            "not merged: nobody reviewed this head. Review it, then pass its full sha as "
+            "`reviewed`\n{}",
+            block));
     }
     std::string method = opt_str(args, "method");
     if (method.empty()) {
@@ -71,8 +66,8 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     }
     const auto waived = unreviewed.empty()
                             ? std::string()
-                            : std::format("\nwithout the review of {} (admin): say so, and "
-                                          "why, in the report",
+                            : std::format("\nwithout the review of {}: say in the report that "
+                                          "lol reviewed it itself, and why",
                                           unreviewed);
     // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
     std::vector<std::string> view_argv{

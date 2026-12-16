@@ -92,5 +92,5 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/subagent.md", "Status:     done | partial | blocked");
     contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");
     contains("prompts/compact.md", "`<redacted>`");
-    contains("skills/pr-land/SKILL.md", "Never `admin: true` by default");
+    contains("skills/pr-land/SKILL.md", "Review it yourself: `task {role:\"review\"}`");
 }
