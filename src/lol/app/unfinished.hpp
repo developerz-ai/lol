@@ -23,6 +23,8 @@ struct Unfinished {
     bool paused = false;
     // What was uncommitted when it first started, however often it stops; unset until it did.
     std::optional<guards::UserWork> user_work{};
+    std::string start_commit{}; // what its changes are measured from
+    std::string stop_commit{};  // HEAD when it stopped; empty: not known
 
     bool operator==(const Unfinished&) const = default;
 };

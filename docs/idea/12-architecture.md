@@ -116,4 +116,4 @@ Build speed (`cmake/speed.cmake`): one ccache for the main checkout and every `.
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.
 
 ## Limits
-No unity builds (anonymous-namespace helpers collide across test files, and a batch recompiles on any edit in it). include-what-you-use is not run (not packaged here; `misc-include-cleaner` is off). TSan runs only tests labelled `concurrency` or `e2e`, with Clang only, and vcpkg deps are not sanitizer-instrumented. CI does not run the memory budgets: `bench/run.sh` does, by hand.
+No unity builds (anonymous-namespace helpers collide across test files, and a batch recompiles on any edit in it). include-what-you-use is not run (not packaged here; `misc-include-cleaner` is off). TSan runs only tests labelled `concurrency` or `e2e`, with Clang only, and vcpkg deps are not sanitizer-instrumented. One false alarm that follows from that, inside OpenSSL, is suppressed by function name (`tests/canary/tsan_suppressions.cpp`). CI does not run the memory budgets: `bench/run.sh` does, by hand.

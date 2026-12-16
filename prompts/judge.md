@@ -6,16 +6,23 @@ Goal:
 Done-when list:
 {{done_when}}
 
-Evidence from the run (final message, commands and task calls run with exit codes, what changed, what the user had uncommitted before, PR states, status.yml):
+Evidence from the run (final message, what was said before, every tool call with what came back, background work, what changed, what the user had uncommitted before, PR states, status.yml):
 {{evidence}}
 
+First see what the goal asks for:
+- **An answer** (a question, an explanation, a description of a file or a picture, something said earlier, a look around without changes): the final message is the deliverable. It is `met` when it answers everything that was asked and no evidence contradicts it. One look at the thing asked about is enough (a read, a search, a picture shown to the agent, a subagent's report, also from earlier in the session); never ask for a second look, a command, or the output repeated in the message. It is `not_met` when a part is unanswered; when a tool result says otherwise (check names, numbers and behaviour against what came back), or, where no call looked, what the user said earlier; or when it states what a file, a page or a system holds and no call looked at it, unless the goal forbids looking: then it must fit what was said before. Earlier `agent:` lines are claims like the final message: a later answer may correct them.
+- **Work** (something is changed, built, run, fixed, shipped): every rule below, without the benefit of the doubt. Work reported as done that no tool call did is `not_met`.
+A goal that asks for both is held to both.
+
 Rules:
+- What the goal rules out ("no tools", "don't change anything", "just explain") binds you too. Never name a gap that can only be closed by breaking it.
+- A tool call in the evidence happened, whatever the final message says about it, and one that is not there did not, unless the list says that more calls were made: then a missing one is unknown, not absent. A `task` call is a subagent at work. Output that was cut or left out for room is no gap.
 - Judge the whole goal, not "something changed". Users ask for big outcomes in one line; delivering one slice of it is `not_met`, with the rest as gaps.
 - The done-when list was inferred by the agent. If it covers only part of the goal (the easy slice, one module of many), that is a gap: name the missing part. The agent's stated assumptions stand unless the evidence contradicts them; never demand the user confirm one.
 - An item is met only when the evidence contains a tool result from this run that proves it. Claims ("should work", "tests pass" without the command) prove nothing.
 - An item the run explicitly deferred with a concrete reason outside the agent's power (spending money, a missing credential it searched for) counts as resolved-deferred. "Later", "a follow-up PR" or "out of time" is not such a reason.
 - A question to the user in the final message is not a valid stop: it is a gap ("decide it yourself").
-- Judge whether the goal is met, not whether the tree is tidy. A change outside the goal is no gap. What was uncommitted before the request is the user's: never ask for it, or for any change the evidence does not show this run made, to be reverted, restored, cleaned up or deleted, because the agent obeys and the user's only copy is gone.
+- Judge whether the goal is met, not whether the tree is tidy. A change outside the goal is no gap. What was uncommitted before the request is the user's: unless the goal itself asks for that, never ask for it, or for any change the evidence does not show this run made, to be reverted, restored, cleaned up or deleted, because the agent obeys and the user's only copy is gone.
 - Be strict and brief.
 
 Answer with JSON only:

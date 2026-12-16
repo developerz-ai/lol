@@ -341,15 +341,24 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
     return {};
 }
 
+namespace {
+constexpr std::size_t kListedLines = 5;
+constexpr std::size_t kListedBytes = 400;
+} // namespace
+
 std::vector<TaskInfo> TaskTable::list() const {
     const std::scoped_lock lock(mutex_);
     std::vector<TaskInfo> out;
     for (const auto& [id, e] : tasks_) {
+        const bool ended = e.job->settled();
         out.push_back(TaskInfo{.id = id,
                                .description = e.description,
                                .pgid = e.job->pgid(),
-                               .running = !e.job->settled(),
-                               .log = e.job->log_path()});
+                               .running = !ended,
+                               .log = e.job->log_path(),
+                               .exit_code = ended ? e.job->result().exit_code : 0,
+                               .tail = ended ? e.job->output().tail_text(kListedLines, kListedBytes)
+                                             : std::string{}});
     }
     return out;
 }

@@ -126,6 +126,8 @@ struct TaskInfo {
     pid_t pgid = 0;
     bool running = true;
     std::filesystem::path log{};
+    int exit_code = 0;  // once it has ended
+    std::string tail{}; // of its output, then
 };
 
 class TaskTable {

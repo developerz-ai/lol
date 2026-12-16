@@ -2,6 +2,8 @@
 
 #include "lol/agent/files.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <format>
 #include <string>
@@ -37,19 +39,27 @@ std::vector<guards::UserFile> listed(std::string_view status) {
 void every_file(guards::UserWork& work, std::size_t limit) {
     std::error_code ec;
     const auto options = fs::directory_options::skip_permission_denied;
+    const auto too_many = [&work, limit] {
+        work.files.clear();
+        work.incomplete =
+            std::format("git lists nothing here, and there are more than {} files", limit);
+    };
+    std::size_t seen = 0; // directories too: a tree of empty ones is walked no further
     for (fs::recursive_directory_iterator it(work.root, options, ec), end; !ec && it != end;
          it.increment(ec)) {
         std::error_code unknown;
         if (it->symlink_status(unknown).type() == fs::file_type::directory) {
+            if (++seen > 10 * limit) {
+                too_many();
+                return;
+            }
             if (it->path() == work.root / "tmp" / "lol") {
                 it.disable_recursion_pending(); // lol's own scratch
             }
             continue;
         }
         if (work.files.size() == limit) {
-            work.files.clear();
-            work.incomplete =
-                std::format("git lists nothing here, and there are more than {} files", limit);
+            too_many();
             return;
         }
         work.files.push_back({.path = it->path().lexically_relative(work.root).string(),
@@ -87,7 +97,46 @@ void hash_files(guards::UserWork& work, const UserWorkLimits& limits) {
     }
 }
 
+// When the entry last changed, its name and place included: an edit, but also a move into place.
+std::int64_t changed_ns(const fs::path& path) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1'000'000'000 + st.st_ctim.tv_nsec;
+}
+
 } // namespace
+
+std::int64_t wall_clock_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+void add_later(guards::UserWork& record, const guards::UserWork& now) {
+    if (record.incomplete.empty()) {
+        record.incomplete = now.incomplete;
+    }
+    if (record.as_of == 0 || !record.incomplete.empty() || record.root != now.root) {
+        return;
+    }
+    for (const auto& file : now.files) {
+        // A path that is gone has no time of its own: its directory's says when.
+        const auto path = now.root / file.path;
+        if (std::max(changed_ns(path), file.hash == 0 ? changed_ns(path.parent_path()) : 0) <=
+            record.as_of) {
+            continue;
+        }
+        const auto at =
+            std::ranges::lower_bound(record.files, file.path, {}, &guards::UserFile::path);
+        if (at != record.files.end() && at->path == file.path) {
+            *at = file;
+        } else {
+            record.files.insert(at, file);
+        }
+    }
+}
 
 boost::asio::awaitable<guards::UserWork>
 record_user_work(Shell& shell, fs::path cwd, UserWorkLimits limits) {
