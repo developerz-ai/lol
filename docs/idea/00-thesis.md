@@ -50,4 +50,4 @@ Known gaps:
 - Tool output reaches the model's provider as it is: a command that prints a key shows it to that provider ([02](02-providers-and-profiles.md)).
 - `lol -w <name>` names the branch after `<name>`: a key in the name is published when the branch is pushed.
 - Keys typed before the prompt appears can be lost. So can an Esc in the instant between Enter and the run starting; a second one works.
-- First token costs more than the 10 ms budget of [12](12-architecture.md).
+- First token is over the 10 ms budget of [12](12-architecture.md): on a busy 8-core box, the median from launch to the first text event, against a local provider that answers at once and with model lists cached, was 33 to 112 ms with no programs on PATH and 43 to 105 ms with git; the fastest single runs took 27 and 28 ms.
