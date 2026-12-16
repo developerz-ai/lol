@@ -102,7 +102,7 @@ TEST_CASE("e2e: without a line editor the terminal still echoes and edits what i
         auto lol = world.start(repo->root(), {}, /*pty=*/true);
         REQUIRE(lol.has_value());
         REQUIRE(lol->wait_for_output("claude-e2e-1 · ", 60s));
-        REQUIRE(lol->write("/statuX\x7fs\r"));
+        REQUIRE(lol->write("\r/statuX\x7fs\r")); // an empty line is no end of input
         const bool answered = lol->wait_for_output("idle · ", 30s);
         INFO(lol->out());
         CHECK(answered);

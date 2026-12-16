@@ -211,6 +211,12 @@ TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {
     clean();
 }
 
+TEST_CASE("app: argument names that differ only in broken bytes stay two in --json", "[app]") {
+    Sink s;
+    s.events.tool("main", "t", "x", boost::json::object{{"k\xfe", 1}, {"k\xff", 2}});
+    CHECK(s.last().at("args").as_object().size() == 2);
+}
+
 TEST_CASE("app: a character the provider splits over two deltas reaches --json whole", "[app]") {
     const std::string text = "calc.py → 2 functions — done 🙂";
     const lol::config::Scrubber scrubber{std::vector<std::string>{"Zq9wErTy7uIoPa5s"}};

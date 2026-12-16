@@ -236,3 +236,17 @@ TEST_CASE("app facts: what a message says does not run, and hides nothing that d
     CHECK(final_commands(shell("gh issue create --body \"$(cat <<EOF\nlong\ntext\nEOF\n)\"")) ==
           std::vector<std::string>{"gh issue create --body \"$(cat <<EOF …"});
 }
+
+TEST_CASE("app facts: a push that deletes or forces is named next to the PR", "[app]") {
+    const auto opened = result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7");
+    const auto summary = [&](std::string_view push) {
+        return tool_line_of(shell(std::string{push} + " && gh pr create --fill"), opened).summary;
+    };
+    CHECK(summary("git push -u origin x") == "#7 opened");
+    for (const auto* const loud : {"git push origin --delete old",
+                                   "git push origin :old",
+                                   "git push --force-with-lease",
+                                   "git push -f"}) {
+        CHECK(summary(loud) == "#7 opened · " + std::string{loud});
+    }
+}

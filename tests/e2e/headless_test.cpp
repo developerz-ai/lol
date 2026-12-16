@@ -209,7 +209,11 @@ TEST_CASE("e2e: lol -p says that it waits for stdin, and still reads a slow prod
     const auto result =
         run_capture({"/bin/sh",
                      "-c",
-                     R"((sleep 4; echo late-text) | "$0" -p --json 'summarise this')",
+                     // The producer writes once lol said that it waits, or gives up after 60 s.
+                     R"(told=$(mktemp); trap 'cat "$told" >&2; rm -f "$told"' EXIT; )"
+                     R"((i=0; until grep -q 'waiting for stdin' "$told" || [ $i -ge 600 ]; )"
+                     R"(do i=$((i+1)); sleep 0.1; done; [ $i -lt 600 ] && echo late-text) | )"
+                     R"("$0" -p --json 'summarise this' 2>"$told")",
                      lol_binary().string()},
                     r.repo.root(),
                     r.world.env());

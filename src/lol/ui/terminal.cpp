@@ -180,12 +180,17 @@ std::expected<RawMode, Error> RawMode::enter(int fd) {
 
 std::expected<RawMode, Error> RawMode::quiet(int fd) {
     auto mode = change(fd, ICRNL | IXON, ECHO | ICANON);
+    if (!mode) {
+        return mode;
+    }
     // Ctrl-Z would hand the shell a terminal without echo.
-    if (termios now{}; mode && ::tcgetattr(fd, &now) == 0) {
-        now.c_cc[VSUSP] = _POSIX_VDISABLE;
-        if (::tcsetattr(fd, TCSANOW, &now) != 0) {
-            return std::unexpected(io_error("could not turn off the suspend key"));
-        }
+    termios now{};
+    if (::tcgetattr(fd, &now) != 0) {
+        return std::unexpected(io_error("could not turn off the suspend key"));
+    }
+    now.c_cc[VSUSP] = _POSIX_VDISABLE;
+    if (::tcsetattr(fd, TCSANOW, &now) != 0) {
+        return std::unexpected(io_error("could not turn off the suspend key"));
     }
     return mode;
 }

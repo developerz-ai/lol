@@ -10,6 +10,7 @@
 #include <format>
 #include <initializer_list>
 #include <iterator>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -96,6 +97,7 @@ ShellLine shell_line(std::string_view line) {
     // The open parentheses of each `"$(…` this is in: a shell of its own, part of that word.
     std::vector<int> nested;
     std::string_view document; // a here-document whose body starts on the next line
+    std::set<std::string_view> unclosed;
     for (std::size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
         const char next = i + 1 < line.size() ? line[i + 1] : '\0';
@@ -121,8 +123,12 @@ ShellLine shell_line(std::string_view line) {
             document = heredoc(line.substr(i));
             i += document.empty() ? 2U : 1U; // `<<<` is none
         } else if (c == '\n' && !document.empty()) {
-            const auto end = heredoc_end(line, i + 1, std::exchange(document, {}));
+            const auto delimiter = std::exchange(document, {});
+            // One that nothing closes is looked for once, however often it comes.
+            const auto end = unclosed.contains(delimiter) ? std::string_view::npos
+                                                          : heredoc_end(line, i + 1, delimiter);
             if (end == std::string_view::npos) {
+                unclosed.insert(delimiter);
                 --i; // no here-document: the newline counts as one
                 continue;
             }
@@ -420,6 +426,20 @@ std::string call_summary(const provider::ToolCall& call) {
     return {};
 }
 
+namespace {
+
+// A push that goes with a PR: it deletes nothing and overwrites nothing.
+bool plain_push(std::string_view command) {
+    const auto words = words_of(command);
+    return command.contains("git push") && !has_flag(words, 'd') && !has_flag(words, 'f') &&
+           std::ranges::none_of(words, [](const std::string& w) {
+               return w == "--delete" || w == "--mirror" || w == "--prune" ||
+                      w.starts_with("--force") || w.starts_with(':') || w.starts_with('+');
+           });
+}
+
+} // namespace
+
 std::vector<std::string> final_commands(const provider::ToolCall& call) {
     return call.name == "bash" ? final_commands(arg(call, "command"), 0)
                                : std::vector<std::string>{};
@@ -520,7 +540,7 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
     const auto pr = pr_event(call, result);
     std::string ran; // what cannot be taken back, however long the command around it is
     for (const auto& command : final_commands(call)) {
-        if (!pr || !(command.contains("gh pr ") || command.contains("git push"))) {
+        if (!pr || !(command.contains("gh pr ") || plain_push(command))) {
             ran += (ran.empty() ? "" : "; ") + command;
         }
     }

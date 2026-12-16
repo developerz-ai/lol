@@ -86,7 +86,7 @@ JsonEvents::Write JsonEvents::to(std::FILE* stream) {
 }
 
 std::string JsonEvents::clean(std::string_view s) const {
-    return scrub_(s);
+    return valid_utf8(scrub_(s));
 }
 
 void JsonEvents::emit(json::object&& event) {
@@ -123,7 +123,7 @@ void JsonEvents::tool(std::string_view agent,
           {"agent", clean(agent)},
           {"id", clean(id)},
           {"name", clean(name)},
-          {"args", scrub_json(args, scrub_)}});
+          {"args", scrub_json(args, [this](std::string_view s) { return clean(s); })}});
 }
 
 void JsonEvents::tool_result(std::string_view agent,
