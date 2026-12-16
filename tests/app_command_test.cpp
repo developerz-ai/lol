@@ -74,8 +74,8 @@ TEST_CASE("run_command: a stop request kills the child at once", "[app]") {
     const auto up = dir.path() / "up";
     std::stop_source source;
     // Asks for the stop once the child runs, so it always hits a running one.
-    const std::jthread stopper([&] {
-        while (!std::filesystem::exists(up)) {
+    const std::jthread stopper([&](const std::stop_token& over) {
+        while (!std::filesystem::exists(up) && !over.stop_requested()) {
             std::this_thread::sleep_for(5ms);
         }
         source.request_stop();
@@ -88,7 +88,8 @@ TEST_CASE("run_command: a stop request kills the child at once", "[app]") {
         CHECK(ran.error() == "sh stopped");
     }
     SECTION("after it closed its output") {
-        const std::vector<std::string> argv{"sh", "-c", "touch up; exec sleep 60 >&- 2>&-"};
+        const std::vector<std::string> argv{
+            "sh", "-c", "exec >&- 2>&-; sleep 0.3; touch up; exec sleep 60"};
         const auto ran = run_command(argv, dir.path(), 30s, {.stop = source.get_token()});
         REQUIRE_FALSE(ran.has_value());
         CHECK(ran.error() == "sh stopped");

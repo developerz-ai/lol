@@ -318,6 +318,14 @@ TEST_CASE("catalog: a model the cached list lacks is looked up at once, with its
         REQUIRE(run(catalog.models(openai)).has_value());
         CHECK(t.requests.size() == 3);
 
+        // Two wrong names in turn: one request each.
+        t.push(ok(kOpenAiList));
+        for (const auto* name : {"typo-2", "typo", "typo-2"}) {
+            CHECK_FALSE(catalog.find("openai", name).has_value());
+            REQUIRE(run(catalog.models(openai)).has_value());
+        }
+        CHECK(t.requests.size() == 4);
+
         CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
         t.push(ok(kNewList));
         t.push(ok(kNewDev));
@@ -328,7 +336,7 @@ TEST_CASE("catalog: a model the cached list lacks is looked up at once, with its
         CHECK_FALSE(catalog.find("openai", "typo").has_value());
         t.push(ok(kNewList));
         REQUIRE(run(catalog.models(openai)).has_value());
-        CHECK(t.requests.size() == 6);
+        CHECK(t.requests.size() == 7);
     }
     SECTION("the list cannot be refetched: an error, and the cached list stays") {
         CHECK_FALSE(catalog.find("openai", "gpt-new").has_value());
@@ -406,9 +414,16 @@ TEST_CASE("catalog: a price its own provider adds later is found, asking at most
         CHECK_FALSE(price().has_value());
         CHECK(t.requests.size() == 3);
     }
-    SECTION("the provider is down: the cached list answers, and it is asked again") {
+    SECTION("the provider is down: the cached list answers, and it is asked again in an hour") {
         t.push(net_error(lol::net::Code::resolve, "no dns"));
         CHECK_FALSE(price().has_value());
+        CHECK_FALSE(price().has_value());
+        Catalog restarted(t, kv, clock);
+        CHECK_FALSE(restarted.find("local", "acme/m").has_value());
+        REQUIRE(run(restarted.models(local)).has_value());
+        CHECK(t.requests.size() == 3);
+
+        clock.advance(std::chrono::hours{1});
         t.push(ok(kPriced));
         CHECK(price() == Pricing{.in = 1, .out = 2});
     }

@@ -525,10 +525,12 @@ TEST_CASE("e2e: a git that hangs costs the first request its answer, not the sta
           "[e2e][slow]") {
     auto r = rig(idle_script());
     shadow(r, "git", "case \"$*\" in *--porcelain=v2*) exec sleep 30;; esac");
+    const auto start = std::chrono::steady_clock::now();
     const auto ran = r.world.run(r.repo.root(), {"-p", "look around"});
     REQUIRE(ran.has_value());
     INFO(show(*ran));
     CHECK(ran->exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{25});
     CHECK(any_request_contains(*r.provider, "unknown (git status:"));
 }
 

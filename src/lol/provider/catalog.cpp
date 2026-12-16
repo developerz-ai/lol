@@ -127,6 +127,11 @@ std::string enriched_key(const Endpoint& endpoint) {
     return "enriched:" + list_key(endpoint);
 }
 
+// When the list was last asked again for a price, answered or not.
+std::string relisted_key(const Endpoint& endpoint) {
+    return "relisted:" + list_key(endpoint);
+}
+
 // Tells a list fetched with another API key apart (another account can serve other models)
 // without storing the key: 64 bits of its SHA-256.
 std::string key_digest(const Endpoint& endpoint) {
@@ -662,8 +667,16 @@ Catalog::models(const Endpoint& endpoint) {
         }
         return {};
     };
-    auto listed = cached_list(list_key(endpoint), endpoint, missed.unlisted);
     auto enriched = cached_list(enriched_key(endpoint), endpoint, missed.unlisted);
+    const auto answer = [&] {
+        apply_learned(endpoint, enriched->value);
+        remember(endpoint.name, enriched->value);
+        return CatalogResult{.models = std::move(enriched->value)};
+    };
+    if (enriched && missed.unlisted.empty() && missed.unpriced.empty()) {
+        co_return answer(); // the usual case: one read
+    }
+    auto listed = cached_list(list_key(endpoint), endpoint, missed.unlisted);
     // Listed without a price, by a provider that prices its own models or that models.dev does not
     // know: its list may have the price by now.
     const auto unpriced = [&](std::string_view model) {
@@ -671,16 +684,18 @@ Catalog::models(const Endpoint& endpoint) {
         const auto* match = model.empty() ? nullptr : lookup(models, model).match;
         return match != nullptr && !match->pricing;
     };
-    const bool relist =
-        listed && clock_.now() - listed->fetched >= kRetry &&
-        (unpriced(missed.unlisted) || unpriced(missed.unpriced)) &&
-        (seller.empty() || std::ranges::any_of(listed->value, [](const ModelInfo& m) {
-             return m.pricing.has_value();
-         }));
+    const bool relist = listed && clock_.now() - listed->fetched >= kRetry &&
+                        clock_.now() - relisted_at(endpoint) >= kRetry &&
+                        (unpriced(missed.unlisted) || unpriced(missed.unpriced)) &&
+                        (seller.empty() || std::ranges::any_of(listed->value, [](const auto& m) {
+                             return m.pricing.has_value();
+                         }));
     if (enriched && !relist && to_price(enriched->value).empty()) {
-        apply_learned(endpoint, enriched->value);
-        remember(endpoint.name, enriched->value);
-        co_return CatalogResult{.models = std::move(enriched->value)};
+        co_return answer();
+    }
+    if (relist) {
+        // Before the fetch: a provider whose list hangs or fails is not asked on every start.
+        cache_.put(relisted_key(endpoint), std::format("{}", unix_seconds(clock_.now())));
     }
     // The raw list is cached apart from the enriched one, which is stored only when models.dev
     // answered: an outage during one refetch does not leave the list unenriched for a day.
@@ -692,11 +707,12 @@ Catalog::models(const Endpoint& endpoint) {
         cache_list(list_key(endpoint), endpoint, list);
         if (!missed.unlisted.empty() && !lookup(list.value, missed.unlisted).listed) {
             const std::scoped_lock lock(mutex_);
-            absent_[endpoint.name] = {.model = missed.unlisted, .since = list.fetched};
+            std::erase_if(absent_,
+                          [&](const auto& a) { return list.fetched - a.second >= kAbsent; });
+            absent_[{endpoint.name, missed.unlisted}] = list.fetched;
         }
     } else if (listed && fetched.error().kind != ErrorKind::cancelled) {
-        list = std::move(*listed);       // asked only for a price: the list still answers
-        put_back(endpoint.name, missed); // and the next models() asks again
+        list = std::move(*listed); // asked only for a price: the list still answers
     } else {
         co_return std::unexpected(std::move(fetched.error()));
     }
@@ -785,6 +801,13 @@ void Catalog::put_back(std::string_view provider, const Missed& missed) {
     }
 }
 
+SystemTime Catalog::relisted_at(const Endpoint& endpoint) const {
+    const auto raw = cache_.get(relisted_key(endpoint)).value_or(std::string{});
+    std::int64_t at = 0; // never, also when the record is unreadable
+    (void)std::from_chars(raw.data(), raw.data() + raw.size(), at);
+    return SystemTime{std::chrono::seconds{at}};
+}
+
 Catalog::Missed Catalog::take_missed(std::string_view provider) {
     const std::scoped_lock lock(mutex_);
     const auto it = missed_.find(provider);
@@ -793,9 +816,8 @@ Catalog::Missed Catalog::take_missed(std::string_view provider) {
     }
     auto missed = std::move(it->second);
     missed_.erase(it);
-    if (const auto absent = absent_.find(provider); absent != absent_.end() &&
-                                                    absent->second.model == missed.unlisted &&
-                                                    clock_.now() - absent->second.since < kAbsent) {
+    if (const auto absent = absent_.find({std::string{provider}, missed.unlisted});
+        absent != absent_.end() && clock_.now() - absent->second < kAbsent) {
         missed.unlisted.clear();
     }
     return missed;

@@ -412,15 +412,16 @@ std::expected<void, Error> Session::open_config() {
         std::fprintf(stderr, "lol: log disabled: %s\n", opened.error().c_str()); // NOLINT
     }
 
-    // run_command with its default timeout, as the worktree helpers take it.
-    const auto run = [owner = command_owner()](std::span<const std::string> argv,
-                                               const fs::path& cwd) {
-        return run_command(argv, cwd, kCommandTimeout, owner);
+    // run_command as the worktree helpers take it.
+    const auto within = [owner = command_owner()](std::chrono::milliseconds limit) {
+        return [owner, limit](std::span<const std::string> argv, const fs::path& cwd) {
+            return run_command(argv, cwd, limit, owner);
+        };
     };
     if (auto root = config::repo_root(cwd_); root) {
         repo_root_ = *root;
         // First use in a repo: lol's scratch and worktrees stay invisible to git (09-hygiene).
-        if (auto hidden = exclude_lol_state(repo_root_, run); !hidden) {
+        if (auto hidden = exclude_lol_state(repo_root_, within(kProbeLimit)); !hidden) {
             log::warn("info/exclude: {}", hidden.error().message);
         }
     }
@@ -428,7 +429,7 @@ std::expected<void, Error> Session::open_config() {
         if (repo_root_.empty()) {
             return std::unexpected(setup_error("-w needs a git repository", "cd into the repo"));
         }
-        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, run);
+        auto wt = ensure_worktree(repo_root_, launch_.run.worktree, within(kCommandTimeout));
         if (!wt) {
             return std::unexpected(std::move(wt.error()));
         }

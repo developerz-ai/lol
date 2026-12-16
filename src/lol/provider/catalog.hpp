@@ -143,12 +143,6 @@ private:
         std::string unpriced{}; // listed without a price
     };
 
-    // The latest model a freshly fetched list did not have.
-    struct Absent {
-        std::string model{};
-        SystemTime since{};
-    };
-
     // The cached list under `key`, when fresh, fetched with this endpoint's API key, and holding
     // `wanted` (empty: any list will do).
     [[nodiscard]] std::optional<Stamped<std::vector<ModelInfo>>>
@@ -160,6 +154,7 @@ private:
     stamped_models_dev(bool refetch = false);
     void put_back(std::string_view provider, const Missed& missed);
     // Without the unlisted model when it is known absent.
+    [[nodiscard]] SystemTime relisted_at(const Endpoint& endpoint) const;
     [[nodiscard]] Missed take_missed(std::string_view provider);
     void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
@@ -172,7 +167,8 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, std::vector<ModelInfo>, std::less<>> known_{};
     mutable std::map<std::string, Missed, std::less<>> missed_{}; // by provider
-    std::map<std::string, Absent, std::less<>> absent_{};         // by provider
+    // {provider, model} a fetched list lacked, and when that was.
+    std::map<std::pair<std::string, std::string>, SystemTime> absent_{};
 };
 
 } // namespace lol::provider
