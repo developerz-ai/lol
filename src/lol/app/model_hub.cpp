@@ -5,12 +5,14 @@
 #include "lol/provider/probe.hpp"
 #include "lol/provider/quirks.hpp"
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/cancel_after.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <chrono>
+#include <exception>
 #include <format>
 #include <utility>
 
@@ -20,7 +22,7 @@ namespace asio = boost::asio;
 
 namespace {
 
-constexpr auto kPriceWait = std::chrono::seconds{5};
+constexpr auto kListWait = std::chrono::seconds{5};
 
 } // namespace
 
@@ -156,11 +158,6 @@ ModelHub::router(const ModelRef& ref) {
     co_return raw;
 }
 
-bool ModelHub::first_listing(std::string_view provider_name) {
-    const std::scoped_lock lock(mutex_);
-    return listed_.emplace(provider_name).second;
-}
-
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     const auto ref = split_ref(request.model);
@@ -169,18 +166,12 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         e.message = std::format("model {} is not provider/model", request.model);
         co_return std::unexpected(std::move(e));
     }
-    auto info = deps_.catalog.find(ref->provider, ref->model);
-    if (!deps_.priced_only && !info && first_listing(ref->provider)) {
-        // The reply's cost comes from the catalog, which an exact ref has not loaded yet. Once
-        // per provider and bounded: without a price the cost stays blank, the turn still runs.
-        auto listed = co_await asio::co_spawn(co_await asio::this_coro::executor,
-                                              models(ref->provider),
-                                              asio::cancel_after(kPriceWait, asio::use_awaitable));
-        if (!listed) {
-            log::warn("no prices for {}: {}", ref->provider, listed.error().message);
-        }
+    if (!deps_.priced_only) {
+        // The reply's cost comes from the list; without it, the cost stays blank.
+        co_await list_once(*ref);
     }
     if (deps_.priced_only) {
+        auto info = deps_.catalog.find(ref->provider, ref->model);
         if (!info || !info->pricing) {
             // Not listed or priced yet: list the provider once, then look again.
             if (auto listed = co_await models(ref->provider); !listed) {
@@ -202,7 +193,101 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
     if (!r) {
         co_return std::unexpected(std::move(r.error()));
     }
-    co_return co_await (*r)->stream(request, sink);
+    auto reply = co_await (*r)->stream(request, sink);
+    if (!reply) {
+        co_await learn(*ref, reply.error());
+    }
+    co_return reply;
+}
+
+asio::awaitable<void> ModelHub::learn(const ModelRef& ref, const provider::Error& error) {
+    if (error.status != 400 && error.status != 413) {
+        co_return;
+    }
+    const auto window = provider::context_limit_from_error(error.body);
+    if (!window) {
+        co_return;
+    }
+    {
+        const std::scoped_lock lock(mutex_);
+        learned_.insert_or_assign(ref.str(), *window);
+    }
+    if (auto ep = co_await endpoint(ref.provider, ref.model)) {
+        deps_.catalog.learn_context(*ep, ref.model, *window);
+    }
+}
+
+asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {
+    const auto mine = std::make_shared<Done>(co_await asio::this_coro::executor);
+    for (;;) {
+        if (deps_.catalog.find(ref.provider, ref.model)) {
+            co_return;
+        }
+        std::shared_ptr<Done> busy;
+        {
+            const std::scoped_lock lock(mutex_);
+            if (listed_.contains(ref.provider)) {
+                co_return;
+            }
+            if (const auto [at, first] = listing_.try_emplace(ref.provider, mine); !first) {
+                busy = at->second;
+            }
+        }
+        if (!busy) {
+            break;
+        }
+        // No longer than its kListWait. When an Esc stopped it, this one asks.
+        (void)co_await busy->async_receive(asio::as_tuple(asio::use_awaitable));
+    }
+    std::exception_ptr stopped;
+    try {
+        auto listed = co_await asio::co_spawn(co_await asio::this_coro::executor,
+                                              models(ref.provider),
+                                              asio::cancel_after(kListWait, asio::use_awaitable));
+        if (!listed) {
+            log::warn("prices and limits of {}: {}", ref.str(), listed.error().message);
+        }
+    } catch (const std::exception& e) {
+        stopped = std::current_exception();
+        log::warn("prices and limits of {}: {}", ref.str(), e.what());
+    }
+    // Esc, not the time limit: the next turn may ask again.
+    const bool by_user = stopped && (co_await asio::this_coro::cancellation_state).cancelled() !=
+                                        asio::cancellation_type::none;
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!by_user) {
+            listed_.insert(ref.provider);
+        }
+        listing_.erase(ref.provider);
+    }
+    mine->close();
+    if (by_user) {
+        std::rethrow_exception(stopped);
+    }
+}
+
+agent::ModelLimits ModelHub::known_limits(std::string_view model) const {
+    agent::ModelLimits limits;
+    const auto ref = split_ref(model);
+    if (!ref) {
+        return limits;
+    }
+    if (const auto info = deps_.catalog.find(ref->provider, ref->model)) {
+        limits = {.window = info->context, .max_output = info->max_output, .images = info->images};
+    }
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = learned_.find(model); it != learned_.end()) {
+        limits.window = it->second;
+    }
+    return limits;
+}
+
+asio::awaitable<agent::ModelLimits> ModelHub::limits(std::string model) {
+    if (const auto ref = split_ref(model)) {
+        co_await list_once(*ref);
+    }
+    co_return known_limits(model);
 }
 
 } // namespace lol::app

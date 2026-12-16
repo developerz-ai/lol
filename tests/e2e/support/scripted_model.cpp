@@ -56,16 +56,19 @@ ScriptedModel& ScriptedModel::also_lists(std::string model_id) {
 }
 
 ScriptedModel& ScriptedModel::main(std::vector<Turn> turns) {
+    const std::scoped_lock lock(state_->mutex);
     state_->main = std::move(turns);
     return *this;
 }
 
 ScriptedModel& ScriptedModel::agent(std::string marker, std::vector<Turn> turns) {
+    const std::scoped_lock lock(state_->mutex);
     state_->agents.push_back(Agent{.marker = std::move(marker), .turns = std::move(turns)});
     return *this;
 }
 
 ScriptedModel& ScriptedModel::judge(std::vector<std::string> verdicts) {
+    const std::scoped_lock lock(state_->mutex);
     state_->verdicts = std::move(verdicts);
     return *this;
 }

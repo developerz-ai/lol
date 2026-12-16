@@ -130,7 +130,14 @@ CREATE TABLE procs (
 )sql");
 }
 
-constexpr std::array<Migration, 1> kMigrations{&v1};
+// v2: the run a session has not finished (goal, done-when, gaps, todo), for /resume.
+// messages.snapshot_tree stays, unused: dropping a column rewrites every message under the write
+// lock, while the user waits for lol to open.
+void v2(SQLite::Database& db) {
+    db.exec("ALTER TABLE sessions ADD COLUMN run_json TEXT NOT NULL DEFAULT ''");
+}
+
+constexpr std::array<Migration, 2> kMigrations{&v1, &v2};
 
 } // namespace
 

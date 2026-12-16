@@ -25,6 +25,7 @@ public:
 
     explicit ScriptedModel(std::string model_id);
 
+    // The script may still change while the provider runs, between two runs of lol.
     // Another id GET …/models lists after the first; the same script answers for it.
     ScriptedModel& also_lists(std::string model_id);
     ScriptedModel& main(std::vector<Turn> turns);

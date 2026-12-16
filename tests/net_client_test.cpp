@@ -37,6 +37,7 @@ using lol::net::HttpsClient;
 using lol::net::Method;
 using lol::test::TempDir;
 using lol::test::net::AwaitClose;
+using lol::test::net::Call;
 using lol::test::net::chunk;
 using lol::test::net::chunked_head;
 using lol::test::net::Close;
@@ -416,6 +417,70 @@ TEST_CASE("client: idle connections expire from the pool", "[net][client][pool]"
     HttpsClient client(ClientOptions{.pool_idle_timeout = 1ms});
     REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
     std::this_thread::sleep_for(5ms);
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().connects == 2);
+    CHECK(client.stats().reused == 0);
+}
+
+namespace {
+
+// Keeps the client's only io thread busy from the moment its read waits until the reply is there
+// and the read's deadline has passed. Then both are ready at once: the read succeeds, and its
+// timeout handler is still queued behind it.
+struct Busy {
+    std::chrono::milliseconds idle_timeout;
+    std::promise<void> started;
+    std::promise<void> sent;
+
+    // On the client's thread; `hops` lets handlers that are already queued run first.
+    void block(asio::io_context& ioc, int hops) {
+        if (hops > 0) {
+            asio::post(ioc, [this, &ioc, hops] { block(ioc, hops - 1); });
+            return;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + idle_timeout;
+        started.set_value();
+        sent.get_future().wait();
+        std::this_thread::sleep_until(deadline + 20ms);
+    }
+};
+
+} // namespace
+
+TEST_CASE("client: a connection whose response ended past its deadline is not pooled",
+          "[net][client][pool][concurrency]") {
+    asio::io_context ioc;
+    Busy busy{.idle_timeout = 2s, .started = {}, .sent = {}};
+    const Call wait{[&] { busy.started.get_future().wait(); }};
+    const Call sent{[&] { busy.sent.set_value(); }};
+    const FakeServer server([&](const Received& r) -> Script {
+        if (r.target == "/head") {
+            asio::post(ioc,
+                       [&] { busy.block(ioc, 8); }); // the request is written: let its read start
+            return {wait, Send{http_response(200, "ok")}, sent};
+        }
+        if (r.target == "/body") {
+            return {Send{"HTTP/1.1 200 X\r\nContent-Length: 2\r\n\r\n"}, wait, Send{"ok"}, sent};
+        }
+        return ok();
+    });
+    HttpsClient client;
+    SECTION("the head") {
+        const auto late = run(
+            ioc, client.request({.url = server.url("/head"), .idle_timeout = busy.idle_timeout}));
+        REQUIRE(late.has_value());
+        CHECK(late->body == "ok");
+    }
+    SECTION("the body") {
+        auto stream =
+            run(ioc, client.open({.url = server.url("/body"), .idle_timeout = busy.idle_timeout}));
+        REQUIRE(stream.has_value());
+        asio::post(ioc, [&] { busy.block(ioc, 8); }); // run() starts the read before the last hop
+        const auto body = run(ioc, stream->read());
+        REQUIRE(body.has_value());
+        CHECK(std::string_view(body->data(), body->size()) == "ok");
+        REQUIRE(run(ioc, stream->read()).has_value()); // the end
+    }
     REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
     CHECK(client.stats().connects == 2);
     CHECK(client.stats().reused == 0);
@@ -852,6 +917,25 @@ TEST_CASE("client: TLS with a trusted CA, then session resumption", "[net][clien
     REQUIRE(second.has_value());
     CHECK(client.stats().tls_handshakes == 2);
     CHECK(client.stats().tls_resumed == 1);
+}
+
+TEST_CASE("client: connections that resume one TLS session at a time each get a copy",
+          "[net][client][tls][concurrency]") {
+    const auto ca = TestCa::generate();
+    const FakeServer server([](const Received&) { return ok("secure", "Connection: close\r\n"); },
+                            &ca);
+    const TempDir dir;
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = ca.write_ca(dir.path())});
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value()); // leaves its session
+    // OpenSSL marks a session it resumed as used up. While this connection lives, that must be its
+    // own copy: the cached one, which other threads resume too, is never written to.
+    const auto open = run(ioc, client.open({.url = server.url()}));
+    REQUIRE(open.has_value());
+    CHECK(client.stats().tls_resumed == 1);
+    REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
+    CHECK(client.stats().tls_handshakes == 3);
+    CHECK(client.stats().tls_resumed == 2);
 }
 
 TEST_CASE("client: TLS by host name through the DNS cache and happy eyeballs",

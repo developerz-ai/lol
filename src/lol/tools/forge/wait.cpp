@@ -41,7 +41,8 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
                                 WaitTiming timing,
                                 std::int64_t pr,
                                 std::filesystem::path cwd,
-                                std::shared_ptr<Reminders> notify) {
+                                std::shared_ptr<Reminders> notify,
+                                std::shared_ptr<void> /*held until it has reported*/) {
     struct Done {
         WaitHandle& h;
 
@@ -122,7 +123,13 @@ asio::awaitable<ToolResult> pr_wait_action(const Args& args, Ctx& ctx) {
                             .max = gh->state().wait_max,
                             .error_limit = gh->state().wait_error_limit};
     asio::co_spawn(ctx.services.executor,
-                   wait_loop(gh, std::move(handle), timing, *pr, ctx.cwd, ctx.agent.reminders),
+                   wait_loop(gh,
+                             std::move(handle),
+                             timing,
+                             *pr,
+                             ctx.cwd,
+                             ctx.agent.reminders,
+                             Reminders::expect(ctx.agent.reminders)),
                    asio::detached);
     co_return ok(std::format("task {} waits on PR #{}; one reminder with the new status arrives "
                              "when its verdict leaves pending. Keep working meanwhile; never poll.",

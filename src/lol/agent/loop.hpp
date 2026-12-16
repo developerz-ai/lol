@@ -28,14 +28,24 @@ namespace lol::agent {
 class CommandLog;
 class Ownership;
 
+// The final-report shape of prompts/system.md: every required section is there.
+[[nodiscard]] bool is_final_report(std::string_view text);
+
+// What one reply may take: `wanted`, the model's own limit, and never more than a quarter of a
+// known window, so that a small one keeps room for the history.
+[[nodiscard]] std::int64_t reply_room(const ModelLimits& limits, std::int64_t wanted);
+
 struct AgentSpec {
     std::string name = "main";
     std::string role = "main";
     std::vector<std::string> models; // the role's list; three malformed calls in a row → next
     std::string system;
     int max_tokens = 32000;
-    std::int64_t window = 128'000;
+    std::int64_t window = 128'000; // for a model whose real one nobody knows
     CompactPolicy compact;
+    // Does this final text report, or does the agent wait for something it started? A turn that
+    // ends without the report while a command of this run works in the background is a wait.
+    bool (*reported)(std::string_view) = &is_final_report;
     // Instruction files not yet shown to this agent; each agent has its own context window.
     std::optional<imports::InstructionSet> instructions;
     // Off unless passed (`--max-turns`): docs/idea/03 § No default caps.
@@ -53,7 +63,7 @@ struct Services {
     CommandLog* commands = nullptr;    // the run's bash ledger, for the judge
     Compactor* compactor = nullptr;    // null = elision only
     Ownership* ownership = nullptr;    // null = no hive running
-    const Pins* pins = nullptr;        // goal + gaps, re-injected after a compaction
+    std::function<Pins()> pins{};      // goal + gaps, re-injected after a compaction
 };
 
 inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
@@ -70,6 +80,7 @@ struct TurnEnd {
 
     Status status = Status::end_turn;
     std::string text; // the final assistant text (end_turn) or the reason (failed)
+    Failure::Cause cause = Failure::Cause::other; // of a failed turn
 };
 
 // One agent: a model and its tools, looping until the model ends its turn. Runs on its own
@@ -115,7 +126,7 @@ public:
     }
 
     // `/compact`: summarise now, whatever the threshold.
-    [[nodiscard]] boost::asio::awaitable<std::expected<void, std::string>> compact_now();
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>> compact_now();
 
     [[nodiscard]] const std::vector<provider::Message>& history() const { return history_; }
 
@@ -132,7 +143,15 @@ public:
     void set_compact_policy(CompactPolicy policy) { spec_.compact = policy; }
 
 private:
-    boost::asio::awaitable<std::expected<void, std::string>> maybe_compact(bool force);
+    // Wakes wait_for_news(): something was posted, or Esc.
+    struct Alarm;
+
+    boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(bool force);
+    boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(bool force);
+    // After end_turn: the mail and reminders to go on with. Waits for them while something that
+    // will report is still running (docs/idea/03 § Waiting); empty = the turn is over.
+    boost::asio::awaitable<std::vector<std::string>> wait_for_news(const std::string& said);
+    [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>
     run_calls(const std::vector<const provider::ToolCall*>& calls);
@@ -144,9 +163,13 @@ private:
     void apply_output_budget(std::vector<CallOutcome>& outcomes, std::size_t reserved);
     std::expected<std::filesystem::path, std::string> spill(std::string_view stem,
                                                             std::string_view text);
+    // Both take nothing once cancelled: what is unread is for the line that goes on.
     std::vector<std::string> collect_mail();
 
     boost::asio::strand<boost::asio::any_io_executor> strand_;
+    std::shared_ptr<Alarm> alarm_;
+    ModelLimits limits_{};           // of the model the next request goes to
+    std::uint64_t started_from_ = 0; // background commands of an earlier run are not waited for
     AgentSpec spec_;
     Services services_;
     std::vector<provider::Message> history_;
@@ -159,8 +182,10 @@ private:
     mutable std::mutex cancel_mu_;
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
-    int turns_ = 0;            // model requests over the agent's life: --max-turns spans a drive
-    int truncated_streak_ = 0; // text replies cut at max_tokens in a row
+    int turns_ = 0;               // model requests over the agent's life: --max-turns spans a drive
+    bool overflow_tried_ = false; // compacted once for a request the window refused
+    int truncated_streak_ = 0;    // text replies cut at max_tokens in a row
+    std::vector<Mail> unsent_;    // the user's lines taken since the last request, on the strand
     std::atomic<bool> cancelled_{false};
     std::vector<std::function<void()>> cancel_listeners_;
     // Long-lived per-agent pool; each model turn bump-allocates from a monotonic arena over it.

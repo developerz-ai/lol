@@ -13,6 +13,7 @@
 #include <format>
 #include <optional>
 #include <random>
+#include <set>
 #include <system_error>
 #include <utility>
 
@@ -334,17 +335,23 @@ std::unique_ptr<PathLocks::Guard> PathLocks::lock_one(std::string key) {
 }
 
 PathLocks::Held PathLocks::lock(const std::filesystem::path& path) {
+    return lock(std::span{&path, 1});
+}
+
+PathLocks::Held PathLocks::lock(std::span<const std::filesystem::path> paths) {
     // The name stays one lock across a rename that replaces its inode; the inode joins every hard
     // link of it. Taken in key order, so two holders of overlapping sets never deadlock.
-    const auto named = write_target(path);
-    std::vector<std::string> keys{"path " + (named ? *named : real_key(path)).string()};
-    if (auto inode = lock_key(path); inode.starts_with("inode ")) {
-        keys.push_back(std::move(inode));
+    std::set<std::string> keys;
+    for (const auto& path : paths) {
+        const auto named = write_target(path);
+        keys.insert("path " + (named ? *named : real_key(path)).string());
+        if (auto inode = lock_key(path); inode.starts_with("inode ")) {
+            keys.insert(std::move(inode));
+        }
     }
-    std::ranges::sort(keys);
     Held held;
-    for (auto& k : keys) {
-        held.guards.push_back(lock_one(std::move(k)));
+    for (const auto& k : keys) {
+        held.guards.push_back(lock_one(k));
     }
     return held;
 }

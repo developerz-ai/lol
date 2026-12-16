@@ -1,0 +1,97 @@
+// What the app lends the tools: the skills index, the heavy queue, the gate commands.
+#include "lol/app/tool_services.hpp"
+#include "lol/app/unfinished.hpp"
+#include "lol/store/db.hpp"
+#include "lol/store/heavy.hpp"
+
+#include "support/temp_dir.hpp"
+#include "support/tools_fakes.hpp"
+
+#include <SQLiteCpp/SQLiteCpp.h>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace lol;
+using namespace lol::app;
+
+TEST_CASE("skills: a file that went since the index was built is not found", "[app]") {
+    const test::TempDir dir;
+    const auto path = dir.path() / "SKILL.md";
+    std::ofstream(path) << "body";
+    agent::imports::SkillCatalog catalog;
+    catalog.skills = {{.name = "ours", .description = {}, .path = path.string(), .builtin = false}};
+    const auto library = prompt::Library::builtin();
+    const SkillIndex skills(catalog, library);
+    CHECK_FALSE(skills.find("other"));
+    const auto found = skills.find("ours").value_or(tools::SkillBody{});
+    CHECK(found.text == "body");
+    CHECK(found.dir == dir.path());
+    std::filesystem::remove(path);
+    CHECK_FALSE(skills.find("ours"));
+}
+
+TEST_CASE("heavy queue: one command at a time per slot; Esc leaves the queue", "[app]") {
+    const test::TempDir dir;
+    const auto open = [&] {
+        auto db = store::Db::open(dir.path() / "lol.db");
+        REQUIRE(db.has_value());
+        return std::move(*db);
+    };
+    HeavyQueue queue(open(), "/repo", 1);
+    auto ledger = open();
+    boost::asio::io_context io;
+    auto first = test::run(io, queue.acquire("a"));
+    REQUIRE(first.has_value());
+
+    boost::asio::cancellation_signal esc;
+    auto second = boost::asio::co_spawn(
+        io,
+        queue.acquire("b"),
+        boost::asio::bind_cancellation_slot(esc.slot(), boost::asio::use_future));
+    const auto waiting = [&] {
+        return ledger.raw().execAndGet("SELECT COUNT(*) FROM heavy_queue").getInt();
+    };
+    REQUIRE(test::run_until(io, [&] { return waiting() == 1; }));
+    esc.emit(boost::asio::cancellation_type::terminal);
+    REQUIRE(test::run_until(
+        io, [&] { return second.wait_for(std::chrono::seconds{0}) == std::future_status::ready; }));
+    CHECK_THROWS((void)second.get());
+    CHECK(waiting() == 0);
+
+    first->reset();
+    CHECK(store::heavy::holders(ledger).value().empty());
+    CHECK(test::run(io, queue.acquire("c")).has_value());
+}
+
+TEST_CASE("gate commands: the lines of the Commands block that say gate", "[app]") {
+    CHECK(gate_commands("no block").empty());
+    const auto gates = gate_commands("# x\n\nrun `make ci`  # the gate\n\n## Commands\n```bash\n"
+                                     "bin/dev -v      # debug build + run\n"
+                                     "bin/land <pr>   # scoped gate: those files\n"
+                                     "make ci         # THE Gate\n```\n## Rules\nx  # gate\n");
+    CHECK(gates == std::vector<std::string>{"bin/land", "make ci"});
+}
+
+TEST_CASE("unfinished run: its stored form comes back; broken text is an empty state", "[app]") {
+    const WorkState state{.run = Unfinished{.goal = "g \"q\"",
+                                            .done_when = {"a", "b"},
+                                            .gaps = {"c"},
+                                            .model = "p/m",
+                                            .judged = true,
+                                            .paused = true},
+                          .todo = {{.text = "t", .status = tools::TodoStatus::done}}};
+    const auto back = work_state_from(to_json(state));
+    CHECK(back.run == state.run);
+    REQUIRE(back.todo.size() == 1);
+    CHECK(back.todo.front().text == "t");
+    CHECK(back.todo.front().status == tools::TodoStatus::done);
+    for (const auto* broken : {"", "{", "[]", R"({"run":{"goal":""}})"}) {
+        CHECK_FALSE(work_state_from(broken).run.has_value());
+    }
+}

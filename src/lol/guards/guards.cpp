@@ -1493,6 +1493,12 @@ std::vector<Loosening> loosened(std::string_view unified_diff) {
     }};
     static const boost::regex coverage_re(
         R"(\b(fail_under|fail-under|cov-fail-under|coverageThreshold|branches|lines|functions|statements|min_coverage|minimum_coverage)\b[^0-9\n]{0,12}([0-9]+(?:\.[0-9]+)?))");
+    const auto trimmed = [](std::string_view line) {
+        const auto from = line.find_first_not_of(" \t\r");
+        return from == std::string_view::npos
+                   ? std::string_view{}
+                   : line.substr(from, line.find_last_not_of(" \t\r") - from + 1);
+    };
     std::vector<Loosening> out;
     std::map<std::string, double> removed; // key → old floor, per file
     std::string file;
@@ -1521,21 +1527,22 @@ std::vector<Loosening> loosened(std::string_view unified_diff) {
             }
             for (const auto& mk : kMarkers) {
                 if (contains_marker(dl.text, mk.needle)) {
-                    out.push_back(
-                        Loosening{.file = file, .line = dl.line, .what = std::string(mk.what)});
+                    out.push_back(Loosening{.file = file,
+                                            .line = dl.line,
+                                            .what = std::string(mk.what),
+                                            .text = std::string(trimmed(dl.text))});
                     break;
                 }
             }
             if (auto c = coverage(dl.text)) {
                 if (const auto it = removed.find(c->first);
                     it != removed.end() && c->second < it->second) {
-                    out.push_back(
-                        Loosening{.file = file,
-                                  .line = dl.line,
-                                  .what = std::format("coverage floor lowered ({} {} → {})",
-                                                      c->first,
-                                                      it->second,
-                                                      c->second)});
+                    out.push_back(Loosening{
+                        .file = file,
+                        .line = dl.line,
+                        .what = std::format(
+                            "coverage floor lowered ({} {} → {})", c->first, it->second, c->second),
+                        .text = std::string(trimmed(dl.text))});
                 }
             }
         },

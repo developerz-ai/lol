@@ -5,6 +5,9 @@
 
 #include <boost/json/value.hpp>
 
+#include <cstdio>
+#include <ctime>
+#include <print>
 #include <utility>
 
 namespace lol::app {
@@ -81,7 +84,7 @@ void Fanout::on_agent(std::string_view name,
                       agent::AgentPhase state,
                       std::string_view model,
                       const std::vector<std::string>& files) {
-    if (state == agent::AgentPhase::done) {
+    if (state != agent::AgentPhase::start) {
         finish_text(name); // a reply that failed reports no usage
     }
     for (auto* s : sinks_) {
@@ -122,10 +125,27 @@ void Fanout::on_compact(std::string_view agent, std::int64_t before, std::int64_
     }
 }
 
-Ledger::Ledger(std::optional<double> max_cost_usd, OverBudget over_budget, Record record)
+void Fanout::on_park(std::chrono::system_clock::time_point until) {
+    for (auto* s : sinks_) {
+        s->on_park(until);
+    }
+}
+
+void Fanout::on_notice(std::string_view text) {
+    const auto shown = clean(text);
+    for (auto* s : sinks_) {
+        s->on_notice(shown);
+    }
+}
+
+Ledger::Ledger(std::optional<double> max_cost_usd,
+               OverBudget over_budget,
+               Record record,
+               Parked parked)
     : max_cost_usd_(max_cost_usd)
     , over_budget_(std::move(over_budget))
-    , record_(std::move(record)) {
+    , record_(std::move(record))
+    , parked_(std::move(parked)) {
 }
 
 void Ledger::on_usage(const provider::UsageRecord& record) {
@@ -149,8 +169,10 @@ void Ledger::on_usage(const provider::UsageRecord& record) {
     }
 }
 
-void Ledger::on_park(provider::SystemTime /*until*/) {
-    // The router waits for the reset itself; the status line shows the pause (ui slice).
+void Ledger::on_park(provider::SystemTime until) {
+    if (parked_) {
+        parked_(until);
+    }
 }
 
 void Ledger::on_failover(const provider::Error& /*error*/, const provider::Target& /*next*/) {
@@ -182,7 +204,7 @@ void JsonObserver::on_agent(std::string_view name,
                             std::string_view model,
                             const std::vector<std::string>& files) {
     const std::scoped_lock lock(mutex_);
-    events_.agent(name, role, state == agent::AgentPhase::done, files, model);
+    events_.agent(name, role, state != agent::AgentPhase::start, files, model);
 }
 
 void JsonObserver::on_usage(std::string_view agent,
@@ -200,6 +222,30 @@ void JsonObserver::on_usage(std::string_view agent,
 void JsonObserver::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
     events_.judge(verdict.met, verdict.gaps);
+}
+
+void JsonObserver::on_park(std::chrono::system_clock::time_point until) {
+    const std::scoped_lock lock(mutex_);
+    events_.park(until);
+}
+
+void JsonObserver::on_notice(std::string_view text) {
+    const std::scoped_lock lock(mutex_);
+    events_.notice(text);
+}
+
+void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
+    const auto at = std::chrono::system_clock::to_time_t(until);
+    std::tm local{};
+    if (::localtime_r(&at, &local) == nullptr) {
+        std::println(stderr, "lol: ⏸ rate limited; resumes by itself");
+        return;
+    }
+    std::println(stderr, "lol: ⏸ rate limited; resumes {:02}:{:02}", local.tm_hour, local.tm_min);
+}
+
+void StderrObserver::on_notice(std::string_view text) {
+    std::println(stderr, "lol: {}", text);
 }
 
 } // namespace lol::app

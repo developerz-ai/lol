@@ -15,7 +15,7 @@ lol --json                  with -p: stream events as JSON lines (for scripts / 
 lol init                    set up lol: add providers (url + key), checks each, pick the default model
 lol models [profile]        list models each provider serves (GET /v1/models, cached 24 h)
 lol update                  self-update from GitHub Releases (sha256-checked, atomic rename)
-lol -v | --version          version + commit + build date
+lol -v | --version          version (planned: commit + build date; a hash taken at configure time goes stale)
 lol -h | --help             this table
 ```
 Stdin is input: `git diff | lol -p "review this"`.
@@ -72,7 +72,7 @@ lol init
 No provider at all → `lol` prints `run: lol init` (or the env-var one-liner) and exits 2. With one: straight into the REPL. A repo with no instruction files works as-is; the banner suggests `/init` once.
 
 ## Exit codes (`-p`)
-`0` done and verified · `1` stopped with a reason · `2` config/provider error · `3` budget exhausted.
+`0` done and verified · `1` stopped with a reason · `2` config/provider error, at the start or in the middle of a run · `3` budget exhausted.
 
 ## Limits
 Flags are the contract; adding one needs a decision record.

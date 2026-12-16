@@ -24,6 +24,9 @@ tool_calls_of(const provider::Message& message);
 // The longest prefix of `text` of at most `max` bytes that does not end inside a UTF-8 character.
 [[nodiscard]] std::string_view utf8_prefix(std::string_view text, std::size_t max);
 
+// Images become a line that says so: for a model that cannot see them, and for lol.db.
+bool drop_images(provider::Message& message, std::string_view note);
+
 // First line of `text`, at most `max` bytes, cut on a character boundary.
 [[nodiscard]] std::string_view first_line(std::string_view text, std::size_t max = 160);
 

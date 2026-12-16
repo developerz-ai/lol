@@ -25,9 +25,60 @@ std::vector<std::string> Reminders::drain() {
     return std::exchange(pending_, {});
 }
 
+bool Reminders::empty() const {
+    const std::scoped_lock lock(mutex_);
+    return pending_.empty();
+}
+
 void Reminders::on_push(std::function<void()> waker) {
     const std::scoped_lock lock(mutex_);
     waker_ = std::move(waker);
+}
+
+std::shared_ptr<void> Reminders::expect(std::shared_ptr<Reminders> self) {
+    struct Held {
+        std::shared_ptr<Reminders> owner;
+        std::uint64_t number;
+
+        Held(std::shared_ptr<Reminders> o, std::uint64_t n) : owner(std::move(o)), number(n) {}
+
+        Held(const Held&) = delete;
+        Held& operator=(const Held&) = delete;
+        Held(Held&&) = delete;
+        Held& operator=(Held&&) = delete;
+
+        ~Held() { owner->release(number); }
+    };
+
+    std::uint64_t number = 0;
+    {
+        const std::scoped_lock lock(self->mutex_);
+        number = self->next_++;
+        self->expected_.insert(number);
+    }
+    return std::make_shared<Held>(std::move(self), number);
+}
+
+void Reminders::release(std::uint64_t number) {
+    std::function<void()> waker;
+    {
+        const std::scoped_lock lock(mutex_);
+        expected_.erase(number);
+        waker = waker_;
+    }
+    if (waker) {
+        waker();
+    }
+}
+
+std::uint64_t Reminders::mark() const {
+    const std::scoped_lock lock(mutex_);
+    return next_;
+}
+
+std::size_t Reminders::expected(std::uint64_t since) const {
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(std::distance(expected_.lower_bound(since), expected_.end()));
 }
 
 std::string Reminders::drain_block() {

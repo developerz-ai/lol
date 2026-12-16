@@ -132,7 +132,9 @@ private:
 // HTTP/1.1 client on Beast + Asio coroutines: keep-alive pool per (scheme, host,
 // port, proxy), TLS session resumption, happy eyeballs, a DNS cache, idle read
 // timeouts, HTTPS_PROXY via CONNECT, redirects. Spec: docs/idea/16-systems-tricks.md
-// § Sockets and HTTP. Safe to share across strands and threads. Sockets bind to
+// § Sockets and HTTP. Safe to share across strands and threads, but each request
+// must itself run on a strand or a single-threaded io_context: its timeout handler
+// and its I/O run on the awaiting executor, and Beast does not lock. Sockets bind to
 // the awaiting coroutine's executor, so the client and every Stream must be
 // destroyed before that executor's io_context.
 class HttpsClient {

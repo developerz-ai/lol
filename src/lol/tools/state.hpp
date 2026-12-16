@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,14 +24,27 @@ class Reminders {
 public:
     void push(std::string text);
     [[nodiscard]] std::vector<std::string> drain();
+    [[nodiscard]] bool empty() const;
     // Called after every push, outside the lock (the agent's wake-up).
     void on_push(std::function<void()> waker);
     // Drains and renders "\n<lol-reminder>…</lol-reminder>" per entry; empty when nothing pending.
     [[nodiscard]] std::string drain_block();
 
+    // Work that will push here when it ends (a background command, a `pr` wait) holds this until
+    // it has pushed. Letting go calls the waker too, so whoever waits looks again.
+    [[nodiscard]] static std::shared_ptr<void> expect(std::shared_ptr<Reminders> self);
+    // Every expect() from now on is numbered from here.
+    [[nodiscard]] std::uint64_t mark() const;
+    // How many of those numbered `since` or later are still held.
+    [[nodiscard]] std::size_t expected(std::uint64_t since = 0) const;
+
 private:
-    std::mutex mutex_;
+    void release(std::uint64_t number);
+
+    mutable std::mutex mutex_;
     std::vector<std::string> pending_;
+    std::set<std::uint64_t> expected_;
+    std::uint64_t next_ = 0;
     std::function<void()> waker_;
 };
 
@@ -79,6 +93,10 @@ struct AgentState {
     std::shared_ptr<Reminders> reminders = std::make_shared<Reminders>();
     // Bumped by the agent loop at each user (or judge) message: per-turn guards key on it.
     std::uint64_t turn = 0;
+    // Bumped at each model reply that calls tools: `undo` takes back a whole step.
+    std::uint64_t step = 0;
+    // Where bash left the shell (`cd` persists); empty until a command has moved it.
+    std::filesystem::path cwd{};
 
     // Per-turn counters of this agent (the MCP gateway's loop guards), cleared when turn moves on.
     struct TurnCounts {

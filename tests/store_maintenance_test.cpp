@@ -1,20 +1,19 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/sessions.hpp"
-#include "lol/store/snapshots.hpp"
 
 #include "support/store_fakes.hpp"
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <format>
 
 using namespace lol::store;
 using lol::store::test::FakeClock;
-using lol::store::test::FakeGhRunner;
 using lol::store::test::git;
 using lol::store::test::make_repo;
 using lol::store::test::set_mtime;
@@ -25,13 +24,17 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Undo's records (contracts § 12): of a file that existed, with a copy beside it, and of a new one.
+constexpr std::string_view kChanged =
+    R"({"agent":"main","step":"1.1","path":"/r/a","mode":420,"after":"00000000000000aa"})";
+constexpr std::string_view kCreated = R"({"agent":"main","step":"1.1","path":"/r/new"})";
+
 struct Fixture {
     TempDir dir;
     FakeClock clock;
-    FakeGhRunner runner;
     Paths paths = lol::store::test::paths_of(dir);
     Db db = Db::open(paths.db()).value();
-    Maintenance maintenance{db, runner, paths, clock.now()};
+    Maintenance maintenance{db, paths, clock.now()};
 
     std::int64_t session_in(const fs::path& repo) {
         return sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
@@ -57,7 +60,7 @@ TEST_CASE("maintenance: claim runs once per 24 h, across processes sharing the D
     Fixture f;
     CHECK(f.maintenance.claim().value());
     CHECK_FALSE(f.maintenance.claim().value());
-    Maintenance other(f.db, f.runner, f.paths, f.clock.now());
+    Maintenance other(f.db, f.paths, f.clock.now());
     CHECK_FALSE(other.claim().value());
     f.clock.advance(std::chrono::hours(23));
     CHECK_FALSE(f.maintenance.claim().value());
@@ -92,20 +95,101 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
 
 TEST_CASE("maintenance: snapshots of deleted sessions go, live ones stay", "[store]") {
     Fixture f;
-    const auto repo = make_repo(f.dir.path() / "repo");
-    const auto live = f.session_in(repo);
-    auto snaps = Snapshots::for_repo(f.runner, f.paths, repo);
-    REQUIRE(snaps.take(live));
-    REQUIRE(snaps.take(live + 100)); // a session the DB no longer has
+    const auto live = f.session_in(make_repo(f.dir.path() / "repo"));
+    const auto root = f.paths.snapshots();
+    const auto kept = root / std::to_string(live);
+    const auto gone = root / std::to_string(live + 100);
+    const auto backup = root / (std::to_string(live + 100) + ".bak"); // no session's name
+    for (const auto& dir : {kept, gone, backup}) {
+        write_file(dir / "1", "old bytes");
+        write_file(dir / "1.json", kChanged);
+        write_file(dir / "2.json", kCreated);
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        REQUIRE(f.maintenance.snapshots());
+        CHECK(fs::exists(kept / "1"));
+        CHECK(fs::exists(backup / "1"));
+        CHECK_FALSE(fs::exists(gone));
+    }
+}
 
-    const auto other = make_repo(f.dir.path() / "other");
-    auto orphaned = Snapshots::for_repo(f.runner, f.paths, other);
-    REQUIRE(orphaned.take(live + 200));
+TEST_CASE("maintenance: whatever undo did not write in a deleted session's directory stays",
+          "[store]") {
+    Fixture f;
+    const auto dir = f.paths.snapshots() / "900";
+    const auto elsewhere = f.dir.path() / "elsewhere";
+    write_file(elsewhere / "precious", "theirs");
+    write_file(dir / "1", "old bytes");
+    write_file(dir / "1.json", kChanged);
+    write_file(dir / "2", "theirs"); // its record is of a file that was new: undo made no copy
+    write_file(dir / "2.json", kCreated);
+    write_file(dir / "3.json", kChanged); // the user put a link where its copy was
+    fs::create_symlink(elsewhere / "precious", dir / "3");
+    write_file(dir / "7", "theirs"); // named like a copy, in no record
+    write_file(dir / "notes.txt", "theirs");
+    write_file(dir / "8" / "deep", "theirs");
+    fs::create_directory_symlink(elsewhere, dir / "link");
 
+    for (int pass = 0; pass < 2; ++pass) {
+        REQUIRE(f.maintenance.snapshots());
+        for (const auto* left : {"2", "3", "7", "notes.txt", "8/deep", "link/precious"}) {
+            INFO(left);
+            CHECK(fs::exists(dir / left));
+        }
+        CHECK_FALSE(fs::exists(dir / "1"));
+        CHECK_FALSE(fs::exists(dir / "1.json"));
+    }
+}
+
+TEST_CASE("maintenance: a directory with a record nobody can read is left alone", "[store]") {
+    Fixture f;
+    const auto dir = f.paths.snapshots() / "900";
+    write_file(dir / "1", "old bytes");
+    write_file(dir / "1.json", kChanged);
+    bool theirs = false; // the user also has a file where that record's copy would be
+    SECTION("damaged") {
+        write_file(dir / "2.json", "{\"agent\":\"main\",");
+    }
+    SECTION("the user's own") {
+        write_file(dir / "2.json", "{\"mine\":1}");
+    }
+    SECTION("undo's keys with other values") {
+        write_file(dir / "2.json",
+                   GENERATE(R"({"agent":"main","step":"1.1","path":"/r/a","mode":null})",
+                            R"({"agent":null,"step":null,"path":null,"mode":null})",
+                            R"({"agent":"main","step":"1.1","path":"notes","mode":420})",
+                            R"({"agent":"main","step":"1.1","path":"/r/a","mode":420,"mine":1})"));
+        write_file(dir / "2", "theirs");
+        theirs = true;
+    }
+    SECTION("too large to be one") {
+        write_file(dir / "2.json",
+                   std::format(R"({{"agent":"main","step":"1.1","path":"/{}","mode":420}})",
+                               std::string(70'000, 'a')));
+        write_file(dir / "2", "theirs");
+        theirs = true;
+    }
+    SECTION("a link") {
+        fs::create_symlink(dir / "1.json", dir / "2.json");
+    }
     REQUIRE(f.maintenance.snapshots());
-    CHECK(snaps.sessions().value() == std::vector<std::int64_t>{live});
-    CHECK_FALSE(fs::exists(orphaned.git_dir())); // nothing left in it: the store is deleted
+    for (const auto* left : {"1", "1.json", "2.json"}) {
+        CHECK(fs::exists(dir / left));
+    }
+    CHECK(fs::exists(dir / "2") == theirs);
+}
+
+TEST_CASE("maintenance: a link with a deleted session's name is not followed", "[store]") {
+    Fixture f;
+    const auto elsewhere = f.dir.path() / "elsewhere";
+    write_file(elsewhere / "1", "old bytes");
+    write_file(elsewhere / "1.json", kChanged);
+    fs::create_directories(f.paths.snapshots());
+    fs::create_directory_symlink(elsewhere, f.paths.snapshots() / "900");
     REQUIRE(f.maintenance.snapshots());
+    CHECK(fs::exists(elsewhere / "1"));
+    CHECK(fs::exists(elsewhere / "1.json"));
+    CHECK(fs::is_symlink(f.paths.snapshots() / "900"));
 }
 
 TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and the cache",
@@ -150,17 +234,29 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
 }
 
-TEST_CASE("maintenance: logs keeps the 5 newest files", "[store]") {
+TEST_CASE("maintenance: no job touches the logs directory, the logger keeps its own five files",
+          "[store]") {
     Fixture f;
-    for (int i = 0; i < 8; ++i) {
-        const fs::path log = f.paths.logs() / std::format("lol.{}.log", i);
-        write_file(log, "x");
-        set_mtime(log, f.clock.at() - std::chrono::hours(10 - i));
+    const std::vector<std::string> names{"lol.log",
+                                         "lol.1.log",
+                                         "lol.2.log",
+                                         "lol.3.log",
+                                         "lol.4.log",
+                                         "notes.txt",
+                                         "crash.log",
+                                         "lol.log.bak"};
+    for (const auto& name : names) {
+        write_file(f.paths.logs() / name, "x");
+        set_mtime(f.paths.logs() / name, f.clock.at() - std::chrono::days(30));
     }
-    CHECK(f.maintenance.logs().value() == "removed 3 old logs");
-    CHECK_FALSE(fs::exists(f.paths.logs() / "lol.0.log"));
-    CHECK(fs::exists(f.paths.logs() / "lol.7.log"));
-    CHECK(f.maintenance.logs().value() == "removed 0 old logs");
+    for (const auto& job : f.maintenance.run()) {
+        INFO(job.job);
+        CHECK_FALSE(job.error.has_value());
+    }
+    for (const auto& name : names) {
+        INFO(name);
+        CHECK(fs::exists(f.paths.logs() / name));
+    }
 }
 
 TEST_CASE("maintenance: heavy frees rows of dead pids, keeps live ones", "[store]") {

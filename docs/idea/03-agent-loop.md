@@ -19,7 +19,7 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `glob` | path patterns, mtime-sorted |
 | `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents.md)) |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
-| `undo` (REPL `/undo`) | restore files to before the last step, from snapshots in a private git object store under `~/.lol/snap/`; the repo's own git is never touched |
+| `undo` (REPL `/undo`) | restore the files the last step edited, from the copies `edit` and `write` keep under `~/.lol/snap/`; the repo's own git is never touched ([15 § 12](15-contracts.md)) |
 | `web` | read-only: many URLs in parallel (real-browser headers + cookies, main content → markdown, optional `question` filter) or many search queries (DuckDuckGo by default, no key; SearXNG / Brave / Tavily / Exa / Jina / provider search optional) ([15 § 3a](15-contracts.md)) |
 | `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
@@ -36,7 +36,7 @@ MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and
 5. History, compacted when over the threshold.
 
 ## Compaction
-- Trigger depends on the window: **> 800k tokens → at 70 %** (long-context models get slow and blurry past that); **≤ 800k → only at the limit**, when the next request would not fit (window − max output − 5 % margin). `/autocompact 60%` sets your own threshold (persisted in `lol.db`, applies to every model), `/autocompact auto` restores this rule, `/autocompact off` disables it (a full context then fails the request with a clear message). `/compact` compacts now. Elision of old tool output first, then the `compact` role writes a structured summary: goal (verbatim, secrets redacted), inferred scope + assumptions, slice status, decisions + why, files touched, what works (with proof), what failed (with reason), next step. It covers every `status.yml` field in [04](04-commands.md) on purpose, plus the scope, assumptions and slice detail a plan dir keeps in its other files.
+- Trigger depends on the window: **> 800k tokens → at 70 %** (long-context models get slow and blurry past that); **≤ 800k → only at the limit**, when the next request would not fit (window − max output − 5 % margin). The window is the model's own, for subagents too; a context-overflow error teaches the real one, and that request is compacted and sent again once. `/autocompact 60%` sets your own threshold (persisted in `lol.db`, applies to every model), `/autocompact auto` restores this rule, `/autocompact off` disables it (a full context then fails the request with a clear message). `/compact` compacts now. Elision of old tool output first, then the `compact` role writes a structured summary: goal (verbatim, secrets redacted), inferred scope + assumptions, slice status, decisions + why, files touched, what works (with proof), what failed (with reason), next step. It covers every `status.yml` field in [04](04-commands.md) on purpose, plus the scope, assumptions and slice detail a plan dir keeps in its other files.
 - Tool outputs older than N turns are elided first (cheap, no model call); summary second.
 - Running `/feature` re-injects the goal and the judge's last gap list after every compaction, so the run never forgets what "done" means.
 
@@ -55,6 +55,8 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 ## Waiting without burning
 - `bash background` + `wait` tool semantics: the agent never polls with `sleep` loops; lol wakes it when the task exits or prints a matched line.
 - Long CI/PR waits: `gh run watch`-style blocking calls in background, one wake on completion.
+- **What holds a run.** A turn that ends while something it started still works is a wait, not an end: no judge call, no nudge for the report, nothing spent until the news arrives as the next user turn. A background subagent always holds the run (it may be mid-edit). A background command or a `pr` wait holds it until the agent writes its final report: with the report, the command is a server it leaves behind, and the judge is told what still runs. `lol -p` exits under the same rule.
+- After a run has ended, what still reports (a server that died, a `pr` wait) wakes main for one unjudged turn. Nothing wakes a run that Esc paused; the next line brings the news.
 
 ## Errors
 - Tool error → returned to the model verbatim (exit code, stderr tail). It fixes and retries; lol never retries a tool by itself.
@@ -63,4 +65,5 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 - Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args, no successful state-changing call in between) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1).
 
 ## Limits
+A run whose agent started a command that never ends, and ended its turn without the report, waits as long as the command prints something (a silent one is killed after 2 min). Esc or a typed line ends the wait.
 The judge costs one small call per turn-end in `/feature`; that is the price of not stopping. A wrong "met" is possible; the gate run by the agent is the backstop, and the final report lists the commands so the user can rerun them.

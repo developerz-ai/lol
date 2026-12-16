@@ -476,6 +476,8 @@ TEST_CASE("guards: loosened gates are flagged with file:line", "[guards]") {
     CHECK(l[0].file == "src/x.ts");
     CHECK(l[0].line == 2);
     CHECK(l[0].what.find(row.what) != std::string::npos);
+    CHECK(row.line.ends_with(l[0].text)); // trimmed: tells two of a kind apart
+    CHECK_FALSE(l[0].text.starts_with(' '));
 }
 
 TEST_CASE("guards: lowering a coverage floor is flagged, raising it is not", "[guards]") {

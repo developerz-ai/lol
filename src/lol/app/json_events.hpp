@@ -2,6 +2,7 @@
 
 #include "lol/app/redact.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -71,6 +72,9 @@ public:
     void usage(const Usage& u);
     void status(const Status& s);
     void judge(bool met, const std::vector<std::string>& gaps);
+    // Nothing runs until `until` (RFC 3339, UTC): every account is out of fuel.
+    void park(std::chrono::system_clock::time_point until);
+    void notice(std::string_view text);
     void done(int exit, std::string_view report);
 
     // Writes to a stdio stream, flushing per line.

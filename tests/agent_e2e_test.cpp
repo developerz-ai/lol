@@ -124,7 +124,7 @@ TEST_CASE("e2e: /feature fixes a failing test and the judge says met", "[agent][
                                  &log,
                                  nullptr,
                                  nullptr,
-                                 &goal.live_pins()});
+                                 [&goal] { return goal.pins(); }});
             auto judge_prompt = lib.get("prompts/judge.md");
             REQUIRE(judge_prompt);
             Judge judge(j, "judge-model", std::string(*judge_prompt));
