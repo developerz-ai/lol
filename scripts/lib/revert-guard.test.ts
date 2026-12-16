@@ -178,6 +178,8 @@ describe('localRefs', () => {
   test('a named PR is graded by its own head, not by what is checked out', async () => {
     await git('update-ref', 'refs/pull/7/head', 'stale');
     await git('clone', '-q', '--branch', 'clean', scratch, clone);
+    // ls-remote lists this branch for refs/pull/9/head: still no PR #9.
+    await git('branch', 'archive/refs/pull/9/head', 'stale');
     const missing = await localRefs(run, clone, '9').catch((e: unknown) => e);
     expect(String(missing)).toContain('no PR #9 on origin');
 

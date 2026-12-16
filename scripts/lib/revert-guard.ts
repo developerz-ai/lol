@@ -91,8 +91,13 @@ export async function localRefs(
   if (pr === undefined) return { main: 'origin/main', head: 'HEAD' };
   // The sha from the remote, never FETCH_HEAD: agents share a checkout, and another fetch in it
   // would swap the head under this run.
-  const listed = await run(['git', 'ls-remote', 'origin', `refs/pull/${pr}/head`], { cwd });
-  const head = /^[0-9a-f]{40}/.exec(listed.stdout)?.[0];
+  const ref = `refs/pull/${pr}/head`;
+  const listed = await run(['git', 'ls-remote', 'origin', ref], { cwd });
+  // ls-remote matches by suffix: a branch named archive/refs/pull/7/head is not PR #7.
+  const head = listed.stdout
+    .split('\n')
+    .map((l) => l.split('\t'))
+    .find(([, name]) => name === ref)?.[0];
   if (listed.code !== 0 || head === undefined)
     throw red(`bin/revert-guard: no PR #${pr} on origin: ${listed.stderr.trim()}`);
   const fetched = await run(['git', 'fetch', '--quiet', 'origin', head], { cwd });
