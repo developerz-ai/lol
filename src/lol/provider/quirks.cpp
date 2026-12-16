@@ -75,7 +75,7 @@ bool mentions(std::string_view body, std::string_view param) {
 // API." (DeepSeek), "reasoning_content is missing in assistant tool call message" (Moonshot).
 bool wants_reasoning_back(std::string_view body) {
     return mentions(body, "reasoning_content") &&
-           (mentions(body, "passed back") || mentions(body, "is missing"));
+           (mentions(body, "must be passed back") || mentions(body, "is missing"));
 }
 
 } // namespace

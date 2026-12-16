@@ -178,7 +178,9 @@ TEST_CASE("stream: behind a gateway, a 400 asking for reasoning_content gets it 
     };
     CHECK_FALSE(assistant(0).contains("reasoning_content"));
     CHECK(assistant(1).at("reasoning_content") == "look first");
-    CHECK(kv.values.contains("quirks:llm.example.test")); // later turns send it at once
+    // A new Provider for the same host sends it at once.
+    const Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
+    CHECK(again.endpoint().quirks.replay_reasoning);
 }
 
 TEST_CASE("stream: a 400 that teaches nothing is returned at once", "[provider][stream]") {
