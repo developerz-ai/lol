@@ -141,7 +141,6 @@ TEST_CASE("snapshots: a later process undoes what an earlier one did, mode inclu
     s.write("main", 1, "run.sh", "new");
     std::filesystem::permissions(
         path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    put(s.dir, "snap/9.json", "{cut by a cra"); // ignored
 
     lol::tools::FileSnapshots later{s.dir.path() / "snap", s.locks};
     // Its first step has the number of the earlier one's, and is another step.
@@ -217,6 +216,26 @@ TEST_CASE("snapshots: a change between two writes of one step is not lost either
     CHECK(slurp(s.dir, "f") == "three");
 }
 
+TEST_CASE("snapshots: a step with a record nobody can read is not undone in part",
+          "[tools][undo]") {
+    Store s;
+    s.write("main", 1, "older", "1");
+    s.write("main", 2, "a", "2");
+    s.write("main", 2, "b", "2");
+    const auto record = put(s.dir, "snap/2.json", "{damaged");
+    {
+        lol::tools::FileSnapshots later{s.dir.path() / "snap", s.locks};
+        const auto refused = later.restore(1, "main");
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().contains(record.string()));
+        CHECK(slurp(s.dir, "b") == "2");
+    }
+    std::filesystem::remove(record);
+    lol::tools::FileSnapshots later{s.dir.path() / "snap", s.locks};
+    CHECK(undone(later, 1, "main") == Paths{s.dir / "b"});
+    CHECK(undone(later, 1, "main") == Paths{s.dir / "older"});
+}
+
 TEST_CASE("snapshots: several steps on one file undo together, also after a resume",
           "[tools][undo]") {
     Store s;
@@ -243,6 +262,11 @@ TEST_CASE("snapshots: a step lol died in the middle of cannot be checked", "[too
         put(s.dir, "f", "two");
         CHECK_FALSE(s.snaps.restore(1, "main"));
         CHECK(slurp(s.dir, "f") == "two");
+    }
+    SECTION("nor who deleted it") {
+        std::filesystem::remove(path);
+        CHECK_FALSE(s.snaps.restore(1, "main"));
+        CHECK_FALSE(std::filesystem::exists(path));
     }
 }
 

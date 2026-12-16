@@ -6,16 +6,21 @@
 #include "lol/store/sql.hpp"
 
 #include <sys/stat.h>
+#include <unistd.h>
+
+#include <boost/json/parse.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <format>
 #include <fstream>
 #include <iterator>
-#include <set>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -93,42 +98,66 @@ Result<int> sweep_old(const fs::path& root, TimePoint cutoff) {
     return removed;
 }
 
-// The files of a directory that holds only what undo writes (contracts § 12): `<n>.json` records
-// and their `<n>` copies. Empty when anything else is in it: the directory is not provably lol's.
-std::vector<fs::path> snapshot_files(const fs::path& dir) {
-    if (!real_dir(dir)) {
-        return {};
-    }
-    std::vector<fs::path> files;
-    std::set<std::string> records;
-    std::set<std::string> copies;
+// What one of undo's records names in its directory (contracts § 12): itself, and the copy of the
+// old bytes when the file existed. nullopt = not a record of undo's, or unreadable.
+std::optional<std::vector<fs::path>> named_by(const fs::path& record) {
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        const auto& path = entry.path();
-        const auto number = path.stem().string();
-        if (!fs::is_regular_file(entry.symlink_status(ec)) || number.empty() ||
-            !std::ranges::all_of(number, [](char c) { return c >= '0' && c <= '9'; })) {
-            return {};
-        }
-        if (path.extension() == ".json") {
-            std::ifstream in(path, std::ios::binary);
-            const std::string text{std::istreambuf_iterator<char>(in), {}};
-            if (!text.starts_with("{\"agent\":") || !text.contains("\"step\":") ||
-                !text.contains("\"path\":")) {
-                return {};
-            }
-            records.insert(number);
-        } else if (path.extension().empty()) {
-            copies.insert(number);
-        } else {
-            return {};
-        }
-        files.push_back(path);
+    if (!fs::is_regular_file(fs::symlink_status(record, ec))) {
+        return std::nullopt;
     }
-    return !ec && std::ranges::includes(records, copies) ? files : std::vector<fs::path>{};
+    std::ifstream in(record, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    const auto json = boost::json::parse(text, ec);
+    const auto* o = ec ? nullptr : json.if_object();
+    if (o == nullptr || !o->contains("agent") || !o->contains("step") || !o->contains("path")) {
+        return std::nullopt;
+    }
+    std::vector<fs::path> names;
+    if (o->contains("mode")) { // last, so that a copy never outlives what names it
+        names.push_back(fs::path(record).replace_extension());
+    }
+    names.push_back(record);
+    return names;
 }
 
 } // namespace
+
+Result<bool> remove_snapshots(const fs::path& dir) {
+    if (!real_dir(dir)) {
+        return false;
+    }
+    std::vector<fs::path> ours;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const auto number = entry.path().stem().string();
+        if (entry.path().extension() != ".json" || number.empty() ||
+            !std::ranges::all_of(number, [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        const auto names = named_by(entry.path());
+        if (!names) {
+            return false; // nobody knows what it stands for
+        }
+        ours.insert(ours.end(), names->begin(), names->end());
+    }
+    if (ec) {
+        return fail(Code::io, std::format("cannot list {}: {}", dir.string(), ec.message()));
+    }
+    // One by one and by name, so that nothing else can go: unlink takes no directory and follows
+    // no link, and rmdir takes only an empty one.
+    for (const fs::path& file : ours) {
+        if (!fs::is_regular_file(fs::symlink_status(file, ec))) {
+            continue; // gone, or something the user put there
+        }
+        if (::unlink(file.c_str()) != 0 && errno != ENOENT) {
+            return fail(Code::io,
+                        std::format("cannot remove {}: {}",
+                                    file.string(),
+                                    std::generic_category().message(errno)));
+        }
+    }
+    return !ours.empty() && ::rmdir(dir.c_str()) == 0;
+}
 
 Maintenance::Maintenance(Db& db, Paths paths, Now now)
     : db_(&db), paths_(std::move(paths)), now_(std::move(now)) {
@@ -156,11 +185,10 @@ std::vector<JobResult> Maintenance::run() {
     using Job = Result<std::string> (Maintenance::*)();
     // Order matters: snapshots after sessions (drops what retention pruned), database last
     // (vacuums what the others freed).
-    constexpr std::array<std::pair<std::string_view, Job>, 6> kJobs{{
+    constexpr std::array<std::pair<std::string_view, Job>, 5> kJobs{{
         {"sessions", &Maintenance::sessions},
         {"snapshots", &Maintenance::snapshots},
         {"scratch", &Maintenance::scratch},
-        {"logs", &Maintenance::logs},
         {"heavy", &Maintenance::heavy},
         {"database", &Maintenance::database},
     }};
@@ -249,21 +277,11 @@ Result<std::string> Maintenance::snapshots() {
         if (session.error().code != Code::not_found) {
             return std::unexpected(session.error());
         }
-        const auto files = snapshot_files(dir);
-        if (files.empty()) {
-            continue; // holds something lol did not write
+        const auto removed = remove_snapshots(dir);
+        if (!removed) {
+            return std::unexpected(removed.error());
         }
-        for (const fs::path& file : files) {
-            fs::remove(file, ec);
-            if (ec) {
-                return fail(Code::io,
-                            std::format("cannot remove {}: {}", file.string(), ec.message()));
-            }
-        }
-        fs::remove(dir, ec); // stays when something was put there meanwhile
-        if (!ec) {
-            ++dropped;
-        }
+        dropped += *removed ? 1 : 0;
     }
     return std::format("dropped the snapshots of {} deleted sessions", dropped);
 }
@@ -291,34 +309,6 @@ Result<std::string> Maintenance::scratch() {
         removed += *swept;
     }
     return std::format("removed {} scratch files", removed);
-}
-
-Result<std::string> Maintenance::logs() {
-    const fs::path dir = paths_.logs();
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) {
-        return std::string("no logs");
-    }
-    std::vector<std::pair<TimePoint, fs::path>> files;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (entry.is_regular_file(ec) && !entry.is_symlink(ec)) {
-            files.emplace_back(modified(entry.path()).value_or(TimePoint{}), entry.path());
-        }
-    }
-    if (ec) {
-        return fail(Code::io, std::format("cannot list {}: {}", dir.string(), ec.message()));
-    }
-    std::ranges::sort(files, std::ranges::greater{});
-    int removed = 0;
-    for (std::size_t i = kLogsKept; i < files.size(); ++i) {
-        if (!fs::remove(files[i].second, ec) || ec) {
-            return fail(
-                Code::io,
-                std::format("cannot remove {}: {}", files[i].second.string(), ec.message()));
-        }
-        ++removed;
-    }
-    return std::format("removed {} old logs", removed);
 }
 
 Result<std::string> Maintenance::heavy() {

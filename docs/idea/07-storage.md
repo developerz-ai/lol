@@ -47,9 +47,9 @@ Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is >
 |---|---|
 | sessions | enforce the latest-4 rule across every repo seen; drop sessions whose repo dir no longer exists |
 | db | `PRAGMA wal_checkpoint(TRUNCATE)`, `PRAGMA optimize`; `VACUUM` when free pages > 25 % |
-| logs | rotate `~/.lol/logs/` (5 × 5 MB) |
+| logs | no job: the logger itself keeps five files of 5 MB (`lol.log`, `lol.1.log` … `lol.4.log`) in `~/.lol/logs/`, and nothing else there is ever touched |
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/` |
-| snapshots | delete `~/.lol/snap/<session>/` of pruned sessions, when it holds only undo's records and their copies. Anything else there stays, the `*.git` stores of an earlier lol included: nothing proves it is ours to delete, and you can remove those by hand |
+| snapshots | delete `~/.lol/snap/<session>/` of pruned sessions: only the files undo's records name, then the directory if that left it empty. Nothing under `~/.lol/snap/` is ever deleted recursively. Anything else stays: files of yours, a directory with a record that cannot be read, a copy no record names (lol died between writing the two; a known limit), the `*.git` stores of an earlier lol. Nothing proves those are ours to delete, and you can remove those by hand |
 | worktrees | planned, not built: naming the merged ones in `.claude/worktrees/`, and removing them. Startup never deletes a worktree or a branch; removing first needs a quarantine, because a process still inside a checkout can save there at any moment |
 | heavy | delete `heavy_slots` rows whose pid is dead |
 | catalog | refetch model lists older than 24 h, lazily on next `/model` |

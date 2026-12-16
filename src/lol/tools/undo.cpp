@@ -99,11 +99,13 @@ void FileSnapshots::read_earlier() {
     for (const auto id : std::exchange(earlier_, {})) {
         if (auto e = read_record(id)) {
             entries_.emplace(id, std::move(*e));
+        } else {
+            unreadable_.push_back(id);
         }
     }
 }
 
-// nullopt: unreadable, or cut by a crash. That one edit cannot be undone.
+// nullopt: unreadable, so nobody knows which step and file it was.
 std::optional<FileSnapshots::Entry> FileSnapshots::read_record(std::uint64_t id) const {
     Entry e;
     e.id = id;
@@ -410,7 +412,7 @@ std::string FileSnapshots::changed_since(const std::vector<Entry>& entries) cons
             why = at->second.error();
         } else if (!before || (e.existed && !*before)) {
             why = "lol's copy of it is gone";
-        } else if (*at->second != *before && *at->second != e.after) {
+        } else if (*at->second != *before && (!e.after || *at->second != e.after)) {
             // (Already as undo would leave it, there is nothing to lose.)
             why = !*at->second ? "deleted since"
                   : e.after    ? "changed since"
@@ -449,6 +451,15 @@ std::expected<Restored, std::string> FileSnapshots::restore(int steps, std::stri
         const auto entries = last(steps, agent);
         if (paths_of(entries) != paths) {
             continue; // an edit came in between
+        }
+        for (const auto id : unreadable_) {
+            // Among this step's records or right before them: it may be one of them.
+            if (!entries.empty() && id + 1 >= entries.back().id) {
+                return std::unexpected(std::format(
+                    "nothing was undone: the record {} cannot be read, so the step may be missing "
+                    "a file. Delete that record to undo the rest",
+                    (dir_ / std::format("{}.json", id)).string()));
+            }
         }
         if (const auto changed = changed_since(entries); !changed.empty()) {
             return std::unexpected(std::format(

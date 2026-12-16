@@ -120,6 +120,7 @@ private:
     std::mutex mutex_; // after a path's lock, never before it
     std::map<std::uint64_t, Entry> entries_;
     std::vector<std::uint64_t> earlier_;                    // an earlier lol's, not read yet
+    std::vector<std::uint64_t> unreadable_;                 // records of it that could not be read
     std::map<std::filesystem::path, std::uint64_t> newest_; // file → its last record, any agent's
     std::map<std::string, Step, std::less<>> steps_;        // agent → its step
     std::uint64_t next_ = 1;
