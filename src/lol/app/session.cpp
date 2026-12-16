@@ -117,6 +117,26 @@ void sweep_stale_locks(const fs::path& dir) {
     }
 }
 
+// The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh. Blocks: for the pool.
+asio::awaitable<bool> forge_available(fs::path repo_root) {
+    if (repo_root.empty()) {
+        co_return false;
+    }
+    const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
+    const auto url = run_command(remote, repo_root, std::chrono::seconds{10});
+    if (!url || url->exit != 0 || !url->out.contains("github.com")) {
+        co_return false;
+    }
+    // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
+    const std::vector<std::string> gh_auth{"gh", "auth", "token", "--hostname", "github.com"};
+    const auto authed = run_command(gh_auth, repo_root, std::chrono::seconds{10});
+    if (!authed || authed->exit != 0) {
+        log::warn("forge tools off: gh auth token: {}", authed ? authed->err : authed.error());
+        co_return false;
+    }
+    co_return true;
+}
+
 // The main agent's observer: everything goes to the session's fanout, and each completed tool
 // exchange is checkpointed to lol.db, so a kill mid-run keeps what already happened on disk.
 class Checkpointing final : public agent::Observer {
@@ -422,7 +442,22 @@ std::expected<void, Error> Session::open_config() {
         return std::unexpected(setup_error(scratch.error().message, scratch.error().fix));
     }
     scratch_dir_ = std::move(*scratch);
+    probe_repo();
     return {};
+}
+
+// The git and gh processes the first request waits for, started side by side as soon as the
+// checkout is known: each takes milliseconds, most of the time to the first token.
+void Session::probe_repo() {
+    shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
+    repo_probe_.environment =
+        asio::co_spawn(io_, agent::probe_environment(*shell_, cwd_, {}, {}), asio::use_future);
+    repo_probe_.forge =
+        asio::co_spawn(blocking_.get_executor(), forge_available(repo_root_), asio::use_future);
+    if (launch_.run.headless) { // a REPL's first run may start minutes from now
+        repo_probe_.start_commit = asio::co_spawn(
+            io_, agent::EvidenceCollector::start_commit(*shell_, cwd_), asio::use_future);
+    }
 }
 
 std::expected<void, Error> Session::open_net() {
@@ -664,23 +699,7 @@ std::expected<void, Error> Session::open_tools() {
         .on_spawn = [this](pid_t pgid, std::string_view cmd) { return on_spawn(pgid, cmd); },
         .on_exit = [this](std::uint64_t token) { on_exit(token); }});
 
-    // The forge tools (pr, pr_write) need a GitHub remote and a logged-in gh.
-    bool forge = false;
-    if (!repo_root_.empty()) {
-        const std::vector<std::string> remote{"git", "remote", "get-url", "origin"};
-        const auto url = run_command(remote, repo_root_, std::chrono::seconds{10});
-        if (url && url->exit == 0 && url->out.contains("github.com")) {
-            // Not `gh auth status`: it asks GitHub, and the first request would wait for that.
-            const std::vector<std::string> gh_auth{
-                "gh", "auth", "token", "--hostname", "github.com"};
-            const auto authed = run_command(gh_auth, cwd_, std::chrono::seconds{10});
-            forge = authed && authed->exit == 0;
-            if (!forge) {
-                log::warn("forge tools off: gh auth token: {}",
-                          authed ? authed->err : authed.error());
-            }
-        }
-    }
+    const bool forge = repo_probe_.forge.get();
     log::info("forge tools {}", forge ? "on" : "off");
     const auto mcp_files =
         tools::mcp::default_files(repo_root_.empty() ? cwd_ : repo_root_, home_dir());
@@ -715,7 +734,6 @@ std::expected<void, Error> Session::open_tools() {
             RegistryToolbox::Where{
                 .repo_root = repo_root_, .scratch_dir = scratch_dir_, .session_id = {}});
     }
-    shell_ = std::make_unique<ProcessShell>(blocking_.get_executor());
     return {};
 }
 
@@ -894,7 +912,11 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
 }
 
 std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff) {
-    auto env = block_on(agent::probe_environment(*shell_, cwd_, staff.main, staff.line()));
+    auto env = repo_probe_.environment.valid()
+                   ? repo_probe_.environment.get()
+                   : block_on(agent::probe_environment(*shell_, cwd_, {}, {}));
+    env.model = staff.main;
+    env.staff = staff.line();
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
     auto system = agent::system_prompt(library_, env, *project_, scratch_rel.string());
@@ -1259,19 +1281,25 @@ Outcome Session::run_line(const std::string& line) {
         agent_ = &agent;
     }
 
+    std::string commit;
+    if (prepared->judged) {
+        commit = repo_probe_.start_commit.valid()
+                     ? repo_probe_.start_commit.get()
+                     : block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
+    }
     auto result = block_on([](Session& s,
                               agent::Agent& a,
                               agent::Goal& g,
                               std::string prompt,
-                              bool judged) -> asio::awaitable<agent::RunResult> {
+                              bool judged,
+                              std::string start_commit) -> asio::awaitable<agent::RunResult> {
         if (!judged) {
             co_return co_await agent::drive(a, g, std::move(prompt), nullptr, s.fanout_);
         }
-        agent::EvidenceCollector evidence(
-            *s.shell_, s.cwd_, co_await agent::EvidenceCollector::start_commit(*s.shell_, s.cwd_));
+        agent::EvidenceCollector evidence(*s.shell_, s.cwd_, std::move(start_commit));
         agent::Judging judging{*s.judge_, evidence, s.commands_};
         co_return co_await agent::drive(a, g, std::move(prompt), &judging, s.fanout_);
-    }(*this, agent, goal, prepared->prompt, prepared->judged));
+    }(*this, agent, goal, prepared->prompt, prepared->judged, std::move(commit)));
 
     {
         const std::scoped_lock lock(agent_mutex_);

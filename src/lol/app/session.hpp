@@ -47,6 +47,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -182,6 +183,7 @@ private:
 
     [[nodiscard]] std::expected<void, Error> open_store();
     [[nodiscard]] std::expected<void, Error> open_config();
+    void probe_repo();
     [[nodiscard]] std::expected<void, Error> open_net();
     [[nodiscard]] std::expected<void, Error> choose_models();
     [[nodiscard]] std::expected<void, Error> open_tools();
@@ -244,7 +246,7 @@ private:
     // Threads first in, last out of use: stopped in the destructor before members go.
     boost::asio::io_context io_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
-    boost::asio::thread_pool blocking_{2};
+    boost::asio::thread_pool blocking_{3}; // the processes of repo_probe_, side by side
     std::vector<std::jthread> threads_;
 
     store::Paths paths_{};
@@ -292,6 +294,15 @@ private:
     ToolTier main_tools_;
     ToolTier read_only_tools_;
     std::unique_ptr<ProcessShell> shell_;
+
+    // Started by probe_repo(); each is taken once, a later need probes again.
+    struct RepoProbe {
+        std::future<agent::Environment> environment;
+        std::future<bool> forge;
+        std::future<std::string> start_commit; // headless only
+    };
+
+    RepoProbe repo_probe_;
 
     prompt::Library library_;
     std::unique_ptr<agent::ProjectContext> project_;
