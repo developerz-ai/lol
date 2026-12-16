@@ -1,8 +1,8 @@
 # First live run of lol: 5 tasks, z-ai/glm-5.1
 
-2026-12-16, lol built from `main` at 6d93112 (release preset). lol only; no comparison with another agent.
+2026-12-16, one run per task, lol only. Measured commit: `main` at 6d93112 (#14), local release build.
 
-**5 of 5 tasks passed on the first try, with no human message, for $2.34.** One run per task, so this shows that lol can finish such tasks, not how often it does.
+**5 of 5 tasks passed on the first try, with no human message, for $2.34.** With one run per task, this shows that lol can finish such tasks, not how often it does.
 
 | task | kind | checks met | human messages | minutes | cost |
 |---|---|---|---|---|---|
@@ -28,6 +28,7 @@ evals/run.sh run lol --model env.openrouter/anthropic/z-ai/glm-5.1 --max-cost 3.
 
 ## What it does not show
 
+- The run predates the PRs that connect features the app did not use yet at 6d93112: skills, undo, the context window, the heavy queue, waking on background tasks, and others. They played no part in this result.
 - The upstream fixes are public, so the model may have seen them in training.
 - 5 of the 28 tasks, all small Python repos. No large repo, no other language, no pull request or CI work.
 
@@ -41,19 +42,22 @@ evals/run.sh run lol --model env.openrouter/anthropic/z-ai/glm-5.1 --max-cost 3.
 
 ## Budgets
 
-`bench/run.sh` on an 8-core AMD EPYC machine, Ubuntu 24.04, that was also running other builds. Two runs each; the RSS and first-token figures are for a warm start.
+`bench/run.sh` at `main` 91a6578, on a warm start, on an 8-core AMD EPYC machine (Ubuntu 24.04) that was also running other builds.
 
 | metric | budget | static release binary | local release build |
 |---|---|---|---|
-| `lol -v` | 5 ms | **5.5** / 3.4 | 3.5 / 4.1 |
-| stripped size | 15 MiB | 14.7 | **16.5** |
-| idle RSS | 25 MiB | 21.1 / 20.6 | **43.5 / 43.5** |
-| peak RSS, 6 subagents | 80 MiB | 58.0 / 56.7 | **82.2 / 80.1** |
-| first token | 10 ms | **96 / 74** | **117 / 116** |
+| `lol -v` | 5 ms | 3.5 | 4.6 / 4.5 |
+| stripped size | 15 MiB | 14.7 | **15.8** |
+| idle RSS | 25 MiB | 20.5 | **30.2 / 30.4** |
+| peak RSS, 6 subagents | 80 MiB | 58.9 | 71.2 / 70.4 |
+| first token | 10 ms | **58** | **107 / 61** |
 
-Bold is over budget. The static binary is what users install: the CI build of #44 (d091b48), which also caches the model list. It misses only the first-token budget. The local build (glibc, `main` at 71ebb49) is what `bench/run.sh` builds and what `bench/baseline.json` holds, so a plain `bench/run.sh` stays red until it meets the budgets too.
+Bold is over budget; two values are two runs.
 
-`bench/memory` on the local build of 6d93112: 17.8 MiB peak heap (massif) both idle and with 6 subagents, no definite leak.
+- The static binary is what users install. It is the CI build of #44 (d091b48), merged as 91a6578. It misses only the first-token budget. In two earlier runs under more load it measured 5.5 and 3.4 ms for `lol -v`, and 96 and 74 ms for the first token.
+- The local build is dynamic glibc. It is what `bench/run.sh` builds and what `bench/baseline.json` holds, so a plain `bench/run.sh` exits red until that build meets the budgets too.
+- The two timings move with the load on the machine, the first token by almost 2x. Compare them only between runs on a quiet one.
+- `bench/memory` on the local build of 6d93112, before #44: 17.8 MiB peak heap (massif) both idle and with 6 subagents, no definite leak.
 
 ## Tool selection
 

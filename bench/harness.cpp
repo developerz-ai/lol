@@ -11,7 +11,7 @@
 //   binary_mb       size of --binary (run.sh passes a stripped copy)
 //   idle_rss_mb     RSS of the REPL (in a pty) after 2 s idle, lol plus its descendants
 //   stream_rss_mb   peak RSS of `lol -p` while 6 subagents stream from the fake provider
-//                   (both on a warm start: see warm_up)
+//                   (both on a warm start, see warm_up; the median of up to 5 runs)
 //   first_token_ms  median spawn → first `{"t":"text"` line of `lol -p --json` against a
 //                   zero-latency fake provider: everything in it is lol's own overhead
 //
@@ -1390,6 +1390,21 @@ Result<double> measure_first_token(const Options& o) {
     return median(samples);
 }
 
+// The median of up to 5 runs: one sample of a threaded process's RSS moves by 5 % or more, and an
+// outlier recorded as the baseline would make every later run look like a regression.
+template <Result<double> (*Measure)(const Options&)>
+Result<double> median_of(const Options& o) {
+    std::vector<double> samples;
+    for (int i = 0; i < std::min(o.runs, 5); ++i) {
+        auto v = Measure(o);
+        if (!v) {
+            return v;
+        }
+        samples.push_back(*v);
+    }
+    return median(samples);
+}
+
 struct Metric {
     std::string_view name;
     Result<double> (*measure)(const Options&);
@@ -1398,8 +1413,8 @@ struct Metric {
 constexpr Metric kMetrics[] = {
     {"startup_ms", measure_startup},
     {"binary_mb", measure_binary},
-    {"idle_rss_mb", measure_idle_rss},
-    {"stream_rss_mb", measure_stream_rss},
+    {"idle_rss_mb", median_of<measure_idle_rss>},
+    {"stream_rss_mb", median_of<measure_stream_rss>},
     {"first_token_ms", measure_first_token},
 };
 
