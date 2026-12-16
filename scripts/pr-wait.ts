@@ -148,6 +148,7 @@ type Watched = (head: string) => number;
 
 async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promise<PrFacts> {
   const view = await deps.gh.prView(pr);
+  watched(view.head);
   const checks = await deps.gh.checks(pr);
   const runs = new Set(
     checks.filter((c) => c.bucket === 'fail').flatMap((c) => actionsJob(c.link)?.run ?? []),
@@ -158,6 +159,8 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
   const threads = await deps.gh.threads(pr);
   // A push while reading would pair one head's checks with another's review: read again.
   const after = await deps.gh.prView(pr);
+  // Both heads are counted, a retry or not: a push seen only here still starts the count again.
+  const waitedMs = watched(after.head);
   if (after.head !== view.head) {
     if (tries > 1) return facts(deps, pr, watched, tries - 1);
     return {
@@ -169,7 +172,7 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
       dzBody: undefined,
       dz: undefined,
       unresolvedThreads: 0,
-      waitedMs: watched(after.head),
+      waitedMs,
     };
   }
   return {
@@ -181,7 +184,7 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
     dzBody,
     dz: dzBody === undefined ? undefined : parseDzReview(dzBody),
     unresolvedThreads: threads.filter((t) => !t.resolved).length,
-    waitedMs: watched(view.head),
+    waitedMs,
   };
 }
 

@@ -158,6 +158,50 @@ describe('waitPr: failures first', () => {
     expect(minutes).toBe(35);
   });
 
+  // [minute of the read, head it sees]: the read at that minute, and every later one until the next.
+  const stallMinute = async (heads: readonly (readonly [number, string])[]): Promise<number> => {
+    let reads = 0;
+    let minute = 0;
+    const w: World = {
+      ...world({ checks: [], reviews: [] }),
+      get head() {
+        const [at, seen] = heads[Math.min(reads, heads.length - 1)] as readonly [number, string];
+        reads += 1;
+        minute = Math.max(minute, at);
+        return seen.repeat(40);
+      },
+    };
+    const listen: Listen = () => {
+      minute += 1;
+      return { attached: Promise.resolve(), done: Promise.resolve(8), stop: () => undefined };
+    };
+    const d = deps(w, listen);
+    expect(await waitPr({ ...d.deps, now: () => minute * 60_000 }, 7, 3_600_000)).toBe(1);
+    expect(d.out.join('')).toContain(': stalled');
+    return minute;
+  };
+
+  test('a push seen only by the second read of the first status counts from then', async () => {
+    expect(
+      await stallMinute([
+        [0, 'a'],
+        [5, 'b'],
+      ]),
+    ).toBe(20);
+  });
+
+  test('a push undone by the retry still starts the count again', async () => {
+    expect(
+      await stallMinute([
+        [0, 'a'],
+        [0, 'a'],
+        [14, 'a'],
+        [14, 'b'],
+        [14, 'a'],
+      ]),
+    ).toBe(29);
+  });
+
   test('no event stream: a slow jittered read, not a busy loop', async () => {
     const broken: Listen = () => ({
       attached: Promise.resolve(),
