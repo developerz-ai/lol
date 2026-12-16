@@ -10,15 +10,16 @@ namespace lol::config {
 class Scrubber;
 }
 
-// lol's own log: ~/.lol/logs/lol.log, rotated 5 × 5 MB, written by a background thread, every
-// line scrubbed of keys. Never stdout or stderr: in the REPL that would corrupt the status line
-// (CLAUDE.md § Preventive rules). Before open() (and when it failed) lines are dropped.
+// lol's own log: ~/.lol/logs/lol.log, rotated 5 × 5 MB, every line scrubbed of keys and written
+// at once, so a killed lol keeps its log. Never stdout or stderr: in the REPL that would corrupt
+// the status line (CLAUDE.md § Preventive rules). Before open() (and when it failed) lines are
+// dropped.
 namespace lol::app::log {
 
-// Opens the log under `dir`; the scrubber must outlive the log (close() or process exit).
+// Opens the log under `dir`, with a copy of the scrubber; when it is open, only that changes.
 [[nodiscard]] std::expected<void, std::string> open(const std::filesystem::path& dir,
                                                     const config::Scrubber& scrubber);
-// Flushes and stops the writer thread. Idempotent.
+// Later lines are dropped. Idempotent.
 void close();
 
 void write(std::string_view level, std::string_view line);

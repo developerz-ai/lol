@@ -12,13 +12,13 @@ C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](
 | SQLite | **SQLiteCpp** + sqlite 3.53 (WAL) | thin RAII: `Database`, `Statement`, `Transaction` |
 | CLI args | **CLI11** | subcommands, env binding (M0 parses by hand; swap when flags grow) |
 | line editing | **isocline** (vcpkg overlay port `vcpkg-ports/isocline`, MIT) | history, completion, multiline, no deps; replxx/linenoise-ng are dead |
-| color/format | **fmt 12** | color API, same on every stdlib |
+| formatting | `std::format` | in the standard library; a second formatter would only add size |
 | markdown | **md4c** → own ANSI renderer | streaming-friendly SAX; no full-screen TUI |
 | subprocess | **Boost.Process v2** | async pipes, own process group, tree kill |
 | config | **toml++** | good errors with positions |
 | SIMD | **Google Highway** (runtime dispatch, own CPU detection) | one static musl binary runs SSE2…AVX-512 / NEON…SVE at the CPU's width; musl has no ifunc, so `target_clones` is out ([16 § SIMD](16-systems-tricks.md#simd-byte-scanning)) |
 | search | `rg --json` when on PATH, else Boost.Regex + fs walk | rg is unbeatable; Regex guards catastrophic patterns |
-| logging | **spdlog** async to `~/.lol/logs/` | never stdout in the REPL |
+| logging | own, `app/log`: one `write` per line to `~/.lol/logs/`, rotated | never stdout in the REPL; a kill loses nothing, and spdlog + fmt cost about 0.3 MB of the size budget |
 | allocator | **musl's own** | measured, not assumed: § Allocator |
 | tests | **Catch2 v3** (M0: plain asserts) | per-test ctest entries, benchmarks |
 | format/lint | clang-format, clang-tidy (`.clang-format`, `.clang-tidy`), **LLVM 19** locally and in CI (pinned in `scripts/lib/llvm.ts`, asserted against `ci.yml`) | in `bin/check`; another major is refused, never used: 22 flags code 19 passes |

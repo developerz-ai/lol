@@ -55,12 +55,12 @@ Overlay port: `vcpkg-ports/isocline` (registered in `vcpkg-configuration.json`),
 | SQLite | **SQLiteCpp** (`[sqlite]` feature → vcpkg sqlite3 **3.53.4**) | vcpkg 3.3.3 / upstream 3.4.0 | MIT | Thin RAII wrapper: `Database`, `Statement`, `Transaction`, exceptions. Sessions DB `~/.lol/lol.db` with `PRAGMA journal_mode=WAL; synchronous=NORMAL; busy_timeout=5000; foreign_keys=ON`. Migrations via `PRAGMA user_version`. sqlite_orm (1.9.1, last release 2025-02) is too magic and too slow to compile. |
 | CLI args | **CLI11** | 2.7.2 | BSD-3 | Subcommands (`lol update`, `lol sessions ls`), env-var binding (`->envname("LOL_MODEL")`), config-file support, good help output. |
 | REPL / line editing | **isocline** (vcpkg overlay port) | v1.1.0 / HEAD `8d6dc1ef` 2026-04 | MIT | Pure C, no deps. Has history file, tab completion (slash commands, paths), hints, multi-line input, syntax highlighting, bbcode-style color markup, Unicode wide chars, and works on Linux and macOS. replxx (vcpkg 0.0.4, last master commit **2021-11**) is effectively dormant. linenoise-ng is **archived**. |
-| Terminal output / color | **fmt 12.2.1** (`fmt::print`, `fmt::styled`, `fg(color)`) | 12.2.1 | MIT | One formatter for everything, also used by spdlog (external fmt). `std::print` works too (section 5), but fmt has the color API and identical behavior on every stdlib. Detect TTY with `isatty` + `NO_COLOR`/`CLICOLOR_FORCE`. |
+| Terminal output / color | `std::format` / `std::print` + own ANSI escapes | std | | fmt 12 was picked first, for its color API; nothing used it but spdlog, so both went for the size budget. Detect TTY with `isatty` + `NO_COLOR`/`CLICOLOR_FORCE`. |
 | Markdown rendering | **md4c** → custom ANSI renderer | 0.6.0 | MIT | SAX-style C parser with callbacks for enter/leave block/span. Emit ANSI: bold, italic, code spans dim or inverse, fenced code with a gutter, lists, headings. For streaming, render completed blocks as they close and print the in-progress paragraph raw, then repaint. **FTXUI 7.0.3 rejected**: it is a full-screen TUI framework and conflicts with a line-based REPL plus scrollback. |
 | Subprocess (bash tool) | **Boost.Process v2** (`boost::process::v2`) | 1.92 | BSL-1.0 | `process` + `asio::readable_pipe` for stdout/stderr → `co_await async_read_some`. Timeout = `steady_timer` raced with `async_wait` via `awaitable_operators` `\|\|`, then SIGTERM, then SIGKILL after a grace period. Run in its own process group (`setpgid` via `process_start_dir`/custom launcher init) so the whole tree is killed. Cap output size. reproc (14.2.8, MIT) is solid but blocking/poll-based, so it would need a thread per process. |
 | TOML config | **toml++** | 3.5.1 | MIT | Header-only, C++17+, good error messages with source positions. Config at `~/.lol/config.toml` + project `.lol/config.toml`. JSON config reuses Boost.JSON. |
 | Grep / glob tools | **Shell out to `rg --json`** when on PATH; fallback **Boost.Regex** + `std::filesystem` walk + own `**` glob matcher (about 100 LOC on `fnmatch(FNM_PATHNAME)` per segment) | ripgrep (user's), Boost 1.92 | BSL-1.0 | rg is faster than anything we would write and honors .gitignore. Boost.Regex throws `error_complexity` on catastrophic patterns, which guards against regexes the model emits, and adds no new dependency. **RE2 rejected**: it would pull in Abseil, a heavy build for a fallback path. |
-| Logging | **spdlog** (external fmt) | 1.17.0 | MIT | Async rotating file sink `~/.lol/logs/lol.log`. **Never log to stdout/stderr in REPL mode.** `LOL_LOG=debug`. |
+| Logging | own (`src/lol/app/log.cpp`) | | | Rotating `~/.lol/logs/lol.log`, one `write` per line. **Never log to stdout/stderr in REPL mode.** spdlog 1.17 did this until its ~0.3 MB (with fmt) was needed. |
 | Allocator (Linux dist) | **musl's own** | — | — | mimalloc was picked here for churn, then measured: no faster, over the memory budgets ([12 § Allocator](../idea/12-architecture.md)). |
 | Testing | **Catch2 v3** | vcpkg 3.16.1 | BSL-1.0 | `catch_discover_tests` gives per-test CTest entries, matchers, generators, built-in benchmarks, JUnit reporter for CI. doctest 2.5.3 compiles faster but has a thinner feature set. Integration tests replay recorded SSE fixtures through a local Beast server on `127.0.0.1:0`. |
 | Format / lint | clang-format + clang-tidy (22 locally) | — | Apache-2.0 | Configs in section 9. Run clang-tidy via `run-clang-tidy -p build/debug` in CI, not on every compile. |
@@ -97,7 +97,7 @@ Probe: compile `#include <X>` + trivial use with `-std=c++23`.
 | Feature | g++-13 | **g++-16** | clang-18 (+libstdc++16) | **clang-22 + libstdc++16** | clang-22 + **libc++ 18** | GCC 14 / 15 (known) | AppleClang 21 / libc++ (Xcode 27, known) | Use in lol? |
 |---|---|---|---|---|---|---|---|---|
 | `std::expected` | OK | OK | **NO** (clang<19 bug) | OK | OK | 14 ✔ / 15 ✔ | ✔ | **Yes**, core error type |
-| `std::print/println` | NO | OK | NO | OK | OK | 14 ✔ | ✔ (needs deployment target ≥13.3 for float `to_chars`; we use 14.0) | Optional (fmt preferred for color) |
+| `std::print/println` | NO | OK | NO | OK | OK | 14 ✔ | ✔ (needs deployment target ≥13.3 for float `to_chars`; we use 14.0) | Optional |
 | `std::ranges::to`, zip/enumerate/chunk/slide | NO | OK | NO | OK | OK | 14 ✔ | ✔ | **Yes** |
 | deducing `this` | NO | OK | OK | OK | OK | 14 ✔ | ✔ (Clang ≥18; AppleClang 16+) | Yes (CRTP-free mixins, recursive lambdas) |
 | `std::generator` | NO | OK | NO | OK | **NO** | 14 ✔ | **✘ (libc++ has not shipped it, as of my knowledge)** | **No**: breaks macOS. Use Asio coroutines or ranges |
@@ -169,8 +169,6 @@ vcpkg-ports/isocline/  tests/
     "openssl",
     { "name": "sqlitecpp", "default-features": false, "features": ["sqlite"] },
     "cli11",
-    "fmt",
-    "spdlog",
     "tomlplusplus",
     "md4c"
   ],
@@ -210,8 +208,6 @@ find_package(Boost 1.92 CONFIG REQUIRED COMPONENTS asio beast json process regex
 find_package(OpenSSL REQUIRED)
 find_package(SQLiteCpp CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
-find_package(fmt CONFIG REQUIRED)
-find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
 
@@ -271,11 +267,11 @@ target_link_libraries(lol_core
           Boost::asio Boost::beast Boost::json Boost::process Boost::regex
           Boost::container Boost::describe Boost::url
           OpenSSL::SSL OpenSSL::Crypto
-          SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c
+          SQLiteCpp tomlplusplus::tomlplusplus md4c::md4c
   PRIVATE isocline::isocline)
 target_precompile_headers(lol_core PRIVATE
   <boost/asio.hpp> <boost/asio/ssl.hpp> <boost/beast/http.hpp> <boost/json.hpp>
-  <fmt/format.h> <spdlog/spdlog.h> <expected> <string> <vector>)
+  <expected> <string> <vector>)
 
 # ---- executable ------------------------------------------------------------
 add_executable(lol src/main.cpp)
@@ -450,7 +446,7 @@ IncludeBlocks: Regroup
 IncludeCategories:
   - Regex: '^"lol/'
     Priority: 1
-  - Regex: '^<(boost|fmt|spdlog|CLI|toml\+\+|SQLiteCpp|isocline|md4c|catch2)'
+  - Regex: '^<(boost|CLI|toml\+\+|SQLiteCpp|isocline|md4c|catch2)'
     Priority: 3
   - Regex: '^<[a-z_]+>$'
     Priority: 4

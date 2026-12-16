@@ -34,8 +34,6 @@ find_package(Boost 1.92 CONFIG REQUIRED
 find_package(OpenSSL REQUIRED)
 find_package(SQLiteCpp CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
-find_package(fmt CONFIG REQUIRED)
-find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 find_package(md4c CONFIG REQUIRED)
 find_package(hwy CONFIG REQUIRED)
@@ -100,7 +98,7 @@ target_link_libraries(lol_core
          Boost::asio Boost::beast Boost::json Boost::process Boost::regex
          Boost::container Boost::describe Boost::url
          OpenSSL::SSL OpenSSL::Crypto
-         SQLiteCpp fmt::fmt spdlog::spdlog tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
+         SQLiteCpp tomlplusplus::tomlplusplus md4c::md4c hwy::hwy
          CLI11::CLI11 isocline::isocline)
 
 # ---- executable ---------------------------------------------------------------------
