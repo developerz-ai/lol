@@ -1,0 +1,114 @@
+#pragma once
+
+#include "lol/agent/ports.hpp"
+#include "lol/app/json_events.hpp"
+#include "lol/config/scrub.hpp"
+#include "lol/provider/catalog.hpp"
+#include "lol/provider/router.hpp"
+
+#include <atomic>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace lol::app {
+
+// One observer seen by the agent, many behind it (the --json stream, the UI). Nothing configured as
+// a key passes: every text is scrubbed here, once, for all of them; a key split across text deltas
+// is caught by holding back the few bytes that may start one until the agent's next event.
+class Fanout final : public agent::Observer {
+public:
+    void add(agent::Observer& o) { sinks_.push_back(&o); }
+
+    // Before the first event.
+    void scrub_with(const config::Scrubber& scrubber) { scrubber_ = &scrubber; }
+
+    // `agent`'s reply ended: its text still held back goes out.
+    void finish_text(std::string_view agent);
+
+    void on_text(std::string_view agent, std::string_view delta) override;
+    void on_tool(std::string_view agent, const provider::ToolCall& call) override;
+    void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
+    void on_agent(std::string_view name,
+                  std::string_view role,
+                  agent::AgentPhase state,
+                  std::string_view model,
+                  const std::vector<std::string>& files) override;
+    void
+    on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
+    void on_judge(const agent::Verdict& verdict) override;
+    void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
+    void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
+
+private:
+    [[nodiscard]] std::string clean(std::string_view text) const;
+    void send_text(std::string_view agent, std::string_view text);
+
+    const config::Scrubber* scrubber_ = nullptr;
+    std::vector<agent::Observer*> sinks_;
+    std::mutex mutex_; // guards held_: agents stream from their own strands
+    std::map<std::string, config::ScrubStream, std::less<>> held_; // agent → its open text
+};
+
+// Tokens and money of the session. Fed by the router (cost, known only there) and checked
+// against --max-cost: crossing it calls `over_budget` once (the app cancels the run, exit 3).
+class Ledger final : public provider::RouterListener {
+public:
+    struct Totals {
+        std::int64_t tokens = 0;
+        std::optional<double> cost_usd; // null until something priced was spent
+    };
+
+    using OverBudget = std::function<void(double spent)>;
+    using Record = std::function<void(const provider::UsageRecord&)>;
+
+    Ledger(std::optional<double> max_cost_usd, OverBudget over_budget, Record record);
+
+    void on_usage(const provider::UsageRecord& record) override;
+    void on_park(provider::SystemTime until) override;
+    void on_failover(const provider::Error& error, const provider::Target& next) override;
+
+    [[nodiscard]] Totals totals() const;
+
+    [[nodiscard]] bool over_budget() const { return tripped_; }
+
+private:
+    std::optional<double> max_cost_usd_;
+    OverBudget over_budget_;
+    Record record_;
+    mutable std::mutex mutex_;
+    Totals totals_;
+    std::atomic<bool> tripped_{false};
+};
+
+// `lol -p --json`: agent events as contracts § 6 lines.
+class JsonObserver final : public agent::Observer {
+public:
+    // Price of a usage on a model ref, when the catalog knows it.
+    using Price = std::function<std::optional<double>(std::string_view model_ref,
+                                                      const provider::Usage& usage)>;
+
+    JsonObserver(JsonEvents& events, Price price) : events_(events), price_(std::move(price)) {}
+
+    void on_text(std::string_view agent, std::string_view delta) override;
+    void on_tool(std::string_view agent, const provider::ToolCall& call) override;
+    void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
+    void on_agent(std::string_view name,
+                  std::string_view role,
+                  agent::AgentPhase state,
+                  std::string_view model,
+                  const std::vector<std::string>& files) override;
+    void
+    on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
+    void on_judge(const agent::Verdict& verdict) override;
+
+private:
+    std::mutex mutex_; // one line at a time from any agent's strand
+    JsonEvents& events_;
+    Price price_;
+};
+
+} // namespace lol::app

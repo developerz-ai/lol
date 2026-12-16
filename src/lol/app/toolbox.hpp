@@ -1,0 +1,55 @@
+#pragma once
+
+#include "lol/agent/ports.hpp"
+#include "lol/tools/executor.hpp"
+#include "lol/tools/state.hpp"
+#include "lol/tools/tool.hpp"
+
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+
+namespace lol::app {
+
+// agent::Toolbox over slice 06: the registry gives the definitions, the executor runs a call
+// (repair, validation, output caps, reminders). Each agent name gets its own tools::AgentState
+// (file-state guard, todo, reminders), created on its first call and kept for the session.
+class RegistryToolbox final : public agent::Toolbox {
+public:
+    struct Where {
+        std::filesystem::path repo_root;
+        std::filesystem::path scratch_dir;
+        std::string session_id;
+    };
+
+    RegistryToolbox(const tools::Registry& registry,
+                    tools::Executor& executor,
+                    tools::Services& services,
+                    Where where);
+
+    [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
+    [[nodiscard]] bool parallel_safe(std::string_view name) const override;
+    boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,
+                                                    const agent::CallContext& ctx) override;
+
+    // The named agent's per-turn tool guards start over; every other agent's stay.
+    void begin_turn(std::string_view agent) override;
+
+    // The state of one agent (main's reminders are drained by the REPL between turns too).
+    [[nodiscard]] tools::AgentState& state(std::string_view agent);
+
+private:
+    const tools::Registry& registry_;
+    tools::Executor& executor_;
+    tools::Services& services_;
+    Where where_;
+    std::mutex mutex_;
+    std::map<std::string, std::unique_ptr<tools::AgentState>, std::less<>> states_;
+};
+
+// Tools that only read: the agent may run them beside each other inside one model step.
+[[nodiscard]] bool is_read_only_tool(std::string_view name);
+
+} // namespace lol::app

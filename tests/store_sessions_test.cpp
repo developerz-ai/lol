@@ -1,3 +1,4 @@
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/usage.hpp"
 
@@ -147,6 +148,68 @@ TEST_CASE("retention: create reports the pruned ids, subagents included", "[stor
     CHECK(fifth.pruned == std::vector<std::int64_t>{first, sub});
 }
 
+TEST_CASE("retention: sessions held by live windows survive four newer sessions", "[store]") {
+    Fixture f;
+    const auto locks = f.dir.path() / "locks";
+    // Two windows, each idle in a long tool call, hold the two oldest sessions.
+    const auto first = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value().id;
+    auto first_lock = SessionLock::acquire(locks, first).value();
+    f.clock.advance(std::chrono::seconds(1));
+    const auto second = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value().id;
+    auto second_lock = SessionLock::acquire(locks, second).value();
+    std::vector<std::int64_t> newer;
+    for (int i = 0; i < 4; ++i) {
+        f.clock.advance(std::chrono::seconds(1));
+        const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+        CHECK(made.pruned.empty());
+        newer.push_back(made.id);
+    }
+    CHECK(sessions::get(f.db, first));
+    CHECK(sessions::get(f.db, second));
+
+    // The first window exits: the next session prunes it, the second window keeps its own.
+    {
+        const auto released = std::move(first_lock);
+    }
+    f.clock.advance(std::chrono::seconds(1));
+    const auto after = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+    CHECK(after.pruned == std::vector<std::int64_t>{newer[0], first}); // newest first
+    CHECK(sessions::get(f.db, second));
+}
+
+TEST_CASE("retention claims each candidate's lock until the delete commits", "[store]") {
+    Fixture f;
+    const auto locks = f.dir.path() / "locks";
+    std::vector<std::int64_t> ids;
+    for (int i = 0; i < 4; ++i) {
+        ids.push_back(sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value().id);
+        f.clock.advance(std::chrono::seconds(1));
+    }
+    const auto oldest = ids.front();
+
+    SECTION("a resume that locks first keeps its session") {
+        auto resume = SessionLock::acquire(locks, oldest).value();
+        const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+        CHECK(made.pruned.empty());
+        CHECK(sessions::get(f.db, oldest));
+    }
+    SECTION("a resume that locks after the delete finds the row gone, and the claim is released") {
+        const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+        CHECK(made.pruned == std::vector<std::int64_t>{oldest});
+        auto resume = SessionLock::acquire(locks, oldest);
+        REQUIRE(resume.has_value()); // retention let go of it after the commit
+        const auto row = sessions::get(f.db, oldest);
+        REQUIRE_FALSE(row.has_value());
+        CHECK(row.error().code == Code::not_found);
+    }
+    SECTION("without a locks dir nothing is claimed, so a held session can go") {
+        auto resume = SessionLock::acquire(locks, oldest).value();
+        f.clock.advance(std::chrono::seconds(1));
+        REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at()).value().pruned ==
+                std::vector<std::int64_t>{oldest});
+    }
+}
+
 TEST_CASE("counter caches equal SUM() over rows after 1k random inserts, with subagent rollup",
           "[store]") {
     Fixture f;
@@ -204,6 +267,22 @@ FROM sessions s)sql");
     }
     CHECK(rows == static_cast<int>(ids.size()));
     CHECK(ids.size() > 50);
+}
+
+TEST_CASE("messages: clear empties one session, and seq starts over", "[store]") {
+    Fixture f;
+    const auto id = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const auto other = sessions::create(f.db, in_repo("/r"), f.clock.at()).value().id;
+    const NewMessage message{.role = "user", .content_json = "{}"};
+    for (const auto session : {id, id, other}) {
+        REQUIRE(messages::append(f.db, session, message, f.clock.at()));
+    }
+    REQUIRE(messages::clear(f.db, id));
+    CHECK(messages::list(f.db, id).value().empty());
+    CHECK(sessions::get(f.db, id).value().message_count == 0);
+    CHECK(messages::list(f.db, other).value().size() == 1);
+    REQUIRE(messages::append(f.db, id, message, f.clock.at()));
+    CHECK(messages::list(f.db, id).value().at(0).seq == 1);
 }
 
 TEST_CASE("messages: seq follows insertion, partial ones are listed as partial", "[store]") {

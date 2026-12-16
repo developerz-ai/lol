@@ -21,8 +21,8 @@ struct JobResult {
 
 // The daily jobs of docs/idea/07-storage.md § Auto maintenance. The app runs them in the
 // background on the first start after kv.maintenance_at is over 24 h old. Every job is
-// idempotent, safe on an empty DB, and deletes only inside ~/.lol, <repo>/tmp/lol/, the lol cache
-// dir and <repo>/.claude/worktrees/.
+// idempotent, safe on an empty DB, and deletes only inside ~/.lol, <repo>/tmp/lol/ and the lol
+// cache dir: worktrees and branches are the user's to remove.
 class Maintenance {
 public:
     static constexpr std::chrono::hours kEvery{24};
@@ -42,8 +42,6 @@ public:
     [[nodiscard]] Result<std::string> sessions();
     // Drops snapshot refs of deleted sessions; deletes empty stores; gc on the rest.
     [[nodiscard]] Result<std::string> snapshots();
-    // Removes clean worktrees whose branch is merged (or whose PR is merged/closed); prunes.
-    [[nodiscard]] Result<std::string> worktrees();
     // Deletes files older than 7 days in each known tmp/lol/ and the cache dir.
     [[nodiscard]] Result<std::string> scratch();
     // Keeps the 5 newest files in ~/.lol/logs/.

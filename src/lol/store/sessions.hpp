@@ -6,6 +6,8 @@
 #include "lol/store/usage.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -89,7 +91,13 @@ namespace lol::store::sessions {
 
 // Creates a session. A top-level one also enforces retention on its scope in the same
 // transaction: the 5th session prunes the oldest (rolling its usage up into usage_daily first).
-[[nodiscard]] Result<Created> create(Db& db, const NewSession& session, TimePoint now);
+// With `locks_dir`, each candidate's SessionLock is taken before its delete and held until the
+// commit: a session open in another window is skipped, and a resume cannot take one between the
+// check and the delete. An empty `locks_dir` claims nothing (no window can be live: tests).
+[[nodiscard]] Result<Created> create(Db& db,
+                                     const NewSession& session,
+                                     TimePoint now,
+                                     const std::filesystem::path& locks_dir = {});
 
 [[nodiscard]] Result<Session> get(Db& db, std::int64_t id);
 
@@ -113,9 +121,12 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 [[nodiscard]] Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
-// Keeps the newest `keep` top-level sessions of a scope; returns every deleted id.
-[[nodiscard]] Result<std::vector<std::int64_t>>
-prune(Db& db, std::string_view scope, int keep = kSessionsKept);
+// Keeps the newest `keep` top-level sessions of a scope, and any one another window holds
+// (claimed as in create()); returns every deleted id.
+[[nodiscard]] Result<std::vector<std::int64_t>> prune(Db& db,
+                                                      std::string_view scope,
+                                                      int keep = kSessionsKept,
+                                                      const std::filesystem::path& locks_dir = {});
 
 // Deletes a session with its subagents, messages and usage (usage rolled up first); returns
 // every deleted id.
@@ -139,6 +150,9 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
                                   TimePoint now);
 
 [[nodiscard]] Result<void> set_snapshot(Db& db, std::int64_t message_id, std::string_view tree);
+
+// Deletes a session's messages (a compacted history replaces them, in the caller's Txn).
+[[nodiscard]] Result<void> clear(Db& db, std::int64_t session_id);
 
 // A session's messages in seq order, partial ones included (complete == false).
 [[nodiscard]] Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id);

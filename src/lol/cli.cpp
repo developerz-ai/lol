@@ -1,6 +1,11 @@
 #include "lol/cli.hpp"
 
+#include <charconv>
+#include <cmath>
 #include <format>
+#include <memory>
+#include <system_error>
+#include <type_traits>
 
 namespace lol::cli {
 
@@ -14,13 +19,37 @@ void append_word(std::string& prompt, std::string_view word) {
     prompt += word;
 }
 
+// A positive number for flag `flag`; anything else (0, negative, trailing junk) is an error.
+template <class T>
+std::expected<T, ParseError> positive(std::string_view flag, std::string_view text) {
+    T out{};
+    const char* const begin = std::to_address(text.begin());
+    const char* const end = std::to_address(text.end());
+    const auto [ptr, ec] = std::from_chars(begin, end, out);
+    bool ok = ec == std::errc{} && ptr == end && out > T{};
+    if constexpr (std::is_floating_point_v<T>) {
+        ok = ok && std::isfinite(out);
+    }
+    if (!ok) {
+        return std::unexpected(
+            ParseError{std::format("{} needs a positive number, got {}", flag, text)});
+    }
+    return out;
+}
+
 } // namespace
 
 std::expected<Command, ParseError> parse(std::span<const std::string_view> args) {
     if (!args.empty()) {
         const auto first = args.front();
         if (first == "update") {
-            return Update{};
+            if (args.size() == 1) {
+                return Update{};
+            }
+            if (args.size() == 2 && args[1] == "--pre") {
+                return Update{.pre = true};
+            }
+            return std::unexpected(ParseError{"lol update takes only --pre"});
         }
         if (first == "init") {
             return Init{};
@@ -69,6 +98,26 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
                 return std::unexpected(v.error());
             }
             run.worktree = std::move(*v);
+        } else if (arg == "--max-cost" || arg == "--max-turns" || arg == "--width") {
+            auto v = value();
+            if (!v) {
+                return std::unexpected(v.error());
+            }
+            if (arg == "--max-cost") {
+                auto n = positive<double>(arg, *v);
+                if (!n) {
+                    return std::unexpected(n.error());
+                }
+                run.max_cost_usd = *n;
+            } else {
+                // Parsed as int, the type the agent loop counts in: a value above INT_MAX is an
+                // error here instead of narrowing to 0 ("no cap") later.
+                auto n = positive<int>(arg, *v);
+                if (!n) {
+                    return std::unexpected(n.error());
+                }
+                (arg == "--width" ? run.width : run.max_turns) = *n;
+            }
         } else if (arg == "--") {
             for (++i; i < args.size(); ++i) {
                 append_word(run.prompt, args[i]);
@@ -95,9 +144,12 @@ std::string_view help_text() {
   lol -m <ref>            model: alias | profile/provider/model
   lol -w <name>           run in worktree .claude/worktrees/<name>
   lol --json              with -p: JSON event stream
+  lol --max-cost <usd>    stop at this spend (off unless passed)
+  lol --max-turns <n>     stop after n model turns (off unless passed)
+  lol --width <n>         at most n subagents at once (default 6)
   lol init                add providers (url + key), pick the default model
   lol models [profile]    list models each provider serves
-  lol update              self-update from GitHub Releases
+  lol update [--pre]      self-update from GitHub Releases (--pre: include pre-releases)
   lol -v                  version
 
 In the REPL: /planx  /feature  /init  /resume  /model
