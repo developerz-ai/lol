@@ -3,6 +3,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <charconv>
 #include <cstdint>
 #include <format>
 #include <utility>
@@ -59,10 +60,41 @@ std::vector<std::string> list_at(const json::object& o, std::string_view key) {
     return out;
 }
 
+// A path is bytes, JSON is UTF-8: what is not printable ASCII goes as %XX, and so does '%'.
+std::string escaped(std::string_view path) {
+    std::string out;
+    for (const char c : path) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte >= 0x7f || c == '%') {
+            out += std::format("%{:02x}", byte);
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string unescaped(std::string_view text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        unsigned byte = 0;
+        const auto hex =
+            text.substr(i).starts_with('%') ? text.substr(i + 1, 2) : std::string_view{};
+        if (hex.size() == 2 &&
+            std::from_chars(hex.data(), hex.data() + 2, byte, 16).ptr == hex.data() + 2) {
+            out += static_cast<char>(byte);
+            i += 2;
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
+}
+
 json::object json_of(const guards::UserWork& work) {
     json::array files;
     for (const auto& file : work.files) {
-        json::object o{{"path", file.path}};
+        json::object o{{"path", escaped(file.path)}};
         if (file.hash) {
             o["hash"] = *file.hash;
         }
@@ -71,8 +103,10 @@ json::object json_of(const guards::UserWork& work) {
         }
         files.push_back(std::move(o));
     }
-    return {
-        {"root", work.root.string()}, {"files", std::move(files)}, {"incomplete", work.incomplete}};
+    return {{"root", escaped(work.root.string())},
+            {"as_of", work.as_of},
+            {"files", std::move(files)},
+            {"incomplete", work.incomplete}};
 }
 
 std::optional<guards::UserWork> user_work_at(const json::object& run) {
@@ -83,15 +117,20 @@ std::optional<guards::UserWork> user_work_at(const json::object& run) {
     if (files == nullptr) {
         return std::nullopt;
     }
-    guards::UserWork work{
-        .root = text_at(*o, "root"), .files = {}, .incomplete = text_at(*o, "incomplete")};
+    guards::UserWork work{.root = unescaped(text_at(*o, "root")),
+                          .files = {},
+                          .incomplete = text_at(*o, "incomplete")};
+    if (const auto* at = o->if_contains("as_of"); at != nullptr && at->is_int64()) {
+        work.as_of = at->get_int64();
+    }
     for (const auto& entry : *files) {
         const auto* file = entry.if_object();
         if (file == nullptr) {
             return std::nullopt;
         }
-        guards::UserFile out{
-            .path = text_at(*file, "path"), .hash = {}, .untracked = flag_at(*file, "untracked")};
+        guards::UserFile out{.path = unescaped(text_at(*file, "path")),
+                             .hash = {},
+                             .untracked = flag_at(*file, "untracked")};
         if (const auto* hash = file->if_contains("hash"); hash != nullptr && hash->is_number()) {
             // The parser reads what fits an int64 as one.
             out.hash = hash->is_uint64() ? hash->get_uint64()

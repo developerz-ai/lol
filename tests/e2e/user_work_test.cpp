@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace lol::e2e;
@@ -247,4 +249,68 @@ TEST_CASE("e2e: a tree too dirty to record claims nothing and loses nothing", "[
     REQUIRE(judged.size() == 1);
     CHECK(judged.front().contains("who made which of these changes is not known"));
     CHECK(judged.front().size() < 100'000);
+}
+
+TEST_CASE("e2e: unstaging the user's file first does not make it anyone's to discard", "[e2e]") {
+    const Rig r = rig({{bash("a", "git checkout -- calc.sh")},
+                       {bash("b", "git restore --staged test.sh && git checkout -- test.sh")},
+                       {bash("c", "git restore --staged test.sh")},
+                       {bash("d", "git checkout -- test.sh")},
+                       {bash("e", "rm notes.txt")},
+                       {report("It adds.")}},
+                      {ScriptedModel::met()});
+    for (const auto* name : {"calc.sh", "test.sh", "notes.txt"}) {
+        r.put(name, kMine);
+    }
+    REQUIRE(r.repo.git({"add", "test.sh"}).has_value());
+    const auto ran = r.run({"-p", "Explain in two sentences what calc.sh does."});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 0);
+    for (const auto* name : {"calc.sh", "test.sh", "notes.txt"}) {
+        INFO(name);
+        CHECK(r.text(name) == kMine);
+    }
+    CHECK(r.result_of("c").starts_with("exit=0")); // the file stays as it is
+    for (const auto* id : {"a", "b", "d", "e"}) {
+        INFO(id);
+        CHECK(r.result_of(id).contains("the user's uncommitted"));
+    }
+}
+
+TEST_CASE("e2e: what the user edits while a run stands still is the user's when it goes on",
+          "[e2e]") {
+    const Rig r = rig({{bash("w", "echo made > made.txt")},
+                       {bash("bad", "git checkout -- test.sh")},
+                       {bash("own", "rm made.txt && echo again > made.txt")},
+                       {report("Done.")}},
+                      {ScriptedModel::met()});
+    REQUIRE(r.run({"-p", "--max-turns", "1", "make made.txt"}).exit.code != 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds{50}); // file times are coarser
+    r.put("test.sh", kMine);
+    const auto again = r.run({"-c", "-p", "go on"});
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    CHECK(r.text("test.sh") == kMine);
+    CHECK(r.result_of("own").starts_with("exit=0"));
+    const auto judged = r.judged();
+    REQUIRE(judged.size() == 1);
+    INFO(judged.front());
+    CHECK(run_part(judged.front()).contains("new file made.txt"));
+    CHECK(user_part(judged.front()).contains("test.sh"));
+}
+
+TEST_CASE("e2e: what the user asks to be deleted or reset is, at once", "[e2e]") {
+    const Rig r = rig({{bash("a", "rm notes.txt")},
+                       {bash("b", "git checkout -- calc.sh")},
+                       {report("Both are gone.")}},
+                      {ScriptedModel::met()});
+    r.put("calc.sh", kMine);
+    r.put("notes.txt", kMine);
+    const auto ran = r.run({"-p", "delete notes.txt and throw away my changes to calc.sh"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 0);
+    CHECK(r.text("notes.txt") == "<gone>");
+    CHECK(r.text("calc.sh") != kMine);
+    CHECK(r.result_of("a").starts_with("exit=0"));
+    CHECK(r.result_of("b").starts_with("exit=0"));
 }

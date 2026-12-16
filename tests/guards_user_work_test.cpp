@@ -143,7 +143,9 @@ TEST_CASE("guards: the run's own files, and commands that lose nothing, run", "[
                               std::string("t=$(mktemp -d); touch $t/a; rm -rf \"$t\""),
                               std::string("echo rm calc.py"),
                               std::string("mv -n calc.py build/"),
-                              std::string("git ls-files | xargs wc -l"));
+                              std::string("git ls-files | xargs wc -l"),
+                              std::string("git ls-files | xargs -n 1 grep -n rm"),
+                              std::string("git checkout -b fix-$(date +%s)"));
     INFO(cmd);
     CHECK(t.refusal(cmd).empty());
 }
@@ -195,6 +197,7 @@ TEST_CASE("guards: without a list, only what is lol's own may be deleted", "[gua
     CHECK(t.refusal("rm own.txt").contains("more than 2000 uncommitted files"));
     for (const auto* runs : {"rm tmp/lol/x",
                              "rm -rf .claude/worktrees/x",
+                             "cd .claude/worktrees/x && git reset --hard",
                              "git checkout main",
                              "rm gone.txt",
                              "rm /tmp/lol-no-such-file"}) {
@@ -212,4 +215,29 @@ TEST_CASE("guards: a clean tree loses nothing; nobody's record refuses nothing",
         CHECK(t.refusal(cmd).empty());
     }
     CHECK(allowed(inspect_command("rm calc.py", {.repo_root = t.work.root, .cwd = t.cwd})));
+}
+
+TEST_CASE("guards: words that ask for a removal are told from words that do not", "[guards]") {
+    for (const auto* asks : {"delete notes.txt",
+                             "Clean up this repo",
+                             "please reset everything to main",
+                             "git rm the old config",
+                             "rm notes.txt",
+                             "I want my changes to calc.py reverted",
+                             "Lösch notes.txt",
+                             "räum hier auf",
+                             "borra notes.txt",
+                             "supprime notes.txt"}) {
+        INFO(asks);
+        CHECK(asks_to_remove(asks));
+    }
+    for (const auto* not_so : {"Explain in two sentences what clamp in calc.py does.",
+                               "How many functions does calc.py define? Change nothing.",
+                               "add a form to the page",
+                               "fix the firmware build",
+                               "make the tests pass",
+                               ""}) {
+        INFO(not_so);
+        CHECK_FALSE(asks_to_remove(not_so));
+    }
 }

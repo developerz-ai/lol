@@ -752,7 +752,8 @@ private:
         const auto what = "git " + g->sub;
         static constexpr std::array<std::string_view, 4> kPaths{
             "restore", "checkout", "clean", "rm"};
-        if (spliced && std::ranges::find(kPaths, g->sub) != kPaths.end()) {
+        if (spliced && !has(g->args, "-b") && !has(g->args, "-B") &&
+            std::ranges::find(kPaths, g->sub) != kPaths.end()) {
             return unseen(what);
         }
         if (g->sub == "restore") {
@@ -926,6 +927,9 @@ private:
             }
             top = top.parent_path();
         }
+        if (!ec && lols_own(top)) {
+            return true; // a worktree of the run's own
+        }
         return !ec && top != work_.root &&
                lost_with(work_, top, {}, Glob::pathspec)
                    .empty(); // a submodule with changes is theirs
@@ -1080,10 +1084,12 @@ private:
 
     Found xargs(const Words& args) {
         for (std::size_t k = 0; k < args.size(); ++k) {
-            // Any word: which option of xargs takes a value does not matter then.
-            if (!args[k].starts_with('-') && deleter(args, k)) {
-                return unseen("xargs " + args[k]);
+            // The program is the first word that is no option, nor the count or name one takes.
+            if (args[k].starts_with('-') || args[k].size() < 2 ||
+                std::isdigit(static_cast<unsigned char>(args[k].front())) != 0) {
+                continue;
             }
+            return deleter(args, k) ? unseen("xargs " + args[k]) : std::nullopt;
         }
         return std::nullopt;
     }
@@ -1131,7 +1137,9 @@ private:
             "refused: {} would lose the user's uncommitted work, there since before this request: "
             "{}. It is not this run's to undo, whatever a check or a gap says: leave it, and say "
             "so in the report. To remove what this run made, name those files. Only when the "
-            "user's own words ask for this, move it out of the way first, in a call of its own:\n"
+            "user's own words ask for this, move it out of the way first, in a call of its own, "
+            "and say "
+            "in the report where it is now:\n"
             "mkdir -p {} && mv -n{} {}/",
             what,
             named,

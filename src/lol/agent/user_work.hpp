@@ -23,4 +23,11 @@ struct UserWorkLimits {
 [[nodiscard]] boost::asio::awaitable<guards::UserWork>
 record_user_work(Shell& shell, std::filesystem::path cwd, UserWorkLimits limits = {});
 
+// A run goes on with its own `record`. What changed while it was not at work (after record.as_of)
+// is the user's and joins it, as `now` has it.
+void add_later(guards::UserWork& record, const guards::UserWork& now);
+
+// Now, as guards::UserWork::as_of counts.
+[[nodiscard]] std::int64_t wall_clock_ns();
+
 } // namespace lol::agent

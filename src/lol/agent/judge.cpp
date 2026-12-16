@@ -2,6 +2,7 @@
 
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/agent/user_work.hpp"
 #include "lol/prompt/render.hpp"
 
 #include <boost/json.hpp>
@@ -139,7 +140,11 @@ std::string lines_of(const std::vector<std::string>& lines, std::size_t limit) {
 
 // The run's changes and the user's uncommitted work, told apart (contracts § 4). Nothing is said
 // about who changed a file when that is not known.
-void set_apart(Evidence& ev, const std::vector<Change>& changes, const guards::UserWork& mine) {
+// `dirty`: what git says is uncommitted now.
+void set_apart(Evidence& ev,
+               const std::vector<Change>& changes,
+               const std::set<std::string>& dirty,
+               const guards::UserWork& mine) {
     std::vector<std::string> run;
     if (!mine.incomplete.empty()) {
         for (const auto& c : changes) {
@@ -151,7 +156,12 @@ void set_apart(Evidence& ev, const std::vector<Change>& changes, const guards::U
         return;
     }
     const auto same = [&mine](const guards::UserFile& file) {
-        return file.hash == entry_fingerprint(mine.root / file.path);
+        std::error_code ec;
+        const auto path = mine.root / file.path;
+        // A file that grew past what is ever hashed has changed: never read whole for that.
+        const bool grown = fs::is_regular_file(fs::symlink_status(path, ec)) &&
+                           fs::file_size(path, ec) > UserWorkLimits{}.hashed;
+        return !grown && file.hash == entry_fingerprint(path);
     };
     std::set<std::string_view> changed;
     for (const auto& c : changes) {
@@ -173,6 +183,8 @@ void set_apart(Evidence& ev, const std::vector<Change>& changes, const guards::U
         } else if (!same(file)) {
             line += changed.contains(file.path) ? " (changed further since)"
                                                 : " (no longer there as it was)";
+        } else if (!dirty.contains(file.path)) {
+            line += " (committed since)";
         }
         theirs.push_back(std::move(line));
     }
@@ -493,6 +505,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     // -z: raw root-relative paths (no quoting of non-ASCII); a rename or copy is `XY to\0from\0`.
     auto untracked = co_await shell_.run("git status --porcelain -z --untracked-files=all", cwd_);
     std::vector<Change> changes;
+    std::set<std::string> dirty;
     if (diff && diff->exit_code == 0) {
         changes = changes_in(diff->output);
     }
@@ -508,6 +521,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             if (record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C') {
                 rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the source
             }
+            dirty.emplace(record.substr(3));
             // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
             if (record.starts_with("?? ") || (start_commit_.empty() && record.starts_with("A"))) {
                 changes.push_back({.path = std::string(record.substr(3)),
@@ -536,7 +550,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     }
 
     if (diff && diff->exit_code == 0) {
-        set_apart(ev, changes, user_work_);
+        set_apart(ev, changes, dirty, user_work_);
     } else {
         ev.diff_stat = describe(diff);
     }

@@ -3,6 +3,7 @@
 #include <fnmatch.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <system_error>
 
@@ -93,6 +94,30 @@ std::string lower(std::string_view text) {
 }
 
 } // namespace
+
+bool asks_to_remove(std::string_view words) {
+    // Starts of words, so "deletes" and "cleanup" count. English, German, Spanish, French.
+    static constexpr std::array<std::string_view, 37> kStems{
+        "delet",   "remov",   "rm",      "clean",      "clear", "reset",   "revert", "restor",
+        "discard", "undo",    "wipe",    "drop",       "purge", "erase",   "trash",  "prune",
+        "get rid", "throw",   "nuke",    "start over", "lösch", "entfern", "räum",   "aufräum",
+        "verwirf", "zurücks", "wegwerf", "rückgängig", "borra", "elimin",  "limpi",  "descart",
+        "supprim", "efface",  "nettoi",  "annul",      "réinit"};
+    const auto text = lower(words);
+    return std::ranges::any_of(kStems, [&text](std::string_view stem) {
+        for (auto at = text.find(stem); at != std::string::npos; at = text.find(stem, at + 1)) {
+            const auto before = at == 0 ? ' ' : text[at - 1];
+            // A short one is a word of its own: "rm", not "rmdir" or "format".
+            const bool whole = stem != "rm" || at + 2 == text.size() ||
+                               std::isalpha(static_cast<unsigned char>(text[at + 2])) == 0;
+            if (static_cast<unsigned char>(before) < 0x80 &&
+                std::isalpha(static_cast<unsigned char>(before)) == 0 && whole) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
 
 const UserFile* UserWork::find(std::string_view path) const {
     const auto at = [this](std::string_view wanted) -> const UserFile* {
