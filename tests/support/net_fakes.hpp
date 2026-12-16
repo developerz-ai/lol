@@ -226,7 +226,11 @@ struct Close {}; // close the connection now
 
 struct AwaitClose {}; // read until the client closes; records when (FakeServer::peer_closes)
 
-using Action = std::variant<Send, Pause, Close, AwaitClose>;
+struct Call { // run on the server's thread, after what came before it was written
+    std::function<void()> call;
+};
+
+using Action = std::variant<Send, Pause, Close, AwaitClose, Call>;
 using Script = std::vector<Action>;
 
 struct Received {
@@ -384,6 +388,8 @@ private:
                 } else if (auto* pause = std::get_if<Pause>(&action)) {
                     asio::steady_timer timer(ioc_, pause->duration);
                     (void)co_await timer.async_wait(kTuple);
+                } else if (auto* step = std::get_if<Call>(&action)) {
+                    step->call();
                 } else if (std::holds_alternative<Close>(action)) {
                     co_return;
                 } else {
