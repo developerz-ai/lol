@@ -21,6 +21,8 @@ key = "…"
 ```
 That is the whole format: `url` + `key` per provider. Optional profile = the part before the dot. Written 0600; keys scrubbed from every log, `lol.db`, display and `--json`.
 
+What that covers: a configured key in what models, tools and messages produce. A key the user put in a directory name, or typed as a model ref, is not treated as a secret on this machine: it is already in plain form on their disk or in their shell history, and lol needs the real path and the real ref to resume a session, so `lol.db`, the terminal title and the status line may show it. The system prompt names the directory, its files and the branch and goes to every provider in use, so it is scrubbed. Tool output goes to the model as it is: a command that prints a key, or a path that holds one, shows it to the model's provider.
+
 Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave = "$BRAVE_KEY"` ([15 § 3a](15-contracts.md)). Nothing else is configurable: no aliases, teams, model tables, guards, queue sizes or UI options.
 
 ## Everything else, automatic
@@ -31,7 +33,7 @@ Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave 
 | **Models** | `GET /v1/models` per provider, cached 24 h. **Names are never hard-coded**: whatever a provider lists today is usable the day it ships |
 | Context size, max output, pricing, tool support, reasoning | 1) the provider's own model list (`context_length`, `max_completion_tokens`, OpenRouter `pricing`, `supported_parameters`); 2) else the public [models.dev](https://models.dev) catalog, matched by model id, fetched and cached 24 h; 3) else learned: a context-overflow error records the real limit for that model. Unknown cost → blank, never `$0` |
 | Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency, informed by models.dev metadata) |
-| Subagent models | auto staff from the same profile ([04](04-commands.md) § `/model`) |
+| Subagent models | the main model, for every role; auto staff from the same profile is planned ([04](04-commands.md) § `/model`) |
 
 ## Naming a model: fuzzy and dynamic
 Anywhere a model is named (`/model …`, `lol -m …`, plain words) lol matches against the live catalogs:
@@ -42,7 +44,7 @@ Anywhere a model is named (`/model …`, `lol -m …`, plain words) lol matches 
 Ties → the default profile, then the newest version. The resolution is shown in one line (`opus → mar/claude-opus-5-5`).
 
 ## Mixing providers in one run
-Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" sets the workers; the orchestrator stays your `/model`. A 429/402/5xx before any output → retry, then the same model on another provider that serves it, then the role's auto pick. Never across profiles: a work key never spends a personal account.
+Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" sets the workers; the orchestrator stays your `/model`. A 429/402/5xx before any output → retry, then the same model on another provider that serves it, then (planned) the role's auto pick. Never across profiles: a work key never spends a personal account.
 
 ## Fuel: how much is left
 lol reads what each source exposes, no config:

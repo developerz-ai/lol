@@ -1,0 +1,268 @@
+#include "lol/app/init.hpp"
+
+#include "support/app_fakes.hpp"
+#include <sys/stat.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <deque>
+
+using namespace lol::app;
+using lol::app::test::TempDir;
+
+namespace {
+
+// A scripted user: answers in order; running out of answers is Ctrl-D.
+struct User {
+    std::deque<std::string> answers;
+    std::vector<std::string> prompts;
+    std::vector<std::string> said;
+    int secrets = 0;
+
+    InitIo io() {
+        auto next = [this](std::string_view prompt) -> std::optional<std::string> {
+            prompts.emplace_back(prompt);
+            if (answers.empty()) {
+                return std::nullopt;
+            }
+            auto a = answers.front();
+            answers.pop_front();
+            return a;
+        };
+        return InitIo{.ask = next,
+                      .ask_secret =
+                          [this, next](std::string_view p) {
+                              ++secrets;
+                              return next(p);
+                          },
+                      .say = [this](std::string_view s) { said.emplace_back(s); }};
+    }
+
+    [[nodiscard]] bool heard(std::string_view needle) const {
+        return std::ranges::any_of(
+            said, [&](const auto& s) { return s.find(needle) != std::string::npos; });
+    }
+};
+
+// The live check: "good-key" works, anything else is a 401.
+ListModels fake_catalog() {
+    return
+        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
+            if (p.key != "good-key" && !p.key.starts_with('$') && p.key != "ollama") {
+                return std::unexpected(std::string{"401 unauthorized: invalid key"});
+            }
+            return std::vector<std::string>{"glm-5.4", "claude-opus-5-5", "claude-sonnet-5"};
+        };
+}
+
+} // namespace
+
+TEST_CASE("app: init cancelled by Ctrl-D saves nothing", "[app]") {
+    TempDir dir;
+    User user{.answers = {"1"}, .prompts = {}, .said = {}, .secrets = 0};
+    std::string saved_default;
+    const auto r = run_init(dir.path() / "config.toml",
+                            user.io(),
+                            fake_catalog(),
+                            [&](std::string_view ref) -> std::expected<void, std::string> {
+                                saved_default = ref;
+                                return {};
+                            });
+    REQUIRE_FALSE(r.has_value());
+    CHECK_FALSE(std::filesystem::exists(dir.path() / "config.toml"));
+    CHECK(saved_default.empty());
+}
+
+TEST_CASE("app: init retries a bad key, then saves 0600 with the default model", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / ".lol" / "config.toml";
+    User user{.answers = {"7", "mar", "https://router.example.com", "bad-key", "good-key", "n", ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    std::string saved_default;
+    const auto r = run_init(file,
+                            user.io(),
+                            fake_catalog(),
+                            [&](std::string_view ref) -> std::expected<void, std::string> {
+                                saved_default = ref;
+                                return {};
+                            });
+    INFO((r ? std::string{} : r.error().message));
+    REQUIRE(r.has_value());
+    CHECK(user.secrets == 2); // the key is read hidden, and asked again after the 401
+    CHECK(user.heard("✗ mar: 401 unauthorized"));
+    CHECK(user.heard("✓ mar: 3 models"));
+    CHECK(saved_default == "mar/claude-opus-5-5");
+
+    const auto cfg = lol::config::load(file);
+    REQUIRE(cfg.has_value());
+    REQUIRE(cfg->providers.size() == 1);
+    CHECK(cfg->providers[0].name == "mar");
+    CHECK(cfg->providers[0].url == "https://router.example.com");
+    struct stat st{};
+    REQUIRE(::stat(file.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+}
+
+TEST_CASE("app: init presets fill the url and an empty key means the usual env var", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    User user{.answers = {"1", "", "", "", "glm-5.4"}, .prompts = {}, .said = {}, .secrets = 0};
+    std::string saved_default;
+    REQUIRE(run_init(file,
+                     user.io(),
+                     fake_catalog(),
+                     [&](std::string_view ref) -> std::expected<void, std::string> {
+                         saved_default = ref;
+                         return {};
+                     })
+                .has_value());
+    const auto cfg = lol::config::load(file);
+    REQUIRE(cfg.has_value());
+    REQUIRE(cfg->providers.size() == 1);
+    CHECK(cfg->providers[0].name == "openrouter");
+    CHECK(cfg->providers[0].url == "https://openrouter.ai/api/v1");
+    CHECK(cfg->providers[0].key == "$OPENROUTER_API_KEY");
+    CHECK(saved_default == "openrouter/glm-5.4");
+}
+
+TEST_CASE("app: re-running init shows providers and can delete one", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    REQUIRE(lol::config::save(
+                file,
+                lol::config::Config{
+                    .providers =
+                        {{.name = "a", .profile = {}, .url = "https://a.example", .key = "k1"},
+                         {.name = "b", .profile = {}, .url = "https://b.example", .key = "k2"}},
+                    .search = std::nullopt})
+                .has_value());
+    User user{.answers = {"d a", ""}, .prompts = {}, .said = {}, .secrets = 0};
+    REQUIRE(run_init(file,
+                     user.io(),
+                     fake_catalog(),
+                     [](std::string_view) -> std::expected<void, std::string> { return {}; })
+                .has_value());
+    CHECK(user.heard("https://a.example"));
+    const auto cfg = lol::config::load(file);
+    REQUIRE(cfg.has_value());
+    REQUIRE(cfg->providers.size() == 1);
+    CHECK(cfg->providers[0].name == "b");
+}
+
+TEST_CASE("app: a provider added or replaced, then deleted, is never saved as the default",
+          "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    REQUIRE(
+        lol::config::save(
+            file,
+            lol::config::Config{
+                .providers = {{.name = "b", .profile = {}, .url = "https://b.example", .key = "k"}},
+                .search = std::nullopt})
+            .has_value());
+    // Add `mar` (checked), replace `b` (checked), then delete both: nothing checked is left, so
+    // no default is asked for or saved.
+    User user{.answers = {"a",
+                          "7",
+                          "mar",
+                          "https://m.example",
+                          "good-key",
+                          "r b",
+                          "",
+                          "good-key",
+                          "d mar",
+                          "d b",
+                          ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    std::string saved_default;
+    const auto r = run_init(file,
+                            user.io(),
+                            fake_catalog(),
+                            [&](std::string_view ref) -> std::expected<void, std::string> {
+                                saved_default = ref;
+                                return {};
+                            });
+    INFO((r ? std::string{} : r.error().message));
+    REQUIRE(r.has_value());
+    CHECK(saved_default.empty());
+    CHECK_FALSE(std::ranges::any_of(user.prompts,
+                                    [](const auto& p) { return p.contains("default model"); }));
+}
+
+TEST_CASE("app: suggest_default prefers the strongest coding family, newest first", "[app]") {
+    CHECK(suggest_default(std::vector<std::string>{}).empty());
+    CHECK(suggest_default(std::vector<std::string>{
+              "llama-3", "glm-5.4", "claude-opus-5-1", "claude-opus-5-5"}) == "claude-opus-5-5");
+    CHECK(suggest_default(std::vector<std::string>{"llama-3", "mistral"}) == "llama-3");
+}
+
+TEST_CASE("app: an exact provider/model default wins over a router listing that id", "[app]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    // `router` is checked first and lists "acme/model"; provider `acme` lists "model".
+    User user{.answers = {"7",
+                          "router",
+                          "https://r.example",
+                          "good-key",
+                          "y",
+                          "7",
+                          "acme",
+                          "https://a.example",
+                          "good-key",
+                          "n",
+                          "acme/model"},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    std::string saved_default;
+    const auto r = run_init(
+        file,
+        user.io(),
+        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
+            return std::vector<std::string>{p.name == "router" ? "acme/model" : "model"};
+        },
+        [&](std::string_view ref) -> std::expected<void, std::string> {
+            saved_default = ref;
+            return {};
+        });
+    INFO((r ? std::string{} : r.error().message));
+    REQUIRE(r.has_value());
+    CHECK(saved_default == "acme/model");
+}
+
+TEST_CASE("app: deleting the default's provider forgets the default, another one does not",
+          "[app]") {
+    const auto delete_a = [](std::string_view current) {
+        const TempDir dir;
+        const auto file = dir.path() / "config.toml";
+        REQUIRE(lol::config::save(
+                    file,
+                    lol::config::Config{
+                        .providers =
+                            {{.name = "a", .profile = {}, .url = "https://a.example", .key = "k1"},
+                             {.name = "b", .profile = {}, .url = "https://b.example", .key = "k2"}},
+                        .search = std::nullopt})
+                    .has_value());
+        User user{.answers = {"d a", ""}, .prompts = {}, .said = {}, .secrets = 0};
+        std::vector<std::string> stored;
+        REQUIRE(run_init(
+                    file,
+                    user.io(),
+                    fake_catalog(),
+                    [&](std::string_view ref) -> std::expected<void, std::string> {
+                        stored.emplace_back(ref);
+                        return {};
+                    },
+                    current)
+                    .has_value());
+        return stored;
+    };
+    CHECK(delete_a("a/glm-5.4") == std::vector<std::string>{""});
+    CHECK(delete_a("b/glm-5.4").empty());
+    CHECK(delete_a("env.anthropic/claude-x").empty()); // never in this file
+}

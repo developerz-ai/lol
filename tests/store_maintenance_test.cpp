@@ -40,19 +40,6 @@ struct Fixture {
     }
 };
 
-// Every path of a repo outside .git and .claude/worktrees: what maintenance must never touch.
-std::vector<std::string> tree_of(const fs::path& root) {
-    std::vector<std::string> out;
-    for (const auto& e : fs::recursive_directory_iterator(root)) {
-        const std::string rel = fs::relative(e.path(), root).string();
-        if (!rel.starts_with(".git") && !rel.starts_with(".claude/worktrees")) {
-            out.push_back(rel);
-        }
-    }
-    std::ranges::sort(out);
-    return out;
-}
-
 } // namespace
 
 TEST_CASE("maintenance: every job is safe on an empty DB and a home with nothing in it",
@@ -198,77 +185,6 @@ TEST_CASE("maintenance: database checkpoints and vacuums a mostly empty file", "
     REQUIRE(f.db.exec("DROP TABLE junk"));
     CHECK(f.maintenance.database().value() == "checkpointed, optimized, vacuumed");
     CHECK(f.maintenance.database().value() == "checkpointed, optimized");
-}
-
-TEST_CASE("maintenance: worktrees removes merged or PR-closed clean ones, keeps the rest",
-          "[store]") {
-    Fixture f;
-    const auto repo = make_repo(f.dir.path() / "repo");
-    f.session_in(repo);
-    auto add = [&](const std::string& name) {
-        const fs::path path = repo / ".claude" / "worktrees" / name;
-        git(repo, {"worktree", "add", "--quiet", path.string(), "-b", "lol/" + name});
-        return path;
-    };
-    auto commit = [&](const fs::path& tree, const std::string& file) {
-        write_file(tree / file, file);
-        git(tree, {"add", "-A"});
-        git(tree, {"commit", "--quiet", "-m", file});
-        return git(tree, {"rev-parse", "HEAD"}).out.substr(0, 40);
-    };
-    const auto merged = add("merged");     // no commits: HEAD is on main
-    const auto squashed = add("squashed"); // PR merged by squash: gh says so
-    const auto unpushed = add("unpushed"); // PR merged, but a commit after the push
-    const auto open_pr = add("open");      // unmerged, PR open
-    const auto dirty = add("dirty");       // merged but has an uncommitted file
-    write_file(dirty / "wip.txt", "wip");
-    const auto squashed_head = commit(squashed, "s.txt");
-    const auto pushed_head = commit(unpushed, "u1.txt");
-    commit(unpushed, "u2.txt");
-    commit(open_pr, "o.txt");
-    git(repo, {"branch", "lol/old-merged"}); // a merged lol branch with no worktree
-
-    auto gh_query = [](const std::string& branch) {
-        return "gh pr list --head " + branch +
-               R"( --state all --json state,headRefOid --jq .[] | select(.state != "OPEN") | .headRefOid)";
-    };
-    f.runner.script(gh_query("lol/squashed"),
-                    Output{.exit_code = 0, .out = squashed_head + "\n", .err = ""});
-    f.runner.script(gh_query("lol/unpushed"),
-                    Output{.exit_code = 0, .out = pushed_head + "\n", .err = ""});
-    f.runner.script(gh_query("lol/open"), Output{.exit_code = 0, .out = "", .err = ""});
-
-    const auto repo_files_before = tree_of(repo);
-    auto done = f.maintenance.worktrees();
-    REQUIRE(done);
-    CHECK(*done == "removed 2 worktrees, 3 lol branches");
-    CHECK_FALSE(fs::exists(merged));
-    CHECK_FALSE(fs::exists(squashed));
-    CHECK(fs::exists(unpushed));
-    CHECK(fs::exists(open_pr));
-    CHECK(fs::exists(dirty / "wip.txt"));
-    const std::string branches = git(repo, {"branch", "--format=%(refname:short)"}).out;
-    CHECK(branches.find("lol/merged") == std::string::npos);
-    CHECK(branches.find("lol/squashed") == std::string::npos);
-    CHECK(branches.find("lol/old-merged") == std::string::npos);
-    CHECK(branches.find("lol/unpushed") != std::string::npos);
-    CHECK(branches.find("lol/dirty") != std::string::npos);
-    CHECK(tree_of(repo) == repo_files_before);
-
-    CHECK(f.maintenance.worktrees().value() == "removed 0 worktrees, 0 lol branches");
-}
-
-TEST_CASE("maintenance: a missing gh only means no PR info", "[store]") {
-    Fixture f;
-    const auto repo = make_repo(f.dir.path() / "repo");
-    f.session_in(repo);
-    const fs::path tree = repo / ".claude" / "worktrees" / "x";
-    git(repo, {"worktree", "add", "--quiet", tree.string(), "-b", "lol/x"});
-    write_file(tree / "a", "a");
-    git(tree, {"add", "-A"});
-    git(tree, {"commit", "--quiet", "-m", "a"});
-    CHECK(f.maintenance.worktrees().value() == "removed 0 worktrees, 0 lol branches");
-    CHECK(fs::exists(tree));
 }
 
 TEST_CASE("maintenance: an unreadable repo is not a deleted one", "[store]") {

@@ -1,0 +1,125 @@
+#include "lol/agent/judge.hpp"
+#include "lol/app/observers.hpp"
+#include "lol/app/redact.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <boost/json/serialize.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <string>
+
+using namespace lol;
+using namespace lol::app;
+
+namespace {
+
+constexpr std::string_view kKey = "plain-looking-configured-key";
+
+config::Scrubber scrubber() {
+    const std::array<std::string, 1> keys{std::string{kKey}};
+    return config::Scrubber{keys};
+}
+
+struct Seen final : agent::Observer {
+    std::string text;
+    std::string rest;
+
+    void on_text(std::string_view /*agent*/, std::string_view delta) override { text += delta; }
+
+    void on_tool(std::string_view /*agent*/, const provider::ToolCall& call) override {
+        rest += boost::json::serialize(call.args) + call.raw_args;
+    }
+
+    void on_tool_result(std::string_view /*agent*/, const provider::ToolResult& result) override {
+        rest += result.content;
+    }
+
+    void on_mail(std::string_view /*from*/, std::string_view /*to*/, std::string_view t) override {
+        rest += t;
+    }
+};
+
+} // namespace
+
+TEST_CASE("app: a stored message holds no configured key and still parses", "[app]") {
+    const auto secrets = scrubber();
+    const std::string key{kKey};
+    provider::Message m;
+    m.role = provider::Role::assistant;
+    m.parts.emplace_back(provider::Thinking{.text = "use " + key, .signature = "sig"});
+    m.parts.emplace_back(provider::Thinking{.text = "plan", .signature = "kept"});
+    m.parts.emplace_back(provider::Text{"the key is " + key});
+    m.parts.emplace_back(provider::ToolCall{.id = "t1",
+                                            .name = "bash",
+                                            .args = {{"command", "curl -H " + key}, {key, 1}},
+                                            .raw_args = "{" + key});
+    m.parts.emplace_back(provider::ToolResult{.call_id = "t1", .content = "env: " + key});
+
+    const auto stored = boost::json::serialize(provider::to_json(scrub_message(m, secrets)));
+    CHECK_FALSE(stored.contains(key));
+    const auto back = provider::parse_message(stored);
+    REQUIRE(back.has_value());
+    REQUIRE(back->parts.size() == 4); // the thinking that held the key is gone, the other stays
+    CHECK(std::get<provider::Thinking>(back->parts[0]).signature == "kept");
+    CHECK(std::get<provider::ToolCall>(back->parts[2]).id == "t1");
+    CHECK(std::get<provider::ToolResult>(back->parts[3]).content == "env: «redacted»");
+}
+
+TEST_CASE("app: no observer sees a key, not even one split across text deltas", "[app]") {
+    const auto secrets = scrubber();
+    const std::string key{kKey};
+    Seen seen;
+    Fanout fanout;
+    fanout.scrub_with(secrets);
+    fanout.add(seen);
+    for (const char c : "say " + key + " twice") {
+        fanout.on_text("main", std::string(1, c));
+    }
+    fanout.on_text("main", " " + key.substr(0, 10));
+    fanout.on_text("worker", "other "); // another agent's stream does not join main's
+    fanout.on_text("main", key.substr(10) + " end");
+    fanout.on_tool("main",
+                   provider::ToolCall{.id = "t", .name = "bash", .args = {{"command", key}}});
+    fanout.on_tool_result("main", provider::ToolResult{.call_id = "t", .content = key});
+    fanout.on_mail("a", "b", key);
+    fanout.finish_text("main");
+    fanout.finish_text("worker");
+    CHECK_FALSE(seen.text.contains(key.substr(0, 10)));
+    CHECK(seen.text.contains("say «redacted» twice «redacted» end"));
+    CHECK(seen.text.contains("other "));
+    CHECK_FALSE(seen.rest.contains(key));
+}
+
+TEST_CASE("app: a key in a tool call id goes, and the result still names its call", "[app]") {
+    const auto secrets = scrubber();
+    const std::string id = "call-" + std::string{kKey};
+    provider::Message asked;
+    asked.role = provider::Role::assistant;
+    asked.parts.emplace_back(provider::ToolCall{.id = id, .name = "bash"});
+    asked.parts.emplace_back(provider::ToolCall{.id = "toolu_1", .name = "bash"});
+    provider::Message answered;
+    answered.role = provider::Role::tool;
+    answered.parts.emplace_back(provider::ToolResult{.call_id = id, .content = "ok"});
+
+    const auto call = std::get<provider::ToolCall>(scrub_message(asked, secrets).parts[0]).id;
+    CHECK_FALSE(call.contains(kKey));
+    CHECK(std::get<provider::ToolResult>(scrub_message(answered, secrets).parts[0]).call_id ==
+          call);
+    CHECK(std::get<provider::ToolCall>(scrub_message(asked, secrets).parts[1]).id == "toolu_1");
+}
+
+TEST_CASE("app: a judge verdict does not let a worker's split key through", "[app]") {
+    const auto secrets = scrubber();
+    const std::string key{kKey};
+    Seen seen;
+    Fanout fanout;
+    fanout.scrub_with(secrets);
+    fanout.add(seen);
+    fanout.on_text("worker", "w " + key.substr(0, 12));
+    fanout.on_judge(agent::Verdict{});
+    fanout.on_text("worker", key.substr(12) + " done");
+    fanout.on_agent("worker", "worker", agent::AgentPhase::done, "m", {});
+    CHECK(seen.text == "w «redacted» done");
+}

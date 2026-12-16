@@ -1,0 +1,46 @@
+#pragma once
+
+#include <sys/types.h>
+
+#include <chrono>
+#include <expected>
+#include <mutex>
+#include <string>
+
+namespace lol::app {
+
+// The kill -9 half of "zero leftovers" (16 § FS and process essentials): a tiny child process
+// that holds the read end of a pipe from lol. lol tells it every process group it starts
+// (`watch`) and every group that is gone (`unwatch`). When the pipe closes — lol exited, or was
+// killed with SIGKILL — the guard sends SIGTERM to each group still listed, SIGKILL after
+// `grace`, and exits. PDEATHSIG only reaches direct children; a group reaches what bash put in
+// the background too. Destroying the guard closes the pipe and reaps it.
+class ProcessGuard {
+public:
+    [[nodiscard]] static std::expected<ProcessGuard, std::string>
+    start(std::chrono::milliseconds grace = std::chrono::seconds{1});
+
+    ProcessGuard(ProcessGuard&& other) noexcept;
+    ProcessGuard& operator=(ProcessGuard&&) = delete;
+    ProcessGuard(const ProcessGuard&) = delete;
+    ProcessGuard& operator=(const ProcessGuard&) = delete;
+    ~ProcessGuard();
+
+    // Thread-safe. An error means the guard is gone; the group is still recorded in lol.db for
+    // the next start to reap.
+    [[nodiscard]] std::expected<void, std::string> watch(pid_t pgid);
+    [[nodiscard]] std::expected<void, std::string> unwatch(pid_t pgid);
+
+    [[nodiscard]] pid_t pid() const { return pid_; }
+
+private:
+    ProcessGuard(pid_t pid, int fd) : pid_(pid), fd_(fd) {}
+
+    [[nodiscard]] std::expected<void, std::string> send(char op, pid_t pgid);
+
+    pid_t pid_;
+    int fd_;
+    std::mutex mutex_;
+};
+
+} // namespace lol::app

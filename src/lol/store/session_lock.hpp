@@ -18,6 +18,10 @@ public:
     [[nodiscard]] static Result<SessionLock> acquire(const std::filesystem::path& locks_dir,
                                                      std::int64_t session_id);
 
+    // Whether another SessionLock holds the session right now (a non-blocking flock probe that
+    // takes nothing). Retention asks it so a window idle in a long tool call keeps its session.
+    [[nodiscard]] static bool held(const std::filesystem::path& locks_dir, std::int64_t session_id);
+
     SessionLock(SessionLock&& other) noexcept;
     SessionLock& operator=(SessionLock&&) = delete;
     SessionLock(const SessionLock&) = delete;

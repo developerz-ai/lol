@@ -27,7 +27,7 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/feature <goal>` | build to done, loops until the judge confirms ([04](04-commands.md)) |
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
 | `/resume [1-4]` | back into one of the latest 4 sessions here; an unfinished `/feature` continues its loop ([04](04-commands.md)) |
-| `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default; subagent models follow automatically ([04](04-commands.md)) |
+| `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default; every role follows it ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
 Housekeeping, not features: `/exit`, `/clear`, `/compact` (now), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/undo`, `/status` (progress pulse now), `/mcp` (list servers + state; add one with `/mcp add [--global] <name> <command…|url>` → `.mcp.json` or `~/.lol/mcp.json`, live, no restart). Tab completes all of them.

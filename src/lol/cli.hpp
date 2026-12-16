@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -12,7 +14,9 @@ struct Help {};
 
 struct Version {};
 
-struct Update {};
+struct Update {
+    bool pre = false; // --pre: consider pre-releases
+};
 
 struct Init {};
 
@@ -26,6 +30,10 @@ struct Run {
     std::string model;  // -m: alias | profile/provider/model; empty = the persistent default
     std::string resume; // -c: "last"; -r: "pick", or "1".."4" for the Nth latest session here
     std::string worktree;
+    // Caps for scripts that want them; off unless passed (docs/idea/03-agent-loop.md).
+    std::optional<double> max_cost_usd;
+    std::optional<std::int64_t> max_turns;
+    std::optional<std::int64_t> width; // concurrent subagents; unset = the default 6
     bool headless = false;
     bool json = false;
 };

@@ -49,6 +49,13 @@ TEST_CASE("cli: subcommands and info flags", "[cli]") {
     CHECK(std::holds_alternative<Help>(*parse(Args{"-h"})));
     CHECK(std::holds_alternative<Init>(*parse(Args{"init"})));
     CHECK(std::holds_alternative<Update>(*parse(Args{"update"})));
+    CHECK_FALSE(std::get<Update>(*parse(Args{"update"})).pre);
+    CHECK_FALSE(parse(Args{"update", "--nope"}).has_value());
+    CHECK_FALSE(parse(Args{"update", "--pre", "x"}).has_value());
+    const auto pre = parse(Args{"update", "--pre"});
+    REQUIRE(pre.has_value());
+    REQUIRE(std::holds_alternative<Update>(*pre));
+    CHECK(std::get<Update>(*pre).pre);
 
     const auto models = parse(Args{"models", "work"});
     REQUIRE(models.has_value());
@@ -73,4 +80,52 @@ TEST_CASE("cli: resume flags", "[cli]") {
     const auto resumed = run_of({"-r", "add", "tests"});
     CHECK(resumed.resume == "pick");
     CHECK(resumed.prompt == "add tests");
+}
+
+TEST_CASE("cli: caps are off unless passed, and must be positive numbers", "[cli]") {
+    using lol::cli::parse;
+    const auto plain = run_of({"-p", "go"});
+    CHECK_FALSE(plain.max_cost_usd.has_value());
+    CHECK_FALSE(plain.max_turns.has_value());
+    CHECK_FALSE(plain.width.has_value());
+
+    for (const auto* bad : {"0", "-1", "abc", "2x", "", "nan", "inf"}) {
+        INFO(bad);
+        CHECK_FALSE(parse(Args{"--max-cost", bad}).has_value());
+    }
+    CHECK_FALSE(parse(Args{"--max-turns", "1.5"}).has_value());
+    // Above INT_MAX would narrow to 0, the same as no cap: refused at parse time.
+    CHECK_FALSE(parse(Args{"--max-turns", "4294967296"}).has_value());
+    CHECK_FALSE(parse(Args{"--width", "2147483648"}).has_value());
+    CHECK(run_of({"-p", "--max-turns", "2147483647", "go"}).max_turns == 2147483647);
+    CHECK_FALSE(parse(Args{"--width", "0"}).has_value());
+    CHECK_FALSE(parse(Args{"--width"}).has_value());
+
+    const auto capped =
+        run_of({"-p", "--max-cost", "2.5", "--max-turns", "40", "--width", "3", "go"});
+    CHECK(capped.max_cost_usd == 2.5);
+    CHECK(capped.max_turns == 40);
+    CHECK(capped.width == 3);
+    CHECK(capped.prompt == "go");
+}
+
+TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
+    const auto help = lol::cli::help_text();
+    for (const auto* flag : {"-p",
+                             "-c",
+                             "-r",
+                             "-m",
+                             "-w",
+                             "--json",
+                             "--max-cost",
+                             "--max-turns",
+                             "--width",
+                             "init",
+                             "models",
+                             "update",
+                             "--pre",
+                             "-v"}) {
+        INFO(flag);
+        CHECK(help.find(flag) != std::string_view::npos);
+    }
 }

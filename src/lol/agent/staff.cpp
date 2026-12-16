@@ -40,6 +40,32 @@ std::string short_name(std::string_view id) {
     return std::string(slash == std::string_view::npos ? id : id.substr(slash + 1));
 }
 
+// What the answer must not claim: a running command keeps its main agent, its judge and its
+// compactor, and only the main model is saved. Empty when the change is all in force.
+std::string not_yet(const Staff& asked, const Staff& running, std::string_view scope) {
+    std::string kept;
+    const auto keep = [&kept](std::string_view role, const std::string& to, const std::string& on) {
+        if (to != on) {
+            kept += std::format("{}{} stays on {}", kept.empty() ? "" : ", ", role, on);
+        }
+    };
+    keep("the main agent", asked.main, running.main);
+    keep("this command's judge", asked.judge, running.judge);
+    keep("the compactor", asked.compact, running.compact);
+    std::string out;
+    if (!kept.empty()) {
+        out = ". NOT switched while this command runs: " + kept;
+        out += scope == "command"
+                   ? ". Tell the user; to move them: /model <ref> (every role, saved as the "
+                     "default), or scope session, which applies from the user's next message"
+                   : ". Tell the user: the change applies from their next message";
+    }
+    if (scope == "persist") {
+        out += ". Saved for later sessions: the main model only; they start with every role on it";
+    }
+    return out;
+}
+
 } // namespace
 
 std::string Staff::line() const {
@@ -85,12 +111,22 @@ Staff auto_staff(const CatalogModel& main, std::span<const CatalogModel> catalog
 }
 
 StaffBoard::StaffBoard(Staff base, const ModelResolver& resolver, Persist persist)
-    : resolver_(resolver), persist_(std::move(persist)), base_(std::move(base)) {
+    : resolver_(resolver), persist_(std::move(persist)), base_(std::move(base)), running_(base_) {
 }
 
 Staff StaffBoard::current() const {
     std::scoped_lock lock(mu_);
     return command_.value_or(base_);
+}
+
+Staff StaffBoard::base() const {
+    std::scoped_lock lock(mu_);
+    return base_;
+}
+
+void StaffBoard::begin_command(Staff running) {
+    std::scoped_lock lock(mu_);
+    running_ = std::move(running);
 }
 
 std::vector<std::string> StaffBoard::models_for(std::string_view role) {
@@ -149,9 +185,11 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     // A command-scoped change edits what is in force now; a session or persisted one edits the
     // base, so a temporary command override never leaks into it (or into the saved config).
     Staff staff;
+    Staff running;
     {
         std::scoped_lock lock(mu_);
         staff = scope == "command" && command_ ? *command_ : base_;
+        running = running_;
     }
     if (const auto* only = args.if_contains("only"); only != nullptr && !only->is_null()) {
         auto id = resolve(*only);
@@ -197,6 +235,11 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
             }
         }
     }
+    const auto later = not_yet(staff, running, scope);
+    if (scope == "command") {
+        staff.main = running.main; // what runs, not what was asked for
+        staff.compact = running.compact;
+    }
     if (scope == "persist") {
         if (auto saved = persist_(staff); !saved) {
             return std::unexpected("could not persist the staff: " + saved.error());
@@ -219,7 +262,7 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     for (const auto& w : staff.worker) {
         workers += workers.empty() ? w : ", " + w;
     }
-    return std::format("staff ({}): main {}, worker {}, explore {}, judge {}, compact {}{}{}",
+    return std::format("staff ({}): main {}, worker {}, explore {}, judge {}, compact {}{}{}{}",
                        scope,
                        staff.main,
                        workers,
@@ -227,7 +270,8 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
                        staff.judge,
                        staff.compact,
                        resolved.empty() ? "" : ". Resolved: ",
-                       resolved);
+                       resolved,
+                       later);
 }
 
 LocalTool StaffBoard::tool() {
@@ -235,9 +279,12 @@ LocalTool StaffBoard::tool() {
     t.def.name = "set_models";
     t.def.description =
         "Change which model does which role, from the user's words. \"using/with X\" sets "
-        "worker only; \"just/only X\" sets only; \"X orchestrates\"/\"main X\" sets main. Scope "
-        "command (default) ends with this command; session until exit; persist only when the "
-        "user says \"from now on\" or \"always\".";
+        "worker only; \"just/only X\" sets only; \"X orchestrates\"/\"main X\" sets main with "
+        "scope "
+        "session. Scope command (default) ends with this command; session until exit; persist "
+        "only when the user says \"from now on\" or \"always\". Subagents change at once; the "
+        "main agent, the judge and the compactor from the user's next message: the answer says "
+        "what did not change, pass that on.";
     t.def.schema = set_models_schema();
     t.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         auto r = apply(call.args);

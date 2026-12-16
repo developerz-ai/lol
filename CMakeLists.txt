@@ -224,6 +224,9 @@ if(LOL_BUILD_TESTS)
   set_tests_properties(version_flag PROPERTIES PASS_REGULAR_EXPRESSION "^lol ${LOL_VERSION_STRING}")
   add_test(NAME unknown_flag_fails COMMAND lol --nope)
   set_tests_properties(unknown_flag_fails PROPERTIES WILL_FAIL TRUE)
+
+  # The real binary against a recorded provider, fixture repos in temp dirs: label e2e.
+  add_subdirectory(tests/e2e)
 endif()
 
 # ---- precompiled headers (cmake/pch.cmake) -----------------------------------------------
