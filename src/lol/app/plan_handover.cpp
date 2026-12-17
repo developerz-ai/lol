@@ -58,8 +58,9 @@ boost::asio::awaitable<std::optional<std::string>> PlanHandover::due() {
         co_return std::nullopt; // an agent in the background began to build meanwhile
     }
     co_return std::format(
-        "The plan has landed{}: {}/. The build starts now. Read the plan again from the updated "
-        "default branch before the first slice: it is the memory of this run, and where this "
+        "The plan has landed{}: {}/. If the goal goes on to build it, the build starts now: read "
+        "the plan again from the updated default branch before the first slice: it is the memory "
+        "of this run, and where this "
         "summary and the plan disagree, the plan is right.\n{}",
         plan.merged_prs.empty() ? std::string{}
                                 : std::format(" (PR {} merged)", numbers(plan.merged_prs)),

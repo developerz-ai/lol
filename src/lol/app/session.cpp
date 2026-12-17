@@ -1861,12 +1861,6 @@ Outcome Session::run(Work work) {
     goal.set_done_when(work.run.done_when);
     goal.set_gaps(work.run.gaps);
     facts_->begin(work.run.plan);
-    PlanHandover hand_over(
-        *facts_,
-        *shell_,
-        repo_root_.empty() ? cwd_ : repo_root_,
-        [this] { return under_way(); },
-        [this](const std::string& line) { fanout_.on_notice(line); });
     const bool judged = work.run.judged;
     const auto model = command_model(work.run.model);
     // Its own model goes with the run until it is done, however often it stops.
@@ -1886,6 +1880,22 @@ Outcome Session::run(Work work) {
     const auto decided = [&asking, &work] {
         return asking ? asking->decisions() : work.run.decided;
     };
+    // The user's picks are no pin: the summary must not be all that keeps them.
+    PlanHandover hand_over(
+        *facts_,
+        *shell_,
+        repo_root_.empty() ? cwd_ : repo_root_,
+        [this, &decided] {
+            auto out = under_way();
+            if (const auto picks = decided(); !picks.empty()) {
+                out += "What the user decided when asked:\n";
+                for (const auto& d : picks) {
+                    out += "- " + agent::decision_line(d) + "\n";
+                }
+            }
+            return out;
+        },
+        [this](const std::string& line) { fanout_.on_notice(line); });
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
