@@ -63,8 +63,8 @@ struct Judging {
     CommandLog& commands;
     // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
-    // Before a run would end, how long each wait for the commands it started lasts: one that keeps
-    // printing and never reports (a server) would hold it for ever.
+    // How long each wait for what still runs lasts: one that keeps printing and never reports (a
+    // server) would hold the run for ever.
     std::chrono::milliseconds end_wait{std::chrono::minutes{10}};
 };
 

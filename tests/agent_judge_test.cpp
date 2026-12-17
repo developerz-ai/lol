@@ -145,10 +145,14 @@ TEST_CASE("run: a suite the goal needs is waited for, also when the judge does n
 }
 
 TEST_CASE("run: a server that is started again and again is no endless run", "[agent][judge]") {
-    const auto* said =
-        GENERATE(R"({"verdict":"not_met","gaps":["x"],"progress":false,"wait":true})",
-                 R"({"verdict":"not_met","gaps":["x"],"progress":false})",
-                 R"({"verdict":"not_met","gaps":["x"],"wait":true})");
+    // A judge that calls every restart progress is held by the count of waits in all, and the
+    // ladder after it.
+    const auto [said, most] = GENERATE(table<const char*, int>({
+        {R"({"verdict":"not_met","gaps":["x"],"progress":false,"wait":true})", 8},
+        {R"({"verdict":"not_met","gaps":["x"],"progress":false})", 8},
+        {R"({"verdict":"not_met","gaps":["x"],"wait":true})", 8},
+        {R"({"verdict":"not_met","gaps":["x"],"wait":true,"progress":true})", 12},
+    }));
     INFO(said);
     Rig rig;
     rig.tools.news = std::make_shared<lol::tools::Reminders>();
@@ -159,11 +163,14 @@ TEST_CASE("run: a server that is started again and again is no endless run", "[a
         return FakeProvider::Reply(say(++asked > 20 ? verdict_json(true) : std::string(said)));
     });
     CHECK(drive_with_judge(rig, "go").status == RunResult::Status::deferred);
-    CHECK(asked <= 8);
+    CHECK(asked <= most);
 }
 
-TEST_CASE("run: a server that never reports does not hold a run the judge did not say to wait for",
-          "[agent][judge]") {
+TEST_CASE("run: a server that never reports holds a run for a while at most", "[agent][judge]") {
+    // The judge says nothing about waiting, or wrongly that the goal needs the server's result.
+    const auto* said = GENERATE(R"({"verdict":"not_met","gaps":["x"]})",
+                                R"({"verdict":"not_met","gaps":["x"],"wait":true})");
+    INFO(said);
     Rig rig;
     rig.tools.news = std::make_shared<lol::tools::Reminders>();
     // Started in this run. It keeps printing, so its silence never ends it, and it never reports.
@@ -174,9 +181,8 @@ TEST_CASE("run: a server that never reports does not hold a run the judge did no
         }
         return FakeProvider::Reply(say("It still runs."));
     });
-    rig.judge_model.respond([&](const auto&) {
-        return FakeProvider::Reply(say(R"({"verdict":"not_met","gaps":["x"]})"));
-    });
+    rig.judge_model.respond(
+        [&](const auto&) { return FakeProvider::Reply(say(std::string(said))); });
     const auto result = run_async([&](auto ex) {
         return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
             AgentSpec spec;

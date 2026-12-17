@@ -173,6 +173,9 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
 }
 
 constexpr int kIdleWaits = 3;
+// In all, whatever progress the judge sees: a server restarted again and again, each time called
+// progress, is no endless run either.
+constexpr int kMostWaits = 2 * kIdleWaits;
 
 } // namespace
 
@@ -182,6 +185,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     Ladder ladder;
     std::optional<std::uint64_t> last_fingerprint;
     int idle_waits = 0; // in a row, with no progress between them
+    int waits = 0;      // in all, where the judge asked for one
     int last_waits = 0; // in all, where the run would have ended
     std::string last_text;
     std::vector<std::string> last_gaps;
@@ -257,8 +261,10 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         // Waiting costs nothing, and what comes is the next turn. A server that is started again
         // and again brings news for ever, though: then the ladder takes over.
         idle_waits = !verdict->wait.value_or(false) || verdict->progress ? 0 : idle_waits + 1;
-        if (verdict->wait.value_or(false) && idle_waits <= kIdleWaits) {
-            prompt = co_await agent.news(Agent::Since::session);
+        if (verdict->wait.value_or(false) && idle_waits <= kIdleWaits && waits < kMostWaits) {
+            ++waits;
+            // For a while: a judge that took a server for a suite would wait for ever.
+            prompt = co_await agent.news(Agent::Since::session, judging->end_wait);
             if (agent.cancelled()) {
                 agent.keep_unread(std::move(prompt));
                 result.status = RunResult::Status::cancelled;

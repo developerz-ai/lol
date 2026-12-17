@@ -2085,7 +2085,8 @@ std::vector<std::string> Session::commands_at_work() const {
     std::vector<std::string> out;
     for (const auto& task : tasks_.list()) {
         if (task.running) {
-            out.push_back(task.description);
+            // Named after the command when the model gave no description: no key lol knows.
+            out.push_back(scrubber_ ? scrub_text(*scrubber_, task.description) : task.description);
         }
     }
     return out;
