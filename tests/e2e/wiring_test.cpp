@@ -439,13 +439,14 @@ TEST_CASE("e2e: lol -p waits for the verdict a `pr` wait brings", "[e2e]") {
     });
     REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     add_gh(r, "sleep 2; cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json'");
-    r.model.judge({ScriptedModel::wait("the verdict on PR 12"), ScriptedModel::met()});
+
     const auto result = r.run({"-p", "wait for the PR"});
     INFO(show(result));
     INFO(r.model.misses_text());
     CHECK(result.exit.code == 0);
     CHECK(result.out.contains("merged view"));
     CHECK(r.requests_with("PR #12 is no longer pending") >= 1);
+    CHECK(r.model.judge_calls() == 1); // a `pr` wait ends by itself: nobody is asked
 }
 
 TEST_CASE("e2e: a `pr` wait nobody waits for does not break the exit", "[e2e]") {

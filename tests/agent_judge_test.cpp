@@ -1,6 +1,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/run.hpp"
+#include "lol/tools/state.hpp"
 
 #include "support/agent_fakes.hpp"
 
@@ -9,6 +10,9 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
+#include <thread>
 
 namespace {
 
@@ -70,6 +74,7 @@ RunResult drive_with_judge(Rig& rig, std::string prompt) {
         return [](auto ex2, Rig& r, std::string p) -> asio::awaitable<RunResult> {
             AgentSpec spec;
             spec.models = {"main-model"};
+            spec.waits_for_commands = false; // as in a judged run of the app
             Agent agent(ex2, spec, r.services());
             Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
@@ -93,6 +98,42 @@ TEST_CASE("verdict: only a goal that is not met can wait", "[agent][judge]") {
     CHECK_FALSE(parse_verdict(R"({"verdict":"not_met","gaps":["x"]})")->wait);
     CHECK_FALSE(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":"yes"})")->wait);
     CHECK_FALSE(parse_verdict(R"({"verdict":"met","gaps":[],"wait":true})")->wait);
+}
+
+TEST_CASE("run: the judge's answer to wait holds while nothing else is new", "[agent][judge]") {
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    std::shared_ptr<void> suite; // runs in the background
+    std::vector<std::jthread> later;
+    int turns = 0;
+    rig.model.respond([&](const auto&) {
+        ++turns;
+        if (turns == 1) { // in this run, after the agent was made
+            suite = lol::tools::Reminders::expect(rig.tools.news, false);
+        } else if (turns == 2) {
+            later.emplace_back([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                rig.tools.news->push("the suite passed");
+                suite.reset();
+            });
+        }
+        return FakeProvider::Reply(say(turns < 3 ? "Waiting for the suite." : kReport));
+    });
+    rig.judge_model.respond([&](const auto&) {
+        if (turns == 1) {
+            later.emplace_back([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                rig.tools.news->push("the user asks how it goes");
+            });
+        }
+        return FakeProvider::Reply(
+            say(turns < 3 ? std::string(R"({"verdict":"not_met","gaps":["x"],"wait":true})")
+                          : verdict_json(true)));
+    });
+    const auto result = drive_with_judge(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(turns == 3);
+    CHECK(rig.judge_model.requests().size() == 2); // not for the turn that only answered
 }
 
 TEST_CASE("run: a judge that waits for nothing sends the agent back as usual", "[agent][judge]") {

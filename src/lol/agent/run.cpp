@@ -179,6 +179,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     RunResult result;
     Ladder ladder;
     std::optional<std::uint64_t> last_fingerprint;
+    std::optional<Verdict> waiting; // the judge's answer to wait, and the evidence it was given on
+    std::uint64_t waiting_on = 0;
     std::string last_text;
     std::vector<std::string> last_gaps;
     bool talked = false;
@@ -220,7 +222,12 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         collected->conversation = conversation;
         const auto& evidence = *collected;
+        // The agent spoke while it waits, and nothing else is new: the answer is the same.
+        const auto fp = evidence.fingerprint();
         std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
+        if (waiting && waiting_on == fp) {
+            verdict = *waiting;
+        }
         for (int attempt = 0; attempt < 2 && !verdict && !agent.cancelled(); ++attempt) {
             // One retry: a judge that answered prose instead of JSON usually complies next time.
             auto judged = co_await on_behalf(
@@ -249,7 +256,10 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::met;
             co_return result;
         }
+        waiting.reset();
         if (verdict->wait) {
+            waiting = *verdict;
+            waiting_on = fp;
             // Costs nothing until it reports, and what it reports is a new fact.
             prompt = co_await agent.news();
             if (agent.cancelled()) {
@@ -260,7 +270,6 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 continue;
             }
         }
-        const auto fp = evidence.fingerprint();
         goal.set_gaps(verdict->gaps);
         // No new fact, and the same words or the same gaps again: another round would bring the
         // same.

@@ -32,18 +32,20 @@ public:
 
     // Work that will push here when it ends (a background command, a `pr` wait) holds this until
     // it has pushed. Letting go calls the waker too, so whoever waits looks again.
-    [[nodiscard]] static std::shared_ptr<void> expect(std::shared_ptr<Reminders> self);
+    // `ends`: it ends by itself (a `pr` wait); a command may be a server.
+    [[nodiscard]] static std::shared_ptr<void> expect(std::shared_ptr<Reminders> self, bool ends);
     // Every expect() from now on is numbered from here.
     [[nodiscard]] std::uint64_t mark() const;
-    // How many of those numbered `since` or later are still held.
-    [[nodiscard]] std::size_t expected(std::uint64_t since = 0) const;
+    // How many of those numbered `since` or later are still held: of what ends by itself, or all.
+    enum class Work : std::uint8_t { that_ends, any };
+    [[nodiscard]] std::size_t expected(std::uint64_t since, Work work) const;
 
 private:
     void release(std::uint64_t number);
 
     mutable std::mutex mutex_;
     std::vector<std::string> pending_;
-    std::set<std::uint64_t> expected_;
+    std::map<std::uint64_t, bool> expected_; // number → it ends by itself
     std::uint64_t next_ = 0;
     std::function<void()> waker_;
 };

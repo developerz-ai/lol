@@ -157,9 +157,10 @@ private:
     boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(bool force);
     boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(bool force);
     // After end_turn: the mail and reminders to go on with. Waits for them while something that
-    // will report is still running (docs/idea/03 § Waiting), background commands only if
-    // `commands`; empty = the turn is over.
-    boost::asio::awaitable<std::vector<std::string>> wait_for_news(bool commands);
+    // will report still runs (docs/idea/03 § Waiting); empty = the turn is over. A background agent
+    // always holds it; a `pr` wait, which ends by itself, and a command only if asked.
+    enum class Hold : std::uint8_t { agents, what_ends, all };
+    boost::asio::awaitable<std::vector<std::string>> wait_for_news(Hold hold);
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>
