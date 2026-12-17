@@ -8,10 +8,13 @@
 
 #include <boost/json/value.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <format>
+#include <functional>
 #include <utility>
+#include <vector>
 
 namespace lol::app {
 
@@ -178,16 +181,53 @@ Ledger::Ledger(std::optional<double> max_cost_usd,
     , parked_(std::move(parked)) {
 }
 
+void Ledger::add(Totals& totals, bool& unpriced, const provider::UsageRecord& record) {
+    const auto& u = record.usage;
+    totals.tokens += u.in + u.out + u.cache_read + u.cache_write;
+    unpriced = unpriced || !record.cost_usd;
+    totals.cost_usd =
+        unpriced ? std::nullopt
+                 : std::optional{totals.cost_usd.value_or(0) + record.cost_usd.value_or(0)};
+}
+
+void Ledger::begin_run() {
+    const std::scoped_lock lock(mutex_);
+    run_.clear();
+}
+
+std::string Ledger::by_model() const {
+    std::vector<std::pair<std::string, Totals>> models;
+    {
+        const std::scoped_lock lock(mutex_);
+        for (const auto& [id, m] : run_) {
+            models.emplace_back(id.substr(id.rfind('/') + 1), m.totals);
+        }
+    }
+    if (models.size() < 2) {
+        return {};
+    }
+    std::ranges::stable_sort(models, std::ranges::greater{}, [](const auto& m) {
+        return m.second.cost_usd.value_or(0);
+    });
+    std::string out;
+    for (const auto& [name, spent] : models) {
+        out += std::format(
+            "{}{} {}",
+            out.empty() ? "models: " : " · ",
+            name,
+            spent.cost_usd ? ui::show::money(*spent.cost_usd)
+                           : ui::show::tokens(static_cast<std::uint64_t>(spent.tokens)) + " tok");
+    }
+    return out;
+}
+
 void Ledger::on_usage(const provider::UsageRecord& record) {
     double spent = 0;
     {
         const std::scoped_lock lock(mutex_);
-        totals_.tokens +=
-            record.usage.in + record.usage.out + record.usage.cache_read + record.usage.cache_write;
-        unpriced_ = unpriced_ || !record.cost_usd;
-        totals_.cost_usd =
-            unpriced_ ? std::nullopt
-                      : std::optional{totals_.cost_usd.value_or(0) + record.cost_usd.value_or(0)};
+        add(totals_, unpriced_, record);
+        auto& model = run_[record.model];
+        add(model.totals, model.unpriced, record);
         ceiling_usd_ += record.ceiling_usd.value_or(0);
         spent = ceiling_usd_;
     }

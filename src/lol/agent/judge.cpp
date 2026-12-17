@@ -269,8 +269,8 @@ constexpr std::array<std::string_view, Ladder::kRungs> kRungText = {
     "Escalation rung 2 of 4: still no progress. Go deeper: build a minimal repro, bisect, read the "
     "dependency's source and issue tracker, web search the exact error, add instrumentation.",
     "Escalation rung 3 of 4: still no progress. Widen: run parallel explorers (task, role "
-    "explore) on competing hypotheses, and give the stuck piece to the strongest model in the "
-    "profile (task with model).",
+    "explore) on competing hypotheses, and give the stuck piece to the strongest model of "
+    "another family (task with model; your staff line lists them).",
     "Escalation rung 4 of 4: still no progress. Route around: pick another library or design that "
     "meets the same done-when, and build that instead.",
 };
@@ -749,7 +749,7 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     }
     std::vector<provider::Message> messages{user_message(std::move(*text))};
     provider::Request req;
-    req.model = model_;
+    req.model = model_();
     req.messages = messages;
     req.max_tokens = 8192; // a reasoning model thinks in them first
     provider::NullSink sink;

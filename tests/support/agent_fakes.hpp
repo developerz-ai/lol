@@ -432,6 +432,13 @@ public:
 
 class RecordingObserver final : public Observer {
 public:
+    std::vector<std::string> notices;
+
+    void on_notice(std::string_view text) override {
+        std::scoped_lock lock(mu_);
+        notices.emplace_back(text);
+    }
+
     void on_text(std::string_view agent, std::string_view delta) override {
         add(std::format("text {} {}", agent, delta));
     }

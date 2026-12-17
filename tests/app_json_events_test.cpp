@@ -120,10 +120,12 @@ TEST_CASE("app: --json to /dev/full reports the failed write", "[app]") {
 
 TEST_CASE("app: --json events have the contract shapes", "[app]") {
     Sink s;
-    s.events.session("s1", {.main = "m", .worker = {"w1", "w2"}, .explore = "e", .judge = "j"});
+    s.events.session(
+        "s1", {.main = "m", .worker = {"w1", "w2"}, .explore = "e", .judge = "j", .plan = "p"});
     auto e = s.last();
     CHECK(e.at("t").as_string() == "session");
     CHECK(e.at("models").at("worker").as_array().size() == 2);
+    CHECK(e.at("models").at("plan").as_string() == "p");
 
     s.events.tool_result("main", "t1", true, "exit=0 (812 ms)");
     e = s.last();

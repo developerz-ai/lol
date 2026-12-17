@@ -13,20 +13,26 @@
 #include "lol/provider/net_transport.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/paths.hpp"
+#include "lol/ui/format.hpp"
 #include "lol/update/github_http.hpp"
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
 #include "lol/version.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancel_after.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/use_future.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <expected>
@@ -36,6 +42,9 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace lol::app {
 
@@ -96,8 +105,56 @@ public:
         return asio::co_spawn(io_, std::move(task), asio::use_future).get();
     }
 
-    // The provider's model ids, its key resolved from the spec.
-    std::expected<std::vector<std::string>, std::string> list(const config::Provider& p) {
+    // The provider's models, its key resolved from the spec.
+    std::expected<provider::CatalogResult, std::string> list(const config::Provider& p) {
+        return with_hub(p, [&](ModelHub& hub) { return hub.listing(p.name); });
+    }
+
+    // Asks for a list that is too old again, for a few seconds at most.
+    std::expected<void, std::string> refresh(const config::Provider& p) {
+        return with_hub(p, [&](ModelHub& hub) { return bounded_refresh(hub, p.name); });
+    }
+
+    // For `lol init`, which checks the key: a list kept from an earlier key check is no proof.
+    std::expected<std::vector<std::string>, std::string> live_ids(const config::Provider& p) {
+        auto listed = list(p);
+        if (listed && listed->stale) {
+            if (auto ok = refresh(p); !ok) {
+                return std::unexpected(std::move(ok.error()));
+            }
+            listed = list(p);
+        }
+        if (!listed) {
+            return std::unexpected(std::move(listed.error()));
+        }
+        std::vector<std::string> ids;
+        ids.reserve(listed->models.size());
+        for (auto& m : listed->models) {
+            ids.push_back(std::move(m.id));
+        }
+        return ids;
+    }
+
+    store::Db& kv() { return kv_db_; }
+
+private:
+    static asio::awaitable<std::expected<void, provider::Error>> bounded_refresh(ModelHub& hub,
+                                                                                 std::string name) {
+        try {
+            co_return co_await asio::co_spawn(
+                co_await asio::this_coro::executor,
+                hub.refresh(name),
+                asio::cancel_after(std::chrono::seconds{5}, asio::use_awaitable));
+        } catch (const std::exception& e) {
+            co_return std::unexpected(
+                provider::Error{.kind = provider::ErrorKind::cancelled, .message = e.what()});
+        }
+    }
+
+    template <class Ask>
+    auto with_hub(const config::Provider& p, Ask ask)
+        -> std::expected<typename decltype(ask(std::declval<ModelHub&>()))::value_type::value_type,
+                         std::string> {
         config::KeyResolver keys(config::process_env(),
                                  config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
         ModelHub hub({p},
@@ -109,21 +166,17 @@ public:
                              .catalog = catalog_,
                              .listener = nullptr,
                              .priced_only = false});
-        auto models = block_on(hub.models(p.name));
-        if (!models) {
-            return std::unexpected(provider::describe(models.error()));
+        auto answer = block_on(ask(hub));
+        if (!answer) {
+            return std::unexpected(provider::describe(answer.error()));
         }
-        std::vector<std::string> ids;
-        ids.reserve(models->size());
-        for (const auto& m : *models) {
-            ids.push_back(m.id);
+        if constexpr (std::is_void_v<typename decltype(answer)::value_type>) {
+            return {};
+        } else {
+            return std::move(*answer);
         }
-        return ids;
     }
 
-    store::Db& kv() { return kv_db_; }
-
-private:
     NetKit(store::Db cache_db, store::Db kv_db)
         : client_(options())
         , transport_(client_)
@@ -195,19 +248,36 @@ int run_models(const cli::Models& models) {
     }
     bool any = false;
     int failures = 0;
+    std::vector<config::Provider> old;
     for (const auto& p : providers) {
         if (!models.profile.empty() && p.profile != models.profile) {
             continue;
         }
         any = true;
-        auto ids = (*kit)->list(p);
-        if (!ids) {
-            std::println(stderr, "lol: {}: {}", p.name, ids.error());
+        auto listed = (*kit)->list(p);
+        if (!listed) {
+            std::println(stderr, "lol: {}: {}", p.name, listed.error());
             ++failures;
             continue;
         }
-        for (const auto& id : *ids) {
-            std::println("{}/{}", p.name, id);
+        for (const auto& m : listed->models) {
+            std::println("{}/{}", p.name, m.id);
+        }
+        (void)std::fflush(stdout); // before the age, on a terminal that shows both
+        std::println(stderr,
+                     "{}: {} models, updated {}{}",
+                     p.name,
+                     listed->models.size(),
+                     ui::show::ago(std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now() - listed->fetched)),
+                     listed->stale ? "; asking again" : "");
+        if (listed->stale) {
+            old.push_back(p);
+        }
+    }
+    for (const auto& p : old) { // after every list is out: nobody waits for this
+        if (auto ok = (*kit)->refresh(p); !ok) {
+            std::println(stderr, "lol: {}: the old list stays: {}", p.name, ok.error());
         }
     }
     if (!any) {
@@ -238,7 +308,7 @@ int run_init_command() {
     auto done = run_init(
         *path,
         terminal_io(),
-        [&k](const config::Provider& p) { return k.list(p); },
+        [&k](const config::Provider& p) { return k.live_ids(p); },
         [&k](std::string_view ref) -> std::expected<void, std::string> {
             auto ok = ref.empty() ? store::kv::erase(k.kv(), "default_model")
                                   : store::kv::set(k.kv(), "default_model", ref);

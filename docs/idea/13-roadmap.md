@@ -7,7 +7,7 @@ Each milestone ends usable. Each is one `/planx` → `/feature` run.
 | 0 | Skeleton: CMake/Ninja/presets, `lol -v`, `-h`, CI (build + test + asan), `bin/setup` `bin/check` | `bin/check` green in CI on Linux ✓ |
 | 1 | One provider, streaming, the tool set, REPL with history, `-p` | `lol -p "add a test for X"` edits a real repo and runs its tests |
 | 2 | Providers config, fuzzy live model names, `/model`, `lol models`, three API formats, `lol.db` sessions, `-c`/`-r` | switch between router, OpenRouter, z.ai mid-session; resume after kill -9 |
-| 3 | `/feature` + judge loop, `task` subagents + mailbox, model staff by words (auto staff later, with a price limit), status line + agent panel (tokens, subs, ETA, PRs) | a `/feature` run on this repo reaches a merged PR with zero human messages |
+| 3 | `/feature` + judge loop, `task` subagents + mailbox, model staff by words, auto staff with spending limits, status line + agent panel (tokens, subs, ETA, PRs) | a `/feature` run on this repo reaches a merged PR with zero human messages |
 | 4 | `/planx`, `/init` (new + existing), built-in skills, repo command/skill discovery (`.claude`, `.opencode`) | `/init` on 3 real repos yields a CLAUDE.md the owner keeps |
 | 5 | Message queue, heavy queue (ledger + `heavy` interop), worktrees, hygiene guards, terminal title + bell | 4 lols on one box, no fake timeouts; each VS Code window title shows its run's state |
 | 6 | Linux releases (x86_64, aarch64 static), `lol update`, `install.sh`, Pages site | `curl … | sh && lol update` on a fresh box |

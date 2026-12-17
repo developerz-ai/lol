@@ -1,0 +1,182 @@
+#include "lol/app/auto_staff.hpp"
+
+#include "lol/app/log.hpp"
+#include "lol/provider/json_util.hpp"
+#include "lol/provider/public_doc.hpp"
+#include "lol/provider/scores.hpp"
+
+#include <boost/asio/cancel_after.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <utility>
+
+namespace lol::app {
+
+namespace asio = boost::asio;
+namespace json = provider::json;
+
+namespace {
+
+constexpr std::chrono::seconds kFirstUse{5};
+
+asio::awaitable<std::expected<void, provider::Error>>
+ask_again(provider::Transport& transport, provider::KvCache& cache, const provider::Clock& clock) {
+    const auto& doc = provider::score_doc();
+    if (!provider::claim_refresh(cache, clock.now(), doc.key)) {
+        co_return std::expected<void, provider::Error>{};
+    }
+    auto fetched = co_await provider::fetch_doc(transport, cache, clock, doc);
+    if (!fetched) {
+        co_return std::unexpected(std::move(fetched.error()));
+    }
+    co_return std::expected<void, provider::Error>{};
+}
+
+boost::json::object pick_json(const agent::Pick& p) {
+    return {{"ref", p.ref},
+            {"family", p.family},
+            {"score", boost::json::array{p.score.value, p.score.low, p.score.high}},
+            {"price", p.price}};
+}
+
+std::optional<agent::Pick> pick_from(const boost::json::value& v) {
+    const auto* o = v.if_object();
+    const auto* score = o != nullptr ? json::array_at(*o, "score") : nullptr;
+    const auto price = o != nullptr ? json::number_at(*o, "price") : std::nullopt;
+    if (score == nullptr || score->size() != 3 || !price ||
+        !std::ranges::all_of(*score, [](const auto& n) { return n.is_number(); })) {
+        return std::nullopt;
+    }
+    return agent::Pick{.ref = std::string{json::string_at(*o, "ref")},
+                       .family = std::string{json::string_at(*o, "family")},
+                       .score = {.value = score->at(0).to_number<double>(),
+                                 .low = score->at(1).to_number<double>(),
+                                 .high = score->at(2).to_number<double>()},
+                       .price = *price};
+}
+
+} // namespace
+
+asio::awaitable<std::optional<provider::ScoreIndex>> AutoStaff::scores() {
+    const auto& doc = provider::score_doc();
+    auto copy = provider::cached_doc(deps_.cache, doc);
+    if (!copy) {
+        auto fetched = co_await provider::fetch_doc(deps_.transport, deps_.cache, deps_.clock, doc);
+        if (!fetched) {
+            log::warn("auto staff: no model scores, so every role runs on main: {}",
+                      fetched.error().message);
+            co_return std::nullopt;
+        }
+        copy = std::move(*fetched);
+    } else if (deps_.clock.now() - copy->fetched >= provider::Catalog::kTtl) {
+        deps_.refresher.want("model scores", [deps = deps_] {
+            return ask_again(deps.transport, deps.cache, deps.clock);
+        });
+    }
+    auto index = provider::ScoreIndex::parse(copy->digest);
+    if (!index) {
+        log::warn("auto staff: model scores cannot be read, so every role runs on main: {}",
+                  index.error());
+        co_return std::nullopt;
+    }
+    co_return std::move(*index);
+}
+
+asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
+    const agent::StaffPicks nothing = agent::pick_staff(main_ref, {}, {});
+    const auto ref = split_ref(main_ref);
+    const auto mine =
+        ref ? std::ranges::find(deps_.providers, ref->provider, &config::Provider::name)
+            : deps_.providers.end();
+    if (mine == deps_.providers.end()) {
+        co_return nothing;
+    }
+    try {
+        const auto here = co_await asio::this_coro::executor;
+        std::vector<agent::ServedModel> served;
+        for (const auto& p : deps_.providers) {
+            if (p.profile != mine->profile) { // a work model never spends a personal account
+                continue;
+            }
+            auto models = co_await asio::co_spawn(
+                here, deps_.hub.models(p.name), asio::cancel_after(kFirstUse, asio::use_awaitable));
+            if (!models) {
+                log::info("auto staff: {} lists nothing: {}", p.name, models.error().message);
+                continue;
+            }
+            for (auto& m : *models) {
+                auto full = p.name + "/" + m.id;
+                served.push_back({.ref = std::move(full), .info = std::move(m)});
+            }
+        }
+        // Nothing to choose from: Epoch is not even asked.
+        if (std::ranges::count_if(
+                served, [](const auto& m) { return agent::unfit_reason(m.info).empty(); }) < 2) {
+            co_return nothing;
+        }
+        const auto index = co_await asio::co_spawn(
+            here, scores(), asio::cancel_after(kFirstUse, asio::use_awaitable));
+        co_return index ? agent::pick_staff(main_ref, served, *index) : nothing;
+    } catch (const std::exception& e) { // a list or the index took too long, or Esc
+        log::warn("auto staff: every role runs on main: {}", e.what());
+    }
+    co_return nothing;
+}
+
+boost::json::value to_json(const agent::StaffPicks& picks) {
+    boost::json::object o{{"plan", picks.plan},
+                          {"worker", picks.worker},
+                          {"explore", picks.explore},
+                          {"compact", picks.compact}};
+    if (picks.main) {
+        o["main"] = pick_json(*picks.main);
+    }
+    for (const auto& [key, list] :
+         {std::pair{"judges", &picks.judges}, std::pair{"choices", &picks.choices}}) {
+        boost::json::array out;
+        for (const auto& p : *list) {
+            out.push_back(pick_json(p));
+        }
+        o[key] = std::move(out);
+    }
+    return o;
+}
+
+std::optional<agent::StaffPicks> picks_from_json(const boost::json::value& v) {
+    const auto* o = v.if_object();
+    const auto* main = o != nullptr ? o->if_contains("main") : nullptr;
+    auto main_pick = main != nullptr ? pick_from(*main) : std::nullopt;
+    if (!main_pick) {
+        return std::nullopt;
+    }
+    agent::StaffPicks picks{.main = std::move(main_pick),
+                            .plan = std::string{json::string_at(*o, "plan")},
+                            .worker = std::string{json::string_at(*o, "worker")},
+                            .explore = std::string{json::string_at(*o, "explore")},
+                            .compact = std::string{json::string_at(*o, "compact")},
+                            .judges = {},
+                            .choices = {}};
+    for (const auto* role : {&picks.plan, &picks.worker, &picks.explore, &picks.compact}) {
+        if (role->empty()) {
+            return std::nullopt;
+        }
+    }
+    for (const auto& [key, list] :
+         {std::pair{"judges", &picks.judges}, std::pair{"choices", &picks.choices}}) {
+        if (const auto* stored = json::array_at(*o, key)) {
+            for (const auto& entry : *stored) {
+                if (auto p = pick_from(entry)) {
+                    list->push_back(std::move(*p));
+                }
+            }
+        }
+    }
+    return picks;
+}
+
+} // namespace lol::app

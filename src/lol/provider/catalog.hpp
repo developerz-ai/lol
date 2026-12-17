@@ -4,10 +4,12 @@
 // hard-coded: each provider's `GET /models` is the list. Metadata comes from 1) the provider's
 // own list (OpenRouter context_length/pricing/supported_parameters, Anthropic max_input_tokens),
 // 2) else the public models.dev catalog matched by normalised id, 3) else what a context-overflow
-// error taught. Lists and models.dev are cached 24 h.
+// error taught. Lists and models.dev are cached; past kTtl the old data still answers, and
+// refresh() asks again in the background.
 
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/error.hpp"
+#include "lol/provider/public_doc.hpp"
 #include "lol/provider/seams.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -45,6 +47,9 @@ struct ModelInfo {
     std::optional<bool> reasoning{};
     std::optional<bool> images{}; // takes image input
     std::int64_t created = 0;     // unix seconds, 0 = unknown
+    // Why lol never picks it by itself, from what its publisher says: "deprecated", "expires",
+    // "not final", "uses your data". Empty = nothing said. A name the user gives still reaches it.
+    std::string unfit{};
 
     bool operator==(const ModelInfo&) const = default;
 };
@@ -91,11 +96,24 @@ struct CatalogResult {
     // models.dev could not be read: the list is unenriched this time, and the caller says so.
     // The raw list is cached apart from models.dev, so the next call tries enrichment again.
     std::optional<Error> metadata_error{};
+    SystemTime fetched{}; // when the sources last confirmed it
+    bool stale = false;   // older than Catalog::kTtl: refresh() is due
 };
+
+// What a model costs during one run.
+struct RunPrice {
+    Pricing shown{}; // from the run's first use of the model, so its numbers do not jump
+    Pricing cap{};   // what --max-cost counts: the dearer of `shown` and the latest, per class
+};
+
+// What enrich() can read from `dev`, whatever the list: the sellers lol knows, and for every
+// other model name the one entry that answers for it. A fraction of the document.
+[[nodiscard]] ModelsDev needed_of(const ModelsDev& dev);
 
 class Catalog {
 public:
-    static constexpr std::chrono::hours kTtl{24};
+    // How long lists, prices and what models.dev says count as new.
+    static constexpr std::chrono::hours kTtl{6};
     static constexpr std::chrono::hours kRetry{1}; // between looks for a missing price or exact id
     static constexpr std::chrono::minutes kAbsent{1};
     static constexpr std::string_view kModelsDevUrl = "https://models.dev/api.json";
@@ -103,9 +121,10 @@ public:
     Catalog(Transport& transport, KvCache& cache, const Clock& clock)
         : transport_(transport), cache_(cache), clock_(clock) {}
 
-    // The provider's models, enriched and with learned limits applied; from cache when fresh.
-    // The enriched list is cached too, so a warm start never parses models.dev (megabytes).
-    // A cached list is refetched before its 24 h are up when the endpoint's URL, dialect or key
+    // The provider's models, enriched and with learned limits applied; from the cache when there is
+    // one, however old (CatalogResult::stale): only a first use waits for the network.
+    // The enriched list is cached too, so a warm start never parses models.dev.
+    // A cached list is refetched at once when the endpoint's URL, dialect or key
     // changed, or when find() missed a model it does not have: a provider's new model is usable
     // the day it ships. A listed model find() saw without a price has models.dev asked again, at
     // most once per kRetry; a failed ask is a metadata_error, is not cached, and is retried. The
@@ -117,10 +136,21 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<CatalogResult, Error>>
     models(const Endpoint& endpoint);
 
-    // models.dev, from cache when fresh.
-    [[nodiscard]] boost::asio::awaitable<std::expected<ModelsDev, Error>> models_dev();
+    // Asks the provider and models.dev again when the cached list is older than kTtl. One lol
+    // process does; the others take its answer from the cache the next time. An error leaves the
+    // old list in use.
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, Error>>
+    refresh(const Endpoint& endpoint);
+    // The list in use is older than kTtl. False when none was loaded yet.
+    [[nodiscard]] bool stale(std::string_view provider) const;
 
-    // Records a context-overflow limit for one model; it outlives the 24 h list cache.
+    // A run starts: prices seen from here on are the ones it shows.
+    void begin_run();
+    // nullopt = no price known.
+    [[nodiscard]] std::optional<RunPrice> run_price(std::string_view provider,
+                                                    std::string_view model) const;
+
+    // Records a context-overflow limit for one model; it outlives the cached list.
     void learn_context(const Endpoint& endpoint, std::string_view model, std::int64_t context);
 
     // From the last models() result of that provider: the exact id, else the one entry with the
@@ -144,15 +174,22 @@ private:
         std::string unpriced{}; // listed without a price
     };
 
-    // The cached list under `key`, when fresh, fetched with this endpoint's API key, and holding
+    // The cached list under `key`, however old, fetched with this endpoint's API key, and holding
     // `wanted` (empty: any list will do).
     [[nodiscard]] std::optional<Stamped<std::vector<ModelInfo>>>
     cached_list(std::string_view key, const Endpoint& endpoint, std::string_view wanted) const;
     void cache_list(std::string_view key,
                     const Endpoint& endpoint,
                     const Stamped<std::vector<ModelInfo>>& list);
+    // From the cache, however old, unless `refetch`.
     [[nodiscard]] boost::asio::awaitable<std::expected<Stamped<ModelsDev>, Error>>
-    stamped_models_dev(bool refetch = false);
+    models_dev(bool refetch);
+    // Asked again when older than kTtl; the old copy when that fails.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Stamped<ModelsDev>, Error>>
+    latest_models_dev();
+
+    [[nodiscard]] bool expired(SystemTime fetched) const { return clock_.now() - fetched >= kTtl; }
+
     void put_back(std::string_view provider, const Missed& missed);
     // Without the unlisted model when it is known absent.
     [[nodiscard]] SystemTime relisted_at(const Endpoint& endpoint) const;
@@ -160,13 +197,15 @@ private:
     void apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& models) const;
     [[nodiscard]] boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
     fetch_list(const Endpoint& endpoint);
-    void remember(std::string_view provider, const std::vector<ModelInfo>& models);
+    void remember(std::string_view provider, Stamped<std::vector<ModelInfo>> list);
 
     Transport& transport_;
     KvCache& cache_;
     const Clock& clock_;
     mutable std::mutex mutex_;
-    std::map<std::string, std::vector<ModelInfo>, std::less<>> known_{};
+    std::map<std::string, Stamped<std::vector<ModelInfo>>, std::less<>> known_{};
+    // {provider, model} → its price when this run first used it.
+    mutable std::map<std::pair<std::string, std::string>, Pricing> started_{};
     mutable std::map<std::string, Missed, std::less<>> missed_{}; // by provider
     // {provider, model} a fetched list lacked, and when that was.
     std::map<std::pair<std::string, std::string>, SystemTime> absent_{};

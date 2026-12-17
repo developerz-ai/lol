@@ -24,7 +24,9 @@ Every participant (you, main, each subagent) has a mailbox. One tool: `send {to:
 - Every message is in the session log and shown as one line (`✉ worker:src/net → main: need types.hpp change`).
 
 ## Roles → models
-Every role runs on your `/model` pick (auto staff is planned, [04](04-commands.md) § `/model`), changed per command in words ("using glm 5.4"). Tools per role: `explore` read-only, `worker` edit tools, `judge`/`review` read-only (on a different model family when one is served: planned). Several models named for workers ("using kimi and glm") → round-robin across parallel workers.
+Every role runs on main, or with `LOL_AUTO_STAFF=1` on the model lol picks for it ([04](04-commands.md) § Auto staff); your words change it per command ("using glm 5.4"). Tools per role: `explore` read-only, `plan` read-only but for `docs/plans/**`, `worker` edit tools, `judge`/`review` read-only, on another model family than the one that did the work when one is served.
+
+**`plan`** is for a bigger goal: the smartest model reads the repo and writes the plan, with slices a weaker model can carry out (exact files, steps, checks, traps). It is a subagent, not a switch of main's model: main keeps its prompt cache and its context stays free of the exploring, and it gets the plan as files plus a short report. Several models named for workers ("using kimi and glm") → round-robin across parallel workers.
 
 ## Width
 Default max 6 concurrent; `--width N`. Machine load is the real limit: heavy commands queue ([06](06-worktrees-and-queues.md)), and each worker runs its **own** files' tests only, at concurrency 1. The repo-wide gate runs once, by the coordinator, at the end.

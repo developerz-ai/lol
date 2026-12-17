@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cmath>
 #include <format>
+#include <set>
 #include <utility>
 
 namespace lol::provider {
@@ -23,6 +24,26 @@ namespace {
 constexpr double kPerMillion = 1'000'000.0;
 constexpr int kMaxPages = 20;
 
+struct Seller {
+    std::string_view host, id;
+};
+
+constexpr std::array<Seller, 10> kSellers{{
+    {"api.openai.com", "openai"},
+    {"api.anthropic.com", "anthropic"},
+    {"openrouter.ai", "openrouter"},
+    {"api.deepseek.com", "deepseek"},
+    {"open.bigmodel.cn", "zhipuai"},
+    {"api.moonshot.ai", "moonshotai"},
+    {"api.moonshot.cn", "moonshotai-cn"},
+    {"dashscope.aliyuncs.com", "alibaba"},
+    {"api.groq.com", "groq"},
+    {"api.mistral.ai", "mistral"},
+}};
+
+constexpr std::string_view kZai = "zai";
+constexpr std::string_view kZaiPlan = "zai-coding-plan";
+
 std::int64_t unix_seconds(SystemTime t) {
     return std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
 }
@@ -31,6 +52,31 @@ bool contains(const boost::json::array* a, std::string_view value) {
     return a != nullptr && std::ranges::any_of(*a, [&](const boost::json::value& v) {
                return v.is_string() && v.get_string() == value;
            });
+}
+
+// What the publisher of a model says that rules out an automatic pick.
+std::string unfit_by(const boost::json::object& m) {
+    if (const auto status = json::string_at(m, "status");
+        status == "deprecated" || status == "alpha" || status == "beta") {
+        return status == "deprecated" ? "deprecated" : "not final";
+    }
+    if (!json::string_at(m, "expiration_date").empty()) { // OpenRouter
+        return "expires";
+    }
+    // Their code would go there: the wordings of the lists of 2026-12-16 that say so.
+    std::string said{json::string_at(m, "description")};
+    std::ranges::transform(
+        said, said.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    constexpr std::array kUses{std::string_view{"interaction data"},
+                               std::string_view{"contributor"},
+                               std::string_view{"may be logged"},
+                               std::string_view{"are logged"},
+                               std::string_view{"used for training"},
+                               std::string_view{"used to train"},
+                               std::string_view{"used to improve"}};
+    return std::ranges::any_of(kUses, [&](auto use) { return said.contains(use); })
+               ? "uses your data"
+               : "";
 }
 
 std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
@@ -83,6 +129,7 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
             info.images = contains(inputs, "image");
         }
     }
+    info.unfit = unfit_by(m);
     return info;
 }
 
@@ -297,6 +344,7 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
                     info.images = contains(inputs, "image");
                 }
             }
+            info.unfit = unfit_by(*m);
             if (const auto date = json::string_at(*m, "release_date"); date.size() == 10) {
                 if (const auto t = parse_rfc3339(std::string{date} + "T00:00:00Z")) {
                     info.created = unix_seconds(*t);
@@ -313,32 +361,19 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
 std::string models_dev_seller(const Endpoint& endpoint) {
     const auto host = host_of(endpoint.base_url);
 
-    struct Seller {
-        std::string_view host, id;
-    };
-
-    static constexpr std::array<Seller, 10> kSellers{{
-        {"api.openai.com", "openai"},
-        {"api.anthropic.com", "anthropic"},
-        {"openrouter.ai", "openrouter"},
-        {"api.deepseek.com", "deepseek"},
-        {"open.bigmodel.cn", "zhipuai"},
-        {"api.moonshot.ai", "moonshotai"},
-        {"api.moonshot.cn", "moonshotai-cn"},
-        {"dashscope.aliyuncs.com", "alibaba"},
-        {"api.groq.com", "groq"},
-        {"api.mistral.ai", "mistral"},
-    }};
     if (host == "api.z.ai") { // the coding plan is a subscription, priced apart from the API
-        return endpoint.base_url.find("/coding/") != std::string::npos ? "zai-coding-plan" : "zai";
+        return endpoint.base_url.find("/coding/") != std::string::npos ? std::string{kZaiPlan}
+                                                                       : std::string{kZai};
     }
     const auto* it = std::ranges::find(kSellers, host, &Seller::host);
     return it != kSellers.end() ? std::string{it->id} : std::string{};
 }
 
-void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller) {
-    // Limits and names may come from any seller's entry of the same model, the first party's
-    // (a bare id) preferred. Prices only from the serving seller's own entry for that exact id.
+namespace {
+
+// Limits and names may come from any seller's entry of the same model, the first party's (a bare
+// id) preferred. Prices only from the serving seller's own entry for that exact id.
+std::map<std::string, const ModelInfo*, std::less<>> best_by_name(const ModelsDev& dev) {
     std::map<std::string, const ModelInfo*, std::less<>> by_name{};
     for (const auto& [key, info] : dev) {
         auto name = normalize_id(info.id);
@@ -348,6 +383,61 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
             by_name.insert_or_assign(std::move(name), &info);
         }
     }
+    return by_name;
+}
+
+std::expected<std::string, std::string> models_dev_digest(std::string_view body) {
+    auto all = parse_models_dev(body);
+    if (!all) {
+        return std::unexpected(std::move(all.error()));
+    }
+    boost::json::object models{};
+    for (const auto& [key, m] : needed_of(*all)) {
+        models[key] = to_json(m);
+    }
+    return boost::json::serialize(models);
+}
+
+// v3: only what needed_of() keeps.
+constexpr PublicDoc kModelsDev{.key = "models.dev:v3",
+                               .url = Catalog::kModelsDevUrl,
+                               .name = "models.dev",
+                               .digest = models_dev_digest};
+
+// A price class one of the two leaves out stays unknown: cost_ceiling() then takes its bound.
+Pricing dearer(const Pricing& a, const Pricing& b) {
+    const auto both = [](std::optional<double> x, std::optional<double> y) {
+        return x && y ? std::optional{std::max(*x, *y)} : std::nullopt;
+    };
+    return {.in = std::max(a.in, b.in),
+            .out = std::max(a.out, b.out),
+            .cache_read = both(a.cache_read, b.cache_read),
+            .cache_write = both(a.cache_write, b.cache_write)};
+}
+
+} // namespace
+
+ModelsDev needed_of(const ModelsDev& dev) {
+    std::set<const ModelInfo*> best{};
+    for (const auto& [name, info] : best_by_name(dev)) {
+        best.insert(info);
+    }
+    const auto known = [](std::string_view key) {
+        const auto seller = key.substr(0, key.find('/'));
+        return seller == kZai || seller == kZaiPlan ||
+               std::ranges::contains(kSellers, seller, &Seller::id);
+    };
+    ModelsDev out{};
+    for (const auto& [key, info] : dev) {
+        if (best.contains(&info) || known(key)) {
+            out.emplace(key, info);
+        }
+    }
+    return out;
+}
+
+void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller) {
+    const auto by_name = best_by_name(dev);
     for (auto& m : models) {
         const ModelInfo* own = nullptr;
         std::optional<Pricing> own_price{};
@@ -399,6 +489,9 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
         if (m.created == 0) {
             m.created = d.created;
         }
+        if (m.unfit.empty()) {
+            m.unfit = own != nullptr ? own->unfit : std::string{}; // another seller's terms differ
+        }
     }
 }
 
@@ -440,6 +533,12 @@ boost::json::value to_json(const ModelInfo& m) {
     if (m.reasoning) {
         o["reasoning"] = *m.reasoning;
     }
+    if (m.images) {
+        o["images"] = *m.images;
+    }
+    if (!m.unfit.empty()) {
+        o["unfit"] = m.unfit;
+    }
     return o;
 }
 
@@ -452,7 +551,8 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
                 .name = std::string{json::string_at(*o, "name")},
                 .context = json::int_at(*o, "context").value_or(0),
                 .max_output = json::int_at(*o, "max_output").value_or(0),
-                .created = json::int_at(*o, "created").value_or(0)};
+                .created = json::int_at(*o, "created").value_or(0),
+                .unfit = std::string{json::string_at(*o, "unfit")}};
     if (const auto* p = json::object_at(*o, "pricing")) {
         m.pricing = Pricing{.in = json::number_at(*p, "in").value_or(0),
                             .out = json::number_at(*p, "out").value_or(0),
@@ -464,6 +564,9 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
     }
     if (const auto* r = o->if_contains("reasoning"); r != nullptr && r->is_bool()) {
         m.reasoning = r->get_bool();
+    }
+    if (const auto* i = o->if_contains("images"); i != nullptr && i->is_bool()) {
+        m.images = i->get_bool();
     }
     return m;
 }
@@ -483,9 +586,6 @@ std::optional<Catalog::Stamped<std::vector<ModelInfo>>> Catalog::cached_list(
     }
     const auto fetched =
         SystemTime{std::chrono::seconds{json::int_at(*o, "fetched_at").value_or(0)}};
-    if (clock_.now() - fetched >= kTtl) {
-        return std::nullopt;
-    }
     std::vector<ModelInfo> out{};
     out.reserve(models->size());
     for (const auto& m : *models) {
@@ -535,69 +635,106 @@ void Catalog::apply_learned(const Endpoint& endpoint, std::vector<ModelInfo>& mo
     }
 }
 
-void Catalog::remember(std::string_view provider, const std::vector<ModelInfo>& models) {
+void Catalog::remember(std::string_view provider, Stamped<std::vector<ModelInfo>> list) {
     const std::scoped_lock lock(mutex_);
-    known_.insert_or_assign(std::string{provider}, models);
+    known_.insert_or_assign(std::string{provider}, std::move(list));
 }
 
-boost::asio::awaitable<std::expected<ModelsDev, Error>> Catalog::models_dev() {
-    auto dev = co_await stamped_models_dev();
-    if (!dev) {
-        co_return std::unexpected(std::move(dev.error()));
+bool Catalog::stale(std::string_view provider) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = known_.find(provider);
+    return it != known_.end() && expired(it->second.fetched);
+}
+
+void Catalog::begin_run() {
+    const std::scoped_lock lock(mutex_);
+    started_.clear();
+}
+
+std::optional<RunPrice> Catalog::run_price(std::string_view provider,
+                                           std::string_view model) const {
+    const auto latest = find(provider, model).and_then(&ModelInfo::pricing);
+    const std::scoped_lock lock(mutex_);
+    const std::pair key{std::string{provider}, std::string{model}};
+    auto at = started_.find(key);
+    if (at == started_.end()) {
+        if (!latest) {
+            return std::nullopt;
+        }
+        at = started_.emplace(key, *latest).first;
     }
-    co_return std::move(dev->value);
+    return RunPrice{.shown = at->second, .cap = dearer(at->second, latest.value_or(at->second))};
 }
 
 boost::asio::awaitable<std::expected<Catalog::Stamped<ModelsDev>, Error>>
-Catalog::stamped_models_dev(bool refetch) {
-    // v2: keyed "<seller>/<id>"; a v1 record (keyed by normalized id) is simply not read.
-    constexpr std::string_view kKey = "models.dev:v2";
-    if (const auto raw = refetch ? std::nullopt : cache_.get(kKey)) {
-        boost::system::error_code ec{};
-        const auto v = boost::json::parse(*raw, ec);
-        if (const auto* o = ec ? nullptr : v.if_object()) {
-            const auto fetched =
-                SystemTime{std::chrono::seconds{json::int_at(*o, "fetched_at").value_or(0)}};
-            const auto* models = json::object_at(*o, "models");
-            if (models != nullptr && clock_.now() - fetched < kTtl) {
-                ModelsDev out;
-                for (const auto& [key, m] : *models) {
-                    if (auto info = model_from_json(m)) {
-                        out.emplace(std::string{key}, std::move(*info));
-                    }
-                }
-                co_return Stamped{.value = std::move(out), .fetched = fetched};
+Catalog::models_dev(bool refetch) {
+    auto copy = refetch ? std::nullopt : cached_doc(cache_, kModelsDev);
+    if (!copy) {
+        auto fetched = co_await fetch_doc(transport_, cache_, clock_, kModelsDev);
+        if (!fetched) {
+            co_return std::unexpected(std::move(fetched.error()));
+        }
+        copy = std::move(*fetched);
+    }
+    Stamped<ModelsDev> out{.value = {}, .fetched = copy->fetched};
+    boost::system::error_code ec{};
+    const auto v = boost::json::parse(copy->digest, ec);
+    if (const auto* models = ec ? nullptr : v.if_object()) {
+        for (const auto& [key, m] : *models) {
+            if (auto info = model_from_json(m)) {
+                out.value.emplace(std::string{key}, std::move(*info));
             }
         }
     }
-    // Built before the co_await: GCC 16 ICEs on a braced header list inside it.
-    auto request = http_get(std::string{kModelsDevUrl}, {{"accept", "application/json"}});
-    auto r = co_await transport_.request(std::move(request));
-    if (!r) {
-        co_return std::unexpected(fetch_error(r.error(), "models.dev"));
+    co_return out;
+}
+
+boost::asio::awaitable<std::expected<Catalog::Stamped<ModelsDev>, Error>>
+Catalog::latest_models_dev() {
+    const auto copy = cached_doc(cache_, kModelsDev);
+    const bool ask =
+        !copy || (expired(copy->fetched) && claim_refresh(cache_, clock_.now(), kModelsDev.key));
+    if (ask) {
+        auto fetched = co_await models_dev(true);
+        if (fetched || !copy || fetched.error().kind == ErrorKind::cancelled) {
+            co_return fetched;
+        }
     }
-    if (r->status != 200) {
-        co_return std::unexpected(Error{.kind = ErrorKind::http,
-                                        .status = static_cast<int>(r->status),
-                                        .message = "models.dev",
-                                        .provider = "models.dev"});
+    co_return co_await models_dev(false);
+}
+
+boost::asio::awaitable<std::expected<void, Error>> Catalog::refresh(const Endpoint& endpoint) {
+    if (auto safe = check_endpoint(endpoint); !safe) {
+        co_return std::unexpected(std::move(safe.error()));
     }
-    auto parsed = parse_models_dev(r->body);
-    if (!parsed) {
-        co_return std::unexpected(Error{.kind = ErrorKind::http,
-                                        .status = 200,
-                                        .message = parsed.error(),
-                                        .provider = "models.dev"});
+    const auto take_new = [&] { // another process may have been at it
+        auto cached = cached_list(enriched_key(endpoint), endpoint, {});
+        if (!cached || expired(cached->fetched)) {
+            return false;
+        }
+        apply_learned(endpoint, cached->value);
+        remember(endpoint.name, std::move(*cached));
+        return true;
+    };
+    if (take_new() || !claim_refresh(cache_, clock_.now(), list_key(endpoint)) || take_new()) {
+        co_return std::expected<void, Error>{};
     }
-    boost::json::object models{};
-    for (const auto& [key, m] : *parsed) {
-        models[key] = to_json(m);
+    auto fetched = co_await fetch_list(endpoint);
+    if (!fetched) {
+        co_return std::unexpected(std::move(fetched.error()));
     }
-    const auto now = clock_.now();
-    cache_.put(kKey,
-               boost::json::serialize(boost::json::object{{"fetched_at", unix_seconds(now)},
-                                                          {"models", std::move(models)}}));
-    co_return Stamped{.value = std::move(*parsed), .fetched = now};
+    Stamped<std::vector<ModelInfo>> list{.value = std::move(*fetched), .fetched = clock_.now()};
+    cache_list(list_key(endpoint), endpoint, list);
+    auto dev = co_await latest_models_dev();
+    if (!dev) {
+        co_return std::unexpected(std::move(dev.error()));
+    }
+    enrich(list.value, dev->value, models_dev_seller(endpoint));
+    list.fetched = std::min(list.fetched, dev->fetched); // expires with the older
+    cache_list(enriched_key(endpoint), endpoint, list);
+    apply_learned(endpoint, list.value);
+    remember(endpoint.name, std::move(list));
+    co_return std::expected<void, Error>{};
 }
 
 boost::asio::awaitable<std::expected<std::vector<ModelInfo>, Error>>
@@ -680,8 +817,11 @@ Catalog::models(const Endpoint& endpoint) {
     auto enriched = cached_list(enriched_key(endpoint), endpoint, missed.unlisted);
     const auto answer = [&] {
         apply_learned(endpoint, enriched->value);
-        remember(endpoint.name, enriched->value);
-        return CatalogResult{.models = std::move(enriched->value)};
+        remember(endpoint.name, *enriched);
+        return CatalogResult{.models = std::move(enriched->value),
+                             .metadata_error = {},
+                             .fetched = enriched->fetched,
+                             .stale = expired(enriched->fetched)};
     };
     if (enriched && missed.unlisted.empty() && missed.unpriced.empty()) {
         co_return answer(); // the usual case: one read
@@ -730,16 +870,16 @@ Catalog::models(const Endpoint& endpoint) {
         } // else asked only for a price: the cached list still answers
     }
 
-    CatalogResult result{};
+    CatalogResult result{.models = {}, .metadata_error = {}, .fetched = list.fetched};
     auto models = list.value; // enriched from the raw list each time: enrich() keeps what is set
-    auto dev = co_await stamped_models_dev();
+    auto dev = co_await models_dev(false);
     if (dev) {
         enrich(models, dev->value, seller);
         // No price yet: ask for today's models.dev, unless the cached one is as new as the list
         // and under an hour old (a model nobody prices must not cost a download per start).
         if (!to_price(models).empty() &&
             (dev->fetched < list.fetched || clock_.now() - dev->fetched >= kRetry)) {
-            dev = co_await stamped_models_dev(true);
+            dev = co_await models_dev(true);
             if (dev) {
                 models = list.value;
                 enrich(models, dev->value, seller);
@@ -749,18 +889,17 @@ Catalog::models(const Endpoint& endpoint) {
         }
     }
     if (dev) {
-        cache_list(enriched_key(endpoint),
-                   endpoint,
-                   {.value = models,
-                    .fetched = std::min(list.fetched, dev->fetched)}); // expires with the older
+        result.fetched = std::min(list.fetched, dev->fetched); // expires with the older
+        cache_list(enriched_key(endpoint), endpoint, {.value = models, .fetched = result.fetched});
     } else if (dev.error().kind == ErrorKind::cancelled) {
         co_return std::unexpected(std::move(dev.error())); // cancelled, not a metadata outage
     } else {
         result.metadata_error = std::move(dev.error());
     }
     apply_learned(endpoint, models);
-    remember(endpoint.name, models);
+    remember(endpoint.name, {.value = models, .fetched = result.fetched});
     result.models = std::move(models);
+    result.stale = expired(result.fetched);
     co_return result;
 }
 
@@ -781,7 +920,7 @@ void Catalog::learn_context(const Endpoint& endpoint,
     learned[model] = context;
     cache_.put(key, boost::json::serialize(learned));
     if (const auto it = known_.find(endpoint.name); it != known_.end()) {
-        for (auto& m : it->second) {
+        for (auto& m : it->second.value) {
             if (m.id == model) {
                 m.context = context;
             }
@@ -792,7 +931,7 @@ void Catalog::learn_context(const Endpoint& endpoint,
 std::optional<ModelInfo> Catalog::find(std::string_view provider, std::string_view model) const {
     const std::scoped_lock lock(mutex_);
     if (const auto it = known_.find(provider); it != known_.end()) {
-        if (const auto* match = lookup(it->second, model).match; match != nullptr) {
+        if (const auto* match = lookup(it->second.value, model).match; match != nullptr) {
             if (!match->pricing) {
                 missed_[std::string{provider}].unpriced = model;
             }

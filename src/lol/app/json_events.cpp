@@ -108,7 +108,8 @@ void JsonEvents::session(std::string_view id, const Staff& staff) {
            {{"main", clean(staff.main)},
             {"worker", std::move(workers)},
             {"explore", clean(staff.explore)},
-            {"judge", clean(staff.judge)}}}});
+            {"judge", clean(staff.judge)},
+            {"plan", clean(staff.plan)}}}});
 }
 
 void JsonEvents::text(std::string_view agent, std::string_view delta) {

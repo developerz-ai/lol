@@ -69,7 +69,10 @@ provider::Error unknown_provider(std::string_view name) {
 }
 
 ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps)
-    : providers_(std::move(providers)), keys_(keys), deps_(deps), outages_(deps.observer) {
+    : providers_(std::move(providers))
+    , keys_(keys)
+    , deps_(std::move(deps))
+    , outages_(deps_.observer) {
 }
 
 const config::Provider* ModelHub::find(std::string_view name) const {
@@ -124,17 +127,35 @@ ModelHub::endpoint(std::string_view provider_name, std::string_view model) {
     co_return ep;
 }
 
-boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
-ModelHub::models(std::string_view provider_name) {
+boost::asio::awaitable<std::expected<provider::CatalogResult, provider::Error>>
+ModelHub::listing(std::string_view provider_name) {
     auto ep = co_await endpoint(provider_name, "");
     if (!ep) {
         co_return std::unexpected(std::move(ep.error()));
     }
     auto listed = co_await deps_.catalog.models(*ep);
+    if (listed && listed->stale && deps_.on_stale) {
+        deps_.on_stale(std::string{provider_name});
+    }
+    co_return listed;
+}
+
+boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
+ModelHub::models(std::string_view provider_name) {
+    auto listed = co_await listing(provider_name);
     if (!listed) {
         co_return std::unexpected(std::move(listed.error()));
     }
     co_return std::move(listed->models);
+}
+
+boost::asio::awaitable<std::expected<void, provider::Error>>
+ModelHub::refresh(std::string_view provider_name) {
+    auto ep = co_await endpoint(provider_name, "");
+    if (!ep) {
+        co_return std::unexpected(std::move(ep.error()));
+    }
+    co_return co_await deps_.catalog.refresh(*ep);
 }
 
 boost::asio::awaitable<std::expected<provider::Router*, provider::Error>>
@@ -211,7 +232,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             log::warn("asking again: {}", provider::describe(error));
             sink.on_restart();
             gap = kCutGaps.at(cuts++);
-        } else if (provider::is_retryable(error)) {
+        } else if (provider::is_retryable(error) && request.wait_out_outages) {
             if (!known_to_work(*ref)) {
                 const auto* configured = find(ref->provider);
                 error.message = std::format(

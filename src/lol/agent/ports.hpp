@@ -64,6 +64,15 @@ public:
     virtual boost::asio::awaitable<ModelLimits> limits(std::string /*model*/) {
         co_return ModelLimits{};
     }
+
+    // The model that does `ref`'s work for `agent` now: another one once lol's own pick did not
+    // work, or has spent what it may (docs/idea/04 § Auto staff).
+    [[nodiscard]] virtual std::string acting(std::string_view ref, std::string_view /*agent*/) {
+        return std::string{ref};
+    }
+
+    // `ref` answers, but not usefully: an agent leaves it for its next model.
+    virtual void give_up(std::string_view /*ref*/, std::string_view /*why*/) {}
 };
 
 // An already-computed value as an awaitable: a synchronous body behind a coroutine interface,

@@ -149,6 +149,7 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
         body["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
     }
 
+    detail::add_data_policy(body, endpoint, request);
     return detail::json_post(api_url(endpoint.base_url, "/messages"),
                              body,
                              auth_headers(Dialect::anthropic, endpoint.key));

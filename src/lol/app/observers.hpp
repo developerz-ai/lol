@@ -95,6 +95,12 @@ public:
 
     [[nodiscard]] Totals totals() const;
 
+    // A run starts: by_model() counts from here.
+    void begin_run();
+    // `models: glm-5.4 $0.41 · claude-fable-5.2 $0.62`, the dearest first; empty when the run so
+    // far used one model. A model whose cost is unknown shows its tokens.
+    [[nodiscard]] std::string by_model() const;
+
     // What --max-cost still allows; nullopt without a cap. It goes by what the cap counts, which
     // is more than `cost_usd` says when a price is missing.
     [[nodiscard]] std::optional<double> left_usd() const;
@@ -107,7 +113,15 @@ private:
     Record record_;
     Parked parked_;
     mutable std::mutex mutex_;
+    static void add(Totals& totals, bool& unpriced, const provider::UsageRecord& record);
+
+    struct PerModel {
+        Totals totals;
+        bool unpriced = false;
+    };
+
     Totals totals_;
+    std::map<std::string, PerModel> run_;              // by model id
     bool unpriced_ = false;                            // some reply had no known cost
     double ceiling_usd_ = 0;                           // what the cap compares with
     std::optional<provider::SystemTime> parked_until_; // said once, not by every agent that parks

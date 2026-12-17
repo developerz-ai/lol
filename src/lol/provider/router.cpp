@@ -70,10 +70,9 @@ void Router::report_usage(const Target& target, const Usage& usage) const {
     const bool reported = usage != Usage{};
     // No usage event: the turn's size is unknown, so its cost is too (never a made-up $0).
     if (deps_.catalog != nullptr && reported) {
-        if (const auto info = deps_.catalog->find(target.provider->name(), target.model);
-            info && info->pricing) {
-            record.cost_usd = cost_of(usage, *info->pricing);
-            record.ceiling_usd = cost_ceiling(usage, *info->pricing);
+        if (const auto price = deps_.catalog->run_price(target.provider->name(), target.model)) {
+            record.cost_usd = cost_of(usage, price->shown);
+            record.ceiling_usd = cost_ceiling(usage, price->cap);
         }
     }
     deps_.listener->on_usage(record);
@@ -89,9 +88,8 @@ void Router::report_cut(const Target& target, const Error& error) const {
                        .model = target.model,
                        .usage = error.usage};
     if (deps_.catalog != nullptr) {
-        if (const auto info = deps_.catalog->find(target.provider->name(), target.model);
-            info && info->pricing) {
-            record.ceiling_usd = cost_ceiling(error.at_most, *info->pricing);
+        if (const auto price = deps_.catalog->run_price(target.provider->name(), target.model)) {
+            record.ceiling_usd = cost_ceiling(error.at_most, price->cap);
         }
     }
     deps_.listener->on_usage(record);

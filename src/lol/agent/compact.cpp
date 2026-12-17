@@ -275,10 +275,11 @@ Compactor::summarise(std::vector<provider::Message>& history,
     // newest part that fits next to the prompt and system text), then the compact prompt last.
     const auto reserved = bytes_to_tokens(prompt_.size() + system.size()) + 16;
     provider::Request req;
+    const auto model = model_();
     auto budget = input_budget_;
     bool sees = false; // pictures go only to a model known to take them: a refusal ends the run
     if (budget == 0) {
-        const auto limits = co_await provider_.limits(model_);
+        const auto limits = co_await provider_.limits(model);
         sees = limits.images == true;
         if (limits.max_output > 0) {
             req.max_tokens = std::min(req.max_tokens, limits.max_output);
@@ -301,7 +302,7 @@ Compactor::summarise(std::vector<provider::Message>& history,
     } else {
         request_msgs.push_back(user_message(prompt_));
     }
-    req.model = model_;
+    req.model = model;
     req.system = std::string(system);
     req.messages = std::move(request_msgs);
     provider::NullSink sink; // the summary goes into the history: nobody watches it type

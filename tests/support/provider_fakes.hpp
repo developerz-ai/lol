@@ -206,6 +206,16 @@ public:
     void put(std::string_view key, std::string_view value) override {
         values.insert_or_assign(std::string{key}, std::string{value});
     }
+
+    [[nodiscard]] bool replace_if(std::string_view key,
+                                  const std::optional<std::string>& expected,
+                                  std::string_view value) override {
+        if (get(key) != expected) {
+            return false;
+        }
+        put(key, value);
+        return true;
+    }
 };
 
 // Records events as readable lines: "text:Hello", "tool_start:id:name", "stop:tool_use", …

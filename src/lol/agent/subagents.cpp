@@ -27,7 +27,10 @@ constexpr std::array kBuiltinRoles = {
     std::string_view{"worker"},
     std::string_view{"explore"},
     std::string_view{"review"},
+    std::string_view{"plan"},
 };
+
+constexpr std::string_view kPlanFiles = "docs/plans/**";
 
 bool read_only_role(std::string_view role) {
     return role == "explore" || role == "review";
@@ -40,8 +43,9 @@ boost::json::object task_schema() {
         {"properties",
          boost::json::object{
              {"role",
-              boost::json::object{{"type", "string"},
-                                  {"description", "worker | explore | review | a repo role"}}},
+              boost::json::object{
+                  {"type", "string"},
+                  {"description", "worker | explore | review | plan | a repo role"}}},
              {"prompt", str},
              {"why",
               boost::json::object{{"type", "string"}, {"description", "what the answer feeds"}}},
@@ -101,6 +105,7 @@ struct Hive::Member {
     std::unique_ptr<Agent> agent;
     std::shared_ptr<Mailbox> inbox;
     bool busy = false;
+    int sent_back = 0;             // follow-ups: how often its work did not pass
     bool cancel_requested = false; // Esc before the agent existed: honoured once it does
 };
 
@@ -202,7 +207,8 @@ LocalTool Hive::task_tool() {
     LocalTool t;
     t.def.name = "task";
     t.def.description =
-        "Spawn a subagent (role worker, explore, review, or a repo role) with its own context; "
+        "Spawn a subagent (role worker, explore, review, plan, or a repo role) with its own "
+        "context; "
         "returns its final report. files_owned is its exclusive edit set. background: true returns "
         "at once and the report arrives as mail. id: a follow-up to an agent that already holds "
         "those paths. Many task calls in one step run in parallel, up to the width cap.";
@@ -356,7 +362,7 @@ Hive::spawn(const boost::json::object& args) {
     }
     const auto* role_def = deps_.roles.find(role);
     if (role_def == nullptr && std::ranges::find(kBuiltinRoles, role) == kBuiltinRoles.end()) {
-        std::string known = "worker, explore, review";
+        std::string known = "worker, explore, review, plan";
         for (const auto& r : deps_.roles.roles) {
             known += ", " + r.name;
         }
@@ -380,12 +386,17 @@ Hive::spawn(const boost::json::object& args) {
             std::format("role {} is read-only: give it no files_owned", role));
     }
 
+    const bool plans = role == "plan" && role_def == nullptr;
+    if (plans && files.empty()) {
+        files.emplace_back(kPlanFiles);
+    }
+
     auto member = std::make_shared<Member>();
     member->role = role;
     member->files = files;
 
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
-    member->models = deps_.staff.models_for(read_only ? std::string_view(role) : "worker");
+    member->models = deps_.staff.models_for(read_only || plans ? std::string_view(role) : "worker");
     auto pick = arg_string(args, "model");
     if (pick.empty() && role_def != nullptr) {
         pick = role_def->model;
@@ -461,6 +472,9 @@ Hive::spawn(const boost::json::object& args) {
                       &deps_.ownership,
                       [m = member.get()] { return Pins{.goal = m->brief}; }};
     auto agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
+    if (!read_only && !plans) {
+        deps_.staff.worked(member->models.front()); // whoever judges is of another family
+    }
     {
         std::scoped_lock lock(mu_);
         member->agent = std::move(agent);
@@ -609,6 +623,22 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                      ended};
 }
 
+void Hive::escalate(Member& member) {
+    const std::string from{member.agent->model()};
+    const auto models = deps_.staff.models_for("plan");
+    if (!deps_.staff.picked(from) || models.front() == from) {
+        return; // the user's choice, or nothing above it
+    }
+    member.models = models;
+    member.agent->use_models(models);
+    deps_.staff.worked(models.front());
+    deps_.observer.on_notice(std::format("{} failed its check {} times on {}: {} takes over",
+                                         member.name,
+                                         kFailedChecks,
+                                         from,
+                                         models.front()));
+}
+
 asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const CallContext& ctx) {
     auto prompt = arg_string(call.args, "prompt");
     if (prompt.empty()) {
@@ -643,6 +673,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         member->cancel_requested = false;
         member->agent->clear_cancel(); // a new turn for an agent Esc stopped earlier
         brief = prompt; // it keeps its context; the follow-up is just the next user turn
+        if (++member->sent_back == kFailedChecks && !read_only_role(member->role)) {
+            escalate(*member);
+        }
     } else {
         auto spawned = co_await spawn(call.args);
         if (!spawned) {
@@ -650,6 +683,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         }
         member = *spawned;
         std::string task_text = prompt;
+        if (member->role == "plan" && deps_.roles.find("plan") == nullptr) {
+            task_text = setup_.plan_brief + "\n\n" + prompt;
+        }
         if (const auto* def = deps_.roles.find(member->role);
             def != nullptr && !def->body.empty()) {
             task_text = def->body + "\n\n" + prompt;

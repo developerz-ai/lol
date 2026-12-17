@@ -25,11 +25,15 @@
 namespace lol::agent {
 
 inline constexpr std::size_t kDefaultWidth = 6;
+// A worker on a cheap pick that is sent back this often has failed its check as often: the
+// planner's model goes on from its findings, instead of more cheap attempts.
+inline constexpr int kFailedChecks = 2;
 
 struct HiveSetup {
     std::size_t width = kDefaultWidth;
     std::string system;         // the main system prompt: one cached prefix for every agent
     std::string brief_template; // prompts/subagent.md
+    std::string plan_brief;     // prompts/plan.md, in front of a planner's task
     int max_tokens = 32000;
     std::int64_t window = 128'000;
     CompactPolicy compact;
@@ -109,6 +113,9 @@ private:
         std::string text;
         bool ok = false;
     };
+
+    // The planner's model takes over a worker that lol picked; the caller holds mu_.
+    void escalate(Member& member);
 
     boost::asio::awaitable<Report> run_member(std::shared_ptr<Member> member, std::string brief);
 

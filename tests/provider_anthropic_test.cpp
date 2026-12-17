@@ -191,3 +191,25 @@ TEST_CASE("anthropic decoder: a body cut after message_delta claims no stop",
     decoder->on_event("message_stop", R"({"type":"message_stop"})", sink);
     CHECK(sink.lines.back() == "stop:end_turn");
 }
+
+TEST_CASE("a model lol picked goes only to hosts that keep nothing, where the gateway can ask",
+          "[provider][anthropic][chat][staff]") {
+    auto request = conversation();
+    auto endpoint = anthropic_endpoint();
+    const auto policy = [&](Dialect dialect) {
+        endpoint.dialect = dialect;
+        const auto sent = body_of(encode(endpoint, request));
+        const auto* provider = sent.as_object().if_contains("provider");
+        return provider != nullptr ? boost::json::serialize(*provider) : std::string{};
+    };
+    for (const auto dialect :
+         {Dialect::anthropic, Dialect::openai_chat, Dialect::openai_responses}) {
+        request.deny_data_collection = true;
+        endpoint.base_url = "https://llm.example.test"; // it may refuse a field it does not know
+        CHECK(policy(dialect).empty());
+        endpoint.base_url = "https://openrouter.ai/api/v1";
+        CHECK(policy(dialect) == R"({"data_collection":"deny"})");
+        request.deny_data_collection = false; // a model the user named: their terms, their choice
+        CHECK(policy(dialect).empty());
+    }
+}

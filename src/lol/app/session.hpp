@@ -11,15 +11,19 @@
 #include "lol/agent/staff.hpp"
 #include "lol/agent/subagents.hpp"
 #include "lol/agent/toolset.hpp"
+#include "lol/app/auto_staff.hpp"
 #include "lol/app/error.hpp"
 #include "lol/app/guard.hpp"
 #include "lol/app/kv_cache.hpp"
+#include "lol/app/list_refresher.hpp"
 #include "lol/app/live_scrubber.hpp"
 #include "lol/app/model_hub.hpp"
+#include "lol/app/models.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/pulser.hpp"
 #include "lol/app/run_facts.hpp"
 #include "lol/app/shell.hpp"
+#include "lol/app/staffed_model.hpp"
 #include "lol/app/startup.hpp"
 #include "lol/app/tool_services.hpp"
 #include "lol/app/toolbox.hpp"
@@ -91,13 +95,6 @@ struct Outcome {
     std::string report;
     bool paused = false;   // Esc ended the step: the next plain line goes on with the same run
     std::string blocked{}; // only a person can fix it (payment, a refused key), and what it is
-};
-
-// What the configured providers serve now (cached 24 h).
-struct ModelListing {
-    std::vector<config::CatalogProvider> providers; // those that answered, in configured order
-    std::vector<std::string> failed;                // `name: why` for the others
-    std::vector<std::string> without_list; // of those, the endpoints that have no model list
 };
 
 // The composition root of one lol session: config, keys, lol.db, the network, the model hub,
@@ -226,7 +223,7 @@ public:
     [[nodiscard]] std::string fuel() const;
 
     // The compact role's model. Any thread.
-    [[nodiscard]] std::string compact_model() const { return staff_board_->base().compact; }
+    [[nodiscard]] std::string compact_model() const { return staff_board_->model_for("compact"); }
 
     // Every role's model. Any thread.
     [[nodiscard]] agent::Staff staff_now() const { return staff_board_->current(); }
@@ -236,17 +233,10 @@ public:
     // The main model's ref. Any thread.
     [[nodiscard]] std::string model() const;
 
-    // `/model`, between runs only, on the thread that calls run_line or while it is idle.
-    // `only`: that provider alone, so a slow one nobody named is not waited for. `wanted`: names
-    // the caller will match; one the cached lists lack has the providers asked once more.
-    [[nodiscard]] ModelListing list_models(std::string_view only = {},
-                                           std::span<const std::string> wanted = {});
-    // The provider a full ref names; empty when `text` is no full ref.
-    [[nodiscard]] std::string provider_of(std::string_view text) const;
-    // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
-    [[nodiscard]] std::expected<std::string, Error> match_model(std::string_view text,
-                                                                const ModelListing& listing) const;
-    // Every role runs on `ref` from the next line on, and it becomes the default of later
+    [[nodiscard]] Models& models() { return *models_; }
+
+    // `/model`, between runs only, on the thread that calls run_line or while it is idle:
+    // every role runs on `ref` from the next line on, and it becomes the default of later
     // sessions (lol.db). On an error the session keeps its model.
     [[nodiscard]] std::expected<void, Error> switch_model(const std::string& ref);
 
@@ -258,7 +248,11 @@ public:
 
     [[nodiscard]] Ledger& ledger() { return *ledger_; }
 
-    [[nodiscard]] ModelHub& hub() { return *hub_; }
+    // Who does what when lol picked models; empty when main does it all. Any thread.
+    [[nodiscard]] std::string staff_line() const { return staff_board_->summary(); }
+
+    // For calls beside a run (the pulse).
+    [[nodiscard]] agent::Model& model_calls() { return *staffed_; }
 
     // The price of a usage on a model ref, when the catalog knows it (never a fake 0).
     [[nodiscard]] std::optional<double> price(std::string_view model_ref,
@@ -269,7 +263,12 @@ public:
     // How far the run is, by what it did.
     [[nodiscard]] std::shared_ptr<const RunFacts> facts() const { return facts_; }
 
-    [[nodiscard]] const agent::Staff& staff() const { return staff_; }
+    // What each role runs on now. Any thread.
+    [[nodiscard]] agent::Staff staff() const { return staff_board_->running(); }
+
+    // Before a run: lol's picks, once per main model, and what set_models changed for the session
+    // since the last one. run_line() does it, too.
+    [[nodiscard]] std::expected<void, Error> adopt_staff();
 
     [[nodiscard]] store::Db& db() { return *db_; }
 
@@ -315,8 +314,6 @@ private:
     [[nodiscard]] std::expected<void, Error> choose_models();
     [[nodiscard]] std::expected<void, Error> open_tools();
     [[nodiscard]] std::expected<void, Error> open_agent(agent::Observer* ui);
-    // Refuses `model` under --max-cost when its price is unknown.
-    [[nodiscard]] std::expected<void, Error> check_price(const std::string& model);
 
     // What is built for one staff, and rebuilt when /model or set_models changes it.
     struct Crew {
@@ -351,29 +348,23 @@ private:
     void news();
     void listen_for_news();
 
-    [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff);
+    [[nodiscard]] std::expected<Crew, Error> crew_for(const agent::Staff& staff, std::string brief);
     // Moves the session to `staff`: the next run and the agents it spawns use it. Background
     // agents already running finish on what they started with.
     void install(Crew crew, agent::Staff staff);
-    // Before a run: what set_models changed for the session since the last one.
-    [[nodiscard]] std::expected<void, Error> adopt_staff();
+    void open_staff();
+    // The default of later sessions; `just` = with every role on it.
+    [[nodiscard]] std::expected<void, std::string> save_default(const std::string& model,
+                                                                bool just);
+    // In the background, when nobody else is at it.
+    void refresh_list(const std::string& provider);
     [[nodiscard]] std::expected<void, Error> open_record();
     // The session `-c` / `-r` names here.
     [[nodiscard]] std::expected<store::Session, Error> choose_resumed();
     // A resumed session goes on with its own model, unless -m names one.
     [[nodiscard]] std::expected<void, Error> resume_model(const std::string& model);
-    // `tool`, with the provider catalogs read first when a model name in its call is fuzzy.
-    [[nodiscard]] agent::LocalTool with_catalog(agent::LocalTool tool);
-    using ToolRun = decltype(agent::LocalTool::run);
-    static boost::asio::awaitable<agent::CallOutcome>
-    run_with_catalog(Session& s, ToolRun run, provider::ToolCall call, agent::CallContext ctx);
     static boost::asio::awaitable<std::expected<void, std::string>>
     compact_history(Session& s, std::vector<provider::Message>& history);
-    static boost::asio::awaitable<ModelListing> list_on_pool(Session& s,
-                                                             std::vector<std::string> wanted);
-    [[nodiscard]] ModelListing list_once(std::string_view only);
-    [[nodiscard]] std::vector<std::string> fuzzy_models(const boost::json::object& args) const;
-    [[nodiscard]] std::string profile_in_use() const;
     void start_background();
     // The first line typed names the session in the `-r` picker.
     void title_session(std::string_view line);
@@ -442,9 +433,11 @@ private:
     std::unique_ptr<provider::Catalog> catalog_;
     std::unique_ptr<Ledger> ledger_;
     std::unique_ptr<ModelHub> hub_;
+    std::unique_ptr<ListRefresher> refresher_; // set once, right after hub_
     std::string main_model_;
-    agent::Staff staff_{};
+    std::unique_ptr<Models> models_;
     agent::Asker* asker_ = nullptr;
+    bool auto_staff_ = false; // LOL_AUTO_STAFF=1
 
     std::unique_ptr<NetWebHttp> web_http_;
     std::unique_ptr<tools::web::SearchBackend> search_;
@@ -503,10 +496,11 @@ private:
     std::unique_ptr<agent::ProjectContext> project_;
     std::unique_ptr<SkillIndex> skills_; // reads project_ and library_
     Fanout fanout_;
-    class Resolver;
-    std::unique_ptr<Resolver> resolver_;
     std::shared_ptr<RunFacts> facts_; // fanout_'s first sink; the board reads it, too
     std::unique_ptr<agent::StaffBoard> staff_board_;
+    std::optional<agent::StaffPicks> resumed_picks_;
+    std::unique_ptr<AutoStaff> auto_staff_;
+    std::unique_ptr<StaffedModel> staffed_; // every agent's way to the hub
     std::unique_ptr<agent::PostOffice> post_;
     std::unique_ptr<agent::Ownership> ownership_;
     std::vector<std::unique_ptr<agent::Compactor>> compactors_; // the last is in use; a background

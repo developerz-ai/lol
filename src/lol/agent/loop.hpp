@@ -155,6 +155,9 @@ public:
         return strand_;
     }
 
+    // Goes on with other models, its context kept. Between runs only.
+    void use_models(std::vector<std::string> models);
+
     void set_compact_policy(CompactPolicy policy) { spec_.compact = policy; }
 
 private:

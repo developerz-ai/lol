@@ -22,6 +22,17 @@ void DbKvCache::put(std::string_view key, std::string_view value) {
     }
 }
 
+bool DbKvCache::replace_if(std::string_view key,
+                           const std::optional<std::string>& expected,
+                           std::string_view value) {
+    const std::scoped_lock lock(mutex_);
+    auto replaced = store::kv::replace_if(db_, key, expected, value);
+    if (!replaced) {
+        log::warn("kv replace {}: {}", key, replaced.error().message);
+    }
+    return replaced.value_or(false);
+}
+
 namespace {
 
 update::Error io_error(const store::Error& e) {

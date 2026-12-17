@@ -3,36 +3,43 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <format>
 
 namespace lol::agent {
 
 namespace {
 
+// The roles a model can be named for, main apart.
+constexpr std::array kRoles{std::string_view{"compact"},
+                            std::string_view{"explore"},
+                            std::string_view{"judge"},
+                            std::string_view{"plan"},
+                            std::string_view{"worker"}};
+
 boost::json::object set_models_schema() {
-    auto ref = boost::json::object{{"type", "string"}};
+    const auto one_of = [](boost::json::array values) {
+        return boost::json::object{{"type", "string"}, {"enum", std::move(values)}};
+    };
+    auto until = one_of({"command", "exit", "always"});
+    until["description"] = "default command; always: \"from now on\", \"always\"";
     return boost::json::object{
         {"type", "object"},
         {"properties",
          boost::json::object{
-             {"roles",
-              boost::json::object{
-                  {"type", "object"},
-                  {"properties",
-                   boost::json::object{
-                       {"main", ref},
-                       {"worker", boost::json::object{{"type", "array"}, {"items", ref}}},
-                       {"explore", ref},
-                       {"judge", ref},
-                       {"compact", ref},
-                   }},
-              }},
-             {"scope",
+             {"role", one_of({"all", "main", "plan", "worker", "explore", "judge", "compact"})},
+             {"model",
               boost::json::object{{"type", "string"},
-                                  {"enum", boost::json::array{"command", "session", "persist"}}}},
-             {"only", ref},
+                                  {"description", "several workers: comma-separated"}}},
+             {"until", std::move(until)},
          }},
+        {"required", boost::json::array{"role", "model"}},
     };
+}
+
+std::string_view text_at(const boost::json::object& args, std::string_view key) {
+    const auto* v = args.if_contains(key);
+    return v != nullptr && v->is_string() ? std::string_view(v->get_string()) : std::string_view{};
 }
 
 std::string short_name(std::string_view id) {
@@ -42,7 +49,7 @@ std::string short_name(std::string_view id) {
 
 // What the answer must not claim: a running command keeps its main agent, its judge and its
 // compactor, and only the main model is saved. Empty when the change is all in force.
-std::string not_yet(const Staff& asked, const Staff& running, std::string_view scope) {
+std::string not_yet(const Staff& asked, const Staff& running, std::string_view until, bool just) {
     std::string kept;
     const auto keep = [&kept](std::string_view role, const std::string& to, const std::string& on) {
         if (to != on) {
@@ -55,13 +62,14 @@ std::string not_yet(const Staff& asked, const Staff& running, std::string_view s
     std::string out;
     if (!kept.empty()) {
         out = ". NOT switched while this command runs: " + kept;
-        out += scope == "command"
+        out += until == "command"
                    ? ". Tell the user; to move them: /model <ref> (every role, saved as the "
-                     "default), or scope session, which applies from the user's next message"
+                     "default), or until exit, which applies from the user's next message"
                    : ". Tell the user: the change applies from their next message";
     }
-    if (scope == "persist") {
-        out += ". Saved for later sessions: the main model only; they start with every role on it";
+    if (until == "always") {
+        out += just ? ". Saved for later sessions: every role on the main model"
+                    : ". Saved for later sessions: the main model only, not the other roles";
     }
     return out;
 }
@@ -83,63 +91,140 @@ std::string Staff::line() const {
     return out;
 }
 
-Staff auto_staff(const CatalogModel& main, std::span<const CatalogModel> catalog) {
-    Staff s{main.id, {main.id}, main.id, main.id, main.id};
-    const CatalogModel* cheap = nullptr;
-    const CatalogModel* judge = nullptr;
-    for (const auto& m : catalog) {
-        if (m.profile != main.profile || !m.tool_calling) {
-            continue;
-        }
-        if (m.context >= 128'000 && m.price_in &&
-            (cheap == nullptr || !cheap->price_in || *m.price_in < *cheap->price_in)) {
-            cheap = &m;
-        }
-        if (m.family != main.family &&
-            (judge == nullptr || m.price_in.value_or(0) > judge->price_in.value_or(0))) {
-            judge = &m;
+std::vector<std::string> model_refs(std::string_view text) {
+    std::vector<std::string> refs;
+    while (!text.empty()) {
+        const auto comma = std::min(text.find(','), text.size());
+        auto ref = text.substr(0, comma);
+        text.remove_prefix(std::min(comma + 1, text.size()));
+        const auto first = ref.find_first_not_of(' ');
+        if (first != std::string_view::npos) {
+            refs.emplace_back(ref.substr(first, ref.find_last_not_of(' ') - first + 1));
         }
     }
-    if (cheap != nullptr) {
-        s.explore = cheap->id;
-        s.compact = cheap->id;
-    }
-    if (judge != nullptr) {
-        s.judge = judge->id;
-    }
-    return s;
+    return refs;
 }
 
 StaffBoard::StaffBoard(Staff base, const ModelResolver& resolver, Persist persist)
-    : resolver_(resolver), persist_(std::move(persist)), base_(std::move(base)), running_(base_) {
+    : resolver_(resolver)
+    , persist_(std::move(persist))
+    , base_{.staff = std::move(base), .said = {}}
+    , running_(base_.staff) {
+}
+
+bool StaffBoard::picks_hold(const Words& words) const {
+    return picks_.main && picks_.main->ref == words.staff.main;
+}
+
+Staff StaffBoard::filled(const Words& words) const {
+    auto staff = words.staff;
+    if (staff.plan.empty()) {
+        staff.plan = staff.main;
+    }
+    if (picks_hold(words)) {
+        const auto fill = [&](std::string_view role, std::string& to, const std::string& pick) {
+            if (!words.said.contains(role)) {
+                to = usable(pick) ? pick : staff.main;
+            }
+        };
+        fill("plan", staff.plan, picks_.plan);
+        fill("explore", staff.explore, picks_.explore);
+        fill("compact", staff.compact, picks_.compact);
+        if (!words.said.contains("worker")) {
+            staff.worker = {usable(picks_.worker) ? picks_.worker : staff.main};
+        }
+    }
+    return staff;
+}
+
+std::string StaffBoard::judge_for(const Words& words) const {
+    // Nobody but main worked: a small task, and it stays on main.
+    if (words.said.contains("judge") || !picks_hold(words) || worked_.empty()) {
+        return words.staff.judge;
+    }
+    auto fit = picks_;
+    std::erase_if(fit.judges, [&](const Pick& p) { return !usable(p.ref); });
+    return fit.judge_of(worked_, words.staff.main);
 }
 
 Staff StaffBoard::current() const {
-    std::scoped_lock lock(mu_);
-    return command_.value_or(base_);
+    const std::scoped_lock lock(mu_);
+    return filled(command_.value_or(base_));
 }
 
 Staff StaffBoard::base() const {
-    std::scoped_lock lock(mu_);
-    return base_;
+    const std::scoped_lock lock(mu_);
+    return filled(base_);
 }
 
-void StaffBoard::begin_command(Staff running) {
-    std::scoped_lock lock(mu_);
-    running_ = std::move(running);
+Staff StaffBoard::running() const {
+    const std::scoped_lock lock(mu_);
+    return running_;
+}
+
+void StaffBoard::run_on(Staff staff) {
+    const std::scoped_lock lock(mu_);
+    running_ = std::move(staff);
+    running_said_ = base_.said;
+}
+
+bool StaffBoard::pick_compacts(const Words& words) const {
+    return !words.said.contains("compact") && picks_hold(words) &&
+           words.staff.compact == picks_.compact;
+}
+
+StaffBoard::Words StaffBoard::in_force() const {
+    Words words{.staff = running_, .said = running_said_};
+    // Words said while a command runs cannot move what runs, but they end lol's own picks at once:
+    // after "just opus" nothing more goes to a model the user did not name.
+    const auto& latest = command_ ? *command_ : base_;
+    if (latest.said.contains("judge")) {
+        words.said.emplace("judge"); // judge_for() leaves the picks alone then
+    }
+    if (latest.said.contains("compact") && pick_compacts(words)) {
+        words.staff.compact = words.staff.main;
+        words.said.emplace("compact");
+    }
+    return words;
+}
+
+std::string StaffBoard::judge_now() const {
+    const std::scoped_lock lock(mu_);
+    return judge_for(in_force());
+}
+
+std::string StaffBoard::compact_now() const {
+    const std::scoped_lock lock(mu_);
+    const auto model = in_force().staff.compact;
+    return usable(model) ? model : running_.main;
+}
+
+std::string StaffBoard::model_for(std::string_view role) {
+    return models_for(role).front();
 }
 
 std::vector<std::string> StaffBoard::models_for(std::string_view role) {
-    std::scoped_lock lock(mu_);
-    const auto& s = command_ ? *command_ : base_;
+    const std::scoped_lock lock(mu_);
+    const auto& words = command_ ? *command_ : base_;
+    const auto s = filled(words);
+    const auto with_main = [&](std::string_view key, std::string model) {
+        std::vector<std::string> out{std::move(model)};
+        if (!words.said.contains(key) && out.front() != s.main && picks_hold(words)) {
+            out.push_back(s.main);
+        }
+        return out;
+    };
     if (role == "main") {
         return {s.main};
     }
     if (role == "explore") {
-        return {s.explore};
+        return with_main(role, s.explore);
+    }
+    if (role == "plan") {
+        return with_main(role, s.plan);
     }
     if (role == "judge" || role == "review") {
-        return {s.judge};
+        return with_main("judge", judge_for(words));
     }
     if (role == "compact") {
         return {s.compact};
@@ -147,6 +232,9 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
     // worker and custom roles: rotate, then fall back through the rest of the list.
     if (s.worker.empty()) {
         return {s.main};
+    }
+    if (s.worker.size() == 1) {
+        return with_main("worker", s.worker.front());
     }
     auto first = next_worker_++ % s.worker.size();
     std::vector<std::string> out;
@@ -157,135 +245,224 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
 }
 
 void StaffBoard::end_command() {
-    std::scoped_lock lock(mu_);
+    const std::scoped_lock lock(mu_);
     command_.reset();
 }
 
-std::expected<std::string, std::string> StaffBoard::apply(const boost::json::object& args) {
-    auto scope = std::string("command");
-    if (const auto* s = args.if_contains("scope"); s != nullptr && s->is_string()) {
-        scope = std::string(s->get_string());
-    }
-    if (scope != "command" && scope != "session" && scope != "persist") {
-        return std::unexpected("scope must be command, session or persist");
-    }
-    std::vector<std::string> notes;
-    auto resolve = [&](const boost::json::value& v) -> std::expected<std::string, std::string> {
-        if (!v.is_string()) {
-            return std::unexpected("a model ref must be a string");
-        }
-        auto ref = std::string_view(v.get_string());
-        auto id = resolver_.resolve(ref);
-        if (id) {
-            notes.push_back(std::format("{} → {}", ref, *id));
-        }
-        return id;
-    };
+void StaffBoard::main_is(const std::string& ref) {
+    const std::scoped_lock lock(mu_);
+    base_ = {.staff = Staff::all(ref), .said = {}};
+    command_.reset();
+}
 
-    // A command-scoped change edits what is in force now; a session or persisted one edits the
-    // base, so a temporary command override never leaks into it (or into the saved config).
-    Staff staff;
-    Staff running;
-    {
-        std::scoped_lock lock(mu_);
-        staff = scope == "command" && command_ ? *command_ : base_;
-        running = running_;
+void StaffBoard::keep_all_on_main() {
+    const std::scoped_lock lock(mu_);
+    base_.said = {kRoles.begin(), kRoles.end()};
+    running_said_ = base_.said;
+}
+
+bool StaffBoard::wants_picks() const {
+    const std::scoped_lock lock(mu_);
+    return base_.said.size() < kRoles.size() && picked_for_ != base_.staff.main;
+}
+
+void StaffBoard::offer(StaffPicks picks) {
+    const std::scoped_lock lock(mu_);
+    picked_for_ = base_.staff.main;
+    picks_ = std::move(picks);
+}
+
+StaffPicks StaffBoard::picks() const {
+    const std::scoped_lock lock(mu_);
+    return picks_;
+}
+
+bool StaffBoard::picked(std::string_view ref) const {
+    const std::scoped_lock lock(mu_);
+    if (!picks_.main || ref == picks_.main->ref) {
+        return false;
     }
-    if (const auto* only = args.if_contains("only"); only != nullptr && !only->is_null()) {
-        auto id = resolve(*only);
+    const auto is = [&](const Pick& p) { return p.ref == ref; };
+    return ref == picks_.plan || ref == picks_.worker || ref == picks_.explore ||
+           ref == picks_.compact || std::ranges::any_of(picks_.judges, is) ||
+           std::ranges::any_of(picks_.choices, is);
+}
+
+bool StaffBoard::bar(const std::string& ref) {
+    const std::scoped_lock lock(mu_);
+    return barred_.insert(ref).second;
+}
+
+bool StaffBoard::barred(std::string_view ref) const {
+    const std::scoped_lock lock(mu_);
+    return barred_.contains(ref);
+}
+
+void StaffBoard::begin_run() {
+    const std::scoped_lock lock(mu_);
+    worked_.clear();
+}
+
+void StaffBoard::worked(const std::string& ref) {
+    const std::scoped_lock lock(mu_);
+    if (!std::ranges::contains(worked_, ref)) {
+        worked_.push_back(ref);
+    }
+}
+
+std::string StaffBoard::summary() const {
+    const std::scoped_lock lock(mu_);
+    if (!picks_hold(base_) || !picks_.any() || base_.said.size() == kRoles.size()) {
+        return {};
+    }
+    const auto s = filled(base_);
+    return std::format("staff: plan {} · worker {} · explore {} · judge {} ({})",
+                       short_name(s.plan),
+                       short_name(s.worker.empty() ? s.main : s.worker.front()),
+                       short_name(s.explore),
+                       base_.said.contains("judge") ? short_name(s.judge)
+                                                    : "of another family than the worker",
+                       provider::ScoreIndex::kCredit);
+}
+
+std::string StaffBoard::brief() const {
+    const std::scoped_lock lock(mu_);
+    const auto s = filled(base_);
+    if (!picks_hold(base_) || !picks_.any() || base_.said.size() == kRoles.size()) {
+        return s.line();
+    }
+    return staff_brief(s, picks_, base_.said.contains("judge"));
+}
+
+void StaffBoard::put(Words& words, std::string_view role, const std::vector<std::string>& refs) {
+    auto& staff = words.staff;
+    const auto& ref = refs.front();
+    if (role == "all") {
+        staff = Staff::all(ref);
+        words.said = {kRoles.begin(), kRoles.end()};
+        return;
+    }
+    if (role == "main") {
+        staff.main = ref;
+        return;
+    }
+    if (role == "worker") {
+        staff.worker = refs;
+    } else if (role == "explore") {
+        staff.explore = ref;
+    } else if (role == "judge") {
+        staff.judge = ref;
+    } else if (role == "compact") {
+        staff.compact = ref;
+    } else {
+        staff.plan = ref;
+    }
+    words.said.emplace(role);
+}
+
+std::expected<std::string, std::string> StaffBoard::apply(const boost::json::object& args) {
+    const auto role = text_at(args, "role");
+    if (role != "all" && role != "main" && !std::ranges::contains(kRoles, role)) {
+        return std::unexpected(std::format(
+            "unknown role \"{}\"; roles: all, main, plan, worker, explore, judge, compact", role));
+    }
+    auto until = text_at(args, "until");
+    if (until.empty()) {
+        until = role == "main" ? "exit" : "command"; // main cannot change within a command
+    }
+    if (until != "command" && until != "exit" && until != "always") {
+        return std::unexpected("until must be command, exit or always");
+    }
+    const auto names = model_refs(text_at(args, "model"));
+    if (names.empty()) {
+        return std::unexpected("model must name a model");
+    }
+    if (names.size() > 1 && role != "worker") {
+        return std::unexpected("only the worker role takes several models");
+    }
+    std::vector<std::string> refs;
+    std::string resolved;
+    for (const auto& name : names) {
+        auto id = resolver_.resolve(name);
         if (!id) {
-            return std::unexpected(id.error());
+            return std::unexpected(std::move(id.error()));
         }
-        staff = Staff{*id, {*id}, *id, *id, *id};
+        resolved += std::format("{}{} → {}", resolved.empty() ? "" : "; ", name, *id);
+        refs.push_back(std::move(*id));
     }
-    if (const auto* roles = args.if_contains("roles"); roles != nullptr && roles->is_object()) {
-        for (const auto& [key, val] : roles->get_object()) {
-            if (key == "worker") {
-                std::vector<std::string> workers;
-                const auto* list = val.if_array();
-                if (list == nullptr) {
-                    return std::unexpected("roles.worker must be a list of model refs");
-                }
-                for (const auto& w : *list) {
-                    auto id = resolve(w);
-                    if (!id) {
-                        return std::unexpected(id.error());
-                    }
-                    workers.push_back(*id);
-                }
-                staff.worker = std::move(workers);
-                continue;
-            }
-            auto id = resolve(val);
-            if (!id) {
-                return std::unexpected(id.error());
-            }
-            if (key == "main") {
-                staff.main = *id;
-            } else if (key == "explore") {
-                staff.explore = *id;
-            } else if (key == "judge") {
-                staff.judge = *id;
-            } else if (key == "compact") {
-                staff.compact = *id;
-            } else {
-                return std::unexpected(std::format("unknown role {}; roles: main, worker, explore, "
-                                                   "judge, compact",
-                                                   std::string_view(key)));
-            }
+
+    // A change for this command edits what is in force now; a longer one edits the base, so a
+    // temporary override never leaks into it (or into the saved config).
+    const bool passing = until == "command";
+    Words words;
+    Staff running;
+    Staff asked;
+    {
+        const std::scoped_lock lock(mu_);
+        words = passing && command_ ? *command_ : base_;
+        put(words, role, refs);
+        running = running_;
+        if (words.said.contains("compact") &&
+            pick_compacts({.staff = running_, .said = running_said_})) {
+            running.compact = running.main; // in_force()
         }
+        asked = filled(words);
     }
-    const auto later = not_yet(staff, running, scope);
-    if (scope == "command") {
-        staff.main = running.main; // what runs, not what was asked for
-        staff.compact = running.compact;
+    // Every role is spoken for, and stays so in later sessions.
+    const bool just = role != "main" && words.said.size() == kRoles.size();
+    const auto later = not_yet(asked, running, until, just);
+    if (passing) {
+        words.staff.main = running.main; // what runs, not what was asked for
+        words.staff.compact = running.compact;
     }
-    if (scope == "persist") {
-        if (auto saved = persist_(staff); !saved) {
+    if (until == "always") {
+        if (auto saved = persist_(words.staff, just); !saved) {
             return std::unexpected("could not persist the staff: " + saved.error());
         }
     }
     {
-        std::scoped_lock lock(mu_);
-        if (scope == "command") {
-            command_ = staff;
+        const std::scoped_lock lock(mu_);
+        if (passing) {
+            command_ = words;
         } else {
-            base_ = staff;
-            command_.reset();
+            base_ = words;
+            if (role == "all") {
+                command_.reset();
+            } else if (command_ && role != "main") {
+                put(*command_, role, refs); // the command's other words still hold
+            }
         }
     }
-    std::string resolved;
-    for (const auto& n : notes) {
-        resolved += resolved.empty() ? n : "; " + n;
-    }
+    const auto now = passing ? current() : base();
     std::string workers;
-    for (const auto& w : staff.worker) {
+    for (const auto& w : now.worker) {
         workers += workers.empty() ? w : ", " + w;
     }
-    return std::format("staff ({}): main {}, worker {}, explore {}, judge {}, compact {}{}{}{}",
-                       scope,
-                       staff.main,
-                       workers,
-                       staff.explore,
-                       staff.judge,
-                       staff.compact,
-                       resolved.empty() ? "" : ". Resolved: ",
-                       resolved,
-                       later);
+    return std::format(
+        "staff (until {}): main {}, worker {}, explore {}, judge {}, compact {}, plan {}. "
+        "Resolved: {}{}",
+        until == "command" ? "this command ends"
+        : until == "exit"  ? "exit"
+                           : "changed",
+        now.main,
+        workers,
+        now.explore,
+        now.judge,
+        now.compact,
+        now.plan,
+        resolved,
+        later);
 }
 
 LocalTool StaffBoard::tool() {
     LocalTool t;
     t.def.name = "set_models";
+    // Without "first" a model starts on the work and the choice comes too late, or never.
     t.def.description =
-        "Change which model does which role. Call it only when the user's message names a model "
-        "or a provider, never on your own idea. \"using/with X\" sets "
-        "worker only; \"just/only X\" sets only; \"X orchestrates\"/\"main X\" sets main with "
-        "scope "
-        "session. Scope command (default) ends with this command; session until exit; persist "
-        "only when the user says \"from now on\" or \"always\". Subagents change at once; the "
-        "main agent, the judge and the compactor from the user's next message: the answer says "
-        "what did not change, pass that on.";
+        "Change which model does a role. When the user's message names a model or provider for the "
+        "work, call this first, "
+        "before reading or running anything; never otherwise. \"using X\", \"X codes\": worker; "
+        "\"just X\": all; \"X plans\": plan; \"X judges\": judge; \"X orchestrates\": main.";
     t.def.schema = set_models_schema();
     t.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         auto r = apply(call.args);

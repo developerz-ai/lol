@@ -36,7 +36,8 @@ struct UsageRecord {
     std::string model{};
     Usage usage{};
     std::optional<double> cost_usd{}; // unknown price → nullopt, never 0
-    // What --max-cost counts: the cost, or the most it can be when only a cache price is unknown.
+    // What --max-cost counts: the cost, or the most it can be when a cache price is
+    // unknown or a price went up since the run began.
     std::optional<double> ceiling_usd{};
 };
 

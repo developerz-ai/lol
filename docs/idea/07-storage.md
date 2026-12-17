@@ -55,7 +55,7 @@ Runs once a day, on the first lol start after the `kv.maintenance_at` stamp is >
 | scratch | delete files in each known `tmp/lol/` and the cache dir older than 7 days (clones, full tool logs); never anything outside `tmp/lol/`, nor a `kept/` directory in it: files of yours, moved there instead of deleted ([09](09-hygiene.md)) |
 | worktrees | planned, not built: naming the merged ones in `.claude/worktrees/`, and removing them. Startup never deletes a worktree or a branch; removing first needs a quarantine, because a process still inside a checkout can save there at any moment |
 | heavy | delete `heavy_slots` rows whose pid is dead |
-| catalog | refetch model lists older than 24 h, lazily on next `/model` |
+| catalog | no job: a model list older than 6 h is refreshed in the background when lol uses it ([02](02-providers-and-profiles.md) § Fresh without waiting) |
 | update | passive version check ([11](11-release-and-site.md)) |
 A job's failure is logged and shown once as a dim banner line; it never blocks a session.
 

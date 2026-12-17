@@ -58,6 +58,7 @@ namespace {
 
 constexpr std::string_view kDefaultModelKey = "default_model";
 constexpr std::string_view kAutocompactKey = "autocompact";
+constexpr std::string_view kAllOnMainKey = "all_on_main"; // "from now on just X"
 constexpr auto kMcpShutdown = std::chrono::seconds{1};
 
 Error setup_error(std::string message, std::string fix = {}) {
@@ -85,12 +86,6 @@ std::vector<std::string> secret_env_names(const std::vector<config::Provider>& p
     const auto dup = std::ranges::unique(names);
     names.erase(dup.begin(), dup.end());
     return names;
-}
-
-// Every role follows the main model.
-agent::Staff staff_of(const std::string& model) {
-    return agent::Staff{
-        .main = model, .worker = {model}, .explore = model, .judge = model, .compact = model};
 }
 
 store::Tokens tokens_of(const provider::Usage& u) {
@@ -316,44 +311,6 @@ std::string loosened_section(const std::vector<guards::Loosening>& before,
 
 } // namespace
 
-// agent::ModelResolver over the configured providers: `provider/model` with a known
-// provider as typed, anything else (`glm 5.4`) matched against their catalogs (contracts § 5).
-class Session::Resolver final : public agent::ModelResolver {
-public:
-    explicit Resolver(const std::vector<config::Provider>& providers) : providers_(providers) {}
-
-    // What names other than full refs are matched against; ties go to `profile`.
-    void use(std::vector<config::CatalogProvider> catalog, std::string profile) {
-        const std::scoped_lock lock(mutex_);
-        catalog_ = std::move(catalog);
-        profile_ = std::move(profile);
-    }
-
-    [[nodiscard]] std::expected<std::string, std::string>
-    resolve(std::string_view ref) const override {
-        const auto split = split_ref(ref);
-        if (split && known(split->provider)) {
-            return std::string{ref};
-        }
-        const std::scoped_lock lock(mutex_);
-        auto found = config::resolve(ref, catalog_, profile_);
-        if (!found) {
-            return std::unexpected(found.error().message);
-        }
-        return found->ref();
-    }
-
-private:
-    [[nodiscard]] bool known(std::string_view name) const {
-        return std::ranges::any_of(providers_, [&](const auto& p) { return p.name == name; });
-    }
-
-    const std::vector<config::Provider>& providers_;
-    mutable std::mutex mutex_; // agents resolve from their own strands
-    std::vector<config::CatalogProvider> catalog_;
-    std::string profile_;
-};
-
 Session::Session(Launch launch)
     : launch_(std::move(launch))
     , cwd_(launch_.cwd)
@@ -425,6 +382,9 @@ Session::~Session() {
         log::warn("agents/mcp shutdown: {}", e.what());
     }
     log::info("exit: agents and mcp stopped after {} ms", ms());
+    if (refresher_) {
+        refresher_->stop();
+    }
     if (background_) {
         background_->join();
     }
@@ -510,6 +470,7 @@ std::expected<void, Error> Session::open_store() {
 
 std::expected<void, Error> Session::open_config() {
     const auto env = config::process_env();
+    auto_staff_ = auto_staff_on(env);
     auto path = config::default_path(env);
     if (!path) {
         return std::unexpected(setup_error(path.error().message, path.error().fix));
@@ -645,17 +606,29 @@ std::expected<void, Error> Session::open_net() {
             log::info("parked: every account is out of fuel");
             fanout_.on_park(until);
         });
-    hub_ = std::make_unique<ModelHub>(providers_,
-                                      *keys_,
-                                      HubDeps{.transport = *transport_,
-                                              .cache = *kv_cache_,
-                                              .clock = clock_,
-                                              .gauge = gauge_,
-                                              .catalog = *catalog_,
-                                              .listener = ledger_.get(),
-                                              .priced_only = launch_.run.max_cost_usd.has_value(),
-                                              .observer = &fanout_,
-                                              .on_new_key = [this] { learn_keys(); }});
+    hub_ = std::make_unique<ModelHub>(
+        providers_,
+        *keys_,
+        HubDeps{.transport = *transport_,
+                .cache = *kv_cache_,
+                .clock = clock_,
+                .gauge = gauge_,
+                .catalog = *catalog_,
+                .listener = ledger_.get(),
+                .priced_only = launch_.run.max_cost_usd.has_value(),
+                .observer = &fanout_,
+                .on_new_key = [this] { learn_keys(); },
+                .on_stale = [this](const std::string& provider) { refresh_list(provider); }});
+    refresher_ = std::make_unique<ListRefresher>(io_.get_executor());
+    models_ =
+        std::make_unique<Models>(ModelsDeps{.providers = providers_,
+                                            .hub = *hub_,
+                                            .catalog = *catalog_,
+                                            .scrubber = scrubber_,
+                                            .io = io_,
+                                            .blocking = blocking_,
+                                            .main_model = [this] { return model(); },
+                                            .priced_only = launch_.run.max_cost_usd.has_value()});
     return {};
 }
 
@@ -670,84 +643,6 @@ void Session::learn_keys() {
     }
 }
 
-std::string Session::provider_of(std::string_view text) const {
-    const auto ref = split_ref(text);
-    const bool known = ref && std::ranges::any_of(providers_, [&](const auto& p) {
-                           return p.name == ref->provider;
-                       });
-    return known ? ref->provider : std::string{};
-}
-
-// Every provider is asked at once (one request each), so slow ones do not stack; the answers are
-// read back in configured order, which is the selection order.
-ModelListing Session::list_once(std::string_view only) {
-    using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
-    std::vector<std::future<Listing>> pending;
-    std::vector<config::Provider> asked;
-    for (const auto& p : providers_) {
-        if (only.empty() || p.name == only) {
-            asked.push_back(p);
-        }
-    }
-    pending.reserve(asked.size());
-    for (const auto& p : asked) {
-        pending.push_back(start(hub_->models(p.name)));
-    }
-    ModelListing out;
-    for (std::size_t i = 0; i < asked.size(); ++i) {
-        const auto& p = asked[i];
-        auto models = pending[i].get();
-        if (!models) {
-            if (models.error().status == 404 || models.error().status == 405) {
-                out.without_list.push_back(p.name);
-            }
-            out.failed.push_back(scrubber_->scrub(
-                std::format("{}: {}", p.name, provider::describe(models.error()))));
-            log::warn("listing {}", out.failed.back());
-            continue;
-        }
-        config::CatalogProvider cp{
-            .name = p.name, .profile = p.profile, .url = p.url, .models = {}};
-        for (const auto& m : *models) {
-            cp.models.push_back(config::CatalogModel{.id = m.id, .created = m.created});
-        }
-        out.providers.push_back(std::move(cp));
-    }
-    return out;
-}
-
-// A name nothing matches may be newer than the cached lists: the providers are asked once more.
-ModelListing Session::list_models(std::string_view only, std::span<const std::string> wanted) {
-    auto listing = list_once(only);
-    const auto unmatched = [&](const std::string& name) {
-        return !config::resolve(name, listing.providers, "");
-    };
-    const auto missing = std::ranges::find_if(wanted, unmatched);
-    if (missing == wanted.end() || listing.providers.empty()) {
-        return listing;
-    }
-    const auto named = provider_of(*missing);
-    const auto model = named.empty() ? *missing : missing->substr(named.size() + 1);
-    for (const auto& p : listing.providers) {
-        (void)catalog_->find(p.name, model); // a miss the next listing must settle
-    }
-    auto fresh = list_once(only);
-    // A refetch that fails must not lose the list its provider's cache still answered with.
-    const auto from = [](ModelListing& l, const std::string& name) {
-        return std::ranges::find(l.providers, name, &config::CatalogProvider::name);
-    };
-    std::vector<config::CatalogProvider> merged; // in configured order: the selection order
-    for (const auto& p : providers_) {
-        if (const auto now = from(fresh, p.name); now != fresh.providers.end()) {
-            merged.push_back(std::move(*now));
-        } else if (const auto old = from(listing, p.name); old != listing.providers.end()) {
-            merged.push_back(std::move(*old));
-        }
-    }
-    fresh.providers = std::move(merged);
-    return fresh;
-}
-
 std::expected<void, Error> Session::choose_models() {
     std::string wanted = launch_.run.model;
     if (resuming()) {
@@ -757,7 +652,7 @@ std::expected<void, Error> Session::choose_models() {
             return std::unexpected(std::move(chosen.error()));
         }
         session_id_ = chosen->id;
-        if (wanted.empty() && !provider_of(chosen->model).empty()) {
+        if (wanted.empty() && !models_->provider_of(chosen->model).empty()) {
             wanted = chosen->model;
         }
     }
@@ -775,7 +670,7 @@ std::expected<void, Error> Session::choose_models() {
     } else {
         // Fuzzy `-m opus`, or no default yet: match against what the providers list.
         const auto names = wanted.empty() ? std::vector<std::string>{} : std::vector{wanted};
-        const auto listing = list_models({}, names);
+        const auto listing = models_->list({}, names);
         const auto& listed = listing.providers;
         if (listed.empty()) {
             return std::unexpected(setup_error(
@@ -806,34 +701,8 @@ std::expected<void, Error> Session::choose_models() {
     }
     // A resumed session may go on with another model: resume_model() checks the one it uses.
     if (!resuming() || !launch_.run.model.empty()) {
-        if (auto ok = check_price(main_model_); !ok) {
+        if (auto ok = models_->check_price(main_model_); !ok) {
             return ok;
-        }
-    }
-    staff_ = staff_of(main_model_);
-    return {};
-}
-
-// --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.
-std::expected<void, Error> Session::check_price(const std::string& model) {
-    if (launch_.run.max_cost_usd) {
-        const auto ref = split_ref(model);
-        const auto known = ref ? catalog_->find(ref->provider, ref->model) : std::nullopt;
-        if (ref && (!known || !known->pricing)) {
-            // Fills the catalog; a model that still has no price is refused just below.
-            if (auto listed = block_on(hub_->models(ref->provider)); !listed) {
-                log::warn(
-                    "--max-cost: listing {} failed: {}", ref->provider, listed.error().message);
-            }
-        }
-        const auto info = ref ? catalog_->find(ref->provider, ref->model) : std::nullopt;
-        if (!info || !info->pricing) {
-            return std::unexpected(Error{
-                .exit = Exit::config,
-                .message = std::format("--max-cost needs a priced model, and the price of {} is "
-                                       "unknown, so the cap could not be enforced",
-                                       model),
-                .fix = "pick a model with a known price (lol models), or cap with --max-turns"});
         }
     }
     return {};
@@ -1034,6 +903,10 @@ std::expected<void, Error> Session::open_record() {
         return std::unexpected(setup_error(still.error().message, "start one: lol"));
     }
     titled_ = !still->title.empty();
+    boost::system::error_code no_picks; // "[]": a session that never picked
+    if (const auto picks = boost::json::parse(still->models_json, no_picks); !no_picks) {
+        resumed_picks_ = picks_from_json(picks);
+    }
     auto work = work_state_from(still->run_json);
     unfinished_ = std::move(work.run);
     resumed_ = unfinished_.has_value();
@@ -1074,11 +947,57 @@ std::expected<void, Error> Session::open_record() {
 }
 
 std::expected<void, Error> Session::resume_model(const std::string& model) {
-    if (!provider_of(model).empty()) { // else its provider left the config: the default goes on
+    // Else its provider left the config: the default goes on.
+    if (!models_->provider_of(model).empty()) {
         main_model_ = model;
-        staff_ = staff_of(model);
     }
-    return check_price(main_model_);
+    return models_->check_price(main_model_);
+}
+
+void Session::open_staff() {
+    staff_board_ = std::make_unique<agent::StaffBoard>(
+        agent::Staff::all(main_model_),
+        models_->resolver(),
+        [this](const agent::Staff& s, bool just) { return save_default(s.main, just); });
+    if (resumed_picks_ && resumed_picks_->main && resumed_picks_->main->ref == main_model_) {
+        staff_board_->offer(std::move(*resumed_picks_));
+    }
+    {
+        const std::scoped_lock lock(db_mutex_);
+        const auto off = store::kv::get(*db_, kAllOnMainKey);
+        if (off && *off == "1") {
+            staff_board_->keep_all_on_main();
+        }
+    }
+    auto_staff_ = std::make_unique<AutoStaff>(AutoStaffDeps{.providers = providers_,
+                                                            .hub = *hub_,
+                                                            .transport = *transport_,
+                                                            .cache = *kv_cache_,
+                                                            .clock = clock_,
+                                                            .refresher = *refresher_});
+    staffed_ = std::make_unique<StaffedModel>(
+        StaffedModel::Deps{
+            .model = *hub_,
+            .staff = *staff_board_,
+            .price = [this](std::string_view ref) -> std::optional<provider::Pricing> {
+                const auto split = split_ref(ref);
+                const auto price =
+                    split ? catalog_->run_price(split->provider, split->model) : std::nullopt;
+                return price ? std::optional{price->cap} : std::nullopt;
+            },
+            .notice = [this](const std::string& text) { fanout_.on_notice(text); }},
+        StaffLimits::under(launch_.run.max_cost_usd));
+}
+
+std::expected<void, std::string> Session::save_default(const std::string& model, bool just) {
+    const std::scoped_lock lock(db_mutex_);
+    for (const auto& [key, value] : {std::pair{kDefaultModelKey, model},
+                                     std::pair{kAllOnMainKey, std::string{just ? "1" : ""}}}) {
+        if (auto ok = store::kv::set(*db_, key, value); !ok) {
+            return std::unexpected(ok.error().message);
+        }
+    }
+    return {};
 }
 
 std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
@@ -1095,9 +1014,10 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (!reader_md) {
         return std::unexpected(setup_error("prompts/web.md is not embedded"));
     }
+    open_staff();
     skills_ = std::make_unique<SkillIndex>(project_->skills, library_);
     page_reader_ = std::make_unique<PageReader>(
-        *hub_, [this] { return staff_board_->current().explore; }, std::string{*reader_md});
+        *staffed_, [this] { return staff_board_->model_for("explore"); }, std::string{*reader_md});
     tool_services_->skills = skills_.get();
     tool_services_->summarizer = page_reader_.get();
     for (const auto& file : project_->instructions.always()) {
@@ -1122,19 +1042,10 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
             }
         }
     }
-    resolver_ = std::make_unique<Resolver>(providers_);
-    staff_board_ = std::make_unique<agent::StaffBoard>(
-        staff_, *resolver_, [this](const agent::Staff& s) -> std::expected<void, std::string> {
-            const std::scoped_lock lock(db_mutex_);
-            if (auto ok = store::kv::set(*db_, kDefaultModelKey, s.main); !ok) {
-                return std::unexpected(ok.error().message);
-            }
-            return {};
-        });
     post_ = std::make_unique<agent::PostOffice>(fanout_);
     inbox_ = post_->join("main");
     ownership_ = std::make_unique<agent::Ownership>(repo_root_.empty() ? cwd_ : repo_root_);
-    auto crew = crew_for(staff_);
+    auto crew = crew_for(staff(), staff_board_->brief());
     if (!crew) {
         return std::unexpected(std::move(crew.error()));
     }
@@ -1145,16 +1056,20 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     if (!subagent_md) {
         return std::unexpected(setup_error("prompts/subagent.md is not embedded"));
     }
+    const auto plan_md = library_.get("prompts/plan.md");
+    if (!plan_md) {
+        return std::unexpected(setup_error("prompts/plan.md is not embedded"));
+    }
     hive_ = agent::Hive::create(
         io_.get_executor(),
-        agent::HiveDeps{.model = *hub_,
+        agent::HiveDeps{.model = *staffed_,
                         .tools = *main_tools_.toolbox,
                         .observer = fanout_,
                         .shell = *shell_,
                         .post = *post_,
                         .ownership = *ownership_,
                         .staff = *staff_board_,
-                        .resolver = *resolver_,
+                        .resolver = models_->resolver(),
                         .roles = project_->roles,
                         .cwd = cwd_,
                         .scratch_dir = scratch_dir_,
@@ -1165,6 +1080,7 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                                                     : agent::kDefaultWidth,
                          .system = system_,
                          .brief_template = std::string{*subagent_md},
+                         .plan_brief = std::string{*plan_md},
                          .max_tokens = 32000,
                          .window = 128'000,
                          .compact = autocompact_,
@@ -1173,12 +1089,13 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     return {};
 }
 
-std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff) {
+std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff,
+                                                      std::string brief) {
     auto env = repo_probe_.environment.valid()
                    ? repo_probe_.environment.get()
                    : block_on(agent::probe_environment(*shell_, cwd_, {}, {}));
     env.model = staff.main;
-    env.staff = staff.line();
+    env.staff = std::move(brief);
     const auto scratch_rel =
         scratch_dir_.lexically_relative(repo_root_.empty() ? cwd_ : repo_root_);
     auto system = agent::system_prompt(library_, env, *project_, scratch_rel.string());
@@ -1202,11 +1119,12 @@ std::expected<Session::Crew, Error> Session::crew_for(const agent::Staff& staff)
         }
     }
     auto judge = std::make_unique<agent::Judge>(
-        *hub_, staff.judge, std::move(*judge_md), [this](std::string_view text) {
-            return scrubber_->scrub(text);
-        });
-    auto compactor =
-        std::make_unique<agent::Compactor>(*hub_, staff.compact, std::move(*compact_md));
+        *staffed_,
+        [this] { return staff_board_->judge_now(); },
+        std::move(*judge_md),
+        [this](std::string_view text) { return scrubber_->scrub(text); });
+    auto compactor = std::make_unique<agent::Compactor>(
+        *staffed_, [this] { return staff_board_->compact_now(); }, std::move(*compact_md));
     return Crew{
         // It names the directory, its files and the branch, and goes to every provider in use: a
         // key of one, in such a name, is not for the others.
@@ -1220,26 +1138,32 @@ void Session::install(Crew crew, agent::Staff staff) {
     judge_ = std::move(crew.judge);
     system_ = std::move(crew.system);
     hive_->use(*compactors_.back(), system_);
-    staff_ = std::move(staff);
     {
         const std::scoped_lock lock(agent_mutex_);
-        main_model_ = staff_.main;
+        main_model_ = staff.main;
     }
+    const auto picks = boost::json::serialize(to_json(staff_board_->picks()));
     const std::scoped_lock lock(db_mutex_);
-    if (auto ok = store::sessions::set_model(*db_, session_id_, staff_.main, "[]"); !ok) {
+    if (auto ok = store::sessions::set_model(*db_, session_id_, staff.main, picks); !ok) {
         log::warn("session model: {}", ok.error().message);
     }
+    staff_board_->run_on(std::move(staff));
 }
 
 std::expected<void, Error> Session::adopt_staff() {
+    bool picked = false;
+    if (auto_staff_ && staff_board_->wants_picks()) {
+        staff_board_->offer(block_on(auto_staff_->pick(staff_board_->base().main)));
+        picked = staff_board_->picks().any();
+    }
     auto wanted = staff_board_->base();
-    if (wanted == staff_) {
+    if (!picked && wanted == staff()) {
         return {};
     }
-    if (auto ok = check_price(wanted.main); !ok) {
+    if (auto ok = models_->check_price(wanted.main); !ok) {
         return ok;
     }
-    auto crew = crew_for(wanted);
+    auto crew = crew_for(wanted, staff_board_->brief());
     if (!crew) {
         return std::unexpected(scrubbed(std::move(crew.error())));
     }
@@ -1247,101 +1171,20 @@ std::expected<void, Error> Session::adopt_staff() {
     return {};
 }
 
-std::string Session::profile_in_use() const {
-    const auto name = provider_of(model());
-    const auto p = std::ranges::find_if(providers_, [&](const auto& c) { return c.name == name; });
-    return p == providers_.end() ? std::string{} : p->profile;
-}
-
-// The refs in `task {model}` and `set_models {only, roles}` that are not full ones.
-std::vector<std::string> Session::fuzzy_models(const boost::json::object& args) const {
-    std::vector<std::string> names;
-    const auto add = [&](const boost::json::value* v) {
-        if (v != nullptr && v->is_string() && !v->get_string().empty() &&
-            provider_of(v->get_string()).empty()) {
-            names.emplace_back(v->get_string());
-        }
-    };
-    add(args.if_contains("model"));
-    add(args.if_contains("only"));
-    if (const auto* roles = args.if_contains("roles"); roles != nullptr && roles->is_object()) {
-        for (const auto& role : roles->get_object()) {
-            if (const auto* list = role.value().if_array()) {
-                std::ranges::for_each(*list, [&](const auto& ref) { add(&ref); });
-            } else {
-                add(&role.value());
-            }
-        }
-    }
-    return names;
-}
-
-agent::LocalTool Session::with_catalog(agent::LocalTool tool) {
-    tool.run = [this, run = std::move(tool.run)](const provider::ToolCall& call,
-                                                 const agent::CallContext& ctx) {
-        return run_with_catalog(*this, run, call, ctx);
-    };
-    return tool;
-}
-
-// A coroutine with its own parameters, not a capturing lambda. Listing waits on futures, so it
-// runs on the blocking pool; it is a cache read after the first time in 24 h.
-asio::awaitable<agent::CallOutcome> Session::run_with_catalog(Session& s,
-                                                              ToolRun run,
-                                                              provider::ToolCall call,
-                                                              agent::CallContext ctx) {
-    if (auto names = s.fuzzy_models(call.args); !names.empty()) {
-        // On a strand for the same reason as ProcessShell::run: an Esc reaches it there.
-        auto listing = co_await asio::co_spawn(
-            asio::make_strand(s.blocking_), list_on_pool(s, std::move(names)), asio::use_awaitable);
-        s.resolver_->use(std::move(listing.providers), s.profile_in_use());
-    }
-    co_return co_await run(call, ctx);
-}
-
-asio::awaitable<ModelListing> Session::list_on_pool(Session& s, std::vector<std::string> wanted) {
-    co_return s.list_models({}, wanted);
-}
-
-std::expected<std::string, Error> Session::match_model(std::string_view text,
-                                                       const ModelListing& listing) const {
-    const auto provider = provider_of(text);
-    const auto listed =
-        std::ranges::find_if(listing.providers, [&](const auto& p) { return p.name == provider; });
-    if (!provider.empty() && listed == listing.providers.end()) {
-        // An endpoint without a model list still serves models: the ref is taken as typed. One
-        // that failed to answer says nothing about it, and a typo must not become the default.
-        if (std::ranges::contains(listing.without_list, provider)) {
-            return std::string{text};
-        }
-        return std::unexpected(
-            Error{.exit = Exit::stopped,
-                  .message = std::format("cannot check {}: {} did not answer", text, provider),
-                  .fix = "try again, or: lol -m <ref> for one run"});
-    }
-    if (listed != listing.providers.end() && listed->models.empty()) {
-        return std::string{text};
-    }
-    auto found = config::resolve(text, listing.providers, profile_in_use());
-    if (!found) {
-        return std::unexpected(setup_error(found.error().message, found.error().fix));
-    }
-    return found->ref();
-}
-
 std::expected<void, Error> Session::switch_model(const std::string& ref) {
-    if (auto ok = check_price(ref); !ok) {
+    if (auto ok = models_->check_price(ref); !ok) {
         return ok;
     }
-    auto staff = staff_of(ref);
-    auto crew = crew_for(staff);
+    auto staff = agent::Staff::all(ref);
+    auto crew = crew_for(staff, staff.line());
     if (!crew) {
         return std::unexpected(scrubbed(std::move(crew.error())));
     }
     // Saves the default and moves every role, or changes nothing.
-    if (auto ok = staff_board_->apply({{"only", ref}, {"scope", "persist"}}); !ok) {
+    if (auto ok = save_default(ref, false); !ok) {
         return std::unexpected(Error{.exit = Exit::stopped, .message = ok.error(), .fix = {}});
     }
+    staff_board_->main_is(ref);
     install(std::move(*crew), std::move(staff));
     if (auto open = unfinished()) { // the user's pick also goes for a run that had its own
         open->model.clear();
@@ -1353,6 +1196,10 @@ std::expected<void, Error> Session::switch_model(const std::string& ref) {
 
 void Session::stop_agents() {
     block_on([](agent::Hive& hive) -> asio::awaitable<void> { co_await hive.shutdown(); }(*hive_));
+}
+
+void Session::refresh_list(const std::string& provider) {
+    refresher_->want(provider, [this, provider] { return hub_->refresh(provider); });
 }
 
 std::string Session::model() const {
@@ -1534,7 +1381,7 @@ Session::usage_since(store::TimePoint since) {
 }
 
 std::string Session::fuel() const {
-    const auto reading = gauge_.reading(provider_of(model()));
+    const auto reading = gauge_.reading(models_->provider_of(model()));
     return reading ? reading->label : std::string{};
 }
 
@@ -1873,12 +1720,12 @@ std::string Session::command_model(const std::string& named) {
     if (named.empty() || named == "inherit" || named == main_model_) {
         return main_model_;
     }
-    const auto provider = provider_of(named);
-    const auto listing = list_models(provider, std::span{&named, 1});
+    const auto provider = models_->provider_of(named);
+    const auto listing = models_->list(provider, std::span{&named, 1});
     if (!provider.empty() && listing.providers.empty()) {
         return named; // a full ref, and its provider has no list or did not answer
     }
-    const auto found = match_model(named, listing);
+    const auto found = models_->match(named, listing);
     if (!found) {
         // Another tool's id, in a file written for that tool (08 § Commands).
         fanout_.on_notice(std::format(
@@ -1890,11 +1737,19 @@ std::string Session::command_model(const std::string& named) {
 
 Outcome Session::run(Work work) {
     const auto before_run = unfinished();
+    catalog_->begin_run();
+    staff_board_->begin_run();
+    staffed_->begin_run();
+    ledger_->begin_run();
+    for (const auto& p : providers_) { // lol can stay open for days
+        if (catalog_->stale(p.name)) {
+            refresh_list(p.name);
+        }
+    }
     // A server added, changed or removed since the last run (contracts § 9 Live, no restart).
     if (mcp_->reload_if_changed(*mcp_watch_, tools::mcp::process_env())) {
         log::info("mcp: configuration reloaded");
     }
-    staff_board_->begin_command(staff_);
     agent::Goal goal(work.run.goal);
     goal.set_done_when(work.run.done_when);
     goal.set_gaps(work.run.gaps);
@@ -1953,11 +1808,12 @@ Outcome Session::run(Work work) {
                                   .stop_commit = work.run.stop_commit,
                                   .decided = decided()});
     };
-    std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
+    std::vector<agent::LocalTool> local{models_->with_catalog(hive_->task_tool()),
+                                        hive_->send_tool("main")};
     if (judged) {
         local.push_back(agent::done_when_tool(goal));
     }
-    local.push_back(with_catalog(staff_board_->tool()));
+    local.push_back(models_->with_catalog(staff_board_->tool()));
     if (asking) {
         local.push_back(asking->tool());
     }
@@ -1983,7 +1839,7 @@ Outcome Session::run(Work work) {
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
     agent::Agent agent(io_.get_executor(),
                        std::move(spec),
-                       agent::Services{.model = *hub_,
+                       agent::Services{.model = *staffed_,
                                        .tools = tools,
                                        .observer = observer,
                                        .cwd = cwd_,
@@ -2130,6 +1986,9 @@ Outcome Session::run(Work work) {
         append_user(history_, asked);
     }
     staff_board_->end_command();
+    if (const auto models = ledger_->by_model(); !models.empty()) {
+        fanout_.on_notice(models);
+    }
 
     using S = agent::RunResult::Status;
     using Cause = agent::Failure::Cause;
@@ -2309,11 +2168,8 @@ std::optional<double> Session::price(std::string_view model_ref,
     if (!ref) {
         return std::nullopt;
     }
-    const auto info = catalog_->find(ref->provider, ref->model);
-    if (!info || !info->pricing) {
-        return std::nullopt;
-    }
-    return provider::cost_of(usage, *info->pricing);
+    const auto price = catalog_->run_price(ref->provider, ref->model);
+    return price ? provider::cost_of(usage, price->shown) : std::nullopt;
 }
 
 std::uint64_t Session::on_spawn(pid_t pgid, std::string_view cmd) noexcept {

@@ -165,7 +165,7 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
     ScriptedModel model{"claude-e2e-one"};
     model.also_lists("claude-e2e-two");
     model.main({
-        {Call{"t0", "set_models", R"({"roles":{"main":"e2e two"},"scope":"session"})"}},
+        {Call{"t0", "set_models", R"({"role":"main","model":"e2e two"})"}},
         {report("first answer")},
         {report("second answer")},
     });
@@ -255,7 +255,7 @@ TEST_CASE("e2e: -m <name> finds a model that shipped after the lists were cached
     const auto before = world.run(repo->root(), {"models"});
     REQUIRE(before.has_value());
     REQUIRE(before->out.contains("claude-e2e-one"));
-    REQUIRE_FALSE(before->out.contains("claude-e2e-two")); // cached for 24 h
+    REQUIRE_FALSE(before->out.contains("claude-e2e-two")); // cached
 
     *shipped = true;
     const auto result = world.run(repo->root(), {"-m", "e2e two", "-p", "NEW-MODEL go"});

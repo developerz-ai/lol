@@ -96,18 +96,42 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 ## `/model [ref]` — pick once, every role follows
 `/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
 
-**Today every role (main, worker, explore, compact, judge, review) runs on the model you picked**, so the cost is predictable; your words change roles (§ Dynamic below).
+**`main` is what you picked, always.** For the other roles lol picks from the same profile, by capability and price (auto staff, below). One model in the profile, no list, or no scores → every role runs on main.
 
-**Planned, not built: auto staff.** lol will pick the subagents' models from what your profile serves, under a price limit, so a judge never surprises you with the bill:
-| Role | Planned auto pick |
+### Auto staff: a smart plan, cheap code, a strong check
+For a bigger goal lol plans with the smartest model, codes with the cheapest one that is good enough, and has the work checked by a strong model of another family. Small tasks stay on main: no planner, no staff.
+
+**Off by default.** `LOL_AUTO_STAFF=1` turns it on. It goes on by default only when measured runs show it beats main alone. The one comparison so far (one task, 2026-12): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min. Off, every role runs on main unless your words name a model (below), and nothing here applies.
+
+**Capability** is the [Epoch Capabilities Index](https://epoch.ai/benchmarks) (Epoch AI, CC BY 4.0; [decision 012](../decisions/012-auto-staff-on-an-open-index.md)). It says how capable a model is in general, not how well it codes. Two models are equal when each score lies inside the other's interval. "Top" is the best score in the index.
+**Price** is $ per million tokens at the mix lol's runs have: 94 % cached reads, 4 % input, 2 % output, so a cheap input price with a dear cache does not look cheap. An unknown cache price counts as the input price.
+
+| Role | Auto pick |
 |---|---|
 | `main` | your `/model` choice |
-| `worker` | the main model (best quality for code that ships) |
-| `explore`, `compact`, pulse | the cheapest catalog model in the same profile with tool calling and ≥ 128k context |
-| `judge`, `review` | a capable model from a **different family** than `main` when one exists (independent read), else `main` |
-- The main agent may still route one task elsewhere (`task {model}`): a hard diagnosis to the strongest model, a bulk sweep to the cheap one. It says why in one line.
-- Never crosses profiles: a work `/model` never spends a personal account.
-- `/model` with no catalog (no `/v1/models` on the endpoint) → every role uses the chosen model.
+| `plan` | equal to the best in the profile, also when that is above main; of those main itself, then main's family, then the cheapest |
+| `worker`, `explore`, `compact`, pulse | the cheapest within 15 points of top, and never dearer than main. Main keeps the role when it clears that floor and the pick would not save 40 % |
+| `judge`, `review` | the cheapest within 10 points of top from another family than the models that did the work; none → main |
+
+- **Never picked**: no score, no price, no tool calling, less than 128k context, a `:variant`, a `~latest` alias, free, preview, beta, deprecated or expiring, and any model that says it uses what is sent to it (the cheap "contributor" tiers). On OpenRouter such requests also carry `data_collection: "deny"`. Other gateways publish nothing about this: there lol only knows the name and the description.
+- `compact` also needs main's context window, and its input price must be under main's cached one: summing up on main reads main's cache.
+- **Main under the floor and nothing cheaper is good enough** → main codes, and only slices specified down to files, steps and checks.
+- **Escalation per slice**: a worker sent back a second time has failed twice; the third round runs on the planner's model with the findings so far. The judge is then picked again, from another family than that one.
+- **Per problem**: `task {model}` sends one job elsewhere, with one line of why. The main agent sees a short list (tier, family, price against main), not the catalog.
+- **Spending above main** is bounded: $1.00 for the plan, $2.00 a run for plan, judge and escalations together, and once the slices are known at most half of what the run is expected to cost. `--max-cost` lowers them (a quarter of the cap for the plan, half for all of it) and counts everything. The limit is checked between replies, so one reply can pass it. A pick that does not fit gives way to the next cheaper one over its floor. One line says it up front: `planning with X (at most $1.00), coding with Y`; once the plan has landed, another says what the run is expected to cost.
+- **A pick that fails** (404, no tool calling, three malformed calls in a row) is out for the session, its role goes on with main, and one notice says so.
+- **Who did what**: each agent row shows its model; a run that used several ends with a line `models: claude-fable-5.2 $0.62 · glm-5.4 $0.41`; `/model` shows the staff.
+- **Off**: "just opus". With "from now on" it is remembered until you pick a model with `/model`.
+- Order of precedence: your words, then `model:` in a command or role file, then auto staff. Never across profiles: a work `/model` never spends a personal account.
+
+What it picks, worked out on the lists of 2026-12-16 (score; $ per million tokens at lol's mix):
+| Profile, main | plan | worker, explore | judge |
+|---|---|---|---|
+| OpenRouter, GLM-5.4 (157; $0.37) | Claude Fable 5.2 (172; $1.13) | Muse Ember 1.1 (160; $0.01) | GPT-6.1 Terra (167; $0.17) |
+| Anthropic, Claude Sonnet 5.5 (166; $0.33) | Claude Fable 5.2 | Claude Haiku 5.5 (160; $0.02) | main: one family |
+| OpenAI, GPT-6 Luna (157; $0.02) | GPT-6.3 Astra (175; $1.32) | main: nothing better is as cheap | main |
+| z.ai, GLM-5.4 | main | main | main |
+| a list without prices lol can read (Requesty, most local servers) | main | main | main |
 
 ### Dynamic: say it in words, per command
 How words map to roles:
@@ -115,29 +139,25 @@ How words map to roles:
 |---|---|---|---|
 | "using X" / "with X" | **stays your default** | X | unchanged |
 | "just X" / "only X" | X | X | X |
-| "X orchestrates" / "main X" / "X plans" | X | unchanged | unchanged |
-| "X for explore" / "X judges" | unchanged | unchanged | that role = X |
+| "X orchestrates" / "main X" | X | unchanged | unchanged |
+| "X plans" / "X for explore" / "X judges" | unchanged | unchanged | that role = X |
 The orchestrator is the one model you chose with `/model`; a plain "using X" never silently swaps it.
 
-**When a change takes hold.** Subagents started after it use it at once. The main agent, the command's judge and the compactor cannot switch while a command runs: a session or persisted change moves them from your next message, a command-scoped one never does, and `set_models` answers with what did not switch and names `/model`.
+**When a change takes hold.** Subagents started after it use it at once. The main agent, the command's judge and the compactor cannot switch while a command runs: a change until exit or "from now on" moves them from your next message, one for this command never does, and `set_models` answers with what did not switch and names `/model`.
 
 Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then the main model persists like `/model`; the other roles last until lol exits). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_models`).
 
-Worked example, **as planned with auto staff** (one router, two upstreams behind it). Today `/model opus` puts every role on opus, "just opus" leaves the main agent, judge and compactor on the session's model, and the last line lasts until lol exits:
+Worked example (one router, several upstreams behind it):
 ```
 $ lol
-/model opus                       → work/mar/claude-opus-5-5 (persisted)
-                                    auto staff from mar's catalog: explore/compact = glm-5-air (z.ai via mar),
-                                    judge = glm-5.4 (z.ai via mar, other family), worker = opus
-/planx with just opus: rate limits for the public API
-                                  → this /planx only: every role = opus (no cheap explorers, opus judges)
+/model glm 5.4                    → work/mar/glm-5.4 (persisted); the other roles: auto staff from mar's catalog
+/planx with just glm: rate limits for the public API
+                                  → this /planx only: every role = glm-5.4
 /feature docs/plans/…/101-rate-limits/
-                                  → back to the auto staff: opus main + workers, GLM explore + judge
-/feature do this plan docs/plans/…/101-rate-limits/ using glm 5.4
-                                  → this run: orchestrator = opus (the default), workers = glm-5.4 (z.ai via mar),
-                                    explore/judge = auto staff
-from now on use kimi k3 for explore
-                                  → persisted: explore = kimi-k3 (wherever the catalog serves it)
+                                  → back to the auto staff
+/feature do this plan docs/plans/…/101-rate-limits/ using kimi k3
+                                  → this run: workers = kimi-k3; main stays, plan and judge = auto staff
+from now on just glm 5.4          → persisted: every role = glm-5.4, auto staff off
 ```
 The status line always shows the live staff (`opus + glm`), and each subagent row in the agent panel shows its model, so nothing is hidden.
 

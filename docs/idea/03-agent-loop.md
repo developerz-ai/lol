@@ -46,7 +46,7 @@ When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` r
 **Never gives up: the escalation ladder.** Each judge round in which the agent tried something and got no further climbs one rung, injected as the next user turn:
 1. change approach: restate, list assumptions, test the weakest, new route;
 2. go deeper: minimal repro, bisect, read the dependency's source and issues, web search the exact error, instrument;
-3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model in the profile;
+3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model of another family within the spending limit ([04](04-commands.md) § Auto staff);
 4. route around: another library/design that meets the same done-when.
 A round that brought no new fact at all (the same evidence hash: no new call or result, no background work that ended, no change) climbs nothing: the same gap would be asked again, at the same price, so the run ends there with `Not proven: <the open gaps>`.
 Progress at any rung resets the ladder. Only after rung 4 also makes no progress does that thread stop, reported as `Deferred: <what was tried, what each proved, best hypothesis>`; other threads keep going.
@@ -63,7 +63,7 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 
 ## Errors
 - Tool error → returned to the model verbatim (exit code, stderr tail). It fixes and retries; lol never retries a tool by itself.
-- Provider error → retry with backoff on 429/5xx (respecting `retry-after`), then wait until the provider is back (planned before the wait: failover inside the role's model list, [02](02-providers-and-profiles.md)): an outage is a pause, not the end of a run. What waiting can't cure (a refused key, a 400, an unknown model, no credit) stops with the reason. Rules and gaps: [15 § 2](15-contracts.md).
+- Provider error → retry with backoff on 429/5xx (respecting `retry-after`), then, for a role that runs on an automatic pick, main takes over ([04](04-commands.md) § Auto staff); else wait until the provider is back (planned before the wait: failover inside the role's model list, [02](02-providers-and-profiles.md)): an outage is a pause, not the end of a run. What waiting can't cure (a refused key, a 400, an unknown model, no credit) stops with the reason. Rules and gaps: [15 § 2](15-contracts.md).
 - Reply cut off halfway → the same request again. None of its tool calls has run: they run only from a complete reply.
 - Malformed tool call → repaired when unambiguous (`"20"`→20, stringified JSON, tool-name aliases); else returned with the schema; 3 in a row → the role's next model.
 - Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args, nothing changed in between) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1). The count starts over when any agent edits a file, HEAD moves, the user writes, or the history was compacted: an orchestrator that runs the same check after each worker is not in a loop.

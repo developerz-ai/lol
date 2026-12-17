@@ -33,6 +33,7 @@ public:
         std::vector<std::string> worker;
         std::string explore;
         std::string judge;
+        std::string plan{};
     };
 
     struct Usage {

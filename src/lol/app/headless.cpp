@@ -89,7 +89,7 @@ public:
         , json_(json)
         , watched_(::isatty(STDERR_FILENO) != 0)
         , pulser_(session.io().get_executor(),
-                  session.hub(),
+                  session.model_calls(),
                   [this](auto written) { pulse_written(written); })
         , ticker_([this](const std::stop_token& stop) { work(stop); }) {}
 
@@ -241,12 +241,17 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);
     if (run.json) {
-        const auto& staff = (*session)->staff();
+        // Picked now, so that the event names it.
+        if (auto ok = (*session)->adopt_staff(); !ok) {
+            log::warn("staff: {}", ok.error().message); // run_line() tries again and reports it
+        }
+        const auto staff = (*session)->staff();
         events.session(std::to_string((*session)->id()),
                        JsonEvents::Staff{.main = staff.main,
                                          .worker = staff.worker,
                                          .explore = staff.explore,
-                                         .judge = staff.judge});
+                                         .judge = staff.judge,
+                                         .plan = staff.plan});
     }
 
     auto& board = opened_board.emplace(

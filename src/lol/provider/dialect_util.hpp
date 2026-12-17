@@ -100,6 +100,19 @@ json_post(std::string url, const boost::json::value& body, std::vector<net::Head
     return false;
 }
 
+// Request::deny_data_collection, for the one gateway that takes it, in any format.
+inline void
+add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Request& request) {
+    if (!request.deny_data_collection || host_of(endpoint.base_url) != "openrouter.ai") {
+        return;
+    }
+    auto& routing = body["provider"];
+    if (!routing.is_object()) {
+        routing = boost::json::object{};
+    }
+    routing.as_object()["data_collection"] = "deny";
+}
+
 // Maps an HTTP-ish error name a stream reports mid-body onto a status the router understands.
 [[nodiscard]] inline int status_for_error_type(std::string_view type) {
     if (type.find("rate_limit") != std::string_view::npos) {

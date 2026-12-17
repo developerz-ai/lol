@@ -220,6 +220,12 @@ std::string_view Agent::model() const {
     return spec_.models[std::min(model_index_, spec_.models.size() - 1)];
 }
 
+void Agent::use_models(std::vector<std::string> models) {
+    spec_.models = std::move(models);
+    model_index_ = 0;
+    malformed_streak_ = 0;
+}
+
 std::shared_ptr<asio::cancellation_signal> Agent::signal() const {
     std::scoped_lock lock(cancel_mu_);
     return cancel_signal_;
@@ -702,6 +708,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         const auto defs = services_.tools.defs();
         provider::Request req;
         req.model = std::string(model());
+        const auto acting = services_.model.acting(req.model, spec_.name);
         req.system = spec_.system;
         req.messages = history_;
         req.tools = defs;
@@ -768,7 +775,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         usage_.cache_write += reply->usage.cache_write;
         // The ref that was asked for, not the id the provider answers with (a bare or dated one):
         // the ref is what has a price.
-        services_.observer.on_usage(spec_.name, model(), reply->usage);
+        services_.observer.on_usage(spec_.name, acting, reply->usage);
         history_.push_back(std::move(*reply));
 
         std::vector<provider::ToolCall> calls;
@@ -827,6 +834,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
         // At most one switch per reply: the streak belongs to the model that wrote this batch.
         if (std::exchange(switch_model_, false) && model_index_ + 1 < spec_.models.size()) {
+            services_.model.give_up(model(), "malformed tool calls");
             ++model_index_;
             malformed_streak_ = 0;
             reminders.push_back(std::format(

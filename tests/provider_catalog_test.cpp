@@ -142,7 +142,7 @@ TEST_CASE("catalog: a failed list is an error; models.dev failure is reported, n
     CHECK(must(partial->metadata_error).provider == "models.dev");
 }
 
-TEST_CASE("catalog: fetch, enrich, cache 24 h, learn limits", "[provider][catalog]") {
+TEST_CASE("catalog: fetch, enrich, cache 6 h, learn limits", "[provider][catalog]") {
     FakeTransport t;
     MemoryKv kv;
     FakeClock clock;
@@ -158,24 +158,34 @@ TEST_CASE("catalog: fetch, enrich, cache 24 h, learn limits", "[provider][catalo
     CHECK(lol::net::find_header(t.requests[0].headers, "authorization") == "Bearer k");
     CHECK(t.requests[1].url == Catalog::kModelsDevUrl);
 
-    clock.advance(std::chrono::hours{23});
+    clock.advance(Catalog::kTtl - std::chrono::minutes{1});
     const auto cached = run(catalog.models(openai));
     REQUIRE(cached.has_value());
     CHECK(cached->models == first->models);
+    CHECK_FALSE(cached->stale);
     CHECK(t.requests.size() == 2); // no network
 
     catalog.learn_context(openai, "gpt-test", 272000);
     CHECK(must(catalog.find("openai", "gpt-test")).context == 272000);
-    CHECK_FALSE(catalog.find("openai", "nope").has_value());
     CHECK_FALSE(catalog.find("other", "gpt-test").has_value());
 
-    clock.advance(std::chrono::hours{2}); // past 24 h: list and models.dev refetched
+    clock.advance(std::chrono::hours{24 * 30}); // long expired: the old list at once, no request
+    const auto old = run(catalog.models(openai));
+    REQUIRE(old.has_value());
+    CHECK(old->stale);
+    CHECK(old->models.size() == 1);
+    CHECK(t.requests.size() == 2);
+
     t.push(ok(kOpenAiList));
     t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.refresh(openai)).has_value());
     const auto fresh = run(catalog.models(openai));
     REQUIRE(fresh.has_value());
+    CHECK_FALSE(fresh->stale);
+    CHECK(fresh->fetched == clock.now());
     CHECK(t.requests.size() == 4);
     CHECK(fresh->models[0].context == 272000); // the learned limit outlives the list cache
+    CHECK_FALSE(catalog.find("openai", "nope").has_value());
 }
 
 TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expires with it",
@@ -191,13 +201,13 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
         t.push(ok(kModelsDev));
         REQUIRE(run(catalog.models(openai)).has_value());
     }
-    clock.advance(std::chrono::hours{20});
+    clock.advance(std::chrono::hours{5});
     Catalog catalog(t, kv, clock);
-    t.push(ok(kOpenAiList)); // a list fetched 20 h after the models.dev that enriches it
+    t.push(ok(kOpenAiList)); // a list fetched 5 h after the models.dev that enriches it
     REQUIRE(run(catalog.models(second)).has_value());
     REQUIRE(t.requests.size() == 3);
 
-    const auto dev = kv.values.extract("models.dev:v2"); // reading it now would mean a fetch
+    const auto dev = kv.values.extract("models.dev:v3"); // reading it now would mean a fetch
     REQUIRE_FALSE(dev.empty());
     Catalog restarted(t, kv, clock);
     const auto warm = run(restarted.models(second));
@@ -206,11 +216,126 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
     CHECK(must(restarted.find("second", "gpt-test")).context == 400000);
     CHECK(t.requests.size() == 3);
 
-    clock.advance(std::chrono::hours{5}); // models.dev is 25 h old, the list 5 h
+    clock.advance(std::chrono::hours{2}); // models.dev is 7 h old, the list 2 h
+    CHECK(run(restarted.models(second))->stale);
+    CHECK(t.requests.size() == 3);
+    t.push(ok(kOpenAiList));
     t.push(ok(kModelsDev));
-    REQUIRE(run(catalog.models(second)).has_value());
-    REQUIRE(t.requests.size() == 4);
-    CHECK(t.requests[3].url == Catalog::kModelsDevUrl);
+    REQUIRE(run(restarted.refresh(second)).has_value());
+    REQUIRE(t.requests.size() == 5);
+    CHECK(t.requests[4].url == Catalog::kModelsDevUrl);
+    CHECK_FALSE(run(restarted.models(second))->stale);
+}
+
+TEST_CASE("catalog: a refresh without a network keeps the old list and tries again later",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(openai)).has_value());
+    clock.advance(std::chrono::hours{100});
+
+    t.push(net_error(lol::net::Code::resolve, "no dns"));
+    CHECK_FALSE(run(catalog.refresh(openai)).has_value());
+    const auto old = run(catalog.models(openai));
+    REQUIRE(old.has_value());
+    CHECK(old->stale);
+    CHECK(must(catalog.find("openai", "gpt-test")).pricing.has_value());
+
+    // Not again at once: nothing is asked until the claim runs out.
+    REQUIRE(run(catalog.refresh(openai)).has_value());
+    CHECK(t.requests.size() == 3);
+    clock.advance(std::chrono::minutes{2});
+    t.push(ok(kOpenAiList));
+    t.push(response(304, "")); // the fake has no ETag stored: a 304 is then no answer
+    REQUIRE(run(catalog.refresh(openai)).has_value());
+    CHECK(t.requests.size() == 5);
+    CHECK(must(catalog.find("openai", "gpt-test")).context == 400000); // the old models.dev
+}
+
+TEST_CASE("catalog: of two lol processes one refreshes, and the other takes its list",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog one(t, kv, clock);
+    Catalog two(t, kv, clock);
+    const auto openai = ep("openai", "https://api.openai.com/v1");
+    t.push(ok(kOpenAiList));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(one.models(openai)).has_value());
+    REQUIRE(run(two.models(openai)).has_value());
+    clock.advance(Catalog::kTtl);
+    CHECK(one.stale("openai"));
+    CHECK(two.stale("openai"));
+
+    t.push(ok(R"({"data":[{"id":"gpt-test"},{"id":"gpt-new"}]})"));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(one.refresh(openai)).has_value());
+    REQUIRE(run(two.refresh(openai)).has_value());
+    CHECK(t.requests.size() == 4);
+    CHECK(two.find("openai", "gpt-new").has_value());
+    CHECK_FALSE(two.stale("openai"));
+    CHECK_FALSE(two.stale("never listed"));
+}
+
+TEST_CASE("catalog: a run keeps the prices it started with; a cap counts the dearer ones",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    const auto router = ep("r", "https://models.example.test/v1");
+    const auto list = [](std::string_view in, std::string_view cached) {
+        return ok(std::format(R"({{"data":[{{"id":"acme/m","pricing":{{"prompt":"{}",)"
+                              R"("completion":"0.000002","input_cache_read":"{}"}}}}]}})",
+                              in,
+                              cached));
+    };
+    CHECK_FALSE(catalog.run_price("r", "acme/m").has_value());
+    t.push(list("0.000001", "0.0000001"));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.models(router)).has_value());
+    CHECK(must(catalog.run_price("r", "acme/m")).shown ==
+          must(catalog.run_price("r", "acme/m")).cap);
+
+    clock.advance(Catalog::kTtl);
+    t.push(list("0.000005", "0.00000005"));
+    t.push(ok(kModelsDev));
+    REQUIRE(run(catalog.refresh(router)).has_value());
+    const auto mid = must(catalog.run_price("r", "acme/m"));
+    CHECK_THAT(mid.shown.in, Catch::Matchers::WithinAbs(1.0, 1e-9));
+    CHECK_THAT(mid.cap.in, Catch::Matchers::WithinAbs(5.0, 1e-9));
+    CHECK_THAT(mid.cap.out, Catch::Matchers::WithinAbs(2.0, 1e-9));
+    CHECK_THAT(must(mid.cap.cache_read), Catch::Matchers::WithinAbs(0.1, 1e-9)); // never the lower
+
+    catalog.begin_run();
+    CHECK_THAT(must(catalog.run_price("r", "acme/m")).shown.in,
+               Catch::Matchers::WithinAbs(5.0, 1e-9));
+}
+
+TEST_CASE("models.dev: what is kept answers as the whole document does", "[provider][catalog]") {
+    constexpr std::string_view kMany = R"json({
+      "zz-shop":{"models":{"acme/rare":{"id":"acme/rare","limit":{"context":7,"output":1}},
+                           "gpt-test":{"id":"gpt-test","limit":{"context":9,"output":1}}}},
+      "aa-shop":{"models":{"acme/rare":{"id":"acme/rare","limit":{"context":5,"output":1}}}},
+      "openai":{"models":{"gpt-test":{"id":"gpt-test","limit":{"context":400000,"output":1},
+                                      "cost":{"input":1,"output":2}}}}})json";
+    const auto all = parse_models_dev(kMany);
+    REQUIRE(all.has_value());
+    const auto kept = needed_of(*all);
+    CHECK(kept.size() < all->size());
+    for (const std::string_view seller : {"openai", ""}) {
+        std::vector<ModelInfo> a{ModelInfo{.id = "gpt-test"}, ModelInfo{.id = "x/rare"}};
+        auto b = a;
+        enrich(a, *all, seller);
+        enrich(b, kept, seller);
+        CHECK(a == b);
+    }
 }
 
 TEST_CASE("catalog: another base URL, dialect or API key never gets the cached list",

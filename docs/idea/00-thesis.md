@@ -42,15 +42,15 @@ GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (p
 `As of 2026-12-16`, v0.1. Linux only.
 
 Planned, not built:
-- Auto model staff: every role runs on your `/model` pick ([04](04-commands.md)).
 - Naming or removing merged worktrees ([07](07-storage.md)).
 - Failover to another provider, fuel pools and provider credit ([02](02-providers-and-profiles.md)).
 - `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)).
 - MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`.
 
 Known gaps:
+- Auto staff ([04](04-commands.md)) is off unless `LOL_AUTO_STAFF=1`: in the one comparison so far it cost more and took longer than main alone.
 - `ask` is in the REPL only: `-p`, `--json` and subagents never ask, and a woken or continued run takes the first options ([10](10-ui.md)).
-- `--max-cost` can't count a reply that comes without token usage or one that you stop with Esc, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list expires, within 24 h. If the cost of any reply is unknown, the total stays blank.
+- `--max-cost` can't count a reply that comes without token usage or one that you stop with Esc, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list is refreshed: lists are asked again once they are 6 h old, in the background. If the cost of any reply is unknown, the total stays blank.
 - A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the line that says it waits names the status (on screen, on stderr, in the `wait` event).
 - A provider that is down makes a run wait without end, `lol -p` too (it says so on stderr and with a `wait` event in `--json`): wrap it in `timeout` when a script needs a bound. A provider that has not answered once in this process (a new run, no cached model list) is not waited for: after the quick tries the run ends with an error that names the host ([15 § 2](15-contracts.md)).
 - Out of credit (402) without a reset time ends the run; `lol -c` goes on after the top-up.
@@ -59,7 +59,8 @@ Known gaps:
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.
 - A lol that is killed in the instant after one of its tools starts a command can leave running what that command had put in the background by then.
 - Signed URLs in tool output and logs are not recognised as secrets.
-- The first use of a provider loads its model list, up to 5 s; a git that hangs can hold the REPL's start for 10 s.
+- Auto staff ([04](04-commands.md)) judges by one general score, not a coding score, and only OpenRouter can be asked to keep requests from hosts that store them. Its spending limits are checked between replies, so one reply can pass them.
+- The first use of a provider loads its model list, up to 5 s, and the first run with auto staff the scores, up to 5 s more; a git that hangs can hold the REPL's start for 10 s.
 - Tool output reaches the model's provider as it is: a command that prints a key shows it to that provider ([02](02-providers-and-profiles.md)).
 - `lol -w <name>` names the branch after `<name>`: a key in the name is published when the branch is pushed.
 - Keys typed before the prompt appears can be lost. When git is slow to answer as a run starts, Esc takes effect only once it has. A line typed just before an Esc can reach the model twice.
