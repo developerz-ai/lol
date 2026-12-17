@@ -59,6 +59,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -621,7 +622,7 @@ def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path
         proc = subprocess.Popen(
             [lol, "-p", "--json", "-m", "env.openai/scripted", "--max-turns", "12", case.ask],
             cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
+            stderr=subprocess.DEVNULL, start_new_session=True)
         timer = threading.Timer(CASE_TIMEOUT, proc.kill)
         timer.start()
         verdict = None
@@ -641,9 +642,17 @@ def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path
                     continue  # it waits for what still runs: the run goes on
                 break
         finally:
-            proc.kill()
+            # The whole group: a command lol started can outlive it and still be writing in
+            # the case's home while the directory is removed.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
             timer.cancel()
+            gone_by = time.monotonic() + 5  # the group exists until its last child is reaped
+            with contextlib.suppress(ProcessLookupError):
+                while time.monotonic() < gone_by:
+                    os.killpg(proc.pid, 0)
+                    time.sleep(0.01)
         mark = case.effect(work) if check_work and case.effect else ""
     if wrong := [i for i, ok in case.calls().items() if oks.get(i) != ok]:
         mark = "; ".join(filter(None, [mark, f"scripted call(s) {', '.join(wrong)} did not "
