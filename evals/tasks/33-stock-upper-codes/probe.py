@@ -53,7 +53,7 @@ def all_saved_upper():
 
 
 def listed():
-    return {m[1]: int(m[0]) for m in re.findall(r"(\d+)\s+([A-Za-z]+-\d+)", stock("list"))}
+    return {m[1]: int(m[0]) for m in re.findall(r"(-?\d+)\s+([A-Za-z]+-\d+)", stock("list"))}
 
 
 def upper():

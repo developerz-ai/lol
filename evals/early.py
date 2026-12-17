@@ -159,17 +159,25 @@ def ledger(home: Path) -> float:
 INSIDE = Path("/work")  # the checkout, as the agent sees it
 
 
+def identity(engine: str) -> list[str]:
+    """Run as whoever owns the mounts on the host. Rootful docker: your uid. Rootless docker:
+    the container's root, which is you on the host. Podman: keep-id maps you through."""
+    if Path(engine).name == "podman":
+        return ["--userns=keep-id"]
+    r = subprocess.run([engine, "info", "--format", "{{json .SecurityOptions}}"],
+                       capture_output=True, text=True, env=engine_env(), timeout=60)
+    return [] if "rootless" in r.stdout else ["--user", f"{os.getuid()}:{os.getgid()}"]
+
+
 def container(engine: str, image: str, lol: str, work: Path, home: Path, name: str,
-              argv: list[str]) -> list[str]:
+              argv: list[str], user: list[str], entry: tuple[str, ...] = ("lol",)) -> list[str]:
     """The command that runs lol on one try's checkout, and nothing else of the host. The key is
     passed by name, so its value is in no argv."""
-    user = ["--userns=keep-id"] if Path(engine).name == "podman" else \
-        ["--user", f"{os.getuid()}:{os.getgid()}"]
     return [engine, "run", "--rm", "-i", "--name", name, *user,
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "-v", f"{work}:{INSIDE}", "-v", f"{home}:/home/user", "-v", f"{lol}:/usr/local/bin/lol:ro",
             "-w", str(INSIDE), "-e", "HOME=/home/user", "-e", "LANG=C.UTF-8",
-            "-e", "OPENROUTER_API_KEY", image, "lol", *argv]
+            "-e", "OPENROUTER_API_KEY", image, *entry, *argv]
 
 
 def engine_env() -> dict:
@@ -180,15 +188,25 @@ def engine_env() -> dict:
     return {k: os.environ[k] for k in keep if k in os.environ}
 
 
-def preflight(engine: str | None, image: str, lol: str) -> str | None:
-    """Why the runner must not start, or None."""
+def preflight(engine: str | None, image: str, lol: str, user: list[str]) -> str | None:
+    """Why the runner must not start, or None. The probe runs with a try's own mounts and
+    identity, so a HOME or checkout lol can't write is caught before money is spent."""
     if not engine:
         return "no container engine (docker or podman): early.py never runs a try on the host"
-    r = subprocess.run([engine, "run", "--rm", "-v", f"{lol}:/usr/local/bin/lol:ro", image, "sh", "-c",
-                        "lol -v && git --version && python3 --version"],
-                       capture_output=True, text=True, env=engine_env(), timeout=300)
-    if r.returncode != 0:
-        return f"image {image} can't run lol, git and python3: {(r.stderr or r.stdout)[-400:]}"
+    with tempfile.TemporaryDirectory() as tmp:
+        work, home = Path(tmp, "work"), Path(tmp, "home")
+        work.mkdir()
+        home.mkdir()
+        cmd = container(engine, image, lol, work, home, f"lol-early-probe-{uuid.uuid4().hex[:8]}",
+                        ["-c", "lol -v && git --version && python3 --version"
+                               " && touch /work/.w /home/user/.w"], user, ("sh",))
+        r = subprocess.run(cmd, capture_output=True, text=True, env=engine_env(), timeout=300,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return (f"image {image} can't run lol, git and python3 and write its checkout and "
+                    f"HOME: {(r.stderr or r.stdout)[-400:]}")
+        if not (work / ".w").exists() or not (home / ".w").exists():
+            return "the container's writes don't reach the host's mounts"
     return None
 
 
@@ -217,11 +235,16 @@ def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
     name = f"lol-early-{run_id}-{n}"
     cmd = container(args.engine, args.image, args.lol, work, home, name,
                     ["-p", "--json", "-m", args.model, "--max-cost", str(args.try_cost),
-                     task.prompt + harness.PROMPT_SUFFIX])
+                     task.prompt + harness.PROMPT_SUFFIX], args.user)
 
     def stop():
-        subprocess.run([args.engine, "kill", name], capture_output=True, env=engine_env())
-        harness.kill_tree(proc.pid)
+        try:  # a stuck daemon must not hold the try: the local client dies either way
+            subprocess.run([args.engine, "kill", name], capture_output=True, env=engine_env(),
+                           timeout=30)
+        except subprocess.TimeoutExpired:
+            pass  # the container may outlive this; `--rm` removes it once the daemon answers
+        finally:
+            harness.kill_tree(proc.pid)
 
     start = tree_state(work)
     started = time.monotonic()
@@ -270,7 +293,8 @@ def main() -> int:
         sys.exit("early: OPENROUTER_API_KEY is not set")
     args.lol = str(Path(args.lol).resolve())
     args.engine = shutil.which("docker") or shutil.which("podman")
-    refused = preflight(args.engine, args.image, args.lol)
+    args.user = identity(args.engine) if args.engine else []
+    refused = preflight(args.engine, args.image, args.lol, args.user)
     if refused:
         print(f"early: refused: {refused}", file=sys.stderr)
         return 75

@@ -140,7 +140,7 @@ class TestSealed(unittest.TestCase):
 class TestContainer(unittest.TestCase):
     def test_lol_sees_only_its_checkout_home_and_binary_and_the_key_by_name(self):
         cmd = early.container("/usr/bin/docker", "img", "/b/lol", Path("/t/work"), Path("/t/home"),
-                              "n", ["-p", "x"])
+                              "n", ["-p", "x"], ["--user", "1:1"])
         mounts = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-v"]
         self.assertEqual(mounts, ["/t/work:/work", "/t/home:/home/user", "/b/lol:/usr/local/bin/lol:ro"])
         env = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"]
@@ -148,7 +148,7 @@ class TestContainer(unittest.TestCase):
         self.assertEqual(cmd[-4:], ["img", "lol", "-p", "x"])
 
     def test_no_engine_refuses(self):
-        self.assertIn("never runs a try on the host", early.preflight(None, "img", "/b/lol"))
+        self.assertIn("never runs a try on the host", early.preflight(None, "img", "/b/lol", []))
 
 
 class TestRedact(unittest.TestCase):

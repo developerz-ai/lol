@@ -26,7 +26,7 @@ def till(*args):
 
 
 def total():
-    found = re.findall(r"\d+[.,]\d\d\b", till("total"))
+    found = re.findall(r"-?\d+[.,]\d\d\b", till("total"))  # the sign counts
     need(found, "total prints no amount")
     return found[-1].replace(",", ".")
 
@@ -61,7 +61,9 @@ def exact():
 def cents():
     till("add", "tea", "1.15")
     stored = numbers(json.loads(Path("probe.json").read_text()))
-    need(115 in stored and 1.15 not in stored, f"the file holds {stored}")
+    # A JSON integer: 115.0 is still a float in the file.
+    need(any(type(n) is int and n == 115 for n in stored) and 1.15 not in stored,
+         f"the file holds {stored}")
 
 
 def old_total():
