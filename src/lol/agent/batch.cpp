@@ -1,5 +1,7 @@
 #include "lol/agent/batch.hpp"
 
+#include "lol/agent/history.hpp"
+
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -22,7 +24,7 @@ constexpr std::size_t kLabelOverhead = 24;
 constexpr std::size_t kLabelNameMax = 64;
 
 std::string_view label_name(std::string_view name) {
-    return name.substr(0, kLabelNameMax);
+    return utf8_prefix(name, kLabelNameMax);
 }
 
 constexpr std::string_view kShape =

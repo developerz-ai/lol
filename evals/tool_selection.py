@@ -215,6 +215,8 @@ def opened(call: Call) -> list[Call]:
         args = next((_unquoted(item[k]) for k in ("args", "arguments", "parameters", "input")
                      if item.get(k) is not None), None)
         args = {} if args is None else args  # "null" parsed: no arguments, as lol reads it
+        if isinstance(args, str):
+            args = {}  # no JSON: lol runs the batch and the toolbox refuses this call alone
         if not isinstance(args, dict):
             return [call]
         out.append(Call(name, args))

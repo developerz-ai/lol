@@ -123,6 +123,11 @@ class TestScore(unittest.TestCase):
         batch = ts.Call("Batch", {"calls": [{"tool": "pr", "args": "null"}]})
         self.assertEqual(self.score(case(expect=["pr:status"]), batch), (True, "pr:status"))
 
+    def test_a_call_with_args_that_are_no_json_leaves_its_siblings_scored(self):
+        batch = ts.Call("batch", {"calls": [{"tool": "grep", "args": "not JSON"},
+                                            {"tool": "read", "args": {"path": "src/cli.cpp"}}]})
+        self.assertEqual(self.score(case(), batch), (True, "read"))
+
     def test_a_batch_passes_on_its_call_that_hits(self):
         c = case(args={"path": r"cli\.cpp"})
         batch = ts.Call("batch", {"calls": [{"tool": "bash", "args": {"command": "ls"}},

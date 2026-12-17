@@ -434,3 +434,14 @@ TEST_CASE("batch: a label keeps at most 64 bytes of a call's name", "[agent]") {
     const Opened opened{.calls = {inner_call}, .batch_of = {0}, .first_of = {0, 1}};
     CHECK(label_bytes(opened) <= 64 + 24);
 }
+
+TEST_CASE("batch: a cut label name never splits a character", "[agent]") {
+    const auto name = std::string(63, 'x') + "\xc3\xa9"; // é across the 64-byte cut
+    const lol::provider::ToolCall inner_call{
+        .id = "b1#1", .name = name, .args = {}, .raw_args = {}};
+    std::vector<CallOutcome> outcomes{
+        CallOutcome{lol::provider::ToolResult{"b1#1", "unknown tool", true}, true}};
+    const std::vector<Ran> ran{Ran::ran};
+    const auto closed = close_batch(batch("b1", {}), std::span(&inner_call, 1), outcomes, ran);
+    CHECK(closed.result.content == "[1 " + std::string(63, 'x') + " · error]\nunknown tool");
+}
