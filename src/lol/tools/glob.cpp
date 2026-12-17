@@ -117,8 +117,8 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
 constexpr std::string_view kGlobSchema = R"json({
     "type": "object",
     "properties": {
-        "pattern": {"type": "string", "description": "glob, e.g. src/**/*.{ts,tsx}"},
-        "path": {"type": "string", "description": "directory to search from (default: the cwd)"}
+        "pattern": {"type": "string", "description": "e.g. src/**/*.{ts,tsx}"},
+        "path": {"type": "string", "description": "default: the cwd"}
     },
     "required": ["pattern"]
 })json";
@@ -127,11 +127,8 @@ Tool glob_tool() {
     return Tool{
         .name = "glob",
         .description =
-            "List files whose path matches a glob, newest first (max 500). Use this to find files "
-            "by name or extension before reading them. `*` and `?` stay within one directory, "
-            "`**` crosses directories (`**/*.ts` = every .ts file), `{a,b}` alternatives, `[...]` "
-            "classes. Matched against paths relative to `path` (default: the cwd). Honours "
-            ".gitignore; .git and dependency dirs are skipped.",
+            "List files by path pattern, newest first (max 500), .gitignore honoured. `**` "
+            "crosses directories.",
         .schema = schema(kGlobSchema),
         .run = run_glob,
     };

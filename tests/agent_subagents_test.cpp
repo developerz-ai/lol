@@ -413,7 +413,7 @@ TEST_CASE("task: explore and review get the read-only tier, a worker every tool"
     CHECK(reading.turns("explore:1") == 1);
 }
 
-TEST_CASE("task: a follow-up keeps the agent's context; a busy agent says so",
+TEST_CASE("task: a follow-up keeps the agent's context; an unknown one is named",
           "[agent][subagents]") {
     Hive_ h;
     h.provider.respond([](const auto& req) -> FakeProvider::Reply {
@@ -609,7 +609,7 @@ asio::awaitable<std::pair<CallOutcome, CallOutcome>> follow_up_while_busy(
 
 } // namespace
 
-TEST_CASE("task: a follow-up to a running agent is refused without a model call",
+TEST_CASE("task: a follow-up to a running agent reaches it as mail",
           "[agent][subagents][concurrency]") {
     Hive_ h;
     std::atomic<bool> held{false};
@@ -630,10 +630,12 @@ TEST_CASE("task: a follow-up to a running agent is refused without a model call"
     auto [first, second] = with_hive(h, [&held, &release](std::shared_ptr<Hive> hive) {
         return follow_up_while_busy(std::move(hive), held, release);
     });
-    CHECK(second.result.is_error);
-    CHECK(second.result.content.starts_with("agent worker:lib is still running"));
+    CHECK_FALSE(second.result.is_error);
+    CHECK(second.result.content == "delivered at worker:lib's next tool boundary");
     CHECK(first.result.content.ends_with("worked"));
-    CHECK(h.provider.requests().size() == 2); // the refused follow-up made no request
+    const auto requests = h.provider.requests();
+    REQUIRE(requests.size() == 2); // it joined the running turn instead of starting one
+    CHECK(last_text(requests[1]).contains("✉ from main: more"));
 }
 
 TEST_CASE("task: a read-only agent whose command rewrites a dirty file is reported",

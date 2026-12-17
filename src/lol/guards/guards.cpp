@@ -112,9 +112,24 @@ struct Parsed {
     std::vector<Words> commands;
     std::vector<std::vector<bool>>
         expands;                  // per word: the shell expands something in (or after) it
+    std::vector<bool> writes;     // per command: its output goes to a file
+    bool subshell = false;        // `( … )`: a cd in it ends with it
     std::string heredocs;         // every here-document body, one after the other
     bool heredoc_expands = false; // one of them has an expansion and a bare delimiter
 };
+
+// Whether the unquoted `>` at `i` sends output to a file: not `2>&1`, not `> /dev/null`.
+bool writes_file(std::string_view text, std::size_t i) {
+    i = std::min(text.find_first_not_of(">| \t", i), text.size());
+    const auto target = text.substr(i);
+    if (target.starts_with('&')) {
+        return false;
+    }
+    constexpr std::string_view kNull = "/dev/null";
+    return !target.starts_with(kNull) ||
+           (target.size() > kNull.size() &&
+            !std::string_view(" \t\n;&|)").contains(target[kNull.size()]));
+}
 
 // Splits a command line into simple commands (at ; & | && || newlines, $( ) and backticks), each
 // a list of words with quotes removed. Here-document bodies are data, never commands. Not a shell
@@ -126,6 +141,7 @@ Parsed parse_commands(std::string_view text) {
     bool in_word = false;
     std::vector<bool> flags; // one per word
     bool expanding = false;  // the current word
+    bool writing = false;    // the current command
     auto end_word = [&] {
         if (in_word) {
             words.push_back(std::exchange(word, {}));
@@ -138,7 +154,9 @@ Parsed parse_commands(std::string_view text) {
         if (!words.empty()) {
             out.commands.push_back(std::exchange(words, {}));
             out.expands.push_back(std::exchange(flags, {}));
+            out.writes.push_back(writing);
         }
+        writing = false;
     };
     // A bare `$(…)` ends the command here: its output lands in the word before it.
     auto splice = [&] {
@@ -232,13 +250,19 @@ Parsed parse_commands(std::string_view text) {
         case '`':
             splice();
             break;
+        case '(':
+            out.subshell = true;
+            end_command();
+            break;
         case ';':
         case '&':
         case '|':
-        case '(':
         case ')':
             end_command();
             break;
+        case '>':
+            writing = writing || writes_file(text, i);
+            [[fallthrough]];
         default:
             word.push_back(c);
             in_word = true;
@@ -1770,12 +1794,112 @@ CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t
     return out;
 }
 
+bool has_any(const Words& args, std::initializer_list<std::string_view> options) {
+    return std::ranges::any_of(
+        args, [&](const std::string& a) { return std::ranges::contains(options, a); });
+}
+
+// The words of a command without its redirections.
+Words without_redirections(const Words& w) {
+    Words out;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        const auto op = w[i].find_first_not_of("0123456789");
+        if (op == std::string::npos || w[i][op] != '>') {
+            out.push_back(w[i]);
+        } else if (w[i].find_first_not_of('>', op) == std::string::npos && !w[i].empty()) {
+            ++i; // `> file`: the next word is its target
+        }
+    }
+    return out;
+}
+
+// The index command `g` as it can be replayed on a copy of the index; nothing when it does more
+// than that, or when only the shell knows its arguments.
+std::optional<IndexCommand> index_command(const GitCall& g, const std::vector<bool>& expands) {
+    const bool hidden =
+        std::ranges::contains(expands, true) || std::ranges::any_of(g.args, [](const auto& a) {
+            return a.starts_with('~') || a.contains('{') || a.starts_with("--pathspec-from-file");
+        });
+    if (hidden) {
+        return std::nullopt;
+    }
+    IndexCommand out{.dir = g.dir, .args = {g.sub}};
+    const auto with_args = [&] {
+        out.args.insert(out.args.end(), g.args.begin(), g.args.end());
+        return out;
+    };
+    if (g.sub == "add" &&
+        !has_any(g.args, {"-p", "--patch", "-i", "--interactive", "-e", "--edit"})) {
+        return with_args();
+    }
+    if (g.sub == "rm") {
+        out.args.emplace_back("--cached"); // the copy has no files of its own to delete
+        return with_args();
+    }
+    if (g.sub == "restore" && has_any(g.args, {"--staged", "-S"}) &&
+        !has_any(g.args, {"--worktree", "-W", "-p", "--patch"})) {
+        return with_args();
+    }
+    // Of paths only: anything else may move the branch or the files.
+    if (g.sub == "reset") {
+        const auto first = std::ranges::find_if(g.args, [](const std::string& a) {
+            return a != "-q" && a != "--quiet" && a != "HEAD";
+        });
+        if (first == g.args.end() || *first == "--") {
+            return with_args();
+        }
+    }
+    return std::nullopt;
+}
+
+// Only reads, or only takes files away: nothing a later commit could pick up.
+bool adds_nothing(const Words& w, const std::filesystem::path& dir) {
+    static constexpr std::array<std::string_view, 21> kPrograms{
+        "echo", "printf", "true", ":",    "pwd", "ls",    "cat",   "head",  "tail", "wc",    "grep",
+        "test", "[",      "date", "exit", "set", "sleep", "mkdir", "rmdir", "rm",   "unlink"};
+    static constexpr std::array<std::string_view, 12> kGit{"status",
+                                                           "diff",
+                                                           "log",
+                                                           "show",
+                                                           "rev-parse",
+                                                           "ls-files",
+                                                           "describe",
+                                                           "blame",
+                                                           "branch",
+                                                           "remote",
+                                                           "config",
+                                                           "fetch"};
+    if (const auto g = git_call(w, dir)) {
+        // A new branch here: the files and the index stay as they are.
+        const bool new_branch =
+            g->args.size() == 2 && ((g->sub == "checkout" && g->args[0] == "-b") ||
+                                    (g->sub == "switch" && g->args[0] == "-c"));
+        return new_branch || std::ranges::contains(kGit, g->sub);
+    }
+    const auto i = command_index(w);
+    // Nothing but assignments, or the rest of a `2>&1`, which the split cut at its `&`.
+    return i >= w.size() || w[i].find_first_not_of("0123456789") == std::string::npos ||
+           std::ranges::contains(kPrograms, w[i]);
+}
+
+// Another repository or index than the one lol looks at.
+bool points_elsewhere(const Words& w) {
+    static constexpr std::array<std::string_view, 5> kNames{
+        "GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "--git-dir", "--work-tree"};
+    const auto named = [](const std::string& a) {
+        return std::ranges::any_of(kNames, [&](std::string_view n) {
+            return a.starts_with(n) &&
+                   (n.ends_with('=') || a.size() == n.size() || a[n.size()] == '=');
+        });
+    };
+    const bool prefixed =
+        std::any_of(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(command_index(w)), named);
+    return prefixed || (git_call(w, {}) && std::ranges::any_of(w, named));
+}
+
 } // namespace
 
 CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd) {
-    static constexpr std::string_view kWhy =
-        "not run: `git commit` must run alone in its bash call (after `cd <dir> &&` at most), so "
-        "lol can check exactly what it commits for secrets.";
     CommitPlan plan;
     const auto parsed = parse_commands(command);
     const auto& commands = parsed.commands;
@@ -1794,51 +1918,45 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
     }
     plan.scope = CommitScope::staged;
     if (hidden) {
-        plan.refusal = std::format(
-            "{} A commit run through another command (`bash -c`, `eval`, `xargs`, `-exec`) "
-            "cannot be checked first: run `git commit …` directly, alone in its own bash call.",
-            kWhy);
+        plan.refusal = "not run: lol checks a commit for secrets before it runs, and one run "
+                       "through another command (`bash -c`, `eval`, `xargs`, `-exec`) cannot be "
+                       "checked. Run `git commit …` directly.";
         return plan;
     }
     if (commits.size() > 1) {
-        plan.refusal = std::format("{} Run each `git commit` in its own bash call.", kWhy);
+        plan.refusal = "not run: lol checks a commit for secrets before it runs, and a second one "
+                       "in the same call cannot be checked yet. Run each `git commit`, with its "
+                       "own `git add`, in its own bash call.";
         return plan;
     }
     const auto at = commits.front();
     const auto& commit = commands[at];
-    // Allowed beside it: `cd <literal dir>` before it. Everything else goes to its own call.
+    if (std::any_of(commands.begin(),
+                    commands.begin() + static_cast<std::ptrdiff_t>(at) + 1,
+                    points_elsewhere)) {
+        plan.refusal =
+            "not run: this commit points git at another repository (--git-dir, --work-tree, "
+            "GIT_DIR or GIT_INDEX_FILE), so lol cannot check it for secrets first. `cd` to that "
+            "repository and run plain `git commit …`.";
+        return plan;
+    }
+    // Every command before the commit, until one whose effect on it cannot be known.
     auto dir = cwd;
-    std::vector<Words> before;
-    std::vector<Words> after;
-    for (std::size_t k = 0; k < commands.size(); ++k) {
-        if (k == at) {
-            continue;
-        }
-        if (k < at && literal_cd(commands[k]) && before.empty()) {
-            const std::filesystem::path d(commands[k][1]);
+    std::optional<std::size_t> unknown;
+    for (std::size_t k = 0; k < at; ++k) {
+        const auto words = without_redirections(commands[k]);
+        if (literal_cd(words) && !parsed.subshell) {
+            const std::filesystem::path d(words[1]);
             dir = (d.is_absolute() ? d : dir / d).lexically_normal();
             continue;
         }
-        (k < at ? before : after).push_back(commands[k]);
-    }
-    const auto i = command_index(commit);
-    const bool redirected = std::ranges::any_of(commit.begin(),
-                                                commit.begin() + static_cast<std::ptrdiff_t>(i),
-                                                [](const std::string& a) {
-                                                    return a.starts_with("GIT_DIR=") ||
-                                                           a.starts_with("GIT_WORK_TREE=") ||
-                                                           a.starts_with("GIT_INDEX_FILE=");
-                                                }) ||
-                            std::ranges::any_of(commit, [](const std::string& a) {
-                                return a == "--git-dir" || a == "--work-tree" ||
-                                       a.starts_with("--git-dir=") || a.starts_with("--work-tree=");
-                            });
-    if (redirected) {
-        plan.refusal = std::format(
-            "not run: this commit points git at another repository (--git-dir, --work-tree, "
-            "GIT_DIR or GIT_INDEX_FILE), so lol cannot check it for secrets first. `cd` to that "
-            "repository in one bash call, then run plain `git commit …` alone in the next.");
-        return plan;
+        const auto g = git_call(words, dir);
+        auto staged = g ? index_command(*g, parsed.expands[k]) : std::nullopt;
+        if (parsed.writes[k] || (!staged && !adds_nothing(words, dir))) {
+            unknown = k;
+        } else if (staged) {
+            plan.staging.push_back(std::move(*staged));
+        }
     }
     const auto g = git_call(commit, dir);
     if (!g) { // the commit was found as a git call above; fail closed if it no longer parses
@@ -1871,30 +1989,33 @@ CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cw
         plan.refusal = std::format("not run: the commit message is public text; {}", *bad);
         return plan;
     }
-    if (before.empty() && after.empty()) {
+    if (!unknown) {
         return plan;
     }
-    const auto commit_line = shell_line({commit});
+    // A redirection that matters is shown as typed; any other (`2>&1`) only gets in the way.
+    std::string shown;
+    if (parsed.writes[*unknown]) {
+        for (const auto& word : commands[*unknown]) {
+            shown += (shown.empty() ? "" : " ") + word;
+        }
+    } else {
+        shown = shell_line({without_redirections(commands[*unknown])});
+    }
+    const auto why = std::format("not run: lol checks a commit for secrets before it runs, and "
+                                 "`{}` may change what it holds.",
+                                 shown);
     if (!plain_sequence(command, commands)) {
-        plan.refusal = std::format(
-            "{} Run the other commands in separate bash calls (the cwd carries over between "
-            "calls), and this alone:\n  {}",
-            kWhy,
-            commit_line);
+        plan.refusal = std::format("{} Run everything up to it in one bash call and the rest, from "
+                                   "`git add` on, in the next (the cwd carries over).",
+                                   why);
         return plan;
     }
-    std::string steps;
-    int n = 0;
-    auto step = [&](const std::string& line) { steps += std::format("\n  {}. {}", ++n, line); };
-    if (!before.empty()) {
-        step(shell_line(before));
-    }
-    step(commit_line);
-    if (!after.empty()) {
-        step(shell_line(after));
-    }
-    plan.refusal = std::format(
-        "{} Run these as separate bash calls, in order (the cwd carries over):{}", kWhy, steps);
+    const auto cut = commands.begin() + static_cast<std::ptrdiff_t>(*unknown) + 1;
+    plan.refusal = std::format("{} Run these as separate bash calls, in order (the cwd carries "
+                               "over):\n  1. {}\n  2. {}",
+                               why,
+                               shell_line({commands.begin(), cut}),
+                               shell_line({cut, commands.end()}));
     return plan;
 }
 

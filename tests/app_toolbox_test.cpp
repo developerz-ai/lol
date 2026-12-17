@@ -1,6 +1,7 @@
 // RegistryToolbox: per-agent tool state, the turn that the MCP loop guards key on, and which
 // tools may run beside each other.
 
+#include "lol/agent/toolset.hpp"
 #include "lol/app/toolbox.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/mcp/gateway.hpp"
@@ -33,10 +34,8 @@ struct Box {
 
     Box() {
         mcp.start({test::fake_stdio("fake")});
-        for (auto& tool : tools::mcp::gateway_tools(mcp, tools::Tier::main)) {
-            const auto added = registry.add(std::move(tool));
-            REQUIRE(added);
-        }
+        const auto added = registry.add(tools::mcp::gateway_tool(mcp, tools::Tier::main));
+        REQUIRE(added);
     }
 
     Box(const Box&) = delete;
@@ -50,8 +49,9 @@ struct Box {
     provider::ToolResult echo(std::string_view agent) {
         provider::ToolCall call;
         call.id = "c";
-        call.name = "mcp_call";
-        call.args = {{"server", "fake"}, {"tool", "echo"}, {"args", {{"text", "a"}}}};
+        call.name = "mcp";
+        call.args = {
+            {"action", "call"}, {"server", "fake"}, {"tool", "echo"}, {"args", {{"text", "a"}}}};
         agent::CallContext ctx;
         ctx.agent = agent;
         ctx.cwd = h.cwd;
@@ -94,17 +94,59 @@ TEST_CASE("toolbox: every reading tool runs in parallel, every acting one alone"
         tools::Registry registry;
         REQUIRE(
             tools::register_builtins(registry, {.done_when = true, .forge = true, .tier = tier}));
-        for (auto& tool : tools::mcp::gateway_tools(mcp, tier)) {
-            const auto added = registry.add(std::move(tool));
-            REQUIRE(added);
-        }
+        const auto added = registry.add(tools::mcp::gateway_tool(mcp, tier));
+        REQUIRE(added);
         return registry.names();
     };
     const auto reading = names(tools::Tier::read_only);
     for (const auto& name : names(tools::Tier::main)) {
         INFO(name);
-        // mcp_call is in both tiers, but what it runs is up to the server.
-        const bool reads = name != "mcp_call" && std::ranges::find(reading, name) != reading.end();
-        CHECK(app::is_read_only_tool(name) == reads);
+        provider::ToolCall call;
+        call.name = name;
+        CHECK(app::only_reads(call) == (std::ranges::find(reading, name) != reading.end()));
     }
+    // mcp is in both tiers: what its call runs is up to the server, the rest only reads.
+    provider::ToolCall call;
+    call.name = "mcp";
+    for (const auto* action : {"list", "describe", "fetch", "call"}) {
+        INFO(action);
+        call.args["action"] = action;
+        CHECK(app::only_reads(call) == (std::string_view(action) != "call"));
+    }
+    call.args.clear();
+    call.raw_args = R"({"action":"call",)"; // cut off: repaired later, so not known to read
+    CHECK_FALSE(app::only_reads(call));
+}
+
+TEST_CASE("toolbox: a tool with nothing to work on is not offered, but still answers", "[app]") {
+    test::ToolHarness h;
+    tools::mcp::Manager none{h.io.get_executor(), {}, nullptr, nullptr};
+    tools::Registry registry;
+    REQUIRE(registry.add(tools::read_tool()));
+    REQUIRE(registry.add(tools::mcp::gateway_tool(none, tools::Tier::main)));
+    tools::LocalExecutor executor{registry};
+    bool configured = false;
+    app::RegistryToolbox box{
+        registry,
+        executor,
+        h.services,
+        {.repo_root = {},
+         .scratch_dir = h.dir.path(),
+         .session_id = "s",
+         .offered = [&configured](std::string_view name) { return name != "mcp" || configured; }}};
+    CHECK(box.defs().size() == 1);
+    provider::ToolCall call;
+    call.id = "c";
+    call.name = "mcp";
+    agent::CallContext ctx;
+    ctx.agent = "main";
+    ctx.cwd = h.cwd;
+    CHECK(test::run(h.io, box.call(call, ctx)).result.content ==
+          "no MCP servers are configured (.mcp.json, ~/.lol/mcp.json)");
+
+    // A run's tool set keeps the list it started with; the next run's has the new one.
+    const agent::ToolSet running(box, {});
+    configured = true;
+    CHECK(running.defs().size() == 1);
+    CHECK(agent::ToolSet(box, {}).defs().size() == 2);
 }

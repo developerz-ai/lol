@@ -6,7 +6,7 @@
 namespace lol::agent {
 
 ToolSet::ToolSet(Toolbox& base, std::vector<LocalTool> local)
-    : base_(base), local_(std::move(local)) {
+    : base_(base), base_defs_(base.defs()), local_(std::move(local)) {
 }
 
 void ToolSet::allow_only(std::set<std::string, std::less<>> names) {
@@ -26,11 +26,11 @@ bool ToolSet::visible(std::string_view name) const {
 
 std::vector<provider::ToolDef> ToolSet::defs() const {
     std::vector<provider::ToolDef> out;
-    for (auto& d : base_.defs()) {
+    for (const auto& d : base_defs_) {
         if (visible(d.name) && std::ranges::none_of(local_, [&](const LocalTool& t) {
                 return t.def.name == d.name;
             })) {
-            out.push_back(std::move(d));
+            out.push_back(d);
         }
     }
     for (const auto& t : local_) {
@@ -41,10 +41,10 @@ std::vector<provider::ToolDef> ToolSet::defs() const {
     return out;
 }
 
-bool ToolSet::parallel_safe(std::string_view name) const {
+bool ToolSet::parallel_safe(const provider::ToolCall& call) const {
     auto it = std::ranges::find(
-        local_, name, [](const LocalTool& t) -> std::string_view { return t.def.name; });
-    return it != local_.end() ? it->parallel_safe : base_.parallel_safe(name);
+        local_, call.name, [](const LocalTool& t) -> std::string_view { return t.def.name; });
+    return it != local_.end() ? it->parallel_safe : base_.parallel_safe(call);
 }
 
 boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& call,

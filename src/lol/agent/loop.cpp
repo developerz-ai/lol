@@ -473,8 +473,8 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
         }
         // A run of read-only calls goes out together; anything that writes runs alone, in order.
         auto j = i + 1;
-        if (services_.tools.parallel_safe(calls[i]->name)) {
-            while (j < calls.size() && services_.tools.parallel_safe(calls[j]->name)) {
+        if (services_.tools.parallel_safe(*calls[i])) {
+            while (j < calls.size() && services_.tools.parallel_safe(*calls[j])) {
                 ++j;
             }
         }

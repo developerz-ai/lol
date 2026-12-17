@@ -285,8 +285,8 @@ public:
         return out;
     }
 
-    bool parallel_safe(std::string_view name) const override {
-        auto it = tools_.find(std::string(name));
+    bool parallel_safe(const provider::ToolCall& call) const override {
+        auto it = tools_.find(call.name);
         return it != tools_.end() && it->second.parallel;
     }
 

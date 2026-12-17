@@ -294,16 +294,14 @@ Tool read_tool() {
     return Tool{
         .name = "read",
         .description =
-            "Read a file as `N: text` lines (strip the `N: ` prefix before using text in edit). "
-            "Pages: offset (1-based line) and limit (default 2000); a longer file ends with "
-            "\"continue with offset=N\". Images are returned as images, PDFs as text, a directory "
-            "as a listing. Read a file before you edit or overwrite it.",
+            "Read a file as `N: text` lines, a directory as a listing, an image or a PDF. A "
+            "long file says how to continue.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "file or directory, absolute or relative to the cwd"},
-                "offset": {"type": "integer", "description": "first line to show, 1-based (default 1)"},
-                "limit": {"type": "integer", "description": "how many lines (default 2000)"}
+                "path": {"type": "string"},
+                "offset": {"type": "integer", "description": "first line, 1-based"},
+                "limit": {"type": "integer", "description": "lines, default 2000"}
             },
             "required": ["path"]
         })json"),

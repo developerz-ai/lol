@@ -16,7 +16,7 @@
 No fixed team. The coordinator spawns what the task needs, when it needs it: zero agents for a one-file fix, three explorers then four workers for a sweep, one reviewer at the end. Each agent is named by role + what it holds (`explore:auth`, `worker:src/net`, `review`), shown in the agent panel with its model and tokens, and gone when its report is in. Width cap 6 at once (`--width N`).
 
 ## Mailbox: messages between agents (and you)
-Every participant (you, main, each subagent) has a mailbox. One tool: `send {to: "main" | "<agent name>" | "all", text}`.
+Every participant (you, main, each subagent) has a mailbox. One tool: `send {to: "main" | "<agent name>" | "all", text}`. Main's `task {id, prompt}` to an agent that still runs is delivered the same way instead of being refused.
 - Delivery at the receiver's **next tool boundary**, as a reminder on its next tool result ([15 § 3](15-contracts.md) reminders channel): never interrupts a running command, never rewrites history, keeps the prompt cache.
 - Typical traffic: a worker tells `main` "need `src/api/types.hpp` changed: add field X" (a collision, main reassigns); main tells `all` "contract changed: `Foo::bar` now returns `expected`"; an explorer pings a worker "the bug is in `retry.cpp:88`, not where the brief says".
 - **You are in it too.** Type while lol works: the message goes to `main` (Claude Code's queue, kept). `@worker:src/net use the pool, not a new client` goes straight to that agent. Esc interrupts now instead of queueing, and pauses the run ([01](01-cli.md) § Keys): main's step stops, and so does every subagent with its commands, background ones too. A background command (a dev server) goes on; what it reports waits for your next line, because nothing wakes a paused run.

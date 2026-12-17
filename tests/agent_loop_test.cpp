@@ -719,7 +719,7 @@ TEST_CASE("toolset: denied tools are hidden and refused, local tools win", "[age
     set.deny({"edit"});
     auto names = set.defs();
     CHECK(names.size() == 2);
-    CHECK(set.parallel_safe("send"));
+    CHECK(set.parallel_safe(call("0", "send", {})));
     auto out = run_co(
         [](ToolSet& s) -> asio::awaitable<std::vector<CallOutcome>> {
             std::vector<CallOutcome> v;

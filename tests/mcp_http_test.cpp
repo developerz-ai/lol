@@ -30,15 +30,10 @@ ServerConfig http_config() {
     return c;
 }
 
-// The gateway's mcp_call, bound to m.
-lol::tools::Tool call_tool(Manager& m) {
-    for (auto& t : gateway_tools(m, lol::tools::Tier::main)) {
-        if (t.name == "mcp_call") {
-            return t;
-        }
-    }
-    FAIL("no mcp_call in the gateway");
-    return {};
+// The gateway, bound to m, for `call` with these arguments.
+json::object calling(json::object args) {
+    args["action"] = "call";
+    return args;
 }
 
 json::value init_result() {
@@ -274,8 +269,8 @@ TEST_CASE("mcp http: after a session expiry the next call opens a new session; n
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    const auto tool = call_tool(m);
-    const json::object args{{"server", "remote"}, {"tool", "a"}};
+    const auto tool = gateway_tool(m, lol::tools::Tier::main);
+    const auto args = calling({{"server", "remote"}, {"tool", "a"}});
 
     const auto first = h.call(tool, args); // dials (lazily), then the call meets the expiry
     CHECK(first.is_error);
@@ -373,7 +368,7 @@ TEST_CASE("mcp http: diagnostics name the endpoint without query, userinfo or fr
     CHECK(said.find("frag") == std::string::npos);
 }
 
-TEST_CASE("mcp_list_tools: a one-line description never splits a UTF-8 character", "[tools][mcp]") {
+TEST_CASE("mcp list: a one-line description never splits a UTF-8 character", "[tools][mcp]") {
     lol::test::ToolHarness h;
     FakeHttp http;
     http.replies.push_back(FakeHttp::json_result(init_result()));
@@ -387,11 +382,8 @@ TEST_CASE("mcp_list_tools: a one-line description never splits a UTF-8 character
     o.connect_deadline = std::chrono::seconds(5);
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
-    const auto tools = gateway_tools(m, lol::tools::Tier::main);
-    const auto list =
-        std::ranges::find(tools, std::string("mcp_list_tools"), &lol::tools::Tool::name);
-    REQUIRE(list != tools.end());
-    const auto r = h.call(*list, json::object{{"server", "remote"}});
+    const auto r =
+        h.call(gateway_tool(m, lol::tools::Tier::main), json::object{{"server", "remote"}});
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.find(std::string(119, 'a') + "…") != std::string::npos);
     CHECK(r.content.find("\xC3…") == std::string::npos);
@@ -435,14 +427,14 @@ TEST_CASE("mcp manager: a reconfigured server is dialled at its new address; aft
     moved.url = "https://other.example.test/mcp";
     m.reconcile({moved});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    const auto tool = call_tool(m);
-    CHECK_FALSE(h.call(tool, json::object{{"server", "remote"}, {"tool", "a"}}).is_error);
+    const auto tool = gateway_tool(m, lol::tools::Tier::main);
+    CHECK_FALSE(h.call(tool, calling({{"server", "remote"}, {"tool", "a"}})).is_error);
     CHECK(http.requests.back().url == "https://other.example.test/mcp");
 
     lol::test::run(h.io, m.shutdown());
     const auto sent = http.requests.size();
     const auto t0 = std::chrono::steady_clock::now();
-    const auto after = h.call(tool, json::object{{"server", "remote"}, {"tool", "a"}});
+    const auto after = h.call(tool, calling({{"server", "remote"}, {"tool", "a"}}));
     CHECK(after.is_error);
     CHECK(after.content.find("shut down") != std::string::npos);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
@@ -467,14 +459,15 @@ TEST_CASE("mcp manager: an image over the result cap is omitted and said so", "[
     Manager m(h.io.get_executor(), o, nullptr, &http);
     m.start({http_config()});
     REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-    const auto r = h.call(call_tool(m), json::object{{"server", "remote"}, {"tool", "shot"}});
+    const auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
+                          calling({{"server", "remote"}, {"tool", "shot"}}));
     CHECK_FALSE(r.image);
     CHECK(r.content.find("a picture") != std::string::npos);
     CHECK(r.content.find("[image omitted: image/png (4096 bytes base64)") != std::string::npos);
     lol::test::run(h.io, m.shutdown());
 }
 
-TEST_CASE("mcp_call: text, image and notices share one result budget", "[tools][mcp]") {
+TEST_CASE("mcp call: text, image and notices share one result budget", "[tools][mcp]") {
     const auto run_with = [](json::array content) {
         lol::test::ToolHarness h;
         FakeHttp http;
@@ -490,7 +483,8 @@ TEST_CASE("mcp_call: text, image and notices share one result budget", "[tools][
         Manager m(h.io.get_executor(), o, nullptr, &http);
         m.start({http_config()});
         REQUIRE(lol::test::run_until(h.io, [&m] { return m.settled(); }));
-        auto r = h.call(call_tool(m), json::object{{"server", "remote"}, {"tool", "shot"}});
+        auto r = h.call(gateway_tool(m, lol::tools::Tier::main),
+                        calling({{"server", "remote"}, {"tool", "shot"}}));
         lol::test::run(h.io, m.shutdown());
         return r;
     };

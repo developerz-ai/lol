@@ -9,6 +9,7 @@
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <expected>
@@ -30,6 +31,7 @@ namespace json = boost::json;
 
 namespace {
 
+constexpr std::string_view kCallAction = "call";
 constexpr std::size_t kPreview = 2UZ * 1024;
 constexpr std::size_t kOutline = 1024;
 // One page of a kept result. Under the executor's 50 KB result cap with room for the header and
@@ -42,59 +44,26 @@ constexpr int kCallRefuse = 5;  // a 5th: refused
 constexpr int kPageWarn = 20;   // pages of one handle in one turn past this: a warning
 constexpr int kPageRefuse = 40; // past this: refused
 
-constexpr std::string_view kListSchema = R"json({
-  "type": "object",
-  "properties": {
-    "query": {"type": "string"},
-    "server": {"type": "string"},
-    "limit": {"type": "integer"}
-  },
-  "additionalProperties": false
-})json";
+// `call` runs what the server's tool does: only tools marked readOnlyHint in the read-only tier.
+constexpr std::array kActions{
+    Action{"list"}, Action{"describe"}, Action{kCallAction, false}, Action{"fetch"}};
 
-constexpr std::string_view kDescribeSchema = R"json({
+constexpr std::string_view kSchema = R"json({
   "type": "object",
   "properties": {
-    "tools": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {"server": {"type": "string"}, "tool": {"type": "string"}},
-        "required": ["server", "tool"],
-        "additionalProperties": false
-      },
-      "minItems": 1,
-      "maxItems": 20
-    }
-  },
-  "required": ["tools"],
-  "additionalProperties": false
-})json";
-
-constexpr std::string_view kCallSchema = R"json({
-  "type": "object",
-  "properties": {
+    "action": {"type": "string", "description": "default list"},
     "server": {"type": "string"},
     "tool": {"type": "string"},
-    "args": {"type": "object"}
-  },
-  "required": ["server", "tool"],
-  "additionalProperties": false
-})json";
-
-constexpr std::string_view kFetchSchema = R"json({
-  "type": "object",
-  "properties": {
-    "handle": {"type": "string"},
+    "args": {"type": "object", "description": "call: the tool's own arguments"},
+    "query": {"type": "string", "description": "list: filter"},
+    "handle": {"type": "string", "description": "fetch"},
     "chunk": {"type": "integer"},
     "path": {"type": "string"},
     "where": {"type": "object"},
     "fields": {"type": "array", "items": {"type": "string"}},
     "offset": {"type": "integer"},
     "limit": {"type": "integer"}
-  },
-  "required": ["handle"],
-  "additionalProperties": false
+  }
 })json";
 
 struct Gateway {
@@ -186,7 +155,7 @@ std::string summary_of(const std::vector<Manager::Listed>& listed) {
 }
 
 std::string not_found(std::string_view tool, std::string_view server) {
-    return std::format("no tool `{}` on `{}`; `mcp_list_tools {{server: \"{}\"}}` lists them{}",
+    return std::format("no tool `{}` on `{}`; `mcp {{server: \"{}\"}}` lists them{}",
                        tool,
                        server,
                        server,
@@ -197,6 +166,13 @@ std::string not_found(std::string_view tool, std::string_view server) {
 std::string missing(std::string_view tool, std::string_view server) {
     const auto name = check_tool_name(tool);
     return name ? not_found(tool, server) : name.error();
+}
+
+std::string
+not_served(const Manager::Found& found, std::string_view tool, std::string_view server) {
+    return !found.any_tools && found.state != "ready"
+               ? std::format("server `{}` is {}", server, found.state)
+               : missing(tool, server);
 }
 
 // What a kept result looks like, so the agent can pick a projection without reading it all.
@@ -243,7 +219,7 @@ std::string outline(std::string_view text) {
     return std::format("JSON {}", json::to_string(v.kind()));
 }
 
-// ---- mcp_list_tools ----------------------------------------------------------------------------
+// ---- list --------------------------------------------------------------------------------------
 
 asio::awaitable<ToolResult> run_list(std::shared_ptr<Gateway> g, Args args) {
     const auto refs = g->manager.servers();
@@ -304,85 +280,36 @@ asio::awaitable<ToolResult> run_list(std::shared_ptr<Gateway> g, Args args) {
     co_return ok(std::move(out));
 }
 
-// ---- mcp_describe_tools ------------------------------------------------------------------------
+// ---- describe ----------------------------------------------------------------------------------
 
 asio::awaitable<ToolResult> run_describe(std::shared_ptr<Gateway> g, Args args) {
-    const auto* tools = args.if_contains("tools");
-    if (tools == nullptr || !tools->is_array() || tools->as_array().empty()) {
-        co_return fail("tools: give 1–20 {server, tool} pairs, copied from mcp_list_tools");
+    const auto server = text_arg(args, "server");
+    const auto tool = text_arg(args, "tool");
+    if (!server || !tool) {
+        co_return fail("describe needs server and tool, copied from `mcp {}`");
     }
-    const auto refs = g->manager.servers();
-
-    struct Want {
-        std::string server;
-        std::string tool;
-        std::string error;
-    };
-
-    std::vector<Want> wants;
-    std::vector<std::string> ids;
-    for (const auto& e : tools->as_array()) {
-        Want w;
-        const auto* o = e.if_object();
-        const auto server = o != nullptr ? text_arg(*o, "server") : std::nullopt;
-        const auto tool = o != nullptr ? text_arg(*o, "tool") : std::nullopt;
-        if (!server || !tool) {
-            w.error = "each entry needs server and tool, copied from mcp_list_tools";
-        } else if (auto id = resolve_server(*server, refs); !id) {
-            w.server = *server;
-            w.tool = *tool;
-            w.error = id.error();
-        } else {
-            w.server = *id;
-            w.tool = *tool;
-            if (!std::ranges::contains(ids, *id)) {
-                ids.push_back(*id);
-            }
-        }
-        wants.push_back(std::move(w));
+    const auto id = resolve_server(*server, g->manager.servers());
+    if (!id) {
+        co_return fail(id.error());
     }
-    const auto listed =
-        ids.empty() ? std::vector<Manager::Listed>{} : co_await g->manager.list(ids);
-    std::string out;
-    std::size_t failed = 0;
-    for (auto& w : wants) {
-        if (w.error.empty()) {
-            const auto l = std::ranges::find(listed, w.server, &Manager::Listed::id);
-            const auto* def = [&]() -> const ToolDef* {
-                if (l == listed.end()) {
-                    return nullptr;
-                }
-                const auto t = std::ranges::find(l->tools, w.tool, &ToolDef::name);
-                return t == l->tools.end() ? nullptr : &*t;
-            }();
-            if (def != nullptr) {
-                out += std::format("## {} · {}\n{}\ninput schema: {}\n\n",
-                                   w.server,
-                                   w.tool,
-                                   def->description,
-                                   json::serialize(def->input_schema));
-                continue;
-            }
-            w.error = l != listed.end() && l->state != "ready" && l->tools.empty()
-                          ? std::format("server `{}` is {}", w.server, l->state)
-                          : missing(w.tool, w.server);
-        }
-        ++failed;
-        out += std::format("## {} · {}\nerror: {}\n\n", w.server, w.tool, w.error);
+    const auto found = co_await g->manager.find(*id, *tool);
+    if (!found.def) {
+        co_return fail(not_served(found, *tool, *id));
     }
-    if (failed == wants.size()) {
-        co_return fail(std::move(out));
-    }
-    co_return ok(std::move(out));
+    co_return ok(std::format("{} · {}\n{}\ninput schema: {}",
+                             *id,
+                             *tool,
+                             found.def->description,
+                             json::serialize(found.def->input_schema)));
 }
 
-// ---- mcp_call ----------------------------------------------------------------------------------
+// ---- call --------------------------------------------------------------------------------------
 
 asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx& ctx) {
     const auto server = text_arg(args, "server");
     const auto tool = text_arg(args, "tool");
     if (!server || !tool) {
-        co_return fail("mcp_call needs server and tool, copied from mcp_list_tools");
+        co_return fail("call needs server and tool, copied from `mcp {}`");
     }
     auto id = resolve_server(*server, g->manager.servers());
     if (!id) {
@@ -397,9 +324,7 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
     }
     const auto found = co_await g->manager.find(*id, *tool);
     if (!found.def) {
-        co_return fail(!found.any_tools && found.state != "ready"
-                           ? std::format("server `{}` is {}", *id, found.state)
-                           : missing(*tool, *id));
+        co_return fail(not_served(found, *tool, *id));
     }
     const bool read_only = found.def->read_only;
     if (g->tier == Tier::read_only && !read_only) {
@@ -466,8 +391,8 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
                                        read_only ? "" : "; the call already ran"));
         }
         r.content = std::format("result kept as {} ({} bytes): {}\npreview:\n{}\n…\npage it: "
-                                "mcp_fetch_result {{handle: \"{}\"}} with chunk, or path / where / "
-                                "fields / offset / limit for JSON{}",
+                                "mcp {{action: \"fetch\", handle: \"{}\"}} with chunk, or path / "
+                                "where / fields / offset / limit for JSON{}",
                                 *handle,
                                 size,
                                 shape,
@@ -482,7 +407,7 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
     co_return r;
 }
 
-// ---- mcp_fetch_result --------------------------------------------------------------------------
+// ---- fetch -------------------------------------------------------------------------------------
 
 std::expected<json::value, std::string> at_path(json::value v, std::string_view path) {
     std::string walked;
@@ -546,7 +471,7 @@ json::value only_fields(const json::value& v, const json::array& fields) {
 asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx& ctx) {
     const auto handle = text_arg(args, "handle");
     if (!handle) {
-        co_return fail("handle: copy it from the mcp_call result (r1, r2, …)");
+        co_return fail("fetch needs the handle a large result was kept under (r1, r2, …)");
     }
     const auto size = g->manager.kept_size(*handle);
     if (!size) {
@@ -700,36 +625,51 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
     co_return ok(std::format("{}\n{}{}", header, out, note));
 }
 
+// With no action: a kept result is paged, anything else listed. A call is never guessed, since the
+// server's tool may act.
+asio::awaitable<ToolResult> run_mcp(std::shared_ptr<Gateway> g, Args args, Ctx& ctx) {
+    const auto allowed = allowed_actions(kActions, Tier::main);
+    const auto action =
+        resolve_action(args, "mcp", kActions, allowed, text_arg(args, "handle") ? "fetch" : "list");
+    if (!action) {
+        co_return fail(action.error());
+    }
+    if (*action == kCallAction) {
+        co_return co_await run_call(std::move(g), std::move(args), ctx);
+    }
+    if (*action == "describe") {
+        co_return co_await run_describe(std::move(g), std::move(args));
+    }
+    if (*action == "fetch") {
+        co_return co_await run_fetch(std::move(g), std::move(args), ctx);
+    }
+    if (text_arg(args, "tool")) {
+        co_return fail("mcp: say what to do with `tool`: action call runs it, describe shows its "
+                       "input schema");
+    }
+    co_return co_await run_list(std::move(g), std::move(args));
+}
+
 } // namespace
 
-std::vector<Tool> gateway_tools(Manager& manager, Tier tier) {
-    auto g = std::make_shared<Gateway>(manager, tier);
-    std::vector<Tool> out;
-    out.push_back(Tool{
-        .name = "mcp_list_tools",
-        .description = "List the tools of the connected MCP servers; {} lists all.",
-        .schema = schema(kListSchema),
-        .run = [g](const Args& args, Ctx&) { return run_list(g, args); },
-    });
-    out.push_back(Tool{
-        .name = "mcp_describe_tools",
-        .description = "Full input schemas of MCP tools, by (server, tool) pair.",
-        .schema = schema(kDescribeSchema),
-        .run = [g](const Args& args, Ctx&) { return run_describe(g, args); },
-    });
-    out.push_back(Tool{
-        .name = "mcp_call",
-        .description = "Call one MCP tool: server and tool exactly as mcp_list_tools prints them.",
-        .schema = schema(kCallSchema),
-        .run = [g](const Args& args, Ctx& ctx) { return run_call(g, args, ctx); },
-    });
-    out.push_back(Tool{
-        .name = "mcp_fetch_result",
-        .description = "Page or slice a large MCP result kept under a handle.",
-        .schema = schema(kFetchSchema),
-        .run = [g](const Args& args, Ctx& ctx) { return run_fetch(g, args, ctx); },
-    });
-    return out;
+Tool gateway_tool(Manager& manager, Tier tier) {
+    Tool tool{
+        .name = "mcp",
+        .description =
+            "Use the user's MCP servers. `{}` lists their tools. call: run one, server and tool "
+            "exactly as listed. describe: its full input schema, when the list line is not "
+            "enough. fetch: page a large result kept under a handle.",
+        .schema = schema(kSchema),
+        .run = [g = std::make_shared<Gateway>(manager, tier)](
+                   const Args& args, Ctx& ctx) { return run_mcp(g, args, ctx); },
+    };
+    const auto allowed = allowed_actions(kActions, Tier::main);
+    set_action_enum(tool.schema, allowed);
+    return tool;
+}
+
+bool is_call(const Args& args) {
+    return text_arg(args, "action") == kCallAction;
 }
 
 } // namespace lol::tools::mcp

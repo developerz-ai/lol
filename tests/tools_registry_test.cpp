@@ -241,10 +241,7 @@ TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
     REQUIRE(register_builtins(registry, {.done_when = true, .forge = true}));
     boost::asio::io_context io;
     mcp::Manager manager(io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr);
-    for (auto& t : mcp::gateway_tools(manager, Tier::main)) {
-        const auto added = registry.add(std::move(t));
-        REQUIRE(added);
-    }
+    REQUIRE(registry.add(mcp::gateway_tool(manager, Tier::main)));
     const auto rows = contract_rows();
     // task, send and ask belong to the agent (slice 07).
     const std::set<std::string> agent_owned{"task", "send", "ask"};

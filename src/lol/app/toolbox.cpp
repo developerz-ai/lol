@@ -1,21 +1,23 @@
 #include "lol/app/toolbox.hpp"
 
+#include "lol/tools/mcp/gateway.hpp"
+
 #include <array>
 #include <utility>
 
 namespace lol::app {
 
-bool is_read_only_tool(std::string_view name) {
+bool only_reads(const provider::ToolCall& call) {
+    if (call.name == "mcp") { // arguments that did not parse may hide a call
+        return call.raw_args.empty() && !tools::mcp::is_call(call.args);
+    }
     static constexpr std::array kReadOnly = {std::string_view{"read"},
                                              std::string_view{"grep"},
                                              std::string_view{"glob"},
                                              std::string_view{"web"},
                                              std::string_view{"skill"},
-                                             std::string_view{"pr"},
-                                             std::string_view{"mcp_list_tools"},
-                                             std::string_view{"mcp_describe_tools"},
-                                             std::string_view{"mcp_fetch_result"}};
-    return std::ranges::find(kReadOnly, name) != kReadOnly.end();
+                                             std::string_view{"pr"}};
+    return std::ranges::find(kReadOnly, call.name) != kReadOnly.end();
 }
 
 RegistryToolbox::RegistryToolbox(const tools::Registry& registry,
@@ -29,14 +31,17 @@ std::vector<provider::ToolDef> RegistryToolbox::defs() const {
     std::vector<provider::ToolDef> out;
     out.reserve(registry_.all().size());
     for (const auto& tool : registry_.all()) {
+        if (where_.offered && !where_.offered(tool.name)) {
+            continue;
+        }
         out.push_back(provider::ToolDef{
             .name = tool.name, .description = tool.description, .schema = tool.schema});
     }
     return out;
 }
 
-bool RegistryToolbox::parallel_safe(std::string_view name) const {
-    return is_read_only_tool(name);
+bool RegistryToolbox::parallel_safe(const provider::ToolCall& call) const {
+    return only_reads(call);
 }
 
 tools::AgentState& RegistryToolbox::state(std::string_view agent) {
