@@ -163,8 +163,9 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
     CHECK(echo_on(child.slave()));
 }
 
-TEST_CASE("ui terminal: a fatal signal while another thread writes still ends paste mode",
-          "[ui][pty][concurrency]") {
+TEST_CASE("ui terminal: a fatal signal while another writer holds the terminal still ends paste "
+          "mode",
+          "[ui][pty]") {
     test::PtyChild child{24, 80, [] {
                              auto guard = TerminalGuard::install(STDIN_FILENO);
                              auto raw = RawMode::enter(STDIN_FILENO);
@@ -172,13 +173,19 @@ TEST_CASE("ui terminal: a fatal signal while another thread writes still ends pa
                              if (!guard || !raw || !mark_pastes(out) || !out.write("raw\n")) {
                                  return 3;
                              }
-                             // Blocked: nobody reads yet. Inside write(2) it holds the
-                             // terminal's write lock, as a frame being drawn does.
-                             std::thread([] {
-                                 const std::string frame(1 << 20, 'x');
+                             // A frame being drawn: blocked, as nobody reads yet, and inside
+                             // write(2) it holds the terminal's write lock. A process, not a
+                             // thread: TSan allows no thread in a fork of a threaded process.
+                             const pid_t writer = ::fork();
+                             if (writer == 0) {
+                                 const std::string frame(std::size_t{1} << 20U, 'x');
                                  [[maybe_unused]] const auto n =
                                      ::write(STDOUT_FILENO, frame.data(), frame.size());
-                             }).detach();
+                                 ::_exit(0);
+                             }
+                             if (writer < 0) {
+                                 return 5;
+                             }
                              std::this_thread::sleep_for(100ms);
                              if (::raise(SIGTERM) != 0) {
                                  return 6;
