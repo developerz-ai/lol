@@ -160,10 +160,12 @@ TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue t
     repl.press("\x1b[A");
     REQUIRE(repl.shows("[pasted #1:"));
     repl.press(" so?\r");
-    REQUIRE(repl.shows("so?", 30s));
     gate.open();
-    REQUIRE(repl.done());
-    CHECK(repl.asked_with("line 100000 ") > 0);
+    // "so?" on the screen may be the input before Enter is read: the line goes in this run or the
+    // next, whichever it reaches.
+    REQUIRE(repl.sends("line 100000 "));
+    CHECK(repl.asked_with(in_json("line 100000 äö\tend so?")) >
+          0); // the mark, whole, then the edit
     CHECK(repl.quit());
 }
 
