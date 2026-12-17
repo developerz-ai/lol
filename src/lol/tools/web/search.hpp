@@ -64,7 +64,7 @@ parse_tavily(std::string_view body);
 // lowercase scheme and host).
 [[nodiscard]] std::string dedupe_key(std::string_view url);
 
-// web's search action: every `queries` entry in parallel (args already validated).
+// web with `queries`: every entry in parallel (args already validated).
 [[nodiscard]] boost::asio::awaitable<ToolResult> run_search(const Args& args, Ctx& ctx);
 
 } // namespace lol::tools::web

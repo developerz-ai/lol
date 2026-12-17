@@ -100,8 +100,8 @@ class Toolbox {
 public:
     virtual ~Toolbox() = default;
     [[nodiscard]] virtual std::vector<provider::ToolDef> defs() const = 0;
-    // Read-only tools may run beside each other inside one model step.
-    [[nodiscard]] virtual bool parallel_safe(std::string_view name) const = 0;
+    // Calls that only read may run beside each other inside one model step.
+    [[nodiscard]] virtual bool parallel_safe(const provider::ToolCall& call) const = 0;
     virtual boost::asio::awaitable<CallOutcome> call(const provider::ToolCall& call,
                                                      const CallContext& ctx) = 0;
 

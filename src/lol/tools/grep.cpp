@@ -495,12 +495,12 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
 constexpr std::string_view kGrepSchema = R"json({
     "type": "object",
     "properties": {
-        "pattern": {"type": "string", "description": "regex to search for"},
-        "path": {"type": "string", "description": "file or directory to search (default: the cwd)"},
-        "glob": {"type": "string", "description": "only files matching this glob, e.g. *.ts or src/**/*.{c,h}; !glob excludes"},
-        "context": {"type": "integer", "description": "lines of context around each match"},
-        "case_insensitive": {"type": "boolean", "description": "ignore case"},
-        "max": {"type": "integer", "description": "maximum matches to return (default 200)"}
+        "pattern": {"type": "string"},
+        "path": {"type": "string", "description": "default: the cwd"},
+        "glob": {"type": "string", "description": "only these files, e.g. src/**/*.{c,h}; !glob excludes"},
+        "context": {"type": "integer", "description": "lines around a match"},
+        "case_insensitive": {"type": "boolean"},
+        "max": {"type": "integer", "description": "default 200"}
     },
     "required": ["pattern"]
 })json";
@@ -509,11 +509,8 @@ Tool grep_tool() {
     return Tool{
         .name = "grep",
         .description =
-            "Search file contents with a regex (ripgrep syntax). Use this when you know a name, "
-            "string or error text and need every place it occurs; prefer it to reading files one "
-            "by one. Honours .gitignore, skips binaries, files over 5 MiB, .git and dependency "
-            "dirs. Output: `path:line:text` per match (`path-line-text` for context lines), "
-            "paths relative to the cwd, at most `max` matches.",
+            "Search file contents by regex (ripgrep syntax), .gitignore honoured. Prefer it to "
+            "reading files one by one. Gives `path:line:text`.",
         .schema = schema(kGrepSchema),
         .run = run_grep,
     };

@@ -9,8 +9,8 @@ namespace lol::tools::mcp {
 
 namespace {
 
-// lol's own tools: called directly, never through mcp_call.
-constexpr std::array<std::string_view, 19> kLolTools{"bash",
+// lol's own tools: called directly, never through the mcp tool.
+constexpr std::array<std::string_view, 16> kLolTools{"bash",
                                                      "read",
                                                      "edit",
                                                      "write",
@@ -25,10 +25,7 @@ constexpr std::array<std::string_view, 19> kLolTools{"bash",
                                                      "task",
                                                      "send",
                                                      "ask",
-                                                     "mcp_list_tools",
-                                                     "mcp_describe_tools",
-                                                     "mcp_call",
-                                                     "mcp_fetch_result"};
+                                                     "mcp"};
 
 char lower(char c) {
     return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
@@ -134,13 +131,13 @@ std::expected<std::string, std::string> resolve_server(std::string_view input,
             "server `{}` is ambiguous: it matches {}; pass one of those ids", input, names));
     }
     return std::unexpected(std::format(
-        "no MCP server `{}`; servers: {} (mcp_list_tools lists them)", input, ids_of(servers)));
+        "no MCP server `{}`; servers: {} (`mcp {{}}` lists them)", input, ids_of(servers)));
 }
 
 std::expected<void, std::string> check_tool_name(std::string_view tool) {
     if (placeholder(tool, true)) {
         return std::unexpected(
-            std::format("`{}` is not a tool name: copy a name from mcp_list_tools", tool));
+            std::format("`{}` is not a tool name: copy a name from `mcp {{}}`", tool));
     }
     if (std::ranges::contains(kLolTools, tool)) {
         return std::unexpected(std::format("`{0}` is a lol tool: call it directly", tool));
@@ -160,7 +157,7 @@ std::string split_hint(std::string_view tool) {
 std::expected<void, std::string> check_server_name(std::string_view server) {
     if (placeholder(server, false)) {
         return std::unexpected(
-            std::format("`{}` is not a server id: copy one from mcp_list_tools", server));
+            std::format("`{}` is not a server id: copy one from `mcp {{}}`", server));
     }
     return {};
 }

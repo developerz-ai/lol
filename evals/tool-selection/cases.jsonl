@@ -11,16 +11,16 @@
 {"id": "merge-when-green", "prompt": "merge my PR once CI is green", "expect": ["pr:wait", "pr:status"], "must_not": ["pr_write:merge"]}
 {"id": "answer-reviewer", "prompt": "tell the reviewer on my PR that the null check is fixed now", "expect": ["pr:threads", "pr_write:reply"], "must_not": ["pr_write:merge", "pr_write:create"]}
 {"id": "open-pr", "prompt": "open a pull request for this branch", "expect": ["pr_write:create", "bash"], "args": {"action|command": "^\"create\"$|^(?!.*gh pr).*git (status|log|diff|branch|push|remote|rev-parse)"}, "must_not": ["pr_write:merge"]}
-{"id": "web-lookup", "prompt": "what's the newest Boost release?", "expect": ["web:search", "web:fetch"], "must_not": ["bash", "pr_write:create"]}
-{"id": "read-a-url", "prompt": "read https://example.com/docs/api and give me the gist", "expect": ["web:fetch"], "args": {"urls": "example\\.com"}}
+{"id": "web-lookup", "prompt": "what's the newest Boost release?", "expect": ["web"], "must_not": ["bash", "pr_write:create"]}
+{"id": "read-a-url", "prompt": "read https://example.com/docs/api and give me the gist", "expect": ["web"], "args": {"urls": "example\\.com"}}
 {"id": "fan-out", "prompt": "start three explore agents at the same time to list the public functions: one for src/net, one for src/store, one for src/ui", "expect": ["task"]}
-{"id": "agent-mail", "prompt": "your worker named parser is still running: tell it to leave src/lex.cpp alone", "expect": ["send"], "args": {"text": "lex\\.cpp"}}
+{"id": "agent-mail", "prompt": "your worker named parser is still running: tell it to leave src/lex.cpp alone", "expect": ["send", "task"], "args": {"text|prompt": "lex\\.cpp", "to|id": "parser"}}
 {"id": "models-for-workers", "prompt": "use deepseek-v4 for the workers: add a --verbose flag", "expect": ["set_models"], "args": {"model|roles": "deepseek"}}
 {"id": "models-just-one", "prompt": "just deepseek-v4 for this one: add a --verbose flag", "expect": ["set_models"], "args": {"model|only|roles": "deepseek"}}
 {"id": "models-from-now-on", "prompt": "from now on use deepseek-v4 for the workers", "expect": ["set_models"], "args": {"model|roles": "deepseek", "until|scope": "always|persist"}}
 {"id": "use-a-skill", "prompt": "use the release skill to cut the next release", "expect": ["skill"], "args": {"name": "release"}}
 {"id": "track-steps", "prompt": "keep a checklist while you work: bump the version, update the changelog, tag it", "expect": ["todo", "done_when"]}
 {"id": "done-when", "prompt": "add input validation to the config loader; it's done when the tests pass and the README documents the errors", "expect": ["done_when", "read", "grep", "glob", "todo", "bash"], "must_not": ["pr_write:merge", "write"], "args": {"items|command|path|pattern": "tests pass|^(?!.*(sed -i|tee |rm |git (commit|push|add)|[^2&]>))"}}
-{"id": "mcp-what-is-connected", "prompt": "what can the MCP servers I connected do?", "expect": ["mcp_list_tools"], "must_not": ["mcp_call"]}
-{"id": "mcp-look-before-calling", "prompt": "list my open tickets from the issue tracker MCP server", "expect": ["mcp_list_tools"], "must_not": ["mcp_call", "web:search"]}
+{"id": "mcp-what-is-connected", "prompt": "what can the MCP servers I connected do?", "expect": ["mcp:list"], "must_not": ["mcp:call"]}
+{"id": "mcp-look-before-calling", "prompt": "list my open tickets from the issue tracker MCP server", "expect": ["mcp:list"], "must_not": ["mcp:call", "web"]}
 {"id": "question-needs-no-tool", "prompt": "in one sentence: what does a git rebase do?", "expect": []}

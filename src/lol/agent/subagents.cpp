@@ -42,6 +42,10 @@ boost::json::object task_schema() {
         {"type", "object"},
         {"properties",
          boost::json::object{
+             {"id",
+              boost::json::object{
+                  {"type", "string"},
+                  {"description", "the agent to write to (\"all\": every running one)"}}},
              {"role",
               boost::json::object{
                   {"type", "string"},
@@ -52,12 +56,11 @@ boost::json::object task_schema() {
              {"files_owned",
               boost::json::object{{"type", "array"},
                                   {"items", str},
-                                  {"description", "globs this agent alone may edit"}}},
+                                  {"description", "globs only this agent may edit"}}},
              {"model", str},
-             {"background", boost::json::object{{"type", "boolean"}}},
-             {"id",
-              boost::json::object{{"type", "string"},
-                                  {"description", "follow-up to a live agent, by name"}}},
+             {"background",
+              boost::json::object{{"type", "boolean"},
+                                  {"description", "return at once; the report comes as mail"}}},
          }},
         {"required", boost::json::array{"prompt"}},
     };
@@ -172,9 +175,9 @@ LocalTool Hive::send_tool(std::string sender) {
     LocalTool t;
     t.def.name = "send";
     t.def.description =
-        "Message another participant: to \"main\", an agent's name, or \"all\". Delivered at the "
-        "receiver's next tool boundary; never interrupts. Use it for collisions, contract changes, "
-        "and where the real bug is.";
+        "Write to a running agent by name, to \"main\" or to \"all\": read at its next tool "
+        "boundary, never an interruption. For collisions, contract changes, and where the real bug "
+        "is.";
     t.def.schema = boost::json::object{
         {"type", "object"},
         {"properties",
@@ -207,11 +210,9 @@ LocalTool Hive::task_tool() {
     LocalTool t;
     t.def.name = "task";
     t.def.description =
-        "Spawn a subagent (role worker, explore, review, plan, or a repo role) with its own "
-        "context; "
-        "returns its final report. files_owned is its exclusive edit set. background: true returns "
-        "at once and the report arrives as mail. id: a follow-up to an agent that already holds "
-        "those paths. Many task calls in one step run in parallel, up to the width cap.";
+        "Run a subagent with its own context and get its final report. Many calls in one step run "
+        "in parallel. To reach an agent you already started, running or done, pass its id: without "
+        "one, a new agent starts.";
     t.def.schema = task_schema();
     t.parallel_safe = true; // agents own disjoint files, so siblings may run side by side
     t.run = [weak = weak_from_this()](const provider::ToolCall& call, const CallContext& ctx) {
@@ -658,26 +659,32 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     std::shared_ptr<Member> member;
     std::string brief;
     if (auto id = arg_string(call.args, "id"); !id.empty()) {
-        std::scoped_lock lock(mu_);
-        auto it = members_.find(id);
-        if (it == members_.end()) {
-            std::string names;
-            for (const auto& [n, m] : members_) {
-                names += names.empty() ? n : ", " + n;
+        bool running = id == "all";
+        if (!running) {
+            std::scoped_lock lock(mu_);
+            auto it = members_.find(id);
+            if (it == members_.end()) {
+                std::string names;
+                for (const auto& [n, m] : members_) {
+                    names += names.empty() ? n : ", " + n;
+                }
+                co_return error(
+                    call,
+                    std::format("no agent {}; known: {}", id, names.empty() ? "none" : names));
             }
-            co_return error(
-                call, std::format("no agent {}; known: {}", id, names.empty() ? "none" : names));
+            running = it->second->busy;
+            if (!running) {
+                member = it->second;
+                member->busy = true; // taken under the lookup lock: the next call is mail
+                member->cancel_requested = false;
+                member->agent->clear_cancel(); // a new turn for an agent Esc stopped earlier
+            }
         }
-        if (it->second->busy) {
-            co_return error(call,
-                            std::format("agent {} is still running; send it mail to add to its "
-                                        "brief, or wait for its report",
-                                        id));
+        if (running) { // read at its next tool boundary
+            auto sent = deps_.post.send(ctx.agent, id, prompt);
+            co_return sent ? CallOutcome{provider::ToolResult{call.id, *sent}}
+                           : error(call, sent.error());
         }
-        member = it->second;
-        member->busy = true; // taken under the lookup lock: a second follow-up is refused
-        member->cancel_requested = false;
-        member->agent->clear_cancel(); // a new turn for an agent Esc stopped earlier
         brief = prompt; // it keeps its context; the follow-up is just the next user turn
         if (++member->sent_back == kFailedChecks && !read_only_role(member->role)) {
             escalate(*member);
@@ -746,8 +753,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         asio::detached);
     co_return CallOutcome{provider::ToolResult{
         call.id,
-        std::format("started agent {} in the background; its report arrives as mail. Follow up "
-                    "with task {{id: \"{}\", prompt}} once it reports.",
+        std::format("started agent {} in the background; its report arrives as mail. Write to "
+                    "it with task {{id: \"{}\", prompt}}.",
                     member->name,
                     member->name)}};
 }

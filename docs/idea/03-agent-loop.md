@@ -23,7 +23,7 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
 
-MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and-skills.md)) are reached through four constant gateway tools (`mcp_list_tools` → `mcp_describe_tools` → `mcp_call`, `mcp_fetch_result` for large results), so a connected server never grows the tool block ([15 § 9](15-contracts.md)). That's the plugin system; there is no other. The whole surface is measured and budgeted ([15 § 3c](15-contracts.md), [decision 009](../decisions/009-few-parameterized-tools.md)).
+MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and-skills.md)) are reached through one constant gateway tool (`mcp`: list → describe → call, fetch for large results), offered only when a server is configured, so a connected server never grows the tool block ([15 § 9](15-contracts.md)). That's the plugin system; there is no other. The whole surface is measured and budgeted ([15 § 3c](15-contracts.md), [decision 009](../decisions/009-few-parameterized-tools.md)).
 
 **Edit format: exact-string replace.** Every leading agent converged on it or on apply_patch; replace is the one weaker models get right most often and fails loudly when stale. `write` for new files.
 

@@ -383,7 +383,7 @@ TEST_CASE("session: a resume brings back each item's PR, reason and needs", "[ap
 
 TEST_CASE("session: an MCP server added between runs is there in the next one", "[app][e2e]") {
     const Rig r({{report("first")},
-                 {Call{"m", "mcp_call", R"({"server":"fake","tool":"ping"})"}},
+                 {Call{"m", "mcp", R"({"action":"call","server":"fake","tool":"ping"})"}},
                  {report("second")}});
     const auto session = open_session(r.repo.root());
     REQUIRE(session->run_line("look").exit == app::Exit::done);

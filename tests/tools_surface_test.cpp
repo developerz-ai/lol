@@ -28,19 +28,11 @@ namespace json = boost::json;
 
 namespace {
 
-// Each tool's effect: all-read or all-write (a tool never mixes them). mcp_call runs whatever the
-// server's tool does; in the read-only tier it runs readOnlyHint tools only, so it is "gated".
-const std::set<std::string> kRead{"read",
-                                  "grep",
-                                  "glob",
-                                  "web",
-                                  "skill",
-                                  "pr",
-                                  "mcp_list_tools",
-                                  "mcp_describe_tools",
-                                  "mcp_fetch_result"};
+// Each tool's effect: all-read or all-write (a tool never mixes them). The exception is mcp: its
+// `call` runs whatever the server's tool does, in the read-only tier readOnlyHint tools only.
+const std::set<std::string> kRead{"read", "grep", "glob", "web", "skill", "pr"};
 const std::set<std::string> kWrite{"bash", "edit", "write", "todo", "pr_write"};
-const std::set<std::string> kGated{"mcp_call"};
+const std::set<std::string> kGated{"mcp"};
 
 // The surface the main agent sees: every built-in (forge on) plus the MCP gateway.
 struct Surface {
@@ -50,10 +42,7 @@ struct Surface {
 
     explicit Surface(Tier tier) {
         REQUIRE(register_builtins(registry, {.forge = true, .tier = tier}));
-        for (auto& t : mcp::gateway_tools(manager, tier)) {
-            const auto added = registry.add(std::move(t));
-            REQUIRE(added);
-        }
+        REQUIRE(registry.add(mcp::gateway_tool(manager, tier)));
     }
 };
 
@@ -64,7 +53,7 @@ std::string effect_of(const std::string& name) {
     if (kWrite.contains(name)) {
         return "write";
     }
-    return kGated.contains(name) ? "per tool" : "";
+    return kGated.contains(name) ? "per action" : "";
 }
 
 std::vector<std::string> action_enum(const json::object& schema) {
@@ -138,7 +127,8 @@ std::string render_inventory(const Registry& registry) {
         "Regenerate with `LOL_WRITE_INVENTORY=1 ctest --preset debug -R tool_surface`. The tool "
         "block is what every model step re-sends ([contracts § 3c](idea/15-contracts.md), "
         "[decision 009](decisions/009-few-parameterized-tools.md)): the main agent's built-ins "
-        "with forge on, plus the MCP gateway, whose size never depends on what is connected. The "
+        "with forge on, plus the MCP gateway, whose size never depends on what is connected and "
+        "which is offered only with a server configured. The "
         "agent layer adds `task`, `send`, `done_when` and `set_models`, which are not counted "
         "here: `evals/tool-selection/surface.json` has the whole list.\n\n"
         "| Tool | Effect | Actions | Params | Bytes |\n|---|---|---|---|---|\n";
@@ -183,10 +173,12 @@ TEST_CASE("tool_surface: every tool is one flat object, all-read or all-write",
         CHECK_FALSE(effect_of(t.name).empty());
     }
     // the action of a multi-action tool never changes its effect
-    const std::set<std::string> read_actions{
-        "status", "threads", "logs", "wait", "fetch", "search"};
+    const std::set<std::string> read_actions{"status", "threads", "logs", "wait"};
     const std::set<std::string> write_actions{"create", "reply", "merge"};
     for (const auto& t : s.registry.all()) {
+        if (effect_of(t.name) == "per action") {
+            continue;
+        }
         for (const auto& a : action_enum(t.schema)) {
             INFO(t.name << " action " << a);
             CHECK((effect_of(t.name) == "read" ? read_actions : write_actions).contains(a));
@@ -196,7 +188,7 @@ TEST_CASE("tool_surface: every tool is one flat object, all-read or all-write",
 
 TEST_CASE("tool_surface: listing reads take no required argument", "[tools][surface]") {
     const Surface s(Tier::main);
-    for (const auto* name : {"pr", "mcp_list_tools", "web"}) {
+    for (const auto* name : {"pr", "mcp", "web"}) {
         INFO(name);
         const auto* t = s.registry.find(name);
         REQUIRE(t != nullptr);
@@ -214,7 +206,7 @@ TEST_CASE("tool_surface: the read-only tier carries no write tool", "[tools][sur
     CHECK(s.registry.find("pr") != nullptr);
 }
 
-TEST_CASE("tool_surface: the MCP gateway's definitions never depend on the manager",
+TEST_CASE("tool_surface: the MCP gateway's definition never depends on the manager",
           "[tools][surface]") {
     boost::asio::io_context io;
     // One server is configured and its tool list is known (from the cache: nothing is dialled).
@@ -231,16 +223,8 @@ TEST_CASE("tool_surface: the MCP gateway's definitions never depend on the manag
     REQUIRE(other.status() == std::vector<std::string>{"fake: not connected (1 cached tools)"});
     Registry a;
     Registry b;
-    for (auto& t : mcp::gateway_tools(empty, Tier::main)) {
-        const auto added = a.add(std::move(t));
-        REQUIRE(added);
-    }
-    for (auto& t : mcp::gateway_tools(other, Tier::main)) {
-        const auto added = b.add(std::move(t));
-        REQUIRE(added);
-    }
-    CHECK(a.names() == std::vector<std::string>{
-                           "mcp_list_tools", "mcp_describe_tools", "mcp_call", "mcp_fetch_result"});
+    REQUIRE(a.add(mcp::gateway_tool(empty, Tier::main)));
+    REQUIRE(b.add(mcp::gateway_tool(other, Tier::main)));
     CHECK(json::serialize(a.definitions()) == json::serialize(b.definitions()));
 }
 

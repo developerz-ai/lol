@@ -111,8 +111,9 @@ class TestScore(unittest.TestCase):
     def test_a_left_out_action_is_the_tools_default(self):
         self.assertTrue(self.score(case(expect=["pr:status"]), ts.Call("pr", {}))[0])
         self.assertFalse(self.score(case(expect=["pr:threads"]), ts.Call("pr", {}))[0])
-        self.assertTrue(self.score(case(expect=["web:fetch"]), ts.Call("web", {"urls": ["u"]}))[0])
-        self.assertFalse(self.score(case(expect=["web:fetch"]), ts.Call("web", {"queries": ["q"]}))[0])
+        self.assertTrue(self.score(case(expect=["mcp:list"]), ts.Call("mcp", {"query": "q"}))[0])
+        self.assertTrue(self.score(case(expect=["mcp:fetch"]), ts.Call("mcp", {"handle": "r1"}))[0])
+        self.assertFalse(self.score(case(expect=["mcp:list"]), ts.Call("mcp", {"handle": "r1"}))[0])
         self.assertFalse(self.score(case(expect=["pr_write:merge"]), ts.Call("pr_write", {}))[0])
 
     def test_answering_without_a_tool_passes_when_none_is_needed(self):
@@ -245,7 +246,7 @@ class TestCommittedSuite(unittest.TestCase):
                   for t in ts.load_surface()["tools"]
                   if "action" in t["input_schema"].get("properties", {})}
         self.assertEqual(stated, {"pr": "default status", "pr_write": None,
-                                  "web": "default: fetch for urls, search for queries"})
+                                  "mcp": "default list"})
 
     def test_the_committed_cases_validate_and_the_scorer_discriminates(self):
         out = io.StringIO()

@@ -111,15 +111,13 @@ Tool write_tool() {
     return Tool{
         .name = "write",
         .description =
-            "Create a file, or replace one completely (read it first). Writes atomically, keeps "
-            "the file's mode, BOM and line endings, creates parent directories. Write the whole "
-            "content: placeholders like \"// ... rest of code\" are refused. For a partial change "
-            "use edit. Scratch files belong in tmp/lol/, not the repo root.",
+            "Create a file, or replace one you have read, with its complete content. For a "
+            "partial change use edit.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "file to write, absolute or relative to the cwd"},
-                "content": {"type": "string", "description": "the complete file content"}
+                "path": {"type": "string"},
+                "content": {"type": "string"}
             },
             "required": ["path", "content"]
         })json"),
