@@ -199,6 +199,8 @@ public:
         inner_.on_compact(agent, before, after);
     }
 
+    void on_restart(std::string_view agent) override { inner_.on_restart(agent); }
+
     void on_exchange(std::string_view agent,
                      const std::vector<provider::Message>& history) override {
         save_(history);
@@ -539,7 +541,7 @@ std::expected<void, Error> Session::open_config() {
         search_key_ = std::move(*key);
     }
     const auto secrets = keys_->resolved_values();
-    scrubber_ = std::make_unique<config::Scrubber>(secrets);
+    scrubber_.use(secrets);
     if (!guard_error_.empty()) {
         log::warn("no process guard ({}): a kill -9 leaves groups for the next start",
                   guard_error_);
@@ -650,8 +652,21 @@ std::expected<void, Error> Session::open_net() {
                                               .gauge = gauge_,
                                               .catalog = *catalog_,
                                               .listener = ledger_.get(),
-                                              .priced_only = launch_.run.max_cost_usd.has_value()});
+                                              .priced_only = launch_.run.max_cost_usd.has_value(),
+                                              .observer = &fanout_,
+                                              .on_new_key = [this] { learn_keys(); }});
     return {};
+}
+
+void Session::learn_keys() {
+    // The snapshot and its publication as one step: an older snapshot published last would leave
+    // the newest key unscrubbed.
+    const std::scoped_lock lock(keys_mutex_);
+    scrubber_.use(keys_->resolved_values());
+    fanout_.scrub_with(*scrubber_);
+    if (auto opened = log::open(paths_.logs(), *scrubber_); !opened) {
+        log::warn("log: {}", opened.error());
+    }
 }
 
 std::string Session::provider_of(std::string_view text) const {
@@ -1023,6 +1038,14 @@ std::expected<void, Error> Session::open_record() {
     auto work = work_state_from(still->run_json);
     unfinished_ = std::move(work.run);
     resumed_ = unfinished_.has_value();
+    // The provider the run itself used (its command's `model:`, else the session's) answered
+    // before: down now, it is waited for.
+    if (const auto ref =
+            resumed_ ? split_ref(unfinished_->model.empty() ? still->model : unfinished_->model)
+                     : std::nullopt) {
+        hub_->wait_from_start(ref->provider);
+        resumed_goal_ = unfinished_->goal;
+    }
     main_tools_.toolbox->state("main").todo = std::move(work.todo);
     auto stored = store::messages::list(*db_, session_id_);
     if (!stored) {
@@ -1522,6 +1545,10 @@ std::optional<Unfinished> Session::unfinished() const {
 
 void Session::set_unfinished(std::optional<Unfinished> run) {
     const std::scoped_lock lock(agent_mutex_);
+    if (resumed_goal_ && (!run || run->goal != *resumed_goal_)) {
+        hub_->stop_waiting_from_start(); // a new goal may name a host that never answered
+        resumed_goal_.reset();
+    }
     unfinished_ = std::move(run);
 }
 
@@ -1624,13 +1651,24 @@ std::optional<std::string> Session::recall() {
     return taken;
 }
 
+agent::Pins Session::pins_between_runs() {
+    agent::Pins pins;
+    if (auto open = unfinished()) {
+        pins.goal = std::move(open->goal);
+        pins.done_when = std::move(open->done_when);
+        pins.gaps = std::move(open->gaps);
+    }
+    pins.todo = todo();
+    return pins;
+}
+
 asio::awaitable<std::expected<void, std::string>>
 Session::compact_history(Session& s, std::vector<provider::Message>& history) {
     try {
         auto summarised = co_await s.compactors_.back()->summarise(
             history,
             s.system_,
-            agent::Pins{},
+            s.pins_between_runs(),
             agent::verbatim_budget(s.hub_->known_limits(s.model()).window));
         co_return std::move(summarised).transform_error([](agent::Failure why) {
             return std::move(why.message);
@@ -1775,6 +1813,8 @@ Outcome Session::run_input(const std::string& line, const agent::Invocation& inv
     if (!prepared) {
         return Outcome{.exit = Exit::stopped, .report = prepared.error()};
     }
+    main_tools_.toolbox->state("main")
+        .todo.clear(); // the last goal's: compactions would carry it on
     return run({.prompt = std::move(prepared->prompt),
                 .run = {.goal = std::move(prepared->goal),
                         .done_when = {},
@@ -1931,7 +1971,11 @@ Outcome Session::run(Work work) {
                                        .commands = &commands_,
                                        .compactor = compactors_.back().get(),
                                        .ownership = ownership_.get(),
-                                       .pins = [&goal] { return goal.pins(); }});
+                                       .pins = [this, &goal] {
+                                           auto pins = goal.pins();
+                                           pins.todo = todo();
+                                           return pins;
+                                       }});
     agent.on_cancel([this] { hive_->cancel_all(); });
     if (auto ok = agent.restore(history_); !ok) {
         listen_for_news(); // the agent had taken it over

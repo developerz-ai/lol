@@ -441,3 +441,42 @@ TEST_CASE("summary: a compact model not known to see gets no pictures", "[agent]
         CHECK(pictures(h)); // the history keeps it
     }
 }
+
+TEST_CASE("pins: forty compactions keep goal, done-when, gaps and todo list word for word",
+          "[agent][compact]") {
+    FakeProvider provider;
+    provider.respond(
+        [](const auto&) -> FakeProvider::Reply { return say("a summary that forgot"); });
+    const Pins pins{.goal = "THE-GOAL, as typed",
+                    .done_when = {"item one"},
+                    .gaps = {"gap one"},
+                    .todo = {{.text = "first, whole", .status = lol::tools::TodoStatus::done},
+                             {.text = "second"}}};
+    auto history = rounds(30, std::string(4000, 'x'));
+    for (int i = 0; i < 40; ++i) {
+        const auto done = run_async([&](auto) {
+            return [](FakeProvider& p,
+                      std::vector<Message>& h,
+                      const Pins& keep) -> asio::awaitable<std::expected<void, Failure>> {
+                Compactor compactor{p, "m", "compact", 0};
+                co_return co_await compactor.summarise(h, "sys", keep);
+            }(provider, history, pins);
+        });
+        REQUIRE(done.has_value());
+        const auto head = lol::provider::text_of(history.front());
+        CHECK(
+            head.ends_with("THE-GOAL, as typed\nDone-when:\n- item one\nThe judge's last gaps:\n"
+                           "- gap one\nTodo list, as it stands:\n[x] first, whole\n[ ] second\n"));
+        CHECK(head.size() < 1000); // not one copy more each time
+        for (auto& m : rounds(30, std::string(4000, 'x'))) {
+            history.push_back(std::move(m));
+        }
+    }
+}
+
+TEST_CASE("pins: a todo list without a goal is kept as well", "[agent][compact]") {
+    CHECK(Pins{}.empty());
+    const Pins pins{.todo = {{.text = "only this"}}};
+    CHECK_FALSE(pins.empty());
+    CHECK(pins.render() == "Todo list, as it stands:\n[ ] only this\n");
+}

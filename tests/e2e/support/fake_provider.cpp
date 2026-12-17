@@ -16,6 +16,7 @@
 #include <format>
 #include <string_view>
 #include <system_error>
+#include <thread>
 
 namespace lol::e2e {
 
@@ -263,7 +264,9 @@ void FakeProvider::serve_requests(int fd) {
         HttpResponse res;
         {
             const std::scoped_lock lock(mutex_);
-            requests_.push_back(req);
+            if (keep_) {
+                requests_.push_back(req);
+            }
             res = responder_(req);
         }
         const bool close = lower(req.header("connection")) == "close";
@@ -275,6 +278,14 @@ void FakeProvider::serve_requests(int fd) {
                                       res.body.size(),
                                       close ? "close" : "keep-alive");
         if (!send_all(fd, head)) {
+            return;
+        }
+        if (res.reset_after > 0) {
+            if (send_all(fd, std::string_view{res.body}.substr(0, res.reset_after))) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{100}); // it is read by then
+                const linger at_once{.l_onoff = 1, .l_linger = 0};
+                (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &at_once, sizeof at_once);
+            }
             return;
         }
         std::string_view body = res.body;

@@ -197,10 +197,7 @@ std::string context_key(const Endpoint& endpoint) {
 }
 
 Error fetch_error(const net::Error& e, std::string_view provider) {
-    return Error{.kind =
-                     e.code == net::Code::cancelled ? ErrorKind::cancelled : ErrorKind::transport,
-                 .message = e.message,
-                 .provider = std::string{provider}};
+    return Error{.kind = kind_of(e.code), .message = e.message, .provider = std::string{provider}};
 }
 
 } // namespace

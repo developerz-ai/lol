@@ -461,6 +461,18 @@ public:
         add(std::format("compact {} {} {}", agent, before, after));
     }
 
+    void on_wait(std::string_view provider,
+                 std::chrono::system_clock::time_point /*since*/,
+                 std::string_view why) override {
+        add(std::format("wait {} {}", provider, why));
+    }
+
+    void on_wait_over(std::string_view provider, bool answered) override {
+        add(std::format("over {} {}", provider, answered ? 1 : 0));
+    }
+
+    void on_restart(std::string_view agent) override { add(std::format("restart {}", agent)); }
+
     std::vector<std::string> events() const {
         std::scoped_lock lock(mu_);
         return events_;

@@ -12,38 +12,69 @@
 namespace lol::provider {
 
 std::string_view to_string(ErrorKind kind) {
-    static constexpr std::array<std::string_view, 7> kNames{
-        "transport", "cancelled", "http", "stream", "truncated", "config", "store"};
+    static constexpr std::array<std::string_view, 8> kNames{
+        "transport", "cancelled", "http", "stream", "truncated", "config", "store", "broken"};
     return kNames.at(std::to_underlying(kind));
 }
 
-bool is_retryable(const Error& error) {
-    if (error.output_started) {
-        return false;
+ErrorKind kind_of(net::Code code) {
+    switch (code) {
+    case net::Code::cancelled:
+        return ErrorKind::cancelled;
+    case net::Code::resolve:
+    case net::Code::connect:
+    case net::Code::tls:
+    case net::Code::timeout:
+    case net::Code::closed:
+    case net::Code::proxy:
+        return ErrorKind::transport;
+    case net::Code::bad_url:
+    case net::Code::protocol:
+    case net::Code::too_many_redirects:
+    case net::Code::redirect_refused:
+    case net::Code::too_large:
+        return ErrorKind::broken;
     }
+    return ErrorKind::broken;
+}
+
+namespace {
+
+// The wait it takes is not stated: an answer that says when the quota is back is
+// usage_limit_reset's (fuel.hpp).
+bool out_of_credit(const Error& error) {
+    return error.status == 402 || error.body.contains("insufficient_quota");
+}
+
+bool passes_by_itself(const Error& error) {
     switch (error.kind) {
     case ErrorKind::transport:
     case ErrorKind::truncated:
         return true;
     case ErrorKind::http:
     case ErrorKind::stream:
-        switch (error.status) {
-        case 429:
-        case 500:
-        case 502:
-        case 503:
-        case 504:
-        case 529:
-            return true;
-        default:
+        if (out_of_credit(error) || error.status == 501 || error.status == 505) {
             return false;
         }
+        return error.status == 408 || error.status == 429 ||
+               (error.status >= 500 && error.status < 600);
     case ErrorKind::cancelled:
     case ErrorKind::config:
     case ErrorKind::store:
+    case ErrorKind::broken:
         return false;
     }
     return false;
+}
+
+} // namespace
+
+bool is_retryable(const Error& error) {
+    return !error.output_started && passes_by_itself(error);
+}
+
+bool is_cut_off(const Error& error) {
+    return error.output_started && passes_by_itself(error);
 }
 
 bool can_fail_over(const Error& error) {
@@ -56,7 +87,8 @@ bool can_fail_over(const Error& error) {
     if (error.kind != ErrorKind::http && error.kind != ErrorKind::stream) {
         return false;
     }
-    return error.status == 401 || error.status == 402 || error.status == 403 || error.status == 404;
+    return error.status == 401 || error.status == 403 || error.status == 404 ||
+           out_of_credit(error);
 }
 
 std::string redact(std::string text, std::string_view secret) {

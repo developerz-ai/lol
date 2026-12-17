@@ -33,6 +33,11 @@ public:
     void on_judge(const agent::Verdict& verdict) override;
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_park(std::chrono::system_clock::time_point until) override;
+    void on_wait(std::string_view provider,
+                 std::chrono::system_clock::time_point since,
+                 std::string_view why) override;
+    void on_wait_over(std::string_view provider, bool answered) override;
+    void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
 
     // End of a run: whatever text is still open goes to the scrollback.

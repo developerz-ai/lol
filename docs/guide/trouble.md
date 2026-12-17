@@ -16,11 +16,7 @@ Most errors come with a `fix:` line. Try that first.
 | `the REPL needs a terminal` | use `lol -p "…"` in scripts |
 
 ## During a run
-**The provider goes down.** lol tries again for about 15 seconds. Then the run ends:
-```
-provider error: work/claude-opus-5-5: 529 http — {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
-```
-Nothing that was finished is lost. When the provider is back, type a line such as "go on". If you left lol, `lol -c` goes on with the run by itself; in a script it is `lol -p -c "go on" </dev/null`. Until you do one of these, the run stays stopped, also overnight.
+**The provider goes down.** lol tries again for about 15 seconds. Then, for a provider that has answered before, the run waits: `⏸ waiting for work since 14:05`, asking again every few minutes, and goes on by itself when the provider is back, also overnight. Esc ends the wait. A provider that never answered in this lol ends the run after the quick tries, so a wrong URL doesn't hang it. Nothing that was finished is lost; `lol -c` goes on with a stopped run. More in [Runs that last for days](long-runs.md).
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 

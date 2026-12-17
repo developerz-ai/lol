@@ -215,7 +215,10 @@ std::size_t elide_old_tool_output(std::vector<provider::Message>& history, std::
 }
 
 std::string Pins::render() const {
-    std::string out = std::format("Goal (still in force after compaction):\n{}\n", goal);
+    std::string out;
+    if (!goal.empty()) {
+        out += std::format("Goal (still in force after compaction):\n{}\n", goal);
+    }
     if (!done_when.empty()) {
         out += "Done-when:\n";
         for (const auto& item : done_when) {
@@ -227,6 +230,9 @@ std::string Pins::render() const {
         for (const auto& gap : gaps) {
             out += std::format("- {}\n", gap);
         }
+    }
+    if (!todo.empty()) {
+        out += "Todo list, as it stands:\n" + tools::render_todo(todo);
     }
     return out;
 }

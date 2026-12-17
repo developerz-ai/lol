@@ -106,4 +106,8 @@ struct Loosening {
 [[nodiscard]] std::expected<void, std::string>
 ensure_git_excludes(const std::filesystem::path& repo_root);
 
+// Changes whenever HEAD of the checkout around `dir` moves: a commit, a checkout, a pull. Cheap
+// (the size of its reflog, HEAD and its branch's loose ref; no process); empty outside a checkout.
+[[nodiscard]] std::string head_stamp(std::filesystem::path dir);
+
 } // namespace lol::guards

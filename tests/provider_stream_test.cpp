@@ -42,6 +42,25 @@ TEST_CASE("stream: no connection is a transport error before any output", "[prov
     CHECK(sink.lines.empty());
 }
 
+TEST_CASE("stream: a response no retry can fix is never retried", "[provider][stream]") {
+    for (const auto code : {lol::net::Code::bad_url,
+                            lol::net::Code::redirect_refused,
+                            lol::net::Code::too_many_redirects,
+                            lol::net::Code::protocol,
+                            lol::net::Code::too_large}) {
+        FakeTransport transport;
+        transport.push(net_error(code, "the same each time"));
+        Provider p(chat_endpoint(), {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE_FALSE(r.has_value());
+        INFO(lol::net::to_string(code));
+        CHECK(r.error().kind == ErrorKind::broken);
+        CHECK_FALSE(is_retryable(r.error()));
+        CHECK_FALSE(is_cut_off(r.error()));
+    }
+}
+
 TEST_CASE("stream: cancellation is never retried", "[provider][stream]") {
     FakeTransport transport;
     transport.push(net_error(lol::net::Code::cancelled, "esc"));

@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <ranges>
@@ -402,23 +403,31 @@ std::optional<Redirect> check_stash(const GitCall& g) {
         ".claude/worktrees/ for a second branch) instead."};
 }
 
+// A checkout's own git dir (a worktree's is not the repo's); empty when there is none to find.
+std::filesystem::path git_dir(const std::filesystem::path& root) {
+    auto git = root / ".git";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(git, ec)) {
+        return git;
+    }
+    auto f = tools::read_file(git);
+    if (!f || !f->starts_with("gitdir:")) {
+        return {};
+    }
+    std::string d = f->substr(7);
+    std::erase_if(d, [](char c) { return c == '\n' || c == '\r'; });
+    const auto first = d.find_first_not_of(' ');
+    const std::filesystem::path gd(first == std::string::npos ? std::string() : d.substr(first));
+    return gd.is_absolute() ? gd : root / gd;
+}
+
 std::string read_head_branch(const std::filesystem::path& repo_root) {
     if (repo_root.empty()) {
         return {};
     }
-    auto git = repo_root / ".git";
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(git, ec)) {
-        auto f = tools::read_file(git);
-        if (!f || !f->starts_with("gitdir:")) {
-            return {};
-        }
-        std::string d = f->substr(7);
-        std::erase_if(d, [](char c) { return c == '\n' || c == '\r'; });
-        const auto first = d.find_first_not_of(' ');
-        const std::filesystem::path gd(first == std::string::npos ? std::string()
-                                                                  : d.substr(first));
-        git = gd.is_absolute() ? gd : repo_root / gd;
+    const auto git = git_dir(repo_root);
+    if (git.empty()) {
+        return {};
     }
     auto head = tools::read_file(git / "HEAD");
     if (!head) {
@@ -1472,6 +1481,35 @@ bool contains_marker(std::string_view text, std::string_view needle) {
 }
 
 } // namespace
+
+std::string head_stamp(std::filesystem::path dir) {
+    std::error_code ec;
+    while (!std::filesystem::exists(dir / ".git", ec)) {
+        if (!dir.has_relative_path()) {
+            return {};
+        }
+        dir = dir.parent_path();
+    }
+    const auto git = git_dir(dir);
+    const auto size = std::filesystem::file_size(git / "logs" / "HEAD", ec);
+    std::string stamp = ec ? std::string{} : std::to_string(size);
+    // Without a reflog (core.logAllRefUpdates off): HEAD and the commit of the branch it names.
+    const auto read = [](const std::filesystem::path& path) {
+        std::ifstream in(path);
+        std::string line;
+        std::getline(in, line);
+        return line;
+    };
+    const auto head = read(git / "HEAD");
+    constexpr std::string_view kRef = "ref: ";
+    stamp += ' ' + head;
+    if (head.starts_with(kRef)) {
+        // A linked worktree keeps its branches in the main checkout's git dir.
+        const auto common = read(git / "commondir");
+        stamp += ' ' + read((common.empty() ? git : git / common) / head.substr(kRef.size()));
+    }
+    return stamp;
+}
 
 Verdict inspect_command(std::string_view command, const Where& where) {
     if (auto v = inspect_one(command, where, 0); !allowed(v) || where.user_work == nullptr) {

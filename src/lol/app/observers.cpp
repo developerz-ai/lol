@@ -3,6 +3,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/ui/format.hpp"
 #include "lol/ui/text.hpp"
 
 #include <boost/json/value.hpp>
@@ -15,7 +16,8 @@
 namespace lol::app {
 
 std::string Fanout::clean(std::string_view text) const {
-    return scrubber_ == nullptr ? std::string{text} : scrub_text(*scrubber_, text);
+    const auto* scrubber = scrubber_.load();
+    return scrubber == nullptr ? std::string{text} : scrub_text(*scrubber, text);
 }
 
 void Fanout::send_text(std::string_view agent, std::string_view text) {
@@ -52,7 +54,8 @@ void Fanout::on_text(std::string_view agent, std::string_view delta) {
         const std::scoped_lock lock(mutex_);
         auto it = held_.find(agent);
         if (it == held_.end()) {
-            it = held_.emplace(std::string{agent}, Held{config::ScrubStream{*scrubber_}, {}}).first;
+            it = held_.emplace(std::string{agent}, Held{config::ScrubStream{*scrubber_.load()}, {}})
+                     .first;
         }
         // Escape codes out first: one inside a key hides it. One still arriving waits.
         auto& [keys, code] = it->second;
@@ -136,6 +139,28 @@ void Fanout::on_park(std::chrono::system_clock::time_point until) {
     }
 }
 
+void Fanout::on_wait(std::string_view provider,
+                     std::chrono::system_clock::time_point since,
+                     std::string_view why) {
+    const auto shown = clean(why);
+    for (auto* s : sinks_) {
+        s->on_wait(provider, since, shown);
+    }
+}
+
+void Fanout::on_wait_over(std::string_view provider, bool answered) {
+    for (auto* s : sinks_) {
+        s->on_wait_over(provider, answered);
+    }
+}
+
+void Fanout::on_restart(std::string_view agent) {
+    finish_text(agent);
+    for (auto* s : sinks_) {
+        s->on_restart(agent);
+    }
+}
+
 void Fanout::on_notice(std::string_view text) {
     const auto shown = clean(text);
     for (auto* s : sinks_) {
@@ -175,6 +200,15 @@ void Ledger::on_usage(const provider::UsageRecord& record) {
 }
 
 void Ledger::on_park(provider::SystemTime until) {
+    {
+        // A reset given as "in 300 s" moves a little with every agent that asks.
+        constexpr auto kSame = std::chrono::minutes{1};
+        const std::scoped_lock lock(mutex_);
+        if (parked_until_ && until < *parked_until_ + kSame && until > *parked_until_ - kSame) {
+            return;
+        }
+        parked_until_ = until;
+    }
     if (parked_) {
         parked_(until);
     }
@@ -239,6 +273,23 @@ void JsonObserver::on_park(std::chrono::system_clock::time_point until) {
     events_.park(until);
 }
 
+void JsonObserver::on_wait(std::string_view provider,
+                           std::chrono::system_clock::time_point since,
+                           std::string_view why) {
+    const std::scoped_lock lock(mutex_);
+    events_.wait(provider, since, why);
+}
+
+void JsonObserver::on_wait_over(std::string_view provider, bool answered) {
+    const std::scoped_lock lock(mutex_);
+    events_.wait_over(provider, answered);
+}
+
+void JsonObserver::on_restart(std::string_view agent) {
+    const std::scoped_lock lock(mutex_);
+    events_.restart(agent);
+}
+
 void JsonObserver::on_notice(std::string_view text) {
     const std::scoped_lock lock(mutex_);
     events_.notice(text);
@@ -259,6 +310,21 @@ void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
     }
     tell_stderr(
         std::format("lol: ⏸ rate limited; resumes {:02}:{:02}\n", local.tm_hour, local.tm_min));
+}
+
+void StderrObserver::on_wait(std::string_view provider,
+                             std::chrono::system_clock::time_point since,
+                             std::string_view why) {
+    tell_stderr(std::format("lol: ⏸ waiting for {} since {} ({}); goes on by itself\n",
+                            provider,
+                            ui::show::clock_hm(since),
+                            why));
+}
+
+void StderrObserver::on_wait_over(std::string_view provider, bool answered) {
+    if (answered) {
+        tell_stderr(std::format("lol: {} answers again\n", provider));
+    }
 }
 
 void StderrObserver::on_notice(std::string_view text) {

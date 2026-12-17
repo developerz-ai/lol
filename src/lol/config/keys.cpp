@@ -263,7 +263,8 @@ std::expected<std::string, Error> KeyResolver::resolve(std::string_view spec) {
     return value;
 }
 
-std::expected<std::string, Error> KeyResolver::run_once(const std::string& command) {
+std::expected<std::string, Error> KeyResolver::run_once(const std::string& command,
+                                                        std::string_view refused) {
     std::shared_ptr<Command> entry;
     {
         const std::scoped_lock lock{mutex_};
@@ -275,7 +276,7 @@ std::expected<std::string, Error> KeyResolver::run_once(const std::string& comma
     }
     const std::scoped_lock lock{entry->mutex};
     auto& cached = entry->value;
-    if (cached.has_value()) {
+    if (cached.has_value() && (refused.empty() || *cached != refused)) {
         return *cached;
     }
     auto output = run_(command);
@@ -295,6 +296,20 @@ void KeyResolver::remember(const std::string& value) {
     if (std::ranges::find(resolved_, value) == resolved_.end()) {
         resolved_.push_back(value);
     }
+}
+
+std::expected<std::string, Error> KeyResolver::renew(std::string_view spec,
+                                                     std::string_view refused) {
+    if (!spec.starts_with('!')) {
+        return std::unexpected(Error{.code = Code::missing_key,
+                                     .message = "the key was refused",
+                                     .fix = "set a new one in ~/.lol/config.toml"});
+    }
+    auto value = run_once(trim(spec.substr(1)), refused);
+    if (value) {
+        remember(*value);
+    }
+    return value;
 }
 
 std::vector<std::string> KeyResolver::resolved_values() const {

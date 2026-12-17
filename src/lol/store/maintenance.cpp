@@ -179,7 +179,7 @@ Result<std::string> Maintenance::sessions() {
         for (const Session& s : *left) {
             const auto claim = SessionLock::acquire(paths_.locks(), s.id);
             if (!claim) {
-                continue; // its window is still open: the work in it goes on
+                continue; // open in a window (or a doubt): the work in it goes on
             }
             auto removed = sessions::remove(*db_, s.id);
             if (!removed) {

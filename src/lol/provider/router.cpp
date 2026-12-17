@@ -59,22 +59,39 @@ std::expected<Router, Error> Router::create(std::vector<Target> targets, RouterD
     return Router(std::move(targets), deps);
 }
 
-void Router::report_usage(const Target& target, const Message& message) const {
+void Router::report_usage(const Target& target, const Usage& usage) const {
     if (deps_.listener == nullptr) {
         return;
     }
     UsageRecord record{.profile = target.provider->profile(),
                        .provider = target.provider->name(),
                        .model = target.model,
-                       .usage = message.usage};
-    const auto& u = message.usage;
-    const bool reported = u.in != 0 || u.out != 0 || u.cache_read != 0 || u.cache_write != 0;
+                       .usage = usage};
+    const bool reported = usage != Usage{};
     // No usage event: the turn's size is unknown, so its cost is too (never a made-up $0).
     if (deps_.catalog != nullptr && reported) {
         if (const auto info = deps_.catalog->find(target.provider->name(), target.model);
             info && info->pricing) {
-            record.cost_usd = cost_of(message.usage, *info->pricing);
-            record.ceiling_usd = cost_ceiling(message.usage, *info->pricing);
+            record.cost_usd = cost_of(usage, *info->pricing);
+            record.ceiling_usd = cost_ceiling(usage, *info->pricing);
+        }
+    }
+    deps_.listener->on_usage(record);
+}
+
+// Its cost is unknown; what it can be at most still counts for --max-cost.
+void Router::report_cut(const Target& target, const Error& error) const {
+    if (deps_.listener == nullptr) {
+        return;
+    }
+    UsageRecord record{.profile = target.provider->profile(),
+                       .provider = target.provider->name(),
+                       .model = target.model,
+                       .usage = error.usage};
+    if (deps_.catalog != nullptr) {
+        if (const auto info = deps_.catalog->find(target.provider->name(), target.model);
+            info && info->pricing) {
+            record.ceiling_usd = cost_ceiling(error.at_most, *info->pricing);
         }
     }
     deps_.listener->on_usage(record);
@@ -109,10 +126,13 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                 for (std::size_t attempt = 0;; ++attempt) {
                     auto result = co_await target->provider->stream(request, sink);
                     if (result) {
-                        report_usage(*target, *result);
+                        report_usage(*target, result->usage);
                         co_return std::move(*result);
                     }
                     Error error = std::move(result.error());
+                    if (error.output_started && error.kind != ErrorKind::cancelled) {
+                        report_cut(*target, error);
+                    }
                     const auto now = deps_.clock.now();
                     const auto reset = error.kind == ErrorKind::cancelled
                                            ? std::nullopt
@@ -175,9 +195,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
         if (deps_.listener != nullptr) {
             deps_.listener->on_park(*earliest_reset);
         }
-        const auto wait =
-            std::chrono::ceil<std::chrono::milliseconds>(*earliest_reset - deps_.clock.now());
-        if (!co_await deps_.clock.sleep_for(std::max(wait, std::chrono::milliseconds{0}))) {
+        if (!co_await sleep_until(deps_.clock, *earliest_reset)) {
             co_return std::unexpected(cancelled());
         }
     }

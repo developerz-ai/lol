@@ -37,7 +37,7 @@ MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and
 ## Compaction
 - Trigger depends on the window: **> 800k tokens → at 70 %** (long-context models get slow and blurry past that); **≤ 800k → only at the limit**, when the next request would not fit (window − max output − 5 % margin). The window is the model's own, for subagents too; a context-overflow error teaches the real one, and that request is compacted and sent again once. `/autocompact 60%` sets your own threshold (persisted in `lol.db`, applies to every model), `/autocompact auto` restores this rule, `/autocompact off` disables it (a full context then fails the request with a clear message). `/compact` compacts now. Elision of old tool output first, then the `compact` role writes a structured summary: goal (verbatim, secrets redacted), inferred scope + assumptions, slice status, decisions + why, files touched, what works (with proof), what failed (with reason), next step. It covers every `status.yml` field in [04](04-commands.md) on purpose, plus the scope, assumptions and slice detail a plan dir keeps in its other files.
 - Tool outputs older than N turns are elided first (cheap, no model call); summary second.
-- Running `/feature` re-injects the goal and the judge's last gap list after every compaction, so the run never forgets what "done" means.
+- The goal, the done-when list, the judge's last gaps and the todo list are put back word for word after every compaction, so the run never forgets what "done" means, however many there are. A subagent keeps the task it was given. A new goal starts with an empty todo list.
 
 ## Never stops early: the judge
 When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` role, with the goal, the done-when, and a diff + gate summary: **met / not met + gaps**. Not met → the gaps become the next user message, automatically. Exits only on: met · a hard stop (payment, a credential lol can't find) · **ladder exhausted**: no progress is not a stop, it climbs an escalation ladder (below) · user Esc. This is Claude Code's `/goal`, built in.
@@ -62,9 +62,10 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 
 ## Errors
 - Tool error → returned to the model verbatim (exit code, stderr tail). It fixes and retries; lol never retries a tool by itself.
-- Provider error → retry with backoff on 429/5xx (respecting `retry-after`), then failover inside the role's model list ([02](02-providers-and-profiles.md)), then stop with the reason.
+- Provider error → retry with backoff on 429/5xx (respecting `retry-after`), then wait until the provider is back (planned before the wait: failover inside the role's model list, [02](02-providers-and-profiles.md)): an outage is a pause, not the end of a run. What waiting can't cure (a refused key, a 400, an unknown model, no credit) stops with the reason. Rules and gaps: [15 § 2](15-contracts.md).
+- Reply cut off halfway → the same request again. None of its tool calls has run: they run only from a complete reply.
 - Malformed tool call → repaired when unambiguous (`"20"`→20, stringified JSON, tool-name aliases); else returned with the schema; 3 in a row → the role's next model.
-- Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args, no successful state-changing call in between) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1).
+- Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args, nothing changed in between) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1). The count starts over when any agent edits a file, HEAD moves, the user writes, or the history was compacted: an orchestrator that runs the same check after each worker is not in a loop.
 
 ## Limits
 An unjudged run whose agent started a command that never ends, and ended its turn without the report, waits as long as the command prints something (a silent one is killed after 2 min). Esc or a typed line ends the wait.

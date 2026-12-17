@@ -71,6 +71,8 @@ TEST_CASE("ui status: fuel, parking and compaction", "[ui]") {
     run.resumes_at = "14:05"; // out of fuel: when it goes on replaces what is left
     CHECK(flight_map(run, 200, Style{}).ends_with("⏸ resumes 14:05"));
     CHECK(status_line(run, 200, Style{}).contains("⏸ resumes 14:05"));
+    run.waits_for = "openrouter since 14:05";
+    CHECK(status_line(run, 200, Style{}).contains("⏸ waiting for openrouter since 14:05"));
     run.compacting = true;
     CHECK(status_line(run, 200, Style{}).ends_with("ctx ↻"));
 }

@@ -168,6 +168,19 @@ public:
     // event; it is over once that time has passed or the run ended.
     virtual void on_park(std::chrono::system_clock::time_point /*until*/) {}
 
+    // The provider is down and the run waits for it, without an end: once per outage, however many
+    // agents wait. `why`: "503", or what the connection said.
+    virtual void on_wait(std::string_view /*provider*/,
+                         std::chrono::system_clock::time_point /*since*/,
+                         std::string_view /*why*/) {}
+
+    // It answered again, or (not `answered`) nobody waits for it any more.
+    virtual void on_wait_over(std::string_view /*provider*/, bool /*answered*/) {}
+
+    // The agent's reply was cut off and is asked again: its text since its last other event is
+    // void.
+    virtual void on_restart(std::string_view /*agent*/) {}
+
     // One line the user should see that belongs to no agent's reply.
     virtual void on_notice(std::string_view /*text*/) {}
 

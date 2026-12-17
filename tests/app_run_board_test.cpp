@@ -205,6 +205,22 @@ TEST_CASE("app board: parked agents wait until the fuel is back", "[app]") {
     CHECK(r.board.rows()[0].state == ui::AgentState::waiting);
 }
 
+TEST_CASE("app board: the agents of a provider that is down wait for it, the others go on",
+          "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "zai/glm", {});
+    r.board.on_agent("worker:2", "worker", agent::AgentPhase::start, "openrouter/x/glm", {});
+    r.board.on_wait("openrouter", std::chrono::system_clock::now(), "503");
+    CHECK(r.board.view({}, std::nullopt).waits_for.starts_with("openrouter since "));
+    CHECK(r.board.rows()[0].state == ui::AgentState::working);
+    CHECK(r.board.rows()[1].state == ui::AgentState::waiting);
+    CHECK(r.board.rows()[1].action.starts_with("waiting for openrouter since "));
+    r.board.on_wait_over("openrouter", true);
+    CHECK(r.board.view({}, std::nullopt).waits_for.empty());
+    CHECK(r.board.rows()[1].state == ui::AgentState::working);
+}
+
 TEST_CASE("app board: a pause stops the clock, and the run goes on with its facts", "[app]") {
     Rig r;
     r.board.begin("g", "feature", {});

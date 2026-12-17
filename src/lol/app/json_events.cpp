@@ -206,6 +206,23 @@ void JsonEvents::park(std::chrono::system_clock::time_point until) {
           {"until", std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(until))}});
 }
 
+void JsonEvents::wait(std::string_view provider,
+                      std::chrono::system_clock::time_point since,
+                      std::string_view why) {
+    emit({{"t", "wait"},
+          {"provider", clean(provider)},
+          {"since", std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(since))},
+          {"why", clean(why)}});
+}
+
+void JsonEvents::wait_over(std::string_view provider, bool answered) {
+    emit({{"t", "wait_over"}, {"provider", clean(provider)}, {"answered", answered}});
+}
+
+void JsonEvents::restart(std::string_view agent) {
+    emit({{"t", "restart"}, {"agent", clean(agent)}});
+}
+
 void JsonEvents::notice(std::string_view text) {
     emit({{"t", "notice"}, {"text", clean(text)}});
 }

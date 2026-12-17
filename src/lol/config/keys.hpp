@@ -40,6 +40,12 @@ public:
 
     [[nodiscard]] std::expected<std::string, Error> resolve(std::string_view spec);
 
+    // The provider refused `refused`, a value resolve(spec) gave: what a `!command` printed may
+    // have run out, so it runs once more. Of several that ask, one runs it and all get what it
+    // printed. An error for a literal or a `$VAR`: lol cannot get another one.
+    [[nodiscard]] std::expected<std::string, Error> renew(std::string_view spec,
+                                                          std::string_view refused);
+
     // Every value resolved so far: the scrubber's input (scrub.hpp).
     [[nodiscard]] std::vector<std::string> resolved_values() const;
 
@@ -49,7 +55,8 @@ private:
         std::optional<std::string> value;
     };
 
-    [[nodiscard]] std::expected<std::string, Error> run_once(const std::string& command);
+    [[nodiscard]] std::expected<std::string, Error> run_once(const std::string& command,
+                                                             std::string_view refused = {});
     void remember(const std::string& value);
 
     EnvLookup env_;

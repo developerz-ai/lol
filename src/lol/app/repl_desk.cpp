@@ -1070,7 +1070,12 @@ TitleState ReplDesk::title_locked(const ui::RunView& view) const {
     }
     if (!view.resumes_at.empty()) {
         t.state = RunState::parked;
-        t.reason = view.resumes_at;
+        t.reason = "resumes " + view.resumes_at;
+        return t;
+    }
+    if (!view.waits_for.empty()) {
+        t.state = RunState::parked;
+        t.reason = "waiting for " + view.waits_for;
         return t;
     }
     if (const auto at = std::ranges::find(view.stages, ui::StageState::active, &ui::Stage::state);
