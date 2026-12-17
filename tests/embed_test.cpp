@@ -80,6 +80,7 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/judge.md", "delivering one slice of it is `not_met`");
     contains("prompts/judge.md", "What was uncommitted before the request is the user's");
     contains("prompts/judge.md", "A change outside the goal is no gap.");
+    contains("prompts/judge.md", "a missing heading never sends finished work back");
     contains("prompts/judge.md", "the final message is the deliverable");
     contains("prompts/judge.md", "Work reported as done that no tool call did is `not_met`.");
     contains("prompts/judge.md", "Never name a gap that can only be closed by breaking it.");
