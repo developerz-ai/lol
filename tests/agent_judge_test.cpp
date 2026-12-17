@@ -679,6 +679,24 @@ TEST_CASE("report: only a report gets the sections it lacks", "[agent]") {
     CHECK(with_all_sections(" \n") == "Done; the model wrote no report.");
 }
 
+TEST_CASE("report: it is recognised however it is laid out", "[agent]") {
+    for (const auto* report : {"1. Changed: a\n2. **Verified:** b",
+                               "Done. Changed: a. Verified: b.",
+                               "✅ Changed: a\n• Verified: b",
+                               "| **Changed:** | a |\n| **Verified:** | b |",
+                               "## Changed\r\na\r\n## Verified\r\nb",
+                               "```\nChanged:   a\nVerified:  b\n```"}) {
+        INFO(report);
+        CHECK(is_final_report(report));
+    }
+    for (const auto* other : {"I Changed the file and Verified it.",
+                              "Last-Changed: today\nUnVerified: yes",
+                              "Changed the parser.\nVerified by hand."}) {
+        INFO(other);
+        CHECK_FALSE(is_final_report(other));
+    }
+}
+
 TEST_CASE("report: what changed and what proves it make a text the report", "[agent]") {
     CHECK(is_final_report(kReport));
     CHECK(is_final_report("Changed: a\nVerified: b")); // a server it left running may go on

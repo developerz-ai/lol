@@ -6,7 +6,9 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <format>
 
 namespace lol::agent {
@@ -88,18 +90,24 @@ namespace {
 
 constexpr std::array<std::string_view, 4> kRequired{"Changed", "Verified", "Deferred", "Next"};
 
-// "Changed: …", "**Changed**: …", "- Changed: …" or "## Changed" at the start of a line.
+// "Changed: …" anywhere, "1. **Changed**: …", or the word alone on its line ("## Changed").
+// Generous: a report that is missed makes `-p` wait for a server it left running. Not
+// `Last-Changed:`.
 bool has_section(std::string_view report, std::string_view name) {
-    while (!report.empty()) {
-        auto line = report.substr(0, report.find('\n'));
-        report.remove_prefix(std::min(report.size(), line.size() + 1));
-        line.remove_prefix(std::min(line.size(), line.find_first_not_of(" \t#*_-")));
-        if (!line.starts_with(name)) {
+    constexpr std::string_view kMarks = " \t\r*_";
+    for (auto at = report.find(name); at != report.npos; at = report.find(name, at + 1)) {
+        const char before = at == 0 ? '\n' : report[at - 1];
+        if (before == '-' || std::isalpha(static_cast<unsigned char>(before)) != 0) {
             continue;
         }
-        line.remove_prefix(name.size());
-        line.remove_prefix(std::min(line.size(), line.find_first_not_of(" *_")));
-        if (line.empty() || line.front() == ':') {
+        const auto next = report.find_first_not_of(kMarks, at + name.size());
+        if (next != report.npos && report[next] == ':') {
+            return true;
+        }
+        const auto line = report.rfind('\n', at) + 1; // npos + 1 = 0: the first line
+        const bool first =
+            report.substr(line, at - line).find_first_not_of(" \t#*_-") == report.npos;
+        if (first && (next == report.npos || report[next] == '\n')) {
             return true;
         }
     }
