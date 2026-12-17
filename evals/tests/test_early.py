@@ -1,5 +1,6 @@
 """Hermetic tests of evals/early.py: a scripted event stream, no model, no network."""
 
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -154,7 +155,8 @@ class TestContainer(unittest.TestCase):
         # An image that dumps its environment and fails, as a hostile entrypoint would.
         with tempfile.TemporaryDirectory() as d:
             engine = Path(d) / "docker"
-            engine.write_text('#!/bin/sh\necho "$*"\nenv\necho "key=$OPENROUTER_API_KEY" >&2\nexit 1\n')
+            engine.write_text('#!/bin/sh\necho "MARK-OUT $*"\nenv\necho "MARK-ERR key=$OPENROUTER_API_KEY" >&2\n'
+                              'exit 1\n')
             engine.chmod(0o755)
             key = "sk-or-v1-" + "k" * 48
             with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": key}):
@@ -162,7 +164,46 @@ class TestContainer(unittest.TestCase):
         self.assertIsNotNone(refused)
         self.assertNotIn(key, refused)
         self.assertNotIn("k" * 16, refused)
-        self.assertNotIn("OPENROUTER_API_KEY", refused)  # its output is never echoed
+        self.assertNotIn("MARK-OUT", refused)  # neither stream of its output is ever echoed
+        self.assertNotIn("MARK-ERR", refused)
+
+    def test_a_check_that_hangs_is_refused_without_its_command_line(self):
+        def run(cmd, **kw):
+            raise early.subprocess.TimeoutExpired(cmd, 300, output="out", stderr="err")
+
+        with unittest.mock.patch.object(early.subprocess, "run", run):
+            refused = early.preflight("/usr/bin/docker", "img", "/b/lol-key-in-path", [])
+        self.assertIn("did not finish", refused)
+        self.assertNotIn("lol-key-in-path", refused)
+
+    def test_the_reproduce_hint_is_safe_to_paste(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = Path(d) / "docker"
+            engine.write_text("#!/bin/sh\nexit 1\n")
+            engine.chmod(0o755)
+            refused = early.preflight(str(engine), "img", "/b/$(touch pwned)/lol", [])
+        hint = refused.split("to see why: ", 1)[1]
+        self.assertIn("'/b/$(touch pwned)/lol:/usr/local/bin/lol:ro'", hint)  # quoted as one word
+
+    def test_a_try_gets_the_key_by_name_and_only_a_try(self):
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / "record"
+            engine = Path(d) / "docker"
+            engine.write_text(f'#!/bin/sh\n[ "$1" = run ] || exit 0\necho "$*" > {record}\n'
+                              f'echo "env=$OPENROUTER_API_KEY" >> {record}\n'
+                              'echo \'{"t": "done", "agent": "main", "report": "ok"}\'\n')
+            engine.chmod(0o755)
+            args = argparse.Namespace(engine=str(engine), image="img", lol="/b/lol", model="m",
+                                      try_cost=0.01, timeout=60, stop="list", label="t", user=[])
+            task = early.harness.load_tasks(early.harness.TASKS_DIR, ["31-shop-orders-nightly"])[0]
+            with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": "the-key-77"}):
+                row = early.one_try(args, task, 1, Path(d), "r")
+            *lines, env = record.read_text().splitlines()
+            argv = "\n".join(lines)
+        self.assertEqual(row["stopped"], "done")
+        self.assertIn("-e OPENROUTER_API_KEY img lol", argv)
+        self.assertNotIn("the-key-77", argv)
+        self.assertEqual(env, "env=the-key-77")
 
     def test_the_startup_check_runs_without_the_key(self):
         seen = {}

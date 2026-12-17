@@ -44,6 +44,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import shlex
 import shutil
 import tempfile
 import threading
@@ -210,12 +211,16 @@ def preflight(engine: str | None, image: str, lol: str, user: list[str]) -> str 
         probe = f"{tools} && touch /work/.w /home/user/.w"
         cmd = container(engine, image, lol, work, home, f"lol-early-probe-{uuid.uuid4().hex[:8]}",
                         ["-c", probe], user, ("sh",), key=False)
-        r = subprocess.run(cmd, capture_output=True, text=True, env=engine_env(), timeout=300,
-                           stdin=subprocess.DEVNULL)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, env=engine_env(), timeout=300,
+                               stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:  # its message carries the command line: never shown
+            return f"the check of image {image} did not finish in 300 s"
         if r.returncode != 0:
             return (f"image {image} can't run lol, git and python3 and write its checkout and "
-                    f"HOME (exit {r.returncode}); to see why: {Path(engine).name} run --rm -v "
-                    f"{lol}:/usr/local/bin/lol:ro {image} sh -c '{tools}'")
+                    f"HOME (exit {r.returncode}); to see why: "
+                    + shlex.join([Path(engine).name, "run", "--rm", "-v", f"{lol}:/usr/local/bin/lol:ro",
+                                  image, "sh", "-c", tools]))
         if not (work / ".w").exists() or not (home / ".w").exists():
             return "the container's writes don't reach the host's mounts"
     return None
