@@ -89,12 +89,15 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
                           .user_work =
                               guards::UserWork{
                                   .root = "/r",
-                                  .files = {{.path = "a \"b\"",
+                                  .files = {{.path = "a \"b\" 100%41 caf\xe9",
                                              .hash = 0xffff'ffff'ffff'fffe,
                                              .untracked = true},
                                             {.path = "c", .hash = 0, .untracked = false},
                                             {.path = "d/", .hash = {}, .untracked = true}},
-                                  .incomplete = "why"}},
+                                  .incomplete = "why",
+                                  .as_of = 1'797'400'000'123'456'789},
+                          .start_commit = "abc123",
+                          .stop_commit = "def456"},
         .todo = {{.text = "t", .status = tools::TodoStatus::done}}};
     const auto back = work_state_from(to_json(state));
     CHECK(back.run == state.run);

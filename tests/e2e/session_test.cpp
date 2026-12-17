@@ -191,8 +191,8 @@ TEST_CASE("session: /goal replaces a paused run", "[app][e2e]") {
     CHECK(session->run_line("/goal NEW-GOAL").exit == app::Exit::done);
     for (const auto& q : r.provider->requests()) {
         if (q.body.contains("You are the judge")) {
-            CHECK(q.body.contains("NEW-GOAL"));
-            CHECK_FALSE(q.body.contains("OLD-GOAL"));
+            CHECK(q.body.contains(R"(Goal:\nNEW-GOAL\n)"));
+            CHECK_FALSE(q.body.contains(R"(Goal:\nOLD-GOAL)"));
         }
     }
 }

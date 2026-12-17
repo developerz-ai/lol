@@ -374,7 +374,7 @@ TEST_CASE("loop: an edit in between means repeats are not a loop", "[agent][loop
     for (const auto& req : rig.provider.requests()) {
         CHECK(last_text(req).find("this exact call") == std::string::npos);
     }
-    CHECK(rig.commands.size() == 5);
+    CHECK(rig.commands.size() == 10); // the edits are facts for the judge, too
 }
 
 TEST_CASE("loop: past 60 KB in one step, later results spill to a file", "[agent][loop]") {

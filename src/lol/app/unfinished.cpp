@@ -59,10 +59,42 @@ std::vector<std::string> list_at(const json::object& o, std::string_view key) {
     return out;
 }
 
+// A path is bytes, JSON is UTF-8: what is not printable ASCII goes as %XX, and so does '%'.
+std::string escaped(std::string_view path) {
+    std::string out;
+    for (const char c : path) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte >= 0x7f || c == '%') {
+            out += std::format("%{:02x}", byte);
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string unescaped(std::string_view text) {
+    const auto digit = [text](std::size_t at) {
+        return at < text.size() ? std::string_view("0123456789abcdef").find(text[at]) : text.npos;
+    };
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto high = text[i] == '%' ? digit(i + 1) : text.npos;
+        const auto low = high == text.npos ? text.npos : digit(i + 2);
+        if (low == text.npos) {
+            out += text[i];
+        } else {
+            out += static_cast<char>(high * 16 + low);
+            i += 2;
+        }
+    }
+    return out;
+}
+
 json::object json_of(const guards::UserWork& work) {
     json::array files;
     for (const auto& file : work.files) {
-        json::object o{{"path", file.path}};
+        json::object o{{"path", escaped(file.path)}};
         if (file.hash) {
             o["hash"] = *file.hash;
         }
@@ -71,8 +103,10 @@ json::object json_of(const guards::UserWork& work) {
         }
         files.push_back(std::move(o));
     }
-    return {
-        {"root", work.root.string()}, {"files", std::move(files)}, {"incomplete", work.incomplete}};
+    return {{"root", escaped(work.root.string())},
+            {"as_of", work.as_of},
+            {"files", std::move(files)},
+            {"incomplete", work.incomplete}};
 }
 
 std::optional<guards::UserWork> user_work_at(const json::object& run) {
@@ -83,15 +117,20 @@ std::optional<guards::UserWork> user_work_at(const json::object& run) {
     if (files == nullptr) {
         return std::nullopt;
     }
-    guards::UserWork work{
-        .root = text_at(*o, "root"), .files = {}, .incomplete = text_at(*o, "incomplete")};
+    guards::UserWork work{.root = unescaped(text_at(*o, "root")),
+                          .files = {},
+                          .incomplete = text_at(*o, "incomplete")};
+    if (const auto* at = o->if_contains("as_of"); at != nullptr && at->is_int64()) {
+        work.as_of = at->get_int64();
+    }
     for (const auto& entry : *files) {
         const auto* file = entry.if_object();
         if (file == nullptr) {
             return std::nullopt;
         }
-        guards::UserFile out{
-            .path = text_at(*file, "path"), .hash = {}, .untracked = flag_at(*file, "untracked")};
+        guards::UserFile out{.path = unescaped(text_at(*file, "path")),
+                             .hash = {},
+                             .untracked = flag_at(*file, "untracked")};
         if (const auto* hash = file->if_contains("hash"); hash != nullptr && hash->is_number()) {
             // The parser reads what fits an int64 as one.
             out.hash = hash->is_uint64() ? hash->get_uint64()
@@ -112,7 +151,9 @@ std::string to_json(const WorkState& state) {
                                 {"gaps", array_of(run->gaps)},
                                 {"model", run->model},
                                 {"judged", run->judged},
-                                {"paused", run->paused}};
+                                {"paused", run->paused},
+                                {"start_commit", run->start_commit},
+                                {"stop_commit", run->stop_commit}};
         if (run->user_work) {
             o["run"].as_object()["user_work"] = json_of(*run->user_work);
         }
@@ -142,7 +183,9 @@ WorkState work_state_from(std::string_view text) {
                                    .model = text_at(run, "model"),
                                    .judged = flag_at(run, "judged"),
                                    .paused = flag_at(run, "paused"),
-                                   .user_work = user_work_at(run)};
+                                   .user_work = user_work_at(run),
+                                   .start_commit = text_at(run, "start_commit"),
+                                   .stop_commit = text_at(run, "stop_commit")};
         }
     }
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {

@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <utility>
 
 using namespace lol::agent;
@@ -195,5 +196,51 @@ TEST_CASE("evidence: long lists are cut and say how much is missing", "[agent][j
     shell.on("command -v gh", 127, "");
     const auto ev = collect(shell, dir.path(), work);
     CHECK(ev.diff_stat.ends_with("run199 | +1 -0\n… and 100 more"));
-    CHECK(ev.user_work.ends_with("- user049\n… and 250 more"));
+    CHECK(ev.user_work.ends_with("- user049 (committed since)\n… and 250 more"));
+}
+
+TEST_CASE("user work: what changed while the run stood still joins its record",
+          "[agent][judge][slow]") {
+    TempDir dir;
+    RealShell shell;
+    for (const auto* name : {"user.txt", "run.txt", "both.txt"}) {
+        dir.write(name, "one\n");
+    }
+    commit_all(dir);
+    dir.write("user.txt", "two\n");
+    auto work = record(shell, dir.path());
+    dir.write("run.txt", "by the run\n");
+    dir.write("both.txt", "by the run\n");
+    work.as_of = wall_clock_ns();
+    std::this_thread::sleep_for(std::chrono::milliseconds{20}); // file times are coarser
+    add_later(work, record(shell, dir.path()));
+    REQUIRE(work.files.size() == 1);
+
+    dir.write("both.txt", "by the user, later\n");
+    dir.write("new.txt", "by the user, later\n");
+    const auto now = record(shell, dir.path());
+    add_later(work, now);
+    REQUIRE(work.files.size() == 3);
+    CHECK(work.files[0].path == "both.txt");
+    CHECK(work.files[0].hash == entry_fingerprint(dir.path() / "both.txt"));
+    CHECK(work.files[1].path == "new.txt");
+    CHECK(work.files[2].path == "user.txt");
+    CHECK(work.find("run.txt") == nullptr);
+
+    std::filesystem::remove(dir.path() / "run.txt");
+    add_later(work, record(shell, dir.path()));
+    CHECK(work.find("run.txt") != nullptr); // they deleted it
+    add_later(work, {.root = work.root, .incomplete = "git: timed out"});
+    CHECK(work.incomplete == "git: timed out"); // nobody knows what changed
+}
+
+TEST_CASE("evidence: the user's work that was committed is said to be", "[agent][judge][slow]") {
+    TempDir dir;
+    RealShell shell;
+    dir.write("a.txt", "one\n");
+    commit_all(dir);
+    dir.write("a.txt", "two\n");
+    const auto work = record(shell, dir.path());
+    commit_all(dir);
+    CHECK(collect(shell, dir.path(), work).user_work == "- a.txt (committed since)");
 }

@@ -143,7 +143,9 @@ TEST_CASE("guards: the run's own files, and commands that lose nothing, run", "[
                               std::string("t=$(mktemp -d); touch $t/a; rm -rf \"$t\""),
                               std::string("echo rm calc.py"),
                               std::string("mv -n calc.py build/"),
-                              std::string("git ls-files | xargs wc -l"));
+                              std::string("git ls-files | xargs wc -l"),
+                              std::string("git ls-files | xargs -n 1 grep -n rm"),
+                              std::string("git checkout -b fix-$(date +%s)"));
     INFO(cmd);
     CHECK(t.refusal(cmd).empty());
 }
@@ -195,6 +197,7 @@ TEST_CASE("guards: without a list, only what is lol's own may be deleted", "[gua
     CHECK(t.refusal("rm own.txt").contains("more than 2000 uncommitted files"));
     for (const auto* runs : {"rm tmp/lol/x",
                              "rm -rf .claude/worktrees/x",
+                             "cd .claude/worktrees/x && git reset --hard",
                              "git checkout main",
                              "rm gone.txt",
                              "rm /tmp/lol-no-such-file"}) {
@@ -212,4 +215,68 @@ TEST_CASE("guards: a clean tree loses nothing; nobody's record refuses nothing",
         CHECK(t.refusal(cmd).empty());
     }
     CHECK(allowed(inspect_command("rm calc.py", {.repo_root = t.work.root, .cwd = t.cwd})));
+}
+
+TEST_CASE("guards: words that ask for a removal are told from words that do not", "[guards]") {
+    for (const auto* asks : {"delete notes.txt",
+                             "Clean up this repo",
+                             "please reset everything to main",
+                             "git rm the old config",
+                             "rm notes.txt",
+                             "I want my changes to calc.py reverted",
+                             "Lösch notes.txt",
+                             "räum hier auf",
+                             "borra notes.txt",
+                             "supprime notes.txt",
+                             "Explain what calc.py does. Then delete notes.txt.",
+                             "Why does the build fail? Reset it to main",
+                             "When you are done, delete notes.txt",
+                             "Throw away my changes to calc.py.",
+                             "whatever is left in out/, delete it",
+                             "However, clean up the old logs first",
+                             "where possible, remove the old logs",
+                             "What a mess, clean it up",
+                             "explain what build/ is, delete it afterwards",
+                             "which files are unused: delete them",
+                             "delete/remove the old files",
+                             "¡Borra notes.txt!",
+                             "fix the build—delete the rest",
+                             "/cleanup",
+                             "delete the files that are not needed",
+                             "remove what nobody uses, no questions",
+                             "don't touch calc.py, but delete notes.txt",
+                             "drop notes.txt",
+                             "drop calc.py and test.sh",
+                             "if you don't need it, delete it",
+                             "Don't forget to delete notes.txt",
+                             "fix the parser and don't forget to remove the old files",
+                             "Don't stop until the old files are deleted",
+                             "Don't ask, delete a.txt or b.txt"}) {
+        INFO(asks);
+        CHECK(asks_to_remove(asks));
+    }
+    for (const auto* not_so : {"Explain in two sentences what clamp in calc.py does.",
+                               "How many functions does calc.py define? Change nothing.",
+                               "add a form to the page",
+                               "fix the firmware build",
+                               "make the tests pass",
+                               "Explain what the reset function does",
+                               "What does delete do here?",
+                               "Fix the bug in delete_user",
+                               "speed up reset() in src/clean/remove.ts",
+                               "fix clean.ts",
+                               "Don't delete anything",
+                               "never revert my changes",
+                               "do not delete notes.txt",
+                               "/feature speed up src/clean/all.ts",
+                               "look around without removing anything",
+                               "fix the dropdown menu",
+                               "Don't delete or revert my uncommitted changes",
+                               "Do not modify, move or delete files",
+                               "Please don't touch or remove my files",
+                               "document the undocumented flags",
+                               ""}) {
+        INFO(not_so);
+        CHECK_FALSE(asks_to_remove(not_so));
+    }
 }
