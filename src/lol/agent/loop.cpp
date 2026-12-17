@@ -360,10 +360,12 @@ asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(bool force) {
 }
 
 asio::awaitable<void> Agent::hand_over() {
+    if (services_.compactor == nullptr || spec_.compact.mode == CompactPolicy::Mode::off) {
+        co_return; // nothing to do at a hand-over, so no need to ask git whether one is due
+    }
     const auto brief = co_await services_.hand_over->due();
     const auto before = estimate_tokens(history_);
-    if (!brief || before < kHandOverTokens || services_.compactor == nullptr ||
-        spec_.compact.mode == CompactPolicy::Mode::off) {
+    if (!brief || before < kHandOverTokens) {
         co_return;
     }
     auto pins = services_.pins ? services_.pins() : Pins{};
