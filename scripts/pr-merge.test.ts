@@ -16,11 +16,15 @@ interface World {
   built: Map<string, string>;
   /** Heads whose check failed. */
   red: Set<string>;
+  /** Called on each read of the PR, before it is answered. */
+  onView?: () => void;
   /** Called on each checks read of a head, to move the base during a wait. */
   onChecks?: (head: string) => void;
   /** update-branch refuses (a conflict with the base). */
   conflict?: boolean;
   merged?: string;
+  /** gh pr merge succeeds but a merge queue takes the PR: it stays OPEN. */
+  queue?: boolean;
   updates: number;
 }
 
@@ -43,8 +47,15 @@ function deps(w: World): { deps: Deps; out: string[]; calls: string[] } {
   const fake = fakeRunner((argv) => {
     const cmd = line(argv);
     if (cmd.startsWith('gh pr view') && cmd.includes('mergeCommit'))
-      return { stdout: JSON.stringify({ mergeCommit: { oid: sha('m') } }) };
-    if (cmd.startsWith('gh pr view'))
+      return {
+        stdout: JSON.stringify(
+          w.merged === undefined
+            ? { state: 'OPEN', mergeCommit: null }
+            : { state: 'MERGED', mergeCommit: { oid: sha('m') } },
+        ),
+      };
+    if (cmd.startsWith('gh pr view')) {
+      w.onView?.();
       return {
         stdout: JSON.stringify({
           number: 7,
@@ -56,6 +67,7 @@ function deps(w: World): { deps: Deps; out: string[]; calls: string[] } {
           mergeable: 'MERGEABLE',
         }),
       };
+    }
     const compare =
       /^gh api repos\/\{owner\}\/\{repo\}\/compare\/main\.\.\.(\w+) --jq \.behind_by$/.exec(cmd);
     if (compare) return { stdout: `${w.built.get(compare[1] ?? '') === w.tip ? 0 : 2}\n` };
@@ -78,7 +90,7 @@ function deps(w: World): { deps: Deps; out: string[]; calls: string[] } {
     if (cmd.startsWith('gh repo view')) return { stdout: 'o/r\n' };
     if (cmd.startsWith('gh api graphql')) return { stdout: '' };
     if (cmd.startsWith('gh pr merge')) {
-      w.merged = w.head;
+      if (!w.queue) w.merged = w.head;
       return {};
     }
     return undefined;
@@ -160,6 +172,32 @@ describe('mergePr: failures first', () => {
     };
     await expect(mergePr(d.deps, 7, 3_600_000)).rejects.toThrow('still shows head');
     expect(merges(d.calls)).toEqual([]);
+  });
+
+  test('a merge a queue took is reported as not merged yet, exit 1', async () => {
+    const w = world({ queue: true });
+    const d = deps(w);
+    expect(await mergePr(d.deps, 7, 3_600_000)).toBe(1);
+    expect(d.out.join('')).toContain('queued at head');
+    expect(d.out.join('')).not.toContain('merge sha');
+  });
+
+  test('a head other than the one the verdict is of is not merged', async () => {
+    // The verdict is of B (pushed during the wait); A, never reviewed, is back before the merge.
+    const w = world();
+    let views = 0;
+    w.onView = () => {
+      views++;
+      if (views === 2) w.head = sha('f'); // pushed: the wait reads B and calls it green
+      if (views === 4) w.head = sha('a'); // A is back right after that verdict
+      w.built.set(w.head, w.tip);
+    };
+    const d = deps(w);
+    expect(await mergePr(d.deps, 7, 3_600_000)).toBe(0);
+    expect(views).toBeGreaterThan(4); // waited again, for a verdict of A itself
+    expect(merges(d.calls)).toEqual([
+      `gh pr merge https://github.com/o/r/pull/7 --squash --delete-branch --match-head-commit ${sha('a')}`,
+    ]);
   });
 });
 

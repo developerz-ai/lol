@@ -246,16 +246,16 @@ export class Gh {
     ]);
   }
 
-  /** The merge commit of a merged PR, or '' while GitHub has not recorded it. */
-  async mergeCommit(pr: number): Promise<string> {
-    const v = await this.json<{ mergeCommit: { oid: string } | null }>([
+  /** The PR's state after a merge, and its merge commit ('' while there is none). */
+  async merged(pr: number): Promise<{ state: string; sha: string }> {
+    const v = await this.json<{ state: string; mergeCommit: { oid: string } | null }>([
       'pr',
       'view',
       String(pr),
       '--json',
-      'mergeCommit',
+      'state,mergeCommit',
     ]);
-    return v.mergeCommit?.oid ?? '';
+    return { state: v.state, sha: v.mergeCommit?.oid ?? '' };
   }
 
   /** The checks on the PR's head; [] while none has registered. gh exits 8 while any is pending. */

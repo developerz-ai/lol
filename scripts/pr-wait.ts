@@ -238,8 +238,13 @@ async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): P
   }
 }
 
-/** Waits up to budgetMs; returns the exit code. */
-export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<number> {
+/** Waits up to budgetMs; returns the exit code. `verdict.head` is the head the verdict is of. */
+export async function waitPr(
+  deps: Deps,
+  pr: number,
+  budgetMs: number,
+  verdict: { head: string } = { head: '' },
+): Promise<number> {
   const start = deps.now();
   let eventsWork = true;
   let current = { head: '', since: start };
@@ -254,6 +259,7 @@ export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<
     let status = prStatus(f);
     if (status.verdict !== 'pending') {
       await summary(deps, f, status);
+      verdict.head = f.pr.head;
       return exitFor(status.verdict);
     }
     const left = budgetMs - waited;

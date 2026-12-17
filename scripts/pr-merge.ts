@@ -23,8 +23,8 @@ is now. When the base moved, it runs gh pr update-branch (a merge commit, never 
 waits for green on the new head, and checks again. The merge pins the head that went green
 (--match-head-commit): a push meanwhile makes GitHub refuse it.
 
-Exit codes: 0 merged (it prints the merge sha) · 1 not green, conflicts with the base, or GitHub
-refused · 2 timed out · 64 bad usage · 75 gh or bun is missing`;
+Exit codes: 0 merged (it prints the merge sha) · 1 not green, conflicts with the base, GitHub
+refused, or a merge queue took it (not merged yet) · 2 timed out · 64 bad usage · 75 gh or bun is missing`;
 
 const SCRIPT = 'bin/pr-merge';
 /** How often, and how long apart, to read the PR until GitHub shows the updated head. */
@@ -59,15 +59,25 @@ export async function mergePr(deps: Deps, pr: number, budgetMs: number): Promise
     const write = (t: string): void => {
       if (!t.startsWith('  merge: ')) deps.write(t);
     };
-    const code = await waitPr({ ...deps, write }, pr, left());
+    const verdict = { head: '' };
+    const code = await waitPr({ ...deps, write }, pr, left(), verdict);
     if (code !== EXIT.ok) return code;
     const green = await deps.gh.prView(pr);
-    // The base may have moved during the wait, or someone pushed: check the head that is green.
-    if (green.head !== view.head || (await deps.gh.behindBy(green.base, green.head)) > 0) continue;
+    // Only the head the verdict is of, and only while it still contains the base's tip: a push
+    // or a moved base during the wait starts the round again.
+    if (green.head !== verdict.head || (await deps.gh.behindBy(green.base, green.head)) > 0)
+      continue;
     await deps.gh.merge(green.url, green.head);
-    const sha = await deps.gh.mergeCommit(pr);
+    const after = await deps.gh.merged(pr);
+    if (after.state !== 'MERGED') {
+      // A merge queue (or auto-merge) took it: it lands later, or not at all.
+      deps.write(
+        `${SCRIPT}: #${pr} queued at head ${green.head}, not merged yet (state ${after.state})\n`,
+      );
+      return EXIT.red;
+    }
     deps.write(
-      `${SCRIPT}: #${pr} merged at head ${green.head}: ${sha === '' ? 'merge sha not recorded yet' : `merge sha ${sha}`}\n`,
+      `${SCRIPT}: #${pr} merged at head ${green.head}: ${after.sha === '' ? 'merge sha not recorded yet' : `merge sha ${after.sha}`}\n`,
     );
     return EXIT.ok;
   }
