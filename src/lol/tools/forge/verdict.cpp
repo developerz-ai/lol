@@ -368,8 +368,9 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
             hear(c, body);
         } else if (auto why = refusal(body); !why.empty()) {
             const auto* own = own_check(f, login);
-            const bool came_later = own != nullptr && own->conclusion == "SUCCESS" &&
-                                    refusal(own->title).empty() && written &&
+            const bool came_later = own != nullptr && own->run_id == 0 &&
+                                    own->conclusion == "SUCCESS" && refusal(own->title).empty() &&
+                                    written &&
                                     (own->completed ? own->completed : own->started) > written;
             if (current && !came_later) {
                 f.refusals.emplace_back(login, std::move(why));
@@ -499,9 +500,14 @@ Decision decide(const PrFacts& f, TimePoint now) {
     }
     std::vector<const Check*> failed;
     std::vector<const Check*> running;
+    std::vector<const Check*> waiting;
+    const bool ran = std::ranges::any_of(
+        f.checks, [](const Check& c) { return c.run_id != 0 && c.state == CheckState::success; });
     for (const auto& c : f.checks) {
         if (c.state == CheckState::failure) {
             failed.push_back(&c);
+        } else if (c.state == CheckState::pending && c.conclusion == "WAITING" && ran) {
+            waiting.push_back(&c); // for an approval, as of a deployment: GitHub knows if it counts
         } else if (c.state == CheckState::pending && !is_reviewers_own(f, c)) {
             running.push_back(&c); // a review still running is for missing_reviews()
         }
@@ -581,7 +587,12 @@ Decision decide(const PrFacts& f, TimePoint now) {
         return std::move(*missing);
     }
     return {.verdict = Verdict::green,
-            .reason = std::format("all {} checks passed; mergeable", f.checks.size())};
+            .reason = waiting.empty()
+                          ? std::format("all {} checks passed; mergeable", f.checks.size())
+                          : std::format("{} checks passed; mergeable. Not run, as somebody has to "
+                                        "approve it first: {}. Say so in the report",
+                                        f.checks.size() - waiting.size(),
+                                        join_names(waiting))};
 }
 
 std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
@@ -666,11 +677,19 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
             f.reviewers.push_back(reviewer(f, r.login, "it reviewed an earlier commit of this PR"));
         }
     }
-    for (const auto& login : f.announced) {
+    const auto expect = [&f](const std::string& login, std::string evidence) {
         if (!std::ranges::contains(f.bots_here, login) &&
             !std::ranges::contains(f.reviewers, login, &Reviewer::login)) {
-            f.reviewers.push_back(reviewer(f, login, "it says that its review is on the way"));
+            f.reviewers.push_back(reviewer(f, login, std::move(evidence)));
         }
+    };
+    for (const auto& [login, words] : f.refusals) {
+        if (names_review(words)) { // not a deployment's "quota exceeded"
+            expect(login, "it answered on this PR");
+        }
+    }
+    for (const auto& login : f.announced) {
+        expect(login, "it says that its review is on the way");
     }
     return f;
 }

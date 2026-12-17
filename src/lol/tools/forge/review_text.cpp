@@ -182,6 +182,17 @@ std::string refusal(std::string_view body) {
     return {};
 }
 
+bool names_review(std::string_view refusal) {
+    constexpr std::string_view kWord = "review";
+    for (auto at = refusal.find(kWord); at != std::string_view::npos;
+         at = refusal.find(kWord, at + 1)) {
+        if (at == 0 || std::isalpha(static_cast<unsigned char>(refusal[at - 1])) == 0) {
+            return true; // not "preview"
+        }
+    }
+    return false;
+}
+
 bool in_progress(std::string_view body) {
     const auto text = opening(body, kOpening);
     static constexpr std::array<std::string_view, 8> kMarks{"looking for bugs",

@@ -408,9 +408,8 @@ asio::awaitable<std::string> excuse(GhRunner& gh,
         }
         auto why = gh.state().judged(c->job_id);
         if (!why) {
-            std::vector<std::string> argv{
-                "api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", c->job_id)};
-            const auto log = co_await run_text(gh, std::move(argv), cwd);
+            auto path = std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", c->job_id);
+            const auto log = co_await run_raw(gh, std::move(path), cwd);
             if (!log) {
                 co_return std::string(); // nothing is known, so nothing is excused
             }
@@ -506,8 +505,8 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
                               "run is over ({}): pr {{action: \"wait\"}}",
                               why)
                 : std::format("\nnot re-run ({}): GitHub re-runs nothing while {} of the "
-                              "same run is {}. pr {{action: \"logs\"}}; cancel the run if "
-                              "nobody will finish it, and the next status re-runs it",
+                              "same run is {}. Read pr {{action: \"logs\"}}; if nothing there "
+                              "is for you to fix, report it",
                               why,
                               unfinished->name,
                               unfinished->conclusion);

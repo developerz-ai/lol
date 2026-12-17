@@ -1588,6 +1588,61 @@ TEST_CASE("a refusal beside a bot's other comment still counts", "[tools][forge]
     CHECK(has(later.status(), "verdict: green"));
 }
 
+TEST_CASE("a bot that says here that it did not review counts as missing", "[tools][forge]") {
+    const boost::json::array minority{bot_review(kOldHead)};
+    auto limited = bot_check("SUCCESS");
+    limited["title"] = "Review rate limited";
+    // It comments on every PR and reviewed a minority of the merged heads.
+    Seen s(with_words({.here = {}, .merged = {minority, {}, {}}, .check = limited},
+                      {},
+                      {words("## Review limit reached")},
+                      {words("")}));
+    const auto status = s.status();
+    CHECK(has(status, "verdict: unreviewed"));
+    CHECK(has(status, "expected because it answered on this PR"));
+    const ReviewCase first{.here = {}, .merged = {}, .check = {}};
+    Seen no_history(with_words(first, {}, {words(kNoQuota)}));
+    CHECK(has(no_history.status(), "verdict: unreviewed"));
+    Seen preview(with_words(first, {}, {words("Preview deployment failed: quota exceeded")}));
+    CHECK(has(preview.status(), "verdict: green"));
+}
+
+TEST_CASE("a green CI job does not take back a refusal by github-actions", "[tools][forge]") {
+    auto job = bot_check("SUCCESS");
+    job["completedAt"] = "2026-12-14T10:04:30Z";
+    job.at("checkSuite").as_object()["workflowRun"] = boost::json::object{{"databaseId", 9}};
+    Seen s(with_words(
+        {.here = {bot_review(kOldHead)}, .merged = {}, .check = job}, {}, {words(kNoQuota)}));
+    CHECK(has(s.status(), "verdict: unreviewed"));
+}
+
+TEST_CASE("a job that waits for an approval does not hold back the merge", "[tools][forge]") {
+    auto deploy = bot_check("");
+    deploy["name"] = "deploy";
+    deploy["status"] = "WAITING";
+    deploy["completedAt"] = nullptr;
+    deploy.at("checkSuite") = boost::json::object{{"app", {{"slug", "github-actions"}}},
+                                                  {"workflowRun", {{"databaseId", 9}}}};
+    const ReviewCase c{.here = {}, .merged = {}, .check = deploy};
+    const auto status = status_of(c);
+    CHECK(has(status, "verdict: green"));
+    CHECK(has(status, "somebody has to approve it first: deploy"));
+    // Nothing ran at all: that is no green.
+    auto v = boost::json::parse(c.json());
+    v.at("data")
+        .at("repository")
+        .at("pullRequest")
+        .at("commits")
+        .at("nodes")
+        .as_array()
+        .back()
+        .at("commit")
+        .at("statusCheckRollup")
+        .at("contexts")
+        .at("nodes") = boost::json::array{deploy};
+    CHECK(has(Seen(boost::json::serialize(v)).status(), "verdict: pending"));
+}
+
 TEST_CASE("a bot that says its review is on the way is waited for", "[tools][forge]") {
     const ReviewCase first{.here = {}, .merged = {}, .check = {}};
     const auto soon = words("<h3>Looking for bugs?</h3>\nCheck back in a few minutes.");
@@ -1781,6 +1836,7 @@ TEST_CASE("blame: what a failed job's log says about whose fault it is", "[tools
         jest += "PASS src/other.test.ts\n";
     }
     CHECK(of(jest + "Tests: 1 failed, 14 passed\n") == change);
+    CHECK(of("Diff in /home/runner/work/x/src/net/parser.cpp:903:\n+  a\n") == change);
     CHECK(of("go: downloading github.com/pkg/errors\n" + std::string(30, '\n') +
              "--- FAIL: TestX\n    parser_test.go:12: got 1\n") == change);
     // A server the tests start themselves is no outage.
@@ -1832,6 +1888,20 @@ TEST_CASE("a failure that names the change is never re-run", "[tools][forge]") {
     unread.f.gh.on({"actions/jobs/102/logs"}, {.exit_code = 1, .out = "", .err = "HTTP 410"});
     CHECK(has(unread.status(), "verdict: failing"));
     CHECK(unread.f.gh.count("run rerun") == 0);
+}
+
+TEST_CASE("a coloured log is read, and names the change too", "[tools][forge]") {
+    const auto status_for = [](std::string_view changed) {
+        Seen s(red(changed)); // as jest prints it
+        s.f.gh.on({"actions/jobs/102/logs"},
+                  {.exit_code = 0,
+                   .out = "\x1b[1m\x1b[31mFAIL\x1b[39m \x1b[2msrc/\x1b[22m\x1b[1mparser.test.ts\n",
+                   .err = {}});
+        s.f.gh.on({"run", "rerun", "9001", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
+        return s.status();
+    };
+    CHECK_FALSE(has(status_for("src/parser.ts"), "re-ran"));
+    CHECK(has(status_for("src/other.ts"), "re-ran the failed jobs once"));
 }
 
 TEST_CASE("a failure elsewhere is re-run once, and red again it is real", "[tools][forge]") {
