@@ -84,32 +84,52 @@ LocalTool done_when_tool(Goal& goal) {
     return tool;
 }
 
-bool is_final_report(std::string_view text) {
-    return text.contains("Changed:") && text.contains("Verified:");
-}
-
 namespace {
 
-constexpr std::array<std::string_view, 4> kRequired{"Changed:", "Verified:", "Deferred:", "Next:"};
+constexpr std::array<std::string_view, 4> kRequired{"Changed", "Verified", "Deferred", "Next"};
+
+// "Changed: …", "**Changed**: …", "- Changed: …" or "## Changed" at the start of a line.
+bool has_section(std::string_view report, std::string_view name) {
+    while (!report.empty()) {
+        auto line = report.substr(0, report.find('\n'));
+        report.remove_prefix(std::min(report.size(), line.size() + 1));
+        line.remove_prefix(std::min(line.size(), line.find_first_not_of(" \t#*_-")));
+        if (!line.starts_with(name)) {
+            continue;
+        }
+        line.remove_prefix(name.size());
+        line.remove_prefix(std::min(line.size(), line.find_first_not_of(" *_")));
+        if (line.empty() || line.front() == ':') {
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace
+
+bool is_final_report(std::string_view text) {
+    return has_section(text, "Changed") && has_section(text, "Verified");
+}
 
 std::vector<std::string_view> missing_report_sections(std::string_view report) {
     std::vector<std::string_view> missing;
     for (auto s : kRequired) {
-        if (report.find(s) == std::string_view::npos) {
-            missing.push_back(s.substr(0, s.size() - 1));
+        if (!has_section(report, s)) {
+            missing.push_back(s);
         }
     }
     return missing;
 }
 
 std::string with_all_sections(std::string report) {
-    const auto missing = missing_report_sections(report);
-    if (missing.size() == kRequired.size()) {
+    if (report.find_first_not_of(" \t\r\n") == std::string::npos) {
+        return "Done; the model wrote no report.";
+    }
+    if (!is_final_report(report)) {
         return report;
     }
-    for (const auto section : missing) {
+    for (const auto section : missing_report_sections(report)) {
         report += std::format("\n{}: not stated", section);
     }
     return report;

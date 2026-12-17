@@ -38,7 +38,7 @@ private:
 [[nodiscard]] std::vector<std::string_view> missing_report_sections(std::string_view report);
 
 // A report that lacks some of them says so: "Next: not stated". Asking the model for them starts
-// it working again on a task that is done. A plain answer, with none of them, stays as it is.
+// it working again on a task that is done. A plain answer stays as it is.
 [[nodiscard]] std::string with_all_sections(std::string report);
 
 struct RunResult {

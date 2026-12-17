@@ -665,6 +665,20 @@ TEST_CASE("run: what a claim lacks is proof, and the judge asks for it", "[agent
     CHECK_FALSE(last_text(turns[1]).contains("section"));
 }
 
+TEST_CASE("report: only a report gets the sections it lacks", "[agent]") {
+    for (const auto* answer : {"Set PORT first.\nNext: run npm start",
+                               "Use the header `Last-Changed:` for that.",
+                               "It keeps x in the range."}) {
+        CHECK(with_all_sections(answer) == answer);
+    }
+    const std::string bold =
+        "Fixed.\n**Changed**: a\n**Verified:** b\n## Deferred\nnone\n- Next: c";
+    CHECK(with_all_sections(bold) == bold);
+    CHECK(with_all_sections("Changed: a\nVerified: b") ==
+          "Changed: a\nVerified: b\nDeferred: not stated\nNext: not stated");
+    CHECK(with_all_sections(" \n") == "Done; the model wrote no report.");
+}
+
 TEST_CASE("report: what changed and what proves it make a text the report", "[agent]") {
     CHECK(is_final_report(kReport));
     CHECK(is_final_report("Changed: a\nVerified: b")); // a server it left running may go on
