@@ -39,7 +39,7 @@ src/lol/guards/           hygiene guards (09)
 src/lol/ui/               repl (isocline), status line, agent panel, markdown renderer
 src/lol/update/           lol update
 src/lol/simd/             byte-scanning kernels (Highway): find byte/either/non-text/literal, multi-literal prefilter
-src/lol/proc/             the one way to start a program in its own process group, known to a watcher before it runs
+src/lol/proc/             how app and config start a program (git, gh, a key command): its own process group, known to a watcher before it runs
 prompts/ skills/          embedded at build time (cmake → generated .cpp of string_views)
 ```
 Dependency rule: `ui` → `agent` → `tools`/`provider` → `net`/`store`/`config` → `simd`, `proc` (leaves: any module may use them, they use none). Nothing below `agent` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).

@@ -130,7 +130,11 @@ private:
         , catalog_(transport_, cache_, clock_)
         , kv_db_(std::move(kv_db))
         , work_(asio::make_work_guard(io_))
-        , thread_([this] { io_.run(); }) {}
+        , thread_([this] { io_.run(); }) {
+        if (!guard_) {
+            log::warn("process guard: {}; a key command may outlive a Ctrl-C", guard_.error());
+        }
+    }
 
     static net::ClientOptions options() {
         net::ClientOptions o{};
