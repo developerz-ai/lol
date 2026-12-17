@@ -6,7 +6,7 @@ You need Linux (x86_64 or aarch64), `git`, and a key for a model provider. For p
 ```bash
 curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 ```
-It puts one file in `~/.local/bin/lol`, adds that directory to your `PATH` if it is missing, and starts `lol init`. It checks the release signature first, which needs OpenSSL 3. Without it, nothing is installed and the script prints the command that installs OpenSSL.
+It puts one file in `~/.local/bin/lol`, adds that directory to your `PATH` if it is missing, and starts `lol init` when it runs in a terminal (otherwise run `lol init` yourself). It checks the release signature first, which needs OpenSSL 3. Without it, nothing is installed and the script prints the command that installs OpenSSL.
 
 ## Give it a key
 If one of these is set in your shell, you are done; each one that is set becomes a provider:

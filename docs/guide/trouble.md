@@ -20,7 +20,7 @@ Most errors come with a `fix:` line. Try that first.
 ```
 provider error: work/claude-opus-5-5: 529 http — {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
 ```
-Nothing that was finished is lost. When the provider is back, type a line such as "go on". If you left lol, `lol -c` goes on with the run by itself; in a script it is `lol -p -c "go on"`. Until you do one of these, the run stays stopped, also overnight.
+Nothing that was finished is lost. When the provider is back, type a line such as "go on". If you left lol, `lol -c` goes on with the run by itself; in a script it is `lol -p -c "go on" </dev/null`. Until you do one of these, the run stays stopped, also overnight.
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 
@@ -58,7 +58,7 @@ Your provider keys are taken out of it. Paths, commands and error texts are not,
 ```
 If lol crashed or does not start, run `lol bug "what went wrong"` in a shell instead. Both write a file to `~/.lol/reports/` and print its path and a link to a new [issue](https://github.com/developerz-ai/lol/issues). `lol bug` prints the link with the title and your text filled in; `/bug` shows the plain link, which fits on one line, and the filled one is at the top of the file. Read the file, attach it and submit.
 
-**lol sends nothing itself, and issues are public.** The file holds your text, versions, how the last run ended, the names of the tools it called, and the log lines lol is known to write, with anything unknown replaced by `…`. Never your prompts, the model's text, file contents, commands, paths, or the names of providers, repos or people. What is in it: [bug reports](../idea/01-cli.md#bug-reports).
+**lol sends nothing itself, and issues are public.** The file holds your text as you wrote it (only keys and your home directory are taken out: read it before you submit), versions, how the last run ended, the names of the tools it called, and the log lines lol is known to write, with anything unknown replaced by `…`. What lol adds itself never has your prompts, the model's text, file contents, commands, paths, or the names of providers, repos or people. What is in it: [bug reports](../idea/01-cli.md#bug-reports).
 
 ## Update
 ```bash

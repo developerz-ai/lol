@@ -35,7 +35,7 @@ lol: stopped at a budget cap (--max-turns / --max-cost)
 $ echo $?
 3
 ```
-`lol -p -c "go on"` continues the last session of the project, also one that stopped this way.
+`lol -p -c "go on" </dev/null` continues the last session of the project, also one that stopped this way.
 
 ## JSON
 `lol -p --json` prints one JSON object per line while it works, and ends with `done`:
@@ -45,6 +45,7 @@ $ lol -p --json "average of an empty list crashes" </dev/null | jq -c 'select(.t
 {"t":"status","tokens":90700,"tokens_subs":0,"cost_usd":0.14529999999999998,"eta_s":null,"prs":[0,0],"progress":[0,0]}
 ```
 ```bash
+set -o pipefail   # else the exit code is jq's, not lol's
 lol -p --json "…" </dev/null | jq -r 'select(.t=="done") | .report'
 ```
 For the total cost, take the last `status` line. The `usage` lines leave out the judge, summaries and progress notes. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
