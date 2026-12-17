@@ -1,9 +1,11 @@
 done · 41m · 1.2M tok (subs 860k) · $6.10 · 2 PRs merged
+decided   Page style?: match the docs (default)
 changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
 verified  cmake --build build && ctest (green) · lol -p smoke (exit 0)
 PRs       #12 merged · #13 merged
 deferred  Windows console colors: no Windows CI runner yet
 \e[32mdone · 41m · 1.2M tok (subs 860k) · $6.10 · 2 PRs…\e[39m
+\e[1mdecided   \e[22mPage style?: match the docs (default)
 \e[1mchanged   \e[22msrc/tui/status.cpp, src/core/usage.cpp
           (+312 −40, 9 files)
 \e[1mverified  \e[22mcmake --build build && ctest (green) ·
@@ -12,6 +14,7 @@ deferred  Windows console colors: no Windows CI runner yet
 \e[1mdeferred  \e[22mWindows console colors: no Windows CI
           runner yet
 stopped: Esc · 41m · 1.2M tok (subs 860k)
+decided   Page style?: match the docs (default)
 changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
 verified  cmake --build build && ctest (green) · lol -p smoke (exit 0)
 PRs       #12 open

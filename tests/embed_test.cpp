@@ -94,4 +94,23 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");
     contains("prompts/compact.md", "`<redacted>`");
     contains("skills/pr-land/SKILL.md", "Review it yourself: `task {role:\"review\"}`");
+    // The owner's own words.
+    contains("prompts/system.md",
+             "You are lol, an ELITE autonomous proactive software engineer working for the user");
+    // `ask` is missing in -p, --json and subagents: every mention holds without the tool too.
+    contains("prompts/system.md", "one `ask` call, when you have that tool");
+    contains("prompts/commands/planx.md", "one `ask` call, when you have that tool");
+    contains("prompts/commands/feature.md", "one `ask` when you have that tool");
+    contains("prompts/system.md", "The one `ask` comes before the first change");
+    contains("prompts/system.md", "never ask for a secret's value");
+    contains("prompts/subagent.md", "Never ask a question");
+    // system.md leaves these out of the briefs because the wrapper puts them in every one.
+    contains("prompts/subagent.md", "No git commands, no spawning agents");
+    contains("prompts/subagent.md", "at concurrency 1");
+    contains("prompts/subagent.md", "stop and report the collision");
+}
+
+// Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.
+TEST_CASE("embed: the system prompt stays within its size budget", "[embed]") {
+    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 15'600);
 }

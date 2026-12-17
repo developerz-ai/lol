@@ -24,8 +24,10 @@ struct UserWorkLimits {
 record_user_work(Shell& shell, std::filesystem::path cwd, UserWorkLimits limits = {});
 
 // A run goes on with its own `record`. What changed while it was not at work (after record.as_of)
-// is the user's and joins it, as `now` has it.
-void add_later(guards::UserWork& record, const guards::UserWork& now);
+// is the user's and joins it, as `now` has it. More than `limit` files are no list any more.
+void add_later(guards::UserWork& record,
+               const guards::UserWork& now,
+               std::size_t limit = UserWorkLimits{}.files);
 
 // Now, as guards::UserWork::as_of counts.
 [[nodiscard]] std::int64_t wall_clock_ns();

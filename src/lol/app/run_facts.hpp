@@ -26,7 +26,8 @@ struct PlanProgress {
     bool operator==(const PlanProgress&) const = default;
 };
 
-// What a run did, for everyone who has to know how far it is: planning, plan landed, build begun.
+// What a run did, for everyone who has to know how far it is: planning, plan landed, build begun,
+// work begun at all.
 // Only from what the tools of all its agents reported, never from what a model says. Any thread.
 class RunFacts final : public agent::Observer {
 public:
@@ -46,6 +47,8 @@ public:
     void plan_landed();
     // True once: the plan has landed and the build has not begun.
     [[nodiscard]] bool hand_over();
+    // A change of main's went through since begin(): an edit, a worker, a branch, a commit or a PR.
+    [[nodiscard]] bool work_begun() const;
 
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
     void on_tool_result(std::string_view agent, const provider::ToolResult& result) override;
@@ -63,6 +66,7 @@ private:
     mutable std::mutex mutex_;
     PlanProgress plan_;
     std::size_t commands_ = 0;
+    bool begun_ = false;                                                      // work_begun()
     std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent, call id
 };
 

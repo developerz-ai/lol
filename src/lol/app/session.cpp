@@ -1424,6 +1424,10 @@ std::vector<std::string> Session::agents() const {
 }
 
 std::expected<std::string, std::string> Session::mail(std::string_view to, std::string_view text) {
+    if (!text.empty() && (to == "main" || to == "all")) {
+        const std::scoped_lock lock(agent_mutex_);
+        asked_to_remove_.typed(text); // main reads it like a queued line
+    }
     return post_->send("user", to, text);
 }
 
@@ -1555,9 +1559,10 @@ void Session::news() {
 }
 
 void Session::queue(std::string text, std::string_view typed) {
+    const std::scoped_lock queue(queue_mutex_);
     {
         const std::scoped_lock lock(agent_mutex_);
-        asked_to_remove_ = asked_to_remove_ || guards::asks_to_remove(typed);
+        asked_to_remove_.typed(typed);
     }
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
 }
@@ -1601,6 +1606,7 @@ void Session::stop_all(std::chrono::milliseconds grace) {
 }
 
 std::optional<std::string> Session::recall() {
+    const std::scoped_lock queue(queue_mutex_);
     auto mails = inbox_->drain();
     std::optional<std::string> taken;
     for (auto it = mails.rbegin(); it != mails.rend(); ++it) {
@@ -1612,6 +1618,10 @@ std::optional<std::string> Session::recall() {
     }
     for (auto& m : mails) {
         inbox_->post(std::move(m)); // the rest stays queued, in order
+    }
+    if (taken) {
+        const std::scoped_lock lock(agent_mutex_);
+        asked_to_remove_.recalled();
     }
     return taken;
 }
@@ -1684,17 +1694,16 @@ std::expected<void, std::string> Session::compact_now() {
     return done;
 }
 
-void Session::share_user_work(guards::UserWork work, std::string_view goal) {
+void Session::share_user_work(guards::UserWork work) {
     work.as_of = agent::wall_clock_ns();
     auto shared = std::make_shared<const guards::UserWork>(std::move(work));
     const std::scoped_lock lock(agent_mutex_);
     user_work_ = std::move(shared);
-    asked_to_remove_ = guards::asks_to_remove(goal);
 }
 
 std::shared_ptr<const guards::UserWork> Session::user_work() const {
     const std::scoped_lock lock(agent_mutex_);
-    return asked_to_remove_ ? nullptr : user_work_;
+    return asked_to_remove_.any() ? nullptr : user_work_;
 }
 
 namespace {
@@ -1776,7 +1785,8 @@ Outcome Session::run_input(const std::string& line, const agent::Invocation& inv
                         // /planx ends with its plan, /feature is given one.
                         .plan = {.handed_over =
                                      invocation.name == "planx" || invocation.name == "feature"},
-                        .judged = prepared->judged}});
+                        .judged = prepared->judged},
+                .fresh = true});
 }
 
 Outcome Session::continue_run() {
@@ -1863,6 +1873,19 @@ Outcome Session::run(Work work) {
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
     bool at_work = false; // its record is complete, so what changes from here on is the run's
+    std::optional<agent::Asking> asking;
+    if (asker_ != nullptr) {
+        asking.emplace(
+            *asker_,
+            work.fresh,
+            work.run.decided,
+            [this] { return facts_->work_begun(); },
+            [this](std::string_view text) { return scrub_text(*scrubber_, text); });
+    }
+    // Without `ask` (-p, a woken run) the picks it was started with stay with it.
+    const auto decided = [&asking, &work] {
+        return asking ? asking->decisions() : work.run.decided;
+    };
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
@@ -1879,13 +1902,17 @@ Outcome Session::run(Work work) {
                                   .judged = judged,
                                   .user_work = work.run.user_work,
                                   .start_commit = work.run.start_commit,
-                                  .stop_commit = work.run.stop_commit});
+                                  .stop_commit = work.run.stop_commit,
+                                  .decided = decided()});
     };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (judged) {
         local.push_back(agent::done_when_tool(goal));
     }
     local.push_back(with_catalog(staff_board_->tool()));
+    if (asking) {
+        local.push_back(asking->tool());
+    }
     agent::ToolSet tools(*main_tools_.toolbox, std::move(local));
     Checkpointing observer(
         fanout_,
@@ -1959,6 +1986,13 @@ Outcome Session::run(Work work) {
         return std::move(*refused);
     }
     resumed_ = false;
+    {
+        // Before the record, so that a line typed while git reads counts for this run.
+        const std::scoped_lock queue(queue_mutex_);
+        const std::scoped_lock lock(agent_mutex_);
+        asked_to_remove_.begin(work.wake && before_run ? before_run->goal : work.run.goal,
+                               queued());
+    }
     if (!work.wake && !work.run.user_work) {
         commands_.begin_request(); // a run that goes on counts what it did so far as its own
     }
@@ -1994,8 +2028,7 @@ Outcome Session::run(Work work) {
         work.run.start_commit = before.commit;
     }
     work.run.stop_commit.clear();
-    share_user_work(*work.run.user_work,
-                    work.wake && before_run ? before_run->goal : work.run.goal);
+    share_user_work(*work.run.user_work);
     at_work = true;
     mark(work.run.gaps);
     save_work();
@@ -2083,7 +2116,8 @@ Outcome Session::run(Work work) {
                         // A cap is the user's: a resume must not spend past it by itself.
                         .paused = out.paused || out.exit == Exit::budget,
                         .user_work = work.run.user_work,
-                        .start_commit = work.run.start_commit};
+                        .start_commit = work.run.start_commit,
+                        .decided = decided()};
         if (!work.wake) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {
@@ -2187,6 +2221,10 @@ std::string Session::work_json() {
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
     if (state.run) {
         scrub(state.run->goal);
+        for (auto& d : state.run->decided) {
+            scrub(d.question);
+            scrub(d.answer);
+        }
         std::ranges::for_each(state.run->done_when, scrub);
         std::ranges::for_each(state.run->gaps, scrub);
     }

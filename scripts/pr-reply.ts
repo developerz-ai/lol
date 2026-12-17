@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, red, usage } from './lib/exit';
-import { Gh, type ReplyItem } from './lib/gh';
+import { Gh, type ReplyItem, sameBody } from './lib/gh';
 
 export const HELP = `Usage: bin/pr-reply <pr> --file <replies.json> [--no-resolve]
 
@@ -17,10 +17,12 @@ replies.json: [{ "thread": "<id>", "body": "<markdown>", "resolve": true }, ...]
   resolve   default true; --no-resolve makes every default false
 
 Posts every reply, 10 per GraphQL mutation, then resolves the posted ones that asked for it (a
-thread is never resolved without its answer). GitHub's secondary rate limit is waited out with
-backoff (1, 2, 4, 8 min). One line per thread, then a total.
+thread is never resolved without its answer). A reply whose body is already on its thread is not
+posted again, so a re-run after a failure never duplicates one; after a request that failed, the
+threads are read back, so a reply GitHub applied anyway counts as posted. GitHub's secondary rate
+limit is waited out with backoff (1, 2, 4, 8 min). One line per thread, then a total.
 
-Exit codes: 0 every reply posted and every requested resolve done · 1 any failed · 64 usage ·
+Exit codes: 0 every reply on its thread and every requested resolve done · 1 any not · 64 usage ·
             75 gh or bun is missing`;
 
 /** The file's entries, checked; numeric thread ids stay strings for the lookup. */
@@ -85,15 +87,54 @@ export async function replyPr(
     write('bin/pr-reply: nothing posted; fix the file\n');
     return EXIT.red;
   }
-  let failed = 0;
-  for (const r of await gh.replyAll(items, sleep)) {
-    const state =
-      r.error !== undefined ? `error: ${r.error}` : r.resolved ? 'replied, resolved' : 'replied';
-    if (r.error !== undefined) failed += 1;
-    write(`${r.thread}: ${state}\n`);
+  // What GitHub holds is the truth: a body already on its thread is not posted again, and after a
+  // failed request (GitHub may have applied it before failing) the threads are read back.
+  const onThread = (bodies: Map<string, string[]>, item: ReplyItem): boolean =>
+    (bodies.get(item.thread) ?? []).some((body) => sameBody(body, item.body));
+  const before = await gh.threadBodies(pr);
+  const posted = new Map(
+    (
+      await gh.replyAll(
+        items.filter((item) => !onThread(before, item)),
+        sleep,
+      )
+    ).map((r) => [r.thread, r]),
+  );
+  const after = [...posted.values()].some((r) => !r.posted) ? await gh.threadBodies(pr) : before;
+  // A reply this run did not post, on its thread all the same: before the run, or applied by a
+  // request that failed. Resolved here when it asked for it and is not resolved yet.
+  const unresolved = new Set(threads.filter((t) => !t.resolved).map((t) => t.id));
+  const found = items.filter(
+    (item) => posted.get(item.thread)?.posted !== true && onThread(after, item),
+  );
+  const resolveFailed = await gh.resolveThreads(
+    found.filter((item) => item.resolve && unresolved.has(item.thread)).map((item) => item.thread),
+    sleep,
+  );
+
+  let replied = 0;
+  let resolved = 0;
+  for (const item of items) {
+    const r = posted.get(item.thread);
+    let state: string;
+    if (r?.posted === true || found.includes(item)) {
+      replied += 1;
+      const lead = r === undefined ? 'already replied' : 'replied';
+      // A posted reply carries its resolve error; a found one has it from the resolve here.
+      const why = r?.posted === true ? r.error : resolveFailed.get(item.thread);
+      if (!item.resolve) state = lead;
+      else if (why === undefined) {
+        resolved += 1;
+        state = `${lead}, resolved`;
+      } else state = `${lead}, not resolved: ${why}`;
+    } else state = `error: not on the thread: ${r?.error ?? 'no result'}; a re-run posts it`;
+    write(`${item.thread}: ${state}\n`);
   }
-  write(`bin/pr-reply: ${entries.length - failed} of ${entries.length} done on #${pr}\n`);
-  return failed === 0 ? EXIT.ok : EXIT.red;
+  const wanted = items.filter((item) => item.resolve).length;
+  write(
+    `bin/pr-reply: ${replied} of ${items.length} replied, ${resolved} of ${wanted} resolved on #${pr}\n`,
+  );
+  return replied === items.length && resolved === wanted ? EXIT.ok : EXIT.red;
 }
 
 if (import.meta.main) {

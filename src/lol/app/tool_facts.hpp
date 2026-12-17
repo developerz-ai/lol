@@ -47,6 +47,9 @@ struct EditFact {
     int removed = 0;
 };
 
+// The call begins the work: it edits, starts a worker, or makes a branch, a commit or a PR.
+[[nodiscard]] bool changes_something(const provider::ToolCall& call);
+
 // The file an `edit` or `write` changed, with the line counts it reported.
 [[nodiscard]] std::optional<EditFact> edit_fact(const provider::ToolCall& call,
                                                 const provider::ToolResult& result);

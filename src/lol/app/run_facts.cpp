@@ -46,6 +46,7 @@ bool scratch(const std::string& path, const std::string& rel) {
 void RunFacts::begin(PlanProgress from) {
     const std::scoped_lock lock(mutex_);
     plan_ = std::move(from);
+    begun_ = false;
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
 }
@@ -75,6 +76,11 @@ bool RunFacts::hand_over() {
     return plan_.landed && !plan_.built && !std::exchange(plan_.handed_over, true);
 }
 
+bool RunFacts::work_begun() const {
+    const std::scoped_lock lock(mutex_);
+    return begun_;
+}
+
 void RunFacts::on_tool(std::string_view agent, const provider::ToolCall& call) {
     const std::scoped_lock lock(mutex_);
     calls_.insert_or_assign({std::string{agent}, call.id}, call);
@@ -88,6 +94,7 @@ void RunFacts::on_tool_result(std::string_view agent, const provider::ToolResult
     }
     const auto& call = node.mapped();
     commands_ += call.name == "bash" ? 1U : 0U;
+    begun_ = begun_ || (agent == "main" && !result.is_error && changes_something(call));
     if (const auto edit = edit_fact(call, result)) {
         note_file_locked(edit->path, call.name == "write");
     }

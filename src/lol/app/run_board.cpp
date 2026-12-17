@@ -79,6 +79,11 @@ void RunBoard::seed_todo(const std::vector<tools::TodoItem>& items) {
     }
 }
 
+void RunBoard::decide(std::vector<std::string> lines) {
+    const std::scoped_lock lock(mutex_);
+    run_.decided = std::move(lines);
+}
+
 void RunBoard::stop() {
     const std::scoped_lock lock(mutex_);
     before_pause_ = elapsed_locked();
@@ -305,6 +310,7 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
                                         run_.files.size(),
                                         run_.files.size() == 1 ? "" : "s"));
     }
+    r.decided = run_.decided;
     r.verified = run_.checks;
     for (const auto& pr : run_.prs) {
         r.prs.push_back({.number = pr.number, .state = pr.state});

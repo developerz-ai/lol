@@ -20,6 +20,8 @@ std::string title_text(const TitleState& s) {
         return std::format("⏸ {} · paused", head);
     case RunState::parked:
         return std::format("⏸ {} · resumes {}", head, s.reason);
+    case RunState::asking:
+        return std::format("? {} · {}", head, s.reason);
     case RunState::idle:
         return head;
     case RunState::working:
@@ -46,10 +48,11 @@ std::string title_text(const TitleState& s) {
 }
 
 bool rings_bell(RunState from, RunState to) {
-    const auto is_final = [](RunState s) {
-        return s == RunState::done || s == RunState::blocked || s == RunState::stopped;
+    const auto wants_eyes = [](RunState s) {
+        return s == RunState::done || s == RunState::blocked || s == RunState::stopped ||
+               s == RunState::asking;
     };
-    return is_final(to) && from != to;
+    return wants_eyes(to) && from != to;
 }
 
 } // namespace lol::app

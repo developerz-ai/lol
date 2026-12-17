@@ -1,6 +1,6 @@
 # 00 — Thesis
 
-**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. It never stops to ask.
+**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. If only you can settle something, it asks once, at the start; then never again.
 
 ## Why another one
 | They do | lol does |
@@ -22,7 +22,7 @@
 1. **Output above all.** The measure is shipped, verified work per hour of the dev's attention. Tokens, turns and model calls are spent freely to get more of it: parallel agents, a second model to judge, a full gate every time. lol never trades output for token savings.
 2. **Signal, not noise.** The dev looks for two seconds and only at what matters: results, decisions, blocks, PRs, ETA. Routine steps never reach the screen; they're one keypress away. Every line lol prints must earn the glance.
 3. **Yolo is the only mode.** Full shell, full filesystem, full network. No permission system, no allow-lists, no approval prompts, no `settings.json` to tune. There is no flag to turn asking on, because nobody chose lol to be asked.
-4. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. Zero questions. The one stop: spending money.
+4. **Autonomy.** Ambiguity → the most defensible reading, stated in the output, acted on. No question once the work has begun. The one stop: spending money.
 5. **Done means verified.** A green gate the agent ran, a merged PR, a re-checked symptom. Never "should work".
 6. **Root cause, not symptom.** Diagnose before editing; a fix names the mechanism.
 7. **Few commands, deep behaviour.** Everything else is a flag on the binary or a skill.
@@ -47,9 +47,9 @@ Planned, not built:
 - Failover to another provider, fuel pools and provider credit ([02](02-providers-and-profiles.md)).
 - `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)).
 - MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`.
-- The `ask` tool and the picks `/planx` would offer ([10](10-ui.md)).
 
 Known gaps:
+- `ask` is in the REPL only: `-p`, `--json` and subagents never ask, and a woken or continued run takes the first options ([10](10-ui.md)).
 - `--max-cost` can't count a reply that comes without token usage, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list expires, within 24 h. If the cost of any reply is unknown, the total stays blank.
 - `--json`: the `usage` events add up to less than the run cost ([15 § 6](15-contracts.md)).
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.

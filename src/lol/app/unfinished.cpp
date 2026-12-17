@@ -4,8 +4,10 @@
 #include <boost/json/serialize.hpp>
 #include <boost/json/value_from.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <format>
+#include <iterator>
 #include <utility>
 
 namespace lol::app {
@@ -174,6 +176,11 @@ std::string_view name_of(tools::TodoStatus status) {
 std::string to_json(const WorkState& state) {
     json::object o;
     if (const auto& run = state.run) {
+        json::array decided;
+        for (const auto& d : run->decided) {
+            decided.push_back(json::object{
+                {"question", d.question}, {"answer", d.answer}, {"by_user", d.by_user}});
+        }
         o["run"] = json::object{{"goal", run->goal},
                                 {"done_when", array_of(run->done_when)},
                                 {"gaps", array_of(run->gaps)},
@@ -188,7 +195,8 @@ std::string to_json(const WorkState& state) {
                                 {"judged", run->judged},
                                 {"paused", run->paused},
                                 {"start_commit", run->start_commit},
-                                {"stop_commit", run->stop_commit}};
+                                {"stop_commit", run->stop_commit},
+                                {"decided", std::move(decided)}};
         if (run->user_work) {
             o["run"].as_object()["user_work"] = json_of(*run->user_work);
         }
@@ -222,6 +230,16 @@ WorkState work_state_from(std::string_view text) {
                                    .user_work = user_work_at(run),
                                    .start_commit = text_at(run, "start_commit"),
                                    .stop_commit = text_at(run, "stop_commit")};
+            if (const auto* list = run.if_contains("decided");
+                list != nullptr && list->is_array()) {
+                for (const auto& entry : list->get_array()) {
+                    if (const auto* d = entry.if_object()) {
+                        state.run->decided.push_back({.question = text_at(*d, "question"),
+                                                      .answer = text_at(*d, "answer"),
+                                                      .by_user = flag_at(*d, "by_user")});
+                    }
+                }
+            }
         }
     }
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
@@ -259,6 +277,9 @@ std::string after_resume(const Unfinished& run, std::string_view line) {
     };
     add("Done-when", run.done_when);
     add("The judge's last gaps", run.gaps);
+    std::vector<std::string> decided;
+    std::ranges::transform(run.decided, std::back_inserter(decided), agent::decision_line);
+    add("Decided at its start", decided);
     if (!line.empty()) {
         out += std::format("The user adds:\n{}\n", line);
     }

@@ -22,6 +22,7 @@
 #include <vector>
 
 using namespace lol::e2e;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -364,4 +365,27 @@ TEST_CASE("e2e: what the user asks to be deleted or reset is, at once", "[e2e]")
     CHECK(r.text("calc.sh") != kMine);
     CHECK(r.result_of("a").starts_with("exit=0"));
     CHECK(r.result_of("b").starts_with("exit=0"));
+}
+
+TEST_CASE("e2e: what a `!` command prints is not the user asking for a removal", "[e2e]") {
+    const Rig r = rig({{bash("slow", "mkfifo release; touch started; read -r go < release")},
+                       {bash("bad", "rm -f notes.txt")},
+                       {report("It adds.")}},
+                      {ScriptedModel::met()});
+    r.put("notes.txt", kMine);
+    auto lol = r.world.start(r.repo.root(), {}, /*pty=*/true);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor owns the terminal now
+    REQUIRE(lol->write("what does calc.sh do?\r"));
+    for (int i = 0; i < 300 && !std::filesystem::exists(r.repo.root() / "started"); ++i) {
+        std::this_thread::sleep_for(100ms);
+    }
+    REQUIRE(lol->write("!printf 'delete %s' old-files\r"));
+    REQUIRE(lol->wait_for_output("delete old-files", 30s)); // its output, not what was typed
+    REQUIRE(lol->write("!echo go > release\r"));
+    const bool answered = lol->wait_for_output("It adds.", 60s);
+    INFO(lol->out());
+    CHECK(answered);
+    CHECK(r.text("notes.txt") == kMine);
+    CHECK(r.result_of("bad").contains("the user's uncommitted"));
 }

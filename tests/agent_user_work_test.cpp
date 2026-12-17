@@ -234,6 +234,25 @@ TEST_CASE("user work: what changed while the run stood still joins its record",
     CHECK(work.incomplete == "git: timed out"); // nobody knows what changed
 }
 
+TEST_CASE(
+    "user work: a record that grows past the limit while runs stand still is no list any more",
+    "[agent][judge]") {
+    TempDir dir;
+    lol::guards::UserWork work{.root = dir.path(), .as_of = 1};
+    const auto later = [&](std::string name) {
+        dir.write(name, "by the user\n");
+        add_later(work, {.root = work.root, .files = {{.path = std::move(name), .hash = 1}}}, 2);
+    };
+    later("a.txt");
+    later("b.txt");
+    later("b.txt"); // known
+    CHECK(work.files.size() == 2);
+    CHECK(work.incomplete.empty());
+    later("c.txt");
+    CHECK(work.files.empty());
+    CHECK(work.incomplete == "more than 2 uncommitted files"); // as a fresh record has it
+}
+
 TEST_CASE("evidence: the user's work that was committed is said to be", "[agent][judge][slow]") {
     TempDir dir;
     RealShell shell;

@@ -2,10 +2,10 @@
 // the main agent really offers. That surface is built here from the production code, never typed
 // by hand, and in the order app::Session sends it: the registry (forge on, done_when left to the
 // agent's own), the four MCP gateway tools, then the agent-layer tools of a judged run (task,
-// send, done_when, set_models); the system prompt is rendered for a fixed environment. The test
-// compares the result with the committed evals/tool-selection/surface.json, so a renamed tool, a
-// reworded description or a changed schema fails here until the snapshot is regenerated (and the
-// eval re-run) in the same PR:
+// send, done_when, set_models; not `ask`, which only the REPL has); the system prompt is rendered
+// for a fixed environment. The test compares the result with the committed
+// evals/tool-selection/surface.json, so a renamed tool, a reworded description or a changed schema
+// fails here until the snapshot is regenerated (and the eval re-run) in the same PR:
 //   LOL_UPDATE_EVAL_SURFACE=1 ctest --preset debug -R tool-selection
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wnull-dereference"

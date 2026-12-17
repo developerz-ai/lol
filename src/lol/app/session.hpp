@@ -16,6 +16,7 @@
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/run_facts.hpp"
 #include "lol/app/shell.hpp"
 #include "lol/app/startup.hpp"
 #include "lol/app/tool_services.hpp"
@@ -123,6 +124,11 @@ public:
 
     // The run in progress, or the one that Esc, an error, a cap or a crash left. Any thread.
     [[nodiscard]] std::optional<Unfinished> unfinished() const;
+
+    // Where the runs may ask the user (the REPL); nullptr = nowhere, and main has no `ask`.
+    // Between runs.
+    void ask_at(agent::Asker* asker) { asker_ = asker; }
+
     // Goes on with it when nobody typed anything: after a resume, when it is not paused.
     [[nodiscard]] Outcome continue_run();
 
@@ -321,7 +327,8 @@ private:
     struct Work {
         std::string prompt;
         Unfinished run;
-        bool wake = false; // run_wake(): never takes the place of an unfinished run
+        bool wake = false;  // run_wake(): never takes the place of an unfinished run
+        bool fresh = false; // the user just typed this goal: it may ask, once
     };
 
     [[nodiscard]] Outcome run(Work work);
@@ -434,6 +441,7 @@ private:
     std::unique_ptr<ModelHub> hub_;
     std::string main_model_;
     agent::Staff staff_{};
+    agent::Asker* asker_ = nullptr;
 
     std::unique_ptr<NetWebHttp> web_http_;
     std::unique_ptr<tools::web::SearchBackend> search_;
@@ -473,8 +481,8 @@ private:
                                                      std::filesystem::path cwd);
     // What bash must not lose; null when the user asked for a removal.
     [[nodiscard]] std::shared_ptr<const guards::UserWork> user_work() const;
-    // With the tools, as of now. `goal`: the user's words, which may ask for a removal.
-    void share_user_work(guards::UserWork work, std::string_view goal);
+    // With the tools, as of now.
+    void share_user_work(guards::UserWork work);
 
     struct RepoProbe {
         std::future<agent::Environment> environment;
@@ -512,7 +520,9 @@ private:
     // Of the current request, kept between two: background agents still work then. Guarded by
     // agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
-    bool asked_to_remove_ = false;     // the user's words ask for it: bash refuses nothing for it
+    guards::RemovalAsked asked_to_remove_; // guarded by agent_mutex_; bash then refuses nothing
+    // A queued line and what it asks for come and go together. Taken before agent_mutex_.
+    std::mutex queue_mutex_;
     bool end_saved_ = true;            // the last run's end is in lol.db
     std::string end_status_;           // what its status is to be, when it is not
     agent::CompactPolicy autocompact_; // guarded by agent_mutex_

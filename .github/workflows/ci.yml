@@ -123,6 +123,10 @@ jobs:
       - name: Job summary header
         run: printf '### bin/check (%s) %s\n\n| stage | result | time |\n| --- | --- | --- |\n' "${{ matrix.name }}" "${{ matrix.args }}" >> "$GITHUB_STEP_SUMMARY"
       - run: bin/check ${{ matrix.args }}
+        env:
+          # Private words the public-tree step must never find (a login, a client): a secret, so
+          # the list itself is never in the tree. Empty on a fork's PR; the other rules still run.
+          PUBLIC_TREE_PRIVATE_WORDS: ${{ secrets.PUBLIC_TREE_PRIVATE_WORDS }}
       # The SIMD kernel budgets (docs/idea/16-systems-tricks.md § SIMD) on a shared runner: red
       # only for a clear regression (a kernel under 1.2x its scalar reference, or the scalar path
       # dispatched); under a bench/kernels.json budget but over the floor is a warning in the job
