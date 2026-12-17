@@ -667,6 +667,33 @@ TEST_CASE("evidence: after many commands, what this request read is listed and a
     CHECK(log.facts() == now); // the same once more is none
 }
 
+TEST_CASE("evidence: a long call is kept as the judge is shown it, and all of it counts as a fact",
+          "[agent][judge]") {
+    CommandLog log;
+    const auto write = [&log](std::string_view middle) {
+        std::string page;
+        for (int i = 0; i < 20'000; ++i) {
+            page += "word ";
+        }
+        log.record({.agent = "main",
+                    .command = std::format(
+                        "{{\"path\":\"a.html\",\"content\":\"{}{} {}end\"}}", page, middle, page),
+                    .tool = "write"});
+    };
+    write("one");
+    const auto first = log.facts();
+    write("two");
+    CHECK(log.facts() != first); // the same start and end
+    const auto kept = log.last(2);
+    CHECK(kept.at(1).command.size() <= 300);
+    CHECK(kept.at(1).command.starts_with("{\"path\":\"a.html\""));
+    CHECK(kept.at(1).command.ends_with("end\"}"));
+
+    Evidence ev;
+    ev.commands = log.shown(kEvidenceCommands);
+    CHECK(ev.render().contains(kept.at(1).command)); // not cut a second time
+}
+
 TEST_CASE("evidence: old failures do not hide what this request read", "[agent][judge]") {
     CommandLog log;
     for (int i = 0; i < 40; ++i) {
@@ -753,7 +780,7 @@ TEST_CASE("evidence: what was said before is quoted, bounded, and no tool output
     CHECK(cut.contains("> user: q49 "));
 }
 
-TEST_CASE("judge: the evidence goes through redaction", "[agent][judge]") {
+TEST_CASE("judge: goal, items and evidence go through redaction", "[agent][judge]") {
     FakeProvider model;
     model.push(say(verdict_json(true)));
     const auto verdict = run_co(
@@ -765,12 +792,15 @@ TEST_CASE("judge: the evidence goes through redaction", "[agent][judge]") {
             });
             Evidence ev;
             ev.commands = {{.agent = "main", .command = "env", .output = "KEY=SECRET"}};
-            const auto v = co_await judge.judge("goal", {}, ev);
+            const auto v =
+                co_await judge.judge("log in with SECRET", {"the page opens with SECRET"}, ev);
             co_return v.has_value();
         },
         model);
     CHECK(verdict);
     CHECK(last_text(model.requests().at(0)).contains("KEY=***"));
+    CHECK(last_text(model.requests().at(0)).contains("log in with ***"));
+    CHECK(last_text(model.requests().at(0)).contains("opens with ***"));
     CHECK_FALSE(last_text(model.requests().at(0)).contains("SECRET"));
 }
 

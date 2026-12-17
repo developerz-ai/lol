@@ -66,11 +66,14 @@ std::string_view tail_of(std::string_view text, std::size_t max) {
     return tail;
 }
 
+constexpr std::string_view kGap = " … ";
+
 std::string middle_cut(std::string text, std::size_t max) {
     if (text.size() <= max) {
         return text;
     }
-    return std::format("{} … {}", head_of(text, max - max / 3), tail_of(text, max / 3));
+    max -= std::min(max, kGap.size()); // what was cut once stays as it is
+    return std::format("{}{}{}", head_of(text, max - max / 3), kGap, tail_of(text, max / 3));
 }
 
 // Each line behind a mark, so that none passes for a row or a section.
@@ -109,24 +112,32 @@ std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls, std::si
     return shown;
 }
 
+std::uint64_t fact_of(const CommandRecord& c) {
+    return fnv1a(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                             c.agent,
+                             c.tool,
+                             c.command,
+                             c.exit_code,
+                             c.epoch,
+                             c.result));
+}
+
 // The set of outcomes, not their order: re-running the same failing checks in turn is no new
 // evidence.
-std::uint64_t facts_of(std::span<const CommandRecord> calls) {
-    std::set<std::string> outcomes;
-    for (const auto& c : calls) {
-        outcomes.insert(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
-                                    c.agent,
-                                    c.tool,
-                                    c.command,
-                                    c.exit_code,
-                                    c.epoch,
-                                    c.result));
-    }
+std::uint64_t hash_of(const std::set<std::uint64_t>& facts) {
     auto h = fnv1a("");
-    for (const auto& o : outcomes) {
-        h = fnv1a(o, h);
+    for (const auto fact : facts) {
+        h = fnv1a(std::to_string(fact), h);
     }
     return h;
+}
+
+std::uint64_t facts_of(const std::vector<CommandRecord>& calls) {
+    std::set<std::uint64_t> facts;
+    for (const auto& c : calls) {
+        facts.insert(fact_of(c));
+    }
+    return hash_of(facts);
 }
 
 // Reading and searching; everything else did something.
@@ -348,7 +359,13 @@ std::string excerpt(std::string_view tool, std::string_view result) {
 }
 
 void CommandLog::record(CommandRecord record) {
+    const auto fact =
+        fact_of(record); // of the whole command: what differs in the middle is another
+    // No more than the judge is ever shown: a `write` carries a whole file.
+    record.command = middle_cut(one_line(record.command),
+                                record.tool.starts_with("bash") ? kCommandMax : kArgsMax);
     std::scoped_lock lock(mu_);
+    facts_.insert(fact);
     records_.push_back(std::move(record));
     if (records_.size() > kOutputsKept) {
         auto& old = records_[records_.size() - kOutputsKept - 1];
@@ -359,6 +376,7 @@ void CommandLog::record(CommandRecord record) {
 void CommandLog::begin_request() {
     std::scoped_lock lock(mu_);
     earlier_ = records_.size();
+    facts_.clear();
 }
 
 std::size_t CommandLog::earlier() const {
@@ -412,7 +430,7 @@ std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
 
 std::uint64_t CommandLog::facts() const {
     std::scoped_lock lock(mu_);
-    return facts_of(std::span(records_).subspan(earlier_));
+    return hash_of(facts_);
 }
 
 std::size_t CommandLog::size() const {
@@ -704,6 +722,9 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
 
 boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     std::string_view goal, const std::vector<std::string>& done_when, const Evidence& evidence) {
+    const auto shown = [this](std::string_view text) {
+        return redact_ ? redact_(text) : std::string(text);
+    };
     std::string items;
     for (const auto& item : done_when) {
         items += std::format("- {}\n", item);
@@ -714,12 +735,11 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
         items = "(none recorded: derive the checkable items from the goal yourself and judge "
                 "against them; name each missing one as a gap)";
     }
-    auto ev = evidence.render();
-    if (redact_) {
-        ev = redact_(ev);
-    }
+    items = shown(items);
+    const auto asked = shown(goal);
+    const auto ev = shown(evidence.render());
     std::array vars{
-        prompt::Var{"goal", goal}, prompt::Var{"done_when", items}, prompt::Var{"evidence", ev}};
+        prompt::Var{"goal", asked}, prompt::Var{"done_when", items}, prompt::Var{"evidence", ev}};
     auto text = prompt::render(prompt_, vars);
     if (!text) {
         co_return std::unexpected(Failure{.message = "judge prompt: " + text.error().message});

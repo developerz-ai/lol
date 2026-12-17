@@ -22,6 +22,11 @@ namespace {
 constexpr std::string_view kStatus =
     "git --no-optional-locks status --porcelain -z --no-renames --untracked-files={} 2>/dev/null";
 
+void too_many(guards::UserWork& work, std::size_t limit) {
+    work.files.clear();
+    work.incomplete = std::format("more than {} uncommitted files", limit);
+}
+
 std::vector<guards::UserFile> listed(std::string_view status) {
     std::vector<guards::UserFile> out;
     while (!status.empty()) {
@@ -39,7 +44,7 @@ std::vector<guards::UserFile> listed(std::string_view status) {
 void every_file(guards::UserWork& work, std::size_t limit) {
     std::error_code ec;
     const auto options = fs::directory_options::skip_permission_denied;
-    const auto too_many = [&work, limit] {
+    const auto give_up = [&work, limit] {
         work.files.clear();
         work.incomplete =
             std::format("git lists nothing here, and there are more than {} files", limit);
@@ -50,7 +55,7 @@ void every_file(guards::UserWork& work, std::size_t limit) {
         std::error_code unknown;
         if (it->symlink_status(unknown).type() == fs::file_type::directory) {
             if (++seen > 10 * limit) {
-                too_many();
+                give_up();
                 return;
             }
             if (it->path() == work.root / "tmp" / "lol") {
@@ -59,7 +64,7 @@ void every_file(guards::UserWork& work, std::size_t limit) {
             continue;
         }
         if (work.files.size() == limit) {
-            too_many();
+            give_up();
             return;
         }
         work.files.push_back({.path = it->path().lexically_relative(work.root).string(),
@@ -114,7 +119,7 @@ std::int64_t wall_clock_ns() {
         .count();
 }
 
-void add_later(guards::UserWork& record, const guards::UserWork& now) {
+void add_later(guards::UserWork& record, const guards::UserWork& now, std::size_t limit) {
     if (record.incomplete.empty()) {
         record.incomplete = now.incomplete;
     }
@@ -135,6 +140,9 @@ void add_later(guards::UserWork& record, const guards::UserWork& now) {
         } else {
             record.files.insert(at, file);
         }
+    }
+    if (record.files.size() > limit) {
+        too_many(record, limit);
     }
 }
 
@@ -172,8 +180,7 @@ record_user_work(Shell& shell, fs::path cwd, UserWorkLimits limits) {
             co_return work;
         }
     }
-    work.files.clear();
-    work.incomplete = std::format("more than {} uncommitted files", limits.files);
+    too_many(work, limits.files);
     co_return work;
 }
 
