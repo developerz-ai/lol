@@ -60,6 +60,14 @@ describe('the legs', () => {
     expect(workflow).not.toMatch(/run: .*\b(cmake|ctest|bin\/tidy|bun test)\b/);
   });
 
+  test("bin/check's public-tree step gets the private words from the Actions secret", () => {
+    const expr = (inner: string): string => ['${{ ', inner, ' }}'].join('');
+    const step = workflow.split(`- run: bin/check ${expr('matrix.args')}`)[1]?.split(/\n\s+- /)[0];
+    // A live mapping on its own line: a commented-out one does not count.
+    const binding = `PUBLIC_TREE_PRIVATE_WORDS: ${expr('secrets.PUBLIC_TREE_PRIVATE_WORDS')}`;
+    expect(step?.split('\n').some((l) => l.trim() === binding)).toBe(true);
+  });
+
   test('bin/ci hands bin/check exactly the leg', () => {
     const tidy4 = legs.find((l) => l.name === 'tidy-4');
     expect(tidy4 && planFor(tidy4)).toEqual({

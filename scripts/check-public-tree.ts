@@ -10,15 +10,23 @@ import { join, resolve } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, usage } from './lib/exit';
-import { parseWords, RULES, scanEntry, scanTree, type TreeEntry } from './lib/public-tree';
+import {
+  localLoginWords,
+  parseWords,
+  RULES,
+  scanEntry,
+  scanTree,
+  type TreeEntry,
+} from './lib/public-tree';
 
 const HELP = `bin/check-public-tree [--self-test]
 
 Fails when a tracked file names something private or carries third-party source: a home
-directory, an agent scratch path, an internal host, a private repository, an email address, a
-private key, a secret token, a vendored dir, an archive or binary library, or a private word from
-PUBLIC_TREE_PRIVATE_WORDS (comma- or newline-separated). A finding names the file and the rule,
-never the matched text.
+directory, a home-relative path into private config, a secret-store file, an agent scratch path,
+an internal host, a private repository, an email address, a private key, a secret token, a
+vendored dir, an archive or binary library, or a private word: one from PUBLIC_TREE_PRIVATE_WORDS
+(comma- or newline-separated; CI reads it from the Actions secret of that name) or, outside CI,
+your own login. A finding names the file and the rule, never the matched text.
 
   --self-test   run the rules over built-in fixtures
   -h            this help
@@ -66,6 +74,12 @@ export const CASES: readonly Case[] = [
   { want: [], content: 'export OPENAI_API_KEY=sk-...' },
   { want: [RULES.word], content: '# runs on QUIMTEL' },
   { want: [], content: 'zorblax-io and quim' },
+  { want: [RULES.privatePath], content: `cat ~/.${'ssh'}/id_ed25519` },
+  { want: [RULES.privatePath], content: `source $HOME/.${'config'}/someone/env` },
+  { want: [], content: `~/.${'config'}/opencode/AGENTS.md and ~/.${'config'}/<prog>.options` },
+  { want: [RULES.secretFile], content: `source ~/tools/${'secr'}ets.env` },
+  { want: [RULES.secretFile], content: 'X=1', path: `ops/${'secr'}ets.env` },
+  { want: [], content: `cp ${'secr'}ets.env.example; write secret.txt` },
   { want: [RULES.vendored], content: 'int x;', path: 'third_party/isocline/src/isocline.c' },
   { want: [RULES.vendored], content: 'int x;', path: 'src/vendor/x.hpp' },
   { want: [RULES.binary], content: 'x', path: 'deps/boost.tar.gz' },
@@ -142,7 +156,8 @@ async function* eachEntry(root: string, runner: Runner): AsyncGenerator<TreeEntr
 }
 
 async function check(root: string, runner: Runner): Promise<number> {
-  const words = parseWords(process.env['PUBLIC_TREE_PRIVATE_WORDS']);
+  const login = localLoginWords(process.env);
+  const words = [...parseWords(process.env['PUBLIC_TREE_PRIVATE_WORDS']), ...login];
   let files = 0;
   let links = 0;
   let sawSelf = false;
@@ -157,9 +172,9 @@ async function check(root: string, runner: Runner): Promise<number> {
     throw red('check-public-tree: the scan does not see this file, so its root is wrong');
   }
   const wordsNote =
-    words.length > 0
-      ? `${words.length} private words`
-      : 'no private words (PUBLIC_TREE_PRIVATE_WORDS unset)';
+    words.length === 0
+      ? 'no private words (PUBLIC_TREE_PRIVATE_WORDS unset)'
+      : `${words.length} private words${login.length > 0 ? ', the local login included' : ''}`;
   process.stderr.write(
     `check-public-tree: scanned ${files} tracked files and ${links} symlink targets, ${wordsNote}\n`,
   );
