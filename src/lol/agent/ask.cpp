@@ -147,10 +147,14 @@ boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
     {
         const std::scoped_lock lock(mutex_);
         if (asked_ || work_begun_()) {
+            // A compaction may have dropped the first answers: they come again.
             co_return reply(call,
                             std::format("not asked: {}. Decide it yourself and name the decision "
-                                        "in the report.",
-                                        asked_ ? "a run asks once" : "the work has begun"),
+                                        "in the report.{}",
+                                        asked_ ? "a run asks once" : "the work has begun",
+                                        asked_ && !decisions_.empty()
+                                            ? "\nAlready decided:\n" + told(decisions_)
+                                            : std::string{}),
                             true,
                             false);
         }

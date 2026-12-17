@@ -64,6 +64,21 @@ TEST_CASE("e2e: the picks: an arrow changes one, a typed line is an answer of on
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: the picks: after a goal typed at the prompt, the next line is an answer", "[e2e]") {
+    const auto model = asks(kTwo);
+    Repl repl{model};
+    repl.start();
+    repl.type("a bigger goal");
+    REQUIRE(repl.shows("2 picks"));
+    repl.press("\x1b[B"); // ↓
+    repl.type("like our blog");
+    REQUIRE(repl.shows("▸ like our blog"));
+    repl.press("\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("2. Page style?: like our blog (chosen by the user)") > 0);
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: the picks: nobody answers, and the run goes on with the defaults", "[e2e]") {
     const auto model = asks(kTwo);
     Repl repl{model};

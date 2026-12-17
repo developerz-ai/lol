@@ -90,6 +90,7 @@ TEST_CASE("ask: once, and not after a change", "[agent]") {
     CHECK(second.result.is_error);
     CHECK_FALSE(second.malformed);
     CHECK(second.result.content.contains("a run asks once"));
+    CHECK(second.result.content.contains("1. Color?: red (chosen by the user)"));
 
     Asking late{asker, true, {}, [] { return true; }, same};
     CHECK(call(late, kOne).result.content.contains("the work has begun"));

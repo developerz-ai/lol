@@ -376,6 +376,11 @@ std::expected<void, Error> Repl::run() {
     const auto style = Style{.color = options_.color};
     const bool editing = can_edit(std::getenv("TERM")); // NOLINT(concurrency-mt-unsafe)
     while (true) {
+        // A new prompt starts empty, and no redraw says so before a key: the last line is gone.
+        if (!typed_.empty()) {
+            typed_.clear();
+            handler_.typing("");
+        }
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }

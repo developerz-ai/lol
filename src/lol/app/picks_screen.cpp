@@ -125,6 +125,9 @@ bool PicksScreen::answer(const std::string& line) {
 void PicksScreen::typing(std::string_view input) {
     const std::scoped_lock lock(mutex_);
     typing_ = !input.empty();
+    if (!typing_) {
+        begun_ = false; // the line begun before the picks is sent or gone
+    }
     wait_again_locked();
 }
 
