@@ -96,6 +96,7 @@ struct Hive::Member {
     std::string role;
     std::vector<std::string> files;
     std::vector<std::string> models;
+    std::string brief; // what it works on now: its own compactions keep it word for word
     std::unique_ptr<ToolSet> tools;
     std::unique_ptr<Agent> agent;
     std::shared_ptr<Mailbox> inbox;
@@ -458,7 +459,7 @@ Hive::spawn(const boost::json::object& args) {
                       deps_.commands,
                       compactor,
                       &deps_.ownership,
-                      {}};
+                      [m = member.get()] { return Pins{.goal = m->brief}; }};
     auto agent = std::make_unique<Agent>(executor_, std::move(spec), std::move(services));
     {
         std::scoped_lock lock(mu_);
@@ -523,6 +524,7 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
 
     std::optional<TurnEnd> finished;
     std::string internal_error;
+    member->brief = brief;
     try {
         before = co_await tree_state();
         finished = co_await asio::co_spawn(

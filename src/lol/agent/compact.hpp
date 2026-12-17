@@ -2,6 +2,7 @@
 
 #include "lol/agent/ports.hpp"
 #include "lol/provider/message.hpp"
+#include "lol/tools/state.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -47,15 +48,19 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
 std::size_t elide_old_tool_output(std::vector<provider::Message>& history,
                                   std::size_t keep_turns = kElideAfterTurns);
 
-// What survives every compaction of a judged run: the goal, the done-when list, the judge's
-// last gaps (docs/idea/03 § Compaction).
+// What survives every compaction word for word: the goal, the done-when list, the judge's last
+// gaps and the todo list (docs/idea/03 § Compaction).
+// NOLINTBEGIN(readability-redundant-member-init): designated initializers may omit fields
 struct Pins {
-    std::string goal;
-    std::vector<std::string> done_when;
-    std::vector<std::string> gaps;
+    std::string goal{};
+
+    // NOLINTEND(readability-redundant-member-init)
+    std::vector<std::string> done_when{};
+    std::vector<std::string> gaps{};
+    std::vector<tools::TodoItem> todo{};
     std::string brief{}; // at a hand-over: what the next phase starts from
 
-    [[nodiscard]] bool empty() const { return goal.empty() && brief.empty(); }
+    [[nodiscard]] bool empty() const { return goal.empty() && todo.empty() && brief.empty(); }
 
     [[nodiscard]] std::string render() const;
 };

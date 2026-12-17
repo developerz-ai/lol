@@ -183,6 +183,8 @@ private:
     record_call(const provider::ToolCall& call, const CallOutcome& outcome, std::uint64_t started);
     boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call);
     std::optional<provider::ToolResult> guard(const provider::ToolCall& call);
+    // Forgets the counts of repeated calls once someone edited a file or HEAD moved.
+    void notice_changes();
     void after_call(const provider::ToolCall& call,
                     const CallOutcome& outcome,
                     std::vector<std::string>& reminders);
@@ -206,6 +208,8 @@ private:
     int malformed_streak_ = 0;
     bool switch_model_ = false;            // the streak crossed kMalformedSwitch in this reply
     std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
+    std::uint64_t counted_at_epoch_ = 0;   // the edits and the HEAD repeats_ counts from
+    std::string counted_at_head_;
     mutable std::mutex cancel_mu_;
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();

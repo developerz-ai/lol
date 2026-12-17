@@ -22,18 +22,6 @@ TodoStatus parse_status(std::string_view s) {
     return TodoStatus::pending; // the schema's enum already refused anything else
 }
 
-std::string_view mark(TodoStatus s) {
-    switch (s) {
-    case TodoStatus::pending:
-        return "[ ]";
-    case TodoStatus::in_progress:
-        return "[~]";
-    case TodoStatus::done:
-        return "[x]";
-    }
-    return "[ ]";
-}
-
 boost::asio::awaitable<ToolResult> run_todo(const Args& args, Ctx& ctx) {
     std::vector<TodoItem> items;
     for (const auto& v : args.at("items").as_array()) {
@@ -49,10 +37,7 @@ boost::asio::awaitable<ToolResult> run_todo(const Args& args, Ctx& ctx) {
     if (ctx.agent.todo.empty()) {
         co_return ok("todo list cleared");
     }
-    std::string out;
-    for (const auto& i : ctx.agent.todo) {
-        out += std::format("{} {}\n", mark(i.status), i.text);
-    }
+    auto out = render_todo(ctx.agent.todo);
     const auto active =
         std::ranges::count(ctx.agent.todo, TodoStatus::in_progress, &TodoItem::status);
     if (active > 1) {

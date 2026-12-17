@@ -142,4 +142,28 @@ std::expected<void, std::string> FileState::check_fresh(const std::filesystem::p
     return {};
 }
 
+namespace {
+
+std::string_view mark(TodoStatus s) {
+    switch (s) {
+    case TodoStatus::pending:
+        return "[ ]";
+    case TodoStatus::in_progress:
+        return "[~]";
+    case TodoStatus::done:
+        return "[x]";
+    }
+    return "[ ]";
+}
+
+} // namespace
+
+std::string render_todo(const std::vector<TodoItem>& items) {
+    std::string out;
+    for (const auto& i : items) {
+        out += std::format("{} {}\n", mark(i.status), i.text);
+    }
+    return out;
+}
+
 } // namespace lol::tools

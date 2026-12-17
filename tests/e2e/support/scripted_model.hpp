@@ -21,7 +21,7 @@ namespace lol::e2e {
 // - a subagent (prompts/subagent.md) whose task carries an agent marker → that agent's turns
 // - anything else is the main agent: turn N answers the request whose history already holds
 //   N assistant messages, so a retried request gets the same answer.
-// A request the script has no answer for gets a 500 naming why, and is listed by misses().
+// A request the script has no answer for gets a 501 naming why, and is listed by misses().
 class ScriptedModel {
 public:
     using Turn = std::vector<Block>;

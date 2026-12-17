@@ -21,7 +21,7 @@ HttpResponse sse(const std::vector<Block>& blocks, std::string_view model) {
 
 HttpResponse miss(std::vector<std::string>& misses, std::string why) {
     misses.push_back(why);
-    return HttpResponse{.status = 500,
+    return HttpResponse{.status = 501, // waiting does not cure it: lol ends the call at once
                         .content_type = "application/json",
                         .body = std::format(R"({{"type":"error","error":{{"type":"api_error",)"
                                             R"("message":{}}}}})",

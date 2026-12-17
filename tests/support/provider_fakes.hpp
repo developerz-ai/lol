@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -173,12 +174,17 @@ public:
         : now_(start) {}
 
     std::vector<std::chrono::milliseconds> sleeps;
+    // The sleep with this index (from 0) and every later one is cut short, as an Esc would.
+    std::size_t cancel_from = std::numeric_limits<std::size_t>::max();
 
     [[nodiscard]] SystemTime now() const override { return now_; }
 
     void advance(std::chrono::milliseconds d) { now_ += d; }
 
     boost::asio::awaitable<bool> sleep_for(std::chrono::milliseconds duration) override {
+        if (sleeps.size() >= cancel_from) {
+            co_return false;
+        }
         sleeps.push_back(duration);
         now_ += duration;
         co_return true;
@@ -206,6 +212,8 @@ public:
 class RecordingSink final : public EventSink {
 public:
     std::vector<std::string> lines;
+
+    void on_restart() override { lines.emplace_back("restart"); }
 
     void on_event(const StreamEvent& event) override {
         lines.push_back(std::visit(

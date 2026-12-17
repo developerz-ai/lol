@@ -56,6 +56,7 @@ struct RunView {
     Cost cost{};
     std::string fuel{};          // what the provider says is left: `82% left`, `OR $41 left`
     std::string resumes_at{};    // out of fuel until then: "14:05"
+    std::string waits_for{};     // providers that are down: "openrouter since 14:05"
     std::vector<Stage> stages{}; // empty = no flight map (nothing built or planned yet)
     bool compacting = false;     // `ctx ↻`, only right before a compaction
 };

@@ -2,7 +2,8 @@
 // compiler or toolchain file changed), build that keeps going past a failing file, and which files
 // a preset builds.
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Steps } from './log';
 
@@ -26,6 +27,31 @@ export function cachedToolchain(root: string, preset: string): string | undefine
   return /^CMAKE_TOOLCHAIN_FILE:[A-Z]*=(.*)$/m.exec(readFileSync(cache, 'utf8'))?.[1];
 }
 
+/** Where a build dir records the dependency set it was configured with. */
+export const DEPS_RECORD = 'lol-deps.sha256';
+
+/**
+ * The hash of what decides the vcpkg tree: vcpkg.json, vcpkg-configuration.json and every overlay
+ * port file, each as `path NUL content NUL`, in byte order. bin/lib.sh's deps_hash computes the
+ * same, so either script reads what the other wrote.
+ */
+export function dependencySet(root: string): string {
+  const ports = join(root, 'vcpkg-ports');
+  const portFiles = existsSync(ports)
+    ? readdirSync(ports, { recursive: true, withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => join(e.parentPath, e.name).slice(root.length + 1))
+        .sort()
+    : [];
+  const hash = createHash('sha256');
+  for (const file of ['vcpkg.json', 'vcpkg-configuration.json', ...portFiles]) {
+    const path = join(root, file);
+    if (!existsSync(path)) continue;
+    hash.update(`${file}\0`).update(readFileSync(path)).update('\0');
+  }
+  return hash.digest('hex');
+}
+
 const real = (path: string): string => {
   try {
     return realpathSync(path);
@@ -40,7 +66,9 @@ const real = (path: string): string => {
  * vanished: CMake would otherwise keep the old compiler silently (bin/ci gcc-14 grading with
  * whatever came first), or re-include a toolchain file from another box's deleted temp HOME and
  * fail at configure. Fleet boxes keep build/ but give each run a fresh vcpkg root. CC and CXX are
- * the pair the probe picked.
+ * the pair the probe picked. Also from scratch when the dependency set changed since (or was never
+ * recorded): CMake keeps the package paths it found in the old vcpkg tree, and the build then
+ * compiles against stale headers (a missing `ic_set_paste_handler` after an isocline patch).
  */
 export async function configure(
   steps: Steps,
@@ -59,14 +87,23 @@ export async function configure(
   };
   const toolchain = cachedToolchain(root, preset);
   const toolchainGone = toolchain !== undefined && toolchain !== '' && !existsSync(toolchain);
-  const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || toolchainGone;
-  if (!always && !fresh && existsSync(join(root, 'build', preset, 'build.ninja'))) return;
+  const dir = join(root, 'build', preset);
+  const deps = dependencySet(root);
+  const record = join(dir, DEPS_RECORD);
+  const recorded = existsSync(record) ? readFileSync(record, 'utf8').trim() : undefined;
+  const built = existsSync(join(dir, 'build.ninja'));
+  // A cache alone holds the stale package paths too.
+  const depsChanged = (built || existsSync(join(dir, 'CMakeCache.txt'))) && recorded !== deps;
+  const fresh =
+    differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || toolchainGone || depsChanged;
+  if (!always && !fresh && built) return;
   await steps.step(
     `${preset} configure`,
     ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
     // The probed pair, exported: with CXX unset CMake would pick the system default instead.
     { cwd: root, env: { CXX: cxx, CC: cc }, heavy: true },
   );
+  writeFileSync(record, `${deps}\n`);
 }
 
 /** Build, past a failing translation unit (ninja -k 0): one round reports every broken file. */

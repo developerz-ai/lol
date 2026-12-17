@@ -55,6 +55,8 @@ lol reads what each source exposes, no config. Built: the rate-limit headers; th
 | Any provider's rate-limit headers (`anthropic-ratelimit-*`, `x-ratelimit-remaining-*`) | requests/tokens left in the window, reset time | `82% left` |
 - **Usage-limit notices count as fuel**: a subscription answering "session limit · resets 1pm" (or a 429 with a reset) is an account condition, not a task failure: no retry burn, no task marked done or failed; the account is treated as exhausted until the stated reset.
 - **Out of fuel is a pause, not a failure**: every account in the pool exhausted (or the credit limit hit) → the run parks with `⏸ resumes 14:05` (on stderr in `-p`, a `park` event in `--json`), sleeps until the earliest reset (one timer, no polling) and continues by itself. Planned: failing over inside the profile first ([§ Mixing](#mixing-providers-in-one-run)), and the router's `/events` stream.
+- **A `!command` key that ran out** is fetched again: on a 401 lol runs the command once more and goes on with what it prints, when that is another key.
+- **A provider that is down is a pause too**: `⏸ waiting for openrouter since 14:05` (on stderr in `-p`, a `wait` event in `--json`), and the run goes on by itself when it answers. Rules: [15 § 2](15-contracts.md).
 - Subscription pools are the sweet spot: 40 lols on one pool of subs cost a flat fee; the router rotates accounts, lol shows tokens (`2.4M tok · sub ≈ $9 API`) and the pool's state.
 
 ## Wire layer

@@ -15,7 +15,7 @@ enum class RunState {
     working, // a turn is running
     asking,  // the picks at the start of a run wait for an answer
     paused,  // Esc: the next line continues the run
-    parked,  // out of fuel: goes on by itself at `reason`
+    parked,  // out of fuel, or the provider is down: goes on by itself
     done,    // finished; the report is out
     blocked, // the only human stop: something that spends money
     stopped, // stopped with a reason (Esc, ladder exhausted, error)
@@ -29,7 +29,8 @@ struct TitleState {
     std::optional<std::int64_t> eta_s;
     int prs_open = 0;
     std::optional<double> cost_usd; // unset when the price is unknown
-    std::string reason; // blocked / stopped: "needs payment"; parked: "14:05"; asking: "2 picks"
+    std::string
+        reason; // blocked / stopped: "needs payment"; parked: "resumes 14:05"; asking: "2 picks"
 };
 
 // `lol · treasury · build 60% · ~25m · 2 PRs · ~$3` / `✓ lol · treasury · done` /

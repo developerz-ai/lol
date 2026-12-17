@@ -99,6 +99,32 @@ void ScreenObserver::on_park(std::chrono::system_clock::time_point until) {
     print({std::format("⏸ out of fuel: goes on by itself at {}", ui::show::clock_hm(until))});
 }
 
+void ScreenObserver::on_wait(std::string_view provider,
+                             std::chrono::system_clock::time_point since,
+                             std::string_view why) {
+    const std::scoped_lock lock(mutex_);
+    print({std::format("⏸ waiting for {} since {} ({}): goes on by itself",
+                       provider,
+                       ui::show::clock_hm(since),
+                       ui::text::sanitize(agent::first_line(why)))});
+}
+
+void ScreenObserver::on_wait_over(std::string_view provider, bool answered) {
+    if (answered) {
+        const std::scoped_lock lock(mutex_);
+        print({std::format("▶ {} answers again", provider)});
+    }
+}
+
+void ScreenObserver::on_restart(std::string_view agent) {
+    if (agent != "main") {
+        return;
+    }
+    const std::scoped_lock lock(mutex_);
+    flush_text();
+    print({"↻ the reply was cut off; asking again"});
+}
+
 void ScreenObserver::on_notice(std::string_view text) {
     const std::scoped_lock lock(mutex_);
     print({"  " + ui::text::sanitize(agent::first_line(text))});

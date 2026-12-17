@@ -86,6 +86,13 @@ public:
     void judge(bool met, const std::vector<std::string>& gaps, bool waits = false);
     // Nothing runs until `until` (RFC 3339, UTC): every account is out of fuel.
     void park(std::chrono::system_clock::time_point until);
+    // The provider is down and the run waits for it, until wait_over.
+    void wait(std::string_view provider,
+              std::chrono::system_clock::time_point since,
+              std::string_view why);
+    void wait_over(std::string_view provider, bool answered);
+    // The agent's reply is asked again: its text since its last other event is void.
+    void restart(std::string_view agent);
     void notice(std::string_view text);
     void done(int exit, std::string_view report);
 

@@ -13,6 +13,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -137,17 +138,30 @@ void Pulser::cancel() {
     ended_.wait(lock, [this] { return !running_; });
 }
 
-std::chrono::seconds pulse_interval() {
-    constexpr std::chrono::seconds kEvery = std::chrono::minutes{10};
+namespace {
+
+// A whole number above 0 from the environment.
+std::optional<int> positive_env(const char* name) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before the run's threads
-    const char* const set = std::getenv("LOL_TEST_PULSE_S");
+    const char* const set = std::getenv(name);
     if (set == nullptr) {
-        return kEvery;
+        return std::nullopt;
     }
     const std::string_view text{set};
-    int every = 0;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), every);
-    return ec == std::errc{} && every > 0 ? std::chrono::seconds{every} : kEvery;
+    int value = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return ec == std::errc{} && value > 0 ? std::optional{value} : std::nullopt;
+}
+
+} // namespace
+
+int test_clock_speed() {
+    return positive_env("LOL_TEST_CLOCK_SPEED").value_or(1);
+}
+
+std::chrono::seconds pulse_interval() {
+    constexpr int kEvery = 10 * 60;
+    return std::chrono::seconds{positive_env("LOL_TEST_PULSE_S").value_or(kEvery)};
 }
 
 } // namespace lol::app

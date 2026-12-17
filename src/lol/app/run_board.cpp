@@ -211,6 +211,9 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     if (const auto until = parked_locked()) {
         v.resumes_at = ui::show::clock_hm(*until);
     }
+    for (const auto& [provider, since] : down_) {
+        v.waits_for += (v.waits_for.empty() ? "" : ", ") + since;
+    }
     return v;
 }
 
@@ -231,6 +234,11 @@ std::vector<ui::AgentRow> RunBoard::rows(bool main) const {
         if (until && row.state == ui::AgentState::working) {
             row.state = ui::AgentState::waiting;
             row.action = "waiting: out of fuel until " + ui::show::clock_hm(*until);
+        }
+        if (const auto down = down_.find(row.model.substr(0, row.model.find('/')));
+            down != down_.end() && row.state == ui::AgentState::working) {
+            row.state = ui::AgentState::waiting;
+            row.action = "waiting for " + down->second;
         }
         out.push_back(std::move(row));
     }
@@ -510,6 +518,21 @@ void RunBoard::on_compact(std::string_view agent, std::int64_t /*before*/, std::
 void RunBoard::on_park(std::chrono::system_clock::time_point until) {
     const std::scoped_lock lock(mutex_);
     parked_ = until;
+}
+
+void RunBoard::on_wait(std::string_view provider,
+                       std::chrono::system_clock::time_point since,
+                       std::string_view /*why*/) {
+    const std::scoped_lock lock(mutex_);
+    down_.insert_or_assign(std::string{provider},
+                           std::format("{} since {}", provider, ui::show::clock_hm(since)));
+}
+
+void RunBoard::on_wait_over(std::string_view provider, bool /*answered*/) {
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = down_.find(provider); it != down_.end()) {
+        down_.erase(it);
+    }
 }
 
 } // namespace lol::app

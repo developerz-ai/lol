@@ -193,10 +193,10 @@ private:
 
 int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     // The scrubber exists only once the session has resolved the keys; until then nothing
-    // secret can reach an event.
-    const config::Scrubber* scrubber = nullptr;
-    JsonEvents events(JsonEvents::to(stdout), [&scrubber](std::string_view s) {
-        return scrubber == nullptr ? std::string{s} : scrubber->scrub(s);
+    // secret can reach an event. Asked each time: a key renewed mid-run replaces it.
+    Session* session_ptr = nullptr;
+    JsonEvents events(JsonEvents::to(stdout), [&session_ptr](std::string_view s) {
+        return session_ptr == nullptr ? std::string{s} : session_ptr->scrubber().scrub(s);
     });
     // A setup failure ends a --json stream with its `done` event, like any other end.
     const auto setup_failed = [&](const Error& e) {
@@ -218,7 +218,6 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         }
         prompt = with_stdin(prompt, *piped);
     }
-    Session* session_ptr = nullptr;
     JsonObserver json(events,
                       [&session_ptr](std::string_view model_ref,
                                      const provider::Usage& usage) -> std::optional<double> {
@@ -241,7 +240,6 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);
-    scrubber = &(*session)->scrubber();
     if (run.json) {
         const auto& staff = (*session)->staff();
         events.session(std::to_string((*session)->id()),
@@ -289,6 +287,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     if (outcome.exit == Exit::budget) {
         tell_stderr("lol: stopped at a budget cap (--max-turns / --max-cost)\n");
     }
+    session_ptr = nullptr; // what speaks after this neither prices nor holds a key
     session->reset();
     log::close();
     if (!delivered) {

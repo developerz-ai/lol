@@ -89,8 +89,11 @@ std::string prs_text(const RunView& run) {
     return run.prs_opened > 0 ? std::format("PRs {}/{}", run.prs_merged, run.prs_opened) : "";
 }
 
-// Out of fuel beats what is left: nothing runs until then.
+// Why nothing runs beats what is left.
 std::string fuel_text(const RunView& run) {
+    if (!run.waits_for.empty()) {
+        return "⏸ waiting for " + run.waits_for;
+    }
     return run.resumes_at.empty() ? run.fuel : "⏸ resumes " + run.resumes_at;
 }
 
@@ -157,7 +160,7 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
     }
     add(fields, tokens_text(run), 0);
     add(fields, cost_text(run.cost, false), 5);
-    if (!run.resumes_at.empty()) {
+    if (!run.resumes_at.empty() || !run.waits_for.empty()) {
         add(fields, fuel_text(run), 0);
     }
     if (run.compacting) {

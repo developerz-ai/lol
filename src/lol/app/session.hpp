@@ -14,8 +14,10 @@
 #include "lol/app/error.hpp"
 #include "lol/app/guard.hpp"
 #include "lol/app/kv_cache.hpp"
+#include "lol/app/live_scrubber.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/pulser.hpp"
 #include "lol/app/run_facts.hpp"
 #include "lol/app/shell.hpp"
 #include "lol/app/startup.hpp"
@@ -428,13 +430,14 @@ private:
     config::Config config_{};
     std::vector<config::Provider> providers_;
     std::unique_ptr<config::KeyResolver> keys_;
-    std::unique_ptr<config::Scrubber> scrubber_;
+    LiveScrubber scrubber_;
+    std::mutex keys_mutex_; // two renewals publish their snapshots of the keys in order
     std::string search_key_;
 
     std::unique_ptr<net::HttpsClient> http_client_;
     std::unique_ptr<provider::NetTransport> transport_;
     std::unique_ptr<DbKvCache> kv_cache_;
-    provider::SystemClock clock_;
+    provider::SystemClock clock_{test_clock_speed()};
     provider::FuelGauge gauge_;
     std::unique_ptr<provider::Catalog> catalog_;
     std::unique_ptr<Ledger> ledger_;
@@ -477,6 +480,10 @@ private:
         guards::UserWork user_work;
     };
 
+    // What `/compact` must not lose, with no run in flight.
+    [[nodiscard]] agent::Pins pins_between_runs();
+    // A key renewed in the middle of a run is as secret as the first one.
+    void learn_keys();
     static boost::asio::awaitable<Baseline> baseline(agent::Shell& shell,
                                                      std::filesystem::path cwd);
     // What bash must not lose; null when the user asked for a removal.
@@ -527,6 +534,8 @@ private:
     std::string end_status_;           // what its status is to be, when it is not
     agent::CompactPolicy autocompact_; // guarded by agent_mutex_
     std::function<void()> waker_;      // guarded by agent_mutex_
+    // The goal of the run resumed from lol.db, while its provider is waited for from the start.
+    std::optional<std::string> resumed_goal_; // guarded by agent_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more

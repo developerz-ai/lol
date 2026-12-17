@@ -86,6 +86,9 @@ struct TodoItem {
     TodoStatus status = TodoStatus::pending;
 };
 
+// One line an item, its text whole: the model sends the list back as it reads it here.
+[[nodiscard]] std::string render_todo(const std::vector<TodoItem>& items);
+
 struct AgentState {
     FileState files{};
     std::vector<TodoItem> todo{};

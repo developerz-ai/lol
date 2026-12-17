@@ -16,11 +16,7 @@ Most errors come with a `fix:` line. Try that first.
 | `the REPL needs a terminal` | use `lol -p "…"` in scripts |
 
 ## During a run
-**The provider goes down.** lol tries again for about 15 seconds. Then the run ends:
-```
-provider error: work/claude-opus-5-5: 529 http — {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
-```
-Nothing that was finished is lost. When the provider is back, type a line such as "go on". If you left lol, `lol -c` goes on with the run by itself; in a script it is `lol -p -c "go on" </dev/null`. Until you do one of these, the run stays stopped, also overnight.
+**The provider goes down.** lol tries again for about 15 seconds. Then, for a provider that has answered before, the run waits: `⏸ waiting for work since 14:05`, asking again every few minutes, and goes on by itself when the provider is back, also overnight. Esc ends the wait. A provider that never answered in this lol ends the run after the quick tries, so a wrong URL doesn't hang it. Nothing that was finished is lost; `lol -c` goes on with a stopped run. More in [Runs that last for days](long-runs.md).
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 
@@ -41,7 +37,7 @@ So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 - **The report can miss a check** that a shell line hides, such as `make test | tail`.
 - **A branch is named after the worktree.** Don't put anything secret into `lol -w <name>`.
 - **Linux only**, and pull requests only on GitHub.
-- **`lol update` on v0.1.0 can fail** with `corrupt download: need buffers` on some downloads. Run the [install line](start.md#install) again instead; it installs the latest version. Fixed in v0.1.1.
+- **`lol update` from a build older than v0.1.0** (`lol -v` says `0.0.0-ci…`) can fail with `corrupt download: need buffers`. Run the [install line](start.md#install) again; it installs the latest version. From v0.1.0 on, `lol update` works: every release is checked against the previous release's updater before it is published.
 
 The full list: [known limits](../idea/00-thesis.md#limits).
 

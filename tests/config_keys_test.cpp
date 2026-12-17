@@ -46,6 +46,21 @@ TEST_CASE("keys: a failing or silent !command is an error", "[config][keys]") {
     CHECK(keys.resolved_values().empty());
 }
 
+TEST_CASE("keys: a refused command key is fetched again, once for all who ask", "[config][keys]") {
+    FakeRunner runner;
+    runner.on("token", "first-token-1\n");
+    KeyResolver keys{FakeEnv{}.lookup(), runner.runner()};
+    REQUIRE(keys.resolve("!token").value() == "first-token-1");
+    runner.on("token", "second-token-2\n");
+    CHECK(keys.renew("!token", "first-token-1").value() == "second-token-2");
+    CHECK(keys.renew("!token", "first-token-1").value() == "second-token-2");
+    CHECK(runner.runs() == 2);
+    CHECK(keys.resolve("!token").value() == "second-token-2");
+    CHECK(keys.resolved_values() == std::vector<std::string>{"first-token-1", "second-token-2"});
+    CHECK_FALSE(keys.renew("a-literal", "a-literal").has_value());
+    CHECK_FALSE(keys.renew("$VAR", "x").has_value());
+}
+
 TEST_CASE("keys: literal, env and command keys resolve; commands run once", "[config][keys]") {
     FakeEnv env;
     env.set("MAR_KEY", "mar_live_from_env");

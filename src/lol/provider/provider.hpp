@@ -42,6 +42,9 @@ public:
     // A copy: quirks may be learned concurrently.
     [[nodiscard]] Endpoint endpoint() const;
 
+    // From the next request on.
+    void set_key(std::string key);
+
     // Streams one turn. Events reach `sink` as they arrive; the result is the whole assistant
     // Message (model and provider filled in), or why there is none.
     [[nodiscard]] boost::asio::awaitable<std::expected<Message, Error>>

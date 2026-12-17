@@ -6,6 +6,7 @@
 #include "lol/config/refs.hpp"
 #include "lol/provider/probe.hpp"
 
+#include "support/agent_fakes.hpp"
 #include "support/provider_fakes.hpp"
 
 #include <boost/asio/experimental/awaitable_operators.hpp>
@@ -17,9 +18,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <format>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 using namespace lol;
@@ -59,6 +62,8 @@ public:
     bool lists = true;
     bool hangs = false; // the list never comes
     std::chrono::milliseconds slow{0};
+    std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
+    std::string before_error; // what arrives before an error of the script
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     request(net::Request request) override {
@@ -88,6 +93,18 @@ public:
     stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
         requests.push_back(std::move(request));
         auto reply = fixture("openrouter/text.sse");
+        if (!script.empty()) {
+            auto next = std::move(script.front());
+            script.pop_front();
+            if (auto* error = std::get_if<net::Error>(&next)) {
+                (void)on_chunk(before_error);
+                co_return std::unexpected(std::move(*error));
+            }
+            reply = std::get<net::Response>(std::move(next));
+            if (reply.status != 200) {
+                co_return reply;
+            }
+        }
         (void)on_chunk(std::span<const char>(reply.body.data(), reply.body.size()));
         reply.body.clear();
         co_return reply;
@@ -116,21 +133,28 @@ struct Rig {
     provider::FuelGauge gauge;
     provider::Catalog catalog{net, kv, clock};
     Usage usage;
-    config::KeyResolver keys{[](std::string_view) -> std::optional<std::string> { return {}; }, {}};
+    agent::test::RecordingObserver seen;
+    std::string key = "not-a-key";
+    std::string printed = "token-1"; // by a `!command` key
+    int renewed = 0;
+    config::KeyResolver keys{
+        [](std::string_view) -> std::optional<std::string> { return {}; },
+        [this](std::string_view) -> std::expected<std::string, config::Error> { return printed; }};
 
     app::ModelHub hub(bool priced_only) {
-        return app::ModelHub{{config::Provider{.name = "openrouter",
-                                               .profile = "",
-                                               .url = std::string{kBase},
-                                               .key = "not-a-key"}},
-                             keys,
-                             app::HubDeps{.transport = net,
-                                          .cache = kv,
-                                          .clock = clock,
-                                          .gauge = gauge,
-                                          .catalog = catalog,
-                                          .listener = &usage,
-                                          .priced_only = priced_only}};
+        return app::ModelHub{
+            {config::Provider{
+                .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = key}},
+            keys,
+            app::HubDeps{.transport = net,
+                         .cache = kv,
+                         .clock = clock,
+                         .gauge = gauge,
+                         .catalog = catalog,
+                         .listener = &usage,
+                         .priced_only = priced_only,
+                         .observer = &seen,
+                         .on_new_key = [this] { ++renewed; }}};
     }
 };
 
@@ -259,6 +283,273 @@ TEST_CASE("hub: a list that never comes does not fail the turn", "[app][provider
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{20});
     REQUIRE(r.usage.records.size() == 1);
     CHECK_FALSE(r.usage.records[0].cost_usd.has_value());
+}
+
+namespace {
+
+// What is cut after its first words.
+net::Response cut_reply() {
+    return response(200, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n");
+}
+
+void down(Rig& r, int calls) {
+    for (int i = 0; i < calls; ++i) {
+        if (i % 2 == 0) {
+            r.net.script.emplace_back(response(503, "busy"));
+        } else {
+            r.net.script.emplace_back(
+                net::Error{.code = net::Code::connect, .message = "refused", .fix = {}});
+        }
+    }
+}
+
+std::chrono::milliseconds slept(const Rig& r) {
+    return std::ranges::fold_left(r.clock.sleeps, std::chrono::milliseconds{0}, std::plus{});
+}
+
+} // namespace
+
+TEST_CASE("hub: an outage of hours is a pause, said once", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    down(r, 200); // five quick tries a round, forty rounds
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(slept(r) > std::chrono::hours{2});
+    CHECK(slept(r) < std::chrono::hours{5});
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
+}
+
+TEST_CASE("hub: an Esc during an outage ends the call as cancelled, and the wait with it",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    down(r, 200);
+    r.clock.cancel_from = 6; // past the quick tries: inside the wait
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().kind == provider::ErrorKind::cancelled);
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 0"});
+}
+
+TEST_CASE("hub: an Esc between two cut replies ends the call as cancelled", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    r.net.script.emplace_back(cut_reply());
+    r.clock.cancel_from = 0;
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().kind == provider::ErrorKind::cancelled);
+}
+
+TEST_CASE("hub: a provider that never replied is not waited for", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    down(r, 5);
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().message.contains("no reply yet from openrouter.ai"));
+    CHECK(slept(r) == std::chrono::seconds{15});
+    CHECK(r.seen.events().empty());
+
+    // Another provider's resumed run proves nothing about this one.
+    down(r, 5);
+    hub.wait_from_start("elsewhere");
+    CHECK_FALSE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+
+    // A resumed run of its own has seen it work.
+    down(r, 10);
+    hub.wait_from_start("openrouter");
+    CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+}
+
+TEST_CASE("hub: once the resumed run gives way, its provider must answer again first",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    hub.wait_from_start("openrouter");
+    hub.stop_waiting_from_start();
+    down(r, 5);
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().message.contains("no reply yet from openrouter.ai"));
+}
+
+TEST_CASE("hub: what waiting cannot cure comes back at once, in the middle of a run too",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    const std::vector<std::pair<unsigned, std::string>> final_answers{
+        {400, "bad"},
+        {401, "key revoked"},
+        {402, "no credit"},
+        {404, "no such model"},
+        {429, R"({"error":{"code":"insufficient_quota","message":"check your plan"}})"}};
+    for (const auto& [code, body] : final_answers) {
+        INFO(code);
+        r.net.script.emplace_back(response(code, body));
+        const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error().status == static_cast<int>(code));
+        r.net.script.clear();
+    }
+    CHECK(r.clock.sleeps.empty());
+}
+
+TEST_CASE("hub: a reply cut off is asked again, and said to be void", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    for (int i = 0; i < 5; ++i) {
+        r.net.script.emplace_back(cut_reply());
+    }
+    provider::Request request;
+    request.model = "openrouter/z-ai/glm-5.3";
+    RecordingSink sink;
+    const auto reply = run(hub.stream(request, sink));
+    REQUIRE(reply.has_value());
+    CHECK(text_of(*reply) == "Hello from lol."); // nothing of the cut ones
+    CHECK(std::ranges::count(sink.lines, "restart") == 5);
+    CHECK(r.seen.events().empty()); // it answers: no outage
+}
+
+TEST_CASE("hub: an upstream error in the middle of a reply is a cut, whatever had arrived",
+          "[app][provider]") {
+    // As OpenRouter sent it inside a 200, after the model had started.
+    constexpr std::string_view kUpstream =
+        R"(data: {"id":"gen-1","object":"chat.completion.chunk","choices":[],"error":{"code":502,)"
+        R"("message":"Upstream error from X: Service temporarily unavailable. Please retry.",)"
+        R"("metadata":{"error_type":"provider_unavailable"}}})"
+        "\n\n";
+    const std::vector<std::string> started{
+        R"(data: {"choices":[{"index":0,"delta":{"reasoning":"Let me think"}}]})",
+        R"(data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function",)"
+        R"("function":{"name":"bash","arguments":"{\"command\":\"rm -"}}]}}]})",
+        R"(data: {"choices":[{"index":0,"delta":{"content":"Hel"}}]})"};
+    for (const auto& first : started) {
+        INFO(first);
+        Rig r;
+        auto hub = r.hub(true); // --max-cost
+        r.net.script.emplace_back(response(200, first + "\n\n" + std::string{kUpstream}));
+        const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+        REQUIRE(reply.has_value());
+        CHECK(text_of(*reply) == "Hello from lol.");
+        CHECK(reply->parts.size() == 1); // no part of a tool call
+        REQUIRE(r.usage.records.size() == 2);
+        CHECK(r.usage.records[0].usage == provider::Usage{});
+        CHECK_FALSE(r.usage.records[0].cost_usd.has_value());
+        CHECK(r.usage.records[0].ceiling_usd.value_or(0) > 0);
+        CHECK(r.usage.records[1].cost_usd.has_value());
+    }
+}
+
+TEST_CASE("hub: a connection reset after the reply had started is a cut, not the end",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    r.net.before_error =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"Let me\"}}]}\n\n";
+    r.net.script.emplace_back(net::Error{.code = net::Code::connect,
+                                         .message = "reading response body: connection closed by "
+                                                    "peer (Connection reset by peer)",
+                                         .fix = {}});
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(text_of(*reply) == "Hello from lol.");
+    CHECK(r.clock.sleeps == std::vector<std::chrono::milliseconds>{std::chrono::seconds{2}});
+    CHECK(r.seen.events().empty()); // it answers: no outage
+}
+
+TEST_CASE("hub: six cuts in a row end the call; an outage between two does not start it again",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    for (int i = 0; i < 6; ++i) {
+        r.net.script.emplace_back(cut_reply());
+    }
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().message.contains("cut off 6 times in a row"));
+    CHECK(failed.error().output_started); // whoever picked the model must not blame it
+    CHECK(r.net.script.empty());
+
+    // A network that drops long replies and fails connects would otherwise pay for ever.
+    for (int round = 0; round < 3; ++round) {
+        r.net.script.emplace_back(cut_reply());
+        r.net.script.emplace_back(cut_reply());
+        down(r, 5);
+    }
+    const auto mixed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(mixed.has_value());
+    CHECK(mixed.error().message.contains("cut off 6 times in a row"));
+
+    // A complete reply starts the count again.
+    r.net.script.clear();
+    for (int i = 0; i < 5; ++i) {
+        r.net.script.emplace_back(cut_reply());
+    }
+    CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    for (int i = 0; i < 5; ++i) {
+        r.net.script.emplace_back(cut_reply());
+    }
+    CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+}
+
+TEST_CASE("hub: a command key that ran out is fetched again and the call goes on",
+          "[app][provider]") {
+    Rig r;
+    r.key = "!token";
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    r.printed = "token-2";
+    r.net.script.emplace_back(response(401, "expired"));
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.renewed == 1);
+    CHECK(std::ranges::any_of(r.net.requests.back().headers,
+                              [](const auto& h) { return h.value.contains("token-2"); }));
+
+    // The command prints the same key again: it is refused for good.
+    r.net.script.emplace_back(response(401, "revoked"));
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().status == 401);
+    CHECK(r.renewed == 1);
+}
+
+TEST_CASE("outages: many agents make one line, and a new outage makes another", "[app]") {
+    agent::test::RecordingObserver seen;
+    app::Outages outages(&seen);
+    const provider::SystemTime now{};
+    {
+        const app::Outages::Wait first(outages, "a", now, "503");
+        const app::Outages::Wait second(outages, "a", now, "503");
+        outages.answered("a");
+        CHECK(first.over());
+        const app::Outages::Wait again(outages, "a", now, "529");
+        CHECK(second.over());
+        CHECK_FALSE(again.over());
+    }
+    CHECK(seen.events() ==
+          std::vector<std::string>{"wait a 503", "over a 1", "wait a 529", "over a 0"});
+}
+
+TEST_CASE("outages: the gaps grow to five minutes, a fifth up or down", "[app]") {
+    CHECK(app::outage_gap(0, 0.5) == std::chrono::seconds{15});
+    CHECK(app::outage_gap(0, 0) == std::chrono::seconds{12});
+    CHECK(app::outage_gap(1000, 0.5) == std::chrono::minutes{5});
+    CHECK(app::outage_gap(1000, 1) == std::chrono::minutes{6});
+}
+
+TEST_CASE("ledger: agents that park for the same reset say it once", "[app]") {
+    std::vector<provider::SystemTime> parks;
+    app::Ledger ledger{{}, {}, {}, [&](provider::SystemTime t) { parks.push_back(t); }};
+    const provider::SystemTime reset{std::chrono::hours{1}};
+    ledger.on_park(reset);
+    ledger.on_park(reset + std::chrono::seconds{2});
+    ledger.on_park(reset + std::chrono::hours{5});
+    CHECK(parks.size() == 2);
 }
 
 TEST_CASE("ledger: a reply of unknown cost blanks the total and still counts toward the cap",

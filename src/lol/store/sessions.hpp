@@ -91,8 +91,9 @@ struct StoredMessage {
 namespace lol::store::sessions {
 
 // Creates a session. A top-level one also enforces retention on its scope in the same
-// transaction: all but the latest 4 used ones go (their usage rolled up into usage_daily first),
-// and so does every other unused one. Used = it has a message or a run; the new one is not, yet.
+// transaction: all but 4 used ones go, what is done before an unfinished run (their usage rolled up
+// into usage_daily first), and so does every other unused one. Used = it has a message or a run;
+// the new one is not, yet.
 // With `locks_dir`, each candidate's SessionLock is taken before its delete and held until the
 // commit: a session open in another window is skipped, and a resume cannot take one between the
 // check and the delete. The new session's lock is taken before the commit too, or another lol could
@@ -104,7 +105,8 @@ namespace lol::store::sessions {
 
 [[nodiscard]] Result<Session> get(Db& db, std::int64_t id);
 
-// The used top-level sessions of a scope, most recently used first: /resume, lol -r N, lol -c.
+// The used top-level sessions of a scope that retention would keep, most recently used first:
+// /resume, lol -r N, lol -c.
 [[nodiscard]] Result<std::vector<Session>>
 latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 
@@ -127,8 +129,8 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 [[nodiscard]] Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
-// Keeps the newest `keep` used top-level sessions of a scope, and any one another window holds
-// (claimed as in create()); returns every deleted id.
+// Keeps `keep` used top-level sessions of a scope, the newest and then those with an unfinished run
+// first, and any one another window holds (claimed as in create()); returns every deleted id.
 [[nodiscard]] Result<std::vector<std::int64_t>> prune(Db& db,
                                                       std::string_view scope,
                                                       int keep = kSessionsKept,
