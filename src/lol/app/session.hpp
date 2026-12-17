@@ -47,6 +47,7 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -472,20 +473,40 @@ private:
     std::unique_ptr<ProcessShell> probe_shell_; // repo_probe_'s: gives up on a hung git soon
     std::stop_source stop_commands_;            // ends what command_owner() runs
 
-    // Started by probe_repo(); each is taken once, a later need probes again.
-    // The checkout before a run: what its report and the gate check compare with.
-    struct Baseline {
-        std::string commit;
-        std::optional<std::vector<guards::Loosening>> loosened; // nullopt: git did not answer
-        guards::UserWork user_work;
+    // What the checkout loosened before the run, which its report leaves out (09 § No gate
+    // loosening). The one slow read of a large diff, so it goes on beside the first request.
+    struct GateBefore {
+        std::string commit;                                       // what it was compared with
+        std::optional<std::vector<guards::Loosening>> loosened{}; // nullopt: git did not answer
     };
 
     // What `/compact` must not lose, with no run in flight.
     [[nodiscard]] agent::Pins pins_between_runs();
     // A key renewed in the middle of a run is as secret as the first one.
     void learn_keys();
-    static boost::asio::awaitable<Baseline> baseline(agent::Shell& shell,
-                                                     std::filesystem::path cwd);
+
+    struct PendingGate {
+        explicit PendingGate(const boost::asio::any_io_executor& executor) : ready(executor, 1) {}
+
+        boost::asio::experimental::concurrent_channel<void(boost::system::error_code)> ready;
+        GateBefore value{}; // complete once `ready` holds its message
+    };
+
+    [[nodiscard]] std::shared_ptr<PendingGate> look_at_gate(agent::Shell& shell);
+
+    // The checkout as the run finds it (contracts § 4), into `run` and to the tools, and what the
+    // judge's evidence counts from. Complete before the run changes anything; `run` is untouched
+    // when it throws.
+    boost::asio::awaitable<agent::EvidenceCollector::Start>
+    record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBefore& before);
+
+    // A headless run gives up on a hung git soon; a person at the REPL can press Esc.
+    [[nodiscard]] agent::Shell& run_shell() {
+        return launch_.run.headless ? *probe_shell_ : *shell_;
+    }
+
+    // Can something started earlier write to the checkout while the model thinks?
+    [[nodiscard]] bool others_may_write() const;
     // What bash must not lose; null when the user asked for a removal.
     [[nodiscard]] std::shared_ptr<const guards::UserWork> user_work() const;
     // With the tools, as of now.
@@ -494,7 +515,7 @@ private:
     struct RepoProbe {
         std::future<agent::Environment> environment;
         std::future<bool> forge;
-        std::future<Baseline> baseline; // headless only
+        std::shared_ptr<PendingGate> gate; // headless only
     };
 
     RepoProbe repo_probe_;

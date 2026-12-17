@@ -7,6 +7,7 @@
 #include "lol/app/log.hpp"
 #include "lol/app/plan_handover.hpp"
 #include "lol/app/reaper.hpp"
+#include "lol/app/record_gate.hpp"
 #include "lol/app/redact.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/config/env.hpp"
@@ -602,7 +603,7 @@ void Session::probe_repo() {
     repo_probe_.forge = asio::co_spawn(
         blocking_.get_executor(), forge_available(repo_root_, owner), asio::use_future);
     if (launch_.run.headless) { // a REPL's first run may start minutes from now
-        repo_probe_.baseline = start(baseline(*probe_shell_, cwd_));
+        repo_probe_.gate = look_at_gate(*probe_shell_);
     }
 }
 
@@ -1731,7 +1732,6 @@ std::expected<void, std::string> Session::compact_now() {
 }
 
 void Session::share_user_work(guards::UserWork work) {
-    work.as_of = agent::wall_clock_ns();
     auto shared = std::make_shared<const guards::UserWork>(std::move(work));
     const std::scoped_lock lock(agent_mutex_);
     user_work_ = std::move(shared);
@@ -1753,13 +1753,74 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
 
 } // namespace
 
-asio::awaitable<Session::Baseline> Session::baseline(agent::Shell& shell, fs::path cwd) {
-    auto user_work = co_await agent::record_user_work(shell, cwd);
-    auto commit = co_await agent::EvidenceCollector::start_commit(shell, cwd);
-    auto loosened = co_await loosened_since(shell, std::move(cwd), commit);
-    co_return Baseline{.commit = std::move(commit),
-                       .loosened = std::move(loosened),
-                       .user_work = std::move(user_work)};
+std::shared_ptr<Session::PendingGate> Session::look_at_gate(agent::Shell& shell) {
+    auto gate = std::make_shared<PendingGate>(io_.get_executor());
+    asio::co_spawn(
+        asio::make_strand(io_),
+        [](agent::Shell& git, fs::path cwd) -> asio::awaitable<GateBefore> {
+            auto commit = co_await agent::EvidenceCollector::start_commit(git, cwd);
+            auto loosened = co_await loosened_since(git, std::move(cwd), commit);
+            co_return GateBefore{.commit = std::move(commit), .loosened = std::move(loosened)};
+        }(shell, cwd_),
+        [gate](const std::exception_ptr& error, GateBefore value) {
+            if (error) { // it stays "git did not answer"
+                try {
+                    std::rethrow_exception(error);
+                } catch (const std::exception& e) {
+                    log::warn("gate baseline: {}", e.what());
+                }
+            } else {
+                gate->value = std::move(value);
+            }
+            gate->ready.try_send(boost::system::error_code{});
+        });
+    return gate;
+}
+
+bool Session::others_may_write() const {
+    return agents_at_work() || !mcp_->servers().empty() ||
+           std::ranges::any_of(tasks_.list(), [](const auto& task) { return task.running; });
+}
+
+asio::awaitable<agent::EvidenceCollector::Start>
+Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBefore& before) {
+    agent::Shell& git = run_shell();
+    co_await gate->ready.async_receive(asio::use_awaitable);
+    gate->ready.try_send(boost::system::error_code{}); // for whoever asks after an Esc
+    auto found = gate->value;
+
+    // From here on a change counts as made after the record, so no reading of git may hide one.
+    const auto as_of = agent::wall_clock_ns();
+    auto user_work = co_await agent::record_user_work(git, cwd_);
+    auto commit = co_await agent::EvidenceCollector::start_commit(git, cwd_);
+    if (commit != found.commit) { // committed while the model thought: not this run's doing
+        found.loosened = co_await loosened_since(git, cwd_, commit);
+        found.commit = commit;
+    }
+    // What it committed before it stopped is its work, too. Commits since then are not, and a
+    // rebase may have dropped the old start: then it counts from here. A run that was closed or
+    // killed could not say where it stopped: its start holds while HEAD still builds on it.
+    const bool still_there =
+        run.stop_commit.empty()
+            ? !run.start_commit.empty() && co_await builds_on(git, cwd_, run.start_commit)
+            : run.stop_commit == commit;
+
+    // A run that goes on keeps its own record, or its changes so far would pass for the user's; so
+    // does news about one. What the user changed while it stood still is added.
+    if (run.user_work) {
+        agent::add_later(*run.user_work, user_work);
+    } else {
+        run.user_work = std::move(user_work);
+    }
+    run.user_work->as_of = as_of;
+    if (!still_there && !commit.empty()) {
+        run.start_commit = std::move(commit);
+    }
+    run.stop_commit.clear();
+    before = std::move(found);
+    share_user_work(*run.user_work);
+    co_return agent::EvidenceCollector::Start{.commit = run.start_commit,
+                                              .user_work = *run.user_work};
 }
 
 std::optional<Outcome> Session::refuse_run() {
@@ -1888,6 +1949,24 @@ std::string Session::command_model(const std::string& named) {
     return *found;
 }
 
+namespace {
+
+// `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
+// it captured.
+asio::awaitable<void> then(asio::awaitable<agent::EvidenceCollector::Start> record,
+                           std::function<void(agent::EvidenceCollector::Start)> after) {
+    after(co_await std::move(record));
+}
+
+// What the judge's evidence counts from: `started`, which the run's record fills in.
+asio::awaitable<agent::EvidenceCollector::Start>
+evidence_start(RecordGate& record, const agent::EvidenceCollector::Start& started) {
+    co_await record.ensure();
+    co_return started;
+}
+
+} // namespace
+
 Outcome Session::run(Work work) {
     const auto before_run = unfinished();
     // A server added, changed or removed since the last run (contracts § 9 Live, no restart).
@@ -1961,7 +2040,23 @@ Outcome Session::run(Work work) {
     if (asking) {
         local.push_back(asking->tool());
     }
-    agent::ToolSet tools(*main_tools_.toolbox, std::move(local));
+    agent::ToolSet all_tools(*main_tools_.toolbox, std::move(local));
+    GateBefore before;
+    const auto gate =
+        repo_probe_.gate ? std::exchange(repo_probe_.gate, nullptr) : look_at_gate(run_shell());
+    // What the judge's evidence counts from; complete once `tools` says recorded.
+    agent::EvidenceCollector::Start started;
+    RecordGate tools(all_tools, io_.get_executor(), [&] {
+        return then(record_start(work.run, gate, before),
+                    [&](agent::EvidenceCollector::Start start) {
+                        started = std::move(start);
+                        // As of the record, with the gaps of now: it may come in a later judge
+                        // round.
+                        mark(goal.pins().gaps);
+                        at_work = true;
+                        save_work();
+                    });
+    });
     Checkpointing observer(
         fanout_,
         [&](const std::vector<provider::Message>& history) {
@@ -2054,62 +2149,36 @@ Outcome Session::run(Work work) {
     const bool aside = work.wake && before_run;
     save_work(aside ? "" : "active");
 
-    // A headless run asked while lol opened. Complete before the model can edit anything.
-    auto before = repo_probe_.baseline.valid() ? repo_probe_.baseline.get()
-                                               : block_on(baseline(*shell_, cwd_));
-    // A run that goes on keeps its own record, or its changes so far would pass for the user's; so
-    // does news about one. What the user changed while it stood still is added.
     if (work.wake) {
         const std::scoped_lock lock(agent_mutex_);
         work.run.user_work = before_run && before_run->user_work ? before_run->user_work
                              : user_work_                        ? std::optional(*user_work_)
                                                                  : std::nullopt;
     }
-    if (work.run.user_work) {
-        agent::add_later(*work.run.user_work, before.user_work);
-    } else {
-        work.run.user_work = std::move(before.user_work);
+    if (work.wake || others_may_write()) {
+        block_on(tools.ensure());
     }
-    // What it committed before it stopped is its work, too. Commits since then are not, and a
-    // rebase may have dropped the old start: then it counts from here. A run that was closed or
-    // killed could not say where it stopped: its start holds while HEAD still builds on it.
-    const bool still_there = work.run.stop_commit.empty()
-                                 ? !work.run.start_commit.empty() &&
-                                       block_on(builds_on(*shell_, cwd_, work.run.start_commit))
-                                 : work.run.stop_commit == before.commit;
-    if (!still_there && !before.commit.empty()) {
-        work.run.start_commit = before.commit;
-    }
-    work.run.stop_commit.clear();
-    share_user_work(*work.run.user_work);
-    at_work = true;
-    mark(work.run.gaps);
-    save_work();
 
     const auto asked = work.prompt;
-    auto result = block_on([](Session& s,
-                              agent::Agent& a,
-                              agent::Goal& g,
-                              agent::Observer& o,
-                              std::string prompt,
-                              bool with_judge,
-                              std::string start,
-                              guards::UserWork mine) -> asio::awaitable<agent::RunResult> {
-        if (!with_judge) {
-            co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
-        }
-        agent::EvidenceCollector evidence(*s.shell_, s.cwd_, std::move(start), std::move(mine));
-        agent::Judging judging{
-            *s.judge_, evidence, s.commands_, [&s] { return s.background_work(); }};
-        co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
-    }(*this,
-                                                     agent,
-                                                     goal,
-                                                     observer,
-                                                     std::move(work.prompt),
-                                                     judged,
-                                                     work.run.start_commit,
-                                                     *work.run.user_work));
+    auto result = block_on(
+        [](Session& s,
+           agent::Agent& a,
+           agent::Goal& g,
+           agent::Observer& o,
+           std::string prompt,
+           bool with_judge,
+           RecordGate& record,
+           const agent::EvidenceCollector::Start& started) -> asio::awaitable<agent::RunResult> {
+            if (!with_judge) {
+                co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
+            }
+            // An answer that called nothing is judged too.
+            const auto start = [&record, &started] { return evidence_start(record, started); };
+            agent::EvidenceCollector evidence(*s.shell_, s.cwd_, start);
+            agent::Judging judging{
+                *s.judge_, evidence, s.commands_, [&s] { return s.background_work(); }};
+            co_return co_await agent::drive(a, g, std::move(prompt), &judging, o);
+        }(*this, agent, goal, observer, std::move(work.prompt), judged, tools, started));
 
     bool closing = false;
     {
@@ -2117,10 +2186,15 @@ Outcome Session::run(Work work) {
         agent_ = nullptr;
         closing = closing_;
     }
-    work.run.user_work->as_of = agent::wall_clock_ns();
+    // Else it ended before it could change anything.
+    const bool recorded = tools.recorded() && work.run.user_work.has_value();
+    if (recorded) {
+        work.run.user_work.value().as_of = agent::wall_clock_ns();
+    }
     fanout_.finish_text("main");
     history_ = agent.history();
-    if (auto kept = std::make_shared<const guards::UserWork>(*work.run.user_work); kept) {
+    if (recorded) {
+        auto kept = std::make_shared<const guards::UserWork>(work.run.user_work.value());
         const std::scoped_lock lock(agent_mutex_);
         user_work_ = std::move(kept); // as of now: the run stands still
     }
@@ -2189,10 +2263,13 @@ Outcome Session::run(Work work) {
                 open->start_commit = before.commit; // the user committed before the news came
             }
         }
-        // Nothing waits for git while lol closes.
-        open->stop_commit = closing
-                                ? std::string{}
-                                : block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
+        if (!recorded) {
+            open->stop_commit = work.run.stop_commit; // it still stands where it stood
+        } else if (closing) {
+            open->stop_commit.clear(); // nothing waits for git while lol closes
+        } else {
+            open->stop_commit = block_on(agent::EvidenceCollector::start_commit(*shell_, cwd_));
+        }
         set_unfinished(std::move(open));
     }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
@@ -2200,7 +2277,7 @@ Outcome Session::run(Work work) {
     save_end(aside && !out.paused ? std::string{} : status);
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
-    if (before.loosened && !closing) {
+    if (recorded && before.loosened && !closing) {
         const auto now = block_on(loosened_since(*shell_, cwd_, before.commit));
         if (const auto section = now ? loosened_section(*before.loosened, *now) : std::string{};
             !section.empty()) {
