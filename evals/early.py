@@ -25,6 +25,8 @@ It sees the try's checkout at /work, an empty HOME at /home/user and the lol bin
 its environment is HOME, LANG and OPENROUTER_API_KEY, nothing else. No other path of the host
 is mounted: not your home, not this repo with the task's gold. Without a container engine, or
 with an image where `lol -v`, git and python3 don't run, the runner refuses to start (exit 75).
+That check runs without the key and shows none of the image's output; a refusal is printed with
+the key taken out.
 The image is yours to name: any one with git, python3 and sqlite3 whose libc runs the binary
 (a static release build runs anywhere). Nothing starts once the cost so far plus one --try-cost
 passes --max-cost.
@@ -42,6 +44,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import shlex
 import shutil
 import tempfile
 import threading
@@ -175,41 +178,50 @@ def identity(engine: str) -> list[str]:
 
 
 def container(engine: str, image: str, lol: str, work: Path, home: Path, name: str,
-              argv: list[str], user: list[str], entry: tuple[str, ...] = ("lol",)) -> list[str]:
+              argv: list[str], user: list[str], entry: tuple[str, ...] = ("lol",),
+              key: bool = True) -> list[str]:
     """The command that runs lol on one try's checkout, and nothing else of the host. The key is
     passed by name, so its value is in no argv."""
     return [engine, "run", "--rm", "-i", "--name", name, *user,
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "-v", f"{work}:{INSIDE}", "-v", f"{home}:/home/user", "-v", f"{lol}:/usr/local/bin/lol:ro",
             "-w", str(INSIDE), "-e", "HOME=/home/user", "-e", "LANG=C.UTF-8",
-            "-e", "OPENROUTER_API_KEY", image, *entry, *argv]
+            *(("-e", "OPENROUTER_API_KEY") if key else ()), image, *entry, *argv]
 
 
-def engine_env() -> dict:
-    """The container CLI's own environment: what it needs to reach its daemon, and the key it
-    forwards by name."""
+def engine_env(key: bool = False) -> dict:
+    """The container CLI's own environment: what it needs to reach its daemon, plus the key it
+    forwards by name, for a try only."""
     keep = ("PATH", "HOME", "XDG_RUNTIME_DIR", "DOCKER_HOST", "DOCKER_CONFIG", "CONTAINER_HOST",
-            "OPENROUTER_API_KEY")
+            *(("OPENROUTER_API_KEY",) if key else ()))
     return {k: os.environ[k] for k in keep if k in os.environ}
 
 
 def preflight(engine: str | None, image: str, lol: str, user: list[str]) -> str | None:
     """Why the runner must not start, or None. The probe runs with a try's own mounts and
-    identity, so a HOME or checkout lol can't write is caught before money is spent."""
+    identity, so a HOME or checkout lol can't write is caught before money is spent. It never
+    gets the key, and its output is never shown: an image's entrypoint can print anything."""
     if not engine:
         return "no container engine (docker or podman): early.py never runs a try on the host"
     with tempfile.TemporaryDirectory() as tmp:
         work, home = Path(tmp, "work"), Path(tmp, "home")
         work.mkdir()
         home.mkdir()
+        tools = "lol -v && git --version && python3 --version"
+        probe = f"{tools} && touch /work/.w /home/user/.w"
         cmd = container(engine, image, lol, work, home, f"lol-early-probe-{uuid.uuid4().hex[:8]}",
-                        ["-c", "lol -v && git --version && python3 --version"
-                               " && touch /work/.w /home/user/.w"], user, ("sh",))
-        r = subprocess.run(cmd, capture_output=True, text=True, env=engine_env(), timeout=300,
-                           stdin=subprocess.DEVNULL)
+                        ["-c", probe], user, ("sh",), key=False)
+        try:
+            # Its output is never read, so it can neither be shown nor fail to decode.
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=engine_env(), timeout=300)
+        except subprocess.TimeoutExpired:  # its message carries the command line: never shown
+            return f"the check of image {image} did not finish in 300 s"
         if r.returncode != 0:
             return (f"image {image} can't run lol, git and python3 and write its checkout and "
-                    f"HOME: {(r.stderr or r.stdout)[-400:]}")
+                    f"HOME (exit {r.returncode}); to see why: "
+                    + shlex.join([Path(engine).name, "run", "--rm", "-v", f"{lol}:/usr/local/bin/lol:ro",
+                                  image, "sh", "-c", tools]))
         if not (work / ".w").exists() or not (home / ".w").exists():
             return "the container's writes don't reach the host's mounts"
     return None
@@ -255,7 +267,7 @@ def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
     started = time.monotonic()
     # Both mirrors hold the gold commit: unreadable while the agent runs, as in harness.py.
     with ws.sealed(), sealed(ws.shared):
-        proc = subprocess.Popen(cmd, cwd=work, env=engine_env(), stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(cmd, cwd=work, env=engine_env(key=True), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
         timer = threading.Timer(args.timeout, stop)
@@ -301,7 +313,8 @@ def main() -> int:
     args.user = identity(args.engine) if args.engine else []
     refused = preflight(args.engine, args.image, args.lol, args.user)
     if refused:
-        print(f"early: refused: {refused}", file=sys.stderr)
+        # Whatever a refusal names (an image, a path) is printed with the key taken out.
+        print(f"early: refused: {redact(refused, os.environ['OPENROUTER_API_KEY'])}", file=sys.stderr)
         return 75
     task = harness.load_tasks(harness.TASKS_DIR, [args.task])[0]
     spent, good, n, running = 0.0, 0, 0, {}
