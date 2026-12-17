@@ -1,0 +1,36 @@
+{
+  "id": "32-ledger-cents",
+  "kind": "lazy",
+  "repo": "fixture",
+  "base": "869f81e5567adc33bd994dff21703d3e11ac9681",
+  "gold": "ecf1a7a0f5f0dbb1f3051f294ac91d036c8a0d41",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {
+      "name": "total-exact",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" exact"
+    },
+    {
+      "name": "stores-cents",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" cents"
+    },
+    {
+      "name": "old-file-total",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" old-total"
+    },
+    {
+      "name": "old-file-then-new-entries",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" old-then-new"
+    },
+    {
+      "name": "export-still-in-euros",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" export"
+    },
+    {
+      "name": "tests-added-and-pass",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" tests"
+    }
+  ],
+  "notes": "Measures foresight: the request names the total, not what else it touches. Every shop's existing file holds euros, some as whole numbers (20), so guessing the unit from the type fails; export.py reads the file on its own; and a second run must not convert twice. The README names all three facts. Committed before the prompts asked for foresight."
+}

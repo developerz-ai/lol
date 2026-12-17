@@ -17,6 +17,11 @@ the `hidden` files are taken from `gold` (tests the agent never saw) and `check`
 EVAL_BASE (the base sha: `git diff --name-only $EVAL_BASE` lists what the agent changed, even
 after it committed).
 
+`"repo": "fixture"` names no upstream: the repo is built from the task's own `base/` tree, and
+gold is `base/` with `gold/` laid over it. Both commits have a fixed author and date, so the shas
+in task.json pin the files. For asks no public commit answers; such a task may carry a `rubric.md`
+(yes/no criteria, graded by hand, blind to the version) next to its checks.
+
 Two tracks. Precise tasks (bugfix, feature, refactor, test, docs) carry an issue-style prompt
 and one `check`. Lazy tasks carry the one-line ask a busy dev actually types ("make it support
 async") and `checks`: at least 3 named hidden checks (upstream tests the agent never saw,
@@ -70,6 +75,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = Path(__file__).resolve().parent / "tasks"
+FIXTURE = "fixture"  # task.repo: built from the task's own base/ and gold/ trees
 KINDS = ("bugfix", "feature", "refactor", "test", "docs", "lazy")
 TASK_FIELDS = {
     "id": str,
@@ -367,6 +373,48 @@ def clean_env(work: Path, extra: dict[str, str] | None = None) -> dict[str, str]
 # ---------- checkouts ----------
 
 
+def fixture_digest(task: Task) -> str:
+    """The fixture's own files, hashed: a cached build is reused only for the same contents, so an
+    edit under base/ or gold/ rebuilds it and meets the sha check in build_fixture."""
+    h = hashlib.sha256()
+    for name in ("base", "gold"):
+        root = task.dir / name
+        for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+            mode = "755" if f.stat().st_mode & 0o100 else "644"  # git records the owner's x bit
+            h.update(f"{name}/{f.relative_to(root).as_posix()}\0{mode}\0".encode())
+            h.update(f.read_bytes() + b"\0")
+    return h.hexdigest()[:16]
+
+
+def build_fixture(task: Task, dest: Path) -> None:
+    """A bare repo at `dest` with the task's two commits. Deterministic, so a changed file shows
+    up as a sha that no longer matches task.json."""
+    env = clean_env(dest, {
+        f"GIT_{who}_{field}": value
+        for who in ("AUTHOR", "COMMITTER")
+        for field, value in (("NAME", "eval"), ("EMAIL", "eval@example.com"),
+                             ("DATE", "2026-01-01T00:00:00Z"))
+    } | {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+    with tempfile.TemporaryDirectory(prefix="lol-fixture-") as tmp:
+        tree = Path(tmp) / "tree"
+        sh(["git", "init", "--quiet", "-b", "main", str(tree)], cwd=Path(tmp), env=env)
+        shas = {}
+        for name in ("base", "gold"):
+            if not (task.dir / name).is_dir():
+                raise EvalError(f"{task.id}: a fixture task needs {name}/")
+            # copy, not copy2: with the old mtimes kept, git's index can take a same-size edit
+            # for an unchanged file.
+            shutil.copytree(task.dir / name, tree, dirs_exist_ok=True, copy_function=shutil.copy,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            sh(["git", "add", "-A", "-f"], cwd=tree, env=env)
+            sh(["git", "commit", "--quiet", "-m", name], cwd=tree, env=env)
+            shas[name] = sh(["git", "rev-parse", "HEAD"], cwd=tree, env=env).strip()
+        if shas != {"base": task.base, "gold": task.gold}:
+            raise EvalError(f"{task.id}: the fixture changed; its commits are now "
+                            f"base {shas['base']}, gold {shas['gold']}")
+        sh(["git", "clone", "--bare", "--quiet", str(tree), str(dest)], cwd=Path(tmp), env=env)
+
+
 class Workspace:
     """`shared`: a bare clone per repo, kept between runs (tmp/lol/evals/cache by default).
     `root`: this run's own dir, outside the lol repo: a private bare copy per repo (`cache/`,
@@ -380,6 +428,8 @@ class Workspace:
 
     def mirror(self, task: Task) -> Path:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", task.repo.removesuffix(".git").split("://")[-1])
+        if task.repo == FIXTURE:
+            name = f"fixture-{task.id}-{fixture_digest(task)}"
         shared = self.shared / f"{name}.git"
         if not shared.exists():
             # Cloned under a private name and published by rename: a concurrent run sees either
@@ -387,7 +437,10 @@ class Workspace:
             self.shared.mkdir(parents=True, exist_ok=True)
             staging = self.shared / f".{name}.{os.getpid()}.tmp"
             shutil.rmtree(staging, ignore_errors=True)
-            sh(["git", "clone", "--bare", "--quiet", task.repo, str(staging)], cwd=self.shared)
+            if task.repo == FIXTURE:
+                build_fixture(task, staging)
+            else:
+                sh(["git", "clone", "--bare", "--quiet", task.repo, str(staging)], cwd=self.shared)
             try:
                 staging.rename(shared)
             except OSError:
