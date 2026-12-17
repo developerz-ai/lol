@@ -92,7 +92,8 @@ export async function configure(
   const record = join(dir, DEPS_RECORD);
   const recorded = existsSync(record) ? readFileSync(record, 'utf8').trim() : undefined;
   const built = existsSync(join(dir, 'build.ninja'));
-  const depsChanged = built && recorded !== deps;
+  // A cache alone holds the stale package paths too.
+  const depsChanged = (built || existsSync(join(dir, 'CMakeCache.txt'))) && recorded !== deps;
   const fresh =
     differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || toolchainGone || depsChanged;
   if (!always && !fresh && built) return;

@@ -99,6 +99,16 @@ describe('configure', () => {
     expect(again.calls).toHaveLength(0);
   });
 
+  test('a cache without build.ninja is checked against the record too', async () => {
+    const toolchain = join(root, 'vcpkg.cmake');
+    writeFileSync(toolchain, '');
+    writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
+    writeFileSync(join(build, DEPS_RECORD), 'an-older-set\n');
+    const fake = fakeRunner(() => ({}));
+    await configure(harness(fake), root, 'asan', compiler);
+    expect(line(fake.calls[0] ?? [])).toBe('cmake --preset asan --log-level=WARNING --fresh');
+  });
+
   test('a build dir from before the record configures fresh once', async () => {
     const toolchain = join(root, 'vcpkg.cmake');
     writeFileSync(toolchain, '');
@@ -126,7 +136,9 @@ describe('dependencySet', () => {
     writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'Key.patch'), 'y');
     writeFileSync(join(root, 'vcpkg-ports', 'a-port', 'usage'), 'z');
     const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const sh = Bun.spawnSync(['bash', '-c', `source "${lib}" && deps_hash`], { cwd: root });
+    const sh = Bun.spawnSync(['bash', '-c', 'source "$1" && deps_hash', 'bash', lib], {
+      cwd: root,
+    });
     expect(sh.exitCode).toBe(0);
     expect(sh.stdout.toString().trim()).toBe(dependencySet(root));
   });

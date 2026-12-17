@@ -90,7 +90,7 @@ configure() {
         if [[ -n $have && -n $want && $(realpath -- "$have") != $(realpath -- "$want") ]]; then fresh=(--fresh); fi
     fi
     # Another dependency set: CMake's cached package paths point into the old vcpkg tree.
-    if [[ -f build/$preset/build.ninja && $(cat "$record" 2>/dev/null) != "$deps" ]]; then fresh=(--fresh); fi
+    if [[ (-f build/$preset/build.ninja || -f $cache) && $(cat "$record" 2>/dev/null) != "$deps" ]]; then fresh=(--fresh); fi
     if [[ ! -f build/$preset/build.ninja || ${#fresh[@]} -gt 0 ]]; then
         step "$preset configure" cmake --preset "$preset" --log-level=WARNING "${fresh[@]}"
         echo "$deps" >"$record"
