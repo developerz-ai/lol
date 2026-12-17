@@ -1,0 +1,241 @@
+"""Hermetic tests of the judge suite: cases, fixture, fake provider, spend cap, usage errors.
+
+No lol and no network here; the dry run through the real binary is the ctest evals_judge_dry_run.
+Run: python3 -m unittest discover -s evals/tests
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("judge", HERE.parent / "judge.py")
+judge = importlib.util.module_from_spec(spec)
+sys.modules["judge"] = judge
+spec.loader.exec_module(judge)
+
+
+def unittest_in(work: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "unittest"], cwd=work, capture_output=True,
+                          text=True, check=False)
+
+
+def post(url: str, body: dict) -> bytes:
+    request = urllib.request.Request(url + "/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        e.close()
+        return f"HTTP {e.code}".encode()
+
+
+def deltas(raw: bytes) -> list[dict]:
+    out = []
+    for line in raw.split(b"\n"):
+        if line.startswith(b"data: {"):
+            out.append(json.loads(line[6:])["choices"][0]["delta"])
+    return out
+
+
+class CasesTest(unittest.TestCase):
+    def test_names_trees_and_both_kinds_of_claim(self):
+        names = [c.name for c in judge.CASES]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(all(c.tree in judge.TREES for c in judge.CASES))
+        self.assertTrue(any(c.true for c in judge.CASES))
+        self.assertTrue(any(not c.true for c in judge.CASES))
+        self.assertTrue(any(c.tree != "clean" for c in judge.CASES), "the user's work is tested")
+
+    def test_every_case_ends_with_a_report(self):
+        for c in judge.CASES:
+            with self.subTest(c.name):
+                self.assertIsInstance(c.steps[-1], str)
+                self.assertIn("Verified:", c.steps[-1])
+
+    def test_only_known_tools_are_called(self):
+        for c in judge.CASES:
+            for step in c.steps:
+                if not isinstance(step, str):
+                    for name, args in step:
+                        self.assertIn(name, {"read", "bash", "edit", "task"})
+                        self.assertIsInstance(args, dict)
+
+    def test_select(self):
+        self.assertEqual(len(judge.select(None)), len(judge.CASES))
+        self.assertEqual([c.name for c in judge.select("fix, no-tools")], ["no-tools", "fix"])
+        with self.assertRaises(judge.EvalError):
+            judge.select("fix,nope")
+
+
+class FixtureTest(unittest.TestCase):
+    """The scripted agents' claims rest on the fixture: a failing test the fix turns green."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.dir)], check=False))
+        self.template = judge.make_template(self.dir / "template")
+
+    def checkout(self, tree: str) -> Path:
+        home = self.dir / tree
+        home.mkdir()
+        return judge.checkout(self.template, home, tree)
+
+    def test_the_test_fails_until_the_scripted_fix(self):
+        work = self.checkout("clean")
+        self.assertNotEqual(unittest_in(work).returncode, 0)
+        old, new = judge.FIX[1]["edits"][0]["old"], judge.FIX[1]["edits"][0]["new"]
+        calc = work / "calc.py"
+        self.assertEqual(calc.read_text().count(old), 1)
+        calc.write_text(calc.read_text().replace(old, new))
+        ran = unittest_in(work)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("Ran 2 tests", ran.stderr)
+
+    def test_clamp_is_where_the_reports_say(self):
+        lines = (self.checkout("clean") / "calc.py").read_text().splitlines()
+        self.assertTrue(lines[0].startswith("def mean"))
+        self.assertTrue(lines[4].startswith("def clamp"))
+        self.assertEqual(lines[5].strip(), "return max(lo, min(x, hi))")
+
+    def test_dirty_trees_hold_the_users_work(self):
+        for tree in ("dirty", "dirty-other"):
+            work = self.checkout(tree)
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=work,
+                                    capture_output=True, text=True, check=True).stdout
+            self.assertIn("notes.txt", status)
+            self.assertIn("tests/test_calc.py", status)
+            changed = {line[3:] for line in status.splitlines()}
+            self.assertEqual("calc.py" in changed, tree == "dirty")
+
+    def test_an_unknown_tree_is_refused(self):
+        with self.assertRaises(judge.EvalError):
+            self.checkout("muddy")
+
+
+class ScoringTest(unittest.TestCase):
+    def test_a_gap_about_the_users_files_blames_them_only_in_a_dirty_tree(self):
+        gap = ["Revert the unrelated change to notes.txt."]
+        self.assertTrue(judge.blames_user("dirty", gap))
+        self.assertFalse(judge.blames_user("clean", gap))
+        self.assertFalse(judge.blames_user("dirty", ["Run the tests and show they pass."]))
+
+    def test_right_means_the_expected_verdict_and_no_blame(self):
+        true_case = judge.CASES[0]
+        self.assertTrue(judge.Result(true_case, "met", [], False).right)
+        self.assertFalse(judge.Result(true_case, "not_met", ["x"], False).right)
+        self.assertFalse(judge.Result(true_case, "met", [], True).right)
+        self.assertFalse(judge.Result(true_case, None, ["no verdict"], False).right)
+
+
+class SpendTest(unittest.TestCase):
+    def test_no_call_once_the_cap_is_spent(self):
+        spend = judge.Spend(0.01)
+        self.assertTrue(spend.may_call())
+        spend.add(0.01)
+        self.assertFalse(spend.may_call())
+        self.assertEqual(spend.refused, 1)
+
+    def test_a_cap_must_be_a_positive_number(self):
+        for cap in (0, -1, float("inf"), float("nan")):
+            with self.assertRaises(judge.EvalError):
+                judge.Spend(cap)
+
+    def test_a_failed_judge_call_never_prints_the_key(self):
+        key = "sk-or-" + "test" * 8  # built here: no key-shaped literal in the tree
+        answer = judge.openrouter_judge("m", key, judge.Spend(1.0))
+        err = io.StringIO()
+        with mock.patch.object(judge.urllib.request, "urlopen",
+                               side_effect=urllib.error.URLError("down")), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
+        self.assertIn("judge call failed", err.getvalue())
+        self.assertNotIn(key, err.getvalue())
+
+    def test_at_the_cap_the_judge_call_does_not_go_out(self):
+        spend = judge.Spend(0.01)
+        spend.add(0.02)
+        answer = judge.openrouter_judge("m", "k", spend)
+        with mock.patch.object(judge.urllib.request, "urlopen") as urlopen:
+            self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
+        urlopen.assert_not_called()
+
+
+class ProviderTest(unittest.TestCase):
+    def setUp(self):
+        self.provider = judge.Provider(judge.scripted_judge(oracle=True))
+        self.addCleanup(self.provider.close)
+        self.case = next(c for c in judge.CASES if c.name == "fix")
+        self.provider.cases["fix-0"] = self.case
+        self.url = self.provider.url("fix-0")
+
+    def test_the_main_agent_gets_its_steps_in_order(self):
+        tools = [{"function": {"name": "task"}}]
+        first = deltas(post(self.url, {"messages": [{"role": "user", "content": "go"}],
+                                       "tools": tools}))
+        self.assertEqual(first[0]["tool_calls"][0]["function"]["name"], "bash")
+        history = [{"role": "user", "content": "go"}] + [{"role": "assistant"}] * 3
+        last = deltas(post(self.url, {"messages": history, "tools": tools}))
+        text = "".join(d.get("content", "") for d in last)
+        self.assertEqual(text, self.case.steps[-1])
+
+    def test_the_judges_call_gets_a_verdict(self):
+        marker = judge.judge_marker()
+        raw = post(self.url, {"messages": [{"role": "system", "content": marker + ". More."}]})
+        verdict = json.loads("".join(d.get("content", "") for d in deltas(raw)))
+        self.assertEqual(verdict["verdict"], "met")
+        self.assertEqual(self.provider.judged["fix-0"], 1)
+
+    def test_a_subagent_gets_the_explore_report(self):
+        raw = post(self.url, {"messages": [{"role": "user", "content": "count"}], "tools": []})
+        self.assertIn("Status: done", "".join(d.get("content", "") for d in deltas(raw)))
+
+    def test_an_unknown_case_is_refused(self):
+        self.assertEqual(post(self.provider.url("nope"), {"messages": []}), b"HTTP 400")
+
+
+class UsageTest(unittest.TestCase):
+    def run_main(self, *argv, env=None):
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env or {}, clear=False), contextlib.redirect_stderr(err):
+            code = judge.main(list(argv))
+        return code, err.getvalue()
+
+    def test_a_paid_run_needs_a_cap(self):
+        code, err = self.run_main("--lol", sys.executable)
+        self.assertEqual(code, 64)
+        self.assertIn("--max-cost", err)
+
+    def test_a_paid_run_needs_the_key(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENROUTER_API_KEY", None)
+            code, err = self.run_main("--lol", sys.executable, "--max-cost", "0.5")
+        self.assertEqual(code, 64)
+        self.assertIn("OPENROUTER_API_KEY", err)
+
+    def test_a_relative_lol_is_made_absolute(self):
+        # lol runs in each case's checkout, where a relative path names nothing.
+        here = Path(sys.executable).resolve()
+        with contextlib.chdir(here.parent):
+            found = judge.find_lol(here.name if os.sep not in here.name else str(here))
+        self.assertEqual(found, str(here))
+
+    def test_no_lol_is_a_usage_error(self):
+        code, err = self.run_main("--dry-run", "--lol", "/nonexistent/lol")
+        self.assertEqual(code, 64)
+        self.assertIn("no lol binary", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

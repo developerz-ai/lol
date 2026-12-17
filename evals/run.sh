@@ -9,8 +9,16 @@
 #   evals/run.sh report <results.jsonl>… --out evals/results/<date>.md
 #   evals/run.sh tools --dry-run                   cases match the real surface; scorer discriminates
 #   evals/run.sh tools --model <ref> --max-cost 1  paid: first-call accuracy over OpenRouter
+# Judge suite (evals/judge.py): does lol's judge accept right answers and reject false claims?
+#   evals/run.sh judge --dry-run --lol <lol>       scripted judge: oracle all right, contrarian none (no model)
+#   evals/run.sh judge --lol <lol> --max-cost 0.5  paid: the real judge model over OpenRouter, after every
+#                                                  change to the judge or the prompts it reads
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ${1:-} == judge ]]; then
+  shift
+  exec python3 -I evals/judge.py "$@"
+fi
 if [[ ${1:-} == tools ]]; then
   shift
   exec python3 -I evals/tool_selection.py "$@"
