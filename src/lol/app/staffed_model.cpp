@@ -2,8 +2,8 @@
 
 #include "lol/agent/staffing.hpp"
 #include "lol/app/log.hpp"
-#include "lol/provider/error.hpp"
 #include "lol/provider/catalog.hpp"
+#include "lol/provider/error.hpp"
 #include "lol/provider/router.hpp"
 
 #include <algorithm>
