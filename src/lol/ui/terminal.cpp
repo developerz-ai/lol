@@ -15,6 +15,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <format>
 #include <optional>
 #include <string>
@@ -48,14 +49,35 @@ std::atomic<bool> g_atexit_registered{false};
 
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
-// Async-signal-safe: tcsetattr(3), tcflush(3), fcntl(2) and write(2) only. `cut_off`: nobody closed
-// the screen, so the cursor is in the middle of it.
+// Writes `bytes` without blocking for long. Another thread in the middle of a write (a frame, the
+// title) holds the terminal's write lock, and a non-blocking write then fails at once with EAGAIN:
+// so it tries again, 1 ms apart, for at most a second. A terminal that stopped reading costs that
+// second, not the exit. Async-signal-safe: write(2) and nanosleep(2) only.
+void write_soon(int fd, std::string_view bytes) noexcept {
+    constexpr int kTries = 1000;
+    for (int tries = 0; !bytes.empty() && tries < kTries;) {
+        const auto n = ::write(fd, bytes.data(), bytes.size());
+        if (n > 0) {
+            bytes.remove_prefix(static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EINTR) {
+            return;
+        }
+        ++tries;
+        const timespec pause{.tv_sec = 0, .tv_nsec = 1'000'000};
+        ::nanosleep(&pause, nullptr);
+    }
+}
+
+// Async-signal-safe: tcsetattr(3), tcflush(3), fcntl(2), write(2) and nanosleep(2) only. `cut_off`:
+// nobody closed the screen, so the cursor is in the middle of it.
 void restore_terminal(bool cut_off) noexcept {
     if (!g_restore.armed.exchange(false)) {
         return;
     }
-    // The mode first: it cannot block. The reset bytes are best effort and written non-blocking,
-    // so a terminal that stopped reading cannot hang the exit.
+    // The mode first: it cannot block. The reset bytes are written non-blocking, so a terminal that
+    // stopped reading cannot hang the exit.
     ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
     ::tcflush(g_restore.fd, TCIFLUSH); // the rest of a paste is no input for the shell
     // End a synchronized update and bracketed paste, reset colours, show the cursor. Not the scroll
@@ -70,7 +92,7 @@ void restore_terminal(bool cut_off) noexcept {
         return;
     }
     if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
-        [[maybe_unused]] const auto written = ::write(g_restore.fd, reset.data(), reset.size());
+        write_soon(g_restore.fd, reset);
         ::fcntl(g_restore.fd, F_SETFL, flags);
     }
 }

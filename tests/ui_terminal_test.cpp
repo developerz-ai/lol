@@ -11,7 +11,9 @@
 
 #include <array>
 #include <chrono>
+#include <string>
 #include <string_view>
+#include <thread>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -158,6 +160,37 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
     // The shell goes on below what was on the screen, and nothing moved the cursor to its top.
     CHECK(child.output().contains("\r\n\x1b[J"));
     CHECK_FALSE(child.output().contains("\x1b[r"));
+    CHECK(echo_on(child.slave()));
+}
+
+TEST_CASE("ui terminal: a fatal signal while another thread writes still ends paste mode",
+          "[ui][pty][concurrency]") {
+    test::PtyChild child{24, 80, [] {
+                             auto guard = TerminalGuard::install(STDIN_FILENO);
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             FdSink out{STDOUT_FILENO};
+                             if (!guard || !raw || !mark_pastes(out) || !out.write("raw\n")) {
+                                 return 3;
+                             }
+                             // Blocked: nobody reads yet. Inside write(2) it holds the
+                             // terminal's write lock, as a frame being drawn does.
+                             std::thread([] {
+                                 const std::string frame(1 << 20, 'x');
+                                 [[maybe_unused]] const auto n =
+                                     ::write(STDOUT_FILENO, frame.data(), frame.size());
+                             }).detach();
+                             std::this_thread::sleep_for(100ms);
+                             if (::raise(SIGTERM) != 0) {
+                                 return 6;
+                             }
+                             return 4; // not reached
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("raw"));
+    std::this_thread::sleep_for(300ms); // the signal comes while the frame is stuck
+    CHECK(child.wait_exit() == 128 + SIGTERM);
+    REQUIRE(child.output().contains("\x1b[?2004l"));
+    CHECK(child.output().rfind("\x1b[?2004l") > child.output().rfind("\x1b[?2004h"));
     CHECK(echo_on(child.slave()));
 }
 
