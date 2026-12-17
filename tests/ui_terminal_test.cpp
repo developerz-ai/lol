@@ -11,7 +11,9 @@
 
 #include <array>
 #include <chrono>
+#include <string>
 #include <string_view>
+#include <thread>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -158,6 +160,44 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
     // The shell goes on below what was on the screen, and nothing moved the cursor to its top.
     CHECK(child.output().contains("\r\n\x1b[J"));
     CHECK_FALSE(child.output().contains("\x1b[r"));
+    CHECK(echo_on(child.slave()));
+}
+
+TEST_CASE("ui terminal: a fatal signal while another writer holds the terminal still ends paste "
+          "mode",
+          "[ui][pty]") {
+    test::PtyChild child{24, 80, [] {
+                             auto guard = TerminalGuard::install(STDIN_FILENO);
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             FdSink out{STDOUT_FILENO};
+                             if (!guard || !raw || !mark_pastes(out) || !out.write("raw\n")) {
+                                 return 3;
+                             }
+                             // A frame being drawn: blocked, as nobody reads yet, and inside
+                             // write(2) it holds the terminal's write lock. A process, not a
+                             // thread: TSan allows no thread in a fork of a threaded process.
+                             const pid_t writer = ::fork();
+                             if (writer == 0) {
+                                 const std::string frame(std::size_t{1} << 20U, 'x');
+                                 [[maybe_unused]] const auto n =
+                                     ::write(STDOUT_FILENO, frame.data(), frame.size());
+                                 ::_exit(0);
+                             }
+                             if (writer < 0) {
+                                 return 5;
+                             }
+                             std::this_thread::sleep_for(100ms);
+                             if (::raise(SIGTERM) != 0) {
+                                 return 6;
+                             }
+                             return 4; // not reached
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("raw"));
+    std::this_thread::sleep_for(300ms); // the signal comes while the frame is stuck
+    CHECK(child.wait_exit() == 128 + SIGTERM);
+    REQUIRE(child.output().contains("\x1b[?2004l"));
+    CHECK(child.output().rfind("\x1b[?2004l") > child.output().rfind("\x1b[?2004h"));
     CHECK(echo_on(child.slave()));
 }
 
