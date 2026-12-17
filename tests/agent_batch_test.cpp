@@ -144,6 +144,13 @@ TEST_CASE("batch: calls open in order with their own ids, however the model spel
     auto opened = open_batch(call("b7", "batch", {{"calls", json::serialize(json::value(items))}}));
     REQUIRE(opened);
     REQUIRE(opened->size() == 3);
+    // The whole argument object sent as a string that holds a JSON string.
+    const auto twice =
+        json::serialize(json::value(json::serialize(json::value(json::object{{"calls", items}}))));
+    auto again = open_batch(
+        lol::provider::ToolCall{.id = "b8", .name = "batch", .args = {}, .raw_args = twice});
+    REQUIRE(again);
+    CHECK(again->size() == 3);
     CHECK((*opened)[0].id == "b7#1");
     CHECK((*opened)[0].name == "read");
     CHECK((*opened)[0].args.at("path") == "a");
@@ -413,4 +420,17 @@ TEST_CASE("batch: pictures follow the batch's one result, in call order", "[agen
     REQUIRE(second != nullptr);
     CHECK(first->base64 == "b1#1");
     CHECK(second->base64 == "b1#2");
+}
+
+TEST_CASE("batch: a label keeps at most 64 bytes of a call's name", "[agent]") {
+    const std::string name(5000, 'x');
+    const lol::provider::ToolCall inner_call{
+        .id = "b1#1", .name = name, .args = {}, .raw_args = {}};
+    std::vector<CallOutcome> outcomes{
+        CallOutcome{lol::provider::ToolResult{"b1#1", "unknown tool", true}, true}};
+    const std::vector<Ran> ran{Ran::ran};
+    const auto closed = close_batch(batch("b1", {}), std::span(&inner_call, 1), outcomes, ran);
+    CHECK(closed.result.content == "[1 " + std::string(64, 'x') + " · error]\nunknown tool");
+    const Opened opened{.calls = {inner_call}, .batch_of = {0}, .first_of = {0, 1}};
+    CHECK(label_bytes(opened) <= 64 + 24);
 }

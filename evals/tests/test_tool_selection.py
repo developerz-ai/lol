@@ -119,6 +119,10 @@ class TestScore(unittest.TestCase):
             [{"name": "read", "arguments": json.dumps({"path": "src/cli.cpp"})}])})
         self.assertEqual(self.score(case(), batch), (True, "read"))
 
+    def test_a_batch_in_any_case_with_null_args_opens(self):
+        batch = ts.Call("Batch", {"calls": [{"tool": "pr", "args": "null"}]})
+        self.assertEqual(self.score(case(expect=["pr:status"]), batch), (True, "pr:status"))
+
     def test_a_batch_passes_on_its_call_that_hits(self):
         c = case(args={"path": r"cli\.cpp"})
         batch = ts.Call("batch", {"calls": [{"tool": "bash", "args": {"command": "ls"}},

@@ -202,7 +202,7 @@ def opened(call: Call) -> list[Call]:
     `arguments`, `parameters` or `input`, strings that hold JSON parsed. lol runs them as if sent
     one by one. Any other call is itself, and so is a batch lol would refuse (empty, over
     BATCH_MAX, nested, a call without a tool or with args that are no object): it hits nothing."""
-    items = _unquoted(call.args.get("calls")) if call.name == "batch" else None
+    items = _unquoted(call.args.get("calls")) if (call.name or "").lower() == "batch" else None
     if not isinstance(items, list) or not 0 < len(items) <= BATCH_MAX:
         return [call]
     out = []
@@ -213,7 +213,8 @@ def opened(call: Call) -> list[Call]:
         if not isinstance(name, str) or not name or name.lower() == "batch":
             return [call]
         args = next((_unquoted(item[k]) for k in ("args", "arguments", "parameters", "input")
-                     if item.get(k) is not None), {})
+                     if item.get(k) is not None), None)
+        args = {} if args is None else args  # "null" parsed: no arguments, as lol reads it
         if not isinstance(args, dict):
             return [call]
         out.append(Call(name, args))

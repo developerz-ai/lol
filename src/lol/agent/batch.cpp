@@ -18,6 +18,13 @@ namespace {
 // "\n\n[10 " + " · skipped]\n" around a call's name, at most (the middle dot is two bytes).
 constexpr std::size_t kLabelOverhead = 24;
 
+// A call's name in its label, cut: a name of any length must not pass the step's output budget.
+constexpr std::size_t kLabelNameMax = 64;
+
+std::string_view label_name(std::string_view name) {
+    return name.substr(0, kLabelNameMax);
+}
+
 constexpr std::string_view kShape =
     R"(batch takes {"calls": [{"tool": "read", "args": {...}}, ...]})";
 
@@ -46,7 +53,8 @@ std::expected<boost::json::array, std::string> calls_of(const provider::ToolCall
     boost::json::value calls;
     if (!batch.raw_args.empty()) { // arguments that did not parse as an object
         std::error_code ec;
-        auto parsed = boost::json::parse(batch.raw_args, ec);
+        // A whole argument object sent as a JSON string inside the string is that object.
+        auto parsed = unquoted(boost::json::parse(batch.raw_args, ec));
         if (ec || !parsed.is_object()) {
             return std::unexpected(std::format("batch: arguments are no JSON object; {}", kShape));
         }
@@ -146,7 +154,7 @@ std::size_t label_bytes(const Opened& opened) {
     std::size_t n = 0;
     for (std::size_t i = 0; i < opened.calls.size(); ++i) {
         if (opened.batch_of[i] != kNoBatch) {
-            n += opened.calls[i].name.size() + kLabelOverhead;
+            n += label_name(opened.calls[i].name).size() + kLabelOverhead;
         }
     }
     return n;
@@ -178,8 +186,12 @@ Closed close_batch(const provider::ToolCall& batch,
                            : o.result.is_error    ? " · error"
                                                   : "";
         all_failed = all_failed && o.result.is_error;
-        closed.result.content += std::format(
-            "{}[{} {}{}]\n{}", i == 0 ? "" : "\n\n", i + 1, calls[i].name, mark, o.result.content);
+        closed.result.content += std::format("{}[{} {}{}]\n{}",
+                                             i == 0 ? "" : "\n\n",
+                                             i + 1,
+                                             label_name(calls[i].name),
+                                             mark,
+                                             o.result.content);
         if (o.image) {
             closed.images.push_back(std::move(*o.image));
         }
