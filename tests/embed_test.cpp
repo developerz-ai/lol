@@ -103,6 +103,9 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/commands/feature.md", "one `ask` when you have that tool");
     contains("prompts/system.md", "The one `ask` comes before the first change");
     contains("prompts/system.md", "never ask for a secret's value");
+    // Measured (evals/results/2026-12-17-early-readiness.md): naming the command that showed a
+    // need is met is what made a model report the missing key before its first edit.
+    contains("prompts/system.md", "each with the command whose output showed it is there");
     contains("prompts/subagent.md", "Never ask a question");
     // system.md leaves these out of the briefs because the wrapper puts them in every one.
     contains("prompts/subagent.md", "No git commands, no spawning agents");
