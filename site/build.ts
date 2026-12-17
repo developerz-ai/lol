@@ -156,7 +156,7 @@ export function build(out: string, releases: Release[] | null): string[] {
   ];
   const links: Pages = new Map(sections.flatMap(({ section, docs }) => pagesOf(section, docs)));
   const hasInstall = existsSync(join(ROOT, "install.sh"));
-  const desc = "lol: the autonomous coding agent CLI. One C++23 binary, any OpenAI/Anthropic-compatible provider, never asks.";
+  const desc = "lol: the autonomous coding agent CLI. One C++23 binary, any OpenAI/Anthropic-compatible provider; asks at most once, at the start.";
   const toc = (docs: Doc[], cur: Doc) =>
     docs.map((d) => `<li><a href="${d.slug}.html"${d === cur ? ' aria-current="page"' : ""}>${esc(d.title)}</a></li>`).join("");
   const pages: Page[] = [

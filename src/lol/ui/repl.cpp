@@ -29,6 +29,9 @@ constexpr long kCtrlS = 19;
 constexpr long kCtrlT = 20;
 constexpr long kEsc = 27;
 constexpr long kUp = IC_KEY_UP;
+constexpr long kDown = IC_KEY_UP + 1; // in the order of isocline's tty.h
+constexpr long kLeft = IC_KEY_UP + 2;
+constexpr long kRight = IC_KEY_UP + 3;
 
 std::string_view trim_left(std::string_view s) noexcept {
     const auto b = s.find_first_not_of(" \t");
@@ -179,6 +182,23 @@ std::string unmarked(std::string_view display) {
     return out;
 }
 
+std::optional<PicksKey> picks_key(long key) {
+    switch (key) {
+    case kUp:
+        return PicksKey::up;
+    case kDown:
+        return PicksKey::down;
+    case kLeft:
+        return PicksKey::left;
+    case kRight:
+        return PicksKey::right;
+    case kEnter:
+        return PicksKey::enter;
+    default:
+        return std::nullopt;
+    }
+}
+
 void complete_hook(ic_completion_env_t* cenv, const char* prefix) {
     const auto* repl = static_cast<const Repl*>(ic_completion_arg(cenv));
     for (const auto& c : repl->completions_for(prefix)) {
@@ -274,6 +294,10 @@ std::vector<Completion> Repl::completions_for(std::string_view before_cursor) co
 }
 
 void Repl::on_input(std::string_view input) {
+    if (input != typed_) { // it is called for every redraw
+        typed_ = input;
+        handler_.typing(input);
+    }
     if (auto r = screen_.input_changed(input); !r) {
         const std::scoped_lock lock{mutex_};
         screen_error_ = std::move(r.error());
@@ -299,6 +323,9 @@ void Repl::note(std::string_view text) {
 Repl::KeyAction
 Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_point now) {
     const bool empty = trim(input).empty() && input.find('\n') == std::string_view::npos;
+    if (const auto picks = picks_key(key); picks && input.empty() && handler_.pick(*picks)) {
+        return KeyAction::handled;
+    }
     switch (key) {
     case kEsc:
         if (!input.empty()) {
@@ -349,6 +376,11 @@ std::expected<void, Error> Repl::run() {
     const auto style = Style{.color = options_.color};
     const bool editing = can_edit(std::getenv("TERM")); // NOLINT(concurrency-mt-unsafe)
     while (true) {
+        // A new prompt starts empty, and no redraw says so before a key: the last line is gone.
+        if (!typed_.empty()) {
+            typed_.clear();
+            handler_.typing("");
+        }
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }

@@ -509,6 +509,30 @@ std::optional<PrEvent> pr_event(const provider::ToolCall& call,
     return std::nullopt;
 }
 
+bool changes_something(const provider::ToolCall& call) {
+    if (edits(call) || call.name == "undo" || call.name == "pr_write") {
+        return true;
+    }
+    if (call.name == "task") {
+        return arg(call, "role") != "explore";
+    }
+    if (call.name != "bash") {
+        return false;
+    }
+    const auto line = arg(call, "command");
+    const auto command = shell_line(line);
+    return std::ranges::any_of(
+        std::to_array<std::string_view>({"git commit",
+                                         "git push",
+                                         "git merge",
+                                         "git checkout -b",
+                                         "git switch -c",
+                                         "git worktree add",
+                                         "gh pr create",
+                                         "gh pr merge"}),
+        [&](std::string_view name) { return command_args(command, name).has_value(); });
+}
+
 std::optional<EditFact> edit_fact(const provider::ToolCall& call,
                                   const provider::ToolResult& result) {
     if (result.is_error || !edits(call)) {

@@ -1061,6 +1061,7 @@ std::expected<void, Error> Session::resume_model(const std::string& model) {
 
 std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     fanout_.scrub_with(*scrubber_);
+    fanout_.add(facts_); // first: what the others show may follow from it
     if (ui != nullptr) {
         fanout_.add(*ui);
     }
@@ -1770,7 +1771,8 @@ Outcome Session::run_input(const std::string& line, const agent::Invocation& inv
                         .done_when = {},
                         .gaps = {},
                         .model = std::move(prepared->model),
-                        .judged = prepared->judged}});
+                        .judged = prepared->judged},
+                .fresh = true});
 }
 
 Outcome Session::continue_run() {
@@ -1849,6 +1851,20 @@ Outcome Session::run(Work work) {
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
     bool at_work = false; // its record is complete, so what changes from here on is the run's
+    facts_.begin();
+    std::optional<agent::Asking> asking;
+    if (asker_ != nullptr) {
+        asking.emplace(
+            *asker_,
+            work.fresh,
+            work.run.decided,
+            [this] { return facts_.work_begun(); },
+            [this](std::string_view text) { return scrub_text(*scrubber_, text); });
+    }
+    // Without `ask` (-p, a woken run) the picks it was started with stay with it.
+    const auto decided = [&asking, &work] {
+        return asking ? asking->decisions() : work.run.decided;
+    };
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
@@ -1864,13 +1880,17 @@ Outcome Session::run(Work work) {
                                   .judged = judged,
                                   .user_work = work.run.user_work,
                                   .start_commit = work.run.start_commit,
-                                  .stop_commit = work.run.stop_commit});
+                                  .stop_commit = work.run.stop_commit,
+                                  .decided = decided()});
     };
     std::vector<agent::LocalTool> local{with_catalog(hive_->task_tool()), hive_->send_tool("main")};
     if (judged) {
         local.push_back(agent::done_when_tool(goal));
     }
     local.push_back(with_catalog(staff_board_->tool()));
+    if (asking) {
+        local.push_back(asking->tool());
+    }
     agent::ToolSet tools(*main_tools_.toolbox, std::move(local));
     Checkpointing observer(
         fanout_,
@@ -2066,7 +2086,8 @@ Outcome Session::run(Work work) {
                         // A cap is the user's: a resume must not spend past it by itself.
                         .paused = out.paused || out.exit == Exit::budget,
                         .user_work = work.run.user_work,
-                        .start_commit = work.run.start_commit};
+                        .start_commit = work.run.start_commit,
+                        .decided = decided()};
         if (!work.wake) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {
@@ -2153,6 +2174,10 @@ std::string Session::work_json() {
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
     if (state.run) {
         scrub(state.run->goal);
+        for (auto& d : state.run->decided) {
+            scrub(d.question);
+            scrub(d.answer);
+        }
         std::ranges::for_each(state.run->done_when, scrub);
         std::ranges::for_each(state.run->gaps, scrub);
     }

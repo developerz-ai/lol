@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/ask.hpp"
 #include "lol/guards/user_work.hpp"
 #include "lol/tools/state.hpp"
 
@@ -23,8 +24,9 @@ struct Unfinished {
     bool paused = false;
     // What was uncommitted when it first started, however often it stops; unset until it did.
     std::optional<guards::UserWork> user_work{};
-    std::string start_commit{}; // what its changes are measured from
-    std::string stop_commit{};  // HEAD when it stopped; empty: not known
+    std::string start_commit{};             // what its changes are measured from
+    std::string stop_commit{};              // HEAD when it stopped; empty: not known
+    std::vector<agent::Decision> decided{}; // the picks at its start: it is not asked again
 
     bool operator==(const Unfinished&) const = default;
 };

@@ -2,7 +2,7 @@
 
 <p align="center"><strong>Life's too short to guide AIs.</strong><br>
 The coding agent CLI for busy (and lazy) devs.<br>
-Give it a goal. It plans, builds, verifies, ships, and tells you what it did. It never asks.</p>
+Give it a goal. It plans, builds, verifies, ships, and tells you what it did. If it must ask, it asks once, at the start, then never again.</p>
 
 <p align="center">
 <a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/developerz-ai/lol/actions/workflows/ci.yml/badge.svg"></a>
@@ -17,7 +17,7 @@ Give it a goal. It plans, builds, verifies, ships, and tells you what it did. It
 ❯ /goal a dashboard for my sales numbers
   spec → plan → plan PR merged → build with subagents → PRs merged → deployed → checked live
 ```
-One run, no questions. Typing the idea without `/goal` works too. Small tasks go straight to building.
+One run; if it must ask you something, it does so before it starts. Typing the idea without `/goal` works too. Small tasks go straight to building.
 
 Overrides: `/planx` plan only · `/feature` build only · `/init` set up a repo · `/resume` latest 4 sessions · `/model` pick the model.
 

@@ -97,10 +97,15 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
                                   .incomplete = "why",
                                   .as_of = 1'797'400'000'123'456'789},
                           .start_commit = "abc123",
-                          .stop_commit = "def456"},
+                          .stop_commit = "def456",
+                          .decided = {{.question = "q?", .answer = "yes", .by_user = true},
+                                      {.question = "r", .answer = "no"}}},
         .todo = {{.text = "t", .status = tools::TodoStatus::done}}};
     const auto back = work_state_from(to_json(state));
     CHECK(back.run == state.run);
+    // A compaction may have dropped the answers: whoever goes on is told again.
+    const auto told = back.run.transform([](const auto& run) { return after_resume(run, ""); });
+    CHECK(told.value_or("").contains("- q? yes\n- r: no (default)"));
     REQUIRE(back.todo.size() == 1);
     CHECK(back.todo.front().text == "t");
     CHECK(back.todo.front().status == tools::TodoStatus::done);

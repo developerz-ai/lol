@@ -19,7 +19,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 - Docs, README or prompts describing unbuilt behaviour as existing.
 
 **Yolo only (decision 002)**
-- Any permission system, approval prompt, allow/deny list, ask-user tool, hook mechanism, settings UI, prompt-injection filter or "safe mode". The only brakes are the hygiene guards (`docs/idea/09-hygiene.md`) and the one stop: spending money.
+- Any permission system, approval prompt, allow/deny list, ask-user tool other than `ask` (decision 002), hook mechanism, settings UI, prompt-injection filter or "safe mode". The only brakes are the hygiene guards (`docs/idea/09-hygiene.md`) and the one stop: spending money.
 - A mid-run question to the user, or a code path where a run can stall waiting on a human (the only exception: `/planx` up-front picks, bounded by a timeout, never in `-p`).
 
 **Resource lifetimes (RAII everything)**

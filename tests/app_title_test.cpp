@@ -26,6 +26,9 @@ TEST_CASE("app: title_text follows the fleet layout", "[app]") {
     s.state = RunState::parked;
     s.reason = "14:05";
     CHECK(title_text(s) == "⏸ lol · treasury · resumes 14:05");
+    s.state = RunState::asking;
+    s.reason = "2 picks";
+    CHECK(title_text(s) == "? lol · treasury · 2 picks");
     s.state = RunState::done;
     CHECK(title_text(s) == "✓ lol · treasury · done");
     s.state = RunState::blocked;
@@ -39,5 +42,6 @@ TEST_CASE("app: the bell rings once on entering a final state", "[app]") {
     CHECK(rings_bell(RunState::working, RunState::done));
     CHECK(rings_bell(RunState::working, RunState::blocked));
     CHECK(rings_bell(RunState::working, RunState::stopped));
+    CHECK(rings_bell(RunState::working, RunState::asking)); // someone has to look
     CHECK_FALSE(rings_bell(RunState::done, RunState::done));
 }

@@ -85,6 +85,13 @@ ReplDesk::ReplDesk(Deps deps)
     , open_(std::move(deps.open))
     , completions_(std::move(deps.completions))
     , line_(std::make_shared<Line>(this))
+    , picks_({.clean = [this](std::string_view text) { return clean(text); },
+              .changed =
+                  [this] {
+                      const std::scoped_lock lock(mutex_);
+                      poke_locked();
+                  },
+              .decided = [this](const auto& decisions) { decided(decisions); }})
     , schedule_(pulse_interval())
     , pulser_(session_.io().get_executor(),
               session_.hub(),
@@ -97,6 +104,7 @@ ReplDesk::ReplDesk(Deps deps)
     }
     // The session may still be calling an old waker when this desk goes: it reaches the desk only
     // through `line_`, which the destructor cuts.
+    session_.ask_at(&picks_);
     session_.on_wake([line = line_] {
         const std::scoped_lock lock(line->mutex);
         if (line->desk != nullptr) {
@@ -129,6 +137,7 @@ void ReplDesk::leave() {
     session_.stop_all();
     wake_.notify_all();
     worker_.join();
+    session_.ask_at(nullptr);
     if (shell_.joinable()) {
         shell_.join();
     }
@@ -220,9 +229,21 @@ void ReplDesk::submit(ui::Input input) {
         }
         break;
     case K::prompt:
+        if (picks_.answer(input.text)) {
+            return;
+        }
         break;
     }
     enqueue(input);
+}
+
+void ReplDesk::decided(const std::vector<agent::Decision>& decisions) {
+    std::vector<std::string> lines;
+    for (const auto& d : decisions) {
+        lines.push_back(brief(agent::decision_line(d)));
+        say("decided: " + lines.back());
+    }
+    board_.decide(std::move(lines));
 }
 
 void ReplDesk::enqueue(const ui::Input& input) {
@@ -449,6 +470,12 @@ void ReplDesk::run(const Job& job) {
         board_.begin(brief(goal), job.command, session_.ledger().totals());
         if (goes_on) {
             board_.seed_todo(session_.todo());
+            std::vector<std::string> lines;
+            std::ranges::transform(
+                unfinished->decided, std::back_inserter(lines), [this](const auto& d) {
+                    return brief(agent::decision_line(d));
+                });
+            board_.decide(std::move(lines));
         }
         const std::scoped_lock lock(mutex_);
         schedule_ = ui::PulseSchedule{pulse_interval()};
@@ -995,6 +1022,7 @@ void ReplDesk::wait_tick(const std::stop_token& stop) {
 std::vector<std::string> ReplDesk::frame_locked(const ui::RunView& view) const {
     std::vector<std::string> frame;
     const bool running = has_run_locked();
+    frame = picks_.render(width(), style_); // none, most of the time
     if (compacting_) {
         frame.emplace_back(" ● compacting the conversation · Esc stops it");
     } else if (running) {
@@ -1033,6 +1061,10 @@ TitleState ReplDesk::title_locked(const ui::RunView& view) const {
     // How a run ended shows, and rings, once the REPL takes what runs between two.
     t.state = running_ && !compacting_ ? RunState::working : state_;
     t.reason = state_reason_;
+    if (const auto n = picks_.waiting(); n > 0) {
+        t.state = RunState::asking;
+        t.reason = std::format("{} pick{}", n, n == 1 ? "" : "s");
+    }
     if (t.state != RunState::working) {
         return t;
     }

@@ -1,6 +1,6 @@
 # lol
 
-The coding agent CLI for busy devs: one C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, never asks.
+The coding agent CLI for busy devs: one C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, asks at most once, at the start.
 
 **Status `As of 2026-12-16`:** v0.1: every module is on main and wired in `src/lol/app/` (REPL, `-p`, `--json`, `-w`, resume, the five commands, MCP, `lol update`). Not built yet, marked "planned" where the spec covers it: auto model staff, provider failover and fuel pools, suggesting or pruning merged worktrees, the `ask` tool. Known gaps: `docs/idea/00-thesis.md` § Limits. Never describe unbuilt behaviour as existing.
 

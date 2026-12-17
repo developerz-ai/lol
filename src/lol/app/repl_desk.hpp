@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/app/error.hpp"
+#include "lol/app/picks_screen.hpp"
 #include "lol/app/pulser.hpp"
 #include "lol/app/run_board.hpp"
 #include "lol/app/screen_observer.hpp"
@@ -68,6 +69,10 @@ public:
     void key(ui::ReplKey key) override;
     [[nodiscard]] std::optional<std::string> recall() override;
     [[nodiscard]] bool busy() const override;
+
+    [[nodiscard]] bool pick(ui::PicksKey key) override { return picks_.key(key); }
+
+    void typing(std::string_view input) override { picks_.typing(input); }
 
     [[nodiscard]] bool leaving() const override { return next_ != nullptr; }
 
@@ -142,6 +147,7 @@ private:
     void finish_run();
     void start_locked(Job job);
     void enqueue(const ui::Input& input);
+    void decided(const std::vector<agent::Decision>& decisions);
     void deliver_locked();
     void sync_locked();
     void take_back_locked();
@@ -204,6 +210,7 @@ private:
     };
 
     std::shared_ptr<Line> line_;
+    PicksScreen picks_; // has a lock of its own, taken under mutex_ and never the other way round
 
     // Set without mutex_: the session may call back while this thread is inside it.
     std::atomic<bool> woken_{false}; // something for main arrived and no run is there to read it

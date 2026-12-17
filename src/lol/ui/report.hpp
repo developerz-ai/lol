@@ -30,6 +30,7 @@ struct Report {
     std::uint64_t tokens = 0;
     std::uint64_t tokens_subs = 0;
     Cost cost{};
+    std::vector<std::string> decided{};  // what the user was asked at the start, and the answer
     std::vector<std::string> changed{};  // `src/x.cpp, src/y.cpp (+312 −40, 9 files)`
     std::vector<std::string> verified{}; // `ctest (green)`: the commands and their result
     std::vector<PrOutcome> prs{};
