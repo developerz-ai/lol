@@ -270,17 +270,20 @@ void Screen::set_frame(std::vector<std::string> lines) {
 
 void Screen::set_title(std::string_view title) {
     const std::scoped_lock lock{mutex_};
-    title_ = text::sanitize(title);
+    auto next = text::sanitize(title);
+    title_moved_ = title_moved_ || next != title_;
+    title_ = std::move(next);
 }
 
 std::expected<void, Error> Screen::paint_locked() {
-    if (title_ != drawn_title_) {
+    if (title_ != drawn_title_ || title_moved_) {
         const std::string keep = drawn_title_.empty() ? "\x1b[22;2t" : "";
         auto osc = keep + "\x1b]2;" + title_ + "\x07";
         if (auto r = emit(osc); !r) {
             return r;
         }
         drawn_title_ = title_;
+        title_moved_ = false;
     }
     ++frames_;
     const auto shown = fit();
