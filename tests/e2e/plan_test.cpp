@@ -236,7 +236,7 @@ TEST_CASE("e2e: a plan whose PR merged is compacted once, before the first slice
            done()});
     const auto session = r.open();
     r.watch.at = "merge";
-    r.watch.then = [&] { session->queue("QUEUED-LINE"); };
+    r.watch.then = [&] { session->queue("QUEUED-LINE", "QUEUED-LINE"); };
     const auto out = session->run_line("build THE-GOAL");
     INFO(out.report);
     CHECK(out.exit == app::Exit::done);

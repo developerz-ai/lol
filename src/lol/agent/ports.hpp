@@ -132,8 +132,6 @@ enum class AgentPhase { start, done, failed };
 
 struct Verdict;
 
-// What the UI and the session log see. Called from any agent's strand: implementations are
-// thread-safe. Every method has a no-op default so a sink overrides only what it shows.
 // Where one phase of a run ends and the next begins with a smaller context (docs/idea/03
 // § Compaction: a plan that landed, before its build). Who runs the agent decides when.
 class HandOver {
@@ -147,6 +145,8 @@ public:
     virtual void done(std::int64_t before, std::expected<std::int64_t, Failure> after) = 0;
 };
 
+// What the UI and the session log see. Called from any agent's strand: implementations are
+// thread-safe. Every method has a no-op default so a sink overrides only what it shows.
 class Observer {
 public:
     virtual ~Observer() = default;
