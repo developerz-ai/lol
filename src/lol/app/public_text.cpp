@@ -20,6 +20,7 @@ constexpr std::string_view kPrivate = "…";
 
 constexpr std::array kShapes{
     "agents/mcp shutdown: {e}"sv,
+    "asking again: {e}"sv,
     "autocompact setting: {e}"sv,
     "bell: {e}"sv,
     "exit: agents and mcp stopped after {n} ms"sv,
@@ -35,6 +36,7 @@ constexpr std::array kShapes{
     "kv get {}: {e}"sv,
     "kv put {}: {e}"sv,
     "listing {e}"sv,
+    "log: {e}"sv,
     "--max-cost reached: ${n}"sv,
     "--max-cost: listing {} failed: {e}"sv,
     "mcp: configuration reloaded"sv,
@@ -70,7 +72,10 @@ constexpr std::array kShapes{
     "unused session: {e}"sv,
     "update check: {e}"sv,
     "usage record: {e}"sv,
+    "waiting for {}: {e}"sv,
     "worktrees: cannot lock {}: {e}"sv,
+    "{} refused its key, and no new one came: {e}"sv,
+    "{} refused its key: going on with a new one from its command"sv,
     "{} stays open to other users: {e}"sv,
     "{n} log lines lost before the one above: {e}"sv,
     "{w}: {e}"sv, // a background task; the last, as it takes any `a: b`
