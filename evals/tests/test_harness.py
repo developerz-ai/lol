@@ -222,7 +222,9 @@ class TestHarness(unittest.TestCase):
     def test_a_ledger_gone_after_the_start_stops_the_run(self):
         os.environ["HOME"] = str(self.fx.tmp)
         spend = harness.Spend(1.0, "ledger")  # no lol has run here yet: nothing spent
+        self.assertAlmostEqual(spend.remaining(), 1.0)  # before the first attempt: still none
         self.ledger(0.2)
+        spend.record(harness.Usage(cost_usd=0.2))
         self.assertAlmostEqual(spend.remaining(), 0.8)
         (self.fx.tmp / ".lol/lol.db").unlink()
         with contextlib.redirect_stderr(io.StringIO()), \

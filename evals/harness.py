@@ -998,6 +998,7 @@ class Spend:
         self.billing = billing
         self.reported = 0.0
         self.unknown = False  # some attempt's cost was not reported
+        self._attempted = False  # an attempt ran: from then on its costs must be in the ledger
         self._key_start = None
         if billing:
             self._key_start = self._billed(started=False)
@@ -1051,6 +1052,7 @@ class Spend:
         return None
 
     def record(self, usage: Usage) -> None:
+        self._attempted = True
         if usage.cost_usd is None:
             self.unknown = True
         else:
@@ -1059,7 +1061,7 @@ class Spend:
     def spent(self) -> float:
         """What the run has cost so far; raises when that cannot be established."""
         if self._key_start is not None:
-            now = self._billed()
+            now = self._billed(started=self._attempted)
             if now is None:
                 raise SpendCapError("what was billed cannot be read: the --max-cost cap "
                                     "cannot be enforced, run stopped")
