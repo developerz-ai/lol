@@ -42,6 +42,20 @@ struct UserWork {
 // and nothing is refused for their uncommitted work.
 [[nodiscard]] bool asks_to_remove(std::string_view words);
 
+// The same of a request and of the lines typed while it runs, as long as they are not taken back.
+class RemovalAsked {
+public:
+    // A request starts; the last `unread` lines typed are still to be read in it.
+    void begin(std::string_view goal, std::size_t unread);
+    void typed(std::string_view line);
+    void recalled(); // the last line typed
+    [[nodiscard]] bool any() const;
+
+private:
+    bool goal_ = false;
+    std::vector<bool> lines_{}; // in the order typed
+};
+
 enum class Glob : std::uint8_t {
     shell,    // `*` stays in one path component
     pathspec, // git's: `*` crosses them

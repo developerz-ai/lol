@@ -476,8 +476,8 @@ private:
                                                      std::filesystem::path cwd);
     // What bash must not lose; null when the user asked for a removal.
     [[nodiscard]] std::shared_ptr<const guards::UserWork> user_work() const;
-    // With the tools, as of now. `goal`: the user's words, which may ask for a removal.
-    void share_user_work(guards::UserWork work, std::string_view goal);
+    // With the tools, as of now.
+    void share_user_work(guards::UserWork work);
 
     struct RepoProbe {
         std::future<agent::Environment> environment;
@@ -515,7 +515,9 @@ private:
     // Of the current request, kept between two: background agents still work then. Guarded by
     // agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
-    bool asked_to_remove_ = false;     // the user's words ask for it: bash refuses nothing for it
+    guards::RemovalAsked asked_to_remove_; // guarded by agent_mutex_; bash then refuses nothing
+    // A queued line and what it asks for come and go together. Taken before agent_mutex_.
+    std::mutex queue_mutex_;
     bool end_saved_ = true;            // the last run's end is in lol.db
     std::string end_status_;           // what its status is to be, when it is not
     agent::CompactPolicy autocompact_; // guarded by agent_mutex_

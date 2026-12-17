@@ -289,3 +289,35 @@ TEST_CASE("guards: a pasted log of megabytes is read in one pass", "[guards]") {
     CHECK_FALSE(asks_to_remove(log));
     CHECK(asks_to_remove(log + "now delete notes.txt"));
 }
+
+TEST_CASE("user work: a line taken back asks for nothing any more", "[guards]") {
+    lol::guards::RemovalAsked asked;
+    asked.begin("explain calc.py", 0);
+    CHECK_FALSE(asked.any());
+    asked.typed("delete notes.txt");
+    CHECK(asked.any());
+    asked.recalled();
+    CHECK_FALSE(asked.any());
+
+    asked.typed("delete notes.txt");
+    asked.typed("and say hello");
+    asked.recalled();
+    CHECK(asked.any()); // the one before it still stands
+}
+
+TEST_CASE("user work: what a line asks for counts in the run that reads it", "[guards]") {
+    lol::guards::RemovalAsked asked;
+    asked.begin("explain calc.py", 0);
+    asked.typed("delete notes.txt");
+    asked.begin("add a test", 1); // the last run ended before it read the line
+    CHECK(asked.any());
+    asked.typed("delete more"); // while lol records what is uncommitted
+    asked.recalled();
+    CHECK(asked.any());
+    asked.begin("add another", 0); // read since
+    CHECK_FALSE(asked.any());
+    asked.recalled(); // nothing is left to take back
+    CHECK_FALSE(asked.any());
+    asked.begin("clean up", 3);
+    CHECK(asked.any());
+}

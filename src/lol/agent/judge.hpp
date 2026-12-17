@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -35,7 +36,7 @@ struct Verdict {
 // One tool call of the run and what came back: a fact the judge can hold a claim against.
 struct CommandRecord {
     std::string agent;
-    std::string command;     // of bash; of any other tool its arguments
+    std::string command;     // of bash; of any other tool its arguments. CommandLog cuts a long one
     int exit_code = 0;       // of bash; of any other tool 1 = it failed
     std::uint64_t epoch = 0; // the change epoch when it started; an edit after it → stale
     std::string tool = "bash";
@@ -73,6 +74,7 @@ public:
 private:
     mutable std::mutex mu_;
     std::vector<CommandRecord> records_;
+    std::set<std::uint64_t> facts_; // of this request's records
     std::size_t earlier_ = 0;
     std::uint64_t epoch_ = 0;
 };
@@ -142,8 +144,8 @@ private:
 class Judge {
 public:
     // `prompt` = prompts/judge.md; `model` = the judge role's model.
-    // `redact`: what every piece of evidence goes through, since tool output may hold a key and
-    // the judge may be another provider than the one that saw it.
+    // `redact`: what the goal, its items and the evidence go through: any of them may hold a key,
+    // and the judge may be another provider than the one that saw it.
     using Redact = std::function<std::string(std::string_view)>;
 
     Judge(Model& provider, std::string model, std::string prompt, Redact redact = {})
