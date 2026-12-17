@@ -280,25 +280,25 @@ TEST_CASE("app facts: a push that deletes or forces is named next to the PR", "[
                                    "git push --force-with-lease",
                                    "git push -f"}) {
         CHECK(summary(loud) == "#7 opened · " + std::string{loud});
+    }
+}
 
-        TEST_CASE("app facts: looking around does not begin the work, a first change does",
-                  "[app]") {
-            for (const auto& look : {call("bash", R"({"command":"git status && gh auth status"})"),
-                                     call("bash", R"({"command":"git log | grep 'git commit'"})"),
-                                     call("done_when", R"({"items":["x"]})"),
-                                     call("task", R"({"role":"explore","prompt":"p"})"),
-                                     call("read", R"({"path":"a"})")}) {
-                INFO(look.name << " " << boost::json::serialize(look.args));
-                CHECK_FALSE(changes_something(look));
-            }
-            for (const auto& change :
-                 {call("edit", R"({"path":"a"})"),
-                  call("write", R"({"path":"a"})"),
-                  call("pr_write", R"({"action":"create"})"),
-                  call("task", R"({"role":"worker","prompt":"p"})"),
-                  call("bash", R"({"command":"cd a && git switch -c feat/x"})"),
-                  call("bash", R"({"command":"git add -A; git commit -m x"})")}) {
-                INFO(change.name << " " << boost::json::serialize(change.args));
-                CHECK(changes_something(change));
-            }
-        }
+TEST_CASE("app facts: looking around does not begin the work, a first change does", "[app]") {
+    for (const auto& look : {call("bash", R"({"command":"git status && gh auth status"})"),
+                             call("bash", R"({"command":"git log | grep 'git commit'"})"),
+                             call("done_when", R"({"items":["x"]})"),
+                             call("task", R"({"role":"explore","prompt":"p"})"),
+                             call("read", R"({"path":"a"})")}) {
+        INFO(look.name << " " << boost::json::serialize(look.args));
+        CHECK_FALSE(changes_something(look));
+    }
+    for (const auto& change : {call("edit", R"({"path":"a"})"),
+                               call("write", R"({"path":"a"})"),
+                               call("pr_write", R"({"action":"create"})"),
+                               call("task", R"({"role":"worker","prompt":"p"})"),
+                               call("bash", R"({"command":"cd a && git switch -c feat/x"})"),
+                               call("bash", R"({"command":"git add -A; git commit -m x"})")}) {
+        INFO(change.name << " " << boost::json::serialize(change.args));
+        CHECK(changes_something(change));
+    }
+}
