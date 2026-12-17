@@ -32,8 +32,8 @@ public:
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override { return base_.defs(); }
 
-    [[nodiscard]] bool parallel_safe(std::string_view name) const override {
-        return base_.parallel_safe(name);
+    [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override {
+        return base_.parallel_safe(call);
     }
 
     boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,

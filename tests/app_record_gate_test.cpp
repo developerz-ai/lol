@@ -35,7 +35,9 @@ public:
 
     [[nodiscard]] std::vector<lol::provider::ToolDef> defs() const override { return {}; }
 
-    [[nodiscard]] bool parallel_safe(std::string_view /*name*/) const override { return true; }
+    [[nodiscard]] bool parallel_safe(const lol::provider::ToolCall& /*call*/) const override {
+        return true;
+    }
 
     asio::awaitable<lol::agent::CallOutcome> call(const lol::provider::ToolCall& /*call*/,
                                                   const lol::agent::CallContext& /*ctx*/) override {
