@@ -2,6 +2,7 @@
 
 #include "lol/config/env.hpp"
 #include "lol/config/error.hpp"
+#include "lol/proc/spawn.hpp"
 
 #include <chrono>
 #include <expected>
@@ -25,7 +26,9 @@ inline constexpr std::chrono::milliseconds kKeyCommandTimeout{30'000};
 // corrupt the REPL), stdout is captured (capped at 64 KiB). One deadline covers reading and exit;
 // on any failure the whole group is killed, so no helper outlives it. An error names neither the
 // command (it may carry a credential) nor its output.
-[[nodiscard]] CommandRunner shell_runner(std::chrono::milliseconds timeout = kKeyCommandTimeout);
+// `watch` is told of its group, so that a command still waiting for input ends with lol.
+[[nodiscard]] CommandRunner shell_runner(proc::GroupWatch watch = {},
+                                         std::chrono::milliseconds timeout = kKeyCommandTimeout);
 
 // Turns key specs into key values: a literal as is, `$VAR` from the environment, `!command` by
 // running it once (the app holds one resolver per process). A successful command output is cached

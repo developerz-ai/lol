@@ -1,3 +1,4 @@
+#include "lol/app/guard.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
@@ -96,7 +97,8 @@ public:
 
     // The provider's model ids, its key resolved from the spec.
     std::expected<std::vector<std::string>, std::string> list(const config::Provider& p) {
-        config::KeyResolver keys(config::process_env(), config::shell_runner());
+        config::KeyResolver keys(config::process_env(),
+                                 config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
         ModelHub hub({p},
                      keys,
                      HubDeps{.transport = transport_,
@@ -128,7 +130,11 @@ private:
         , catalog_(transport_, cache_, clock_)
         , kv_db_(std::move(kv_db))
         , work_(asio::make_work_guard(io_))
-        , thread_([this] { io_.run(); }) {}
+        , thread_([this] { io_.run(); }) {
+        if (!guard_) {
+            log::warn("process guard: {}; a key command may outlive a Ctrl-C", guard_.error());
+        }
+    }
 
     static net::ClientOptions options() {
         net::ClientOptions o{};
@@ -136,6 +142,9 @@ private:
         return o;
     }
 
+    // First, before any thread exists: the guard is a fork. Without one a key command that waits
+    // for input would outlive a Ctrl-C.
+    std::expected<ProcessGuard, std::string> guard_ = ProcessGuard::start();
     // Declared before the client: its pooled sockets must die before their io_context.
     asio::io_context io_;
     net::HttpsClient client_;

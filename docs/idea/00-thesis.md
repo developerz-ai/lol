@@ -53,7 +53,7 @@ Known gaps:
 - `--max-cost` can't count a reply that comes without token usage, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list expires, within 24 h. If the cost of any reply is unknown, the total stays blank.
 - `--json`: the `usage` events add up to less than the run cost ([15 § 6](15-contracts.md)).
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.
-- A lol that is killed in the instant after it starts a command can leave that command running.
+- A lol that is killed in the instant after one of its tools starts a command can leave running what that command had put in the background by then.
 - Signed URLs in tool output and logs are not recognised as secrets.
 - The first use of a provider loads its model list, up to 5 s; a git that hangs can hold the REPL's start for 10 s.
 - Tool output reaches the model's provider as it is: a command that prints a key shows it to that provider ([02](02-providers-and-profiles.md)).

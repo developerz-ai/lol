@@ -1,0 +1,34 @@
+#pragma once
+
+#include <sys/types.h>
+
+#include <expected>
+#include <functional>
+#include <string>
+#include <vector>
+
+// A leaf, like simd: any module may start a program with it, it uses none.
+namespace lol::proc {
+
+// Who is told of a program's process group, so that it ends with lol. `started` is called before
+// the program runs, `ended` before its leader is reaped: after that the id may be another group's.
+struct GroupWatch {
+    std::function<void(pid_t)> started{};
+    std::function<void(pid_t)> ended{};
+};
+
+struct Program {
+    std::string exe; // a path: no PATH lookup here
+    std::vector<std::string> argv;
+    std::vector<std::string> env;
+    std::string cwd{}; // empty: lol's
+    int out = -1;      // -1: /dev/null, like stdin
+    int err = -1;
+};
+
+// Starts `program` as the leader of a process group of its own. It runs only once `watch.started`
+// has returned; should lol die before, it never does. The leader's pid, which the caller reaps
+// after telling `watch.ended`; or the errno that kept the program from starting.
+[[nodiscard]] std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch);
+
+} // namespace lol::proc

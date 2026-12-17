@@ -78,6 +78,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **Non-interactive env** on every child: `CI=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `PAGER=cat`, `DEBIAN_FRONTEND=noninteractive`, `NO_COLOR=1`, `TERM=dumb`, `npm_config_yes=true` | no pagers, no prompts, no ANSI noise in tool output |
 | **Children get `nice 5`** (heavy commands `nice 10`) | the REPL and your editor stay responsive while gates run |
 | **`PR_SET_PDEATHSIG(SIGKILL)` (Linux) on long-lived children** (MCP servers, background tasks) | lol dying (kill -9) takes its children with it |
+| **A program outside the tools (`git`, `gh`, `!cmd`, a key command) waits before its exec until the process guard knows its group** | lol killed between the fork and the note to the guard leaves nothing running; until the exec `PR_SET_PDEATHSIG` covers the child, after it the guard covers the whole group and asks with TERM first |
 | **Background tasks tracked in a table; all killed on session exit** (RAII owner per task) | the "leaked dev server ate the RAM" incident class |
 | **Reap with Asio `signal_set(SIGCHLD)` + `waitpid(WNOHANG)` loop** | no zombies, no blocking waits |
 | **Raise `RLIMIT_NOFILE` to the hard limit at startup** | many MCP servers + subagents + pooled sockets won't hit 1024 |
