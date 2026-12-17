@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <format>
 #include <initializer_list>
@@ -80,7 +81,9 @@ void skip_blank(std::string_view& command) {
     }
 }
 
-ShellLine shell_line(std::string_view line) {
+// `nest`: a `"$(…` is a shell of its own, part of its word. Off when its parentheses never close
+// (`${x%(*}` opens one): the line is read again without it.
+ShellLine shell_line(std::string_view line, bool nest = true) {
     while (!line.empty() && std::string_view{" \t\n"}.contains(line.back())) {
         line.remove_suffix(1);
     }
@@ -103,7 +106,7 @@ ShellLine shell_line(std::string_view line) {
         const char next = i + 1 < line.size() ? line[i + 1] : '\0';
         if (c == '\\' && quote != '\'') {
             ++i;
-        } else if (quote == '"' && c == '$' && next == '(') {
+        } else if (nest && quote == '"' && c == '$' && next == '(') {
             nested.push_back(0);
             quote = 0;
             ++i;
@@ -154,6 +157,9 @@ ShellLine shell_line(std::string_view line) {
             i += both ? 1 : 0;
             begin = i + 1;
         }
+    }
+    if (!nested.empty()) {
+        return shell_line(line, false);
     }
     cut(line.size());
     return out;
@@ -338,8 +344,11 @@ bool is_final(std::span<const std::string> words, int depth) {
             runner = &*found;
         } else if (runner != nullptr && word.starts_with('-')) {
             skip = word.size() == 2 && runner->with_value.contains(word[1]) ? 2 : 1;
-        } else if (!(word.contains('=') && !word.starts_with('-')) && // `A=1 rm`
-                   !(runner != nullptr && runner->name == "timeout" &&
+        } else if (!(word.contains('=') &&
+                     !word.starts_with('-')) && // `A=1 rm`
+                                                // The value of a long option (`--max-procs 4`) or a
+                                                // duration (`timeout 5m`).
+                   !(runner != nullptr && std::isdigit(static_cast<unsigned char>(word[0])) != 0 &&
                      word.find_first_not_of("0123456789.smhd") == word.npos)) {
             break;
         }

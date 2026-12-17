@@ -217,6 +217,18 @@ TEST_CASE("app facts: the line names what was taken away, wherever it stands in 
               .summary == "#7 opened · rm -rf w");
 }
 
+TEST_CASE("app facts: what runs another command hides no deletion", "[app]") {
+    for (const auto* line : {"xargs --max-procs 4 rm < l",
+                             "xargs --max-args 1 rm < l",
+                             "nice --adjustment 10 rm -rf x",
+                             "timeout 60 sh -c 'rm -rf x'",
+                             "timeout 5m rm x",
+                             "sudo -u root rm x"}) {
+        CAPTURE(line);
+        CHECK(final_commands(shell(line)).size() == 1);
+    }
+}
+
 TEST_CASE("app facts: a command that goes on on the next line is one command", "[app]") {
     CHECK(final_commands(shell("cd app && \\\n  rm -rf \\\n    build")) ==
           std::vector<std::string>{"rm -rf build"});
@@ -232,6 +244,11 @@ TEST_CASE("app facts: what a message says does not run, and hides nothing that d
     CHECK(final_commands(shell(message + " && git push")) == std::vector<std::string>{"git push"});
     CHECK(final_commands(shell("echo \"$(ls | (wc -l)); rm a\" && rm b")) ==
           std::vector<std::string>{"rm b"});
+    // A parenthesis that never closes for this reading takes nothing away.
+    CHECK(final_commands(shell("x=1; echo \"$(echo ${x%(*})\"; rm -rf a")) ==
+          std::vector<std::string>{"rm -rf a"});
+    CHECK(final_commands(shell("echo \"$(echo ${x//(/_})\"; rm -rf a")) ==
+          std::vector<std::string>{"rm -rf a"});
     // Its text is not the line's: only where it starts.
     CHECK(final_commands(shell("gh issue create --body \"$(cat <<EOF\nlong\ntext\nEOF\n)\"")) ==
           std::vector<std::string>{"gh issue create --body \"$(cat <<EOF …"});
