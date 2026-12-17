@@ -14,10 +14,7 @@
 #include <boost/regex.hpp>
 
 #include <algorithm>
-#include <cstdlib>
-#include <filesystem>
 #include <format>
-#include <ranges>
 #include <utility>
 
 namespace lol::tools {
@@ -40,7 +37,6 @@ namespace {
 
 constexpr std::size_t kDiffCap = 8UZ * 1024 * 1024;
 constexpr milliseconds kGitDeadline{30'000};
-constexpr std::size_t kGitOutput = 64UZ * 1024;
 constexpr std::size_t kTailLines = 20;
 constexpr std::size_t kTailBytes = 3000;
 constexpr std::size_t kNameBytes = 80;
@@ -117,92 +113,9 @@ asio::awaitable<std::expected<std::string, std::string>> read_diff(std::vector<s
     co_return std::move(diff->out);
 }
 
-// A directory of its own under the system's temporary one, gone with the object.
-class TempTree {
-public:
-    static std::expected<TempTree, std::string> create() {
-        std::error_code ec;
-        auto name = (std::filesystem::temp_directory_path(ec) / "lol-index-XXXXXX").string();
-        if (ec || ::mkdtemp(name.data()) == nullptr) {
-            return std::unexpected(std::string("no temporary directory"));
-        }
-        return TempTree(std::move(name));
-    }
-
-    TempTree(const TempTree&) = delete;
-    TempTree& operator=(const TempTree&) = delete;
-
-    TempTree(TempTree&& other) noexcept : path_(std::exchange(other.path_, {})) {}
-
-    TempTree& operator=(TempTree&&) = delete;
-
-    ~TempTree() {
-        if (!path_.empty()) {
-            std::error_code ec; // best effort: the system clears its temporary files too
-            std::filesystem::remove_all(path_, ec);
-        }
-    }
-
-    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
-
-private:
-    explicit TempTree(std::filesystem::path path) : path_(std::move(path)) {}
-
-    std::filesystem::path path_;
-};
-
-// The index as the call's own `git add` and the like will leave it, in a copy: nothing is staged
-// and no object is stored for real. Points `env` at the copy, which lives as long as the result.
-asio::awaitable<std::expected<TempTree, std::string>>
-staged_copy(const guards::CommitPlan& plan, const Ctx& ctx, std::vector<std::string>& env) {
-    const auto git = [&](std::vector<std::string> argv, const std::filesystem::path& dir) {
-        argv.insert(argv.begin(), "git");
-        return run_command(
-            {.argv = std::move(argv),
-             .cwd = dir,
-             .env = env,
-             .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}},
-            kGitOutput,
-            kGitDeadline);
-    };
-    auto paths =
-        co_await git({"rev-parse", "--git-path", "index", "--git-path", "objects"}, plan.dir);
-    const auto end = paths ? paths->out.find('\n') : std::string::npos;
-    if (end == std::string::npos || paths->exit_code != 0) {
-        co_return std::unexpected(paths ? "git rev-parse: " + paths->err : paths.error());
-    }
-    const auto index = plan.dir / paths->out.substr(0, end);
-    const auto objects = plan.dir / paths->out.substr(end + 1, paths->out.rfind('\n') - end - 1);
-    auto copy = TempTree::create();
-    if (!copy) {
-        co_return std::unexpected(std::move(copy.error()));
-    }
-    std::error_code ec;
-    if (std::filesystem::exists(index, ec)) { // none before the first `git add` of a repository
-        std::filesystem::copy_file(index, copy->path() / "index", ec);
-    }
-    if (!ec) {
-        std::filesystem::create_directory(copy->path() / "objects", ec);
-    }
-    if (ec) {
-        co_return std::unexpected("copying the index: " + ec.message());
-    }
-    env.push_back("GIT_INDEX_FILE=" + (copy->path() / "index").string());
-    env.push_back("GIT_OBJECT_DIRECTORY=" + (copy->path() / "objects").string());
-    env.push_back("GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objects.string());
-    for (const auto& step : plan.staging) {
-        // Never past a failure: in the call, what comes after it may not run.
-        const auto done = co_await git(step.args, step.dir);
-        if (!done || done->exit_code != 0) {
-            co_return std::unexpected(
-                std::format("git {}: {}", step.args.front(), done ? done->err : done.error()));
-        }
-    }
-    co_return std::move(*copy);
-}
-
-// The secret scan before a commit runs, over what it will hold (guards::commit_plan). Fails closed:
-// a candidate that cannot be read in full is refused.
+// The secret scan before a commit runs. A commit runs alone in its call (guards::commit_plan), so
+// the diff read now is what it commits. Fails closed: a candidate that cannot be read in full is
+// refused.
 asio::awaitable<std::optional<std::string>>
 scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> env) {
     const auto plan = guards::commit_plan(command, ctx.cwd);
@@ -212,17 +125,12 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     if (!plan.refusal.empty()) {
         co_return plan.refusal;
     }
-    auto dirs = std::views::transform(plan.staging, &guards::IndexCommand::dir);
-    std::vector<std::filesystem::path> places(dirs.begin(), dirs.end());
-    places.push_back(plan.dir);
-    for (const auto& dir : places) {
-        if (!std::filesystem::is_directory(dir)) {
-            // a `cd` that fails leaves the shell where it was, and the commit would run there
-            co_return std::format(
-                "not run: {} is not a directory, so the commit could not be checked for secrets "
-                "first. cd to the repository in its own bash call, then commit.",
-                dir.string());
-        }
+    if (!std::filesystem::is_directory(plan.dir)) {
+        // a `cd` that fails leaves the shell where it was, and the commit would run there
+        co_return std::format(
+            "not run: {} is not a directory, so the commit could not be checked for secrets "
+            "first. cd to the repository in its own bash call, then run `git commit …` alone.",
+            plan.dir.string());
     }
     env.emplace_back("LC_ALL=C");
     env.emplace_back("GIT_OPTIONAL_LOCKS=0");
@@ -236,16 +144,7 @@ scan_commit(std::string_view command, const Ctx& ctx, std::vector<std::string> e
     if (inside && inside->exit_code != 0) {
         co_return std::nullopt; // not a repository: `git commit` fails on its own
     }
-    std::optional<TempTree> copy;
-    if (!plan.staging.empty()) {
-        auto staged = co_await staged_copy(plan, ctx, env);
-        if (!staged) {
-            co_return std::format("not run: the commit could not be checked for secrets first ({})",
-                                  staged.error());
-        }
-        copy.emplace(std::move(*staged));
-    }
-    // Every byte the commit can take. The index against HEAD
+    // Every byte the commit can take, since nothing else runs in the call. The index against HEAD
     // (an unborn branch: against nothing); for -a, --include, --only and pathspecs also the
     // working tree against the index: together, everything that differs from HEAD in either, a
     // superset of the candidate.

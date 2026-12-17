@@ -398,68 +398,17 @@ TEST_CASE("cd then exit still carries the cwd to the next call", "[tools][bash]"
     CHECK(h.cwd == h.dir.path());
 }
 
-namespace {
-
-constexpr std::string_view kId = "-c user.name=t -c user.email=t@example.com";
-// Split, so the public-tree scan never sees a key shape.
-constexpr std::string_view kKey = "sk-or-v1-"
-                                  "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-
-} // namespace
-
-TEST_CASE("a secret staged by the commit's own call is refused, and nothing is staged",
+TEST_CASE("a commit with anything else in its call is refused with the calls to run instead",
           "[tools][bash]") {
     lol::test::ToolHarness h;
-    REQUIRE_FALSE(h.call(bash_tool(),
-                         cmd(std::format("git init -q && echo ok > a.txt && mkdir sub && "
-                                         "echo 'K={}' > sub/conf.txt && echo X=1 > .env",
-                                         kKey)))
-                      .is_error);
-    for (const auto* stage : {"git add -A",
-                              "git add sub/conf.txt",
-                              "cd sub; git add .",
-                              "git add a.txt; git add '*.txt'"}) {
-        const auto r =
-            h.call(bash_tool(), cmd(std::format("{} && git {} commit -qm x", stage, kId)));
-        INFO(stage << ": " << r.content);
-        CHECK(r.is_error);
-        CHECK(r.content.contains("sub/conf.txt:1"));
-        CHECK_FALSE(r.content.contains(kKey));
-        CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
-    }
-    const auto left = h.call(bash_tool(), cmd("git ls-files --cached; git count-objects"));
-    CHECK(left.content.contains("\n0 objects")); // neither staged nor stored
-}
-
-TEST_CASE("add, commit and what follows run in one call; unstaging a secret there is enough",
-          "[tools][bash]") {
-    lol::test::ToolHarness h;
-    REQUIRE_FALSE(
-        h.call(bash_tool(), cmd("git init -q && echo hi > a.txt && echo X=1 > .env && mkdir sub"))
-            .is_error);
-    const auto first = h.call(bash_tool(),
-                              cmd(std::format("cd sub && git add ../a.txt && git {} commit -qm one "
-                                              "&& git log --oneline && echo done > ../b.txt",
-                                              kId)));
-    INFO(first.content);
-    CHECK_FALSE(first.is_error);
-    CHECK(first.content.contains(" one"));
-    REQUIRE_FALSE(h.call(bash_tool(), cmd("cd .. && git add -f .env b.txt")).is_error);
-    const auto refused = h.call(bash_tool(), cmd(std::format("git {} commit -qm two", kId)));
-    CHECK(refused.is_error);
-    // the add fails, so the shell would skip the reset and commit the .env
-    const auto skipped = h.call(
-        bash_tool(),
-        cmd(std::format("git add typo && git reset -q -- .env; git {} commit -qm two", kId)));
-    CHECK(skipped.is_error);
-    CHECK(skipped.content.contains("git add: fatal: pathspec 'typo'"));
-    const auto second = h.call(
-        bash_tool(),
-        cmd(std::format("git reset -q HEAD -- .env; git {} commit -qm two && git ls-files", kId)));
-    INFO(second.content);
-    CHECK_FALSE(second.is_error);
-    CHECK(second.content.contains("b.txt"));
-    CHECK_FALSE(second.content.contains(".env"));
+    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && echo hi > a.txt")).is_error);
+    const auto r = h.call(bash_tool(), cmd("git add a.txt && git commit -m 'first one'"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.find("must run alone") != std::string::npos);
+    CHECK(r.content.find("\n  1. git add a.txt\n") != std::string::npos);
+    CHECK(r.content.find("\n  2. git commit -m 'first one'") != std::string::npos);
+    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error); // nothing ran
 }
 
 TEST_CASE("a tracked file changed in the same call as `git commit -a` is never committed",
@@ -472,7 +421,7 @@ TEST_CASE("a tracked file changed in the same call as `git commit -a` is never c
                               "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > c.txt; git commit -qam x"));
     INFO(r.content);
     CHECK(r.is_error);
-    CHECK(r.content.contains("may change what it holds"));
+    CHECK(r.content.find("must run alone") != std::string::npos);
     CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
 }
 

@@ -52,20 +52,14 @@ enum class CommitScope : std::uint8_t {
 };
 [[nodiscard]] CommitScope commit_scope(std::string_view command);
 
-// A git command that changes only the index, as it is replayed on a copy of it.
-struct IndexCommand {
-    std::filesystem::path dir{};
-    std::vector<std::string> args{}; // after `git`
-};
-
-// The commit a bash call would make, decided before it runs: the index as it is, after the call's
-// own index commands. A call where something before the commit may write files is refused with the
-// calls to run instead: what it would commit does not exist yet.
+// The commit a bash call would make, decided before it runs. A commit must run alone in its call
+// (after `cd <dir>` at most): then nothing else in the call can change what it commits, and the
+// diff scanned before it runs is exactly the candidate. Anything else is refused with the calls to
+// run instead.
 struct CommitPlan {
     CommitScope scope = CommitScope::none;
-    std::filesystem::path dir{};         // where it commits: the cwd after `cd <dir>` and `git -C`
-    std::vector<IndexCommand> staging{}; // in order, before the commit
-    std::string refusal{};               // non-empty: refused, saying exactly how to run it instead
+    std::filesystem::path dir{}; // where it commits: the cwd after `cd <dir>` and `git -C`
+    std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
 };
 
 [[nodiscard]] CommitPlan commit_plan(std::string_view command, const std::filesystem::path& cwd);

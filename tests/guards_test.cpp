@@ -232,82 +232,33 @@ TEST_CASE("guards: commands after a here-document are still checked", "[guards]"
     CHECK(commit_scope("tr a b <<<x\ngit commit -m y") == CommitScope::staged);
 }
 
-// ---- what a commit will hold ----------------------------------------------------------------
+// ---- a commit runs alone
+// -------------------------------------------------------------------------
 
-TEST_CASE("guards: a commit after a command that may write files is refused with the split",
-          "[guards]") {
-    const auto build =
-        commit_plan("cd sub && npm run build && git add -A && git commit -m 'feat: x' "
-                    "&& git push",
-                    "/r");
-    CHECK(build.refusal.contains("`npm run build` may change what it holds"));
-    CHECK(build.refusal.contains("1. cd sub && npm run build\n"));
-    CHECK(build.refusal.contains("2. git add -A && git commit -m 'feat: x' && git push"));
-    const auto tests = commit_plan("./test.py 2>&1 | tail -3; git add a && git commit -m x", "/r");
-    CHECK(tests.refusal.contains("`./test.py` may change"));
-    const auto file = commit_plan("cat > msg.txt <<'EOF'\nfix: a\nEOF\ngit commit -am x", "/r");
-    CHECK(file.refusal.contains("`cat > msg.txt` may change"));
-    const auto cmd = GENERATE(std::string("touch new.txt; git commit -am x"),
-                              std::string("echo key > c.txt; git commit -qam x"),
-                              std::string("echo key >>c.txt && git add c.txt && git commit -m x"),
-                              std::string("cat a | tee b && git add b && git commit -m x"),
-                              std::string("tr a b <<<x\ngit commit -m y"),
-                              std::string("git init && git add . && git commit -m x"),
-                              std::string("git add $f && git commit -m x"),
-                              std::string("git add src/{a,b}.c && git commit -m x"),
-                              std::string("echo y | git add -p && git commit -m x"),
-                              std::string("git reset HEAD~1 && git commit -m x"),
-                              std::string("git mv a b && git add b && git commit -m x"),
-                              std::string("git checkout other -- a && git commit -m x"),
-                              std::string("(cd sub && git add a) && git commit -m y"),
-                              std::string("for f in a; do git add a; git commit -m y; done"),
+TEST_CASE("guards: a commit with anything else in its call is refused with the split", "[guards]") {
+    const auto add = commit_plan("git add -A && git commit -m 'feat: x'", "/r");
+    CHECK(add.refusal.find("must run alone") != std::string::npos);
+    CHECK(add.refusal.find("1. git add -A") != std::string::npos);
+    CHECK(add.refusal.find("2. git commit -m 'feat: x'") != std::string::npos);
+    const auto edit = commit_plan("touch new.txt; git commit -am x; git push", "/r");
+    CHECK(edit.refusal.find("2. git commit -am x") != std::string::npos);
+    CHECK(edit.refusal.find("3. git push") != std::string::npos);
+    const auto cmd = GENERATE(std::string("tr a b <<<x\ngit commit -m y"),
+                              std::string("(git add a) && git commit -m y"),
+                              std::string("for f in a; do git commit -m $f; done"),
                               std::string("sed -i s/a/b/ f | git commit -F -"),
                               std::string("git commit -m a; git commit -m b"),
                               std::string("bash -c 'git commit -m x'"),
                               std::string("eval git commit -m x"),
                               std::string("ls | xargs git commit -m x"),
+                              std::string("cd sub; git add a; git commit -m x"),
                               std::string("cd $HOME && git commit -m x"),
-                              std::string("GIT_INDEX_FILE=/tmp/i git add a && git commit -m x"),
+                              std::string("GIT_INDEX_FILE=/tmp/i git commit -m x"),
                               std::string("git --git-dir=/tmp/g commit -m x"));
     INFO(cmd);
     const auto plan = commit_plan(cmd, "/r");
     CHECK(plan.scope != CommitScope::none);
     CHECK_FALSE(plan.refusal.empty());
-}
-
-TEST_CASE("guards: the usual chains around a commit are planned, not refused", "[guards]") {
-    using Args = std::vector<std::string>;
-    const auto usual =
-        commit_plan("cd sub && git status --short; git add a.c 'b c.c' 2>/dev/null && "
-                    "git commit -m 'fix(a): b > c' && git push -u origin fix/a",
-                    "/r");
-    CHECK(usual.refusal.empty());
-    CHECK(usual.dir == "/r/sub");
-    REQUIRE(usual.staging.size() == 1);
-    CHECK(usual.staging[0].dir == "/r/sub");
-    CHECK(usual.staging[0].args == Args{"add", "a.c", "b c.c"});
-
-    const auto index = commit_plan("git reset -q HEAD -- a; git rm -r old; git restore --staged b\n"
-                                   "git -C sub add c && git commit -m x",
-                                   "/r");
-    CHECK(index.refusal.empty());
-    REQUIRE(index.staging.size() == 4);
-    CHECK(index.staging[0].args == Args{"reset", "-q", "HEAD", "--", "a"});
-    CHECK(index.staging[1].args == Args{"rm", "--cached", "-r", "old"}); // never deletes a file
-    CHECK(index.staging[2].args == Args{"restore", "--staged", "b"});
-    CHECK(index.staging[3].dir == "/r/sub");
-
-    const auto cmd =
-        GENERATE(std::string("git add -A && git commit -m x"),
-                 std::string("git add a 2>&1 && git commit -m x 2>&1 | tail -3"),
-                 std::string("rm -rf .venv; rmdir tmp 2>/dev/null; git add a && git commit -m x"),
-                 std::string("git checkout -b fix/a && git add . && git commit -m x"),
-                 std::string("echo '> now' && git diff --stat | tail -5 && git commit -am x"),
-                 std::string("git add a && git commit -F - <<'EOF'\nfix: a\nEOF\ngit log -1"),
-                 // it cannot change the commit that is already made
-                 std::string("git commit -m x && npm run build > out.txt && touch b"));
-    INFO(cmd);
-    CHECK(commit_plan(cmd, "/r").refusal.empty());
 }
 
 TEST_CASE("guards: a commit alone, after cd or with -C, is planned in its directory", "[guards]") {
