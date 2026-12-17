@@ -437,7 +437,6 @@ private:
     std::string main_model_;
     std::unique_ptr<Models> models_;
     agent::Asker* asker_ = nullptr;
-    bool auto_staff_on_ = false; // LOL_AUTO_STAFF=1
 
     std::unique_ptr<NetWebHttp> web_http_;
     std::unique_ptr<tools::web::SearchBackend> search_;
@@ -533,6 +532,7 @@ private:
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more
+    bool auto_staff_on_ = false;   // LOL_AUTO_STAFF=1
     std::mutex db_mutex_;          // lol.db is one thread at a time; usage arrives from io threads
 
     std::unique_ptr<BackgroundTasks> background_;
