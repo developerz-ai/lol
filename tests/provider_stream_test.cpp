@@ -297,8 +297,10 @@ TEST_CASE("stream: a key escaped in the error's own message or code stays hidden
         RecordingSink sink;
         const auto r = run(p.stream(hello(), sink));
         REQUIRE_FALSE(r.has_value());
-        CHECK_FALSE(describe(r.error()).contains("AbCdEf/GhIjKlMn0123"));
-        CHECK(describe(r.error()).contains("invalid key"));
+        const auto said = describe(r.error());
+        CHECK_FALSE(said.contains("AbCdEf/GhIjKlMn0123"));
+        CHECK_FALSE(said.contains("GhIjKlMn0123")); // not in an escaped form either
+        CHECK(said.contains("[redacted]"));
     }
 }
 
