@@ -36,6 +36,7 @@ constexpr std::array kShapes{
     "forge tools off: gh auth token: {e}"sv,
     "forge tools {w}"sv,
     "forgetting process group: {e}"sv,
+    "gate baseline: {e}"sv,
     "gate check: git: {e}"sv,
     "guard: {e}"sv,
     "info/exclude: {e}"sv,

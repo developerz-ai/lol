@@ -98,7 +98,8 @@ lol::store::Db open_db(Repl& repl) {
 
 TEST_CASE("e2e: Esc right after Enter keeps the goal and its files for the next line", "[e2e]") {
     ScriptedModel model{kModel};
-    model.main({{Say{report("went on")}}});
+    // The request goes out beside git, so the Esc may come after the first answer.
+    model.main({{Say{report("first")}}, {Say{report("went on")}}});
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const SlowGit git{repl};
@@ -106,11 +107,10 @@ TEST_CASE("e2e: Esc right after Enter keeps the goal and its files for the next 
     repl.start();
     git.hold_next();
     repl.type("THE-GOAL as in @notes.txt");
-    REQUIRE(git.held(repl)); // nothing was asked yet
+    REQUIRE(git.held(repl)); // lol still records the checkout; the request goes out beside it
     repl.esc();
     git.release();
     REQUIRE(repl.shows("⏸ paused · THE-GOAL"));
-    CHECK(repl.asked().empty());
     repl.type("NEXT-LINE");
     REQUIRE(repl.shows("judge: met"));
     CHECK(repl.asked_with("NOTE-CONTENT") > 0);

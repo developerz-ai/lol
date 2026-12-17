@@ -10,8 +10,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 using namespace lol::agent;
@@ -50,6 +52,14 @@ Evidence collect(Shell& shell, const std::filesystem::path& cwd, const guards::U
         cwd,
         work,
         log);
+}
+
+// A start the run knows only once its record is complete; the first ask ends as an Esc would.
+asio::awaitable<EvidenceCollector::Start> stopped_once(int* asked, guards::UserWork work) {
+    if (++*asked == 1) {
+        throw std::runtime_error{"stopped"};
+    }
+    co_return EvidenceCollector::Start{.commit = "HEAD", .user_work = std::move(work)};
 }
 
 std::string bytes_of(const std::filesystem::path& path) {
@@ -262,4 +272,39 @@ TEST_CASE("evidence: the user's work that was committed is said to be", "[agent]
     const auto work = record(shell, dir.path());
     commit_all(dir);
     CHECK(collect(shell, dir.path(), work).user_work == "- a.txt (committed since)");
+}
+
+TEST_CASE("evidence: a start known at the first collect is asked again after a failure, then kept",
+          "[agent][judge][slow]") {
+    TempDir dir;
+    RealShell shell;
+    dir.write("user.txt", "one\n");
+    commit_all(dir);
+    dir.write("user.txt", "one\nuser\n");
+    const auto work = record(shell, dir.path());
+    int asked = 0;
+    const CommandLog log;
+    const auto [stopped, first, second] = run_co(
+        [](Shell& sh, std::filesystem::path d, guards::UserWork w, int& n, const CommandLog& l)
+            -> asio::awaitable<std::tuple<std::string, std::string, std::string>> {
+            EvidenceCollector c(sh, d, [&n, w] { return stopped_once(&n, w); });
+            std::string why;
+            try {
+                (void)co_await c.collect("done", l, "goal");
+            } catch (const std::runtime_error& e) {
+                why = e.what();
+            }
+            auto ev = co_await c.collect("done", l, "goal");
+            auto again = co_await c.collect("done", l, "goal");
+            co_return std::tuple{why, std::move(ev.user_work), std::move(again.user_work)};
+        },
+        shell,
+        dir.path(),
+        work,
+        asked,
+        log);
+    CHECK(stopped == "stopped");
+    CHECK(first == "- user.txt");
+    CHECK(second == first);
+    CHECK(asked == 2);
 }

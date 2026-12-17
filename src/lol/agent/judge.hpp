@@ -123,6 +123,17 @@ public:
         , start_commit_(std::move(start_commit))
         , user_work_(std::move(user_work)) {}
 
+    // What the run started from, when that may not be known before the first collect().
+    struct Start {
+        std::string commit;
+        guards::UserWork user_work;
+    };
+
+    EvidenceCollector(Shell& shell,
+                      std::filesystem::path cwd,
+                      std::function<boost::asio::awaitable<Start>()> start)
+        : shell_(shell), cwd_(std::move(cwd)), start_(std::move(start)) {}
+
     // HEAD at run start; git's empty tree in a repo with no commit yet; empty outside a repo.
     [[nodiscard]] static boost::asio::awaitable<std::string>
     start_commit(Shell& shell, std::filesystem::path cwd);
@@ -133,8 +144,9 @@ public:
 private:
     Shell& shell_;
     std::filesystem::path cwd_;
-    std::string start_commit_;
-    guards::UserWork user_work_;
+    std::function<boost::asio::awaitable<Start>()> start_{}; // empty once the next two are known
+    std::string start_commit_{};
+    guards::UserWork user_work_{};
 };
 
 // A plan dir named in the goal (`docs/plans/…/101-x/` or a file inside it) → its status.yml.

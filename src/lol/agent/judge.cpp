@@ -604,6 +604,12 @@ boost::asio::awaitable<std::string> EvidenceCollector::start_commit(Shell& shell
 
 boost::asio::awaitable<Evidence>
 EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::string_view goal) {
+    if (start_) {
+        auto start = co_await start_();
+        start_commit_ = std::move(start.commit);
+        user_work_ = std::move(start.user_work);
+        start_ = nullptr;
+    }
     Evidence ev;
     ev.final_text = std::move(final_text);
     ev.commands = log.shown(kEvidenceCommands);
