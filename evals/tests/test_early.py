@@ -167,6 +167,14 @@ class TestContainer(unittest.TestCase):
         self.assertNotIn("MARK-OUT", refused)  # neither stream of its output is ever echoed
         self.assertNotIn("MARK-ERR", refused)
 
+    def test_an_image_that_prints_bytes_that_are_not_text_is_refused_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = Path(d) / "docker"
+            engine.write_text("#!/bin/sh\nprintf '\\377\\376' ; printf '\\377' >&2; exit 1\n")
+            engine.chmod(0o755)
+            refused = early.preflight(str(engine), "img", "/b/lol", [])
+        self.assertIn("(exit 1)", refused)
+
     def test_a_check_that_hangs_is_refused_without_its_command_line(self):
         def run(cmd, **kw):
             raise early.subprocess.TimeoutExpired(cmd, 300, output="out", stderr="err")

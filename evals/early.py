@@ -212,8 +212,9 @@ def preflight(engine: str | None, image: str, lol: str, user: list[str]) -> str 
         cmd = container(engine, image, lol, work, home, f"lol-early-probe-{uuid.uuid4().hex[:8]}",
                         ["-c", probe], user, ("sh",), key=False)
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, env=engine_env(), timeout=300,
-                               stdin=subprocess.DEVNULL)
+            # Its output is never read, so it can neither be shown nor fail to decode.
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=engine_env(), timeout=300)
         except subprocess.TimeoutExpired:  # its message carries the command line: never shown
             return f"the check of image {image} did not finish in 300 s"
         if r.returncode != 0:
