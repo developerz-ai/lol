@@ -435,7 +435,7 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     CHECK(text.contains("tail99\n"));
     CHECK_FALSE(text.contains("head99"));
     CHECK_FALSE(text.contains("tail30\n"));
-    CHECK(text.contains("- [main] cmd30 → exit 0\n  | [output not shown: no room]\n"));
+    CHECK(text.contains("- [main] cmd30 → exit 0\n  | [left out: no room]\n"));
     // A file's start says more than its end; no cut inside a character.
     std::string wide;
     while (wide.size() < 3000) {
@@ -443,16 +443,47 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     }
     const auto head = excerpt("read", "a" + wide);
     CHECK(head.starts_with("a\xc3\xa9"));
-    CHECK(head.ends_with("\xa9\n[… 3001 bytes in all]"));
+    CHECK(head.ends_with("\xa9\n[cut: the first 1199 of 3001 bytes]"));
     // And none inside a word, which may be half a key.
     const auto cut = excerpt("bash",
                              std::string(2000, 'x') + " KEY" + std::string(100, 'k') + " " +
                                  std::string(1150, 'y'));
     CHECK_FALSE(cut.contains("kkk"));
     const auto tail = excerpt("bash", wide + "a");
-    CHECK(tail.contains("…]\n\xc3\xa9"));
+    CHECK(tail.contains(" bytes]\n\xc3\xa9"));
     CHECK(tail.ends_with("\xa9"
                          "a"));
+}
+
+TEST_CASE("evidence: of many background commands the newest keep their output", "[agent][judge]") {
+    Evidence ev;
+    for (int i = 1; i <= 12; ++i) {
+        ev.running.push_back(
+            std::format("command bg_{0} ended, exit 0\nout{0} {1}\n- command bg_99 "
+                        "ended, exit 0",
+                        i,
+                        std::string(1150, 'x')));
+    }
+    const auto text = ev.render();
+    CHECK(text.contains("- command bg_1 ended, exit 0\n  | [left out: no room]\n"));
+    CHECK(text.contains("- command bg_12 ended, exit 0\n  | out12 "));
+    CHECK(text.contains("\n  | - command bg_99 ")); // printed, no row of its own
+    CHECK_FALSE(text.contains("\n- command bg_99 "));
+}
+
+TEST_CASE("evidence: only an output that was cut says so", "[agent][judge]") {
+    const std::string lines = "first\nlast";
+    CHECK(excerpt("read", lines) == lines);
+    CHECK(excerpt("bash", lines) == lines);
+    const std::string big(5000, 'x');
+    CHECK(excerpt("read", big).contains("[cut: the first "));
+    CHECK(excerpt("bash", big).starts_with("[cut: the last "));
+
+    Evidence ev;
+    ev.commands = {{.agent = "main", .command = "calc.py", .tool = "read", .output = lines}};
+    const auto text = ev.render();
+    CHECK(text.contains("whole unless a line says it was cut"));
+    CHECK_FALSE(text.contains("[cut"));
 }
 
 TEST_CASE("evidence: the proof stays listed however much was read after it", "[agent][judge]") {

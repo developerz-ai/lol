@@ -126,8 +126,7 @@ struct TaskInfo {
     pid_t pgid = 0;
     bool running = true;
     std::filesystem::path log{};
-    int exit_code = 0;  // once it has ended
-    std::string tail{}; // of its output, then
+    int exit_code = 0; // once it has ended
 };
 
 class TaskTable {
@@ -148,7 +147,9 @@ public:
                                                          std::shared_ptr<Job> job,
                                                          std::string description,
                                                          std::shared_ptr<Reminders> notify);
-    [[nodiscard]] std::vector<TaskInfo> list() const;
+    [[nodiscard]] std::vector<TaskInfo> list() const; // the oldest first
+    // What a task that has ended printed; empty for one that runs or is not known.
+    [[nodiscard]] std::string output_of(const std::string& id) const;
     [[nodiscard]] std::size_t running() const;
     void kill_all() noexcept;
 
@@ -158,8 +159,15 @@ private:
         std::string description;
     };
 
+    // bg_9 before bg_10: the order they were started in.
+    struct Oldest {
+        bool operator()(const std::string& a, const std::string& b) const {
+            return a.size() != b.size() ? a.size() < b.size() : a < b;
+        }
+    };
+
     mutable std::mutex mutex_;
-    std::map<std::string, Entry> tasks_;
+    std::map<std::string, Entry, Oldest> tasks_;
     std::size_t max_running_;
     std::size_t seq_ = 0;
 };

@@ -269,6 +269,21 @@ TEST_CASE("a background command that dies at once returns its exit, not a task",
     CHECK(h.tasks.list().empty());
 }
 
+TEST_CASE("background tasks are listed in the order they were started", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(50);
+    for (int i = 0; i < 11; ++i) {
+        auto args = cmd("sleep 30");
+        args["background"] = true;
+        REQUIRE_FALSE(h.call(bash_tool(), args).is_error);
+    }
+    const auto list = h.tasks.list();
+    h.tasks.kill_all();
+    REQUIRE(list.size() == 11);
+    CHECK(list.front().id == "bg_1");
+    CHECK(list.back().id == "bg_11");
+}
+
 TEST_CASE("a foreground command past the window moves to the background, not killed",
           "[tools][bash][concurrency]") {
     lol::test::ToolHarness h;

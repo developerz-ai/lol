@@ -83,7 +83,7 @@ inline constexpr std::size_t kEvidenceOutput = std::size_t{24} * 1024; // of all
 
 struct Evidence {
     std::string final_text;
-    std::vector<CommandRecord> commands;  // the last 80 calls
+    std::vector<CommandRecord> commands;  // CommandLog::shown()
     std::size_t earlier = 0;              // how many of them are from earlier requests
     std::size_t left_out = 0;             // calls that are not shown
     std::optional<std::uint64_t> facts{}; // CommandLog::facts(); unset: those of `commands`
@@ -93,9 +93,10 @@ struct Evidence {
     std::string user_work;                // what was uncommitted before it, and what became of it
     std::string pr_states;                // `gh pr list --author @me …`, or why it is missing
     std::string status_yml;               // of a plan named in the goal
-    std::vector<std::string> running;     // background commands and agents, at work or ended
-    std::uint64_t epoch = 0;              // the log's change epoch at collection
-    std::uint64_t diff_hash = 0;          // of the full diff: a new attempt the stat cannot show
+    std::vector<std::string> running; // background commands and agents, at work or ended; what one
+                                      // printed from its second line on
+    std::uint64_t epoch = 0;          // the log's change epoch at collection
+    std::uint64_t diff_hash = 0;      // of the full diff: a new attempt the stat cannot show
 
     [[nodiscard]] std::string render() const;
     // Over everything but the final text and what was said before: a new fact, or none.

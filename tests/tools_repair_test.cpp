@@ -243,8 +243,9 @@ TEST_CASE("a result over the cap with the step budget spent is spilled once, who
     auto ctx = h.ctx();
     ctx.step = &step;
     const auto res = lol::test::run(h.io, exec.call("huge", json::object{}, ctx));
-    REQUIRE(res.content.starts_with("output saved: "));
-    const auto path = res.content.substr(14, res.content.find(' ', 14) - 14);
+    REQUIRE(res.content.starts_with("[left out: "));
+    const auto from = res.content.find("saved to ") + 9;
+    const auto path = res.content.substr(from, res.content.find(';', from) - from);
     CHECK(slurp(h.dir, std::filesystem::path(path).lexically_relative(h.dir.path()).string()) ==
           std::string(70UZ * 1024, 'y'));
 }
@@ -308,8 +309,7 @@ TEST_CASE("the executor bounds a huge result and appends reminders", "[tools][ex
     h.agent.reminders->push("task bg_1 exited=0");
     auto res = h.call(exec, "big", json::object{});
     CHECK_FALSE(res.is_error);
-    CHECK(res.content.starts_with("output saved: "));
-    CHECK(res.content.find("(20000 lines)") != std::string::npos);
+    CHECK(res.content.starts_with("[left out: 20000 lines, saved to "));
     CHECK(res.content.ends_with("<lol-reminder>task bg_1 exited=0</lol-reminder>"));
     CHECK(std::filesystem::exists(h.dir / "tmp" / "lol" / "out" / "call_1.txt"));
 }
@@ -351,7 +351,7 @@ TEST_CASE("the step budget shows the first results and spills the rest", "[tools
     c2.step = &step;
     auto second = lol::test::run(h.io, exec.call("kb40", json::object{}, c2));
     CHECK(first.content.size() == 40 * 1024);
-    CHECK(second.content.starts_with("output saved: "));
+    CHECK(second.content.starts_with("[left out: "));
 }
 
 TEST_CASE("StepBudget::take is all or nothing", "[tools][executor]") {
@@ -368,4 +368,19 @@ TEST_CASE("StepBudget::take_up_to grants each byte once", "[tools][executor]") {
     CHECK(b.take_up_to(60) == 40); // only what is left
     CHECK(b.take_up_to(60) == 0);  // a parallel second caller gets nothing, not the same 40
     CHECK(b.left() == 0);
+}
+
+TEST_CASE("executor: a command whose output is saved to a file still says how it ended",
+          "[tools][executor]") {
+    lol::test::ToolHarness h;
+    Registry r;
+    REQUIRE(r.add(Tool{.name = "bash",
+                       .description = "d",
+                       .schema = {{"type", "object"}, {"properties", json::object{}}},
+                       .run = [](const Args&, Ctx&) -> boost::asio::awaitable<ToolResult> {
+                           co_return ok("exit=0 (12 ms)\n" + std::string(70UZ * 1024, 'y'));
+                       }}));
+    LocalExecutor exec(r);
+    const auto res = h.call(exec, "bash", json::object{});
+    CHECK(res.content.starts_with("exit=0 (12 ms)\n[left out: "));
 }

@@ -2098,13 +2098,15 @@ std::vector<std::string> Session::background_work() const {
         out.push_back(std::format("agent {} still works", name));
     }
     for (const auto& task : tasks_.list()) {
+        auto what = task.description;
+        std::ranges::replace(what, '\n', ' ');
         out.push_back(task.running
-                          ? std::format("command {} {} still runs", task.id, task.description)
-                          : std::format("command {} {} ended, exit {}: {}",
+                          ? std::format("command {} {} still runs", task.id, what)
+                          : std::format("command {} {} ended, exit {}\n{}",
                                         task.id,
-                                        task.description,
+                                        what,
                                         task.exit_code,
-                                        task.tail));
+                                        agent::excerpt("bash", tasks_.output_of(task.id))));
     }
     return out;
 }

@@ -789,7 +789,7 @@ TEST_CASE("e2e: the judge sees what was read, what was said before and how backg
     REQUIRE(judged.size() == 2);
     INFO(judged.front());
     CHECK(judged.front().contains(R"([main] read {\"path\":\"calc.sh\"} → ok)"));
-    CHECK(judged.front().contains("ended, exit 0: READY-77"));
+    CHECK(judged.front().contains(R"(ended, exit 0\n  | READY-77)"));
     CHECK_FALSE(judged.front().contains("Said before this request"));
     INFO(judged.back());
     CHECK(judged.back().contains("Said before this request"));
