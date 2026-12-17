@@ -138,21 +138,22 @@ TEST_CASE("run: a suite the goal needs is waited for, also when the judge does n
     CHECK(asked == (says ? 2 : 3)); // once per stop: waiting asks nobody
 }
 
-TEST_CASE("run: a judge that waits again and again without progress is no endless run",
-          "[agent][judge]") {
+TEST_CASE("run: a server that is started again and again is no endless run", "[agent][judge]") {
+    const auto* said =
+        GENERATE(R"({"verdict":"not_met","gaps":["x"],"progress":false,"wait":true})",
+                 R"({"verdict":"not_met","gaps":["x"],"progress":false})",
+                 R"({"verdict":"not_met","gaps":["x"],"wait":true})");
+    INFO(said);
     Rig rig;
     rig.tools.news = std::make_shared<lol::tools::Reminders>();
     rig.model.respond([&](const auto&) { return FakeProvider::Reply(say("It starts again.")); });
     int asked = 0;
     rig.judge_model.respond([&](const auto&) {
-        ++asked;
         rig.tools.news->push("the server died"); // and the agent starts it again
-        return FakeProvider::Reply(say(asked > 20 ? verdict_json(true) // never, if this works
-                                                  : R"({"verdict":"not_met","gaps":["x"],)"
-                                                    R"("progress":false,"wait":true})"));
+        return FakeProvider::Reply(say(++asked > 20 ? verdict_json(true) : std::string(said)));
     });
     CHECK(drive_with_judge(rig, "go").status == RunResult::Status::deferred);
-    CHECK(asked == 5); // three waits, one more round, and then nothing is new
+    CHECK(asked <= 8);
 }
 
 TEST_CASE("run: news that came with an Esc is not lost", "[agent][judge]") {

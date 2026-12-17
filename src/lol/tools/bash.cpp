@@ -48,11 +48,9 @@ std::string name_of(std::string_view command) {
     if (line.size() <= kNameBytes) {
         return std::string(line);
     }
-    auto cut = kNameBytes;
-    while (cut > 0 && (static_cast<unsigned char>(line[cut]) & 0xC0U) == 0x80U) {
-        --cut;
-    }
-    return std::string(line.substr(0, cut)) + "…";
+    // After a whole word: half a key is one no redaction knows.
+    const auto gap = line.find_last_of(" \t", kNameBytes);
+    return std::string(line.substr(0, gap == std::string_view::npos ? 0 : gap)) + " …";
 }
 
 // Kills the foreground job when the call ends any way but "moved to the background" (cancel,

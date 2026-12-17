@@ -182,6 +182,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     Ladder ladder;
     std::optional<std::uint64_t> last_fingerprint;
     int idle_waits = 0; // in a row, with no progress between them
+    int last_waits = 0; // in all, where the run would have ended
     std::string last_text;
     std::vector<std::string> last_gaps;
     bool talked = false;
@@ -288,9 +289,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (why.empty()) {
             continue;
         }
-        if (!verdict->wait) {
-            // The judge did not say whether a command that still runs is needed. Ending would stop
-            // it in `lol -p`, so what it brings comes first.
+        if (verdict->wait.value_or(true) && ++last_waits <= kIdleWaits) {
+            // The judge did not say that nothing is needed from a command that still runs. Ending
+            // would stop it in `lol -p`, so what it brings comes first.
             prompt = co_await agent.news(Agent::Since::run);
             if (agent.cancelled()) {
                 agent.keep_unread(std::move(prompt));
