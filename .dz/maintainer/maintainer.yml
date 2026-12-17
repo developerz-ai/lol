@@ -18,7 +18,7 @@ triage:
   stale_after_days: 60
   stale_action: comment_then_close
   non_goals:
-    - "A permission system, approval prompts, allow/deny lists, an ask-user tool or a safe mode: yolo is the only mode (docs/decisions/002-yolo-only.md)"
+    - "A permission system, approval prompts, allow/deny lists, an ask-user tool other than `ask` (decision 002) or a safe mode: yolo is the only mode (docs/decisions/002-yolo-only.md)"
     - "Hooks, plugins, a settings UI or prompt-injection filters (CLAUDE.md, decision 002)"
     - "More commands or flags than the five commands: a new one needs a decision record (docs/decisions/003-five-commands.md)"
     - "macOS or Windows support before v1: Linux x86_64/aarch64 first (docs/decisions/005-linux-first.md)"

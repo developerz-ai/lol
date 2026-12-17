@@ -2,7 +2,7 @@
 
 **Context.** The user (busy dev, many repos) runs every other agent with permissions bypassed and still gets stopped by prompts, "should I proceed?" questions and settings files. Five recommended-option questions in one run = five stalled hours.
 
-**Decision.** No permission system, no approval prompts, no allow/deny lists, no ask-user tool. The agent decides, records its decisions in the report/PR, continues. The only brakes are repo-hygiene guards that redirect without asking ([../idea/09-hygiene.md](../idea/09-hygiene.md)), and the one stop: actions that spend money.
+**Decision.** No permission system, no approval prompts, no allow/deny lists, no ask-user tool (beyond the one early `ask` the amendments below allow). The agent decides, records its decisions in the report/PR, continues. The only brakes are repo-hygiene guards that redirect without asking ([../idea/09-hygiene.md](../idea/09-hygiene.md)), and the one stop: actions that spend money.
 
 **Amendment 2026-12-14.** One bounded exception: `/planx` may show one screen of up-front picks (money, real taste), recommended option pre-selected, defaults after 60 s, never mid-run, never in `-p` ([10](../idea/10-ui.md) § Up-front picks). A run can't stall on a human.
 
