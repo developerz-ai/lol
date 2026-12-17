@@ -68,7 +68,36 @@ TEST_CASE("find_checksum finds text and binary mode entries", "[update]") {
     CHECK(binary_asset_name("linux-aarch64") == "lol-linux-aarch64.gz");
 }
 
-TEST_CASE("notes_head keeps the first non-empty lines", "[update]") {
-    CHECK(notes_head("", 3).empty());
-    CHECK(notes_head("a\n\n  \r\nb\r\nc\nd\n", 3) == "a\nb\nc\n");
+constexpr std::string_view kPage = "https://example.invalid/releases/tag/v0.1.2";
+
+TEST_CASE("notes_head never ends on a heading and says where the rest is", "[update]") {
+    // v0.1.2's notes: cut at 8 lines, the message ended on a bare "## Fixed".
+    const std::string_view notes = "lol v0.1.2: faster.\n\n## What's new for you\n- one\n- two\n"
+                                   "- three\n- four\n- five\n## Fixed\n- a fix\n";
+    CHECK(notes_head(notes, 8, kPage) ==
+          "lol v0.1.2: faster.\n## What's new for you\n- one\n- two\n- three\n- four\n- five\n"
+          "…full notes: https://example.invalid/releases/tag/v0.1.2\n");
+}
+
+TEST_CASE("notes_head cuts at a list item or paragraph, not inside one", "[update]") {
+    const std::string_view notes = "intro\n\n- item one\n  continued\n- item two\n  more\n";
+    CHECK(notes_head(notes, 4, kPage) ==
+          "intro\n- item one\n  continued\n…full notes: " + std::string{kPage} + "\n");
+    // Two paragraphs of wrapped text: the cut falls between them.
+    CHECK(notes_head("p1 a\np1 b\n\np2 a\np2 b\np2 c\n", 4, kPage) ==
+          "p1 a\np1 b\n…full notes: " + std::string{kPage} + "\n");
+}
+
+TEST_CASE("notes_head drops a trailing heading even inside one long block", "[update]") {
+    // No boundary inside the limit but the heading itself: the heading goes, the block stays cut.
+    CHECK(notes_head("a\nb\nc\n# H\nd\n", 4, kPage) ==
+          "a\nb\nc\n…full notes: " + std::string{kPage} + "\n");
+    CHECK(notes_head("a\nb\nc\nd\ne\n", 3, kPage) ==
+          "a\nb\nc\n…full notes: " + std::string{kPage} + "\n");
+}
+
+TEST_CASE("notes_head keeps short notes whole, without a link", "[update]") {
+    CHECK(notes_head("", 3, kPage).empty());
+    CHECK(notes_head("a\n\n  \r\nb\r\nc\n", 3, kPage) == "a\nb\nc\n");
+    CHECK(notes_head("# Only\n- x\n", 3, kPage) == "# Only\n- x\n");
 }

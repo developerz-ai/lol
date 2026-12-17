@@ -17,6 +17,7 @@
 namespace lol::update {
 
 inline constexpr std::string_view kReleasesApi = "https://api.github.com/repos/developerz-ai/lol";
+inline constexpr std::string_view kReleasesPage = "https://github.com/developerz-ai/lol/releases";
 
 // The one network seam: a blocking HTTPS GET that follows redirects (release assets redirect to
 // the CDN) and fails past `max_bytes`. The app adapts net::HttpsClient to it; tests use a fake.
@@ -50,7 +51,7 @@ struct UpToDate {
 struct Updated {
     std::string from;
     std::string to;
-    std::string notes; // first lines of the release notes
+    std::string notes; // the opening of the release notes (notes_head)
 };
 
 using Outcome = std::variant<UpToDate, Updated>;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <format>
 #include <ranges>
+#include <vector>
 
 namespace lol::update {
 
@@ -154,22 +155,64 @@ std::expected<std::optional<std::string>, Error> find_checksum(std::string_view 
     return std::nullopt;
 }
 
-std::string notes_head(std::string_view notes, std::size_t max_lines) {
-    std::string out;
-    std::size_t taken = 0;
+namespace {
+
+struct NoteLine {
+    std::string_view text;
+    bool starts_block; // a heading, a list item, or the first line after a blank one
+};
+
+bool is_heading(std::string_view line) {
+    return line.starts_with('#');
+}
+
+bool is_list_item(std::string_view line) {
+    if (line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ")) {
+        return true;
+    }
+    const auto digits = line.find_first_not_of("0123456789");
+    return digits != 0 && digits != std::string_view::npos && line.substr(digits).starts_with(". ");
+}
+
+} // namespace
+
+std::string notes_head(std::string_view notes, std::size_t max_lines, std::string_view page) {
+    std::vector<NoteLine> lines;
+    bool after_blank = false;
     for (const auto raw : std::views::split(notes, '\n')) {
         std::string_view line{raw.begin(), raw.end()};
         if (line.ends_with('\r')) {
             line.remove_suffix(1);
         }
         if (line.find_first_not_of(" \t") == std::string_view::npos) {
+            after_blank = true;
             continue;
         }
-        if (taken++ == max_lines) {
-            break;
+        lines.push_back({line, after_blank || is_heading(line) || is_list_item(line)});
+        after_blank = false;
+    }
+    std::size_t keep = lines.size();
+    if (keep > max_lines) {
+        // The last block start within the limit whose line before is not a heading: the message
+        // ends on a whole paragraph or item, never on a title with nothing under it.
+        keep = max_lines;
+        for (std::size_t k = max_lines; k > 0; --k) {
+            if (lines[k].starts_block && !is_heading(lines[k - 1].text)) {
+                keep = k;
+                break;
+            }
         }
-        out += line;
+        while (keep > 0 && is_heading(lines[keep - 1].text)) {
+            --keep;
+        }
+    }
+    std::string out;
+    for (std::size_t i = 0; i < keep; ++i) {
+        out += lines[i].text;
         out += '\n';
+    }
+    if (keep < lines.size()) {
+        out += std::format("…full notes: {}\n", page);
     }
     return out;
 }
