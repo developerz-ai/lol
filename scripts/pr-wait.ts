@@ -31,7 +31,7 @@ A failed check ends the wait at once: the fix is a push. That includes revert-gu
 the PR, merged, deletes lines main added since the branch forked; each file:line is listed with
 the commit that added it. Rebase and keep them, or add "revert-ok: <reason>" to the PR body.
 
-Exit codes: 0 green (it prints the merge command pinned to the verified head) · 1 any other
+Exit codes: 0 green (it prints the bin/pr-merge line that lands it) · 1 any other
 verdict · 2 timed out while pending · 64 bad usage · 75 gh or bun is missing`;
 
 /** The developerz.ai reviewer's GitHub App account, exactly. */
@@ -108,7 +108,7 @@ const EVENTS = [
   'com.github.pull_request.state.changed.v1',
 ].join(',');
 
-const ghListen: Listen = (url, seconds) => {
+export const ghListen: Listen = (url, seconds) => {
   const proc = Bun.spawn(
     ['gh', 'event', 'listen', '--resource', url, '--timeout', `${seconds}s`, '--event', EVENTS],
     {
@@ -232,16 +232,19 @@ async function summary(deps: Deps, f: PrFacts, status: Status, note?: string): P
     }
   }
   if (status.verdict === 'green' && f.pr.state !== 'MERGED') {
-    // Merge exactly the head that was verified: a later push makes this merge fail, not land.
-    w(
-      // The URL, not the number: run from another checkout, a number could name another repo's PR.
-      `  merge: gh pr merge ${f.pr.url} --squash --delete-branch --match-head-commit ${f.pr.head}\n`,
-    );
+    // Not a raw gh pr merge: green checks on a head the base moved past never ran on top of the
+    // base's new commits. bin/pr-merge merges only a head that contains the base's tip.
+    w(`  merge: bin/pr-merge ${f.pr.number}\n`);
   }
 }
 
-/** Waits up to budgetMs; returns the exit code. */
-export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<number> {
+/** Waits up to budgetMs; returns the exit code. `verdict.head` is the head the verdict is of. */
+export async function waitPr(
+  deps: Deps,
+  pr: number,
+  budgetMs: number,
+  verdict: { head: string } = { head: '' },
+): Promise<number> {
   const start = deps.now();
   let eventsWork = true;
   let current = { head: '', since: start };
@@ -256,6 +259,7 @@ export async function waitPr(deps: Deps, pr: number, budgetMs: number): Promise<
     let status = prStatus(f);
     if (status.verdict !== 'pending') {
       await summary(deps, f, status);
+      verdict.head = f.pr.head;
       return exitFor(status.verdict);
     }
     const left = budgetMs - waited;

@@ -9,7 +9,15 @@ const dzBody = (h: string, critical = 0, major = 0): string =>
 const facts = (over: Partial<PrFacts> = {}): PrFacts => {
   const body = 'dzBody' in over ? over.dzBody : dzBody(head);
   return {
-    pr: { number: 7, url: 'u', head, headRef: 'feat/x', state: 'OPEN', mergeable: 'MERGEABLE' },
+    pr: {
+      number: 7,
+      url: 'u',
+      head,
+      headRef: 'feat/x',
+      base: 'main',
+      state: 'OPEN',
+      mergeable: 'MERGEABLE',
+    },
     checks: [
       { name: 'check', bucket: 'pass', link: '' },
       { name: 'developerz.ai review', bucket: 'pass', link: '' },

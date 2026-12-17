@@ -615,6 +615,10 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     f.url = str_at(pr, {"url"});
     f.state = str_at(pr, {"state"});
     f.head_sha = str_at(pr, {"headRefOid"});
+    f.base_ref = str_at(pr, {"baseRefName"});
+    if (const auto* q = at(pr, {"isMergeQueueEnabled"}); q != nullptr && q->is_bool()) {
+        f.merge_queue = q->as_bool();
+    }
     f.mergeable = str_at(pr, {"mergeable"});
     f.merge_state = str_at(pr, {"mergeStateStatus"});
     f.review_decision = str_at(pr, {"reviewDecision"});

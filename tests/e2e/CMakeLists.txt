@@ -19,3 +19,12 @@ target_compile_definitions(lol_e2e_tests PRIVATE
 add_dependencies(lol_e2e_tests lol lol_e2e_fake_mcp)
 catch_discover_tests(lol_e2e_tests DISCOVERY_MODE PRE_TEST ADD_TAGS_AS_LABELS
   TEST_PREFIX "e2e/" PROPERTIES TIMEOUT 300)
+
+# The judge suite's dry run (evals/judge.py): this lol, a scripted judge, no model. An oracle
+# judge must pass every case and a contrarian none, so the suite's fixture, scripted agents and
+# scoring still work against the binary of this commit. The paid run is the owner's call.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME e2e/evals_judge_dry_run
+  COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/evals/judge.py --dry-run
+          --lol $<TARGET_FILE:lol>)
+set_tests_properties(e2e/evals_judge_dry_run PROPERTIES LABELS "e2e;slow;evals" TIMEOUT 600)
