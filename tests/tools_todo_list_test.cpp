@@ -71,6 +71,26 @@ TEST_CASE("todo list: the same text in two PRs is two items", "[tools]") {
     const auto got = update_todo(old, {item("tests", in_progress, "B")});
     CHECK(got.left_out.empty());
     CHECK(got.items == Items{item("tests", done, "A"), item("tests", in_progress, "B")});
+    // A new PR's item is never the same words of another PR still on the list.
+    const auto next = update_todo({item("tests", done, "A"), item("x", pending, "A")},
+                                  {item("x", pending, "A"), item("tests", pending, "B")});
+    CHECK(next.items ==
+          Items{item("tests", done, "A"), item("x", pending, "A"), item("tests", pending, "B")});
+    // Only a PR the call no longer names lets an item move to another by its words.
+    const auto moved = update_todo({item("tests", in_progress, "A")}, {item("tests", done, "A2")});
+    CHECK(moved.left_out.empty());
+    CHECK(moved.items == Items{item("tests", done, "A2")});
+}
+
+TEST_CASE("todo list: a need left out of the list still holds what needs it", "[tools]") {
+    auto page = item("page", in_progress);
+    page.needs = {"schema"};
+    const auto got = update_todo({item("schema"), item("page")}, {page});
+    CHECK(got.left_out == Texts{"schema"});
+    CHECK(waits_for(got.items, got.items[1]) == Texts{"schema"}); // dropped by no one's choice
+    auto csv = item("schema", dropped);
+    csv.why = "not needed";
+    CHECK(waits_for({csv, page}, page).empty()); // dropped for a reason: settled
 }
 
 TEST_CASE("todo list: an empty call clears what is settled, not what is open", "[tools]") {

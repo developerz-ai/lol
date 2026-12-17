@@ -84,9 +84,7 @@ std::vector<ui::CheckGroup> RunBoard::checklist() const {
                           : i.status == tools::TodoStatus::dropped     ? ui::CheckState::dropped
                                                                        : ui::CheckState::open,
                  .why = i.why,
-                 // In a PR, the PR's line says what it waits for.
-                 .waits =
-                     g.pr.empty() ? tools::waits_for(run_.todo, i) : std::vector<std::string>{}});
+                 .waits = tools::waits_on_item(run_.todo, i)});
         }
         out.push_back(std::move(group));
     }

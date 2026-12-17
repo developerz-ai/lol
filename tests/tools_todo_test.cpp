@@ -107,6 +107,20 @@ TEST_CASE("todo: work for several PRs comes back by PR, a dropped item with its 
     CHECK(h.agent.todo[2].why == "the API has it");
 }
 
+TEST_CASE("todo: an item's need inside its own PR shows on the item", "[tools][todo]") {
+    lol::test::ToolHarness h;
+    const auto r = call_with(h,
+                             R"([{"text":"schema","status":"pending","pr":"db"},
+                                 {"text":"index","status":"pending","pr":"db","needs":["schema"]},
+                                 {"text":"page","status":"pending","pr":"ui","needs":["db"]}])");
+    REQUIRE_FALSE(r.is_error);
+    CHECK(r.content == "PR db: 0/2 done\n"
+                       "  [ ] schema\n"
+                       "  [ ] index (needs schema)\n"
+                       "PR ui: 0/1 done, needs db\n"
+                       "  [ ] page"); // what the PR waits for is on its line, once
+}
+
 TEST_CASE("todo: an open item the call left out is named, and stays as dropped", "[tools][todo]") {
     lol::test::ToolHarness h;
     REQUIRE_FALSE(

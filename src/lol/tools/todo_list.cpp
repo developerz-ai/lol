@@ -105,7 +105,12 @@ TodoUpdate update_todo(const std::vector<TodoItem>& old, std::vector<TodoItem> n
     };
     // The surest way first. Two PRs may each have an item with the same text.
     pair_up([&](auto o, auto n) { return old[o].text == next[n].text && old[o].pr == next[n].pr; });
-    pair_up([&](auto o, auto n) { return old[o].text == next[n].text; });
+    // By the words alone only when the item's PR is gone from the call: renamed, or the list
+    // was given PRs. Else a new PR's `tests` would take the place of an old PR's.
+    const auto named = [&](const std::string& pr) {
+        return std::ranges::any_of(next, [&](const TodoItem& i) { return i.pr == pr; });
+    };
+    pair_up([&](auto o, auto n) { return old[o].text == next[n].text && !named(old[o].pr); });
     // Only what is open is reworded on the way: a done item keeps its words.
     pair_up([&](auto o, auto n) {
         return open(old[o]) && old[o].pr == next[n].pr && old_place[o] == next_place[n];
@@ -157,13 +162,14 @@ std::vector<TodoGroup> by_pr(const std::vector<TodoItem>& items) {
 
 namespace {
 
-// Settled: done or dropped. Unknown: no PR and no item by that name.
+// Settled: done, or dropped by choice; one only left out still holds what needs it. Unknown:
+// no PR and no item by that name.
 std::optional<bool> settled(const std::vector<TodoItem>& items, const std::string& name) {
     bool found = false;
     for (const auto& i : items) {
         if (i.pr == name || i.text == name) {
             found = true;
-            if (open(i)) {
+            if (open(i) || i.left_out) {
                 return false;
             }
         }
@@ -220,6 +226,17 @@ std::vector<std::string> waits_for(const std::vector<TodoItem>& items, const Tod
     return out;
 }
 
+namespace {
+
+// An item of the PR itself: the PR's own order, nothing the PR waits for.
+bool inside(const std::vector<TodoItem>& items, const std::string& pr, const std::string& need) {
+    return need == pr || std::ranges::any_of(items, [&](const TodoItem& o) {
+               return o.pr == pr && o.text == need;
+           });
+}
+
+} // namespace
+
 std::vector<std::string> waits_for_pr(const std::vector<TodoItem>& items, const std::string& pr) {
     std::vector<std::string> out;
     for (const auto& i : items) {
@@ -227,14 +244,18 @@ std::vector<std::string> waits_for_pr(const std::vector<TodoItem>& items, const 
             continue;
         }
         for (const auto& need : waits_for(items, i)) {
-            // An item of the same PR is the PR's own order, nothing it waits for.
-            const bool inside = need == pr || std::ranges::any_of(items, [&](const TodoItem& o) {
-                                    return o.pr == pr && o.text == need;
-                                });
-            if (!inside) {
+            if (!inside(items, pr, need)) {
                 add_once(out, need);
             }
         }
+    }
+    return out;
+}
+
+std::vector<std::string> waits_on_item(const std::vector<TodoItem>& items, const TodoItem& item) {
+    auto out = open(item) ? waits_for(items, item) : std::vector<std::string>{};
+    if (!item.pr.empty()) {
+        std::erase_if(out, [&](const std::string& need) { return !inside(items, item.pr, need); });
     }
     return out;
 }
@@ -269,10 +290,8 @@ std::string render_todo(const std::vector<TodoItem>& items) {
         }
         for (const auto& i : g.items) {
             out += line_of(i, flat ? "" : "  ");
-            if (flat && open(i)) {
-                if (const auto waits = waits_for(items, i); !waits.empty()) {
-                    out += " (needs " + joined(waits) + ")";
-                }
+            if (const auto waits = waits_on_item(items, i); !waits.empty()) {
+                out += " (needs " + joined(waits) + ")";
             }
             out += '\n';
         }

@@ -48,6 +48,10 @@ struct TodoGroup {
 // The same for a PR: what any of its items waits for, outside the PR itself.
 [[nodiscard]] std::vector<std::string> waits_for_pr(const std::vector<TodoItem>& items,
                                                     const std::string& pr);
+// What an open item's own line says it waits for: all of it without a PR; in a PR, only what is
+// inside that PR (the PR's line says the rest).
+[[nodiscard]] std::vector<std::string> waits_on_item(const std::vector<TodoItem>& items,
+                                                     const TodoItem& item);
 // Each need, by its item's text, that names no PR and no item on the list.
 [[nodiscard]] std::vector<std::pair<std::string, std::string>>
 unknown_needs(const std::vector<TodoItem>& items);
