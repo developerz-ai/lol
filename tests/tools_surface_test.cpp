@@ -39,17 +39,17 @@ const std::set<std::string> kRead{"read",
                                   "mcp_list_tools",
                                   "mcp_describe_tools",
                                   "mcp_fetch_result"};
-const std::set<std::string> kWrite{"bash", "edit", "write", "todo", "done_when", "pr_write"};
+const std::set<std::string> kWrite{"bash", "edit", "write", "todo", "pr_write"};
 const std::set<std::string> kGated{"mcp_call"};
 
-// The surface the main agent sees: every built-in (forge and done_when on) plus the MCP gateway.
+// The surface the main agent sees: every built-in (forge on) plus the MCP gateway.
 struct Surface {
     boost::asio::io_context io;
     mcp::Manager manager{io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr};
     Registry registry;
 
     explicit Surface(Tier tier) {
-        REQUIRE(register_builtins(registry, {.done_when = true, .forge = true, .tier = tier}));
+        REQUIRE(register_builtins(registry, {.forge = true, .tier = tier}));
         for (auto& t : mcp::gateway_tools(manager, tier)) {
             const auto added = registry.add(std::move(t));
             REQUIRE(added);
@@ -138,8 +138,9 @@ std::string render_inventory(const Registry& registry) {
         "Regenerate with `LOL_WRITE_INVENTORY=1 ctest --preset debug -R tool_surface`. The tool "
         "block is what every model step re-sends ([contracts § 3c](idea/15-contracts.md), "
         "[decision 009](decisions/009-few-parameterized-tools.md)): the main agent's built-ins "
-        "with forge and done_when on, plus the MCP gateway, whose size never depends on what is "
-        "connected.\n\n"
+        "with forge on, plus the MCP gateway, whose size never depends on what is connected. The "
+        "agent layer adds `task`, `send`, `done_when` and `set_models`, which are not counted "
+        "here: `evals/tool-selection/surface.json` has the whole list.\n\n"
         "| Tool | Effect | Actions | Params | Bytes |\n|---|---|---|---|---|\n";
     for (const auto& d : registry.definitions()) {
         const auto& def = d.as_object();

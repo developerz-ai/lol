@@ -238,7 +238,7 @@ void compare(const Spec& want, const json::object& got, const std::string& where
 
 TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
     Registry registry;
-    REQUIRE(register_builtins(registry, {.done_when = true, .forge = true}));
+    REQUIRE(register_builtins(registry, {.forge = true}));
     boost::asio::io_context io;
     mcp::Manager manager(io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr);
     for (auto& t : mcp::gateway_tools(manager, Tier::main)) {
@@ -246,8 +246,8 @@ TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
         REQUIRE(added);
     }
     const auto rows = contract_rows();
-    // task, send and ask belong to the agent (slice 07).
-    const std::set<std::string> agent_owned{"task", "send", "ask"};
+    // task, send, ask and done_when belong to the agent (slice 07, agent/run.cpp).
+    const std::set<std::string> agent_owned{"task", "send", "ask", "done_when"};
     std::set<std::string> covered;
     for (const auto& [name, args] : rows) {
         if (agent_owned.contains(name)) {
@@ -280,7 +280,7 @@ TEST_CASE("built-in registration order is stable", "[tools][registry]") {
 
 TEST_CASE("the read-only tier registers read tools only", "[tools][registry]") {
     Registry r;
-    REQUIRE(register_builtins(r, {.done_when = true, .forge = true, .tier = Tier::read_only}));
+    REQUIRE(register_builtins(r, {.forge = true, .tier = Tier::read_only}));
     for (const auto* write : {"bash", "edit", "write", "todo", "done_when", "pr_write"}) {
         INFO(write);
         CHECK(r.find(write) == nullptr);

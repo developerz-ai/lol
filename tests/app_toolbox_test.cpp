@@ -92,8 +92,7 @@ TEST_CASE("toolbox: every reading tool runs in parallel, every acting one alone"
     tools::mcp::Manager mcp{io.get_executor(), {}, nullptr, nullptr};
     const auto names = [&mcp](tools::Tier tier) {
         tools::Registry registry;
-        REQUIRE(
-            tools::register_builtins(registry, {.done_when = true, .forge = true, .tier = tier}));
+        REQUIRE(tools::register_builtins(registry, {.forge = true, .tier = tier}));
         for (auto& tool : tools::mcp::gateway_tools(mcp, tier)) {
             const auto added = registry.add(std::move(tool));
             REQUIRE(added);
