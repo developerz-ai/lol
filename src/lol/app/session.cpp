@@ -437,8 +437,16 @@ Session::~Session() {
         const std::scoped_lock lock(db_mutex_);
         // Else the status says how its run ended, or that its end is not in lol.db.
         if (!unfinished_ && end_saved_) {
-            if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
-                log::warn("session status: {}", ok.error().message);
+            // Opened and left without a word: nothing to come back to (07 § Retention).
+            const auto unused = history_.empty()
+                                    ? store::sessions::remove_if_unused(*db_, session_id_, lock_)
+                                    : store::Result<bool>{false};
+            if (!unused) {
+                log::warn("unused session: {}", unused.error().message);
+            } else if (!*unused) {
+                if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
+                    log::warn("session status: {}", ok.error().message);
+                }
             }
         }
     }
@@ -973,15 +981,16 @@ std::expected<void, Error> Session::open_record() {
             return std::unexpected(setup_error(created.error().message, created.error().fix));
         }
         session_id_ = created->id;
+        if (auto mine = std::move(created->lock)) {
+            lock_.emplace(std::move(*mine));
+        }
+        return {};
     }
     auto held = store::SessionLock::acquire(locks_dir, session_id_);
     if (!held) {
         return std::unexpected(setup_error(held.error().message, held.error().fix));
     }
     lock_.emplace(std::move(*held));
-    if (!resuming) {
-        return {};
-    }
     // Under the lock: retention may have deleted the session between the listing and the lock,
     // and the previous holder may have saved more turns before it let go.
     auto still = store::sessions::get(*db_, session_id_);
