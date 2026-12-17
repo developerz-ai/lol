@@ -210,10 +210,11 @@ std::vector<BotReview> bot_reviews(const json::value& pr, std::string_view list)
 }
 
 // The check of `bot`'s own on this head: one that still runs, else a SUCCESS, when it has one.
+// Never a job of a workflow: where a bot reviews as github-actions, its build is no review.
 const Check* own_check(const PrFacts& f, std::string_view bot) {
     const Check* own = nullptr;
     for (const auto& c : f.checks) {
-        if (c.app != bot) {
+        if (c.app != bot || c.run_id != 0) {
             continue;
         }
         if (c.state == CheckState::pending) {

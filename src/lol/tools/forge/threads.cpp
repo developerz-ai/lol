@@ -28,7 +28,7 @@ constexpr std::string_view kQuery =
     "$cursor) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line "
     "originalLine comments(first: 50) { totalCount nodes { author { login } body diffHunk } } } } "
     "reviews(last: 50) { nodes { author { __typename login } viewerDidAuthor state body "
-    "commit { oid } } } comments(last: 20) { nodes { author { __typename login } viewerDidAuthor "
+    "commit { oid } } } comments(last: 30) { nodes { author { __typename login } viewerDidAuthor "
     "body } } } } }";
 
 std::string last_lines(std::string_view text, std::size_t n) {

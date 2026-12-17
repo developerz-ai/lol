@@ -1631,6 +1631,15 @@ TEST_CASE("a deploy bot's \"Review skipped\" check makes it no reviewer", "[tool
     CHECK(has(s.status(), "verdict: green"));
 }
 
+TEST_CASE("where a bot reviews as github-actions, its green build is no review", "[tools][forge]") {
+    auto build = bot_check("SUCCESS");
+    build["name"] = "build";
+    build.at("checkSuite").as_object()["workflowRun"] = boost::json::object{{"databaseId", 9}};
+    const ReviewCase c{.here = {bot_review(kOldHead)}, .merged = {}, .check = build};
+    CHECK(has(status_of(c), "verdict: pending"));
+    CHECK(has(status_of(c, kLater), "verdict: unreviewed"));
+}
+
 TEST_CASE("a green CI job does not take back a refusal by github-actions", "[tools][forge]") {
     auto job = bot_check("SUCCESS");
     job["completedAt"] = "2026-12-14T10:04:30Z";
