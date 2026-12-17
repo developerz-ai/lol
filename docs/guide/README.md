@@ -6,6 +6,7 @@ You give lol one task, big or small, and walk away. These pages say how to do th
 |---|---|
 | [Start](start.md) | install lol, give it a key and run a first task |
 | [Big tasks](big-tasks.md) | ask for something large, follow it, and read the report |
+| [Runs that last for days](long-runs.md) | leave a run going through outages, cut replies, sleep and restarts |
 | [Models and cost](models-and-cost.md) | pick a model, see what was spent, set a limit |
 | [Reviews and CI](reviews-and-ci.md) | know how lol gets a pull request merged, and when it stops |
 | [Sessions](sessions.md) | go on later, or run several lols at once |

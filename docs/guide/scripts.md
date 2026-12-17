@@ -24,8 +24,10 @@ lol: waiting for stdin to close (its text is part of the prompt); if nothing is 
 |---|---|
 | 0 | done: the task is finished, or the question answered |
 | 1 | stopped, the report says why |
-| 2 | setup or provider problem: no key, wrong model name, provider down |
+| 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered |
 | 3 | `--max-cost` or `--max-turns` reached |
+
+A provider that goes down after it has answered makes `lol -p` wait until it is back (it says so on stderr, and `--json` sends `wait`). Wrap lol in `timeout` when a script needs a bound.
 
 A script that runs unattended should set a limit:
 ```
