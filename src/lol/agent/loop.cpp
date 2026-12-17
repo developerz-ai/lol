@@ -273,13 +273,13 @@ std::vector<std::string> Agent::collect_news() {
     return news;
 }
 
-asio::awaitable<std::vector<std::string>> Agent::wait_for_news(const std::string& said) {
+asio::awaitable<std::vector<std::string>> Agent::wait_for_news(bool commands) {
     const auto reminders = services_.tools.reminders(spec_.name);
-    const bool reported = spec_.reported(said);
+
     for (;;) {
         // Counted before the look: what ends in between has posted by then.
         const auto agents = services_.inbox ? services_.inbox->expected() : 0;
-        const auto tasks = reminders && !reported ? reminders->expected(started_from_) : 0;
+        const auto tasks = reminders && commands ? reminders->expected(started_from_) : 0;
         auto news = collect_news();
         if (!news.empty() || cancelled_ || agents + tasks == 0) {
             co_return news;
@@ -563,6 +563,18 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
     return {};
 }
 
+namespace {
+
+std::string in_one(const std::vector<std::string>& lines) {
+    std::string text;
+    for (const auto& line : lines) {
+        text += text.empty() ? line : "\n" + line;
+    }
+    return text;
+}
+
+} // namespace
+
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     // The turn runs on the strand cancel() emits on, so a cancellation check and the slot a
     // stream or tool call installs can never race the emit (from any thread).
@@ -574,6 +586,10 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         services_.inbox->put_back(std::exchange(unsent_, {}));
     }
     co_return end;
+}
+
+asio::awaitable<std::string> Agent::news() {
+    co_return in_one(co_await asio::co_spawn(strand_, wait_for_news(true), asio::use_awaitable));
 }
 
 asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
@@ -700,16 +716,12 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         truncated_streak_ = 0;
         if (calls.empty()) {
             const auto said = provider::text_of(history_.back());
-            auto mail = co_await wait_for_news(said);
+            auto mail = co_await wait_for_news(spec_.waits_for_commands && !spec_.reported(said));
             if (mail.empty()) {
                 co_return cancelled_ ? TurnEnd{TurnEnd::Status::cancelled, {}}
                                      : TurnEnd{TurnEnd::Status::end_turn, said};
             }
-            std::string text;
-            for (const auto& m : mail) {
-                text += text.empty() ? m : "\n" + m;
-            }
-            history_.push_back(user_message(std::move(text)));
+            history_.push_back(user_message(in_one(mail)));
             continue;
         }
 

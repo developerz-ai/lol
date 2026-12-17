@@ -1864,6 +1864,7 @@ Outcome Session::run(Work work) {
     spec.system = system_;
     spec.instructions = project_->instructions;
     spec.compact = autocompact_;
+    spec.waits_for_commands = !judged;
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
     agent::Agent agent(io_.get_executor(),
@@ -2077,6 +2078,16 @@ Outcome Session::run(Work work) {
         }
     }
     listen_for_news();
+    return out;
+}
+
+std::vector<std::string> Session::commands_at_work() const {
+    std::vector<std::string> out;
+    for (const auto& task : tasks_.list()) {
+        if (task.running) {
+            out.push_back(task.description);
+        }
+    }
     return out;
 }
 

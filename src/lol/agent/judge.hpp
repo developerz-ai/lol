@@ -24,6 +24,7 @@ struct Verdict {
     bool met = false;
     std::vector<std::string> gaps;
     bool progress = false;
+    bool wait = false; // not met, and the goal needs the result of something that still runs
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.

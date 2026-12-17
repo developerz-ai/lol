@@ -319,6 +319,8 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
     // Missing `progress` leaves the decision to the evidence fingerprint alone.
     const auto* progress = obj.if_contains("progress");
     v.progress = progress == nullptr || !progress->is_bool() || progress->get_bool();
+    const auto* wait = obj.if_contains("wait");
+    v.wait = !v.met && wait != nullptr && wait->is_bool() && wait->get_bool();
     if (!v.met && v.gaps.empty()) {
         v.gaps.emplace_back("The judge found the goal not met but named no gap: re-check every "
                             "done-when item against a command run in this session.");

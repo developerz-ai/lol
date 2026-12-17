@@ -264,6 +264,10 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     if ((*session)->over_budget() && outcome.exit == Exit::done) {
         outcome.exit = Exit::budget; // a background agent spent past the cap meanwhile
     }
+    for (const auto& command : (*session)->commands_at_work()) {
+        outcome.report += std::format("\nStopped: {}. It was still running, and it ends with lol.",
+                                      agent::first_line(command));
+    }
     (*session)->finish_background();
     bool delivered = true;
     if (run.json) {

@@ -88,6 +88,24 @@ TEST_CASE("verdict: garbage, missing verdict, bad JSON are errors", "[agent][jud
     CHECK_FALSE(parse_verdict("{\"verdict\": \"met\""));
 }
 
+TEST_CASE("verdict: only a goal that is not met can wait", "[agent][judge]") {
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":true})")->wait);
+    CHECK_FALSE(parse_verdict(R"({"verdict":"not_met","gaps":["x"]})")->wait);
+    CHECK_FALSE(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":"yes"})")->wait);
+    CHECK_FALSE(parse_verdict(R"({"verdict":"met","gaps":[],"wait":true})")->wait);
+}
+
+TEST_CASE("run: a judge that waits for nothing sends the agent back as usual", "[agent][judge]") {
+    Rig rig; // nothing runs in the background
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(R"({"verdict":"not_met","gaps":["the suite's result"],"wait":true})"));
+    rig.model.push(say(std::string(kReport) + " really"));
+    rig.judge_model.push(say(verdict_json(true)));
+    CHECK(drive_with_judge(rig, "goal").status == RunResult::Status::met);
+    REQUIRE(rig.model.requests().size() == 2);
+    CHECK(last_text(rig.model.requests()[1]).contains("the suite's result"));
+}
+
 TEST_CASE("verdict: fenced JSON, gaps, progress default", "[agent][judge]") {
     auto v = parse_verdict("```json\n{\"verdict\": \"not_met\", \"gaps\": [\"run the tests\", "
                            "\"\"], \"progress\": false}\n```");

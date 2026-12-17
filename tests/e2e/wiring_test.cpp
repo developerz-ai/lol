@@ -368,19 +368,38 @@ TEST_CASE("e2e: a context overflow teaches the window, compacts and goes on", "[
     CHECK(stored.contains(std::format(R"("{}":80000)", kModel)));
 }
 
-TEST_CASE("e2e: lol -p waits for a background command its agent waits for", "[e2e]") {
-    const auto r = rig({
+TEST_CASE("e2e: lol -p waits for a background command whose result the goal needs", "[e2e]") {
+    auto r = rig({
         {Call{"b", "bash", R"({"command":"sleep 2; echo CI-IS-GREEN","background":true})"}},
         {Say{"Waiting for CI."}},
         {report("CI passed")},
     });
+    r.model.judge({ScriptedModel::wait("the result of CI"), ScriptedModel::met()});
     const auto result = r.run({"-p", "land it"});
     INFO(show(result));
     INFO(r.model.misses_text());
     CHECK(result.exit.code == 0);
     CHECK(result.out.contains("CI passed"));
     CHECK(r.requests_with("CI-IS-GREEN\\n") > 0);
-    CHECK(r.model.judge_calls() == 1); // none while it waited
+    CHECK(r.model.judge_calls() == 2); // one says that it needs it, one that it is done
+    CHECK_FALSE(result.out.contains("Stopped:"));
+}
+
+TEST_CASE("e2e: lol -p ends beside a server, also after a plain answer, and says it stopped it",
+          "[e2e]") {
+    const auto r = rig({
+        {Call{"b", "bash", R"({"command":"exec tail -f /dev/null","background":true})"}},
+        {Say{"The server runs on :3000."}}, // no report: it used to wait for the server's end
+    });
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = r.run({"-p", "start the server and leave it running"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < 60s);
+    CHECK(result.out.contains("The server runs on :3000."));
+    CHECK(result.out.contains("Stopped: "));
+    CHECK(result.out.contains("tail -f /dev/null. It was still running, and it ends with lol."));
+    CHECK(r.requests_with("still runs") >= 1); // the judge knows
 }
 
 TEST_CASE("e2e: a server left running does not hold a finished lol -p", "[e2e]") {
@@ -420,6 +439,7 @@ TEST_CASE("e2e: lol -p waits for the verdict a `pr` wait brings", "[e2e]") {
     });
     REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     add_gh(r, "sleep 2; cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json'");
+    r.model.judge({ScriptedModel::wait("the verdict on PR 12"), ScriptedModel::met()});
     const auto result = r.run({"-p", "wait for the PR"});
     INFO(show(result));
     INFO(r.model.misses_text());
@@ -770,12 +790,12 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
 
 TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",
           "[e2e]") {
-    const Rig r =
-        rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
-             {Call{"bg", "bash", R"({"command":"sleep 2; echo READY-77","background":true})"}},
-             {Say{"Waiting for it."}},
-             {report("The codeword is PINEAPPLE-42.")},
-             {report("It was PINEAPPLE-42.")}});
+    Rig r = rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
+                 {Call{"bg", "bash", R"({"command":"sleep 2; echo READY-77","background":true})"}},
+                 {Say{"Waiting for it."}},
+                 {report("The codeword is PINEAPPLE-42.")},
+                 {report("It was PINEAPPLE-42.")}});
+    r.model.judge({ScriptedModel::wait("what the command prints"), ScriptedModel::met()});
     REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
     const auto again = r.run({"-c", "-p", "no tools: what was the codeword?"});
     INFO(show(again));
@@ -786,7 +806,8 @@ TEST_CASE("e2e: the judge sees what was read, what was said before and how backg
             judged.push_back(q.body);
         }
     }
-    REQUIRE(judged.size() == 2);
+    REQUIRE(judged.size() == 3);
+    judged.erase(judged.begin()); // asked while the command still ran
     INFO(judged.front());
     CHECK(judged.front().contains(R"([main] read {\"path\":\"calc.sh\"} → ok)"));
     CHECK(judged.front().contains(R"(ended, exit 0\n  | READY-77)"));

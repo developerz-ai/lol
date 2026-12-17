@@ -249,6 +249,17 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::met;
             co_return result;
         }
+        if (verdict->wait) {
+            // Costs nothing until it reports, and what it reports is a new fact.
+            prompt = co_await agent.news();
+            if (agent.cancelled()) {
+                result.status = RunResult::Status::cancelled;
+                co_return result;
+            }
+            if (!prompt.empty()) {
+                continue;
+            }
+        }
         const auto fp = evidence.fingerprint();
         goal.set_gaps(verdict->gaps);
         // No new fact, and the same words or the same gaps again: another round would bring the
