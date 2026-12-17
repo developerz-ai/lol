@@ -1,5 +1,6 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/maintenance.hpp"
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 
 #include "support/store_fakes.hpp"
@@ -88,6 +89,21 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
     CHECK(sessions::latest(f.db, kept.string(), 10).value().size() == 4);
     CHECK(sessions::latest(f.db, gone.string(), 10).value().empty());
     CHECK(f.maintenance.sessions().value() == "pruned 0 sessions, dropped 0 of deleted dirs");
+}
+
+TEST_CASE("maintenance: a window still open in a deleted dir keeps its session", "[store]") {
+    Fixture f;
+    const fs::path gone = f.dir.path() / "gone";
+    fs::create_directories(gone);
+    const auto id = f.session_in(gone);
+    fs::remove_all(gone);
+    {
+        const auto window = SessionLock::acquire(f.paths.locks(), id).value();
+        REQUIRE(f.maintenance.sessions());
+        CHECK(sessions::get(f.db, id));
+    }
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, id).error().code == Code::not_found);
 }
 
 TEST_CASE("maintenance: ~/.lol/snap of an earlier lol is never touched", "[store]") {

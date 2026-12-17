@@ -980,8 +980,8 @@ std::expected<void, Error> Session::open_record() {
             return std::unexpected(setup_error(created.error().message, created.error().fix));
         }
         session_id_ = created->id;
-        if (created->lock) {
-            lock_.emplace(std::move(*created->lock));
+        if (auto mine = std::move(created->lock)) {
+            lock_.emplace(std::move(*mine));
         }
         return {};
     }

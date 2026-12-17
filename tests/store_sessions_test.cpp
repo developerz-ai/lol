@@ -261,6 +261,22 @@ TEST_CASE("retention: a new session is locked before another lol can see it", "[
     CHECK(sessions::get(f.db, first.id));
 }
 
+TEST_CASE("sessions: a window whose session is gone does not keep new ones from starting",
+          "[store]") {
+    Fixture f;
+    const auto locks = f.dir.path() / "locks";
+    const auto talk = used(f, in_repo("/r"), locks);
+    // Two windows hold the next ids with no row behind them.
+    const auto gone = SessionLock::acquire(locks, talk + 1).value();
+    const auto too = SessionLock::acquire(locks, talk + 2).value();
+    const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at(), locks).value();
+    CHECK(made.id == talk + 3);
+    CHECK(made.lock.has_value());
+    CHECK(sessions::get(f.db, made.id));
+    CHECK(sessions::get(f.db, talk));
+    CHECK(sessions::get(f.db, talk + 1).error().code == Code::not_found);
+}
+
 TEST_CASE("sessions: one with a message or a run is never removed as unused", "[store]") {
     Fixture f;
     std::optional<SessionLock> lock;

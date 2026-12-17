@@ -316,7 +316,9 @@ TEST_CASE("e2e: a /resume that cannot open the session leaves the agents at work
     const Gate gate{"", "agent"};
     model.agent("AGENT-A", {{Call{"a0", "bash", gate.bash()}}, {Say{"A-REPORT"}}});
     Repl repl{model};
-    repl.start(); // session 1, and gone
+    repl.start();
+    // Session 1 was used, or it would go with its lol.
+    REQUIRE(open_db(repl).exec(R"(UPDATE sessions SET run_json = '{"todo":[]}')"));
     CHECK(repl.quit());
     model.refuses_once(1, "no such thing");
     const Gate here{repl.root(), "agent"};

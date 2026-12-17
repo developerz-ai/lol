@@ -3,11 +3,9 @@
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sql.hpp"
 
-#include <chrono>
 #include <filesystem>
 #include <format>
 #include <string>
-#include <thread>
 #include <utility>
 
 namespace lol::store {
@@ -148,16 +146,25 @@ Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
     return pruned;
 }
 
-// The lock of a session that was just made. Another lol can hold it for a moment: one that sweeps
-// the locks directory as it starts, or one that has just deleted the last session of that id.
-Result<SessionLock> lock_new(const fs::path& locks_dir, std::int64_t id) {
-    constexpr int kTries = 50;
-    for (int i = 1;; ++i) {
+// Locks the session just inserted as `id`, the highest there is. Its lock can be taken although no
+// other row has that id: by a window whose session was deleted under it, or whose lol.db was
+// replaced. Then the session moves on to the next id, or no lol could start while that window
+// lives.
+Result<SessionLock> lock_new(Db& db, const fs::path& locks_dir, std::int64_t& id) {
+    for (;;) {
         auto lock = SessionLock::acquire(locks_dir, id);
-        if (lock || lock.error().code != Code::locked || i == kTries) {
+        if (lock || lock.error().code != Code::locked) {
             return lock;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        auto moved = guard([&] {
+            auto q = db.stmt("UPDATE sessions SET id = id + 1 WHERE id = ?");
+            q->bind(1, id);
+            return q->exec();
+        });
+        if (!moved) {
+            return std::unexpected(moved.error());
+        }
+        ++id;
     }
 }
 
@@ -218,10 +225,11 @@ create(Db& db, const NewSession& session, TimePoint now, const fs::path& locks_d
     Created created{.id = *id, .pruned = {}, .lock = {}};
     if (!session.parent_id) {
         if (!locks_dir.empty()) {
-            auto lock = lock_new(locks_dir, *id);
+            auto lock = lock_new(db, locks_dir, *id);
             if (!lock) {
                 return std::unexpected(lock.error());
             }
+            created.id = *id;
             created.lock.emplace(std::move(*lock));
         }
         auto pruned = prune_in_txn(db, scope, *id, kSessionsKept, locks_dir, claims);
@@ -509,3 +517,4 @@ Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
 } // namespace lol::store::messages
 
 #undef LOL_SESSION_COLUMNS
+#undef LOL_SESSION_USED

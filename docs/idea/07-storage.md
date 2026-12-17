@@ -38,8 +38,8 @@ procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started
 Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover).
 
 ## Retention: latest 4
-- **Sessions: the latest 4 per repo** (per cwd outside a repo). When a lol starts, what is older goes with its messages. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
-- **Only a session that was used counts**: one with a message or with a run. A lol that was opened and closed without one deletes its session as it exits; after a kill, the next start in that repo does, unless a running lol holds its lock. So opening lol never costs a conversation.
+- **Sessions: the latest 4 per repo** (per cwd outside a repo). When a lol starts a new session, what is older goes with its messages. `/resume` and `lol -r` show those 4; `lol -c` takes the newest.
+- **Only a session that was used counts**: one with a message or with a run. A lol that was opened and closed without one deletes its session as it exits; after a kill, the next new session in that repo does, unless a running lol holds its lock. So opening lol never costs a conversation.
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.
 
 ## Auto maintenance (no command, no config)
