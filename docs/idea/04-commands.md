@@ -8,10 +8,10 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 |---|---|
 | small (one area, a few files) | does it directly, the `/feature` way, no plan dir |
 | bigger | `/planx` (fast) → the plan's own docs-only PR, merged on green (seconds: CI skips code jobs) → `/feature` on the merged plan, from `main`, through merge, deploy, live check. Same run, no stop in between. No PR flow → the plan is committed, then built |
-| **an idea** ("a dashboard for my sales numbers"), in an existing repo | expands it into a short spec in `docs/idea/` (users, flows, data, done-when), researches prior art if useful, decides everything, then the bigger-goal path: plan PR → build → deploy. Up-front picks only for money or real taste |
+| **an idea** ("a dashboard for my sales numbers"), in an existing repo | expands it into a short spec in `docs/idea/` (users, flows, data, done-when), researches prior art if useful, decides everything, then the bigger-goal path: plan PR → build → deploy. Up-front picks only for what the repo can't answer ([10](10-ui.md)) |
 | **an idea in an empty dir** | `/init` new project (docs, stack decision, scaffold, gate, CI, repo) → plan PR → build → deploy, all in one run |
 | a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
-**The lazy path is the designed path.** Real asks are one terse, big, vague line ("add auth", "make the tests fast", "clean up this repo"). lol never asks what it means: it explores first (CLAUDE.md, README, docs, tests, CI, open issues, TODOs, `git log`), writes the inferred scope, the assumptions and done-when for the **whole** ask, picks the reasonable default for every gap, decomposes into path-disjoint slices (a hive when there are several), and reports the assumptions in the final report (`Assumed:`). One merged slice of a big ask is not done.
+**The lazy path is the designed path.** Real asks are one terse, big, vague line ("add auth", "make the tests fast", "clean up this repo"). lol never asks what it means, only, once and before it starts, what nobody but the dev can settle, and then says they can leave it: it explores first (CLAUDE.md, README, docs, tests, CI, open issues, TODOs, `git log`), writes the inferred scope, the assumptions and done-when for the **whole** ask, picks the reasonable default for every gap, decomposes into path-disjoint slices (a hive when there are several), and reports the assumptions in the final report (`Assumed:`). One merged slice of a big ask is not done.
 
 This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
 
@@ -27,7 +27,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 - A one-line goal is the normal input: the plan writes what it means in this repo (`overview.md` § Scope: in / out / assumptions, each with the file that suggested it). Scope is never an up-front pick.
 - Explore read-only first with `explore` subagents in parallel; every claim in the ask is a premise to check against code + `git log`; a disproved one goes under Risks with the `file:line`.
 - **Preflight**: tools, dependencies, credentials, `gh` auth, a green default branch, services, disk/RAM are checked and fixed now, so `/feature` never stops halfway. Recorded in `overview.md` § Preflight.
-- **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money or real taste would go to the user: one screen of up-front picks, defaults after 60 s (planned, not built: [10](10-ui.md) § Up-front picks; today the agent takes its default and reports it).
+- **Decisions**: every open question decided with a one-line why (`overview.md` § Decisions). Only money, access or real taste goes to the user: one screen of up-front picks, defaults after 60 s ([10](10-ui.md) § Up-front picks).
 - Slice = exclusive file set = what one subagent owns in `/feature`. Two slices needing one file are one slice.
 - Reference, never paste code. Fragments, tables. No checkboxes in `.md`.
 - `status.yml`: `plan, title, status, owner, worked_by, percent, current_focus, slices[], evidence[], works[], tried_failed[], deviations[], next_step, last_updated`.
@@ -36,7 +36,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 ## `/feature <goal>` — idea to merged, never stops early
 `/feature` = Claude Code's `/feature` + `/goal`. There is no separate `/goal`.
 
-1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a clarifying question.
+1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a question about scope.
 2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
 3. **Distrust the paperwork.** A plan path or status.yml in the prompt → check it against the code and `git log` first; say which claims were false; fix the doc in the same change. Resume from `next_step`.
 4. **Diagnose** bugs to root cause before editing: reproduce, name the mechanism, then fix.

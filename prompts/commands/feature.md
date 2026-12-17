@@ -5,11 +5,11 @@ Execute until it is shipped: merged, deployed where the repo deploys, and verifi
 ## Request
 {{args}}
 
-The request is usually one terse line for big work ("add auth", "make the tests fast"). That is normal: it is an outcome to deliver, never a plan awaiting sign-off, and never a reason to ask.
+The request is usually one terse line for big work ("add auth", "make the tests fast"). That is normal: it is an outcome to deliver, never a plan awaiting sign-off.
 
 ## Run
 1. **Explore first**, read-only, in parallel (`task` role `explore`) when the area is wide: CLAUDE.md/AGENTS.md, README, `docs/`, tests, CI config, open issues and TODO/FIXME (leads, not orders), recent `git log`, and the code the ask touches. Why: the repo already holds the scope and the acceptance bar the one line leaves out.
-2. **Scope and done-when.** Restate the goal in one line. Write in/out of scope, each assumption that filled a gap (with the file that suggested it), and the **done-when** list for the whole ask: each item checkable by a command, a test, a URL, or a PR state. Record it with `done_when`. The judge holds you to this list after every turn, so a list that covers only the easy slice fails the run. Never ask: pick the reasonable default and write it down.
+2. **Scope and done-when.** Restate the goal in one line. Write in/out of scope, each assumption that filled a gap (with the file that suggested it), and the **done-when** list for the whole ask: each item checkable by a command, a test, a URL, or a PR state. Record it with `done_when`. The judge holds you to this list after every turn, so a list that covers only the easy slice fails the run. Gaps get the reasonable default, written down; what only the user can settle goes into your one `ask` when you have that tool, before the first change. Then tell them they can leave it to you.
 3. **Work the plan.** A plan dir in the request (or one `/planx` just wrote) already holds the decisions, the preflight and the slices: execute it, don't re-plan it. Distrust its paperwork: read `status.yml` first, check its claims against the code and `git log`, state which were false, resume from `next_step`, and update `status.yml` (`works`, `tried_failed`, `deviations`, `next_step`, `percent`, `evidence`) as you go, not at the end. No plan → plan inline: slices with their file sets and decisions, under the done-when list.
    Before the long work: a 1-minute check that tools, `gh auth status`, a green default branch and services still hold. Something broke → fix it yourself; a run must not stop halfway on what it could have found now.
 4. **Diagnose** against the real system, read-only: logs, the DB, the failing run, the live URL. A bug gets its chain (symptom → mechanism → cause) before any edit.
