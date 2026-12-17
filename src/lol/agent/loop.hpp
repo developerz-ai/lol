@@ -67,6 +67,7 @@ struct Services {
     Compactor* compactor = nullptr;    // null = elision only
     Ownership* ownership = nullptr;    // null = no hive running
     std::function<Pins()> pins{};      // goal + gaps, re-injected after a compaction
+    HandOver* hand_over = nullptr;     // null = this agent's work has one phase
 };
 
 inline constexpr std::size_t kStepOutputBudget = std::size_t{60} * 1024;
@@ -162,6 +163,9 @@ private:
 
     boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(bool force);
     boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(bool force);
+    // Compacts where Services::hand_over says the next phase begins. Never ends the turn.
+    boost::asio::awaitable<void> hand_over();
+    boost::asio::awaitable<void> hand_over_bound();
     // After end_turn: the mail and reminders to go on with. Waits for them while something that
     // will report still runs (docs/idea/03 § Waiting); empty = the turn is over. A background agent
     // always holds it; a `pr` wait, which ends by itself, and a command only if asked.

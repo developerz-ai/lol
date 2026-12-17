@@ -5,6 +5,7 @@
 #include "lol/app/bug_report.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/plan_handover.hpp"
 #include "lol/app/reaper.hpp"
 #include "lol/app/redact.hpp"
 #include "lol/app/worktree.hpp"
@@ -1082,7 +1083,8 @@ std::expected<void, Error> Session::resume_model(const std::string& model) {
 
 std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     fanout_.scrub_with(*scrubber_);
-    fanout_.add(facts_); // first: what the others show may follow from it
+    facts_ = std::make_shared<RunFacts>(repo_root_.empty() ? cwd_ : repo_root_);
+    fanout_.add(*facts_); // first: who hears after it may ask it
     if (ui != nullptr) {
         fanout_.add(*ui);
     }
@@ -1818,6 +1820,9 @@ Outcome Session::run_input(const std::string& line, const agent::Invocation& inv
                         .done_when = {},
                         .gaps = {},
                         .model = std::move(prepared->model),
+                        // /planx ends with its plan, /feature is given one.
+                        .plan = {.handed_over =
+                                     invocation.name == "planx" || invocation.name == "feature"},
                         .judged = prepared->judged},
                 .fresh = true});
 }
@@ -1859,6 +1864,7 @@ Outcome Session::run_wake() {
                         .done_when = {},
                         .gaps = {},
                         .model = {},
+                        .plan = {.handed_over = true},
                         .judged = false},
                 .wake = true});
 }
@@ -1892,26 +1898,42 @@ Outcome Session::run(Work work) {
     agent::Goal goal(work.run.goal);
     goal.set_done_when(work.run.done_when);
     goal.set_gaps(work.run.gaps);
+    facts_->begin(work.run.plan);
     const bool judged = work.run.judged;
     const auto model = command_model(work.run.model);
     // Its own model goes with the run until it is done, however often it stops.
     const auto own_model = model == main_model_ ? std::string{} : model;
     // What is stored while it runs: a crash leaves it unfinished and not paused.
     bool at_work = false; // its record is complete, so what changes from here on is the run's
-    facts_.begin();
     std::optional<agent::Asking> asking;
     if (asker_ != nullptr) {
         asking.emplace(
             *asker_,
             work.fresh,
             work.run.decided,
-            [this] { return facts_.work_begun(); },
+            [this] { return facts_->work_begun(); },
             [this](std::string_view text) { return scrub_text(*scrubber_, text); });
     }
     // Without `ask` (-p, a woken run) the picks it was started with stay with it.
     const auto decided = [&asking, &work] {
         return asking ? asking->decisions() : work.run.decided;
     };
+    // The user's picks are no pin: the summary must not be all that keeps them.
+    PlanHandover hand_over(
+        *facts_,
+        *shell_,
+        repo_root_.empty() ? cwd_ : repo_root_,
+        [this, &decided] {
+            auto out = under_way();
+            if (const auto picks = decided(); !picks.empty()) {
+                out += "What the user decided when asked:\n";
+                for (const auto& d : picks) {
+                    out += "- " + agent::decision_line(d) + "\n";
+                }
+            }
+            return out;
+        },
+        [this](const std::string& line) { fanout_.on_notice(line); });
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {
             return;
@@ -1924,6 +1946,7 @@ Outcome Session::run(Work work) {
                                   .done_when = std::move(pins.done_when),
                                   .gaps = gaps,
                                   .model = own_model,
+                                  .plan = facts_->plan(),
                                   .judged = judged,
                                   .user_work = work.run.user_work,
                                   .start_commit = work.run.start_commit,
@@ -1969,11 +1992,13 @@ Outcome Session::run(Work work) {
                                        .commands = &commands_,
                                        .compactor = compactors_.back().get(),
                                        .ownership = ownership_.get(),
-                                       .pins = [this, &goal] {
-                                           auto pins = goal.pins();
-                                           pins.todo = todo();
-                                           return pins;
-                                       }});
+                                       .pins =
+                                           [this, &goal] {
+                                               auto pins = goal.pins();
+                                               pins.todo = todo();
+                                               return pins;
+                                           },
+                                       .hand_over = &hand_over});
     agent.on_cancel([this] { hive_->cancel_all(); });
     if (auto ok = agent.restore(history_); !ok) {
         listen_for_news(); // the agent had taken it over
@@ -2143,6 +2168,7 @@ Outcome Session::run(Work work) {
                         .done_when = std::move(pins.done_when),
                         .gaps = std::move(pins.gaps),
                         .model = own_model,
+                        .plan = facts_->plan(),
                         .judged = judged,
                         // A cap is the user's: a resume must not spend past it by itself.
                         .paused = out.paused || out.exit == Exit::budget,
@@ -2184,6 +2210,23 @@ Outcome Session::run(Work work) {
         }
     }
     listen_for_news();
+    return out;
+}
+
+std::string Session::under_way() {
+    std::string out;
+    if (const auto& items = todo(); !items.empty()) {
+        out += "Todo list:\n";
+        for (const auto& item : items) {
+            out += std::format("- [{}] {}\n", name_of(item.status), item.text);
+        }
+    }
+    if (const auto busy = at_work(); !busy.empty()) {
+        out += "Still at work in the background:\n";
+        for (const auto& name : busy) {
+            out += std::format("- {}\n", name);
+        }
+    }
     return out;
 }
 

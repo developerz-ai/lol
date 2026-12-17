@@ -178,6 +178,8 @@ public:
     [[nodiscard]] bool agents_at_work() const;
     // Subagents and background commands still running.
     [[nodiscard]] std::vector<std::string> at_work() const;
+    // The todo list and at_work(), as the next phase of a run is told.
+    [[nodiscard]] std::string under_way();
     // The background commands that still run, by what they were described as.
     [[nodiscard]] std::vector<std::string> commands_at_work() const;
     // The same and the commands that have ended, how they did: for the judge.
@@ -263,6 +265,9 @@ public:
                                               const provider::Usage& usage) const;
 
     [[nodiscard]] Fanout& observers() { return fanout_; }
+
+    // How far the run is, by what it did.
+    [[nodiscard]] std::shared_ptr<const RunFacts> facts() const { return facts_; }
 
     [[nodiscard]] const agent::Staff& staff() const { return staff_; }
 
@@ -497,10 +502,10 @@ private:
     prompt::Library library_;
     std::unique_ptr<agent::ProjectContext> project_;
     std::unique_ptr<SkillIndex> skills_; // reads project_ and library_
-    RunFacts facts_;
     Fanout fanout_;
     class Resolver;
     std::unique_ptr<Resolver> resolver_;
+    std::shared_ptr<RunFacts> facts_; // fanout_'s first sink; the board reads it, too
     std::unique_ptr<agent::StaffBoard> staff_board_;
     std::unique_ptr<agent::PostOffice> post_;
     std::unique_ptr<agent::Ownership> ownership_;

@@ -23,6 +23,7 @@ constexpr std::array kShapes{
     "asking again: {e}"sv,
     "autocompact setting: {e}"sv,
     "bell: {e}"sv,
+    "compacting after the plan: {e}"sv,
     "exit: agents and mcp stopped after {n} ms"sv,
     "exit: done after {n} ms"sv,
     "exit: tasks stopped after {n} ms"sv,

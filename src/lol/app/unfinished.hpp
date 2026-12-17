@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/agent/ask.hpp"
+#include "lol/app/run_facts.hpp"
 #include "lol/guards/user_work.hpp"
 #include "lol/tools/state.hpp"
 
@@ -18,6 +19,7 @@ struct Unfinished {
     std::vector<std::string> done_when;
     std::vector<std::string> gaps;
     std::string model; // what its command's `model:` names; empty = the session's
+    PlanProgress plan{};
     bool judged = true;
     // Waits for a line: the user pressed Esc, or a cap was reached. Otherwise a resume goes on
     // by itself.
@@ -36,6 +38,9 @@ struct WorkState {
     std::optional<Unfinished> run;
     std::vector<tools::TodoItem> todo;
 };
+
+// "pending", "in_progress", "done".
+[[nodiscard]] std::string_view name_of(tools::TodoStatus status);
 
 [[nodiscard]] std::string to_json(const WorkState& state);
 // Text that does not parse is an empty state: the session still resumes as a conversation.

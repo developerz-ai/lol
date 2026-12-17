@@ -26,8 +26,8 @@ provider::ToolResult result(std::string id, bool error = false) {
 
 TEST_CASE("run facts: a change that failed, is not over, or is not main's begins no work",
           "[app]") {
-    RunFacts facts;
-    facts.begin();
+    RunFacts facts{"/repo"};
+    facts.begin({});
     facts.on_tool("main", call("1", "edit"));
     CHECK_FALSE(facts.work_begun());
     facts.on_tool_result("main", result("1", true));
@@ -40,8 +40,8 @@ TEST_CASE("run facts: a change that failed, is not over, or is not main's begins
 }
 
 TEST_CASE("run facts: one of several calls side by side is enough, until the next run", "[app]") {
-    RunFacts facts;
-    facts.begin();
+    RunFacts facts{"/repo"};
+    facts.begin({});
     facts.on_tool("main", call("1", "edit"));
     facts.on_tool("main", call("2", "write"));
     facts.on_tool_result("main", result("2", true));
@@ -50,6 +50,6 @@ TEST_CASE("run facts: one of several calls side by side is enough, until the nex
     facts.on_tool("main", call("3", "read"));
     facts.on_tool_result("main", result("3"));
     CHECK(facts.work_begun());
-    facts.begin();
+    facts.begin({});
     CHECK_FALSE(facts.work_begun());
 }

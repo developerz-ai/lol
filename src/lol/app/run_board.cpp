@@ -8,7 +8,6 @@
 #include <format>
 #include <iterator>
 #include <numeric>
-#include <span>
 
 namespace lol::app {
 
@@ -36,7 +35,8 @@ int merged_of(const std::vector<ui::PrState>& prs) {
 
 } // namespace
 
-RunBoard::RunBoard(Price price, Clock clock) : price_(std::move(price)), clock_(std::move(clock)) {
+RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, Clock clock)
+    : facts_(std::move(facts)), price_(std::move(price)), clock_(std::move(clock)) {
 }
 
 void RunBoard::begin(std::string goal, std::string_view command, const Ledger::Totals& spent) {
@@ -125,19 +125,28 @@ std::uint64_t RunBoard::subs_tokens_locked() const {
 std::vector<ui::Stage> RunBoard::stages_locked() const {
     using S = ui::StageState;
     const bool planx = run_.command == "planx";
-    if (!planx && run_.command != "feature" && !run_.spec && !run_.plan && !run_.built &&
+    const auto plan = facts_->plan();
+    // /feature is given its plan: what it writes there is not planning.
+    const bool planned = !plan.dir.empty() && run_.command != "feature";
+    if (!planx && run_.command != "feature" && !run_.spec && !planned && !plan.built &&
         run_.prs.empty()) {
         return {};
     }
     std::vector<ui::Stage> out;
     if (run_.spec) {
-        out.push_back({.name = "spec", .state = run_.plan || run_.built ? S::done : S::active});
+        out.push_back({.name = "spec", .state = planned || plan.built ? S::done : S::active});
     }
-    const auto plan_prs = std::span{run_.prs}.first(std::min(run_.plan_prs, run_.prs.size()));
+    std::vector<ui::PrState> plan_prs;
+    std::vector<ui::PrState> build_prs;
+    for (const auto& pr : run_.prs) {
+        const bool of_plan = planned && (std::ranges::contains(plan.open_prs, pr.number) ||
+                                         std::ranges::contains(plan.merged_prs, pr.number));
+        (of_plan ? plan_prs : build_prs).push_back(pr);
+    }
     const auto is_merged = [](const ui::PrState& pr) { return pr.state == "merged"; };
-    if (planx || run_.plan) {
+    if (planx || planned) {
         out.push_back(
-            {.name = "plan", .state = run_.built || !plan_prs.empty() ? S::done : S::active});
+            {.name = "plan", .state = plan.built || !plan_prs.empty() ? S::done : S::active});
         if (!plan_prs.empty()) {
             out.push_back(
                 {.name = "merged",
@@ -147,10 +156,9 @@ std::vector<ui::Stage> RunBoard::stages_locked() const {
     if (planx) {
         return out;
     }
-    const auto build_prs = std::span{run_.prs}.subspan(plan_prs.size());
     const bool shipped = !build_prs.empty() && std::ranges::all_of(build_prs, is_merged);
     const auto [done, total] = progress_locked();
-    const bool building = run_.built || !build_prs.empty() || out.empty();
+    const bool building = plan.built || !build_prs.empty() || out.empty();
     out.push_back({.name = "build",
                    .state = shipped || run_.met ? S::done
                             : building          ? S::active
@@ -375,9 +383,6 @@ void RunBoard::set_pr_locked(int number, bool merged) {
     auto it = std::ranges::find(run_.prs, number, &ui::PrState::number);
     if (it == run_.prs.end()) {
         it = run_.prs.insert(run_.prs.end(), ui::PrState{.number = number});
-        if (run_.plan && !run_.built) {
-            run_.plan_prs = run_.prs.size();
-        }
     }
     if (it->state != "merged") {
         it->state = merged ? "merged" : "open";
@@ -386,14 +391,8 @@ void RunBoard::set_pr_locked(int number, bool merged) {
 
 void RunBoard::note_file_locked(std::string path, int added, int removed) {
     run_.checks.clear(); // they checked an older tree
-    if (path.contains("docs/plans/")) {
-        // /feature keeps a plan's status.yml true: that is not planning.
-        run_.plan = run_.plan || (!run_.built && run_.command != "feature");
-    } else if (path.contains("docs/idea/") && !run_.built && run_.command != "feature") {
-        run_.spec = true;
-    } else {
-        run_.built = true;
-    }
+    run_.spec = run_.spec ||
+                (path.contains("docs/idea/") && !facts_->plan().built && run_.command != "feature");
     auto it = std::ranges::find(run_.files, path, &std::pair<std::string, File>::first);
     if (it == run_.files.end()) {
         it = run_.files.insert(run_.files.end(), {std::move(path), File{}});

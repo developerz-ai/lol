@@ -359,6 +359,39 @@ asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(bool force) {
     co_return std::nullopt;
 }
 
+asio::awaitable<void> Agent::hand_over() {
+    if (services_.compactor == nullptr || spec_.compact.mode == CompactPolicy::Mode::off) {
+        co_return; // nothing to do at a hand-over, so no need to ask git whether one is due
+    }
+    const auto brief = co_await services_.hand_over->due();
+    const auto before = estimate_tokens(history_);
+    if (!brief || before < kHandOverTokens) {
+        co_return;
+    }
+    auto pins = services_.pins ? services_.pins() : Pins{};
+    pins.brief = *brief;
+    // Changes the history only once the whole summary is there.
+    auto done = co_await services_.compactor->summarise(
+        history_, spec_.system, pins, last_exchange_tokens(history_));
+    const auto after = estimate_tokens(history_);
+    if (done) {
+        services_.observer.on_compact(spec_.name, before, after);
+    }
+    services_.hand_over->done(before, std::move(done).transform([&] { return after; }));
+}
+
+asio::awaitable<void> Agent::hand_over_bound() {
+    const auto sig = signal();
+    try {
+        co_await asio::co_spawn(
+            strand_, hand_over(), asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+    } catch (const std::exception& e) {
+        if (!cancelled_) {
+            services_.hand_over->done(0, std::unexpected(Failure{.message = e.what()}));
+        }
+    }
+}
+
 void Agent::notice_changes() {
     const auto epoch = services_.commands != nullptr ? services_.commands->epoch() : 0;
     auto head = guards::head_stamp(services_.tools.cwd(spec_.name, services_.cwd));
@@ -652,6 +685,12 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (spec_.max_turns > 0 && ++turns_ > spec_.max_turns) {
             co_return TurnEnd{TurnEnd::Status::failed,
                               std::format("stopped: --max-turns {} reached", spec_.max_turns)};
+        }
+        if (services_.hand_over != nullptr) {
+            co_await hand_over_bound();
+            if (cancelled_) {
+                co_return TurnEnd{TurnEnd::Status::cancelled, {}};
+            }
         }
         if (auto end = co_await compact_for_request(false)) {
             co_return std::move(*end);

@@ -32,6 +32,8 @@ struct CompactPolicy {
 inline constexpr std::int64_t kLongWindow = 800'000;
 inline constexpr std::int64_t kKeepVerbatimTokens = 20'000;
 inline constexpr std::size_t kElideAfterTurns = 10;
+// A hand-over compacts from here on; below, the summary costs more than it saves (contracts § 11).
+inline constexpr std::int64_t kHandOverTokens = 50'000;
 
 // Tokens at which this window compacts; nullopt = never (`off`).
 [[nodiscard]] std::optional<std::int64_t>
@@ -56,8 +58,9 @@ struct Pins {
     std::vector<std::string> done_when{};
     std::vector<std::string> gaps{};
     std::vector<tools::TodoItem> todo{};
+    std::string brief{}; // at a hand-over: what the next phase starts from
 
-    [[nodiscard]] bool empty() const { return goal.empty() && todo.empty(); }
+    [[nodiscard]] bool empty() const { return goal.empty() && todo.empty() && brief.empty(); }
 
     [[nodiscard]] std::string render() const;
 };
@@ -93,6 +96,10 @@ private:
     std::string prompt_;
     std::int64_t input_budget_;
 };
+
+// The tokens from the last reply on: what it asked for, the results and the mail with them. No
+// request has carried those to the model yet, so as a `keep` this loses nothing unread.
+[[nodiscard]] std::int64_t last_exchange_tokens(std::span<const provider::Message> history);
 
 // Index of the first message kept verbatim: the tail worth at most `budget` tokens, starting at
 // a user message that is not a bare tool result or at an assistant message, so no tool call is

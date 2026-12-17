@@ -84,6 +84,11 @@ TEST_CASE("unfinished run: its stored form comes back; broken text is an empty s
                           .done_when = {"a", "b"},
                           .gaps = {"c"},
                           .model = "p/m",
+                          .plan = {.dir = "docs/plans/1-x",
+                                   .open_prs = {4},
+                                   .merged_prs = {2, 3},
+                                   .landed = true,
+                                   .handed_over = true},
                           .judged = true,
                           .paused = true,
                           .user_work =

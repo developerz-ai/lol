@@ -64,7 +64,7 @@ void greet(Window& w, Session& session, std::string_view what) {
 // The session's board, told of its events from the first one on.
 std::unique_ptr<RunBoard> watch(Session& session) {
     auto board = std::make_unique<RunBoard>(
-        [&session](std::string_view model, const provider::Usage& usage) {
+        session.facts(), [&session](std::string_view model, const provider::Usage& usage) {
             return session.price(model, usage);
         });
     session.observers().add(*board);
