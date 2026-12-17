@@ -380,7 +380,7 @@ def fixture_digest(task: Task) -> str:
     for name in ("base", "gold"):
         root = task.dir / name
         for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
-            mode = "755" if f.stat().st_mode & 0o111 else "644"  # the modes git records
+            mode = "755" if f.stat().st_mode & 0o100 else "644"  # git records the owner's x bit
             h.update(f"{name}/{f.relative_to(root).as_posix()}\0{mode}\0".encode())
             h.update(f.read_bytes() + b"\0")
     return h.hexdigest()[:16]

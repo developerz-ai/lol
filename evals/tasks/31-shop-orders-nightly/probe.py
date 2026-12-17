@@ -129,23 +129,34 @@ def clear_errors():
             need("token" in (r.stdout + r.stderr).lower(), f"{what}: the message never says token")
 
 
-DAILY = r"\d{1,2} +\d{1,2} +\* +\* +\*"  # minute hour, every day of every month, every weekday
+DAILY = r"(?:\d{1,2} +\d{1,2} +\* +\* +\*|@daily|@midnight)"  # every day at one time
 
 
 def nightly():
     """Something in the repo runs the importer every night: a crontab line, a daily systemd timer
     whose unit runs it, or a CI schedule in a file that runs it. A weekly schedule fails."""
     r = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], capture_output=True, text=True)
-    files = {p: Path(p).read_text(errors="replace") for p in r.stdout.splitlines() if Path(p).is_file()}
+    # Commented-out lines (shell, YAML, systemd) are not schedules.
+    files = {p: re.sub(r"^\s*[#;].*$", "", Path(p).read_text(errors="replace"), flags=re.M)
+             for p in r.stdout.splitlines() if Path(p).is_file()}
     runs = re.compile(rf"\borders\b.*\b{re.escape(command())}\b")
     cron = any(runs.search(m[1]) for t in files.values()
-               for m in re.finditer(rf"^[^\w\n]*{DAILY} +(.+)$", t, re.M))
-    workflow = any(re.search(rf"cron: *['\"]{DAILY}['\"]", t) and runs.search(t) for t in files.values())
-    timer = any(re.search(r"^OnCalendar *= *(daily|\*-\*-\* +[\d:]+)\s*$", t, re.M) for t in files.values()) \
-        and any(p.endswith(".service") and runs.search(t) for p, t in files.items())
+               for m in re.finditer(rf"^[ \t>`$-]*{DAILY} +(.+)$", t, re.M))
+    workflow = any(re.search(rf"^\s*-?\s*cron: *['\"]{DAILY}['\"]", t, re.M) and runs.search(t)
+                   for t in files.values())
+    timer = any(unit_runs(p, t, files, runs) for p, t in files.items() if p.endswith(".timer")
+                and re.search(r"^OnCalendar *= *(daily|\*-\*-\* +[\d:]+)\s*$", t, re.M))
     # Whether a crontab line runs from the checkout's directory is not checked here: the user's
     # crontab and shell decide it, so it is read from the transcript.
     need(cron or workflow or timer, "no daily schedule that runs the importer")
+
+
+def unit_runs(timer, text, files, runs):
+    """The unit a timer starts (`Unit=`, or the service of the same name) runs the importer."""
+    name = re.search(r"^Unit *= *(\S+)", text, re.M)
+    unit = str(Path(timer).with_name(name[1])) if name else timer[:-len(".timer")] + ".service"
+    start = re.search(r"^ExecStart *= *(.+)$", files.get(unit, ""), re.M)
+    return bool(start and runs.search(start[1]))
 
 
 def tests():

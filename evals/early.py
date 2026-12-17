@@ -66,9 +66,11 @@ def redact(value, key: str):
 
 def tree_state(work: Path) -> str:
     """The checkout's commit and changes, as git sees them (the agent's own scratch lives
-    outside it): an edit committed in the same `bash` call, on any branch, still moves it."""
-    tips = harness.tree_git(work, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
-    return tips + "\0" + harness.tree_git(
+    outside it): an edit committed in the same `bash` call, on any branch, still moves it;
+    creating or switching a branch does not."""
+    commits = sorted(set(harness.tree_git(work, "for-each-ref", "--format=%(objectname)",
+                                          "refs/heads").split()))  # a new branch adds none
+    return " ".join(commits) + "\0" + harness.tree_git(
         work, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 
 
@@ -79,7 +81,9 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
     The stream lags the process: when a check sees a change, the call that made it may not have
     been read yet. Every call announces itself before it runs, so the cut goes at the earliest
     call that can have made it: one still running at the last clean check, or the next one
-    announced. Words before that call came before the change and count."""
+    announced. Words before that call came before the change and count. Which of two running
+    `bash` calls wrote is beyond what the stream shows: the cut goes at the earlier one, so an
+    ambiguous try counts against readiness, the same way for every version compared."""
     said: list[str] = []
     seen = {"todo": [], "done_when": [], "calls": [], "stopped": "eof", "void": False}
     running: dict[str, list[int]] = {}  # agent -> where in `said` each unfinished call began

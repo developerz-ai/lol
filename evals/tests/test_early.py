@@ -110,6 +110,15 @@ class TestCheckoutChanges(unittest.TestCase):
             sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "two")
             self.assertNotEqual(early.tree_state(Path(d)), before)
 
+    def test_tree_state_ignores_a_new_branch(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = lambda *a: early.subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            sh("init", "-q")
+            sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one")
+            before = early.tree_state(Path(d))
+            sh("switch", "-q", "-c", "feature")
+            self.assertEqual(early.tree_state(Path(d)), before)
+
     def test_tree_state_sees_an_untracked_file(self):
         with tempfile.TemporaryDirectory() as d:
             early.subprocess.run(["git", "init", "-q", d], check=True)
