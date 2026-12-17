@@ -426,6 +426,7 @@ private:
     std::vector<config::Provider> providers_;
     std::unique_ptr<config::KeyResolver> keys_;
     LiveScrubber scrubber_;
+    std::mutex keys_mutex_; // two renewals publish their snapshots of the keys in order
     std::string search_key_;
 
     std::unique_ptr<net::HttpsClient> http_client_;

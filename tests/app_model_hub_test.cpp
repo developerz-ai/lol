@@ -354,9 +354,14 @@ TEST_CASE("hub: a provider that never replied is not waited for", "[app][provide
     CHECK(slept(r) == std::chrono::seconds{15});
     CHECK(r.seen.events().empty());
 
-    // A resumed run has seen it work.
+    // Another provider's resumed run proves nothing about this one.
+    down(r, 5);
+    hub.wait_from_start("elsewhere");
+    CHECK_FALSE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+
+    // A resumed run of its own has seen it work.
     down(r, 10);
-    hub.wait_from_start();
+    hub.wait_from_start("openrouter");
     CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
 }
 

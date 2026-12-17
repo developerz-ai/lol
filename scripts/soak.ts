@@ -11,7 +11,7 @@ import { Steps } from './lib/log';
 import { needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const HELP = `Usage: bin/soak [--steps N] [--preset debug|release]
-  --steps N    steps of the run (default 3000; CI runs 300)
+  --steps N    steps of the run, 300 to 1000000 (default 3000; CI runs 300)
   --preset p   the build to soak (default debug; release for RSS figures closer to a user's)
 
 Builds the preset, then runs the e2e test tagged [soak] with LOL_SOAK_STEPS=N. It asserts that
@@ -23,15 +23,23 @@ Exit codes: 0 pass · 64 bad usage · 75 a tool, vcpkg or a C++23 compiler is mi
 
 const SCRIPT = 'bin/soak';
 const PRESETS = ['debug', 'release'];
+// Fewer steps make too few requests for every fault: the usage limit comes at request 211.
+const MIN_STEPS = 300;
+const MAX_STEPS = 1_000_000;
 
-/** The validated options; throws exit 64 on a bad value. */
-export function soakOptions(argv: readonly string[]): { steps: number; preset: string } {
+/** The validated options, or undefined for help; throws exit 64 on a bad value. */
+export function soakOptions(
+  argv: readonly string[],
+): { steps: number; preset: string } | undefined {
   const args = parseArgs(argv);
+  if (args.flags.has('help')) return undefined;
   onlyFlags(args, ['steps', 'preset']);
   if (args.positional.length > 0) throw usage(`unexpected argument ${args.positional[0]}`);
   const stepsText = flagString(args, 'steps') ?? '3000';
   const steps = Number(stepsText);
-  if (!/^\d+$/.test(stepsText) || steps < 10) throw usage('--steps needs a whole number ≥ 10');
+  if (!/^\d+$/.test(stepsText) || steps < MIN_STEPS || steps > MAX_STEPS) {
+    throw usage(`--steps needs a whole number from ${MIN_STEPS} to ${MAX_STEPS}`);
+  }
   const preset = flagString(args, 'preset') ?? 'debug';
   if (!PRESETS.includes(preset)) throw usage(`--preset is one of ${PRESETS.join(', ')}`);
   return { steps, preset };
@@ -44,12 +52,12 @@ export function figures(log: string): string | undefined {
 
 if (import.meta.main) {
   await main(async () => {
-    const argv = process.argv.slice(2);
-    if (argv[0] === '-h' || argv[0] === '--help') {
+    const options = soakOptions(process.argv.slice(2));
+    if (options === undefined) {
       process.stdout.write(`${HELP}\n`);
       return EXIT.ok;
     }
-    const { steps, preset } = soakOptions(argv);
+    const { steps, preset } = options;
     const root = join(import.meta.dir, '..');
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);

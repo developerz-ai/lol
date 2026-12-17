@@ -14,7 +14,6 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 
-#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -75,8 +74,12 @@ public:
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     stream(const provider::Request& request, provider::EventSink& sink) override;
 
-    // A resumed run: its providers have worked before, so it waits for them from the first call on.
-    void wait_from_start() { wait_from_start_ = true; }
+    // The provider of a resumed run has worked before, so a call to it waits from the first one
+    // on. Not any other: a new model or a later goal may name a host that never answered.
+    void wait_from_start(std::string provider) {
+        const std::scoped_lock lock(mutex_);
+        resumed_providers_.insert(std::move(provider));
+    }
 
     // From the catalog, which is read once per provider when it is not loaded yet, for at most a
     // few seconds: an endpoint that lists nothing must not hold a turn.
@@ -114,7 +117,7 @@ private:
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
     Outages outages_;
-    std::atomic<bool> wait_from_start_{false};
+    std::set<std::string, std::less<>> resumed_providers_; // under mutex_
 };
 
 // "anthropic/claude-x: …" style config error for a provider name that is not configured.

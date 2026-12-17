@@ -268,7 +268,13 @@ bool ModelHub::renew_key(const std::string& provider_name, const std::string& re
 }
 
 bool ModelHub::known_to_work(const ModelRef& ref) const {
-    return wait_from_start_ || outages_.has_answered(ref.provider) ||
+    {
+        const std::scoped_lock lock(mutex_);
+        if (resumed_providers_.contains(ref.provider)) {
+            return true;
+        }
+    }
+    return outages_.has_answered(ref.provider) ||
            (outages_.any_answered() && deps_.catalog.find(ref.provider, ref.model));
 }
 

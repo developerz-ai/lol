@@ -659,6 +659,9 @@ std::expected<void, Error> Session::open_net() {
 }
 
 void Session::learn_keys() {
+    // The snapshot and its publication as one step: an older snapshot published last would leave
+    // the newest key unscrubbed.
+    const std::scoped_lock lock(keys_mutex_);
     scrubber_.use(keys_->resolved_values());
     fanout_.scrub_with(*scrubber_);
     if (auto opened = log::open(paths_.logs(), *scrubber_); !opened) {
@@ -1035,8 +1038,8 @@ std::expected<void, Error> Session::open_record() {
     auto work = work_state_from(still->run_json);
     unfinished_ = std::move(work.run);
     resumed_ = unfinished_.has_value();
-    if (resumed_) {
-        hub_->wait_from_start(); // its providers answered before: one that is down now waits
+    if (const auto ref = split_ref(still->model); resumed_ && ref) {
+        hub_->wait_from_start(ref->provider); // it answered before: down now, it is waited for
     }
     main_tools_.toolbox->state("main").todo = std::move(work.todo);
     auto stored = store::messages::list(*db_, session_id_);

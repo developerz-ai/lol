@@ -18,8 +18,8 @@ sends a `wait` event and a `wait_over` when it ends. lol asks again after 15 s, 
 4 minutes, then every 5 minutes, without a last try. When the provider answers, the run goes on
 where it was. Esc ends the wait like any other.
 
-lol waits only for a provider that has worked: one that answered in this lol, or a run you
-resumed. A new run against a provider that never answered fails after the quick tries, with the
+lol waits only for a provider that has worked: one that answered in this lol, or the provider of
+an unfinished run you resumed (not a model you switch to with `-m`). A new run against a provider that never answered fails after the quick tries, with the
 host in the error, so a typo in a URL doesn't look like an outage.
 
 What waiting can't cure ends the run with the reason: a refused key, a bad request, an unknown
@@ -32,15 +32,17 @@ run until then: `⏸ resumes 13:00`. One timer, no polling; it goes on by itself
 ## A reply cut off halfway
 A proxy or the network drops the stream in the middle of a reply. None of that reply's tool
 calls has run (tools run only from a complete reply), so lol asks the same request again after
-2 s, 10 s, 30 s, 1 and 2 minutes. `--json` sends a `restart` event: the agent's text since its
-last other event is void. The sixth cut in a row ends the run, since each one costs tokens.
+2 s, 10 s, 30 s, 1 and 2 minutes. `--json` sends a `restart` event: drop all of the agent's text since its previous `usage` event,
+that is, the whole cut reply. The sixth cut before a complete reply ends the run (outages in
+between don't reset the count), since each one costs tokens.
 
 After a cut the shown cost stays blank: what the cut reply cost is unknown. `--max-cost` counts
 the most it can have cost.
 
 ## A key that ran out
 A key from a command (`key = "!pass show openrouter"`) is fetched again when the provider
-answers 401, and the run goes on with the new key.
+answers 401. When it prints a new key, the run goes on with it; when it fails or prints the same
+key, the run ends with the 401 (the command's error is in the log).
 
 ## Sleep, reboot, kill -9
 - Waits follow the real clock: a wait the machine slept through is over when it wakes.
@@ -62,9 +64,11 @@ that runs the same check after each worker is not in a loop.
 ## Limits
 - A provider that answers one certain request with a 5xx every time looks like one that is down,
   so the run waits; the line that says it waits names the status.
-- `lol -p` against a provider that is down waits without end. Wrap it in `timeout` when a script
-  needs a bound.
+- `lol -p` against a provider that is down waits without end once that provider has worked (see
+  above). Wrap it in `timeout` when a script needs a bound.
 
 How it is proven: `bin/soak` runs a run of days in minutes (a clock 2000 times faster, outages,
 cut replies, a usage limit, dozens of compactions, a kill -9 and `lol -c`) and checks that every
-step ran once and that memory, open files and `lol.db` stop growing. CI runs it with 300 steps.
+step ran (once, but for the one in flight at the kill), that the goal and todo list survived every
+compaction, that memory and open files stay flat and that `lol.db` stays small. CI runs it with
+300 steps.

@@ -306,6 +306,7 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
     const auto log = repo->root() / "log.txt";
     const auto db = world.home() / ".lol" / "lol.db";
 
+    std::string first_out; // the --json of the lol that is killed
     {
         days.lol_starts();
         auto lol = world.start(repo->root(),
@@ -317,6 +318,7 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
         INFO(lol->err());
         REQUIRE(days.reached() >= half);
         lol->signal(SIGKILL);
+        first_out = lol->out();
         REQUIRE(lol->wait(10s).has_value());
     }
     const auto killed_at = days.reached();
@@ -355,6 +357,8 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
     CHECK(seen.limits >= 1);
     CHECK(lol->out().contains(R"({"t":"wait","provider":)"));
     CHECK(lol->out().contains(R"({"t":"restart","agent":"main"})"));
+    // The usage limit parked the run: not taken for an outage, nor retried at once.
+    CHECK((first_out + lol->out()).contains(R"({"t":"park","until":)"));
     CHECK(std::filesystem::exists(repo->root() / ".claude" / "worktrees" / "side"));
 
     // The last fifth needs no more than the second one did.
@@ -382,6 +386,8 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
                      early(&Sample::fds),
                      late(&Sample::fds),
                      db_kb));
+    REQUIRE(early(&Sample::rss_kb) > 0); // both windows have samples: an empty one proves nothing
+    REQUIRE(late(&Sample::rss_kb) > 0);
     CHECK(late(&Sample::fds) <= early(&Sample::fds) + 8);
     CHECK(db_kb < std::size_t{20} * 1024);
     if (!sanitized()) {

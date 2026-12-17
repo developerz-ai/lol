@@ -5,6 +5,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <cstdlib>
+#include <format>
 #include <fstream>
 #include <string>
 #include <variant>
@@ -679,4 +681,24 @@ TEST_CASE("guards: literal code in a commit message and a path argument are fine
                               "git commit -m 'fix: x' -- " + home_path() + "/repo/a.cpp");
     CAPTURE(cmd);
     CHECK(commit_plan(cmd, "/r").refusal.empty());
+}
+
+TEST_CASE("guards: a commit moves the HEAD stamp, without a reflog too", "[guards]") {
+    const lol::test::TempDir repo;
+    const auto git = [&](const std::string& args) {
+        const auto command =
+            std::format("GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C '{}' -c "
+                        "user.name=t -c user.email=t@example.com -c core.logAllRefUpdates=false "
+                        "{} >/dev/null 2>&1",
+                        repo.path().string(),
+                        args);
+        REQUIRE(std::system(command.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    };
+    CHECK(lol::guards::head_stamp(repo.path()).empty());
+    git("init -q -b main");
+    git("commit -q --allow-empty -m one");
+    const auto first = lol::guards::head_stamp(repo.path());
+    CHECK_FALSE(first.empty());
+    git("commit -q --allow-empty -m two");
+    CHECK(lol::guards::head_stamp(repo.path()) != first);
 }

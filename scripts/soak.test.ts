@@ -9,18 +9,19 @@ test('defaults to 3000 steps on the debug build', () => {
 });
 
 test('takes steps and a preset', () => {
-  expect(soakOptions(['--steps', '50', '--preset=release'])).toEqual({
-    steps: 50,
+  expect(soakOptions(['--steps', '500', '--preset=release'])).toEqual({
+    steps: 500,
     preset: 'release',
   });
 });
 
 test.each([
   [['--steps', 'many']],
-  [['--steps', '5']],
+  [['--steps', '299']],
+  [['--steps', '9007199254740993']],
   [['--steps', '1e4']],
   [['--preset', 'asan']],
-  [['--step', '50']],
+  [['--step', '500']],
   [['extra']],
 ])('refuses %p with exit 64', (argv) => {
   expect(() => soakOptions(argv)).toThrow(ScriptExit);
@@ -29,6 +30,11 @@ test.each([
   } catch (error) {
     expect((error as ScriptExit).code).toBe(64);
   }
+});
+
+test('help wins wherever it stands', () => {
+  expect(soakOptions(['--steps', '500', '--help'])).toBeUndefined();
+  expect(soakOptions(['-h'])).toBeUndefined();
 });
 
 test('lifts the figures line from the log', () => {

@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <ranges>
@@ -1489,9 +1490,25 @@ std::string head_stamp(std::filesystem::path dir) {
         }
         dir = dir.parent_path();
     }
-    const auto log = git_dir(dir) / "logs" / "HEAD";
-    const auto size = std::filesystem::file_size(log, ec);
-    return ec ? std::string{} : std::to_string(size);
+    const auto git = git_dir(dir);
+    const auto size = std::filesystem::file_size(git / "logs" / "HEAD", ec);
+    std::string stamp = ec ? std::string{} : std::to_string(size);
+    // Without a reflog (core.logAllRefUpdates off): HEAD and the commit of the branch it names.
+    const auto read = [](const std::filesystem::path& path) {
+        std::ifstream in(path);
+        std::string line;
+        std::getline(in, line);
+        return line;
+    };
+    const auto head = read(git / "HEAD");
+    constexpr std::string_view kRef = "ref: ";
+    stamp += ' ' + head;
+    if (head.starts_with(kRef)) {
+        // A linked worktree keeps its branches in the main checkout's git dir.
+        const auto common = read(git / "commondir");
+        stamp += ' ' + read((common.empty() ? git : git / common) / head.substr(kRef.size()));
+    }
+    return stamp;
 }
 
 Verdict inspect_command(std::string_view command, const Where& where) {
