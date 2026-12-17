@@ -295,6 +295,14 @@ std::optional<std::string> matched(std::string_view shape, std::string_view mess
     }
 }
 
+// 20YYMMDD with a month and a day that exist.
+bool is_date(std::string_view digits) {
+    const auto two = [&digits](std::size_t at) {
+        return ((digits[at] - '0') * 10) + (digits[at + 1] - '0');
+    };
+    return digits.starts_with("20") && two(4) >= 1 && two(4) <= 12 && two(6) >= 1 && two(6) <= 31;
+}
+
 // `opus`, `5`, `4o`, `llama3`, `8b`, `k3`, `20260101`.
 bool model_word(std::string_view word) {
     std::string lower{word};
@@ -311,7 +319,7 @@ bool model_word(std::string_view word) {
     }
     const auto run = std::min(rest.find_first_not_of("0123456789"), rest.size());
     // A version or a date (`20241022`); a longer number may be an account's.
-    if (run > 4 && !(run == 8 && rest.starts_with("20"))) {
+    if (run > 4 && !(run == 8 && is_date(rest.substr(0, 8)))) {
         return false;
     }
     rest.remove_prefix(run);

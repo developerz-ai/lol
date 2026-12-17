@@ -135,6 +135,7 @@ TEST_CASE("public text: a model id keeps its known words only", "[app]") {
     CHECK(public_model("anthropic/claude-3-5-sonnet-20241022") == "claude-3-5-sonnet-20241022");
     CHECK(public_model("openai/gpt-4o-2024-08-06") == "gpt-4o-2024-08-06");
     CHECK(public_model("openai/gpt-4o-918273645") == "gpt-4o-…"); // an account's number
+    CHECK(public_model("router/gpt-4o-20999999") == "gpt-4o-…");  // no date
 }
 
 TEST_CASE("public text: tools, versions, distros", "[app]") {

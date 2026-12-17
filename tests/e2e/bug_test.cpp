@@ -264,7 +264,7 @@ TEST_CASE("e2e: with a config.toml that does not parse, a $VAR key is still take
 TEST_CASE("e2e: a home path at the end of a sentence is taken out", "[e2e]") {
     const Bench b;
     const auto home = b.world.home().string();
-    const auto ran = b.bug({"it crashed in", home + "."});
+    const auto ran = b.bug({"it crashed in", home + ".", "[" + home + "]"});
     CHECK_FALSE(b.only().contains(home));
     // The screen names the report's own path; the link must not have the home in it.
     auto link = ran.out.substr(ran.out.find("new issue: "));

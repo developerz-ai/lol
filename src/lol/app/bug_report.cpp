@@ -153,9 +153,10 @@ Setup read_setup(const std::optional<store::Paths>& paths, const config::Scrubbe
         !parsed.search->brave.empty()) {
         ++setup.unread_keys;
     }
-    // A file that does not parse: any of its values may name a key.
+    // A file that does not parse: any of its values may name a key. Its `!command`s are not run:
+    // one may be commented out.
     for (const auto& value : std::vector<std::string>{secrets}) {
-        if (value.starts_with('$') || value.starts_with('!')) {
+        if (value.starts_with('$')) {
             (void)resolve(value);
         }
     }
@@ -503,7 +504,7 @@ std::string log_section(const fs::path& logs) {
 std::string without_homes(std::string text, const std::string& home) {
     static constexpr auto kEnd = "/ \t\n\"'`:;,)"sv; // where a user name ends
     static constexpr auto kAfter = "/ \t\n\"'`:;,)."
-                                   "!?"sv; // what may follow a home: `in /srv/me.`
+                                   "!?]}>"sv; // what may follow a home: `in /srv/me.`
     const auto cut = [&text](std::string_view start, bool name_follows) {
         for (auto at = text.find(start); at != std::string::npos; at = text.find(start, at + 1)) {
             auto end = at + start.size();
