@@ -1,0 +1,25 @@
+name: Bug
+description: Something in lol does not work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+  - type: input
+    id: version
+    attributes:
+      label: "`lol -v`"
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report file
+      description: "Run `lol bug` (or `/bug` in lol), look through the file it writes, and drop it here. Issues are public: take out anything you don't want to share."

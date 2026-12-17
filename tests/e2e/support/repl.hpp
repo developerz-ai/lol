@@ -96,6 +96,9 @@ public:
     // The model requests so far (the model list not counted), and those that hold `text`.
     [[nodiscard]] std::vector<std::string> asked() const;
     [[nodiscard]] std::size_t asked_with(std::string_view text) const;
+    // Reads the terminal until a model request holds `text`: in the run at work or the next one.
+    [[nodiscard]] bool sends(std::string_view text,
+                             std::chrono::milliseconds limit = std::chrono::seconds{60});
 
 private:
     [[nodiscard]] Child& child() { return *child_; }

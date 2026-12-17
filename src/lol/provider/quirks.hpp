@@ -45,8 +45,9 @@ struct Quirks {
 // dashscope, api.openai.com, localhost → vLLM/Ollama); anything else gets the generic set.
 [[nodiscard]] Quirks quirks_for_host(std::string_view host);
 
-// Flips the flag a 400 body names as unsupported. Returns true when something changed, so the
-// caller may retry once with the new set.
+// Flips the flag a 400 body names as unsupported, or turns reasoning replay on when the body asks
+// for reasoning_content back. Returns true when something changed, so the caller may retry once
+// with the new set.
 [[nodiscard]] bool learn_from_400(std::string_view body, Quirks& quirks);
 
 [[nodiscard]] boost::json::value to_json(const Quirks& quirks);

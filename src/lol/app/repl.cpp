@@ -53,6 +53,9 @@ void greet(Window& w, Session& session, std::string_view what) {
     if (!session.has_instructions() && session.once("init-hint:" + where.string())) {
         w.out.say("no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)");
     }
+    if (session.stopped_unexpectedly()) {
+        w.out.say("lol stopped unexpectedly last time: /bug makes a report");
+    }
 }
 
 // The session's board, told of its events from the first one on.

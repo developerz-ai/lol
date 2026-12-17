@@ -154,6 +154,35 @@ TEST_CASE("stream: a 400 naming a parameter teaches a quirk, re-sends once, and 
     CHECK(again.endpoint().quirks.max_tokens_field == MaxTokensField::max_completion_tokens);
 }
 
+TEST_CASE("stream: behind a gateway, a 400 asking for reasoning_content gets it on the re-send",
+          "[provider][stream]") {
+    FakeTransport transport;
+    MemoryKv kv;
+    transport.push_fixture("router/400-reasoning-content.http");
+    transport.push_fixture("deepseek/text.sse");
+    Provider p(chat_endpoint(), {.transport = transport, .cache = &kv});
+    Request request = hello();
+    request.messages.push_back(
+        Message{.role = Role::assistant,
+                .parts = {Thinking{.text = "look first"}, ToolCall{.id = "call_1", .name = "read"}},
+                .provider = "compat"});
+    request.messages.push_back(
+        Message{.role = Role::tool,
+                .parts = {ToolResult{.call_id = "call_1", .content = "int main() {}"}}});
+    RecordingSink sink;
+    const auto r = run(p.stream(request, sink));
+    REQUIRE(r.has_value());
+    REQUIRE(transport.requests.size() == 2);
+    const auto assistant = [&](std::size_t i) {
+        return boost::json::parse(transport.requests[i].body).at("messages").at(1).as_object();
+    };
+    CHECK_FALSE(assistant(0).contains("reasoning_content"));
+    CHECK(assistant(1).at("reasoning_content") == "look first");
+    // A new Provider for the same host sends it at once.
+    const Provider again(chat_endpoint(), {.transport = transport, .cache = &kv});
+    CHECK(again.endpoint().quirks.replay_reasoning);
+}
+
 TEST_CASE("stream: a 400 that teaches nothing is returned at once", "[provider][stream]") {
     FakeTransport transport;
     transport.push_fixture("router/400-context.http");
