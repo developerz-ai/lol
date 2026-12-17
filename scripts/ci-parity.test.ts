@@ -120,7 +120,18 @@ export const unpinnedActions = (text: string): string[] =>
     .map((m) => (m[1] ?? '').trim())
     .filter((ref) => !/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(ref));
 
+/** The files GitHub runs as workflows: both extensions count. */
+export const workflowFiles = (names: readonly string[]): string[] =>
+  names.filter((f) => /\.ya?ml$/.test(f));
+
 describe('every action is pinned to a commit', () => {
+  test('a .yaml workflow is checked like a .yml one', () => {
+    expect(workflowFiles(['ci.yml', 'nightly.yaml', 'README.md', 'x.yml.bak'])).toEqual([
+      'ci.yml',
+      'nightly.yaml',
+    ]);
+  });
+
   test('a tag, a short sha or a sha without its release is reported', () => {
     const text = [
       '      - uses: actions/checkout@v7',
@@ -137,7 +148,7 @@ describe('every action is pinned to a commit', () => {
 
   test('in every workflow', () => {
     const dir = join(root, '.github', 'workflows');
-    for (const file of readdirSync(dir).filter((f) => f.endsWith('.yml'))) {
+    for (const file of workflowFiles(readdirSync(dir))) {
       expect({ file, unpinned: unpinnedActions(readFileSync(join(dir, file), 'utf8')) }).toEqual({
         file,
         unpinned: [],
