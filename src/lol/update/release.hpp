@@ -49,7 +49,11 @@ struct Release {
 [[nodiscard]] std::expected<std::optional<std::string>, Error> find_checksum(std::string_view sums,
                                                                              std::string_view name);
 
-// The first non-empty lines of the release notes, for the post-update message.
-[[nodiscard]] std::string notes_head(std::string_view notes, std::size_t max_lines);
+// The opening of the release notes, for the post-update message: at most `max_lines` non-empty
+// lines, cut where a section, list item or paragraph starts and never right after a heading;
+// one block longer than the limit is cut at the limit. When anything was cut, a last line points
+// to `page` for the rest.
+[[nodiscard]] std::string
+notes_head(std::string_view notes, std::size_t max_lines, std::string_view page);
 
 } // namespace lol::update
