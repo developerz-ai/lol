@@ -153,6 +153,8 @@ describe('scanTree private config and secret stores', () => {
           `$HOME/.config/fish/config.fish ${tilde}/.config/agents/skills ${tilde}/.config/<prog>.options`,
       ),
     ).toEqual([]);
+    // Inside a JSONL transcript, an escaped closing quote is not part of the dir name.
+    expect(rules(JSON.stringify({ text: `ls "$HOME/.${'config'}/fish"` }))).toEqual([]);
     expect(rules(`${tilde}/.lol/AGENTS.md ${tilde}/.claude/skills and a/.ssh/x`)).toEqual([]);
   });
 
