@@ -123,8 +123,9 @@ ShellLine shell_line(std::string_view line, bool nest = true) {
             }
             i = end - 1;
         } else if (c == '<' && next == '<') {
-            document = heredoc(line.substr(i));
-            i += document.empty() ? 2U : 1U; // `<<<` is none
+            const auto opened = heredoc(line.substr(i));
+            document = opened.empty() ? document : opened; // `<<<` is none, and ends none
+            i += opened.empty() ? 2U : 1U;
         } else if (c == '\n' && !document.empty()) {
             const auto delimiter = std::exchange(document, {});
             // One that nothing closes is looked for once, however often it comes.
@@ -348,7 +349,8 @@ bool is_final(std::span<const std::string> words, int depth) {
                      !word.starts_with('-')) && // `A=1 rm`
                                                 // The value of a long option (`--max-procs 4`) or a
                                                 // duration (`timeout 5m`).
-                   !(runner != nullptr && std::isdigit(static_cast<unsigned char>(word[0])) != 0 &&
+                   !(runner != nullptr &&
+                     word.find_first_of("0123456789") == (word.starts_with('.') ? 1U : 0U) &&
                      word.find_first_not_of("0123456789.smhd") == word.npos)) {
             break;
         }
@@ -408,13 +410,27 @@ std::string one_line(std::string_view command) {
     return out;
 }
 
-// The commands of `line` that delete, restore over, or publish something, as written.
+// A command that cannot be taken back: as the shell reads it, and as it is shown.
+struct Final {
+    Words words;
+    std::string shown;
+};
+
+// The commands of `line` that delete, restore over, or publish something.
+std::vector<Final> finals(std::string_view line, int depth) {
+    std::vector<Final> out;
+    for (const auto command : shell_line(line).commands) {
+        if (auto words = words_of(command); is_final(words, depth)) {
+            out.push_back({.words = std::move(words), .shown = one_line(command)});
+        }
+    }
+    return out;
+}
+
 std::vector<std::string> final_commands(std::string_view line, int depth) {
     std::vector<std::string> out;
-    for (const auto command : shell_line(line).commands) {
-        if (is_final(words_of(command), depth)) {
-            out.push_back(one_line(command));
-        }
+    for (auto& f : finals(line, depth)) {
+        out.push_back(std::move(f.shown));
     }
     return out;
 }
@@ -437,10 +453,16 @@ std::string call_summary(const provider::ToolCall& call) {
 
 namespace {
 
-// A push that goes with a PR: it deletes nothing and overwrites nothing.
-bool plain_push(std::string_view command) {
-    const auto words = words_of(command);
-    return command.contains("git push") && !has_flag(words, 'd') && !has_flag(words, 'f') &&
+// What goes with a PR: gh's own PR command, or a push that deletes and overwrites nothing.
+bool goes_with_pr(const Words& words) {
+    if (words.size() < 2) {
+        return false;
+    }
+    const auto name = std::string_view{words[0]}.substr(words[0].rfind('/') + 1);
+    if (name == "gh") {
+        return words[1] == "pr";
+    }
+    return name == "git" && words[1] == "push" && !has_flag(words, 'd') && !has_flag(words, 'f') &&
            std::ranges::none_of(words, [](const std::string& w) {
                return w == "--delete" || w == "--mirror" || w == "--prune" ||
                       w.starts_with("--force") || w.starts_with(':') || w.starts_with('+');
@@ -548,9 +570,10 @@ ui::ToolLine tool_line_of(const provider::ToolCall& call, const provider::ToolRe
                       .output = result.content};
     const auto pr = pr_event(call, result);
     std::string ran; // what cannot be taken back, however long the command around it is
-    for (const auto& command : final_commands(call)) {
-        if (!pr || !(command.contains("gh pr ") || plain_push(command))) {
-            ran += (ran.empty() ? "" : "; ") + command;
+    for (const auto& f :
+         call.name == "bash" ? finals(arg(call, "command"), 0) : std::vector<Final>{}) {
+        if (!pr || !goes_with_pr(f.words)) {
+            ran += (ran.empty() ? "" : "; ") + f.shown;
         }
     }
     if (pr) {

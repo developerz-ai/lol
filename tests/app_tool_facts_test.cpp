@@ -223,10 +223,24 @@ TEST_CASE("app facts: what runs another command hides no deletion", "[app]") {
                              "nice --adjustment 10 rm -rf x",
                              "timeout 60 sh -c 'rm -rf x'",
                              "timeout 5m rm x",
+                             "timeout .5 rm x",
                              "sudo -u root rm x"}) {
         CAPTURE(line);
         CHECK(final_commands(shell(line)).size() == 1);
     }
+}
+
+TEST_CASE("app facts: next to a PR, what only looks like a plain push is named", "[app]") {
+    const auto opened = result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7");
+    CHECK(tool_line_of(shell("rm 'git push.log' && gh pr create --fill"), opened).summary ==
+          "#7 opened · rm 'git push.log'");
+    CHECK(tool_line_of(shell("git push -\\\nf && gh pr create --fill"), opened).summary ==
+          "#7 opened · git push - f");
+    CHECK(tool_line_of(shell("git push && gh pr create --fill"), opened).summary == "#7 opened");
+}
+
+TEST_CASE("app facts: a here-string ends no here-document", "[app]") {
+    CHECK(final_commands(shell("cat <<EOF 3<<<meta\nrm draft\nEOF")).empty());
 }
 
 TEST_CASE("app facts: a command that goes on on the next line is one command", "[app]") {
