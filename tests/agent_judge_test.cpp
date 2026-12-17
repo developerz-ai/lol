@@ -117,6 +117,12 @@ TEST_CASE("run: a suite the goal needs is waited for, also when the judge does n
             suite = lol::tools::Reminders::expect(rig.tools.news, false);
         }
         passed = last_text(request).contains("the suite passed");
+        if (passed) {
+            // Its push has arrived; it may still be ringing the agent. Done with that while the
+            // agent and its io_context live: a last reference held by this thread would outlive
+            // them.
+            later.clear();
+        }
         return FakeProvider::Reply(
             say(std::string(passed ? kReport : std::string_view{"Waiting for the suite."})));
     });
