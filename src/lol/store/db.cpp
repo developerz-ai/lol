@@ -93,6 +93,10 @@ struct Db::Impl {
         : path(file)
         , db(file.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE, kBusyTimeoutMs) {}
 
+    Impl(const fs::path& file, const std::string& uri, std::chrono::milliseconds wait)
+        : path(file)
+        , db(uri, SQLite::OPEN_READONLY | SQLite::OPEN_URI, static_cast<int>(wait.count())) {}
+
     fs::path path;
     SQLite::Database db;
     std::unordered_map<std::string, std::unique_ptr<SQLite::Statement>, StringHash, std::equal_to<>>
@@ -145,6 +149,31 @@ Result<Db> Db::open(const fs::path& path) {
         std::this_thread::sleep_for(pause);
         pause = std::min(pause * 2, std::chrono::milliseconds(50));
     }
+}
+
+Result<Db> Db::open_to_read(const fs::path& path, std::chrono::milliseconds wait) {
+    std::string uri = "file:";
+    for (const char c : path.string()) {
+        uri += c == '?' || c == '#' || c == '%'
+                   ? std::format("%{:02X}", static_cast<unsigned char>(c))
+                   : std::string(1, c);
+    }
+    const auto attempt = [&](std::string_view mode) {
+        return detail::guard([&]() -> Result<Db> {
+            auto impl = std::make_unique<Impl>(path, uri + std::string{mode}, wait);
+            impl->db.execAndGet(
+                "SELECT count(*) FROM sqlite_master"); // opening alone reads nothing
+            return Db(std::move(impl));
+        });
+    };
+    auto db = attempt("");
+    if (db || db.error().code == Code::busy || db.error().code == Code::corrupt) {
+        return db;
+    }
+    // A WAL database wants its -shm file, which a full disk or a read-only directory refuses.
+    // Without it: what the last checkpoint left.
+    auto still = attempt("?immutable=1");
+    return still ? std::move(still) : std::move(db);
 }
 
 Result<void> Db::exec(std::string_view sql) {

@@ -160,6 +160,7 @@ private:
     void usage();
     void status();
     void mcp(const std::string& args);
+    void bug(const std::string& text);
     void shell(const std::string& command);
     void run_shell(const std::stop_token& stop, const std::string& command);
     void mail(const std::string& to, const std::string& text);

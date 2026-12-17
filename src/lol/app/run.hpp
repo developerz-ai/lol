@@ -27,6 +27,10 @@ namespace lol::app {
 // requested, which cancels the request in flight; never an error the user sees.
 [[nodiscard]] std::optional<std::string> newer_release(const std::stop_token& stop);
 
+// `lol bug [text]`: a report for an issue (docs/idea/01-cli.md § Bug reports). `cwd` is empty when
+// it cannot be read.
+[[nodiscard]] int run_bug(const cli::Bug& bug, const std::filesystem::path& cwd);
+
 // `lol init`.
 [[nodiscard]] int run_init_command();
 

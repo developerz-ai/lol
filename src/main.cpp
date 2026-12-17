@@ -7,6 +7,7 @@
 #include <print>
 #include <string_view>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -29,7 +30,8 @@ int main(int argc, char** argv) {
     }
     std::error_code ec;
     const auto cwd = std::filesystem::current_path(ec);
-    if (ec) {
+    // A bug report is for when lol does not start, so it needs none.
+    if (ec && !std::holds_alternative<lol::cli::Bug>(*command)) {
         std::println(stderr, "lol: cannot read the working directory: {}", ec.message());
         return 2;
     }
@@ -45,6 +47,7 @@ int main(int argc, char** argv) {
                           [](const lol::cli::Update& u) { return lol::app::run_update(u); },
                           [](const lol::cli::Init&) { return lol::app::run_init_command(); },
                           [](const lol::cli::Models& m) { return lol::app::run_models(m); },
+                          [&cwd](const lol::cli::Bug& b) { return lol::app::run_bug(b, cwd); },
                           [&cwd](const lol::cli::Run& run) {
                               return run.headless ? lol::app::run_headless(run, cwd)
                                                   : lol::app::run_repl(run, cwd);

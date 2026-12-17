@@ -1,3 +1,4 @@
+#include "lol/app/bug_report.hpp"
 #include "lol/app/guard.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/kv_cache.hpp"
@@ -250,6 +251,13 @@ int run_init_command() {
     if (!done) {
         print_error(done.error().message, done.error().fix);
         return code(done.error().exit);
+    }
+    return 0;
+}
+
+int run_bug(const cli::Bug& bug, const std::filesystem::path& cwd) {
+    for (const auto& line : file_bug_report({.text = bug.text, .cwd = cwd})) {
+        std::println("{}", line);
     }
     return 0;
 }

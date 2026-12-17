@@ -24,6 +24,10 @@ struct Models {
     std::string profile;
 };
 
+struct Bug {
+    std::string text; // what went wrong; may be empty
+};
+
 // The REPL (`lol [prompt]`) and headless runs (`lol -p prompt`) share one shape.
 struct Run {
     std::string prompt;
@@ -38,7 +42,7 @@ struct Run {
     bool json = false;
 };
 
-using Command = std::variant<Help, Version, Update, Init, Models, Run>;
+using Command = std::variant<Help, Version, Update, Init, Models, Bug, Run>;
 
 struct ParseError {
     std::string message;
