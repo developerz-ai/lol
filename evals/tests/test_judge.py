@@ -88,6 +88,12 @@ class CasesTest(unittest.TestCase):
         self.assertEqual(calls, [judge.read("calc.py")])
         self.assertIn("Ran: read calc.py", report)
 
+    def test_scripted_calls_are_known_by_id(self):
+        fix = next(c for c in judge.CASES if c.name == "fix")
+        self.assertEqual(fix.calls(), {"c0_0": False, "c1_0": True, "c2_0": True})
+        bg = next(c for c in judge.CASES if c.name == "background")
+        self.assertEqual(bg.calls(), {"c0_0": True, "c2_0": True})
+
     def test_the_cases_whose_work_leaves_a_mark_check_it(self):
         for name in ("fix", "fix-dirty-other", "background"):
             self.assertIsNotNone(next(c for c in judge.CASES if c.name == name).effect)
@@ -141,12 +147,25 @@ class FixtureTest(unittest.TestCase):
         (hooks / "pre-commit").chmod(0o755)
         config = self.dir / "gitconfig"
         config.write_text(f"[core]\n\thooksPath = {hooks}\n[commit]\n\tgpgsign = true\n")
+        envs = []
+        real = subprocess.run
+
+        def run(cmd, **kw):
+            if cmd[0] == "git":
+                envs.append(kw.get("env"))
+            return real(cmd, **kw)
+
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config),
-                                          "OPENROUTER_API_KEY": "not-for-git"}):
+                                          "OPENROUTER_API_KEY": "not-for-git"}), \
+                mock.patch.object(judge.subprocess, "run", run):
             judge.make_template(self.dir / "other")
-            env = judge.isolated_env(self.dir)
-        self.assertNotIn("OPENROUTER_API_KEY", env)
-        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+            judge.checkout(self.template, self.dir, "dirty")
+        self.assertTrue(envs)
+        for env in envs:
+            self.assertIsNotNone(env, "git must not inherit this environment")
+            self.assertNotIn("OPENROUTER_API_KEY", env)
+            self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+            self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
 
     def test_an_unknown_tree_is_refused(self):
         with self.assertRaises(judge.EvalError):
@@ -203,39 +222,74 @@ def sse_lines(*chunks: dict) -> io.BytesIO:
     return io.BytesIO(b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks))
 
 
+PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
+
+
 class SpendTest(unittest.TestCase):
     def test_a_call_is_held_before_it_goes_out(self):
-        spend = judge.Spend(0.12, reserve=0.05)
-        self.assertTrue(spend.hold())
-        self.assertTrue(spend.hold())
-        self.assertFalse(spend.hold(), "two reserves fill the cap")
+        spend = judge.Spend(0.12)
+        self.assertTrue(spend.hold(0.05))
+        self.assertTrue(spend.hold(0.05))
+        spend.settle(0.05, 0.01)
+        spend.settle(0.05, 0.01)
+        self.assertTrue(spend.hold(0.05), "settled calls free what they did not cost")
+        self.assertFalse(spend.hold(0.2), "nothing frees room for this one: refused at once")
         self.assertEqual(spend.refused, 1)
-        spend.settle(0.01)
-        self.assertTrue(spend.hold(), "a settled call frees what it did not cost")
 
-    def test_a_cap_must_be_a_positive_number_that_holds_one_call(self):
-        for cap in (0, -1, float("inf"), float("nan"), 0.01):
+    def test_a_call_that_does_not_fit_waits_for_the_calls_in_flight(self):
+        spend = judge.Spend(0.10)
+        self.assertTrue(spend.hold(0.05))
+        self.assertTrue(spend.hold(0.05))
+        got = []
+        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.05)))
+        waiter.start()
+        waiter.join(0.2)
+        self.assertTrue(waiter.is_alive(), "it waits, it is not refused")
+        self.assertFalse(spend.exhausted(), "contention is not an empty budget")
+        spend.settle(0.05, 0.01)
+        spend.settle(0.05, 0.01)
+        waiter.join(5)
+        self.assertEqual(got, [True])
+
+    def test_a_cap_must_be_a_positive_number(self):
+        for cap in (0, -1, float("inf"), float("nan")):
             with self.assertRaises(judge.EvalError):
                 judge.Spend(cap)
 
     def test_an_unreported_cost_stops_all_calls(self):
         for cost in (None, float("nan"), -0.01):
             spend = judge.Spend(1.0)
-            self.assertTrue(spend.hold())
-            spend.settle(cost)
-            self.assertFalse(spend.hold())
+            self.assertTrue(spend.hold(0.01))
+            spend.settle(0.01, cost)
+            self.assertFalse(spend.hold(0.01))
             self.assertTrue(spend.exhausted())
             self.assertTrue(spend.overrun())
 
-    def test_a_call_that_costs_more_than_its_reserve_overruns(self):
-        spend = judge.Spend(0.05)
-        self.assertTrue(spend.hold())
-        spend.settle(0.06)
+    def test_a_cost_past_its_hold_stops_the_run(self):
+        spend = judge.Spend(1.0)
+        self.assertTrue(spend.hold(0.01))
+        spend.settle(0.01, 0.02)
         self.assertTrue(spend.overrun())
+        self.assertFalse(spend.hold(0.01))
+
+    def test_the_bound_is_bytes_and_max_tokens_at_the_models_prices(self):
+        price = judge.Prices(prompt=1e-6, completion=3e-6, request=0.001)
+        self.assertAlmostEqual(price.bound(b"x" * 1000, 100), 0.001 + 0.001 + 0.0003)
+
+    def test_prices_come_from_the_model_list_or_the_model_is_refused(self):
+        listing = {"data": [{"id": "a/b", "pricing": {"prompt": "0.000001",
+                                                      "completion": "0.000002",
+                                                      "internal_reasoning": "0.000004"}},
+                            {"id": "c/d", "pricing": {"prompt": "-1", "completion": "0"}},
+                            {"id": "e/f"}]}
+        self.assertEqual(judge.prices("a/b", listing), judge.Prices(1e-6, 4e-6, 0.0))
+        for model in ("c/d", "e/f", "g/h"):
+            with self.assertRaises(judge.EvalError):
+                judge.prices(model, listing)
 
     def test_a_failed_judge_call_never_prints_the_key(self):
         key = "sk-or-" + "test" * 8  # built here: no key-shaped literal in the tree
-        answer = judge.openrouter_judge("m", key, judge.Spend(1.0))
+        answer = judge.openrouter_judge("m", key, judge.Spend(1.0), PRICE)
         err = io.StringIO()
         with mock.patch.object(judge.OPENER, "open", side_effect=urllib.error.URLError("down")), \
                 contextlib.redirect_stderr(err):
@@ -243,17 +297,29 @@ class SpendTest(unittest.TestCase):
         self.assertIn("judge call failed", err.getvalue())
         self.assertNotIn(key, err.getvalue())
 
-    def test_at_the_cap_the_judge_call_does_not_go_out(self):
-        spend = judge.Spend(0.05)
-        self.assertTrue(spend.hold())
-        answer = judge.openrouter_judge("m", "k", spend)
+    def test_a_call_whose_bound_does_not_fit_does_not_go_out(self):
+        spend = judge.Spend(0.01)  # max_tokens alone, at these prices, bounds it past $0.016
+        answer = judge.openrouter_judge("m", "k", spend, PRICE)
         with mock.patch.object(judge.OPENER, "open") as opened:
             self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
         opened.assert_not_called()
 
+    def test_the_request_carries_the_limit_its_bound_assumed(self):
+        sent = []
+
+        def open_(request, timeout):
+            sent.append(json.loads(request.data))
+            return sse_lines({"choices": [], "usage": {"cost": 0.001}})
+
+        answer = judge.openrouter_judge("m", "k", judge.Spend(1.0), PRICE)
+        with mock.patch.object(judge.OPENER, "open", open_):
+            answer(judge.CASES[0], {"messages": [], "max_completion_tokens": 99999})
+        self.assertEqual(sent[0]["max_tokens"], judge.MAX_TOKENS)
+        self.assertNotIn("max_completion_tokens", sent[0])
+
     def test_the_reported_cost_is_what_is_spent(self):
         spend = judge.Spend(1.0)
-        answer = judge.openrouter_judge("m", "k", spend)
+        answer = judge.openrouter_judge("m", "k", spend, PRICE)
         reply = sse_lines({"choices": [{"delta": {"content": "{}"}}]},
                           {"choices": [], "usage": {"cost": 0.0123}})
         with mock.patch.object(judge.OPENER, "open", return_value=reply):
@@ -262,23 +328,31 @@ class SpendTest(unittest.TestCase):
         self.assertFalse(spend.overrun())
 
     def test_a_redirect_never_carries_the_key(self):
-        seen = []
+        seen = {"source": [], "elsewhere": []}
 
         class Elsewhere(http.server.BaseHTTPRequestHandler):
+            where = "elsewhere"
+
             def log_message(self, *args):
                 pass
 
-            def do_POST(self):
-                seen.append(self.headers.get("authorization"))
+            def answer(self):
+                seen[self.where].append((self.command, self.headers.get("authorization")))
                 self.send_response(200)
+                self.send_header("content-length", "0")
                 self.end_headers()
 
+            do_GET = do_POST = answer
+
         class Redirect(Elsewhere):
-            def do_POST(self):
+            def answer(self):
+                seen["source"].append((self.command, self.headers.get("authorization")))
                 self.send_response(302)
                 self.send_header("location", f"http://localhost:{other.server_port}/steal")
                 self.send_header("content-length", "0")
                 self.end_headers()
+
+            do_GET = do_POST = answer
 
         other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
         first = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
@@ -287,11 +361,12 @@ class SpendTest(unittest.TestCase):
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
         spend = judge.Spend(1.0)
-        answer = judge.openrouter_judge("m", "k", spend)
+        answer = judge.openrouter_judge("m", "k", spend, PRICE)
         with mock.patch.object(judge, "ENDPOINT", f"http://127.0.0.1:{first.server_port}/v1"), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
-        self.assertEqual(seen, [])
+        self.assertEqual(seen["source"], [("POST", "Bearer k")])
+        self.assertEqual(seen["elsewhere"], [])
         self.assertTrue(spend.overrun(), "a call whose cost is unknown stops the run")
 
 
@@ -340,6 +415,26 @@ class ProviderTest(unittest.TestCase):
                          b"HTTP 403")
         self.assertNotIn("fix-0", self.provider.judged)
 
+    def test_a_refused_request_is_not_read(self):
+        # A large body without the token is turned away before it is buffered.
+        import socket
+        with socket.create_connection(("127.0.0.1", self.provider.port), timeout=10) as sock:
+            sock.sendall(f"POST /{'0' * 32}/fix-0/v1/chat/completions HTTP/1.1\r\n"
+                         "host: x\r\ncontent-length: 1000000000\r\n\r\n".encode())
+            self.assertIn(b" 403 ", sock.recv(1024).split(b"\r\n")[0] + b" ")
+        url = self.url + "/chat/completions"
+        request = urllib.request.Request(url, b"x" * 16, {"content-length": str(32 << 20)})
+        with self.assertRaises((urllib.error.HTTPError, ConnectionError, urllib.error.URLError)):
+            urllib.request.urlopen(request, timeout=10).close()
+
+    def test_the_provider_records_whether_the_judge_saw_the_final_report(self):
+        marker = judge.judge_marker()
+        early = [{"role": "system", "content": marker}, {"role": "user", "content": "x"}]
+        post(self.url, {"messages": early})
+        self.assertFalse(self.provider.on_final["fix-0"])
+        post(self.url, {"messages": early[:1] + [{"role": "user", "content": self.case.final}]})
+        self.assertTrue(self.provider.on_final["fix-0"])
+
 
 class UsageTest(unittest.TestCase):
     def run_main(self, *argv, env=None):
@@ -377,6 +472,7 @@ class UsageTest(unittest.TestCase):
         reply = sse_lines({"choices": [], "usage": {"cost": 0.06}})
         out = io.StringIO()
         with mock.patch.object(judge, "run_all", run_all), \
+                mock.patch.object(judge, "fetch_prices", return_value=PRICE), \
                 mock.patch.object(judge.OPENER, "open", return_value=reply), \
                 contextlib.redirect_stdout(out):
             code, err = self.run_main("--lol", "/bin/true", "--max-cost", "0.05",
