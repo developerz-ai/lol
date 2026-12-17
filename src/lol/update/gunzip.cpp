@@ -12,6 +12,7 @@ namespace {
 
 namespace zlib = boost::beast::zlib;
 
+constexpr std::size_t kTrailer = 8; // CRC-32 and size, little-endian
 constexpr unsigned char kFlagHcrc = 0x02;
 constexpr unsigned char kFlagExtra = 0x04;
 constexpr unsigned char kFlagName = 0x08;
@@ -60,7 +61,7 @@ std::size_t header_end(std::string_view gz) {
     if ((flags & kFlagHcrc) != 0) {
         pos += 2;
     }
-    return pos + 8 <= gz.size() ? pos : std::string_view::npos;
+    return pos + kTrailer <= gz.size() ? pos : std::string_view::npos;
 }
 
 constexpr std::array<std::uint32_t, 256> kCrcTable = [] {
@@ -90,7 +91,7 @@ std::expected<std::string, Error> gunzip(std::string_view gz, std::size_t max_si
     if (start == std::string_view::npos) {
         return std::unexpected(corrupt("not a gzip file"));
     }
-    const auto trailer = gz.size() - 8;
+    const auto trailer = gz.size() - kTrailer;
     const std::uint32_t want_crc = le32(gz, trailer);
     const std::uint32_t want_size = le32(gz, trailer + 4);
     if (want_size > max_size) {
@@ -101,8 +102,11 @@ std::expected<std::string, Error> gunzip(std::string_view gz, std::size_t max_si
     std::string out(want_size, '\0');
     zlib::inflate_stream inflater;
     zlib::z_params zs;
+    // The trailer goes in too: Beast reads ahead of the last code, and a stream whose last byte
+    // has 0 or 1 spare bits never reports its end without a byte or two after it (lol 0.1.0
+    // refused its own release so). It may keep one trailer byte in its bit buffer.
     zs.next_in = gz.data() + start;
-    zs.avail_in = trailer - start;
+    zs.avail_in = gz.size() - start;
     zs.next_out = out.data();
     zs.avail_out = out.size();
     boost::system::error_code ec;
@@ -111,7 +115,7 @@ std::expected<std::string, Error> gunzip(std::string_view gz, std::size_t max_si
         return std::unexpected(
             corrupt(ec ? ec.message() : "deflate stream is longer than its size"));
     }
-    if (zs.total_out != want_size || zs.avail_in != 0) {
+    if (zs.total_out != want_size || zs.avail_in > kTrailer) {
         return std::unexpected(corrupt("size does not match the gzip trailer"));
     }
     if (crc32(out) != want_crc) {
