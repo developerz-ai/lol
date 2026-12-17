@@ -33,9 +33,9 @@ procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started
 ```
 `scope` is the retention key (repo root, else cwd). `cost_usd` is NULL while no price is known (shown blank, never `$0`); on a session it includes its subagents, and `tokens_subs` is their tokens.
 - `run_json` = the unfinished run (goal, done-when, gaps, its command's model, paused or not, what was uncommitted before it) and the todo list ([04](04-commands.md) § `/resume`).
-- Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned: the live stream writer, which stores a reply while it streams (checkpoint every 2 s; `complete` = 0 until it ends).
+- Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned, not built: storing a reply while it streams (`complete` = 0 until it ends).
 - Large tool outputs are stored truncated (head + tail + path to the full log in `tmp/lol/`). The DB stays small.
-- Migrations: `PRAGMA user_version`, forward-only, run on open. One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused).
+- Migrations: `PRAGMA user_version`, forward-only, run on open. One that would rewrite a table does not belong there: the user is waiting (so `messages.snapshot_tree` stays, unused). The `catalog` table is unused too: the model lists are in `kv`.
 
 ## One process per session
 Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file holding pid + process start time for the message. Two `lol -r 1` on one session → the second says `session 1 is live in pid 4821 (window: …)` and opens nothing. The kernel drops the lock when its holder dies, so a `kill -9` never leaves a stale lock and PID reuse cannot fake a live one (an `O_EXCL` file would need a racy stale-takeover).

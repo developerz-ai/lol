@@ -904,9 +904,7 @@ std::expected<void, Error> Session::open_tools() {
     // Main and workers get every tool; explore and review agents the reading ones only.
     for (const auto tier : {tools::Tier::main, tools::Tier::read_only}) {
         auto& set = tier == tools::Tier::main ? main_tools_ : read_only_tools_;
-        if (auto ok = tools::register_builtins(set.registry,
-                                               {.done_when = false, .forge = forge, .tier = tier});
-            !ok) {
+        if (auto ok = tools::register_builtins(set.registry, {.forge = forge, .tier = tier}); !ok) {
             return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
         }
         for (auto& tool : tools::mcp::gateway_tools(*mcp_, tier)) {

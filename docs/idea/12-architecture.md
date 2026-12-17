@@ -1,6 +1,6 @@
 # 12 — Architecture
 
-C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](../decisions/005-linux-first.md)): v1 targets Linux x86_64/aarch64 only, so Linux APIs (inotify, `PR_SET_PDEATHSIG`, `close_range`, `/proc`, `malloc_trim`) are used directly behind small wrappers. Full stack research with versions and ready-to-adapt files: [../research/cpp-stack.md](../research/cpp-stack.md) (`As of 2026-12-14`).
+C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](../decisions/005-linux-first.md)): v1 targets Linux x86_64/aarch64 only, so Linux APIs (`PR_SET_PDEATHSIG`, `close_range`, `/proc`, `malloc_trim`) are used directly behind small wrappers. Full stack research with versions and ready-to-adapt files: [../research/cpp-stack.md](../research/cpp-stack.md) (`As of 2026-12-14`).
 
 ## Stack (one pick per need)
 | Need | Pick | Why |
@@ -32,7 +32,7 @@ src/lol/cli.*             argument parsing (M0)
 src/lol/net/              https client, SSE parser, redirects, proxy
 src/lol/provider/         anthropic, openai-chat, openai-responses dialects → one Message/ToolCall model; quirks table
 src/lol/config/           ~/.lol/config.toml (providers only), env providers, fuzzy model refs, key scrubbing
-src/lol/store/            lol.db: sessions, usage, catalog, kv, heavy slots, run queue; migrations
+src/lol/store/            lol.db: sessions, usage, kv, heavy slots, run queue; migrations
 src/lol/agent/            loop, judge, compaction, subagents (task), context assembly
 src/lol/tools/            executor.hpp (Local only; the seam for a parked remote mode: [17](17-client-server.md)), bash, read, edit, write, grep, glob, todo, web, skill, pr/pr_write (forge/), the MCP client and its 4-tool gateway
 src/lol/guards/           hygiene guards (09)

@@ -88,8 +88,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 |---|---|
 | `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`, `temp_store=MEMORY` | concurrent lol processes, fast commits, safe enough for a cache of sessions |
 | `mmap_size=64MB`, `cache_size=-8000` (8 MB) | reads hit the page cache, not syscalls; bounded RAM |
-| **One writer strand**, prepared-statement cache, batched message inserts per 250 ms | no `SQLITE_BUSY` storms from subagents; fewer fsyncs |
-| Streamed deltas buffered in memory, row written at part end (and every 2 s) | crash loses ≤ 2 s of a partial message, not the session |
+| **One connection per session behind one mutex**, prepared-statement cache; the messages of a tool exchange are saved in one transaction | subagents never meet `SQLITE_BUSY` from their own process; one commit per exchange |
 | `PRAGMA optimize` on close; maintenance jobs in [07](07-storage.md) | the DB stays small and fast without anyone thinking about it |
 
 ## Terminal
@@ -104,7 +103,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 
 ## Startup and shutdown
 - `lol` start: parse args → open DB lazily → load config (≤ 1 ms) → show prompt → in background: pre-warm connection, MCP connects, catalog refresh, daily maintenance. The prompt never waits on the network.
-- Shutdown (Ctrl-C ×2, `/exit`, SIGTERM, SIGHUP): cancel turn → kill child groups → flush DB writer → restore terminal. Every step owned by a destructor, so an exception path does the same.
+- Shutdown (Ctrl-C ×2, `/exit`, SIGTERM, SIGHUP): cancel turn → kill child groups → join the threads → restore terminal. Every step owned by a destructor, so an exception path does the same.
 
 ## Data structures and algorithms (one pick per hot path)
 | Where | Structure / algorithm | Why |
@@ -143,10 +142,10 @@ Logic rules that go with them:
 | **Independent tool calls run in parallel** (one step's reads, greps, explores); writes to the same path serialise through a per-path lock | wall time = the slowest call, not the sum; no torn edits |
 | **Bounded parallelism everywhere**: subagents (width), blocking pool (2), ssh/MCP connects, grep walker; each behind a counting semaphore | no thundering herd on CPU, sockets or the provider's rate limit |
 | **Singleflight**: concurrent requests for the same thing (catalog fetch, MCP connect, a file's content hash, gitignore rules of a dir) share one in-flight future | 6 subagents asking for the model list → 1 HTTP call |
-| **Batch DB writes**: one writer strand, inserts grouped per 250 ms in one transaction | 1 fsync instead of hundreds |
+| **Batch DB writes**: what one tool exchange adds is one transaction | one commit instead of one per message |
 | **No N+1 against git/gh/DB**: one `git status --porcelain=v2 -z` for all files, one `gh pr list --json …` for all PR states, one `SELECT … WHERE id IN (…)` / one query per status repaint | the judge's evidence bundle and the status line cost a constant number of calls, not one per file/PR/agent |
 | **Counter caches**: `sessions` carries `tokens_in/out/cached`, `cost_usd`, `message_count`, `tokens_subs` (children rolled up into the parent); updated in the same transaction as each `usage`/`messages` insert; `usage_daily` is the same idea per day | status line, `/usage`, `/resume` list and retention read one row, never `SUM()` over thousands |
-| **Coalesce events**: repaints ≤ 10 Hz, config `stat` once per turn, file-change reminders deduplicated per step | bursts don't multiply work |
+| **Coalesce events**: repaints ≤ 10 Hz, the MCP config files' `stat` once per run, file-change reminders deduplicated per step | bursts don't multiply work |
 | **Backpressure**: bounded channels between stream reader → renderer and child stdout → ring; a slow terminal slows rendering, never grows memory | RAM stays flat under a firehose |
 | **Pipelining**: next request's context assembly runs while the current tool calls execute; connection pre-warmed while the user types | hides latency without extra threads |
 | **Prefer one big call over many small**: `read` of a dir lists it in one call; `edit` takes `edits[]`; grep returns all matches with context | fewer model round trips, the most expensive "syscall" lol has |
@@ -160,4 +159,4 @@ Logic rules that go with them:
 - Full catalogue with sources: [../research/mcp-fs-tricks.md](../research/mcp-fs-tricks.md).
 
 ## Limits
-Numbers (pool sizes, timeouts) are starting values; `bench/` and real use tune them. Linux only in v1; a macOS port swaps inotify→kqueue, `PR_SET_PDEATHSIG`→kqueue `NOTE_EXIT`, `close_range`→fd sweep.
+Numbers (pool sizes, timeouts) are starting values; `bench/` and real use tune them. Linux only in v1; a macOS port swaps `PR_SET_PDEATHSIG`→kqueue `NOTE_EXIT`, `close_range`→fd sweep.
