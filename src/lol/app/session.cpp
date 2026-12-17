@@ -873,6 +873,7 @@ std::expected<void, Error> Session::open_tools() {
     auto mcp_config = tools::mcp::load(mcp_files, tools::mcp::process_env());
     for (const auto& problem : mcp_config.errors) {
         log::warn("mcp: {}", problem);
+        warnings_.push_back(problem);
     }
     tools::mcp::ManagerOptions mcp_options;
     mcp_options.cwd = cwd_;

@@ -55,6 +55,19 @@ TEST_CASE("mcp config: malformed entries are reported, good ones kept", "[tools]
     CHECK(parse("not json", "/p/.mcp.json", env_of({})).errors.size() == 1);
 }
 
+TEST_CASE("mcp config: a file that is no JSON is named with its line and column", "[tools][mcp]") {
+    const auto r = parse("{\n  \"mcpServers\": {\n    \"x\": { \"command\": \"echo\", }\n  }\n}\n",
+                         "/p/.mcp.json",
+                         env_of({}));
+    REQUIRE(r.errors.size() == 1);
+    CAPTURE(r.errors[0]);
+    CHECK(r.errors[0].starts_with("/p/.mcp.json:3:31: not JSON: "));
+    CHECK_FALSE(r.errors[0].contains('\n'));
+    const auto cut = parse("{\"mcpServers\": {", "/p/.mcp.json", env_of({}));
+    REQUIRE(cut.errors.size() == 1);
+    CHECK(cut.errors[0].starts_with("/p/.mcp.json:1:17: not JSON: "));
+}
+
 TEST_CASE("mcp config: a missing env var marks the server down with the fix", "[tools][mcp]") {
     const auto r = parse(
         R"({"mcpServers": {"gh": {"command": "gh-mcp", "env": {"GITHUB_TOKEN": "${GH_TOKEN}"}}}})",

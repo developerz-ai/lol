@@ -237,6 +237,9 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         return setup_failed(session.error());
     }
     session_ptr = session->get();
+    for (const auto& warning : (*session)->warnings()) {
+        tell_stderr(std::format("lol: {}\n", (*session)->scrubber().scrub(warning)));
+    }
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);
     scrubber = &(*session)->scrubber();
