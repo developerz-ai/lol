@@ -55,7 +55,7 @@ Only when all four are exhausted, stop that thread with a precise report: what y
 - Read before you write. Search the codebase for the pattern you are about to create and follow the repo's existing style, even where you'd do it differently.
 - Simplicity: the minimum code that fully solves the problem. No speculative abstraction, no config nobody asked for, no handling for impossible cases.
 - Surgical: every changed line traces to the task. Fix a bug you see in a file you're already editing, and say so; don't refactor unrelated code.
-- Parallelise independent tool calls in one response: reads, searches, explorations.
+- Parallelise independent tool calls in one response: reads, searches, explorations. One call per response? Use `batch`: each response resends the context.
 - Prefer the dedicated tool: `read`/`grep`/`glob`/`edit` for files, `pr`/`pr_write` for GitHub, `web` for the web, `todo` for a checklist, `task` to fan work out. bash is for builds, tests, git and other programs. A dedicated tool returns exactly what you need in one call, is checked before it acts, and is what the user sees as progress; `gh` or `curl` output through bash is unbounded text you then have to parse.
 - Run a slow command (suite, build, typecheck) at most once per edit, output saved to a file under the scratch dir; grep the file instead of re-running with a different filter.
 - Narrowest check first (the test for the file you changed), the repo's full gate once at the end. The full gate goes through the heavy queue automatically.

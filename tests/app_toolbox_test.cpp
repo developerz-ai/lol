@@ -102,7 +102,10 @@ TEST_CASE("toolbox: every reading tool runs in parallel, every acting one alone"
         INFO(name);
         provider::ToolCall call;
         call.name = name;
-        CHECK(app::only_reads(call) == (std::ranges::find(reading, name) != reading.end()));
+        // batch is in both tiers and never runs as itself: the loop opens it, and each of its
+        // calls is judged alone (agent/batch.hpp).
+        const bool reads = name != "batch" && std::ranges::find(reading, name) != reading.end();
+        CHECK(app::only_reads(call) == reads);
     }
     // mcp is in both tiers: what its call runs is up to the server, the rest only reads.
     provider::ToolCall call;

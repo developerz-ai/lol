@@ -24,6 +24,10 @@ struct Services;
 [[nodiscard]] Tool todo_tool();
 [[nodiscard]] Tool web_tool(); // read-only: fetch or search (contracts § 3a)
 [[nodiscard]] Tool skill_tool();
+// Several calls in one, for a model that sends one per reply. The agent loop opens it into its
+// calls (agent/batch.hpp); called by anything else, it refuses.
+inline constexpr std::size_t kBatchMaxCalls = 10;
+[[nodiscard]] Tool batch_tool();
 
 namespace forge {
 // contracts § 3b: `pr` reads (status, threads, logs, wait), `pr_write` acts (create, reply, merge).
@@ -33,9 +37,10 @@ namespace forge {
 
 // The standing tool block (contracts § 3c): the registry's definitions() as compact JSON, held
 // under these by tests/tools_surface_test.cpp. Tokens ≈ bytes / 4 is an estimate, not a count.
-// Measured 2026-12-17: 7,358 bytes for 13 tools (was 10,289 for 16). Raise these only in a reviewed
-// diff that says what the bytes buy.
-inline constexpr std::size_t kToolBlockBudgetBytes = 7'500;
+// Measured 2026-12-17: 7,531 bytes for 13 tools (was 10,289 for 16). `batch` took 349 of them and
+// the cap from 7,500: on glm-5.1 it raised calls per round trip from 2.3 to 3.3 (decision 009).
+// Raise these only in a reviewed diff that says what the bytes buy.
+inline constexpr std::size_t kToolBlockBudgetBytes = 7'550;
 inline constexpr std::size_t kToolCountBudget = 13;
 
 struct BuiltinOptions {

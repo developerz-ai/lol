@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/batch.hpp"
 #include "lol/agent/compact.hpp"
 #include "lol/agent/imports.hpp"
 #include "lol/agent/mailbox.hpp"
@@ -21,6 +22,7 @@
 #include <memory_resource>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -180,7 +182,9 @@ private:
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>
-    run_calls(const std::vector<const provider::ToolCall*>& calls);
+    run_calls(const std::vector<const provider::ToolCall*>& calls,
+              std::span<const std::size_t> batch_of,
+              std::vector<Ran>& ran);
     // For the judge: every call that ran is a fact, whatever the tool.
     void
     record_call(const provider::ToolCall& call, const CallOutcome& outcome, std::uint64_t started);
@@ -210,6 +214,7 @@ private:
     std::size_t model_index_ = 0;
     int malformed_streak_ = 0;
     bool switch_model_ = false;            // the streak crossed kMalformedSwitch in this reply
+    bool opens_batches_ = false;           // this step's agent has the batch tool
     std::map<std::uint64_t, int> repeats_; // canonical call fingerprint → count
     std::uint64_t counted_at_epoch_ = 0;   // the edits and the HEAD repeats_ counts from
     std::string counted_at_head_;

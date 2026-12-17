@@ -34,7 +34,7 @@ src/lol/provider/         anthropic, openai-chat, openai-responses dialects → 
 src/lol/config/           ~/.lol/config.toml (providers only), env providers, fuzzy model refs, key scrubbing
 src/lol/store/            lol.db: sessions, usage, kv, heavy slots, run queue; migrations
 src/lol/agent/            loop, judge, compaction, subagents (task), context assembly
-src/lol/tools/            executor.hpp (Local only; the seam for a parked remote mode: [17](17-client-server.md)), bash, read, edit, write, grep, glob, todo, web, skill, pr/pr_write (forge/), the MCP client and its 4-tool gateway
+src/lol/tools/            executor.hpp (Local only; the seam for a parked remote mode: [17](17-client-server.md)), bash, read, edit, write, grep, glob, todo, web, skill, pr/pr_write (forge/), batch (its definition; agent/batch opens it), the MCP client and its one-tool gateway
 src/lol/guards/           hygiene guards (09)
 src/lol/ui/               repl (isocline), status line, agent panel, markdown renderer
 src/lol/update/           lol update

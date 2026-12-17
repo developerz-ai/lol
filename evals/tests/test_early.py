@@ -54,6 +54,17 @@ class TestReadUntil(unittest.TestCase):
         self.assertEqual((seen["stopped"], seen["said"].strip()), ("list", "No key."))
         self.assertEqual((seen["done_when"], seen["calls"]), (["a", "b"], ["done_when"]))
 
+    def test_requests_count_mains_replies_before_the_stop(self):
+        usage = {"t": "usage", "agent": "main", "in": 1, "out": 1}
+        theirs = {**usage, "agent": "worker:a"}
+        seen = self.read("list", usage, tool("read", path="a"), theirs, usage, LIST, usage)
+        self.assertEqual(seen["requests"], 2)
+
+    def test_calls_inside_a_batch_are_counted(self):
+        seen = self.read("list", {**tool("read", path="a"), "id": "b1#1"},
+                         {**tool("grep", pattern="x"), "id": "b1#2"}, {**LIST, "id": "c3"})
+        self.assertEqual((seen["batched"], seen["calls"]), (2, ["read", "grep", "done_when"]))
+
     def test_stop_edit_reads_on_past_the_list_and_past_scratch_files(self):
         seen = self.read("edit", LIST, tool("write", path="/elsewhere/x"),
                          {"t": "text", "agent": "main", "delta": "late"},

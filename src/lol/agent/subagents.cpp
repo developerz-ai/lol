@@ -447,6 +447,7 @@ Hive::spawn(const boost::json::object& args) {
     if (role_def != nullptr && !role_def->tools.empty()) {
         std::set<std::string, std::less<>> allowed(role_def->tools.begin(), role_def->tools.end());
         allowed.insert("send");
+        allowed.insert("batch"); // holds only calls the role may make: each is checked
         member->tools->allow_only(std::move(allowed));
     }
 
