@@ -131,14 +131,16 @@ Said said_by(const boost::json::value& v, int status) {
         said.code = std::format("{}", *code);
     }
     // OpenRouter: "Provider returned error", with the upstream's own words beside it. They are
-    // JSON inside a string; unescaping a \u there could spell out a key that redact() did not
-    // recognise, so such a text is shown as it is.
+    // JSON inside a string; unescaping there (\u002d, \/) could spell out a key that redact() did
+    // not recognise, so the upstream's message is taken only as it stands in the raw text.
     if (const auto* meta = json::object_at(*o, "metadata")) {
         if (const auto raw = json::string_at(*meta, "raw"); !raw.empty()) {
             boost::system::error_code ec{};
-            const auto inner =
-                raw.contains("\\u") ? boost::json::value{} : boost::json::parse(raw, ec);
-            const auto upstream = ec ? Said{} : said_by(inner, status);
+            const auto inner = boost::json::parse(raw, ec);
+            auto upstream = ec ? Said{} : said_by(inner, status);
+            if (!raw.contains(upstream.message)) {
+                upstream.message.clear();
+            }
             said.message += said.message.empty() ? "" : ": ";
             said.message += upstream.message.empty() ? std::string{raw} : upstream.message;
         }

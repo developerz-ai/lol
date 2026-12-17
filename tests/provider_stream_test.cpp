@@ -282,6 +282,22 @@ TEST_CASE("stream: an escaped key inside an upstream's raw text is not spelled o
     CHECK_FALSE(describe(r.error()).contains("sk-test-0123456789"));
 }
 
+TEST_CASE("stream: a key with a slash, escaped as \\/ in an upstream's raw text, stays hidden",
+          "[provider][error]") {
+    FakeTransport transport;
+    transport.push(
+        response(401,
+                 R"({"error":{"message":"Provider returned error","code":401,"metadata":)"
+                 R"({"raw":"{\"error\":{\"message\":\"invalid key AbCdEf\\/GhIjKlMn0123\"}}"}}})"));
+    auto ep = chat_endpoint();
+    ep.key = "AbCdEf/GhIjKlMn0123";
+    Provider p(ep, {.transport = transport});
+    RecordingSink sink;
+    const auto r = run(p.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK_FALSE(describe(r.error()).contains("AbCdEf/GhIjKlMn0123"));
+}
+
 TEST_CASE("stream: a key is never sent over plain http to a remote host", "[provider][stream]") {
     FakeTransport transport;
     Provider p(chat_endpoint("http://llm.example.test/v1"), {.transport = transport});
