@@ -22,6 +22,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using lol::app::ProcessGuard;
@@ -68,7 +69,7 @@ public:
         filler_ = std::jthread([this](const std::stop_token& stop) {
             tid_ = static_cast<pid_t>(::syscall(SYS_gettid));
             while (!stop.stop_requested()) {
-                (void)guard_.unwatch(1'000'000'000); // nobody's: past the largest pid
+                std::ignore = guard_.unwatch(1'000'000'000); // nobody's: past the largest pid
             }
         });
         // Asleep, the filler sits in its write: it waits for nothing else.
@@ -168,7 +169,7 @@ TEST_CASE("run_command: a kill -9 before the guard knows the command leaves noth
             ::_exit(1);
         }
         const std::vector<std::string> argv{"sh", "-c", "echo > started; exec sleep 1000"};
-        (void)run_command(argv, dir.path(), 60s, {.guard = &*guard});
+        std::ignore = run_command(argv, dir.path(), 60s, {.guard = &*guard});
         ::_exit(1); // not reached: the guard never answers
     }
     ::close(fds[1]);
@@ -213,8 +214,8 @@ TEST_CASE("key command: a kill -9 while it waits for input leaves nothing of it 
         }
         const auto run = lol::config::shell_runner(lol::app::guard_watch(&*guard), 60s);
         // The shell stays, as it does for `pass` or `op`: the one that waits is its child.
-        (void)run(std::format("echo $$ > '{0}.new'; mv '{0}.new' '{0}'; sleep 1000; true",
-                              waiting.string()));
+        std::ignore = run(std::format("echo $$ > '{0}.new'; mv '{0}.new' '{0}'; sleep 1000; true",
+                                      waiting.string()));
         ::_exit(1); // not reached: the command is still waiting
     }
     const auto end = std::chrono::steady_clock::now() + 20s;
@@ -302,7 +303,7 @@ TEST_CASE("run_command: a stop request kills the child at once", "[app]") {
 
 TEST_CASE("run_command: nothing is started after a stop request", "[app]") {
     const lol::app::test::TempDir dir;
-    std::stop_source source;
+    const std::stop_source source;
     source.request_stop();
     const std::vector<std::string> argv{"touch", "started"};
     CHECK_FALSE(run_command(argv, dir.path(), 30s, {.stop = source.get_token()}).has_value());
@@ -334,7 +335,7 @@ TEST_CASE("run_command: a small run is captured whole and not marked truncated",
 }
 
 TEST_CASE("fixture git ignores an inherited GIT_DIR and GIT_WORK_TREE", "[app]") {
-    lol::app::test::TempDir dir;
+    const lol::app::test::TempDir dir;
     lol::app::test::GitRunner git{dir.path()};
     const auto victim = lol::app::test::make_repo(git, dir / "victim", false);
     std::string fixture_count;
