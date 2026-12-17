@@ -466,6 +466,10 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
     CallOutcome outcome;
     if (auto refused = guard(call)) {
         outcome.result = std::move(*refused);
+    } else if (opens_batches_ && is_batch(call.name)) { // every batch that opens was: not this
+        outcome.result =
+            error_result(call.id, open_batch(call).error_or("batch: it opened and still ran"));
+        outcome.malformed = true;
     } else {
         // The tree a command checks is the one it started on: an edit landing while it runs
         // (another agent's) makes its result stale, not current.
@@ -489,8 +493,19 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
 }
 
 asio::awaitable<std::vector<CallOutcome>>
-Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
+Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
+                 std::span<const std::size_t> batch_of,
+                 std::vector<Ran>& ran) {
     std::vector<CallOutcome> outcomes(calls.size());
+    ran.assign(calls.size(), Ran::ran);
+    // A batch whose edit or write failed runs nothing after it: batch → that call's number in it.
+    std::map<std::size_t, std::size_t> failed;
+    auto stopped = [&](std::size_t k) {
+        return batch_of[k] != kNoBatch && failed.contains(batch_of[k]);
+    };
+    auto number_in_batch = [&](std::size_t k) {
+        return static_cast<std::size_t>(std::ranges::count(batch_of.first(k + 1), batch_of[k]));
+    };
     auto cancelled_result = [](const provider::ToolCall& c) {
         return CallOutcome{error_result(c.id, "cancelled by the user (Esc)"), false};
     };
@@ -510,10 +525,16 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
             ++i;
             continue;
         }
+        if (stopped(i)) {
+            outcomes[i] = skipped_in_batch(*calls[i], failed.at(batch_of[i]));
+            ran[i] = Ran::skipped;
+            ++i;
+            continue;
+        }
         // A run of read-only calls goes out together; anything that writes runs alone, in order.
         auto j = i + 1;
         if (services_.tools.parallel_safe(*calls[i])) {
-            while (j < calls.size() && services_.tools.parallel_safe(*calls[j])) {
+            while (j < calls.size() && services_.tools.parallel_safe(*calls[j]) && !stopped(j)) {
                 ++j;
             }
         }
@@ -525,6 +546,11 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls) {
                     asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
             } catch (const std::exception& e) {
                 outcomes[i] = aborted_result(*calls[i], e);
+            }
+            // The batch's later calls were written expecting this change.
+            if (batch_of[i] != kNoBatch && outcomes[i].result.is_error &&
+                is_edit_tool(calls[i]->name)) {
+                failed.emplace(batch_of[i], number_in_batch(i));
             }
         } else {
             using Op = decltype(asio::co_spawn(strand_, run_one(*calls[i]), asio::deferred));
@@ -811,17 +837,28 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             continue;
         }
 
+        // Each batch opens into the calls it carries, which from here on are calls like any
+        // other; one that cannot open stays itself, and run_one refuses it.
+        opens_batches_ = std::ranges::any_of(services_.tools.defs(),
+                                             [](const auto& d) { return d.name == "batch"; });
+        auto opened = open_reply(calls, opens_batches_);
+        const auto labels = label_bytes(opened);
+        auto& [flat, batch_of, first_of] = opened;
         std::vector<const provider::ToolCall*> ptrs;
-        for (const auto& c : calls) {
+        for (const auto& c : flat) {
             ptrs.push_back(&c);
         }
-        auto outcomes = co_await run_calls(ptrs);
+        std::vector<Ran> ran;
+        auto outcomes = co_await run_calls(ptrs, batch_of, ran);
 
         std::vector<std::string> reminders;
         {
             std::pmr::monotonic_buffer_resource arena(&pool_);
-            for (std::size_t i = 0; i < calls.size(); ++i) {
-                const auto fp = call_fingerprint(calls[i], arena);
+            for (std::size_t i = 0; i < flat.size(); ++i) {
+                if (ran[i] == Ran::skipped) {
+                    continue; // it did not run
+                }
+                const auto fp = call_fingerprint(flat[i], arena);
                 const auto count = repeats_[fp];
                 if (count >= kLoopNote && count < kLoopRefuse) {
                     outcomes[i].result.content += std::format(
@@ -829,7 +866,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                         "anywhere, change approach</lol-reminder>",
                         count);
                 }
-                after_call(calls[i], outcomes[i], reminders);
+                after_call(flat[i], outcomes[i], reminders);
             }
         }
         // At most one switch per reply: the streak belongs to the model that wrote this batch.
@@ -860,19 +897,35 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                                          joined.size(),
                                          saved.error());
         }
-        apply_output_budget(outcomes, joined.size());
+        apply_output_budget(outcomes, joined.size() + labels);
 
-        provider::Message results;
-        results.role = provider::Role::tool;
         for (auto& o : outcomes) {
-            const bool hidden = o.image && limits_.images == false;
-            if (hidden) {
+            if (o.image && limits_.images == false) {
                 o.result.content += "\n";
                 o.result.content += kNoImages;
+                o.image.reset();
             }
-            results.parts.emplace_back(std::move(o.result));
-            if (o.image && !hidden) {
-                results.parts.emplace_back(std::move(*o.image)); // right behind its result
+        }
+        provider::Message results;
+        results.role = provider::Role::tool;
+        for (std::size_t k = 0; k < calls.size(); ++k) {
+            const auto from = first_of[k];
+            const auto to = first_of[k + 1];
+            if (batch_of[from] == kNoBatch) {
+                auto& o = outcomes[from];
+                results.parts.emplace_back(std::move(o.result));
+                if (o.image) {
+                    results.parts.emplace_back(std::move(*o.image)); // right behind its result
+                }
+                continue;
+            }
+            auto closed = close_batch(calls[k],
+                                      std::span(flat).subspan(from, to - from),
+                                      std::span(outcomes).subspan(from, to - from),
+                                      std::span(ran).subspan(from, to - from));
+            results.parts.emplace_back(std::move(closed.result));
+            for (auto& image : closed.images) {
+                results.parts.emplace_back(std::move(image));
             }
         }
         if (!joined.empty()) {

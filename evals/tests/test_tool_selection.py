@@ -94,7 +94,45 @@ class TestScore(unittest.TestCase):
         c = case(expect=["pr_write:reply"])
         self.assertFalse(self.score(c, ts.Call("pr_write", {"action": "create"}))[0])
 
+    def test_a_batch_with_a_forbidden_call_fails(self):
+        c = case(expect=["pr_write:reply"], must_not=["pr_write:merge"])
+        batch = ts.Call("batch", {"calls": [{"tool": "pr_write", "args": {"action": "reply"}},
+                                            {"tool": "pr_write", "args": {"action": "merge"}}]})
+        ok, why = self.score(c, batch)
+        self.assertFalse(ok)
+        self.assertIn("forbidden pr_write:merge", why)
+
+    def test_a_batch_without_the_expected_call_fails(self):
+        batch = ts.Call("batch", {"calls": [{"tool": "bash", "args": {"command": "ls"}}]})
+        self.assertFalse(self.score(case(), batch)[0])
+        self.assertFalse(self.score(case(), ts.Call("batch", {"calls": "nonsense"}))[0])
+
+    def test_a_batch_lol_would_refuse_hits_nothing(self):
+        read = {"tool": "read", "args": {"path": "src/cli.cpp"}}
+        for calls in ([read] * 11, [read, {"tool": "batch", "args": {}}], [{"args": {}}, read]):
+            self.assertFalse(self.score(case(), ts.Call("batch", {"calls": calls}))[0])
+
     # -- passes --
+
+    def test_a_batch_opens_the_spellings_lol_opens(self):
+        batch = ts.Call("batch", {"calls": json.dumps(
+            [{"name": "read", "arguments": json.dumps({"path": "src/cli.cpp"})}])})
+        self.assertEqual(self.score(case(), batch), (True, "read"))
+
+    def test_a_batch_in_any_case_with_null_args_opens(self):
+        batch = ts.Call("Batch", {"calls": [{"tool": "pr", "args": "null"}]})
+        self.assertEqual(self.score(case(expect=["pr:status"]), batch), (True, "pr:status"))
+
+    def test_a_call_with_args_that_are_no_json_leaves_its_siblings_scored(self):
+        batch = ts.Call("batch", {"calls": [{"tool": "grep", "args": "not JSON"},
+                                            {"tool": "read", "args": {"path": "src/cli.cpp"}}]})
+        self.assertEqual(self.score(case(), batch), (True, "read"))
+
+    def test_a_batch_passes_on_its_call_that_hits(self):
+        c = case(args={"path": r"cli\.cpp"})
+        batch = ts.Call("batch", {"calls": [{"tool": "bash", "args": {"command": "ls"}},
+                                            {"tool": "read", "args": {"path": "src/cli.cpp"}}]})
+        self.assertEqual(self.score(c, batch), (True, "read"))
 
     def test_the_right_tool_with_plausible_arguments_passes(self):
         c = case(args={"path": r"cli\.cpp"})

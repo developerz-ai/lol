@@ -33,6 +33,8 @@ namespace {
 const std::set<std::string> kRead{"read", "grep", "glob", "web", "skill", "pr"};
 const std::set<std::string> kWrite{"bash", "edit", "write", "todo", "pr_write"};
 const std::set<std::string> kGated{"mcp"};
+// batch carries other calls, each with its own effect (agent/batch.hpp).
+const std::set<std::string> kCarries{"batch"};
 
 // The surface the main agent sees: every built-in (forge on) plus the MCP gateway.
 struct Surface {
@@ -52,6 +54,9 @@ std::string effect_of(const std::string& name) {
     }
     if (kWrite.contains(name)) {
         return "write";
+    }
+    if (kCarries.contains(name)) {
+        return "per call";
     }
     return kGated.contains(name) ? "per action" : "";
 }

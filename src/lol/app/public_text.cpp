@@ -158,7 +158,7 @@ constexpr std::array kTools{
     "send"sv,      "set_models"sv,
     "skill"sv,     "task"sv,
     "todo"sv,      "web"sv,
-    "write"sv,
+    "write"sv,     "batch"sv,
 };
 
 constexpr std::array kModelWords{

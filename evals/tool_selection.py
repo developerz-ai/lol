@@ -186,13 +186,56 @@ def refused(call: Call, schema: dict) -> str | None:
     return None
 
 
+BATCH_MAX = 10  # tools::kBatchMaxCalls
+
+
+def _unquoted(value):
+    """A JSON string that holds JSON is that value, as lol's batch reads it."""
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError):
+            return json.loads(value)
+    return value
+
+
+def opened(call: Call) -> list[Call]:
+    """The calls a `batch` carries, opened by agent/batch.cpp's rules: `tool` or `name`, `args`,
+    `arguments`, `parameters` or `input`, strings that hold JSON parsed. lol runs them as if sent
+    one by one. Any other call is itself, and so is a batch lol would refuse (empty, over
+    BATCH_MAX, nested, a call without a tool or with args that are no object): it hits nothing."""
+    items = _unquoted(call.args.get("calls")) if (call.name or "").lower() == "batch" else None
+    if not isinstance(items, list) or not 0 < len(items) <= BATCH_MAX:
+        return [call]
+    out = []
+    for raw in items:
+        item = _unquoted(raw)
+        name = next((item[k] for k in ("tool", "name") if isinstance(item, dict)
+                     and item.get(k) is not None), None)
+        if not isinstance(name, str) or not name or name.lower() == "batch":
+            return [call]
+        args = next((_unquoted(item[k]) for k in ("args", "arguments", "parameters", "input")
+                     if item.get(k) is not None), None)
+        args = {} if args is None else args  # "null" parsed: no arguments, as lol reads it
+        if isinstance(args, str):
+            args = {}  # no JSON: lol runs the batch and the toolbox refuses this call alone
+        if not isinstance(args, dict):
+            return [call]
+        out.append(Call(name, args))
+    return out
+
+
 def score(case: Case, call: Call, schemas: dict[str, dict]) -> tuple[bool, str]:
-    """Pass/fail of one first call, with the reason. `schemas`: each tool's input schema."""
+    """Pass/fail of one first call, with the reason. `schemas`: each tool's input schema. A batch
+    passes on its first call that hits `expect`, and fails on any that hits `must_not`."""
     if not case.expect:
         return (call.name is None, "answered without a tool" if call.name is None
                 else f"called {call.name} where no tool was needed")
     if call.name is None:
         return False, "no tool call"
+    inner = opened(call)
+    if len(inner) > 1 or inner[0] is not call:
+        if bad := next((c for c in inner if any(hits(t, c) for t in case.must_not)), None):
+            return score(case, bad, schemas)
+        call = next((c for c in inner if any(hits(t, c) for t in case.expect)), inner[0])
     shown = call.name + (f":{action}" if (action := action_of(call)) else "")
     if any(hits(t, call) for t in case.must_not):
         return False, f"called forbidden {shown}"

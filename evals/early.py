@@ -9,7 +9,8 @@ A whole run costs a lot and gives one data point; what it will miss is usually d
 done-when list. Each try starts lol on a task's base in a HOME of its own and is killed
   --stop list   at its first `done_when` call, or
   --stop edit   before its first file change,
-whichever comes first. "First file change" is the first main-agent `edit` or `write` inside the
+whichever comes first; `requests` counts main's replies up to there (round trips), `batched` its
+calls that came inside a `batch`. "First file change" is the first main-agent `edit` or `write` inside the
 checkout, or any tool result after which `git status` of the checkout differs from its start (a
 `bash` redirect, a worker), checked at every tool result. A line per try: what it said, its lists, why it stopped, its cost from that
 try's own lol.db (a shared key's usage would count other people's work). Whether a try passes is
@@ -98,7 +99,8 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
     ambiguous try counts against readiness, the same way for every version compared."""
     said: list[str] = []
     size = 0  # characters in `said`, kept as they arrive
-    seen = {"todo": [], "done_when": [], "calls": [], "stopped": "eof", "void": False}
+    seen = {"todo": [], "done_when": [], "calls": [], "requests": 0, "batched": 0,
+            "stopped": "eof", "void": False}
     running: dict[str, list[int]] = {}  # agent -> where in `said` each unfinished call began
     suspects: list[int] = []  # calls that may have made a change the last check missed
     moved = False  # a check saw a change; the cut waits for its call
@@ -132,7 +134,9 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
             suspects = [p for ps in running.values() for p in ps if p is not None]
         if agent != "main":
             continue
-        if t == "text" and size < MAX_SAID:
+        if t == "usage":
+            seen["requests"] += 1  # one per reply of main's: the round trips so far
+        elif t == "text" and size < MAX_SAID:
             said.append(ev["delta"])
             size += len(ev["delta"])
         elif t == "done":
@@ -146,6 +150,7 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
             said.append("\n")
             size += 1
             seen["calls"].append(name)
+            seen["batched"] += "#" in str(ev.get("id", ""))  # `<batch id>#<n>`: sent in a batch
             if name == "todo":
                 seen["todo"] = [i.get("text", "") for i in args.get("items", [])
                                 if isinstance(i, dict)]

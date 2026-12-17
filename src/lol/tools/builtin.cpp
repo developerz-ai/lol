@@ -36,6 +36,7 @@ std::expected<void, std::string> register_builtins(Registry& registry, BuiltinOp
             tools.push_back(forge::pr_write_tool());
         }
     }
+    tools.push_back(batch_tool());
     for (auto& t : tools) {
         if (auto r = registry.add(std::move(t)); !r) {
             return r;

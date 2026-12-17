@@ -22,6 +22,7 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `web` | read-only: many URLs in parallel (real-browser headers + cookies, main content → markdown, optional `question` filter) or many search queries (DuckDuckGo by default, no key; SearXNG / Brave / Tavily / Exa / Jina / provider search optional) ([15 § 3a](15-contracts.md)) |
 | `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
+| `batch` | up to 10 other tool calls in one: for a model that sends one call per reply, where every extra reply resends the whole context. The loop opens it into those calls, which run exactly as if sent side by side (reads together, the rest in order, every guard, cap and record per call); one labelled result per call in the batch's result ([15 § 3](15-contracts.md)) |
 
 MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and-skills.md)) are reached through one constant gateway tool (`mcp`: list → describe → call, fetch for large results), offered only when a server is configured, so a connected server never grows the tool block ([15 § 9](15-contracts.md)). That's the plugin system; there is no other. The whole surface is measured and budgeted ([15 § 3c](15-contracts.md), [decision 009](../decisions/009-few-parameterized-tools.md)).
 
