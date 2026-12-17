@@ -12,10 +12,14 @@
 
 #include <algorithm>
 #include <csignal>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <ranges>
+#include <string>
+#include <string_view>
 #include <thread>
 
 #ifndef LOL_E2E_FAKE_MCP
@@ -58,14 +62,47 @@ std::size_t count_comm(const std::vector<ProcInfo>& procs, std::string_view comm
         std::ranges::count_if(procs, [&](const ProcInfo& p) { return p.comm.starts_with(comm); }));
 }
 
-// Waits until the whole busy run is up: 4 long sleeps (dev server, 2 agents, main) and the MCP
-// server.
-bool wait_until_busy(pid_t sid, pid_t lol, std::chrono::seconds timeout) {
+// The busy fixtures write a file into $E2E_READY_DIR as soon as their child is up. Files appear
+// once and stay: unlike a /proc comm scan they cannot be late, reordered or misread under load.
+// Four markers make the run busy: the dev server, two agents' ./long.sh and main's ./long.sh.
+std::vector<std::string> ready_markers(const std::filesystem::path& dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return names;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!ec) {
+            names.push_back(entry.path().filename().string());
+        }
+    }
+    std::ranges::sort(names);
+    return names;
+}
+
+bool busy_from_markers(const std::vector<std::string>& names) {
+    const auto count = [&](std::string_view prefix) {
+        return std::ranges::count_if(names,
+                                     [&](const std::string& n) { return n.starts_with(prefix); });
+    };
+    return count("long.") >= 3 && count("devserver.") >= 1;
+}
+
+std::string describe_markers(const std::filesystem::path& dir) {
+    std::string out;
+    for (const auto& name : ready_markers(dir)) {
+        out += name;
+        out += ' ';
+    }
+    return out;
+}
+
+// The deadline bounds the wait only for diagnostics; readiness itself is the monotonic marker
+// event, never a snapshot of the process table.
+bool wait_until_busy(const std::filesystem::path& ready_dir, std::chrono::seconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
-        const auto procs = alive_in(sid, lol);
-        // The kernel cuts comm to 15 chars: lol_e2e_fake_mcp shows as lol_e2e_fake_mc.
-        if (count_comm(procs, "sleep") >= 4 && count_comm(procs, "lol_e2e_fake_mc") >= 1) {
+        if (busy_from_markers(ready_markers(ready_dir))) {
             return true;
         }
         std::this_thread::sleep_for(100ms);
@@ -124,6 +161,16 @@ void check_nothing_left(const Child& lol, const LolWorld& world, const FixtureRe
 
 } // namespace
 
+TEST_CASE("e2e: readiness is a fixture signal, not a process-table race", "[e2e]") {
+    // An out-of-order /proc snapshot: all four fixtures have started, but the scan sees only one
+    // sleep. The old count_comm(procs, "sleep") >= 4 predicate answered "not ready" here and the
+    // run timed out after 60 s; the markers have already happened and cannot be un-happened.
+    const std::vector<ProcInfo> late{{.pid = 100, .comm = "sleep"},
+                                     {.pid = 101, .comm = "lol_e2e_fake_mc"}};
+    CHECK(count_comm(late, "sleep") < 4);
+    CHECK(busy_from_markers({"long.100", "long.101", "long.102", "devserver.99"}));
+}
+
 TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e][slow]") {
     SubreaperScope reaper;
     auto model = busy_script();
@@ -133,17 +180,24 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(repo.has_value());
     write_mcp_json(*repo);
     LolWorld world{(*provider)->base_url()};
+    const auto ready_dir = world.home() / "ready";
+    std::filesystem::create_directories(ready_dir);
+    world.set(std::format("E2E_READY_DIR={}", ready_dir.string()));
 
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("start everything\r"));
-    const bool busy = wait_until_busy(lol->pid(), lol->pid(), 60s);
+    const bool busy = wait_until_busy(ready_dir, 60s);
+    INFO("ready markers: " << describe_markers(ready_dir));
     INFO("output so far:\n" << lol->out());
     INFO(model.misses_text());
     INFO("requests: " << (*provider)->requests().size());
     INFO("session:\n" << describe(session_members(lol->pid(), lol->pid())));
     REQUIRE(busy);
+    // The MCP call is an earlier turn than main's ./long.sh, so the server is up once the
+    // markers are. Keep the process assertion, without making readiness a comm-count race.
+    CHECK(count_comm(alive_in(lol->pid(), lol->pid()), "lol_e2e_fake_mc") >= 1);
 
     // Three foreground ./long.sh (main and the two agents) and the background dev server.
     REQUIRE(count_comm(alive_in(lol->pid(), lol->pid()), "long.sh") == 3);
@@ -187,15 +241,20 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     REQUIRE(repo.has_value());
     write_mcp_json(*repo);
     LolWorld world{(*provider)->base_url()};
+    const auto ready_dir = world.home() / "ready";
+    std::filesystem::create_directories(ready_dir);
+    world.set(std::format("E2E_READY_DIR={}", ready_dir.string()));
 
     auto lol = world.start(repo->root(), {"-p", "start everything"}, /*pty=*/false);
     REQUIRE(lol.has_value());
-    const bool busy = wait_until_busy(lol->pid(), lol->pid(), 60s);
+    const bool busy = wait_until_busy(ready_dir, 60s);
+    INFO("ready markers: " << describe_markers(ready_dir));
     INFO("stderr so far:\n" << lol->err());
     INFO(model.misses_text());
     INFO("requests: " << (*provider)->requests().size());
     INFO("session:\n" << describe(session_members(lol->pid(), lol->pid())));
     REQUIRE(busy);
+    CHECK(count_comm(alive_in(lol->pid(), lol->pid()), "lol_e2e_fake_mc") >= 1);
 
     lol->signal(SIGKILL);
     // "Within 3 s" counts from the kill, not from when wait() finished draining lol's pipes.
