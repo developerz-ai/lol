@@ -1,0 +1,55 @@
+# Scripts
+
+`lol -p` runs a task without a terminal: no questions, the report on stdout, everything else on stderr.
+```
+$ lol -p "average of an empty list crashes" </dev/null
+The average of no prices is 0.
+…
+$ echo $?
+0
+```
+
+## Input
+What you pipe in becomes part of the task:
+```bash
+git diff | lol -p "review this, change nothing"
+```
+If nothing is piped in, add `</dev/null`. lol reads stdin to its end, and some CI systems never close it. After 3 seconds it tells you what it is waiting for:
+```
+lol: waiting for stdin to close (its text is part of the prompt); if nothing is piped in, start lol with </dev/null
+```
+
+## Exit codes
+| Code | Means |
+|---|---|
+| 0 | done: the task is finished, or the question answered |
+| 1 | stopped, the report says why |
+| 2 | setup or provider problem: no key, wrong model name, provider down |
+| 3 | `--max-cost` or `--max-turns` reached |
+
+A script that runs unattended should set a limit:
+```
+$ lol -p --max-turns 2 "average of an empty list crashes" </dev/null
+stopped: --max-turns 2 reached
+lol: stopped at a budget cap (--max-turns / --max-cost)
+$ echo $?
+3
+```
+`lol -p -c "go on" </dev/null` continues the last session of the project, also one that stopped this way.
+
+## JSON
+`lol -p --json` prints one JSON object per line while it works, and ends with `done`:
+```
+$ lol -p --json "average of an empty list crashes" </dev/null | jq -c 'select(.t=="status" or .t=="judge")'
+{"t":"judge","verdict":"met","gaps":[]}
+{"t":"status","tokens":90700,"tokens_subs":0,"cost_usd":0.14529999999999998,"eta_s":null,"prs":[0,0],"progress":[0,0]}
+```
+```bash
+set -o pipefail   # else the exit code is jq's, not lol's
+lol -p --json "…" </dev/null | jq -r 'select(.t=="done") | .report'
+```
+For the total cost, take the last `status` line. The `usage` lines leave out the judge, summaries and progress notes. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
+
+## In CI
+- Set the provider key as a secret in the environment, for example `ANTHROPIC_API_KEY`.
+- **Everything the job can reach, the model can use**: lol runs commands without asking. Give the job's token only the rights the task needs, and think twice before you run it on text that strangers write, such as issues or pull requests from forks.

@@ -31,6 +31,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | `tests/` | tests, run by ctest |
 | `prompts/` | built-in system, command, subagent, judge, compact prompts (embedded at build) |
 | `skills/` | built-in skills (`<name>/SKILL.md`) |
+| `docs/guide/` | for users: what is built, with real output; a PR that changes what a user sees updates its page. `scripts/lib/guide.test.ts` checks the commands and flags it names |
 | `docs/idea/` | design, index in `docs/idea/README.md` |
 | `docs/decisions/` | one-way doors |
 | `docs/research/` | distilled prior art and stack research |

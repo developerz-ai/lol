@@ -1,0 +1,74 @@
+# When something goes wrong
+
+Most errors come with a `fix:` line. Try that first.
+
+## Starting
+| lol says | Do this |
+|---|---|
+| `no provider configured` | `lol init`, or set a key in the environment ([Start](start.md#give-it-a-key)) |
+| `no provider answered: … 401 the key was refused` | the key is wrong or expired: `lol init`, then `r <name>` |
+| `no provider answered: … Connection refused` | the URL is wrong, or the provider or your proxy is down |
+| `key $WORK_KEY is not set` | export the variable in the shell that starts lol |
+| `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
+| `no model matches "nosuch"` | `lol models` lists the names |
+| `lol.db is damaged` | `mv ~/.lol/lol.db ~/.lol/lol.db.broken`. You lose your sessions and the usage history, not your code |
+| `session 1 is live in pid 768` | it is open in another window. Use that one, or start a new session with `lol` |
+| `the REPL needs a terminal` | use `lol -p "…"` in scripts |
+
+## During a run
+**The provider goes down.** lol tries again for about 15 seconds. Then the run ends:
+```
+provider error: work/claude-opus-5-5: 529 http — {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+```
+Nothing that was finished is lost. When the provider is back, type a line such as "go on". If you left lol, `lol -c` goes on with the run by itself; in a script it is `lol -p -c "go on" </dev/null`. Until you do one of these, the run stays stopped, also overnight.
+
+**It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
+
+**It seems stuck.** Look at the agent rows: a long test run shows there with its time. A command that prints nothing for 2 minutes is stopped. `/status` prints where the run is.
+
+**It stopped and said why.** Fix what it names, then "go on". Your next line always continues an unfinished run.
+
+## There is no undo
+lol keeps no copy of the files it changes. What git has, you can get back; the rest is gone.
+
+That matters for **files you have changed but not committed**. lol refuses `git restore`, `git reset --hard`, `rm` and similar commands on them. But if the task needs an edit in such a file, it makes the edit: `edit` replaces the text it matched, `write` replaces the whole file. Scripts that lol runs can overwrite files too.
+
+So commit before you start, or let lol work somewhere else with `lol -w <name>`.
+
+## Limits you will notice
+- **The judge is a model, and can be wrong.** It holds the report against what lol read, but a claim about something no command showed can pass. If a number or a name matters, check it, or ask lol to show where it comes from.
+- **Your provider sees what lol sees.** If a command prints a password or a file contains one, it is sent to the model. lol only keeps your provider keys out of its own logs, database and screen.
+- **The report can miss a check** that a shell line hides, such as `make test | tail`.
+- **A branch is named after the worktree.** Don't put anything secret into `lol -w <name>`.
+- **Linux only**, and pull requests only on GitHub.
+- **`lol update` on v0.1.0 can fail** with `corrupt download: need buffers` on some downloads. Run the [install line](start.md#install) again instead; it installs the latest version. Fixed in v0.1.1.
+
+The full list: [known limits](../idea/00-thesis.md#limits).
+
+## The log
+`~/.lol/logs/lol.log` has what lol did and what failed, with a time and the process number. Older ones are `lol.1.log` to `lol.4.log`.
+```
+2026-12-16T23:40:11.716 690 warn listing work: work/: connect to 127.0.0.1 failed: Connection refused
+```
+Your provider keys are taken out of it. Paths, commands and error texts are not, so read it before you post it anywhere.
+
+## Report a bug
+```
+❯ /bug the plan was merged twice
+```
+If lol crashed or does not start, run `lol bug "what went wrong"` in a shell instead. Both write a file to `~/.lol/reports/` and print its path and a link to a new [issue](https://github.com/developerz-ai/lol/issues). `lol bug` prints the link with the title and your text filled in; `/bug` shows the plain link, which fits on one line, and the filled one is at the top of the file. Read the file, attach it and submit.
+
+**lol sends nothing itself, and issues are public.** The file holds your text as you wrote it (only keys and your home directory are taken out: read it before you submit), versions, how the last run ended, the names of the tools it called, and the log lines lol is known to write, with anything unknown replaced by `…`. What lol adds itself never has your prompts, the model's text, file contents, commands, paths, or the names of providers, repos or people. What is in it: [bug reports](../idea/01-cli.md#bug-reports).
+
+## Update
+```bash
+lol update
+```
+`lol -v` prints the version you have. lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
+
+## Remove
+```bash
+rm ~/.local/bin/lol
+rm -rf ~/.lol ~/.cache/lol   # your providers, keys, sessions and logs
+```
+The installer may have added a `PATH` line to your shell's startup file.
