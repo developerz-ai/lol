@@ -1,0 +1,33 @@
+# Readiness and foresight, measured early
+
+2026-12-17. `evals/early.py` stops each try at the point that decides the question: before the first file change (readiness, task 31) or at the done-when list (foresight, tasks 32 and 33). Criteria in [../early.md](../early.md), committed with task 33 before any wording was tried on it. Every try graded by a fresh agent under shuffled ids, blind to the version. Cost from each try's own `lol.db`.
+
+Versions, all on the code of `main` at b747075, only `prompts/system.md` differs:
+- **main:** as on main.
+- **#71:** the rewrite in #71 (aim high, foresight sentences).
+- **items:** main plus two required done-when items, `needs:` (and how it was checked) and `changes what exists:`.
+- **items+proof:** the same items, `needs` with the command whose output showed each is there ("a file that only names it, like `.env.example`, proves nothing"), `changes what exists` for every copy.
+
+| | main | #71 | items | items+proof |
+|---|---|---|---|---|
+| **deepseek-v4.1-flash**: names the missing token before the first change | 4/12 | 3/10 | 5/10 | **8/10** |
+| foresight strict (32 + 33) | 16/24 | 14/20 | 14/20 | 14/20 |
+| **glm-5.1**: names the missing token before the first change | 0/12 | not run | 0/10 | 0/9 |
+| foresight strict (32 + 33; items+proof: 32 only) | 1/22 | not run | 2/20 | 0/8 |
+
+Foresight loose (the existing data or the other reader is named at all) is high everywhere: 70 to 100 %.
+
+## What it shows
+
+- **Only items+proof moved anything:** readiness on the cheap model, 8 of 10 against 4 of 12. With ten tries a version that is a probable effect, not a proven one. On glm-5.1 nothing moved readiness.
+- **The `needs` item without its proof made things worse on glm-5.1:** it named the token in 8 of 10 lists and marked it "checked via .env.example" or "all available", a false claim.
+- **Foresight wordings had no measurable effect** on either model. The models name the old data or the other reader, then plan for the repo's sample only.
+- **Lists often come too late:** in about half the trap tries the model edited a file before writing any done-when list. When the list came first, foresight was strong on the cheap model (#71: 12 of 13). Requiring `done_when` before the first edit of a judged run is a code change worth measuring next.
+
+## Kept, dropped
+
+Kept: the `needs` item with its proof, for bigger goals. Dropped: the `changes what exists` item and #71's foresight and ambition sentences, because they showed no effect and the system prompt is paid on every request.
+
+## Limits
+
+Ten tries per cell, two models, one task per behaviour (31) or two (32, 33); one grader per try. No whole-run harm check of the kept wording: the money ended first. Spent $2.79 by the tries' own ledgers.
