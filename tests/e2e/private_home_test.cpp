@@ -87,6 +87,23 @@ void start_lol(const Rig& r, int umask, std::vector<std::string> args) {
 const std::vector<std::vector<std::string>> kStarts{
     {}, {"-p", "run one command"}, {"models"}, {"init"}};
 
+void closes_an_open_home(bool linked) {
+    const int umask = GENERATE(0002, 0022);
+    const auto args = GENERATE(from_range(kStarts));
+    CAPTURE(umask, linked, args);
+    const auto r = rig();
+    const auto home = r.world.home() / ".lol";
+    const auto real = linked ? r.world.home() / "elsewhere" : home;
+    fs::create_directory(real);
+    REQUIRE(::chmod(real.c_str(), 0775) == 0);
+    if (linked) {
+        fs::create_directory_symlink(real, home);
+    }
+    start_lol(r, umask, args);
+    CHECK(mode_of(real) == 0700);
+    CHECK(fs::is_symlink(home) == linked);
+}
+
 } // namespace
 
 TEST_CASE("e2e: the first start of any kind makes ~/.lol for its owner only", "[e2e]") {
@@ -104,22 +121,12 @@ TEST_CASE("e2e: the first start of any kind makes ~/.lol for its owner only", "[
     }
 }
 
-TEST_CASE("e2e: a start closes a ~/.lol that is open to others, through a symlink too", "[e2e]") {
-    const int umask = GENERATE(0002, 0022);
-    const bool linked = GENERATE(false, true);
-    const auto args = GENERATE(from_range(kStarts));
-    CAPTURE(umask, linked, args);
-    const auto r = rig();
-    const auto home = r.world.home() / ".lol";
-    const auto real = linked ? r.world.home() / "elsewhere" : home;
-    fs::create_directory(real);
-    REQUIRE(::chmod(real.c_str(), 0775) == 0);
-    if (linked) {
-        fs::create_directory_symlink(real, home);
-    }
-    start_lol(r, umask, args);
-    CHECK(mode_of(real) == 0700);
-    CHECK(fs::is_symlink(home) == linked);
+TEST_CASE("e2e: a start closes a ~/.lol that is open to others", "[e2e]") {
+    closes_an_open_home(/*linked=*/false);
+}
+
+TEST_CASE("e2e: a start closes the open directory a ~/.lol symlink names", "[e2e]") {
+    closes_an_open_home(/*linked=*/true);
 }
 
 TEST_CASE("e2e: a command's saved output is private, and what the command makes is not changed",
@@ -130,7 +137,7 @@ TEST_CASE("e2e: a command's saved output is private, and what the command makes 
     start_lol(r, umask, {"-p", "run one command"});
     CHECK(mode_of(r.repo.root() / "made") == (0666 & ~umask)); // lol's own umask stays the user's
     int saved = 0;
-    for (const auto& root : {r.repo.root() / "tmp", r.world.home() / ".cache"}) {
+    for (const auto& root : {r.repo.root() / "tmp", r.world.home() / ".cache/lol"}) {
         std::error_code ec; // only one of the two is there
         for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
             if (entry.is_regular_file()) {

@@ -48,6 +48,20 @@ void print_error(std::string_view message, std::string_view fix) {
     }
 }
 
+// For the commands that keep no log: a ~/.lol that stays open to others is said on stderr.
+void close_home() {
+    const auto paths = store::Paths::from_env();
+    if (!paths) {
+        return; // the command itself says that HOME is missing
+    }
+    if (const auto failed = config::close_to_others(paths->lol_dir())) {
+        print_error(std::format("{} stays open to other users: {}",
+                                paths->lol_dir().string(),
+                                failed.message()),
+                    "");
+    }
+}
+
 // What `lol models` and `lol init` need of the network: one io thread, the HTTPS client with the
 // environment's proxy, lol.db as the probe/catalog cache. No session, no tools, no agent.
 class NetKit {
@@ -56,13 +70,6 @@ public:
         auto paths = store::Paths::from_env();
         if (!paths) {
             return std::unexpected(paths.error().message);
-        }
-        if (const auto failed = config::close_to_others(paths->lol_dir())) {
-            // These commands keep no log.
-            print_error(std::format("{} stays open to other users: {}",
-                                    paths->lol_dir().string(),
-                                    failed.message()),
-                        "");
         }
         auto cache_db = store::Db::open(paths->db()); // creates ~/.lol when it is not there
         auto kv_db = store::Db::open(paths->db());
@@ -160,6 +167,7 @@ std::expected<config::Config, std::pair<std::string, std::string>> load_config()
 } // namespace
 
 int run_models(const cli::Models& models) {
+    close_home();
     auto cfg = load_config();
     if (!cfg) {
         print_error(cfg.error().first, cfg.error().second);
@@ -200,6 +208,7 @@ int run_models(const cli::Models& models) {
 }
 
 int run_init_command() {
+    close_home();
     auto path = config::default_path(config::process_env());
     if (!path) {
         print_error(path.error().message, path.error().fix);

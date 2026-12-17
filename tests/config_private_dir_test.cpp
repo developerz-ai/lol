@@ -26,8 +26,8 @@ mode_t mode_of(const fs::path& p) {
 TEST_CASE("create_private_dir names why it cannot", "[config]") {
     const lol::test::TempDir dir;
     std::ofstream(dir / "file") << "x";
-    CHECK(create_private_dir(dir / "file") == std::errc::file_exists);
-    CHECK(create_private_dir(dir / "file" / "below") == std::errc::file_exists);
+    CHECK(create_private_dir(dir / "file") == std::errc::not_a_directory);
+    CHECK(create_private_dir(dir / "file" / "below") == std::errc::not_a_directory);
     fs::create_symlink(dir / "gone", dir / "dangling");
     CHECK(create_private_dir(dir / "dangling"));
 }
@@ -37,14 +37,24 @@ TEST_CASE("create_private_dir makes every missing directory 0700 and leaves the 
     const lol::test::TempDir dir;
     REQUIRE(::mkdir((dir / "home").c_str(), 0700) == 0);
     REQUIRE(::chmod((dir / "home").c_str(), 0755) == 0);
-    REQUIRE_FALSE(create_private_dir(dir / "home/.lol/logs"));
+    const auto umask = ::umask(0177); // takes the owner's x away
+    const auto failed = create_private_dir(dir / "home/.lol/logs");
+    ::umask(umask);
+    REQUIRE_FALSE(failed);
     REQUIRE_FALSE(create_private_dir(dir / "home/.lol/logs")); // there already: fine
     CHECK(mode_of(dir / "home") == 0755);
     CHECK(mode_of(dir / "home/.lol") == 0700);
     CHECK(mode_of(dir / "home/.lol/logs") == 0700);
 }
 
-TEST_CASE("close_to_others says when it cannot", "[config]") {
+TEST_CASE("close_to_others says when it cannot, and leaves what is no directory alone",
+          "[config]") {
+    const lol::test::TempDir dir;
+    std::ofstream(dir / "file") << "x";
+    REQUIRE(::chmod((dir / "file").c_str(), 0644) == 0);
+    fs::create_symlink(dir / "file", dir / "link");
+    CHECK(close_to_others(dir / "link") == std::errc::not_a_directory);
+    CHECK(mode_of(dir / "file") == 0644);
     CHECK(close_to_others("/proc/self/task") == std::errc::operation_not_permitted);
 }
 

@@ -1,5 +1,8 @@
 #include "lol/config/private_dir.hpp"
 
+#include "lol/config/fd.hpp"
+
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,21 +32,33 @@ std::error_code create_private_dir(const fs::path& dir) {
         }
     }
     for (const auto& at : std::views::reverse(missing)) {
-        if (::mkdir(at.c_str(), 0700) != 0) {
-            const auto error = last_error();
-            // Another lol that starts now may have been first.
-            if (error != std::errc::file_exists || !fs::is_directory(at, ec)) {
-                return error;
+        if (::mkdir(at.c_str(), 0700) == 0) {
+            // The umask may have taken bits from the owner; this can only give them back.
+            if (::chmod(at.c_str(), 0700) != 0) {
+                return last_error();
             }
+            continue;
+        }
+        const auto error = last_error();
+        if (error != std::errc::file_exists) {
+            return error;
+        }
+        if (!fs::is_directory(at, ec)) { // else another lol that starts now was first
+            return std::make_error_code(std::errc::not_a_directory);
         }
     }
     return {};
 }
 
 std::error_code close_to_others(const fs::path& dir) {
-    struct stat st{};
-    if (::stat(dir.c_str(), &st) != 0) {
+    // Through one descriptor: what is checked is what is changed, and never a file or a device.
+    const Fd fd{::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!fd) {
         return errno == ENOENT ? std::error_code{} : last_error();
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        return last_error();
     }
     if ((st.st_mode & 077) == 0) {
         return {};
@@ -51,7 +66,7 @@ std::error_code close_to_others(const fs::path& dir) {
     if (st.st_uid != ::geteuid()) {
         return std::make_error_code(std::errc::operation_not_permitted);
     }
-    return ::chmod(dir.c_str(), 0700) == 0 ? std::error_code{} : last_error();
+    return ::fchmod(fd.get(), 0700) == 0 ? std::error_code{} : last_error();
 }
 
 } // namespace lol::config
