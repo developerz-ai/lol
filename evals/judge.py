@@ -648,6 +648,11 @@ def run_case(lol: str, case: Case, slot: str, provider: Provider, template: Path
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
             timer.cancel()
+            gone_by = time.monotonic() + 5  # the group exists until its last child is reaped
+            with contextlib.suppress(ProcessLookupError):
+                while time.monotonic() < gone_by:
+                    os.killpg(proc.pid, 0)
+                    time.sleep(0.01)
         mark = case.effect(work) if check_work and case.effect else ""
     if wrong := [i for i, ok in case.calls().items() if oks.get(i) != ok]:
         mark = "; ".join(filter(None, [mark, f"scripted call(s) {', '.join(wrong)} did not "
