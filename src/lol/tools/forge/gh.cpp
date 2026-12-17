@@ -180,6 +180,22 @@ bool in_range(char c, unsigned char from, unsigned char to) {
     return u >= from && u <= to;
 }
 
+// How many bytes the UTF-8 character at `at` has; 0 when it is none.
+std::size_t character_length(std::string_view s, std::size_t at) {
+    const char lead = s[at];
+    const std::size_t length = in_range(lead, 0, 0x7f)      ? 1
+                               : in_range(lead, 0xc2, 0xdf) ? 2
+                               : in_range(lead, 0xe0, 0xef) ? 3
+                               : in_range(lead, 0xf0, 0xf4) ? 4
+                                                            : 0;
+    const auto rest = s.substr(at).substr(0, length);
+    return rest.size() == length &&
+                   std::ranges::all_of(rest.substr(std::min<std::size_t>(1, length)),
+                                       [](char c) { return in_range(c, 0x80, 0xbf); })
+               ? length
+               : 0;
+}
+
 // A control character past ASCII, as UTF-8 writes it: U+0080 to U+009F.
 bool is_c1(std::string_view s, std::size_t at) {
     return s[at] == '\xc2' && at + 1 < s.size() && in_range(s[at + 1], 0x80, 0x9f);
@@ -202,7 +218,7 @@ std::size_t escape_length(std::string_view s, std::size_t at) {
         return end - at + (end < s.size() && in_range(s[end], 0x40, 0x7e) ? 1 : 0);
     }
     if (std::string_view{"]PX^_"}.contains(kind)) { // a title, link or clipboard up to its end
-        for (; end < s.size() && s[end] != '\n'; ++end) {
+        for (; end < s.size() && s[end] != '\n' && s[end] != '\r'; ++end) {
             if (s[end] == '\a') {
                 return end + 1 - at;
             }
@@ -214,7 +230,7 @@ std::size_t escape_length(std::string_view s, std::size_t at) {
     }
     if (in_range(kind, 0x20, 0x2f)) { // a character set
         skip(0x20, 0x2f);
-        return std::min(end + 1, s.size()) - at;
+        return end - at + (end < s.size() && in_range(s[end], 0x30, 0x7e) ? 1 : 0);
     }
     return s[at] != '\x1b' || in_range(kind, 0x30, 0x7e) ? 2 : 1;
 }
@@ -225,19 +241,22 @@ std::string plain_text(std::string_view raw) {
     std::string out;
     out.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size();) {
-        const char c = raw[i];
-        const bool escape = c == '\x1b' || is_c1(raw, i);
-        const bool ends_line = c == '\r' && !raw.substr(i + 1).starts_with('\n'); // a redrawn line
-        if (!escape &&
-            (ends_line || c == '\n' || c == '\t' || !(in_range(c, 0, 0x1f) || c == '\x7f'))) {
-            out += ends_line ? '\n' : c;
-            ++i;
+        if (raw[i] == '\x1b' || is_c1(raw, i)) {
+            i += escape_length(raw, i);
             continue;
         }
-        while (out.ends_with('\xc2')) { // half a character: what follows must not complete it
-            out.pop_back();
+        const auto length = character_length(raw, i);
+        const char c = raw[i];
+        if (length > 1) {
+            out += raw.substr(i, length);
+        } else if (c == '\r') {
+            out += raw.substr(i + 1).starts_with('\n') ? "" : "\n"; // a redrawn line
+        } else if (c == '\n' || c == '\t' ||
+                   // Not the controls, nor those of an 8-bit terminal outside any character.
+                   !(in_range(c, 0, 0x1f) || in_range(c, 0x7f, 0x9f))) {
+            out += c;
         }
-        i += escape ? escape_length(raw, i) : 1;
+        i += std::max<std::size_t>(length, 1);
     }
     return out;
 }

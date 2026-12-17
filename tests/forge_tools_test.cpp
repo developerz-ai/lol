@@ -700,13 +700,19 @@ TEST_CASE("plain_text leaves nothing a terminal would obey", "[tools][forge]") {
                                         7}) == "abc");
     CHECK(forge::plain_text("10%\r20%\r\nok\r\n") == "10%\n20%\nok\n");
     CHECK(forge::plain_text("a\x1b]never closed\nnext") == "a\nnext"); // the rest is not lost
+    CHECK(forge::plain_text("a\x1b]never closed\rerror: b") == "a\nerror: b");
+    CHECK(forge::plain_text("a\x1b(\nerror: b") == "a\nerror: b");
+    CHECK(forge::plain_text("a\x1b(é") == "aé");
     CHECK(forge::plain_text("a\x1b") == "a");
     CHECK(forge::plain_text("a\x1b[31") == "a");
     // Taking one out makes no other.
-    CHECK_FALSE(has(forge::plain_text("a\xc2\xc2\x1b[m\a\x9b"
-                                      "31mb"),
-                    "\xc2"));
-    CHECK(forge::plain_text("é 漢 ✗ \xff") == "é 漢 ✗ \xff");
+    CHECK(forge::plain_text("a\xc2\x1b[m\a\x9b"
+                            "31mb") == "a\xc2"
+                                       "31mb");
+    CHECK(forge::plain_text("é 漢 ✗ 🎉 \xff") == "é 漢 ✗ 🎉 \xff");
+    // A control byte of an 8-bit terminal, in no character: what it starts is only text then.
+    CHECK(forge::plain_text("a\x9b"
+                            "31mb\xe2\x9c") == "a31mb\xe2");
 }
 
 TEST_CASE("pr logs by run finds a failed job on the second page of jobs", "[tools][forge]") {
