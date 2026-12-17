@@ -3,6 +3,7 @@
 #include "lol/store/clock.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/error.hpp"
+#include "lol/store/session_lock.hpp"
 #include "lol/store/usage.hpp"
 
 #include <cstdint>
@@ -57,6 +58,7 @@ struct Session {
 struct Created {
     std::int64_t id = 0;
     std::vector<std::int64_t> pruned; // sessions deleted by retention
+    std::optional<SessionLock> lock;  // the new session's, when a `locks_dir` was given
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -89,10 +91,12 @@ struct StoredMessage {
 namespace lol::store::sessions {
 
 // Creates a session. A top-level one also enforces retention on its scope in the same
-// transaction: the 5th session prunes the oldest (rolling its usage up into usage_daily first).
+// transaction: all but the latest 4 used ones go (their usage rolled up into usage_daily first),
+// and so does every other unused one. Used = it has a message or a run; the new one is not, yet.
 // With `locks_dir`, each candidate's SessionLock is taken before its delete and held until the
 // commit: a session open in another window is skipped, and a resume cannot take one between the
-// check and the delete. An empty `locks_dir` claims nothing (no window can be live: tests).
+// check and the delete. The new session's lock is taken before the commit too, or another lol could
+// take it for a left-over. An empty `locks_dir` claims nothing (no window can be live: tests).
 [[nodiscard]] Result<Created> create(Db& db,
                                      const NewSession& session,
                                      TimePoint now,
@@ -100,7 +104,7 @@ namespace lol::store::sessions {
 
 [[nodiscard]] Result<Session> get(Db& db, std::int64_t id);
 
-// Top-level sessions of a scope, most recently used first: /resume, lol -r N, lol -c.
+// The used top-level sessions of a scope, most recently used first: /resume, lol -r N, lol -c.
 [[nodiscard]] Result<std::vector<Session>>
 latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 
@@ -123,7 +127,7 @@ latest(Db& db, std::string_view scope, int limit = kSessionsKept);
 [[nodiscard]] Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
-// Keeps the newest `keep` top-level sessions of a scope, and any one another window holds
+// Keeps the newest `keep` used top-level sessions of a scope, and any one another window holds
 // (claimed as in create()); returns every deleted id.
 [[nodiscard]] Result<std::vector<std::int64_t>> prune(Db& db,
                                                       std::string_view scope,
@@ -133,6 +137,11 @@ set_model(Db& db, std::int64_t id, std::string_view model, std::string_view mode
 // Deletes a session with its subagents, messages and usage (usage rolled up first); returns
 // every deleted id.
 [[nodiscard]] Result<std::vector<std::int64_t>> remove(Db& db, std::int64_t id);
+
+// Deletes the session when it was never used; whether it did. `lock` is let go before the commit:
+// SQLite gives the id to the next session, whose lock must be free by then.
+[[nodiscard]] Result<bool>
+remove_if_unused(Db& db, std::int64_t id, std::optional<SessionLock>& lock);
 
 } // namespace lol::store::sessions
 

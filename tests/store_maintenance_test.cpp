@@ -1,5 +1,6 @@
 #include "lol/store/heavy.hpp"
 #include "lol/store/maintenance.hpp"
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
 
 #include "support/store_fakes.hpp"
@@ -31,9 +32,12 @@ struct Fixture {
     Maintenance maintenance{db, paths, clock.now()};
 
     std::int64_t session_in(const fs::path& repo) {
-        return sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
-            .value()
-            .id;
+        const auto id =
+            sessions::create(db, {.cwd = repo.string(), .repo_root = repo.string()}, clock.at())
+                .value()
+                .id;
+        REQUIRE(messages::append(db, id, {.role = "user", .content_json = "{}"}, clock.at()));
+        return id;
     }
 };
 
@@ -72,8 +76,8 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
     // Insert 6 directly, as an older lol without retention would have left them.
     for (int i = 0; i < 6; ++i) {
         REQUIRE(f.db.exec(
-            std::format("INSERT INTO sessions (cwd, repo_root, scope, created_at, updated_at)"
-                        " VALUES ('{0}', '{0}', '{0}', {1}, {1})",
+            std::format("INSERT INTO sessions (cwd, repo_root, scope, created_at, updated_at,"
+                        " message_count) VALUES ('{0}', '{0}', '{0}', {1}, {1}, 1)",
                         kept.string(),
                         i)));
     }
@@ -85,6 +89,21 @@ TEST_CASE("maintenance: sessions keeps the latest 4 and drops repos that are gon
     CHECK(sessions::latest(f.db, kept.string(), 10).value().size() == 4);
     CHECK(sessions::latest(f.db, gone.string(), 10).value().empty());
     CHECK(f.maintenance.sessions().value() == "pruned 0 sessions, dropped 0 of deleted dirs");
+}
+
+TEST_CASE("maintenance: a window still open in a deleted dir keeps its session", "[store]") {
+    Fixture f;
+    const fs::path gone = f.dir.path() / "gone";
+    fs::create_directories(gone);
+    const auto id = f.session_in(gone);
+    fs::remove_all(gone);
+    {
+        const auto window = SessionLock::acquire(f.paths.locks(), id).value();
+        REQUIRE(f.maintenance.sessions());
+        CHECK(sessions::get(f.db, id));
+    }
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, id).error().code == Code::not_found);
 }
 
 TEST_CASE("maintenance: ~/.lol/snap of an earlier lol is never touched", "[store]") {
