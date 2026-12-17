@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configure } from './cmake';
+import { configure, DEPS_RECORD, dependencySet } from './cmake';
 import { fakeRunner, line } from './fake-runner';
 import { Steps } from './log';
 
@@ -61,6 +61,7 @@ describe('configure', () => {
     writeFileSync(toolchain, '');
     writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
     writeFileSync(join(build, 'build.ninja'), '');
+    writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
     // always=true: rerun even with build.ninja, as bin/check does for asan/tidy/tsan.
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler, true);
@@ -72,8 +73,69 @@ describe('configure', () => {
     writeFileSync(toolchain, '');
     writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
     writeFileSync(join(build, 'build.ninja'), '');
+    writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler);
     expect(fake.calls).toHaveLength(0);
+  });
+
+  test('another dependency set forces a fresh configure, and the new one is recorded', async () => {
+    const toolchain = join(root, 'vcpkg.cmake');
+    writeFileSync(toolchain, '');
+    writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
+    writeFileSync(join(build, 'build.ninja'), '');
+    writeFileSync(join(root, 'vcpkg.json'), '{"dependencies":["isocline"]}');
+    writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
+    // An overlay port gains a patch: the cached package paths point into the old tree.
+    mkdirSync(join(root, 'vcpkg-ports', 'isocline'), { recursive: true });
+    writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'paste.patch'), 'new');
+    const fake = fakeRunner(() => ({}));
+    await configure(harness(fake), root, 'asan', compiler);
+    expect(line(fake.calls[0] ?? [])).toBe('cmake --preset asan --log-level=WARNING --fresh');
+    expect(readFileSync(join(build, DEPS_RECORD), 'utf8').trim()).toBe(dependencySet(root));
+    // Recorded: the next run builds on it.
+    const again = fakeRunner(() => ({}));
+    await configure(harness(again), root, 'asan', compiler);
+    expect(again.calls).toHaveLength(0);
+  });
+
+  test('a build dir from before the record configures fresh once', async () => {
+    const toolchain = join(root, 'vcpkg.cmake');
+    writeFileSync(toolchain, '');
+    writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
+    writeFileSync(join(build, 'build.ninja'), '');
+    const fake = fakeRunner(() => ({}));
+    await configure(harness(fake), root, 'asan', compiler);
+    expect(line(fake.calls[0] ?? [])).toContain('--fresh');
+  });
+});
+
+describe('dependencySet', () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'lol-deps-'));
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  test('bin/lib.sh computes the same hash, so bin/dev and bin/test share the record', async () => {
+    writeFileSync(join(root, 'vcpkg.json'), '{"name":"lol"}\n');
+    writeFileSync(join(root, 'vcpkg-configuration.json'), '{}\n');
+    mkdirSync(join(root, 'vcpkg-ports', 'isocline'), { recursive: true });
+    mkdirSync(join(root, 'vcpkg-ports', 'a-port'), { recursive: true });
+    writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'portfile.cmake'), 'x');
+    writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'Key.patch'), 'y');
+    writeFileSync(join(root, 'vcpkg-ports', 'a-port', 'usage'), 'z');
+    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
+    const sh = Bun.spawnSync(['bash', '-c', `source "${lib}" && deps_hash`], { cwd: root });
+    expect(sh.exitCode).toBe(0);
+    expect(sh.stdout.toString().trim()).toBe(dependencySet(root));
+  });
+
+  test('a port file changes it', () => {
+    mkdirSync(join(root, 'vcpkg-ports', 'p'), { recursive: true });
+    writeFileSync(join(root, 'vcpkg-ports', 'p', 'a.patch'), 'one');
+    const before = dependencySet(root);
+    writeFileSync(join(root, 'vcpkg-ports', 'p', 'a.patch'), 'two');
+    expect(dependencySet(root)).not.toBe(before);
   });
 });

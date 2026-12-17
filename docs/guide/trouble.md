@@ -41,7 +41,7 @@ So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 - **The report can miss a check** that a shell line hides, such as `make test | tail`.
 - **A branch is named after the worktree.** Don't put anything secret into `lol -w <name>`.
 - **Linux only**, and pull requests only on GitHub.
-- **`lol update` on v0.1.0 can fail** with `corrupt download: need buffers` on some downloads. Run the [install line](start.md#install) again instead; it installs the latest version. Fixed in v0.1.1.
+- **`lol update` from a build older than v0.1.0** (`lol -v` says `0.0.0-ci…`) can fail with `corrupt download: need buffers`. Run the [install line](start.md#install) again; it installs the latest version. From v0.1.0 on, `lol update` works: every release is checked against the previous release's updater before it is published.
 
 The full list: [known limits](../idea/00-thesis.md#limits).
 

@@ -79,18 +79,33 @@ step() {
 }
 
 # configure <preset>: configure build/<preset> when it has no build files, and from scratch
-# (--fresh) when it was configured with another compiler than $CXX: CMake would otherwise keep the
-# old one silently. (scripts/lib/cmake.ts is the same rule for the TypeScript scripts.)
+# (--fresh) when it was configured with another compiler than $CXX (CMake would otherwise keep the
+# old one silently) or another dependency set than now. (scripts/lib/cmake.ts is the same rule for the TypeScript scripts.)
 configure() {
-    local preset=$1 cache=build/$1/CMakeCache.txt have want fresh=()
+    local preset=$1 cache=build/$1/CMakeCache.txt record=build/$1/lol-deps.sha256 have want deps fresh=()
+    deps=$(deps_hash)
     if [[ -f $cache ]]; then
         have=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$cache")
         want=$(command -v "${CXX:-c++}" || true)
         if [[ -n $have && -n $want && $(realpath -- "$have") != $(realpath -- "$want") ]]; then fresh=(--fresh); fi
     fi
+    # Another dependency set: CMake's cached package paths point into the old vcpkg tree.
+    if [[ -f build/$preset/build.ninja && $(cat "$record" 2>/dev/null) != "$deps" ]]; then fresh=(--fresh); fi
     if [[ ! -f build/$preset/build.ninja || ${#fresh[@]} -gt 0 ]]; then
         step "$preset configure" cmake --preset "$preset" --log-level=WARNING "${fresh[@]}"
+        echo "$deps" >"$record"
     fi
+}
+
+# deps_hash: the hash of what decides the vcpkg tree (vcpkg.json, vcpkg-configuration.json, the
+# overlay ports), each file as `path NUL content NUL` in byte order: scripts/lib/cmake.ts's
+# dependencySet, so both scripts read what the other wrote.
+deps_hash() {
+    local f files=(vcpkg.json vcpkg-configuration.json)
+    if [[ -d vcpkg-ports ]]; then mapfile -t -O 2 files < <(find vcpkg-ports -type f | LC_ALL=C sort); fi
+    for f in "${files[@]}"; do
+        if [[ -f $f ]]; then printf '%s\0' "$f"; cat -- "$f"; printf '\0'; fi
+    done | sha256sum | cut -d' ' -f1
 }
 
 # build <preset>: build, past a failing translation unit (ninja -k 0).
