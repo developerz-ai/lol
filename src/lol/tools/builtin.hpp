@@ -25,7 +25,6 @@ struct Services;
 [[nodiscard]] Tool web_tool(); // read-only: fetch or search (contracts § 3a)
 [[nodiscard]] Tool skill_tool();
 
-
 namespace forge {
 // contracts § 3b: `pr` reads (status, threads, logs, wait), `pr_write` acts (create, reply, merge).
 [[nodiscard]] Tool pr_tool();
