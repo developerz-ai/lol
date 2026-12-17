@@ -247,6 +247,26 @@ bool asks_to_remove(std::string_view words) {
     return false;
 }
 
+void RemovalAsked::begin(std::string_view goal, std::size_t unread) {
+    goal_ = asks_to_remove(goal);
+    const auto read = lines_.size() - std::min(lines_.size(), unread);
+    lines_.erase(lines_.begin(), lines_.begin() + static_cast<std::ptrdiff_t>(read));
+}
+
+void RemovalAsked::typed(std::string_view line) {
+    lines_.push_back(asks_to_remove(line));
+}
+
+void RemovalAsked::recalled() {
+    if (!lines_.empty()) {
+        lines_.pop_back();
+    }
+}
+
+bool RemovalAsked::any() const {
+    return goal_ || std::ranges::find(lines_, true) != lines_.end();
+}
+
 const UserFile* UserWork::find(std::string_view path) const {
     const auto at = [this](std::string_view wanted) -> const UserFile* {
         const auto it = std::ranges::lower_bound(files, wanted, {}, &UserFile::path);

@@ -1552,9 +1552,10 @@ void Session::news() {
 }
 
 void Session::queue(std::string text, std::string_view typed) {
+    const std::scoped_lock queue(queue_mutex_);
     {
         const std::scoped_lock lock(agent_mutex_);
-        asked_to_remove_ = asked_to_remove_ || guards::asks_to_remove(typed);
+        asked_to_remove_.typed(typed);
     }
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
 }
@@ -1598,6 +1599,7 @@ void Session::stop_all(std::chrono::milliseconds grace) {
 }
 
 std::optional<std::string> Session::recall() {
+    const std::scoped_lock queue(queue_mutex_);
     auto mails = inbox_->drain();
     std::optional<std::string> taken;
     for (auto it = mails.rbegin(); it != mails.rend(); ++it) {
@@ -1609,6 +1611,10 @@ std::optional<std::string> Session::recall() {
     }
     for (auto& m : mails) {
         inbox_->post(std::move(m)); // the rest stays queued, in order
+    }
+    if (taken) {
+        const std::scoped_lock lock(agent_mutex_);
+        asked_to_remove_.recalled();
     }
     return taken;
 }
@@ -1681,17 +1687,16 @@ std::expected<void, std::string> Session::compact_now() {
     return done;
 }
 
-void Session::share_user_work(guards::UserWork work, std::string_view goal) {
+void Session::share_user_work(guards::UserWork work) {
     work.as_of = agent::wall_clock_ns();
     auto shared = std::make_shared<const guards::UserWork>(std::move(work));
     const std::scoped_lock lock(agent_mutex_);
     user_work_ = std::move(shared);
-    asked_to_remove_ = guards::asks_to_remove(goal);
 }
 
 std::shared_ptr<const guards::UserWork> Session::user_work() const {
     const std::scoped_lock lock(agent_mutex_);
-    return asked_to_remove_ ? nullptr : user_work_;
+    return asked_to_remove_.any() ? nullptr : user_work_;
 }
 
 namespace {
@@ -1943,6 +1948,13 @@ Outcome Session::run(Work work) {
         return std::move(*refused);
     }
     resumed_ = false;
+    {
+        // Before the record, so that a line typed while git reads counts for this run.
+        const std::scoped_lock queue(queue_mutex_);
+        const std::scoped_lock lock(agent_mutex_);
+        asked_to_remove_.begin(work.wake && before_run ? before_run->goal : work.run.goal,
+                               queued());
+    }
     if (!work.wake && !work.run.user_work) {
         commands_.begin_request(); // a run that goes on counts what it did so far as its own
     }
@@ -1978,8 +1990,7 @@ Outcome Session::run(Work work) {
         work.run.start_commit = before.commit;
     }
     work.run.stop_commit.clear();
-    share_user_work(*work.run.user_work,
-                    work.wake && before_run ? before_run->goal : work.run.goal);
+    share_user_work(*work.run.user_work);
     at_work = true;
     mark(work.run.gaps);
     save_work();
