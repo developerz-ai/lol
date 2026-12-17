@@ -1,0 +1,196 @@
+// What keeps lol's own picks safe: main takes over from one that fails, and what picks dearer
+// than main spend is bounded. Models the user named pass through.
+
+#include "lol/app/staffed_model.hpp"
+
+#include "support/agent_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace lol;
+using namespace lol::agent;
+using namespace lol::agent::test;
+
+namespace {
+
+class NoNames final : public ModelResolver {
+public:
+    std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+        return std::string{ref};
+    }
+};
+
+Pick pick(std::string ref, std::string family, double price) {
+    return {.ref = std::move(ref),
+            .family = std::move(family),
+            .score = {170, 167, 173},
+            .price = price};
+}
+
+// Every reply of the fake hub: 10 tokens out, and a little in.
+struct Rig {
+    FakeProvider hub;
+    NoNames names;
+    StaffBoard staff{Staff::all("r/main"), names, [](const Staff&, bool) {
+                         return std::expected<void, std::string>{};
+                     }};
+    std::map<std::string, provider::Pricing, std::less<>> prices{
+        {"r/main", {.in = 1, .out = 1, .cache_read = 1}},
+        {"r/cheap", {.in = 0.1, .out = 0.1, .cache_read = 0.1}},
+        {"r/smart", {.in = 0, .out = 50'000, .cache_read = 2}}}; // a reply costs $0.50
+    std::vector<std::string> notices;
+    app::StaffedModel model;
+
+    explicit Rig(app::StaffLimits limits = {})
+        : model({.model = hub,
+                 .staff = staff,
+                 .price = [this](std::string_view ref) -> std::optional<provider::Pricing> {
+                     const auto it = prices.find(ref);
+                     return it != prices.end() ? std::optional{it->second} : std::nullopt;
+                 },
+                 .notice = [this](const std::string& n) { notices.push_back(n); }},
+                limits) {
+        staff.offer({.main = pick("r/main", "main", 1),
+                     .plan = "r/smart",
+                     .worker = "r/cheap",
+                     .explore = "r/cheap",
+                     .compact = "r/cheap",
+                     .judges = {},
+                     .choices = {}});
+        staff.run_on(staff.base());
+        hub.respond([this](const auto& r) {
+            denied.push_back(r.deny_data_collection);
+            return say("ok");
+        });
+    }
+
+    std::expected<provider::Message, provider::Error> ask(std::string ref, std::string agent) {
+        provider::Request r;
+        r.model = std::move(ref);
+        r.cache_key = std::move(agent);
+        provider::NullSink sink;
+        return run_co(
+            [](app::StaffedModel& m, provider::Request req, provider::EventSink& out)
+                -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+                co_return co_await m.stream(req, out);
+            },
+            model,
+            r,
+            sink);
+    }
+
+    // Which requests asked for hosts that keep nothing.
+    std::vector<bool> denied;
+
+    std::vector<std::string> asked() const {
+        std::vector<std::string> out;
+        for (const auto& r : hub.requests()) {
+            out.push_back(r.model);
+        }
+        return out;
+    }
+};
+
+using Refs = std::vector<std::string>;
+
+} // namespace
+
+TEST_CASE("staffed model: a pick that is gone hands over to main for the session, said once",
+          "[app][staff]") {
+    Rig rig;
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(404, "no such model"))));
+    CHECK(rig.ask("r/cheap", "worker:a").has_value());
+    CHECK(rig.ask("r/cheap", "worker:b").has_value());
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/main"});
+    CHECK(rig.notices == Refs{"r/cheap does not work here (HTTP 404): r/main takes over"});
+    CHECK(rig.staff.models_for("worker") == Refs{"r/main"});
+    CHECK(rig.model.acting("r/cheap", "worker:c") == "r/main");
+}
+
+TEST_CASE("staffed model: a pick's provider that is down is not waited for, main's is",
+          "[app][staff]") {
+    Rig rig;
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    CHECK(rig.ask("r/cheap", "worker:a").has_value());
+    CHECK(rig.ask("r/main", "main").has_value());
+    std::vector<bool> waits;
+    for (const auto& r : rig.hub.requests()) {
+        waits.push_back(r.wait_out_outages);
+    }
+    // The pick fails at once, main answers and is waited for, as is main's own call.
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/main"});
+    CHECK(waits == std::vector<bool>{false, true, true});
+    // Down is not gone: the pick is asked again next time.
+    CHECK_FALSE(rig.staff.barred("r/cheap"));
+    CHECK(rig.notices.empty());
+    CHECK(rig.ask("r/cheap", "worker:b").has_value());
+    CHECK(rig.asked().back() == "r/cheap");
+}
+
+TEST_CASE("staffed model: what is not the pick's fault is not held against it", "[app][staff]") {
+    Rig rig;
+    auto cut = fake_error(0, "cut");
+    cut.output_started = true;
+    auto esc = fake_error(0, "");
+    esc.kind = provider::ErrorKind::cancelled;
+    for (const auto& error : {fake_error(402, "pay"),
+                              fake_error(401, "key"),
+                              fake_error(400, "maximum context length is 1000 tokens"),
+                              cut,
+                              esc}) {
+        rig.hub.push(FakeProvider::Reply(std::unexpected(error)));
+        CHECK_FALSE(rig.ask("r/cheap", "worker:a").has_value());
+    }
+    CHECK_FALSE(rig.staff.barred("r/cheap"));
+    CHECK(rig.notices.empty());
+}
+
+TEST_CASE("staffed model: a model the user named fails as it always did", "[app][staff]") {
+    Rig rig;
+    for (const auto* ref : {"r/named", "r/main"}) {
+        rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(404, "no such model"))));
+        CHECK_FALSE(rig.ask(ref, "worker:a").has_value());
+        rig.model.give_up(ref, "malformed tool calls");
+        CHECK(rig.model.acting(ref, "worker:a") == ref);
+    }
+    CHECK(rig.notices.empty());
+}
+
+TEST_CASE("staffed model: the planner stops at its limit, and main goes on", "[app][staff]") {
+    Rig rig; // $1.00 for the plan
+    for (int i = 0; i < 3; ++i) {
+        CHECK(rig.ask("r/smart", "plan:docs/plans").has_value());
+    }
+    CHECK(rig.asked() == Refs{"r/smart", "r/smart", "r/main"});
+    CHECK_THAT(rig.model.spent_above(), Catch::Matchers::WithinAbs(1.0, 1e-6));
+    REQUIRE(rig.notices.size() == 2);
+    CHECK(rig.notices[0] == "planning with r/smart (at most $1.00), coding with main + cheap");
+    CHECK(rig.notices[1] ==
+          "plan:docs/plans goes on with r/main: $1.00 spent above it in this run");
+    // The rest of the $2.00 is for judges and escalations.
+    CHECK(rig.model.acting("r/smart", "worker:a") == "r/smart");
+    rig.model.expect(1.5); // half of what the run should cost is already gone
+    CHECK(rig.model.acting("r/smart", "worker:a") == "r/main");
+    CHECK(rig.model.acting("r/cheap", "worker:a") == "r/cheap"); // never bounded: it saves money
+    rig.model.begin_run();
+    CHECK(rig.model.acting("r/smart", "plan") == "r/smart");
+    CHECK(rig.denied == std::vector<bool>{true, true, false}); // main is the user's choice
+}
+
+TEST_CASE("staffed model: --max-cost lowers the limits, and an unknown price counts as dear",
+          "[app][staff]") {
+    const auto limits = app::StaffLimits::under(0.40);
+    CHECK(limits.plan == 0.10);
+    CHECK(limits.above == 0.20);
+    CHECK(app::StaffLimits::under(100.0).above == 2.00);
+    CHECK(app::StaffLimits::under(std::nullopt).plan == 1.00);
+
+    Rig rig{{.plan = 1, .above = 0}};
+    rig.prices.erase("r/cheap");
+    CHECK(rig.model.acting("r/cheap", "worker:a") == "r/main");
+}

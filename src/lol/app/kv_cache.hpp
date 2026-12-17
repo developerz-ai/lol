@@ -17,6 +17,9 @@ public:
 
     [[nodiscard]] std::optional<std::string> get(std::string_view key) override;
     void put(std::string_view key, std::string_view value) override;
+    [[nodiscard]] bool replace_if(std::string_view key,
+                                  const std::optional<std::string>& expected,
+                                  std::string_view value) override;
 
 private:
     std::mutex mutex_;

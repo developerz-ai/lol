@@ -1,15 +1,19 @@
 // ModelHub against a router that speaks both formats (OpenRouter): which dialect each model gets,
 // where prices come from, and that --max-cost still refuses what has none.
 
+#include "lol/app/list_refresher.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/provider/probe.hpp"
+#include "lol/ui/format.hpp"
 
 #include "support/agent_fakes.hpp"
 #include "support/provider_fakes.hpp"
 
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -22,6 +26,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -462,6 +467,22 @@ TEST_CASE("hub: a connection reset after the reply had started is a cut, not the
     CHECK(r.seen.events().empty()); // it answers: no outage
 }
 
+TEST_CASE("hub: a caller with another model to turn to is not made to wait", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    down(r, 5);
+    provider::Request request;
+    request.model = "openrouter/z-ai/glm-5.3";
+    request.wait_out_outages = false;
+    RecordingSink sink;
+    const auto failed = run(hub.stream(request, sink));
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().status == 503);
+    CHECK(slept(r) == std::chrono::seconds{15});
+    CHECK(r.seen.events().empty());
+}
+
 TEST_CASE("hub: six cuts in a row end the call; an outage between two does not start it again",
           "[app][provider]") {
     Rig r;
@@ -567,10 +588,87 @@ TEST_CASE("ledger: a reply of unknown cost blanks the total and still counts tow
     CHECK(tripped == 1);
 }
 
+TEST_CASE("ledger: a run on several models says what each cost, and an unknown cost as tokens",
+          "[app]") {
+    app::Ledger ledger{{}, {}, {}};
+    ledger.on_usage({.model = "z-ai/glm-5.4", .usage = {.in = 10}, .cost_usd = 0.25});
+    CHECK(ledger.by_model().empty()); // one model: the total says it
+    ledger.on_usage({.model = "anthropic/claude-fable-5.2", .usage = {.in = 10}, .cost_usd = 2.5});
+    ledger.on_usage({.model = "z-ai/glm-5.4", .usage = {.in = 10}, .cost_usd = 0.25});
+    ledger.on_usage({.model = "new", .usage = {.in = 10}, .cost_usd = 0.1});
+    ledger.on_usage({.model = "new", .usage = {.in = 10}, .cost_usd = {}});
+    CHECK(ledger.by_model() == std::format("models: claude-fable-5.2 {} · glm-5.4 {} · new 20 tok",
+                                           ui::show::money(2.5),
+                                           ui::show::money(0.5)));
+    ledger.begin_run();
+    CHECK(ledger.by_model().empty());
+    CHECK(ledger.totals().tokens == 50);
+}
+
 TEST_CASE("ledger: what is left of the cap goes by what the cap counts", "[app]") {
     app::Ledger ledger{1.0, {}, {}};
     CHECK(ledger.left_usd() == 1.0);
     ledger.on_usage({.usage = {.cache_read = 10}, .cost_usd = {}, .ceiling_usd = 0.75});
     CHECK(ledger.left_usd() == 0.25);
     CHECK_FALSE(app::Ledger{{}, {}, {}}.left_usd());
+}
+
+TEST_CASE("hub: a list that is too old answers at once, and its owner is told", "[app][provider]") {
+    Rig rig;
+    std::vector<std::string> told;
+    app::ModelHub hub{
+        {config::Provider{
+            .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "not-a-key"}},
+        rig.keys,
+        app::HubDeps{.transport = rig.net,
+                     .cache = rig.kv,
+                     .clock = rig.clock,
+                     .gauge = rig.gauge,
+                     .catalog = rig.catalog,
+                     .listener = nullptr,
+                     .priced_only = false,
+                     .on_stale = [&](const std::string& p) { told.push_back(p); }}};
+    const auto lists = [&] {
+        return std::ranges::count_if(rig.net.requests, [](const auto& r) {
+            return r.url.contains("openrouter.ai") && r.url.contains("/models");
+        });
+    };
+    // models.dev is down in this rig: an old copy stands in for it.
+    rig.kv.put("models.dev:v3", "{}");
+    rig.kv.put("models.dev:v3:fetched", R"({"at":1,"etag":""})");
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    const auto asked = lists();
+    told.clear();
+    rig.clock.advance(provider::Catalog::kTtl);
+    const auto old = run(hub.listing("openrouter"));
+    REQUIRE(old.has_value());
+    CHECK(old->stale);
+    CHECK(old->models.size() == 3);
+    CHECK(told == std::vector<std::string>{"openrouter"});
+    CHECK(lists() == asked);
+
+    REQUIRE(run(hub.refresh("openrouter")).has_value());
+    CHECK(lists() == asked + 1);
+    CHECK_FALSE(run(hub.refresh("nobody")).has_value());
+}
+
+TEST_CASE("list refresher: stop() cancels a list that never comes, and nothing starts after it",
+          "[app][provider][concurrency]") {
+    Rig rig;
+    rig.net.hangs = true;
+    auto hub = rig.hub(false);
+    boost::asio::io_context io;
+    auto work = boost::asio::make_work_guard(io);
+    std::jthread thread([&] { io.run(); });
+    {
+        app::ListRefresher refresher(io.get_executor());
+        const auto ask = [&hub] { return hub.refresh("openrouter"); };
+        refresher.want("openrouter", ask);
+        refresher.want("openrouter", ask); // under way: not asked twice
+        const auto begun = std::chrono::steady_clock::now();
+        refresher.stop();
+        CHECK(std::chrono::steady_clock::now() - begun < std::chrono::seconds{20}); // not a minute
+        refresher.want("openrouter", ask);
+    }
+    work.reset();
 }

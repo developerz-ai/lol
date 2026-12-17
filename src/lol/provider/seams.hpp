@@ -100,6 +100,11 @@ public:
 
     [[nodiscard]] virtual std::optional<std::string> get(std::string_view key) = 0;
     virtual void put(std::string_view key, std::string_view value) = 0;
+    // Writes only while `key` still holds `expected` (nullopt = absent); whether it did. How two
+    // lol processes agree on who does a job. A failed write is a no.
+    [[nodiscard]] virtual bool replace_if(std::string_view key,
+                                          const std::optional<std::string>& expected,
+                                          std::string_view value) = 0;
 };
 
 } // namespace lol::provider

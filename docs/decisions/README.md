@@ -15,3 +15,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [009](009-few-parameterized-tools.md) | Few parameterized tools split by effect (`pr`/`pr_write`, `web`, a 4-tool MCP gateway) behind a byte budget |
 | [010](010-no-undo.md) | No `/undo` and no copies of edited files: git, branches and PRs protect the work |
 | [011](011-bug-report.md) | `/bug` and `lol bug` write a report from an allowlist; the user sends it, lol never does |
+| [012](012-auto-staff-on-an-open-index.md) | Auto staff picks models on Epoch's open index (CC BY 4.0): quality is the floor, cost is optimised above it |

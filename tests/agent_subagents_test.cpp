@@ -58,7 +58,7 @@ struct Hive_ {
     Ownership ownership{dir.path()};
     StaffBoard staff{Staff{"main-m", {"worker-a", "worker-b"}, "cheap", "judge-m", "cheap"},
                      resolver,
-                     [](const Staff&) { return std::expected<void, std::string>{}; }};
+                     [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
     std::size_t width = kDefaultWidth;
     Toolbox* read_only_tools = nullptr;
 
@@ -75,6 +75,7 @@ struct Hive_ {
         setup.width = width;
         setup.system = "SYSTEM";
         setup.brief_template = std::string(kBrief);
+        setup.plan_brief = "PLAN WELL";
         return Hive::create(ex,
                             HiveDeps{provider,
                                      tools,
@@ -133,15 +134,21 @@ TEST_CASE("task: bad arguments are tool errors", "[agent][subagents]") {
                 {{"role", "explore"}, {"prompt", "x"}, {"files_owned", boost::json::array{"a"}}}));
             v.push_back(co_await task(hive, {{"prompt", "x"}, {"files_owned", "src/**"}}));
             v.push_back(co_await task(hive, {{"prompt", "x"}, {"id", "worker:ghost"}}));
+            v.push_back(co_await task(hive,
+                                      {{"role", "plan"},
+                                       {"prompt", "x"},
+                                       {"files_owned", boost::json::array{"src/**"}}}));
             co_await hive->shutdown();
             co_return v;
         }(ex, h);
     });
     CHECK(out[0].result.content == "task needs a prompt: the brief for the agent");
-    CHECK(out[1].result.content == "unknown role pilot; roles: worker, explore, review");
+    CHECK(out[1].result.content == "unknown role pilot; roles: worker, explore, review, plan");
     CHECK(out[2].result.content == "role explore is read-only: give it no files_owned");
     CHECK(out[3].result.content == "files_owned must be a list of globs");
     CHECK(out[4].result.content == "no agent worker:ghost; known: none");
+    CHECK(out[5].result.content ==
+          "role plan writes plans only: files_owned must be under docs/plans/");
     for (const auto& o : out) {
         CHECK(o.result.is_error);
     }
@@ -322,6 +329,7 @@ TEST_CASE("task: the width cap holds", "[agent][subagents][concurrency]") {
                 HiveSetup setup;
                 setup.width = hv.width;
                 setup.brief_template = std::string(kBrief);
+                setup.plan_brief = "PLAN WELL";
                 auto hive = Hive::create(ex2,
                                          HiveDeps{hv.provider,
                                                   hv.tools,
@@ -903,4 +911,91 @@ TEST_CASE("hive: a background task admitted during shutdown starts cancelled",
     Hive_ h;
     h.provider.push_hang();
     CHECK(with_hive(h, admit_after_shutdown)); // returns: the late worker did not hang shutdown
+}
+
+namespace {
+
+// lol's own picks for `main-m`, as auto staff makes them.
+StaffPicks some_picks() {
+    const auto pick = [](std::string ref, std::string family, double score, double price) {
+        return Pick{.ref = std::move(ref),
+                    .family = std::move(family),
+                    .score = {.value = score, .low = score - 3, .high = score + 3},
+                    .price = price};
+    };
+    return {
+        .main = pick("main-m", "main", 157, 0.4),
+        .plan = "smart-m",
+        .worker = "cheap-m",
+        .explore = "cheap-m",
+        .compact = "cheap-m",
+        .judges = {pick("cheap-judge", "cheap", 166, 0.1), pick("other-judge", "other", 167, 0.2)},
+        .choices = {pick("smart-m", "smart", 172, 1.1)}};
+}
+
+void use_picks(Hive_& h) {
+    h.staff.main_is("main-m");
+    h.staff.offer(some_picks());
+    h.staff.run_on(h.staff.base());
+}
+
+} // namespace
+
+TEST_CASE("task: a planner gets its brief, the plan files only, and the smart model",
+          "[agent][subagents][staff]") {
+    Hive_ h;
+    use_picks(h);
+    h.provider.push(say("Status: done"));
+    const auto out = with_hive(h, [](auto hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive, {{"role", "plan"}, {"prompt", "TASK=ship it"}});
+    });
+    CHECK_FALSE(out.result.is_error);
+    CHECK(out.result.content.contains("plan:docs/plans"));
+    const auto asked = h.provider.requests();
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0].model == "smart-m");
+    CHECK(all_text(asked[0].messages).contains("PLAN WELL"));
+    CHECK(std::ranges::contains(asked[0].tools, "edit")); // it writes; ownership bounds where
+    // A planner is not a coder: its family may still judge.
+    h.staff.worked("main-m");
+    CHECK(h.staff.judge_now() == "cheap-judge");
+}
+
+TEST_CASE("task: a cheap worker that failed two checks hands its slice to the planner's model",
+          "[agent][subagents][staff]") {
+    Hive_ h;
+    use_picks(h);
+    h.provider.respond([](const auto&) { return say("Status: done"); });
+    const auto spawn = [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        (void)co_await task(hive,
+                            {{"prompt", "TASK=a"}, {"files_owned", boost::json::array{"src/**"}}});
+        for (int i = 0; i < 3; ++i) {
+            (void)co_await task(hive, {{"id", "worker:src"}, {"prompt", "the review found a bug"}});
+        }
+        co_return CallOutcome{};
+    };
+
+    SECTION("lol's own pick") {
+        (void)with_hive(h, spawn);
+        const auto asked = h.provider.requests();
+        REQUIRE(asked.size() == 4);
+        CHECK(asked[0].model == "cheap-m");
+        CHECK(asked[1].model == "cheap-m");
+        CHECK(asked[2].model == "smart-m");
+        CHECK(asked[3].model == "smart-m");
+        CHECK(all_text(asked[2].messages).contains("TASK=a")); // the findings so far go along
+        REQUIRE(h.observer.notices.size() == 1);
+        CHECK(h.observer.notices[0] ==
+              "worker:src failed its check 2 times on cheap-m: smart-m takes over");
+        // Both families worked on it: neither judges.
+        CHECK(h.staff.judge_now() == "other-judge");
+    }
+    SECTION("a worker the user named stays") {
+        REQUIRE(h.staff.apply({{"role", "worker"}, {"model", "mine"}}));
+        (void)with_hive(h, spawn);
+        for (const auto& r : h.provider.requests()) {
+            CHECK(r.model == "mine");
+        }
+        CHECK(h.observer.notices.empty());
+    }
 }

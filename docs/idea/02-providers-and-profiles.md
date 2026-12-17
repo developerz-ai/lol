@@ -30,10 +30,19 @@ Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave 
 |---|---|
 | API format (Anthropic Messages / OpenAI Chat / OpenAI Responses) | probed once per provider (`/v1/models` shape, then a 1-token request), cached in `lol.db`; routers that speak both → Anthropic format for Claude-family models, OpenAI for the rest |
 | Endpoint quirks | from the host ([15 § 2](15-contracts.md)); learned and cached on the first 400 that names a parameter |
-| **Models** | `GET /v1/models` per provider, cached 24 h. **Names are never hard-coded**: whatever a provider lists today is usable the day it ships: a model the cached list lacks, or a changed URL or key, refetches at once. A name a fresh list lacked is not asked for again for a minute |
-| Context size, max output, pricing, tool support, reasoning | 1) the provider's own model list (`context_length`, `max_completion_tokens`, OpenRouter `pricing`, `supported_parameters`); 2) else the public [models.dev](https://models.dev) catalog, matched by model id, fetched and cached 24 h; a model still without a price has both asked again, at most hourly: the list only if its provider prices models or models.dev does not know the provider, answered or not; models.dev until it answers; 3) else learned: a context-overflow error records the real limit for that model. Unknown cost → blank, never `$0` |
+| **Models** | `GET /v1/models` per provider, kept in `lol.db` and refreshed every 6 h (§ Fresh without waiting). **Names are never hard-coded**: whatever a provider lists today is usable the day it ships: a model the cached list lacks, or a changed URL or key, refetches at once. A name a fresh list lacked is not asked for again for a minute |
+| Context size, max output, pricing, tool support, reasoning | 1) the provider's own model list (`context_length`, `max_completion_tokens`, OpenRouter `pricing`, `supported_parameters`); 2) else the public [models.dev](https://models.dev) catalog, matched by model id, refreshed every 6 h too; a model still without a price has both asked again, at most hourly: the list only if its provider prices models or models.dev does not know the provider, answered or not; models.dev until it answers; 3) else learned: a context-overflow error records the real limit for that model. Unknown cost → blank, never `$0` |
 | Default model | your last `/model` pick, in `lol.db`; first run → the provider's strongest coding model (by family + recency, informed by models.dev metadata) |
-| Subagent models | the main model, for every role; auto staff from the same profile is planned ([04](04-commands.md) § `/model`) |
+| Subagent models | main, unless your words name one; with `LOL_AUTO_STAFF=1`, auto staff from the same profile: capability from Epoch's open index, price from the lists ([04](04-commands.md) § Auto staff) |
+| Capability | the Epoch Capabilities Index (Epoch AI, CC BY 4.0), fetched without a key and only when auto staff needs it, every 6 h; a model it does not name exactly has no score. If it goes away or changes its format, every role runs on main and the log says so ([decision 012](../decisions/012-auto-staff-on-an-open-index.md)) |
+
+### Fresh without waiting
+Model lists, prices and what models.dev says share one age limit, 6 h (`provider::Catalog::kTtl`).
+- **Older data still answers, at once.** lol uses what it has and asks again in the background; one lol process asks, the others read its answer from `lol.db`. Only a first use, with nothing cached, waits for the network (5 s at most before a turn).
+- **No network** → the old list stays in use, however old. `lol models` prints each list's age on stderr (`openrouter: 473 models, updated 3 h ago`).
+- models.dev is 7 MB: it is asked with its ETag, so an unchanged copy costs one 304, and `lol.db` keeps only the entries lol can use.
+- **A run keeps the prices it started with**, so the cost on screen does not jump when a list is refreshed midway. `--max-cost` counts the dearer of the starting and the latest known price ([15 § 7](15-contracts.md)).
+- An exit never waits for a refresh: it is cancelled, and the next lol asks again.
 
 ## Naming a model: fuzzy and dynamic
 Anywhere a model is named (`/model …`, `lol -m …`, plain words) lol matches against the live catalogs:

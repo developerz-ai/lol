@@ -1,0 +1,224 @@
+#include "lol/app/models.hpp"
+
+#include "lol/app/log.hpp"
+
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
+
+#include <algorithm>
+#include <format>
+#include <future>
+#include <utility>
+
+namespace lol::app {
+
+namespace asio = boost::asio;
+
+namespace {
+
+Error config_error(std::string message, std::string fix = {}) {
+    return Error{.exit = Exit::config, .message = std::move(message), .fix = std::move(fix)};
+}
+
+// On a strand of its own, like Session::start.
+template <class T>
+std::future<T> start(asio::io_context& io, asio::awaitable<T> task) {
+    return asio::co_spawn(asio::make_strand(io), std::move(task), asio::use_future);
+}
+
+} // namespace
+
+void CatalogResolver::use(std::vector<config::CatalogProvider> catalog, std::string profile) {
+    const std::scoped_lock lock(mutex_);
+    catalog_ = std::move(catalog);
+    profile_ = std::move(profile);
+}
+
+std::expected<std::string, std::string> CatalogResolver::resolve(std::string_view ref) const {
+    const auto split = split_ref(ref);
+    if (split &&
+        std::ranges::any_of(providers_, [&](const auto& p) { return p.name == split->provider; })) {
+        return std::string{ref};
+    }
+    const std::scoped_lock lock(mutex_);
+    auto found = config::resolve(ref, catalog_, profile_);
+    if (!found) {
+        return std::unexpected(found.error().message);
+    }
+    return found->ref();
+}
+
+std::string Models::provider_of(std::string_view text) const {
+    const auto ref = split_ref(text);
+    const bool known = ref && std::ranges::any_of(providers_, [&](const auto& p) {
+                           return p.name == ref->provider;
+                       });
+    return known ? ref->provider : std::string{};
+}
+
+// Every provider is asked at once (one request each), so slow ones do not stack; the answers are
+// read back in configured order, which is the selection order.
+ModelListing Models::list_once(std::string_view only) {
+    using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
+    std::vector<std::future<Listing>> pending;
+    std::vector<config::Provider> asked;
+    for (const auto& p : providers_) {
+        if (only.empty() || p.name == only) {
+            asked.push_back(p);
+        }
+    }
+    pending.reserve(asked.size());
+    for (const auto& p : asked) {
+        pending.push_back(start(io_, hub_.models(p.name)));
+    }
+    ModelListing out;
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        const auto& p = asked[i];
+        auto models = pending[i].get();
+        if (!models) {
+            if (models.error().status == 404 || models.error().status == 405) {
+                out.without_list.push_back(p.name);
+            }
+            out.failed.push_back(scrubber_->scrub(
+                std::format("{}: {}", p.name, provider::describe(models.error()))));
+            log::warn("listing {}", out.failed.back());
+            continue;
+        }
+        config::CatalogProvider cp{
+            .name = p.name, .profile = p.profile, .url = p.url, .models = {}};
+        for (const auto& m : *models) {
+            cp.models.push_back(config::CatalogModel{.id = m.id, .created = m.created});
+        }
+        out.providers.push_back(std::move(cp));
+    }
+    return out;
+}
+
+// A name nothing matches may be newer than the cached lists: the providers are asked once more.
+ModelListing Models::list(std::string_view only, std::span<const std::string> wanted) {
+    auto listing = list_once(only);
+    const auto unmatched = [&](const std::string& name) {
+        return !config::resolve(name, listing.providers, "");
+    };
+    const auto missing = std::ranges::find_if(wanted, unmatched);
+    if (missing == wanted.end() || listing.providers.empty()) {
+        return listing;
+    }
+    const auto named = provider_of(*missing);
+    const auto model = named.empty() ? *missing : missing->substr(named.size() + 1);
+    for (const auto& p : listing.providers) {
+        (void)catalog_.find(p.name, model); // a miss the next listing must settle
+    }
+    auto fresh = list_once(only);
+    // A refetch that fails must not lose the list its provider's cache still answered with.
+    const auto from = [](ModelListing& l, const std::string& name) {
+        return std::ranges::find(l.providers, name, &config::CatalogProvider::name);
+    };
+    std::vector<config::CatalogProvider> merged; // in configured order: the selection order
+    for (const auto& p : providers_) {
+        if (const auto now = from(fresh, p.name); now != fresh.providers.end()) {
+            merged.push_back(std::move(*now));
+        } else if (const auto old = from(listing, p.name); old != listing.providers.end()) {
+            merged.push_back(std::move(*old));
+        }
+    }
+    fresh.providers = std::move(merged);
+    return fresh;
+}
+
+// --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.
+std::expected<void, Error> Models::check_price(const std::string& model) {
+    if (priced_only_) {
+        const auto ref = split_ref(model);
+        const auto known = ref ? catalog_.find(ref->provider, ref->model) : std::nullopt;
+        if (ref && (!known || !known->pricing)) {
+            // Fills the catalog; a model that still has no price is refused just below.
+            if (auto listed = start(io_, hub_.models(ref->provider)).get(); !listed) {
+                log::warn(
+                    "--max-cost: listing {} failed: {}", ref->provider, listed.error().message);
+            }
+        }
+        const auto info = ref ? catalog_.find(ref->provider, ref->model) : std::nullopt;
+        if (!info || !info->pricing) {
+            return std::unexpected(Error{
+                .exit = Exit::config,
+                .message = std::format("--max-cost needs a priced model, and the price of {} is "
+                                       "unknown, so the cap could not be enforced",
+                                       model),
+                .fix = "pick a model with a known price (lol models), or cap with --max-turns"});
+        }
+    }
+    return {};
+}
+
+std::string Models::profile_in_use() const {
+    const auto name = provider_of(main_model_());
+    const auto p = std::ranges::find_if(providers_, [&](const auto& c) { return c.name == name; });
+    return p == providers_.end() ? std::string{} : p->profile;
+}
+
+// The refs in the `model` of `task` and `set_models` that are not full ones.
+std::vector<std::string> Models::fuzzy_names(const boost::json::object& args) const {
+    const auto* model = args.if_contains("model");
+    if (model == nullptr || !model->is_string()) {
+        return {};
+    }
+    auto names = agent::model_refs(model->get_string());
+    std::erase_if(names, [&](const auto& name) { return !provider_of(name).empty(); });
+    return names;
+}
+
+agent::LocalTool Models::with_catalog(agent::LocalTool tool) {
+    tool.run = [this, run = std::move(tool.run)](const provider::ToolCall& call,
+                                                 const agent::CallContext& ctx) {
+        return run_with_catalog(*this, run, call, ctx);
+    };
+    return tool;
+}
+
+// A coroutine with its own parameters, not a capturing lambda. Listing waits on futures, so it
+// runs on the blocking pool; it is a cache read after the first time.
+asio::awaitable<agent::CallOutcome>
+Models::run_with_catalog(Models& m, ToolRun run, provider::ToolCall call, agent::CallContext ctx) {
+    if (auto names = m.fuzzy_names(call.args); !names.empty()) {
+        // On a strand for the same reason as ProcessShell::run: an Esc reaches it there.
+        auto listing = co_await asio::co_spawn(
+            asio::make_strand(m.blocking_), list_on_pool(m, std::move(names)), asio::use_awaitable);
+        m.resolver_.use(std::move(listing.providers), m.profile_in_use());
+    }
+    co_return co_await run(call, ctx);
+}
+
+asio::awaitable<ModelListing> Models::list_on_pool(Models& m, std::vector<std::string> wanted) {
+    co_return m.list({}, wanted);
+}
+
+std::expected<std::string, Error> Models::match(std::string_view text,
+                                                const ModelListing& listing) const {
+    const auto provider = provider_of(text);
+    const auto listed =
+        std::ranges::find_if(listing.providers, [&](const auto& p) { return p.name == provider; });
+    if (!provider.empty() && listed == listing.providers.end()) {
+        // An endpoint without a model list still serves models: the ref is taken as typed. One
+        // that failed to answer says nothing about it, and a typo must not become the default.
+        if (std::ranges::contains(listing.without_list, provider)) {
+            return std::string{text};
+        }
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot check {}: {} did not answer", text, provider),
+                  .fix = "try again, or: lol -m <ref> for one run"});
+    }
+    if (listed != listing.providers.end() && listed->models.empty()) {
+        return std::string{text};
+    }
+    auto found = config::resolve(text, listing.providers, profile_in_use());
+    if (!found) {
+        return std::unexpected(config_error(found.error().message, found.error().fix));
+    }
+    return found->ref();
+}
+
+} // namespace lol::app

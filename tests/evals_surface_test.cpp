@@ -62,7 +62,7 @@ struct HiveRig {
     Ownership ownership{dir.path()};
     StaffBoard staff{Staff{"main-m", {"worker-m"}, "explore-m", "judge-m", "compact-m"},
                      resolver,
-                     [](const Staff&) { return std::expected<void, std::string>{}; }};
+                     [](const Staff&, bool) { return std::expected<void, std::string>{}; }};
 };
 
 json::object

@@ -1,0 +1,78 @@
+#pragma once
+
+#include "lol/provider/catalog.hpp"
+#include "lol/provider/scores.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Auto staff: which of a profile's models plans, codes, explores and checks (docs/idea/04 § Auto
+// staff). Pure rules over facts; who runs on what is StaffBoard's.
+namespace lol::agent {
+
+// Distances from the best score in the index, so the floors move with the field.
+inline constexpr double kWorkerFloor = 15;
+inline constexpr double kJudgeFloor = 10;
+// What a worker's price may be of a main that is good enough itself.
+inline constexpr double kWorthSwitching = 0.6;
+inline constexpr std::int64_t kStaffContext = 128'000;
+inline constexpr std::size_t kMaxChoices = 6;
+
+// A model of the profile in use.
+struct ServedModel {
+    std::string ref; // "openrouter/z-ai/glm-5.4"
+    provider::ModelInfo info;
+};
+
+struct Pick {
+    std::string ref;
+    std::string family;
+    provider::Score score;
+    double price = 0; // price_at_mix()
+
+    bool operator==(const Pick&) const = default;
+};
+
+struct StaffPicks {
+    std::optional<Pick> main; // nullopt: nothing comparable is known of it, so nothing is picked
+    // Refs; main's where nothing beats it.
+    std::string plan;
+    std::string worker;
+    std::string explore;
+    std::string compact;
+    std::vector<Pick> judges;  // good enough to judge, cheapest first; main may be one
+    std::vector<Pick> choices; // for `task {model}`: the strongest, the judges, the cheap ones
+
+    bool operator==(const StaffPicks&) const = default;
+
+    // Some role runs on another model than main.
+    [[nodiscard]] bool any() const;
+    // The cheapest judge of a family that did none of the work; main's ref when there is none.
+    [[nodiscard]] std::string judge_of(std::span<const std::string> worked,
+                                       std::string_view main_ref) const;
+};
+
+// $ per million tokens at the mix of lol's recorded runs
+// (evals/results/2026-12-16-lol-live-glm-5.1): mostly cached reads. An unknown cache price counts
+// as the input price.
+[[nodiscard]] double price_at_mix(const provider::Pricing& pricing);
+
+// Why lol must not pick it by itself; empty = it may.
+[[nodiscard]] std::string_view unfit_reason(const provider::ModelInfo& info);
+
+[[nodiscard]] StaffPicks pick_staff(std::string_view main_ref,
+                                    std::span<const ServedModel> served,
+                                    const provider::ScoreIndex& scores);
+
+struct Staff;
+
+// What the main agent is told of its staff: who does what, when to use whom, and the short list
+// for `task {model}`. Cheap in tokens, and fixed for the session, so the prompt stays cached.
+[[nodiscard]] std::string
+staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_named);
+
+} // namespace lol::agent

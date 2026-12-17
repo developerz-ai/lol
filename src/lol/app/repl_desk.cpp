@@ -94,7 +94,7 @@ ReplDesk::ReplDesk(Deps deps)
               .decided = [this](const auto& decisions) { decided(decisions); }})
     , schedule_(pulse_interval())
     , pulser_(session_.io().get_executor(),
-              session_.hub(),
+              session_.model_calls(),
               [this](auto written) { pulse_written(std::move(written)); })
     , worker_([this](const std::stop_token& stop) { work(stop); }) {
     if (const auto unfinished = session_.unfinished(); unfinished && unfinished->paused) {
@@ -678,7 +678,7 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
 
 void ReplDesk::choose_model(const std::string& text) {
     const auto names = text.empty() ? std::vector<std::string>{} : std::vector{text};
-    const auto listing = session_.list_models(session_.provider_of(text), names);
+    const auto listing = session_.models().list(session_.models().provider_of(text), names);
     for (const auto& why : listing.failed) {
         say("no model list from " + why);
     }
@@ -687,6 +687,9 @@ void ReplDesk::choose_model(const std::string& text) {
         auto picked = pick_model(listing);
         if (!picked && picked.error().code == ui::Code::cancelled) {
             say("model: " + session_.model() + " (unchanged)");
+            if (const auto staff = session_.staff_line(); !staff.empty()) {
+                say(staff);
+            }
             return;
         }
         if (picked) {
@@ -697,7 +700,7 @@ void ReplDesk::choose_model(const std::string& text) {
                                         .fix = std::move(picked.error().fix)});
         }
     } else {
-        ref = session_.match_model(text, listing);
+        ref = session_.models().match(text, listing);
     }
     if (ref) {
         if (auto ok = session_.switch_model(*ref); !ok) {

@@ -1,0 +1,1888 @@
+{
+"zai": {
+"id": "zai",
+"models": {
+"glm-5v-turbo": {
+"id": "glm-5v-turbo",
+"name": "GLM-5V-Turbo",
+"description": "Fast GLM vision model for screenshots, documents, and multimodal agent tasks",
+"family": "glmv-turbo",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-04-02",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 1.2,
+"output": 4,
+"cache_read": 0.24,
+"cache_write": 0
+}
+},
+"glm-5.4": {
+"id": "glm-5.4",
+"name": "GLM-5.4",
+"description": "Multimodal GLM flagship model for coding, agents, and complex project delivery",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-23",
+"limit": {
+"context": 1000000,
+"output": 131072
+},
+"cost": {
+"input": 1.4,
+"output": 4.4,
+"cache_read": 0.26,
+"cache_write": 0
+}
+},
+"glm-4.5-air": {
+"id": "glm-4.5-air",
+"name": "GLM-4.5-Air",
+"description": "Lighter GLM-4.5 variant for fast coding assistance and cheaper agents",
+"family": "glm-air",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-07-28",
+"limit": {
+"context": 131072,
+"output": 98304
+},
+"cost": {
+"input": 0.2,
+"output": 1.1,
+"cache_read": 0.03,
+"cache_write": 0
+}
+},
+"glm-5.3-flash": {
+"id": "glm-5.3-flash",
+"name": "GLM-5.3-Flash",
+"description": "Native multimodal GLM model for efficient coding and long-horizon agent tasks",
+"family": "glm-flash",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-08-26",
+"limit": {
+"context": 1000000,
+"output": 131072
+},
+"cost": {
+"input": 0.15,
+"output": 0.5,
+"cache_read": 0.03,
+"cache_write": 0
+}
+},
+"glm-4.5-flash": {
+"id": "glm-4.5-flash",
+"name": "GLM-4.5-Flash",
+"description": "Efficient GLM model for fast reasoning, coding, and agent workflows",
+"family": "glm-flash",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-07-28",
+"limit": {
+"context": 131072,
+"output": 98304
+},
+"cost": {
+"input": 0,
+"output": 0,
+"cache_read": 0,
+"cache_write": 0
+}
+},
+"glm-5.3-flashx": {
+"id": "glm-5.3-flashx",
+"name": "GLM-5.3-FlashX",
+"description": "High-speed GLM-5.3-Flash serving option for coding and agent workflows",
+"family": "glm-flash",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-18",
+"limit": {
+"context": 1000000,
+"output": 131072
+},
+"cost": {
+"input": 0.37,
+"output": 1.25,
+"cache_read": 0.075,
+"cache_write": 0
+}
+},
+"glm-5-turbo": {
+"id": "glm-5-turbo",
+"name": "GLM-5-Turbo",
+"description": "Faster GLM-5 lane for coding agents that need lower latency",
+"family": "glm-turbo",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-03-15",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 1.2,
+"output": 4,
+"cache_read": 0.24,
+"cache_write": 0
+}
+},
+"glm-4.5v": {
+"id": "glm-4.5v",
+"name": "GLM-4.5V",
+"description": "GLM vision model for visual reasoning, documents, and multimodal agents",
+"family": "glmv",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-08-11",
+"limit": {
+"context": 64000,
+"output": 16384
+},
+"cost": {
+"input": 0.6,
+"output": 1.8,
+"cache_read": 0.11,
+"cache_write": 0
+}
+},
+"glm-4.7-flash": {
+"id": "glm-4.7-flash",
+"name": "GLM-4.7-Flash",
+"description": "Budget GLM lane for fast coding help, routing, and everyday automation",
+"family": "glm-flash",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-01-19",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 0,
+"output": 0,
+"cache_read": 0,
+"cache_write": 0
+}
+},
+"glm-4.7-flashx": {
+"id": "glm-4.7-flashx",
+"name": "GLM-4.7-FlashX",
+"description": "Efficient GLM model for fast reasoning, coding, and agent workflows",
+"family": "glm-flash",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-01-19",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 0.07,
+"output": 0.4,
+"cache_read": 0.01,
+"cache_write": 0
+}
+},
+"glm-4.5": {
+"id": "glm-4.5",
+"name": "GLM-4.5",
+"description": "Hybrid-reasoning GLM release that made the 4.5 line broadly useful",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-07-28",
+"limit": {
+"context": 131072,
+"output": 98304
+},
+"cost": {
+"input": 0.6,
+"output": 2.2,
+"cache_read": 0.11,
+"cache_write": 0
+}
+},
+"glm-4.7": {
+"id": "glm-4.7",
+"name": "GLM-4.7",
+"description": "Mature GLM model for dependable coding, reasoning, and structured agent tasks",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-12-22",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 0.6,
+"output": 2.2,
+"cache_read": 0.11,
+"cache_write": 0
+}
+},
+"glm-5.1": {
+"id": "glm-5.1",
+"name": "GLM-5.1",
+"description": "Strong GLM coding model for agentic engineering, terminals, and repository generation",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-04-07",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 1.4,
+"output": 4.4,
+"cache_read": 0.26,
+"cache_write": 0
+}
+},
+"glm-4.6v-flash": {
+"id": "glm-4.6v-flash",
+"name": "GLM-4.6V-Flash",
+"description": "Lightweight GLM vision model for visual reasoning, documents, and multimodal agents",
+"family": "glmv-flash",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-12-08",
+"limit": {
+"context": 131072,
+"output": 32768
+},
+"cost": {
+"input": 0,
+"output": 0,
+"cache_read": 0,
+"cache_write": 0
+}
+},
+"glm-5": {
+"id": "glm-5",
+"name": "GLM-5",
+"description": "General GLM flagship for coding, analysis, and tool-heavy engineering workflows",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-02-12",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 1,
+"output": 3.2,
+"cache_read": 0.2,
+"cache_write": 0
+}
+},
+"glm-4.6": {
+"id": "glm-4.6",
+"name": "GLM-4.6",
+"description": "Late GLM-4 workhorse for coding agents, reasoning, and structured tasks",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-09-30",
+"limit": {
+"context": 202752,
+"output": 131072
+},
+"cost": {
+"input": 0.6,
+"output": 2.2,
+"cache_read": 0.11,
+"cache_write": 0
+}
+},
+"glm-5.3": {
+"id": "glm-5.3",
+"name": "GLM-5.3",
+"description": "Flagship GLM model for long-horizon coding, agents, and complex project delivery",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-08-14",
+"limit": {
+"context": 1000000,
+"output": 131072
+},
+"cost": {
+"input": 1.4,
+"output": 4.4,
+"cache_read": 0.26,
+"cache_write": 0
+}
+},
+"glm-5.2": {
+"id": "glm-5.2",
+"name": "GLM-5.2",
+"description": "Open flagship GLM for long-horizon coding agents and million-token context work",
+"family": "glm",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-06-16",
+"limit": {
+"context": 1000000,
+"output": 131072
+},
+"cost": {
+"input": 1.4,
+"output": 4.4,
+"cache_read": 0.26,
+"cache_write": 0
+}
+},
+"glm-5.3-flashx-legal": {
+"id": "glm-5.3-flashx-legal",
+"name": "GLM-5.3-FlashX-Legal",
+"description": "GLM-5.3-FlashX tuned for legal workflows: legal research, contract review and document drafting",
+"family": "glm-flash-legal",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-02",
+"limit": {
+"context": 1000000,
+"output": 131072
+},
+"cost": {
+"input": 0.37,
+"output": 1.25,
+"cache_read": 0.075,
+"cache_write": 0
+}
+},
+"glm-4.6v": {
+"id": "glm-4.6v",
+"name": "GLM-4.6V",
+"description": "GLM vision model for visual reasoning, documents, and multimodal agents",
+"family": "glmv",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-12-08",
+"limit": {
+"context": 131072,
+"output": 32768
+},
+"cost": {
+"input": 0.3,
+"output": 0.9,
+"cache_read": 0.05,
+"cache_write": 0
+}
+},
+"glm-4-32b-0414-128k": {
+"id": "glm-4-32b-0414-128k",
+"name": "GLM-4-32B-0414-128K",
+"description": "32B GLM-4 foundation model tuned for instruction following, code generation, function calling and search-based Q&A",
+"family": "glm",
+"tool_call": true,
+"reasoning": false,
+"release_date": "2025-04-14",
+"limit": {
+"context": 128000,
+"output": 16384
+},
+"cost": {
+"input": 0.1,
+"output": 0.1
+}
+}
+}
+},
+"anthropic": {
+"id": "anthropic",
+"models": {
+"claude-opus-4-7": {
+"id": "claude-opus-4-7",
+"name": "Claude Opus 4.7",
+"description": "Stronger Opus tier for advanced software work and high-stakes reasoning",
+"family": "claude-opus",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-04-14",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 25,
+"cache_read": 0.5,
+"cache_write": 6.25
+}
+},
+"claude-opus-4-6": {
+"id": "claude-opus-4-6",
+"name": "Claude Opus 4.6",
+"description": "High-end Claude for difficult coding, planning, and slower expert reasoning",
+"family": "claude-opus",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-02-04",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 25,
+"cache_read": 0.5,
+"cache_write": 6.25
+}
+},
+"claude-opus-4-5": {
+"id": "claude-opus-4-5",
+"name": "Claude Opus 4.5 (latest)",
+"description": "Flagship Claude model for deep reasoning, coding, and long-horizon agents",
+"family": "claude-opus",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-11-24",
+"limit": {
+"context": 200000,
+"output": 64000
+},
+"cost": {
+"input": 5,
+"output": 25,
+"cache_read": 0.5,
+"cache_write": 6.25
+},
+"status": "deprecated"
+},
+"claude-haiku-5-5": {
+"id": "claude-haiku-5-5",
+"name": "Claude Haiku 5.5",
+"description": "Fast Claude model for responsive assistance, classification, and lightweight agents",
+"family": "claude-haiku",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-10-07",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 0.1,
+"output": 0.5,
+"cache_read": 0.01,
+"cache_write": 0.125,
+"tiers": [
+{
+"input": 0.5,
+"output": 2.5,
+"cache_read": 0.05,
+"cache_write": 0.625,
+"tier": {
+"type": "context",
+"size": 100000
+}
+}
+]
+}
+},
+"claude-fable-5-2": {
+"id": "claude-fable-5-2",
+"name": "Claude Fable 5.2",
+"description": "Claude model for demanding reasoning and long-horizon agentic work",
+"family": "claude-fable",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-09",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 8,
+"output": 40,
+"cache_read": 0.2,
+"cache_write": 10
+}
+},
+"claude-fable-5": {
+"id": "claude-fable-5",
+"name": "Claude Fable 5",
+"description": "Claude model for creative writing, analysis, and controlled agent workflows",
+"family": "claude-fable",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-06-07",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 10,
+"output": 50,
+"cache_read": 1,
+"cache_write": 12.5
+}
+},
+"claude-opus-5-5": {
+"id": "claude-opus-5-5",
+"name": "Claude Opus 5.5",
+"description": "Claude model for long-running agentic coding and knowledge work",
+"family": "claude-opus",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-22",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 4,
+"output": 20,
+"cache_read": 0.2,
+"cache_write": 5
+}
+},
+"claude-opus-4-8": {
+"id": "claude-opus-4-8",
+"name": "Claude Opus 4.8",
+"description": "Top Claude Opus tier for the hardest reasoning, coding, and long-horizon agents",
+"family": "claude-opus",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-05-28",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 25,
+"cache_read": 0.5,
+"cache_write": 6.25
+}
+},
+"claude-haiku-4-5": {
+"id": "claude-haiku-4-5",
+"name": "Claude Haiku 4.5 (latest)",
+"description": "Fast Claude lane for lightweight agents, office tasks, and responsive chat",
+"family": "claude-haiku",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-10-15",
+"limit": {
+"context": 200000,
+"output": 64000
+},
+"cost": {
+"input": 1,
+"output": 5,
+"cache_read": 0.1,
+"cache_write": 1.25
+}
+},
+"claude-sonnet-5": {
+"id": "claude-sonnet-5",
+"name": "Claude Sonnet 5",
+"description": "Everyday Claude agent model for coding, planning, browsing, and general work",
+"family": "claude-sonnet",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-06-29",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 10,
+"cache_read": 0.2,
+"cache_write": 2.5
+}
+},
+"claude-sonnet-5-5": {
+"id": "claude-sonnet-5-5",
+"name": "Claude Sonnet 5.5",
+"description": "Fast Claude model for everyday coding, agents, and knowledge work",
+"family": "claude-sonnet",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-28",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 10,
+"cache_read": 0.1,
+"cache_write": 2.5
+}
+},
+"claude-sonnet-4-6": {
+"id": "claude-sonnet-4-6",
+"name": "Claude Sonnet 4.6",
+"description": "Claude workhorse for coding agents, careful analysis, and production cost control",
+"family": "claude-sonnet",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-02-17",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 3,
+"output": 15,
+"cache_read": 0.3,
+"cache_write": 3.75
+}
+},
+"claude-haiku-4-5-20251001": {
+"id": "claude-haiku-4-5-20251001",
+"name": "Claude Haiku 4.5",
+"description": "Fast Claude model for responsive assistance, classification, and lightweight agents",
+"family": "claude-haiku",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-10-15",
+"limit": {
+"context": 200000,
+"output": 64000
+},
+"cost": {
+"input": 1,
+"output": 5,
+"cache_read": 0.1,
+"cache_write": 1.25
+}
+},
+"claude-opus-5": {
+"id": "claude-opus-5",
+"name": "Claude Opus 5",
+"description": "Strongest Claude Opus model for coding, agents, and professional work",
+"family": "claude-opus",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-07-24",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 25,
+"cache_read": 0.5,
+"cache_write": 6.25
+}
+},
+"claude-fable-5-1": {
+"id": "claude-fable-5-1",
+"name": "Claude Fable 5.1",
+"description": "Claude model for demanding reasoning and long-horizon agentic work",
+"family": "claude-fable",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-01",
+"limit": {
+"context": 1000000,
+"output": 128000
+},
+"cost": {
+"input": 10,
+"output": 50,
+"cache_read": 0.25,
+"cache_write": 12.5
+}
+},
+"claude-opus-4-5-20251101": {
+"id": "claude-opus-4-5-20251101",
+"name": "Claude Opus 4.5",
+"description": "Flagship Claude model for deep reasoning, coding, and long-horizon agents",
+"family": "claude-opus",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-11-24",
+"limit": {
+"context": 200000,
+"output": 64000
+},
+"cost": {
+"input": 5,
+"output": 25,
+"cache_read": 0.5,
+"cache_write": 6.25
+},
+"status": "deprecated"
+}
+}
+},
+"openai": {
+"id": "openai",
+"models": {
+"gpt-6-luna": {
+"id": "gpt-6-luna",
+"name": "GPT-6 Luna",
+"description": "OpenAI's most efficient model for focused, high-volume tasks",
+"family": "gpt-luna",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-22",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 0.1,
+"output": 0.5,
+"cache_read": 0.01,
+"cache_write": 0.125,
+"tiers": [
+{
+"input": 0.2,
+"output": 0.75,
+"cache_read": 0.02,
+"cache_write": 0.25,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 0.2,
+"output": 0.75,
+"cache_read": 0.02,
+"cache_write": 0.25
+}
+}
+},
+"gpt-5.6-luna": {
+"id": "gpt-5.6-luna",
+"name": "GPT-5.6 Luna",
+"description": "Cost-efficient GPT-5.6 model for fast, high-volume workloads",
+"family": "gpt-luna",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-07-09",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 0.2,
+"output": 1.2,
+"cache_read": 0.02,
+"cache_write": 0.25,
+"tiers": [
+{
+"input": 0.4,
+"output": 1.8,
+"cache_read": 0.04,
+"cache_write": 0.5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 0.4,
+"output": 1.8,
+"cache_read": 0.04,
+"cache_write": 0.5
+}
+}
+},
+"gpt-4o-2024-11-20": {
+"id": "gpt-4o-2024-11-20",
+"name": "GPT-4o (2024-11-20)",
+"description": "GPT model for general reasoning, writing, coding, and tool-assisted tasks",
+"family": "gpt",
+"tool_call": true,
+"reasoning": false,
+"release_date": "2024-11-20",
+"limit": {
+"context": 128000,
+"output": 16384
+},
+"cost": {
+"input": 2.5,
+"output": 10,
+"cache_read": 1.25
+},
+"status": "deprecated"
+},
+"gpt-5.1": {
+"id": "gpt-5.1",
+"name": "GPT-5.1",
+"description": "Sharper GPT-5 generation for coding, product work, and tool-assisted tasks",
+"family": "gpt",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-11-13",
+"limit": {
+"context": 400000,
+"input": 272000,
+"output": 128000
+},
+"cost": {
+"input": 1.25,
+"output": 10,
+"cache_read": 0.125
+},
+"status": "deprecated"
+},
+"gpt-6-sol": {
+"id": "gpt-6-sol",
+"name": "GPT-6 Sol",
+"description": "OpenAI model for complex coding and agentic workflows",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-22",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 10,
+"cache_read": 0.2,
+"cache_write": 2.5,
+"tiers": [
+{
+"input": 4,
+"output": 15,
+"cache_read": 0.4,
+"cache_write": 5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 4,
+"output": 15,
+"cache_read": 0.4,
+"cache_write": 5
+}
+}
+},
+"gpt-4o-mini": {
+"id": "gpt-4o-mini",
+"name": "GPT-4o mini",
+"description": "Small omni GPT for cheap multimodal assistance and production-scale traffic",
+"family": "gpt-mini",
+"tool_call": true,
+"reasoning": false,
+"release_date": "2024-07-18",
+"limit": {
+"context": 128000,
+"output": 16384
+},
+"cost": {
+"input": 0.15,
+"output": 0.6,
+"cache_read": 0.075
+},
+"status": "deprecated"
+},
+"gpt-6.2-astra-healthcare": {
+"id": "gpt-6.2-astra-healthcare",
+"name": "GPT-6.2 Astra Healthcare",
+"description": "GPT-6.2 Astra paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+"family": "gpt-astra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-24",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 8,
+"output": 40,
+"cache_read": 0.4,
+"cache_write": 10,
+"tiers": [
+{
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20
+}
+}
+},
+"gpt-4o-2024-08-06": {
+"id": "gpt-4o-2024-08-06",
+"name": "GPT-4o (2024-08-06)",
+"description": "GPT model for general reasoning, writing, coding, and tool-assisted tasks",
+"family": "gpt",
+"tool_call": true,
+"reasoning": false,
+"release_date": "2024-08-06",
+"limit": {
+"context": 128000,
+"output": 16384
+},
+"cost": {
+"input": 2.5,
+"output": 10,
+"cache_read": 1.25
+},
+"status": "deprecated"
+},
+"gpt-6.2-sol": {
+"id": "gpt-6.2-sol",
+"name": "GPT-6.2 Sol",
+"description": "An efficient reasoning model for everyday work, multistep agentic workflows, and coding.",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-17",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 10,
+"cache_read": 0.1,
+"cache_write": 2.5,
+"tiers": [
+{
+"input": 4,
+"output": 15,
+"cache_read": 0.2,
+"cache_write": 5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 4,
+"output": 15,
+"cache_read": 0.2,
+"cache_write": 5
+}
+}
+},
+"gpt-5.5": {
+"id": "gpt-5.5",
+"name": "GPT-5.5",
+"description": "Default frontier GPT for coding, computer use, research, and knowledge work",
+"family": "gpt",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-04-23",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 30,
+"cache_read": 0.5,
+"tiers": [
+{
+"input": 10,
+"output": 45,
+"cache_read": 1,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 10,
+"output": 45,
+"cache_read": 1
+}
+}
+},
+"gpt-5.2-pro": {
+"id": "gpt-5.2-pro",
+"name": "GPT-5.2 Pro",
+"description": "Higher-accuracy GPT-5.2 variant for tougher reasoning and review workflows",
+"family": "gpt-pro",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-12-11",
+"limit": {
+"context": 400000,
+"input": 272000,
+"output": 128000
+},
+"cost": {
+"input": 21,
+"output": 168
+}
+},
+"gpt-5.6": {
+"id": "gpt-5.6",
+"name": "GPT-5.6",
+"description": "Frontier GPT-5.6 model for complex professional work, coding, and agentic workflows",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-07-09",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 30,
+"cache_read": 0.5,
+"cache_write": 6.25,
+"tiers": [
+{
+"input": 10,
+"output": 45,
+"cache_read": 1,
+"cache_write": 12.5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 10,
+"output": 45,
+"cache_read": 1,
+"cache_write": 12.5
+}
+}
+},
+"gpt-6-luna-healthcare": {
+"id": "gpt-6-luna-healthcare",
+"name": "GPT-6 Luna Healthcare",
+"description": "GPT-6 Luna paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+"family": "gpt-luna",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-12-11",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 0.1,
+"output": 0.5,
+"cache_read": 0.01,
+"cache_write": 0.125,
+"tiers": [
+{
+"input": 0.2,
+"output": 0.75,
+"cache_read": 0.02,
+"cache_write": 0.25,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 0.2,
+"output": 0.75,
+"cache_read": 0.02,
+"cache_write": 0.25
+}
+}
+},
+"gpt-6.1-sol": {
+"id": "gpt-6.1-sol",
+"name": "GPT-6.1 Sol",
+"description": "Near-Astra performance for complex coding, computer use, and professional work at a lower cost.",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-29",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 10,
+"cache_read": 0.1,
+"cache_write": 2.5,
+"tiers": [
+{
+"input": 4,
+"output": 15,
+"cache_read": 0.2,
+"cache_write": 5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 4,
+"output": 15,
+"cache_read": 0.2,
+"cache_write": 5
+}
+}
+},
+"gpt-daybreak-red-latest": {
+"id": "gpt-daybreak-red-latest",
+"name": "Daybreak Red",
+"description": "Alias for advanced cybersecurity models for authorized vulnerability research and security testing",
+"family": "gpt",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-08-07",
+"limit": {
+"context": 400000,
+"input": 272000,
+"output": 128000
+},
+"cost": {
+"input": 12.5,
+"output": 75,
+"cache_read": 1.25,
+"cache_write": 15.625
+},
+"status": "deprecated"
+},
+"gpt-6.1-terra-healthcare": {
+"id": "gpt-6.1-terra-healthcare",
+"name": "GPT-6.1 Terra Healthcare",
+"description": "GPT-6.1 Terra paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+"family": "gpt-terra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-12-11",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 1,
+"output": 5,
+"cache_read": 0.05,
+"cache_write": 1.25,
+"tiers": [
+{
+"input": 2,
+"output": 7.5,
+"cache_read": 0.1,
+"cache_write": 2.5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 2,
+"output": 7.5,
+"cache_read": 0.1,
+"cache_write": 2.5
+}
+}
+},
+"gpt-5.6-terra": {
+"id": "gpt-5.6-terra",
+"name": "GPT-5.6 Terra",
+"description": "Balanced GPT-5.6 model for capable, cost-efficient everyday work",
+"family": "gpt-terra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-07-09",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 12,
+"cache_read": 0.2,
+"cache_write": 2.5,
+"tiers": [
+{
+"input": 4,
+"output": 18,
+"cache_read": 0.4,
+"cache_write": 5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 4,
+"output": 18,
+"cache_read": 0.4,
+"cache_write": 5
+}
+}
+},
+"gpt-6-astra": {
+"id": "gpt-6-astra",
+"name": "GPT-6 Astra",
+"description": "GPT-6 Astra is OpenAI's most capable model for complex reasoning, coding, computer use, research, and document creation.",
+"family": "gpt-astra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-09-04",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 10,
+"output": 50,
+"cache_read": 1,
+"cache_write": 12.5,
+"tiers": [
+{
+"input": 20,
+"output": 75,
+"cache_read": 2,
+"cache_write": 25,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 20,
+"output": 75,
+"cache_read": 2,
+"cache_write": 25
+}
+}
+},
+"gpt-6.2-astra": {
+"id": "gpt-6.2-astra",
+"name": "GPT-6.2 Astra",
+"description": "A frontier reasoning model for coding, computer use, and professional work such as slides, spreadsheets, and documents.",
+"family": "gpt-astra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-17",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 8,
+"output": 40,
+"cache_read": 0.4,
+"cache_write": 10,
+"tiers": [
+{
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20
+}
+}
+},
+"gpt-6-astra-healthcare": {
+"id": "gpt-6-astra-healthcare",
+"name": "GPT-6 Astra Healthcare",
+"description": "GPT-6 Astra paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+"family": "gpt-astra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-24",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 10,
+"output": 50,
+"cache_read": 1,
+"tiers": [
+{
+"input": 20,
+"output": 75,
+"cache_read": 2,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 20,
+"output": 75,
+"cache_read": 2
+}
+}
+},
+"gpt-image-2": {
+"id": "gpt-image-2",
+"name": "gpt-image-2",
+"description": "Image model for prompt-driven generation, editing, and visual design workflows",
+"family": "gpt-image",
+"tool_call": false,
+"reasoning": false,
+"release_date": "2026-04-21",
+"limit": {
+"context": 0,
+"input": 0,
+"output": 0
+},
+"status": "deprecated"
+},
+"gpt-4.1": {
+"id": "gpt-4.1",
+"name": "GPT-4.1",
+"description": "Long-lived GPT workhorse for coding, instruction following, and production apps",
+"family": "gpt",
+"tool_call": true,
+"reasoning": false,
+"release_date": "2025-04-14",
+"limit": {
+"context": 1047576,
+"output": 32768
+},
+"cost": {
+"input": 2,
+"output": 8,
+"cache_read": 0.5
+},
+"status": "deprecated"
+},
+"gpt-4.1-mini": {
+"id": "gpt-4.1-mini",
+"name": "GPT-4.1 mini",
+"description": "Affordable GPT-4.1 lane for fast coding help and structured extraction",
+"family": "gpt-mini",
+"tool_call": true,
+"reasoning": false,
+"release_date": "2025-04-14",
+"limit": {
+"context": 1047576,
+"output": 32768
+},
+"cost": {
+"input": 0.4,
+"output": 1.6,
+"cache_read": 0.1
+},
+"status": "deprecated"
+},
+"gpt-5.4-nano": {
+"id": "gpt-5.4-nano",
+"name": "GPT-5.4 nano",
+"description": "Cheapest GPT-5.4 lane for simple routing, extraction, and bulk automation",
+"family": "gpt-nano",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-03-17",
+"limit": {
+"context": 400000,
+"input": 272000,
+"output": 128000
+},
+"cost": {
+"input": 0.2,
+"output": 1.25,
+"cache_read": 0.02
+},
+"status": "deprecated"
+},
+"gpt-5.3-codex": {
+"id": "gpt-5.3-codex",
+"name": "GPT-5.3 Codex",
+"description": "Coding-optimized GPT model for repository edits, reviews, and agentic software work",
+"family": "gpt-codex",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-02-05",
+"limit": {
+"context": 400000,
+"input": 272000,
+"output": 128000
+},
+"cost": {
+"input": 1.75,
+"output": 14,
+"cache_read": 0.175
+},
+"status": "deprecated"
+},
+"gpt-5.4-pro": {
+"id": "gpt-5.4-pro",
+"name": "GPT-5.4 Pro",
+"description": "More exact GPT-5.4 tier for demanding professional reasoning and agent tasks",
+"family": "gpt-pro",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-03-05",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 30,
+"output": 180,
+"tiers": [
+{
+"input": 60,
+"output": 270,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 60,
+"output": 270
+}
+}
+},
+"gpt-4o": {
+"id": "gpt-4o",
+"name": "GPT-4o",
+"description": "Omni-era GPT for multimodal chat, practical coding, and general assistants",
+"family": "gpt",
+"tool_call": true,
+"reasoning": false,
+"release_date": "2024-05-13",
+"limit": {
+"context": 128000,
+"output": 16384
+},
+"cost": {
+"input": 2.5,
+"output": 10,
+"cache_read": 1.25
+},
+"status": "deprecated"
+},
+"gpt-6.1-terra": {
+"id": "gpt-6.1-terra",
+"name": "GPT-6.1 Terra",
+"description": "Fast, efficient model for visual reasoning, precise computer use, and clear, natural writing.",
+"family": "gpt-terra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-10-26",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 1,
+"output": 5,
+"cache_read": 0.05,
+"cache_write": 1.25,
+"tiers": [
+{
+"input": 2,
+"output": 7.5,
+"cache_read": 0.1,
+"cache_write": 2.5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 2,
+"output": 7.5,
+"cache_read": 0.1,
+"cache_write": 2.5
+}
+}
+},
+"gpt-5.6-sol": {
+"id": "gpt-5.6-sol",
+"name": "GPT-5.6 Sol",
+"description": "Frontier GPT-5.6 model for complex professional work, coding, and agentic workflows",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-07-09",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 30,
+"cache_read": 0.5,
+"cache_write": 6.25,
+"tiers": [
+{
+"input": 10,
+"output": 45,
+"cache_read": 1,
+"cache_write": 12.5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 10,
+"output": 45,
+"cache_read": 1,
+"cache_write": 12.5
+}
+}
+},
+"gpt-5.4-mini": {
+"id": "gpt-5.4-mini",
+"name": "GPT-5.4 mini",
+"description": "Strong small GPT for coding subagents, quick tool use, and high-volume work",
+"family": "gpt-mini",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-03-17",
+"limit": {
+"context": 400000,
+"input": 272000,
+"output": 128000
+},
+"cost": {
+"input": 0.75,
+"output": 4.5,
+"cache_read": 0.075
+}
+},
+"gpt-5.5-pro": {
+"id": "gpt-5.5-pro",
+"name": "GPT-5.5 Pro",
+"description": "Highest-accuracy GPT-5.5 tier for slower, precision-heavy reasoning and coding",
+"family": "gpt-pro",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-04-23",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 30,
+"output": 180,
+"tiers": [
+{
+"input": 60,
+"output": 270,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 60,
+"output": 270
+}
+}
+},
+"gpt-6.3-astra-healthcare": {
+"id": "gpt-6.3-astra-healthcare",
+"name": "GPT-6.3 Astra Healthcare",
+"description": "GPT-6.3 Astra paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+"family": "gpt-astra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-12-11",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 8,
+"output": 40,
+"cache_read": 0.4,
+"cache_write": 10,
+"tiers": [
+{
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20
+}
+}
+},
+"gpt-5.4": {
+"id": "gpt-5.4",
+"name": "GPT-5.4",
+"description": "Agent-ready GPT for coding and computer-use workflows at a lower cost",
+"family": "gpt",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-03-05",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 2.5,
+"output": 15,
+"cache_read": 0.25,
+"tiers": [
+{
+"input": 5,
+"output": 22.5,
+"cache_read": 0.5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 5,
+"output": 22.5,
+"cache_read": 0.5
+}
+}
+},
+"gpt-5.2": {
+"id": "gpt-5.2",
+"name": "GPT-5.2",
+"description": "Reliable GPT generation for broad coding, writing, and tool-assisted product work",
+"family": "gpt",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2025-12-11",
+"limit": {
+"context": 400000,
+"input": 272000,
+"output": 128000
+},
+"cost": {
+"input": 1.75,
+"output": 14,
+"cache_read": 0.175
+}
+},
+"gpt-daybreak-blue-latest": {
+"id": "gpt-daybreak-blue-latest",
+"name": "Daybreak Blue",
+"description": "Alias for flagship general-purpose models with safeguards for defensive cybersecurity work",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-08-07",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 5,
+"output": 30,
+"cache_read": 0.5,
+"cache_write": 6.25,
+"tiers": [
+{
+"input": 10,
+"output": 45,
+"cache_read": 1,
+"cache_write": 12.5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 10,
+"output": 45,
+"cache_read": 1,
+"cache_write": 12.5
+}
+},
+"status": "deprecated"
+},
+"gpt-6.2-sol-healthcare": {
+"id": "gpt-6.2-sol-healthcare",
+"name": "GPT-6.2 Sol Healthcare",
+"description": "GPT-6.2 Sol paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-24",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 10,
+"cache_read": 0.1,
+"cache_write": 2.5,
+"tiers": [
+{
+"input": 4,
+"output": 15,
+"cache_read": 0.2,
+"cache_write": 5,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 4,
+"output": 15,
+"cache_read": 0.2,
+"cache_write": 5
+}
+}
+},
+"gpt-6.1-sol-healthcare": {
+"id": "gpt-6.1-sol-healthcare",
+"name": "GPT-6.1 Sol Healthcare",
+"description": "GPT-6.1 Sol paired with a harness tailored to clinical questions; its web search uses a dedicated index of medical sources.",
+"family": "gpt-sol",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-11-24",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 2,
+"output": 10,
+"cache_read": 0.1,
+"tiers": [
+{
+"input": 4,
+"output": 15,
+"cache_read": 0.2,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 4,
+"output": 15,
+"cache_read": 0.2
+}
+}
+},
+"gpt-6.3-astra": {
+"id": "gpt-6.3-astra",
+"name": "GPT-6.3 Astra",
+"description": "OpenAI's flagship reasoning model for complex coding, visual design, research and professional work, with native audio understanding.",
+"family": "gpt-astra",
+"tool_call": true,
+"reasoning": true,
+"release_date": "2026-12-11",
+"limit": {
+"context": 1050000,
+"input": 922000,
+"output": 128000
+},
+"cost": {
+"input": 8,
+"output": 40,
+"cache_read": 0.4,
+"cache_write": 10,
+"input_audio": 8,
+"tiers": [
+{
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20,
+"tier": {
+"type": "context",
+"size": 272000
+}
+}
+],
+"context_over_200k": {
+"input": 16,
+"output": 60,
+"cache_read": 0.8,
+"cache_write": 20
+}
+}
+}
+}
+}
+}

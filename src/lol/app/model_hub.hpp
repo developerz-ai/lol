@@ -48,6 +48,8 @@ struct HubDeps {
     bool priced_only = false;
     agent::Observer* observer = nullptr; // told when a provider is down and when it is back
     std::function<void()> on_new_key{};  // the resolver holds a value the scrubber must learn
+    // The list used for this provider is too old: the owner calls refresh() when it suits.
+    std::function<void(const std::string& provider)> on_stale{};
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in
@@ -64,10 +66,17 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
     endpoint(std::string_view provider_name, std::string_view model);
 
-    // The provider's model ids (catalog: live list, cached 24 h).
+    // The provider's models, from the catalog's cache after the first time.
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::vector<provider::ModelInfo>, provider::Error>>
     models(std::string_view provider_name);
+
+    // As provider::Catalog::models, with how old the list is.
+    [[nodiscard]] boost::asio::awaitable<std::expected<provider::CatalogResult, provider::Error>>
+    listing(std::string_view provider_name);
+    // Asks the provider again when its list is too old.
+    [[nodiscard]] boost::asio::awaitable<std::expected<void, provider::Error>>
+    refresh(std::string_view provider_name);
 
     // A provider that is down, or cuts a reply off, does not end the call: it waits and asks again
     // (docs/idea/15-contracts.md § 2). Only what waiting can't cure comes back as an error.

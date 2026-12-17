@@ -149,6 +149,17 @@ public:
     using Redact = std::function<std::string(std::string_view)>;
 
     Judge(Model& provider, std::string model, std::string prompt, Redact redact = {})
+        : Judge(
+              provider,
+              [m = std::move(model)] { return m; },
+              std::move(prompt),
+              std::move(redact)) {}
+
+    // `model` is asked before each verdict: who judges depends on who did the work.
+    Judge(Model& provider,
+          std::function<std::string()> model,
+          std::string prompt,
+          Redact redact = {})
         : provider_(provider)
         , model_(std::move(model))
         , prompt_(std::move(prompt))
@@ -159,7 +170,7 @@ public:
 
 private:
     Model& provider_;
-    std::string model_;
+    std::function<std::string()> model_;
     std::string prompt_;
     Redact redact_;
 };

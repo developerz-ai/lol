@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -76,6 +77,14 @@ public:
     // `prompt` = prompts/compact.md; `model` = the compact role's model; `input_budget` = the
     // tokens that model takes in, 0 = its window minus its output, when the model knows them.
     Compactor(Model& provider, std::string model, std::string prompt, std::int64_t input_budget = 0)
+        : Compactor(
+              provider, [m = std::move(model)] { return m; }, std::move(prompt), input_budget) {}
+
+    // `model` is asked before each summary.
+    Compactor(Model& provider,
+              std::function<std::string()> model,
+              std::string prompt,
+              std::int64_t input_budget = 0)
         : provider_(provider)
         , model_(std::move(model))
         , prompt_(std::move(prompt))
@@ -92,7 +101,7 @@ public:
 
 private:
     Model& provider_;
-    std::string model_;
+    std::function<std::string()> model_;
     std::string prompt_;
     std::int64_t input_budget_;
 };

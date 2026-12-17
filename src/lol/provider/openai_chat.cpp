@@ -78,6 +78,7 @@ public:
             }
             body["provider"] = std::move(routing);
         }
+        detail::add_data_policy(body, endpoint_, request_);
         return detail::json_post(api_url(endpoint_.base_url, "/chat/completions"),
                                  body,
                                  auth_headers(Dialect::openai_chat, endpoint_.key));

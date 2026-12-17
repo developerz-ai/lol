@@ -13,7 +13,7 @@ lol -m <ref>                model for this run: alias | profile/provider/model  
 lol -w <name>               run in worktree .claude/worktrees/<name> (created on demand, see 06)
 lol --json                  with -p: stream events as JSON lines (for scripts / CI)
 lol init                    set up lol: add providers (url + key), checks each, pick the default model
-lol models [profile]        list models each provider serves (GET /v1/models, cached 24 h)
+lol models [profile]        list models each provider serves (GET /v1/models; its age on stderr)
 lol update                  self-update from GitHub Releases (sha256-checked, atomic rename)
 lol bug [text]              write a bug report and print the link to a new issue; sends nothing (§ Bug reports)
 lol -v | --version          version (planned: commit + build date; a hash taken at configure time goes stale)
