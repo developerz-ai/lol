@@ -9,7 +9,7 @@ curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 It puts one file in `~/.local/bin/lol`, adds that directory to your `PATH` if it is missing, and starts `lol init`. It checks the release signature first, which needs OpenSSL 3. Without it, nothing is installed and the script prints the command that installs OpenSSL.
 
 ## Give it a key
-If one of these is set in your shell, you are done:
+If one of these is set in your shell, you are done; each one that is set becomes a provider:
 
 | Provider | Variable |
 |---|---|
@@ -18,14 +18,14 @@ If one of these is set in your shell, you are done:
 | OpenRouter | `OPENROUTER_API_KEY` |
 | z.ai | `ZAI_API_KEY` |
 
-For anything else, or for more than one provider, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works, a local one too:
+For any other provider, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works, a local one too:
 ```
 $ lol init
   provider  1 openrouter 2 z.ai 3 anthropic 4 openai 5 deepseek 6 ollama (local) 7 other (any URL)
   > 7
   name      > work
   url       > http://127.0.0.1:18080
-key       >
+  key       >
   ✓ work: 3 models (claude-opus-5-5, claude-haiku-4-5, glm-5.4)
   add another provider? [y/N] >
   default model [claude-opus-5-5] >

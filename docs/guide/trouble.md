@@ -56,7 +56,7 @@ Your provider keys are taken out of it. Paths, commands and error texts are not,
 ```
 ❯ /bug the plan was merged twice
 ```
-If lol crashed or does not start, run `lol bug "what went wrong"` in a shell instead. Both write a file to `~/.lol/reports/` and print its path and a link to a new [issue](https://github.com/developerz-ai/lol/issues) with the title and your text filled in. Read the file, attach it and submit.
+If lol crashed or does not start, run `lol bug "what went wrong"` in a shell instead. Both write a file to `~/.lol/reports/` and print its path and a link to a new [issue](https://github.com/developerz-ai/lol/issues). `lol bug` prints the link with the title and your text filled in; `/bug` shows the plain link, which fits on one line, and the filled one is at the top of the file. Read the file, attach it and submit.
 
 **lol sends nothing itself, and issues are public.** The file holds your text, versions, how the last run ended, the names of the tools it called, and the log lines lol is known to write, with anything unknown replaced by `…`. Never your prompts, the model's text, file contents, commands, paths, or the names of providers, repos or people. What is in it: [bug reports](../idea/01-cli.md#bug-reports).
 

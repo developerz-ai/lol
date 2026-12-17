@@ -12,13 +12,13 @@ lol -r        # choose one
  ▸ 1  just now      add a discount to the shop      stopped: stopped: --max-turns 4 reached ·…
    2  just now      average of an empty list cras…  done · 90.7k tok
 ```
-`/resume` does the same inside lol.
+`/resume` does the same inside lol, without the session you are in.
 
 - A run that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since.
 - A run that you paused with Esc, or that reached a limit you set, waits for your next line.
 - A finished one is a conversation you can go on with.
 
-**lol keeps the latest 4 sessions per project.** A fifth deletes the oldest. Only sessions with something in them count: if you open lol and leave without typing, nothing is kept, and `lol -c` still finds your last real conversation. Your code and commits are not touched by that.
+**lol keeps 4 sessions per project besides the one you are in.** Starting another deletes the oldest. Only sessions with something in them count: if you open lol and leave without typing, nothing is kept, and `lol -c` still finds your last real conversation. Your code and commits are not touched by that.
 
 `/clear` starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
 
@@ -33,7 +33,7 @@ This creates the worktree `.claude/worktrees/discounts` on the branch `lol/disco
 ```
 $ git worktree list
 /home/me/shop                                  77f806e [main]
-/home/me/shop/.claude/worktrees/empty-average  22e75c6 [lol/empty-average]
+/home/me/shop/.claude/worktrees/discounts      22e75c6 [lol/discounts]
 ```
 It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session. lol does not delete worktrees that a run left behind. When you are done with one:
 ```bash

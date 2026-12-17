@@ -65,4 +65,6 @@ warn mcp: /home/me/shop/.mcp.json: not JSON: syntax error
 - `tmp/lol/`, only if the project has a `tmp/` directory: logs and downloads. Otherwise they go to `~/.cache/lol/`. Files older than 7 days are deleted.
 - `.claude/worktrees/`, only with `lol -w` or when a run needs a second branch.
 
-git does not see either: lol adds both to `.git/info/exclude`, not to your `.gitignore`.
+git does not see either: lol adds both to `.git/info/exclude`; `/init` also writes them into your `.gitignore`, for your teammates.
+
+A big task also commits its plan to `docs/plans/` ([Big tasks](big-tasks.md#what-happens-then)).

@@ -22,7 +22,7 @@ lol: waiting for stdin to close (its text is part of the prompt); if nothing is 
 ## Exit codes
 | Code | Means |
 |---|---|
-| 0 | done, and the judge agreed |
+| 0 | done: the task is finished, or the question answered |
 | 1 | stopped, the report says why |
 | 2 | setup or provider problem: no key, wrong model name, provider down |
 | 3 | `--max-cost` or `--max-turns` reached |
