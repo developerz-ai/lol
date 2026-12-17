@@ -28,7 +28,7 @@ namespace lol::agent {
 class CommandLog;
 class Ownership;
 
-// The final-report shape of prompts/system.md: every required section is there.
+// Is it the final report of prompts/system.md? Its core is there: what changed and what proves it.
 [[nodiscard]] bool is_final_report(std::string_view text);
 
 // What one reply may take: `wanted`, the model's own limit, and never more than a quarter of a

@@ -631,19 +631,44 @@ TEST_CASE("judge: the evidence goes through redaction", "[agent][judge]") {
     CHECK_FALSE(last_text(model.requests().at(0)).contains("SECRET"));
 }
 
-TEST_CASE("run: a report missing sections is sent back before judging", "[agent][judge]") {
+TEST_CASE("run: the form of a report never sends finished work back", "[agent][judge]") {
     Rig rig;
-    rig.model.push(say("Done, all good."));
+    std::string_view said;
+    std::string_view shown;
+    SECTION("a section is missing: lol says so") {
+        said = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0\nDeferred: none";
+        shown = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0\nDeferred: none\n"
+                "Next: not stated";
+    }
+    SECTION("an answer without any stays an answer") {
+        said = "It keeps x in the range.";
+        shown = said;
+    }
+    rig.model.push(say(std::string(said)));
+    rig.judge_model.push(say(verdict_json(true)));
+    const auto result = drive_with_judge(rig, "goal");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == shown);
+    CHECK(rig.model.requests().size() == 1); // no second turn, so no tool call either
+}
+
+TEST_CASE("run: what a claim lacks is proof, and the judge asks for it", "[agent][judge]") {
+    Rig rig;
+    rig.model.push(say("Fixed, all tests pass.\nChanged: calc.py\nVerified: make test"));
+    rig.judge_model.push(say(verdict_json(false, {"run make test and show its exit code"})));
     rig.model.push(say(std::string(kReport)));
     rig.judge_model.push(say(verdict_json(true)));
-    auto result = drive_with_judge(rig, "goal");
-    CHECK(result.status == RunResult::Status::met);
-    auto reqs = rig.model.requests();
-    REQUIRE(reqs.size() == 2);
-    CHECK(last_text(reqs[1]).starts_with(
-        "Your final message is missing the report sections: Changed, Verified, Deferred, Next."));
-    CHECK(rig.judge_model.requests().size() == 1);
-    CHECK(missing_report_sections(kReport).empty());
+    CHECK(drive_with_judge(rig, "goal").status == RunResult::Status::met);
+    const auto turns = rig.model.requests();
+    REQUIRE(turns.size() == 2);
+    CHECK(last_text(turns[1]).contains("run make test and show its exit code"));
+    CHECK_FALSE(last_text(turns[1]).contains("section"));
+}
+
+TEST_CASE("report: what changed and what proves it make a text the report", "[agent]") {
+    CHECK(is_final_report(kReport));
+    CHECK(is_final_report("Changed: a\nVerified: b")); // a server it left running may go on
+    CHECK_FALSE(is_final_report("Waiting for the suite.\nNext: report its result"));
 }
 
 TEST_CASE("run: a judge that fails twice stops the run with the reason", "[agent][judge]") {

@@ -85,16 +85,16 @@ LocalTool done_when_tool(Goal& goal) {
 }
 
 bool is_final_report(std::string_view text) {
-    return missing_report_sections(text).empty();
+    return text.contains("Changed:") && text.contains("Verified:");
 }
 
+namespace {
+
+constexpr std::array<std::string_view, 4> kRequired{"Changed:", "Verified:", "Deferred:", "Next:"};
+
+} // namespace
+
 std::vector<std::string_view> missing_report_sections(std::string_view report) {
-    constexpr std::array kRequired = {
-        std::string_view{"Changed:"},
-        std::string_view{"Verified:"},
-        std::string_view{"Deferred:"},
-        std::string_view{"Next:"},
-    };
     std::vector<std::string_view> missing;
     for (auto s : kRequired) {
         if (report.find(s) == std::string_view::npos) {
@@ -102,6 +102,17 @@ std::vector<std::string_view> missing_report_sections(std::string_view report) {
         }
     }
     return missing;
+}
+
+std::string with_all_sections(std::string report) {
+    const auto missing = missing_report_sections(report);
+    if (missing.size() == kRequired.size()) {
+        return report;
+    }
+    for (const auto section : missing) {
+        report += std::format("\n{}: not stated", section);
+    }
+    return report;
 }
 
 namespace {
@@ -143,7 +154,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     std::string last_text;
     std::vector<std::string> last_gaps;
     bool talked = false;
-    int shape_nudges = 0;
+
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
     for (;;) {
         auto end = co_await agent.run(std::move(prompt));
@@ -161,23 +172,6 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (judging == nullptr) {
             result.status = RunResult::Status::done;
             co_return result;
-        }
-
-        // The report shape is checked by lol, not the judge: a cheap deterministic nudge.
-        if (auto missing = missing_report_sections(end.text);
-            !missing.empty() && shape_nudges < kReportShapeNudges) {
-            ++shape_nudges;
-            std::string names;
-            for (auto m : missing) {
-                names += names.empty() ? std::string(m) : ", " + std::string(m);
-            }
-            prompt = std::format(
-                "Your final message is missing the report sections: {}. Rewrite the final report "
-                "in the shape from the system prompt (Changed, Verified with the commands and "
-                "results, Deferred — \"none\" if none — and Next). Run anything you have not "
-                "verified first.",
-                names);
-            continue;
         }
 
         auto pins = goal.pins();
@@ -223,6 +217,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         observer.on_judge(*verdict);
         result.verdicts.push_back(*verdict);
         if (verdict->met) {
+            result.report = with_all_sections(std::move(result.report));
             result.status = RunResult::Status::met;
             co_return result;
         }
