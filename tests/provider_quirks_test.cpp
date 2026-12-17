@@ -64,6 +64,7 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
         Case{"reasoning is not supported for this model", openrouter, no_or_reasoning},
         Case{"Invalid request: reasoning_content is not allowed in messages", zai, no_replay},
         Case{"Invalid request: reasoning_content must not be passed back", zai, no_replay},
+        Case{"reasoning_content is not allowed when the thinking field is missing", zai, no_replay},
         // A gateway hides the vendor's host; the vendor's own words still ask for the reasoning.
         Case{"The `reasoning_content` in the thinking mode must be passed back to the API.",
              generic,

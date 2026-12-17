@@ -73,9 +73,12 @@ bool mentions(std::string_view body, std::string_view param) {
 
 // Asked for, not refused: "The `reasoning_content` in the thinking mode must be passed back to the
 // API." (DeepSeek), "reasoning_content is missing in assistant tool call message" (Moonshot).
+// Only when reasoning_content itself is what is missing: "… is not allowed when the thinking field
+// is missing" refuses it.
 bool wants_reasoning_back(std::string_view body) {
-    return mentions(body, "reasoning_content") &&
-           (mentions(body, "must be passed back") || mentions(body, "is missing"));
+    return (mentions(body, "reasoning_content") && mentions(body, "must be passed back")) ||
+           mentions(body, "reasoning_content is missing") ||
+           mentions(body, "missing reasoning_content");
 }
 
 } // namespace
