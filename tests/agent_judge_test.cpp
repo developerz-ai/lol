@@ -450,7 +450,7 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
                                  std::string(1150, 'y'));
     CHECK_FALSE(cut.contains("kkk"));
     const auto tail = excerpt("bash", wide + "a");
-    CHECK(tail.contains("…]\n\xc3\xa9"));
+    CHECK(tail.contains(" bytes]\n\xc3\xa9"));
     CHECK(tail.ends_with("\xa9"
                          "a"));
 }
