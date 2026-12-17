@@ -106,7 +106,10 @@ TEST_CASE("ask: a run nobody just started takes the first options, or the earlie
     CHECK(asker.last == wake.decisions());
     const std::vector<Decision> earlier{{.question = "Size?", .answer = "big", .by_user = true}};
     Asking resumed{asker, false, earlier, not_yet, same};
-    CHECK(call(resumed, kOne).result.content.starts_with("1. Size?: big (chosen by the user)"));
+    const auto again = call(resumed, kOne); // another question: no answer from the earlier one
+    CHECK(again.result.is_error);
+    CHECK(again.result.content.contains("a run asks once"));
+    CHECK(again.result.content.contains("1. Size?: big (chosen by the user)"));
     CHECK(resumed.decisions() == earlier);
     CHECK(asker.asked == 0);
 }

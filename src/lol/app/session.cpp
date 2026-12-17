@@ -1861,8 +1861,9 @@ Outcome Session::run(Work work) {
             [this] { return facts_.work_begun(); },
             [this](std::string_view text) { return scrub_text(*scrubber_, text); });
     }
-    const auto decided = [&asking] {
-        return asking ? asking->decisions() : std::vector<agent::Decision>{};
+    // Without `ask` (-p, a woken run) the picks it was started with stay with it.
+    const auto decided = [&asking, &work] {
+        return asking ? asking->decisions() : work.run.decided;
     };
     const auto mark = [&](const std::vector<std::string>& gaps) {
         if (work.wake) {

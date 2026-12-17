@@ -47,9 +47,9 @@ Planned, not built:
 - Failover to another provider, fuel pools and provider credit ([02](02-providers-and-profiles.md)).
 - `[search]` backends other than `url` and `brave` ([15 § 3a](15-contracts.md)).
 - MCP servers from other agents' configs ([08](08-prompts-and-skills.md)) and `/mcp add`.
-- The `ask` tool and the picks `/planx` would offer ([10](10-ui.md)).
 
 Known gaps:
+- `ask` is in the REPL only: `-p`, `--json` and subagents never ask, and a woken or continued run takes the first options ([10](10-ui.md)).
 - `--max-cost` can't count a reply that comes without token usage, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list expires, within 24 h. If the cost of any reply is unknown, the total stays blank.
 - `--json`: the `usage` events add up to less than the run cost ([15 § 6](15-contracts.md)).
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.

@@ -91,7 +91,8 @@ PicksForm::render(std::size_t width, std::chrono::seconds left, const Style& sty
         if (!p.own.empty()) {
             line += "   " + style.paint(Tone::bold, "▸ " + one_line(p.own));
         }
-        if (text::width(line) <= width) {
+        // One row only when the question is whole on it.
+        if (text::width(one_line(p.question)) <= q_cols && text::width(line) <= width) {
             out.push_back(std::move(line));
             continue;
         }

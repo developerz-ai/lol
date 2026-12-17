@@ -81,3 +81,12 @@ TEST_CASE("ui picks: what a model wrote cannot drive the terminal", "[ui]") {
     CHECK_FALSE(out.contains("U0VD"));
     CHECK_FALSE(out.contains('\r'));
 }
+
+TEST_CASE("ui picks: a question wider than its column is shown whole, never cut", "[ui]") {
+    const std::string question =
+        "Should the nightly export also write the archive to the second bucket?";
+    PicksForm form{{{.question = question, .options = {"yes", "no"}}}};
+    const auto out = test::joined(form.render(80, 60s, Style{}));
+    INFO(out);
+    CHECK(out.contains("second bucket?"));
+}

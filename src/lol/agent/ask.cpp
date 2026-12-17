@@ -146,22 +146,21 @@ boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
     bool screen = false;
     {
         const std::scoped_lock lock(mutex_);
-        if (asked_ || work_begun_()) {
+        // Answers from before a stop count as the run's one ask.
+        const bool used = asked_ || !decisions_.empty();
+        if (used || work_begun_()) {
             // A compaction may have dropped the first answers: they come again.
             co_return reply(call,
                             std::format("not asked: {}. Decide it yourself and name the decision "
                                         "in the report.{}",
-                                        asked_ ? "a run asks once" : "the work has begun",
-                                        asked_ && !decisions_.empty()
-                                            ? "\nAlready decided:\n" + told(decisions_)
-                                            : std::string{}),
+                                        used ? "a run asks once" : "the work has begun",
+                                        decisions_.empty()
+                                            ? std::string{}
+                                            : "\nAlready decided:\n" + told(decisions_)),
                             true,
                             false);
         }
         asked_ = true;
-        if (!decisions_.empty()) {
-            co_return reply(call, told(decisions_), false, false); // asked before it was stopped
-        }
         screen = may_ask_;
     }
     std::vector<Decision> decided;
