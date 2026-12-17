@@ -341,13 +341,16 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
             ++ran[step];
         }
     }
+    int again = 0; // steps that ran twice: the kill can catch one in flight, no more
     for (int step = 1; step <= steps; ++step) {
         if (Days::logs(step)) {
             INFO("step " << step << ", killed at " << killed_at);
             CHECK(ran[step] >= 1);
             CHECK(ran[step] <= (step >= killed_at - 1 && step <= killed_at ? 2 : 1));
+            again += ran[step] > 1 ? 1 : 0;
         }
     }
+    CHECK(again <= 1);
     const auto seen = days.seen();
     CHECK(seen.judged_goal);
     CHECK(seen.forgotten == 0);
