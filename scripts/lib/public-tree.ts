@@ -70,11 +70,11 @@ const b = 'BEGIN';
 const keyRe = new RegExp(`-----${b} ([A-Z]+ )?PRIVATE KEY-----`);
 const tokenRe =
   /(sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{32,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})/;
-// The ssh, aws, gnupg and config dot-dirs of a home (written ~, $HOME or ${HOME}, quoted or
-// not), config only outside a public tool's dir: a model's own text in an eval transcript once
-// leaked one this way.
+// The ssh, aws, gnupg and config dot-dirs of a home (written ~, $HOME or ${HOME}, bare, quoted
+// or JSON-escaped), config only outside a public tool's dir: a model's own text in an eval
+// transcript once leaked one this way.
 const privatePathRe =
-  /(?:^|[^A-Za-z0-9_.~-])(?:~|"?\$HOME"?|"?\$\{HOME\}"?)\/\.(ssh|aws|gnupg|config)\b(?:\/([^\s/'"`)]*))?/gm;
+  /(?:^|[^A-Za-z0-9_.~-])(?:~|(?:\\?")?\$(?:HOME|\{HOME\})(?:\\?")?)\/\.(ssh|aws|gnupg|config)\b(?:\/([^\s/'"`)]*))?/gm;
 /** Config dirs of public tools the docs name (~/.config/<dir>), and <placeholders>. */
 const PUBLIC_CONFIG_DIRS: ReadonlySet<string> = new Set(['opencode', 'lol', 'fish', 'agents']);
 const publicConfig = (dir: string): boolean =>

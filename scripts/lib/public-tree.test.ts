@@ -138,6 +138,11 @@ describe('scanTree private config and secret stores', () => {
     // A shell quotes the variable, not the path.
     expect(rules(`cat "$HOME"/.${'config'}/gh/hosts.yml`)).toEqual([RULES.privatePath]);
     expect(rules(`cat "${['$', '{HOME}'].join('')}"/.ssh/config`)).toEqual([RULES.privatePath]);
+    // The same command inside a JSONL transcript: its quotes are escaped.
+    for (const homeRef of ['$HOME', ['$', '{HOME}'].join('')])
+      expect(rules(JSON.stringify({ text: `cat "${homeRef}"/.${'config'}/gh/hosts.yml` }))).toEqual(
+        [RULES.privatePath],
+      );
     expect(rules(`source ${tilde}/.config/someone-tools/env`)).toEqual([RULES.privatePath]);
   });
 
