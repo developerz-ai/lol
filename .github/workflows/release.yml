@@ -1,6 +1,7 @@
 # Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
 # linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
-# install.sh + `lol update` checked against the published release on four distros per arch.
+# install.sh + `lol update` checked against the published release on four distros per arch. Before
+# publishing, the previous release's own `lol update` must take the new files (old-update).
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
 # the `build` job alone: a broken or oversized release build shows before a tag, and main's run
 # warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
@@ -94,9 +95,104 @@ jobs:
           path: dist/*.gz
           if-no-files-found: error
 
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v') # the only job with the signing key and write access
+  sign:
+    if: startsWith(github.ref, 'refs/tags/v') # the only job with the signing key
     needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: dist, merge-multiple: true }
+      # One candidate set per gzip level, each with its own signed SHA256SUMS: which ones the
+      # previous release's `lol update` takes is known only by running it (old-update), and it
+      # runs where this key is not. lol 0.1.0 refuses some streams that gzip -9 writes.
+      - name: Candidates, checksums + Ed25519 signatures
+        env:
+          LOL_RELEASE_SIGNING_KEY: ${{ secrets.LOL_RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "$LOL_RELEASE_SIGNING_KEY" || { echo "secret LOL_RELEASE_SIGNING_KEY is not set" >&2; exit 1; }
+          key="$RUNNER_TEMP/release-key.pem"
+          ( umask 077; printf '%s\n' "$LOL_RELEASE_SIGNING_KEY" > "$key" )
+          trap 'shred -u "$key"' EXIT
+          # The key that verifies is the one install.sh (and pubkey.hpp) ships: prove they match.
+          sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' install.sh | tr -d "'" | sed 's/^pubkey=//' > "$RUNNER_TEMP/pub.pem"
+          for level in 9 8 7 6 5 4 3 2 1; do
+            c="candidates/$level"
+            mkdir -p "$c"
+            cp install.sh dist/*.tar.gz "$c/"
+            for target in linux-x86_64 linux-aarch64; do
+              gzip -dc "dist/lol-$target.gz" | gzip "-$level" -n > "$c/lol-$target.gz"
+            done
+            ( cd "$c" && sha256sum -- *.gz install.sh > SHA256SUMS )
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$c/SHA256SUMS" -out "$c/SHA256SUMS.sig"
+            openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in "$c/SHA256SUMS" -sigfile "$c/SHA256SUMS.sig"
+          done
+          cmp candidates/9/lol-linux-x86_64.gz dist/lol-linux-x86_64.gz # gzip -9n is what build wrote
+          cat candidates/9/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidates
+          path: candidates
+          retention-days: 1
+          if-no-files-found: error
+
+  old-update:
+    # The previous release's own binary runs its own `lol update` against a fake GitHub serving
+    # each candidate set: no copy of its code, so whatever its updater does is what is checked.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: sign
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 } # the previous release's install.sh names the key it was signed with
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/download-artifact@v8
+        with: { name: candidates, path: candidates }
+      - name: The previous release's lol update takes which candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          levels="9 8 7 6 5 4 3 2 1"
+          # A failed lookup fails the step: it must never read as "no earlier release".
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
+            --json tagName --jq '.[].tagName')
+          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
+          if [ -z "$prev" ]; then
+            echo "::notice::no earlier release: every candidate passes"
+            for l in $levels; do echo "candidates/$l"; done > "passed-$TARGET"
+          else
+            mkdir old && cd old
+            gh release download "$prev" --repo "$GITHUB_REPOSITORY" -p "lol-$TARGET.gz" -p SHA256SUMS -p SHA256SUMS.sig
+            git show "$prev:install.sh" | sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' | tr -d "'" | sed 's/^pubkey=//' > pub.pem
+            openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+            sha256sum -c --ignore-missing SHA256SUMS
+            gzip -dc "lol-$TARGET.gz" > lol && chmod 755 lol
+            cd ..
+            # Exit 1 when it takes none: the run stops before anything is published.
+            set --
+            for l in $levels; do set -- "$@" "candidates/$l"; done
+            bun scripts/old-update.ts --old old/lol --tag "$GITHUB_REF_NAME" "$@" > "passed-$TARGET"
+          fi
+          cat "passed-$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: passed-${{ matrix.target }}
+          path: passed-${{ matrix.target }}
+          retention-days: 1
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v') # the only job with write access
+    needs: old-update
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the release
@@ -107,23 +203,21 @@ jobs:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 } # release notes read the commits since the previous tag
       - uses: actions/download-artifact@v8
-        with: { path: dist, merge-multiple: true }
-      - name: Checksums + Ed25519 signature
-        env:
-          LOL_RELEASE_SIGNING_KEY: ${{ secrets.LOL_RELEASE_SIGNING_KEY }}
+        with: { name: candidates, path: candidates }
+      - uses: actions/download-artifact@v8
+        with: { pattern: passed-*, path: passed, merge-multiple: true }
+      - name: The first candidate every arch's old lol takes
         run: |
-          test -n "$LOL_RELEASE_SIGNING_KEY" || { echo "secret LOL_RELEASE_SIGNING_KEY is not set" >&2; exit 1; }
-          cd dist
-          cp ../install.sh .
-          sha256sum -- *.gz install.sh > SHA256SUMS
-          cat SHA256SUMS
-          key="$RUNNER_TEMP/release-key.pem"
-          ( umask 077; printf '%s\n' "$LOL_RELEASE_SIGNING_KEY" > "$key" )
-          trap 'shred -u "$key"' EXIT
-          openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig
-          # The key that verifies is the one install.sh (and pubkey.hpp) ships: prove they match.
-          sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' ../install.sh | tr -d "'" | sed 's/^pubkey=//' > "$RUNNER_TEMP/pub.pem"
-          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+          for level in 9 8 7 6 5 4 3 2 1; do
+            if grep -qx "candidates/$level" passed/passed-linux-x86_64 && grep -qx "candidates/$level" passed/passed-linux-aarch64; then
+              echo "gzip -$level"
+              mv "candidates/$level" dist
+              cat dist/SHA256SUMS
+              exit 0
+            fi
+          done
+          echo "no gzip level is taken by the previous release on both arches" >&2
+          exit 1
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/*.gz
@@ -158,12 +252,18 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: install.sh + lol update on ${{ matrix.image }}
+      - name: install.sh + lol update on ${{ matrix.image }}, and from the previous release
         env:
+          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
         run: |
+          # The full release before this one, as most people run it: its `lol update` must reach this.
+          # A failed lookup fails the step: it must never read as "no earlier release".
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
+            --json tagName --jq '.[].tagName')
+          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
           image=$(sh ci/pull-image.sh "${{ matrix.image }}")
-          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e GITHUB_TOKEN "$image" sh -euc '
+          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e PREV="$prev" -e GITHUB_TOKEN "$image" sh -euc '
             # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3
             # install.sh needs. Never LOL_SKIP_SIGNATURE: the signature is what this job proves.
             case "$(. /etc/os-release && echo "$ID")" in
@@ -179,5 +279,13 @@ jobs:
             test "$("$lol" -v)" = "lol ${TAG#v}"
             case "$TAG" in *-*) pre=--pre ;; *) pre= ;; esac
             "$lol" update $pre | tee /tmp/update.out
+            grep -q "is up to date" /tmp/update.out
+            if [ -z "$PREV" ]; then echo "no earlier release to update from"; exit 0; fi
+            HOME=/tmp/prev LOL_VERSION="$PREV" sh /src/install.sh >/tmp/prev.out 2>&1 || { cat /tmp/prev.out; exit 1; }
+            old=/tmp/prev/.local/bin/lol
+            test "$("$old" -v)" = "lol ${PREV#v}"
+            HOME=/tmp/prev "$old" update $pre
+            test "$("$old" -v)" = "lol ${TAG#v}"
+            HOME=/tmp/prev "$old" update $pre | tee /tmp/update.out
             grep -q "is up to date" /tmp/update.out
           '
