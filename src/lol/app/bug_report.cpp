@@ -137,7 +137,7 @@ Setup read_setup(const std::optional<store::Paths>& paths, const config::Scrubbe
     setup.providers = config::all_providers(parsed, lookup);
     // A running lol's own scrubber (`known`) has its `!command` keys: they are not run again. The
     // file's literal and `$VAR` keys are read either way, as they may have changed since.
-    config::KeyResolver keys(lookup, config::shell_runner(kAskLimit));
+    config::KeyResolver keys(lookup, config::shell_runner({}, kAskLimit));
     const auto resolve = [&](const std::string& spec) {
         if (spec.empty() || (known != nullptr && spec.starts_with('!'))) {
             return false;

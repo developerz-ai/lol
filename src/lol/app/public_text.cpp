@@ -43,6 +43,7 @@ constexpr std::array kShapes{
     "once {}: {e}"sv,
     "parked: every account is out of fuel"sv,
     "prices and limits of {}: {e}"sv,
+    "process guard: {e}; a key command may outlive a Ctrl-C"sv,
     "provider {}: {e}"sv,
     "pulse: {e}"sv,
     "reap: group {n} ({}) survived SIGKILL"sv,
