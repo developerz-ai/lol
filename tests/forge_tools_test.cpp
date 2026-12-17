@@ -1620,6 +1620,17 @@ TEST_CASE("a bot that says here that it did not review counts as missing", "[too
     CHECK(has(preview.status(), "verdict: green"));
 }
 
+TEST_CASE("a deploy bot's \"Review skipped\" check makes it no reviewer", "[tools][forge]") {
+    auto skipped = bot_check("NEUTRAL");
+    skipped["title"] = "Review skipped";
+    // It comments on every PR, with a preview link.
+    const auto preview = words("Deployment ready: https://example.com/preview");
+    Seen s(with_words(
+        {.here = {}, .merged = {{}, {}, {}}, .check = skipped}, {}, {preview}, {preview}));
+    s.f.gh.on_json({"api", "graphql", "number=7"}, last_pr("comments", preview));
+    CHECK(has(s.status(), "verdict: green"));
+}
+
 TEST_CASE("a green CI job does not take back a refusal by github-actions", "[tools][forge]") {
     auto job = bot_check("SUCCESS");
     job["completedAt"] = "2026-12-14T10:04:30Z";

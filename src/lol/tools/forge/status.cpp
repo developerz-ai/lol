@@ -254,9 +254,9 @@ expect_commenters(GhRunner& gh,
                   const std::filesystem::path& cwd) {
     std::map<std::int64_t, json::value> merged; // by number
     for (const auto& bot : bots) {
-        if (std::ranges::contains(
-                facts.refusals, bot.login, &std::pair<std::string, std::string>::first)) {
-            expect_commenter(facts, bot); // it spoke of a review here
+        // It spoke of a review here; a check's title alone ("Review skipped") is no such word.
+        if (facts.spoke.contains(bot.login)) {
+            expect_commenter(facts, bot);
             continue;
         }
         if (!merged.contains(bot.pr)) {
