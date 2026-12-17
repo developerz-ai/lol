@@ -75,8 +75,10 @@ struct PrFacts {
     std::string url;
     std::string state; // OPEN, MERGED, CLOSED
     std::string head_sha;
-    std::string mergeable;   // MERGEABLE, CONFLICTING, UNKNOWN
-    std::string merge_state; // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
+    std::string base_ref;     // the branch it merges into
+    bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
+    std::string mergeable;    // MERGEABLE, CONFLICTING, UNKNOWN
+    std::string merge_state;  // mergeStateStatus: CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, …
     std::string review_decision;
     bool draft = false;
     std::optional<TimePoint> opened;

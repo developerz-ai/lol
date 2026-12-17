@@ -8,6 +8,8 @@
             "url": "https://github.com/acme/widget/pull/34",
             "state": "OPEN",
             "headRefOid": "feedfacefeedfacefeedfacefeedfacefeedface",
+            "baseRefName": "main",
+            "isMergeQueueEnabled": false,
             "mergeable": "MERGEABLE",
             "mergeStateStatus": "CLEAN",
             "reviewDecision": "APPROVED",

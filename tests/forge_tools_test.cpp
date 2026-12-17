@@ -133,7 +133,11 @@ struct ForgeHarness {
     FakeGhRunner gh; // declared first: outlives the harness and its io_context
     ToolHarness h;
 
-    ForgeHarness() { h.services.gh = &gh; }
+    ForgeHarness() {
+        h.services.gh = &gh;
+        // The head contains the base's tip, unless a test says the base moved.
+        gh.on({"compare/main..."}, {.exit_code = 0, .out = "0\n", .err = {}});
+    }
 };
 
 } // namespace
@@ -449,7 +453,62 @@ TEST_CASE("pr_write merge merges exactly the green head sha", "[tools][forge]") 
     CHECK(f.gh.count("--admin") == 0);
     CHECK(has(r.content, "merge sha 0123456789abcdef0123456789abcdef01234567"));
     CHECK(f.gh.count("api graphql") == 2); // pr_status, then pr_merge's own check right before
+    CHECK(f.gh.count("compare/main...a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 --jq .behind_by") ==
+          1); // built on the base's tip
     CHECK(has(r.content, "branch deleted"));
+}
+
+TEST_CASE("pr_write merge updates, and never merges, a green head the base moved past",
+          "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    f.gh.reset({"compare/main..."}, {.exit_code = 0, .out = "3\n", .err = {}});
+    f.gh.on({"pr update-branch 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(f.gh.count("pr update-branch 12") == 1);
+    CHECK(has(r.content, "main has 3 commit(s) that head a1b2c3d4e lacks"));
+    CHECK(has(r.content, "Updated the branch"));
+    CHECK(has(r.content, "pr {action: \"wait\"}, then merge again"));
+}
+
+TEST_CASE("pr_write merge reports a branch it cannot update, unmerged", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    f.gh.reset({"compare/main..."}, {.exit_code = 0, .out = "1\n", .err = {}});
+    f.gh.on({"pr update-branch 12"},
+            {.exit_code = 1, .out = "", .err = "merge conflict between base and head"});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(has(r.content, "updating the branch failed"));
+    CHECK(has(r.content, "Merge main into the branch"));
+}
+
+TEST_CASE("pr_write merge refuses when it cannot tell whether the base moved", "[tools][forge]") {
+    ForgeHarness f;
+    f.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    f.gh.reset({"compare/main..."}, {.exit_code = 0, .out = "null\n", .err = {}});
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    CHECK(r.is_error);
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(has(r.content, "cannot compare with main"));
+}
+
+TEST_CASE("pr_write merge leaves a base with a merge queue to the queue", "[tools][forge]") {
+    ForgeHarness f;
+    auto v = boost::json::parse(gh_fixture("status_green.json"));
+    v.at("data").at("repository").at("pullRequest").as_object()["isMergeQueueEnabled"] = true;
+    f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    f.gh.on_json({"pr", "view", "12"}, gh_fixture("pr_view_merged.json"));
+    const auto r = f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}});
+    REQUIRE_FALSE(r.is_error);
+    CHECK(f.gh.count("compare/") == 0);
+    CHECK(f.gh.count("pr merge 12") == 1);
 }
 
 TEST_CASE("pr_write merge reports the forge's refusal with the current verdict", "[tools][forge]") {

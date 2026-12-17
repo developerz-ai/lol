@@ -64,7 +64,7 @@ constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minti
 std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
-  number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
+  number url state createdAt headRefOid baseRefName isMergeQueueEnabled mergeable mergeStateStatus reviewDecision isDraft ...reviews
   reviews(last: 50) {{ nodes {{ ...reviewed }} }}
   files(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ path }} }}
   said: reviews(last: 50) {{ nodes {{

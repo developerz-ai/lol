@@ -34,13 +34,16 @@ Never write `until gh pr checks …; sleep` loops: dozens of agents doing it bur
 
 | Verdict | Exit | Do |
 |---|---|---|
-| green | 0 | every check passed (the required ones on this head), developerz.ai reviewed this head with no critical or major finding, no unresolved thread: merge with the printed `gh pr merge … --match-head-commit <sha>` |
+| green | 0 | every check passed (the required ones on this head), developerz.ai reviewed this head with no critical or major finding, no unresolved thread: merge with the printed `bin/pr-merge <pr>`, never a raw `gh pr merge` (below) |
 | failing | 1 | fix from the error lines it prints (each failed job's, deduped), push, wait again |
 | infra | 1 | the failed jobs never ran: re-run them (`gh run rerun --failed`), nothing to fix |
 | threads | 1 | findings or unresolved review threads: fix each valid finding, write every answer (fixed, or why not) into a JSON file and post them all with `bin/pr-reply <pr> --file replies.json` (batched; one REST call per reply trips GitHub's secondary rate limit), push |
 | unmergeable | 1 | conflicts (rebase onto `origin/main`) or the PR is closed |
 | stalled | 1 | no check registered for 15 minutes, or pending for 2 hours: look at the Actions tab |
 | pending | 2 | still running at the timeout: call it again |
+
+## Merging: `bin/pr-merge`
+Two PRs can each pass CI alone and break `main` together when they merge minutes apart: one changes a signature, the other adds a caller, and no run saw both. `bin/pr-merge <pr> [--timeout 2h]` merges only a head that contains `main`'s current tip, so the CI that passed was built on top of `main` as it is now. When `main` moved, it runs `gh pr update-branch` (a merge commit, never a force-push), waits for green again by `bin/pr-wait`'s rule, and checks again. It merges with `--match-head-commit`, so a push in between makes GitHub refuse the merge. Exit 0 merged (it prints the merge sha), 1 not green or refused, 2 timed out.
 
 `bin/pr-wait` and `bin/pr-resolve` are bootstrap helpers: once lol v0.1.0 ships, this repo's PR loop uses lol's own forge tools and they go.
 

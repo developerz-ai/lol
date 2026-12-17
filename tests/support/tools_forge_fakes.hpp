@@ -60,6 +60,12 @@ public:
         rules_.push_back(Rule{.needles = std::move(needles), .outputs = {std::move(out)}});
     }
 
+    // Answers these needles with `out` alone, in place of whatever was queued for them.
+    void reset(const std::vector<std::string>& needles, Output out) {
+        std::erase_if(rules_, [&](const Rule& r) { return r.needles == needles; });
+        on(needles, std::move(out));
+    }
+
     void on_json(std::vector<std::string> needles, std::string json, int exit_code = 0) {
         on(std::move(needles), Output{.exit_code = exit_code, .out = std::move(json), .err = {}});
     }
