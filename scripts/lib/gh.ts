@@ -76,6 +76,15 @@ const THREADS_QUERY = `query($owner:String!,$name:String!,$pr:Int!,$endCursor:St
       nodes{id isResolved path line comments(last:1){totalCount nodes{author{login}}}
         opening:comments(first:1){nodes{fullDatabaseId}}}}}}}`;
 
+const BODIES_QUERY = `query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){
+  repository(owner:$owner,name:$name){pullRequest(number:$pr){
+    reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
+      nodes{id comments(last:100){nodes{body}}}}}}}`;
+
+/** A comment body as compared for "already posted": GitHub may store CRLF and trim the ends. */
+export const sameBody = (a: string, b: string): boolean =>
+  a.replace(/\r\n/g, '\n').trim() === b.replace(/\r\n/g, '\n').trim();
+
 /** One mutation answering many threads, an alias each (r0, r1, …): one request, not one each. */
 export function replyMutation(items: readonly ReplyItem[]): {
   query: string;
@@ -233,13 +242,13 @@ export class Gh {
     return newest;
   }
 
-  /** Every review thread, all pages (GraphQL, 100 per page). */
-  async threads(pr: number): Promise<(Thread & { resolved: boolean })[]> {
+  /** One paginated query over the PR's review threads: the `--jq` output, a JSON line each. */
+  private async threadPages(pr: number, query: string, jq: string): Promise<string> {
     const repo = (
       await this.call(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])
     ).trim();
     const [owner, name] = repo.split('/');
-    const out = await this.call([
+    return this.call([
       'api',
       'graphql',
       '--paginate',
@@ -250,10 +259,19 @@ export class Gh {
       '-F',
       `pr=${pr}`,
       '-f',
-      `query=${THREADS_QUERY}`,
+      `query=${query}`,
       '--jq',
-      '.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, path, line, comments: .comments.totalCount, lastAuthor: (.comments.nodes[0].author.login // ""), firstComment: (.opening.nodes[0].fullDatabaseId // "")} | @json',
+      `.data.repository.pullRequest.reviewThreads.nodes[] | ${jq} | @json`,
     ]);
+  }
+
+  /** Every review thread, all pages (GraphQL, 100 per page). */
+  async threads(pr: number): Promise<(Thread & { resolved: boolean })[]> {
+    const out = await this.threadPages(
+      pr,
+      THREADS_QUERY,
+      '{id, isResolved, path, line, comments: .comments.totalCount, lastAuthor: (.comments.nodes[0].author.login // ""), firstComment: (.opening.nodes[0].fullDatabaseId // "")}',
+    );
     const seen = new Set<string>();
     const threads: (Thread & { resolved: boolean })[] = [];
     for (const text of out.split('\n')) {
@@ -280,6 +298,18 @@ export class Gh {
       });
     }
     return threads;
+  }
+
+  /** The bodies of each review thread's comments (its newest 100), by thread id. */
+  async threadBodies(pr: number): Promise<Map<string, string[]>> {
+    const out = await this.threadPages(pr, BODIES_QUERY, '{id, bodies: [.comments.nodes[].body]}');
+    const bodies = new Map<string, string[]>();
+    for (const text of out.split('\n')) {
+      if (text.trim() === '') continue;
+      const t = JSON.parse(text) as { id: string; bodies: string[] };
+      if (!bodies.has(t.id)) bodies.set(t.id, t.bodies); // pages can repeat a thread
+    }
+    return bodies;
   }
 
   /** The login gh is authenticated as. */

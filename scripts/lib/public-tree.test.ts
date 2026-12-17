@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { parseWords, RULES, scanTree, type TreeEntry } from './public-tree';
+import { localLoginWords, parseWords, RULES, scanTree, type TreeEntry } from './public-tree';
 
 // Fragments, so this file never matches the rules it tests.
 const domain = 'developerz';
@@ -7,6 +7,8 @@ const owner = 'sebyx07';
 const b = 'BEGIN';
 const home = '/ho' + 'me';
 const at = '@';
+const tilde = '~';
+const secrets = 'secr' + 'ets';
 
 const scan = (content: TreeEntry['content'], path = 'a.md', words: string[] = []): string[] =>
   scanTree([{ path, content }], words);
@@ -119,6 +121,63 @@ describe('scanTree findings', () => {
     expect(rules('# runs on QUIMTEL', 'a.md', ['quimtel'])).toEqual([RULES.word]);
     expect(rules('zorblax-io and quim', 'a.md', ['quimtel', 'zorblax.io'])).toEqual([]);
     expect(rules('# runs on QUIMTEL')).toEqual([]);
+  });
+});
+
+describe('scanTree private config and secret stores', () => {
+  test('a home-relative path into private config is flagged, in every spelling of home', () => {
+    for (const homeRef of [tilde, '$HOME', ['$', '{HOME}'].join('')])
+      for (const place of [
+        '.ssh/id_ed25519',
+        '.aws/credentials',
+        '.gnupg/',
+        '.config/gh/hosts.yml',
+      ])
+        expect(rules(`cat ${homeRef}/${place}`)).toEqual([RULES.privatePath]);
+    expect(rules(`see ${tilde}/.ssh`)).toEqual([RULES.privatePath]);
+    expect(rules(`source ${tilde}/.config/someone-tools/env`)).toEqual([RULES.privatePath]);
+  });
+
+  test("public tools' config dirs and placeholders under ~/.config are allowed", () => {
+    expect(
+      rules(
+        `${tilde}/.config/opencode/AGENTS.md ${tilde}/.config/lol/config.toml ` +
+          `$HOME/.config/fish/config.fish ${tilde}/.config/agents/skills ${tilde}/.config/<prog>.options`,
+      ),
+    ).toEqual([]);
+    expect(rules(`${tilde}/.lol/AGENTS.md ${tilde}/.claude/skills and a/.ssh/x`)).toEqual([]);
+  });
+
+  test('a secret-store file name is flagged, as text or as a tracked path; a sample is not', () => {
+    expect(rules(`source ${tilde}/pc/${secrets}.env`)).toEqual([RULES.secretFile]);
+    expect(rules(`load ${secrets}.yaml and ${secrets.slice(0, -1)}.json`)).toEqual([
+      RULES.secretFile,
+    ]);
+    expect(rules('X=1', `ops/${secrets}.env`)).toEqual([RULES.secretFile]);
+    // A test fixture named like a secret but in plain text is a fixture, not a store.
+    expect(rules(`write ${secrets.slice(0, -1)}.txt`)).toEqual([]);
+    expect(rules(`copy ${secrets}.env.example, see ${secrets}.md and my${secrets}.env.d`)).toEqual(
+      [],
+    );
+  });
+});
+
+describe('localLoginWords', () => {
+  // Built at runtime: no login name is ever written into the tree.
+  const login = ['qz', 'login', String(7 * 6)].join('');
+
+  test("a local run adds the login, from USER or the OS account; it then flags the login's text", () => {
+    expect(localLoginWords({ USER: login }, () => 'other')).toEqual([login]);
+    expect(localLoginWords({}, () => login)).toEqual([login]);
+    expect(
+      rules(`ran by ${login.toUpperCase()}`, 'a.md', localLoginWords({ USER: login })),
+    ).toEqual([RULES.word]);
+  });
+
+  test("CI and generic accounts add nothing: CI's runner home stays allowed", () => {
+    expect(localLoginWords({ CI: 'true', USER: login }, () => login)).toEqual([]);
+    for (const generic of ['runner', 'root', 'user', 'me', ''])
+      expect(localLoginWords({ USER: generic }, () => generic)).toEqual([]);
   });
 });
 

@@ -18,6 +18,12 @@ describe('check-public-tree', () => {
         cpSync(join(import.meta.dir, 'lib', `${lib}.ts`), join(dir, 'scripts', 'lib', `${lib}.ts`));
       }
       writeFileSync(join(dir, 'notes.md'), `mail jane${'@'}corp.io\n`);
+      // The local login, built at runtime so no name is written into the tree.
+      const login = ['qz', 'login', String(7 * 6)].join('');
+      writeFileSync(
+        join(dir, 'run.jsonl'),
+        `{"text":"as ${login}, sourced ~/tools/${'secr'}ets.env"}\n`,
+      );
       symlinkSync('/ho' + 'me/someone/x', join(dir, 'link'));
       const env = {
         HOME: dir,
@@ -29,6 +35,8 @@ describe('check-public-tree', () => {
         GIT_INDEX_FILE: undefined,
         GIT_DIR: undefined,
         PUBLIC_TREE_PRIVATE_WORDS: undefined,
+        CI: undefined,
+        USER: login,
       };
       for (const argv of [
         ['git', 'init', '-q'],
@@ -43,10 +51,14 @@ describe('check-public-tree', () => {
         env,
       });
       expect(result.code).toBe(1);
-      expect(result.stderr).toContain('scanned 6 tracked files and 1 symlink targets');
+      expect(result.stderr).toContain('scanned 7 tracked files and 1 symlink targets');
       expect(result.stderr).toContain("link: someone's home directory\n");
       expect(result.stderr).toContain('notes.md: email address\n');
+      expect(result.stderr).toContain('run.jsonl: private word\n');
+      expect(result.stderr).toContain('run.jsonl: secret-store file\n');
+      expect(result.stderr).toContain('1 private words, the local login included');
       expect(result.stderr).not.toContain('corp.io');
+      expect(result.stderr).not.toContain(login);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

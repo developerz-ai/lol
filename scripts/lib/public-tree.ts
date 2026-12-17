@@ -4,6 +4,8 @@
 // A finding names the file and the rule, never the matched text: CI logs are public. The patterns
 // are assembled from fragments, so neither this file nor its tests match themselves.
 
+import { userInfo } from 'node:os';
+
 export interface TreeEntry {
   readonly path: string;
   readonly content: Uint8Array | string;
@@ -22,6 +24,8 @@ export const RULES = {
   vendored: 'third-party source dir (use a vcpkg port)',
   binary: 'archive or binary library (vcpkg downloads deps)',
   word: 'private word',
+  privatePath: 'home-relative path to private config',
+  secretFile: 'secret-store file',
 } as const;
 
 const domain = 'developerz';
@@ -66,6 +70,18 @@ const b = 'BEGIN';
 const keyRe = new RegExp(`-----${b} ([A-Z]+ )?PRIVATE KEY-----`);
 const tokenRe =
   /(sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{32,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})/;
+// The ssh, aws, gnupg and config dot-dirs of a home (written ~, $HOME or ${HOME}), config only
+// outside a public tool's dir: a model's own text in an eval transcript once leaked one this way.
+const privatePathRe =
+  /(?:^|[^A-Za-z0-9_.~-])(?:~|\$HOME|\$\{HOME\})\/\.(ssh|aws|gnupg|config)\b(?:\/([^\s/'"`)]*))?/gm;
+/** Config dirs of public tools the docs name (~/.config/<dir>), and <placeholders>. */
+const PUBLIC_CONFIG_DIRS: ReadonlySet<string> = new Set(['opencode', 'lol', 'fish', 'agents']);
+const publicConfig = (dir: string): boolean =>
+  dir === '' || dir.startsWith('<') || PUBLIC_CONFIG_DIRS.has(dir);
+// A secret store by name (secret or secrets, dot env, json, yaml or toml), as text or as a
+// tracked file; not its .example, .sample or .template.
+const secretFileRe =
+  /(?:^|[^A-Za-z0-9_-])\.?secrets?\.(?:env|ya?ml|json|toml)(?![A-Za-z0-9_-]|\.(?:example|sample|template)\b)/m;
 const vendoredPathRe = /(^|\/)(third_party|third-party|vendor|vendored)\//;
 const binaryPathRe =
   /\.(tar|tgz|tar\.gz|tar\.xz|tar\.bz2|zip|7z|a|so|so\.[0-9.]+|o|dylib|dll|lib|jar)$/;
@@ -76,6 +92,47 @@ export function parseWords(raw: string | undefined): string[] {
     .split(/[,\n]/)
     .map((word) => word.trim())
     .filter((word) => word !== '');
+}
+
+/** Accounts every machine or CI image has: never anyone's name, and CI's paths are allowed. */
+const GENERIC_LOGINS: ReadonlySet<string> = new Set([
+  'runner',
+  'root',
+  'user',
+  'app',
+  'you',
+  'me',
+  'ubuntu',
+  'admin',
+  'node',
+  'build',
+  'builder',
+  'ci',
+  'dev',
+  'test',
+  'vagrant',
+]);
+
+/**
+ * The local login as a private word for a run outside CI ($USER, else the OS account): the bare
+ * name is the leak no path rule sees. It lives in this process only, never in a file. CI runs as
+ * a generic account and reads its words from the PUBLIC_TREE_PRIVATE_WORDS secret instead.
+ */
+export function localLoginWords(
+  env: Readonly<Record<string, string | undefined>>,
+  osLogin: () => string = () => userInfo().username,
+): string[] {
+  if ((env['CI'] ?? '') !== '') return [];
+  let login = env['USER'] ?? '';
+  if (login === '') {
+    try {
+      login = osLogin();
+    } catch {
+      return []; // no passwd entry (a container's arbitrary uid): no name to leak
+    }
+  }
+  login = login.trim();
+  return login.length < 3 || GENERIC_LOGINS.has(login.toLowerCase()) ? [] : [login];
 }
 
 const latin1 = new TextDecoder('latin1');
@@ -103,6 +160,13 @@ function textRules(text: string, words: readonly string[]): string[] {
     }
   }
   if (scratchRe.test(text)) found.push(RULES.scratch);
+  for (const m of matches(privatePathRe, text)) {
+    if (m[1] !== 'config' || !publicConfig(m[2] ?? '')) {
+      found.push(RULES.privatePath);
+      break;
+    }
+  }
+  if (secretFileRe.test(text)) found.push(RULES.secretFile);
   for (const m of matches(hostRe, text)) {
     if (!hostOkRe.test(m[0]) && !reservedHost(m[0])) {
       found.push(RULES.host);
@@ -134,6 +198,7 @@ export function scanEntry(entry: TreeEntry, words: readonly string[]): string[] 
   const rules: string[] = [];
   if (vendoredPathRe.test(entry.path)) rules.push(RULES.vendored);
   if (binaryPathRe.test(entry.path)) rules.push(RULES.binary);
+  if (secretFileRe.test(entry.path)) rules.push(RULES.secretFile);
   const bytes =
     typeof entry.content === 'string' ? new TextEncoder().encode(entry.content) : entry.content;
   // grep -I: a NUL byte makes a file binary. A link target is a string, never binary.
