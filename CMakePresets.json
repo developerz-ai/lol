@@ -30,13 +30,13 @@
       "name": "asan",
       "displayName": "ASan + UBSan (+ LSan), -Werror: the gate",
       "inherits": "debug",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "address,undefined", "LOL_WERROR": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG", "LOL_SANITIZE": "address,undefined", "LOL_WERROR": "ON" }
     },
     {
       "name": "tsan",
       "displayName": "TSan: strand and subagent races",
       "inherits": "debug",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "LOL_SANITIZE": "thread", "LOL_WERROR": "ON" }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG", "LOL_SANITIZE": "thread", "LOL_WERROR": "ON" }
     },
     {
       "name": "dist-linux",

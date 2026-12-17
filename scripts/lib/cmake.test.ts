@@ -35,7 +35,8 @@ describe('cmake configure: stale vcpkg toolchain', () => {
     oldToolchain = join(root, 'old-fleet', 'vcpkg', 'scripts', 'buildsystems', 'vcpkg.cmake');
     mkdirSync(dirname(currentToolchain), { recursive: true });
     writeFileSync(currentToolchain, '# fake vcpkg toolchain\n');
-    env = { GITHUB_ACTIONS: 'true', VCPKG_ROOT: currentVcpkg };
+    // Hold a slot so the fake command is identical whether or not `heavy` is installed.
+    env = { GITHUB_ACTIONS: 'true', VCPKG_ROOT: currentVcpkg, ULTIMATE_HEAVY_HOLD: '/x' };
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -53,7 +54,6 @@ describe('cmake configure: stale vcpkg toolchain', () => {
     );
     return dir;
   };
-
   const runConfigure = (always: boolean, environment: Record<string, string | undefined> = env) => {
     const fake = fakeRunner(() => ({}));
     const steps = new Steps({

@@ -39,8 +39,7 @@ const std::set<std::string> kRead{"read",
                                   "mcp_list_tools",
                                   "mcp_describe_tools",
                                   "mcp_fetch_result"};
-const std::set<std::string> kWrite{
-    "bash", "edit", "write", "todo", "undo", "done_when", "pr_write"};
+const std::set<std::string> kWrite{"bash", "edit", "write", "todo", "done_when", "pr_write"};
 const std::set<std::string> kGated{"mcp_call"};
 
 // The surface the main agent sees: every built-in (forge and done_when on) plus the MCP gateway.

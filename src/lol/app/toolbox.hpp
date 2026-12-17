@@ -40,7 +40,6 @@ public:
 
     // The named agent's per-turn tool guards start over; every other agent's stay.
     void begin_turn(std::string_view agent) override;
-    void begin_step(std::string_view agent) override;
     [[nodiscard]] std::filesystem::path cwd(std::string_view agent,
                                             const std::filesystem::path& start) override;
     [[nodiscard]] std::shared_ptr<tools::Reminders> reminders(std::string_view agent) override;

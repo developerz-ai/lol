@@ -208,7 +208,10 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
 
     std::string prompt = run.prompt;
     if (::isatty(STDIN_FILENO) == 0) {
-        auto piped = read_piped_stdin(kMaxStdin);
+        auto piped = read_piped_stdin(kMaxStdin, [] {
+            tell_stderr("lol: waiting for stdin to close (its text is part of the prompt); "
+                        "if nothing is piped in, start lol with </dev/null\n");
+        });
         if (!piped) {
             return setup_failed({.exit = Exit::config, .message = piped.error(), .fix = {}});
         }

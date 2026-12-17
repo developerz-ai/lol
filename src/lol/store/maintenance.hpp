@@ -22,11 +22,6 @@ struct JobResult {
 // background on the first start after kv.maintenance_at is over 24 h old. Every job is
 // idempotent, safe on an empty DB, and deletes only inside ~/.lol, <repo>/tmp/lol/ and the lol
 // cache dir: worktrees and branches are the user's to remove.
-// A deleted session's directory under `~/.lol/snap/`: unlinks undo's records and the copies they
-// name, then the directory when that left it empty. Whatever else is in it stays, and with a
-// record that cannot be read all of it does. True = the directory is gone.
-[[nodiscard]] Result<bool> remove_snapshots(const std::filesystem::path& dir);
-
 class Maintenance {
 public:
     static constexpr std::chrono::hours kEvery{24};
@@ -43,8 +38,6 @@ public:
 
     // Latest-4 per repo; drops sessions whose repo dir (or cwd outside a repo) is gone.
     [[nodiscard]] Result<std::string> sessions();
-    // Deletes ~/.lol/snap/<session>/ of deleted sessions.
-    [[nodiscard]] Result<std::string> snapshots();
     // Deletes files older than 7 days in each known tmp/lol/ and the cache dir.
     [[nodiscard]] Result<std::string> scratch();
     // Deletes heavy_slots/heavy_queue rows whose pid is dead.

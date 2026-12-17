@@ -21,7 +21,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <format>
+#include <limits>
 
 namespace lol::agent {
 
@@ -369,6 +371,34 @@ std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call)
     return std::nullopt;
 }
 
+void Agent::record_call(const provider::ToolCall& call,
+                        const CallOutcome& outcome,
+                        std::uint64_t started) {
+    const bool bash = call.name == "bash";
+    auto output = excerpt(call.name, outcome.result.content);
+    if (outcome.image) {
+        output += limits_.images == false ? "\n[the model cannot see pictures: not shown to it]"
+                  : limits_.images        ? "\n[the picture itself was shown to the model]"
+                                          : "\n[the picture was sent; whether the model can see "
+                                            "pictures is not known]";
+    }
+    // `exit=0 (12 ms)`: the same result took another time.
+    const std::string_view text = outcome.result.content;
+    const auto timed = bash ? std::min(text.size(), text.find('\n')) : 0;
+    const bool looked = call.name == "read" || call.name == "grep" || call.name == "glob" || bash;
+    const auto code = bash ? bash_exit_code(outcome.result.content) : std::nullopt;
+    services_.commands->record(CommandRecord{
+        .agent = spec_.name,
+        .command = bash ? string_arg(call, "command") : boost::json::serialize(call.args),
+        .exit_code = code.value_or(outcome.result.is_error ? 1 : 0),
+        // Only what was looked up in the tree, or ran on it, can be out of date.
+        .epoch = looked ? started : std::numeric_limits<std::uint64_t>::max(),
+        // A command that went to the background has no exit code yet.
+        .tool = bash && !code ? "bash (no exit code)" : call.name,
+        .output = std::move(output),
+        .result = fnv1a(text.substr(timed))});
+}
+
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
     services_.observer.on_tool(spec_.name, call);
     CallOutcome outcome;
@@ -380,11 +410,8 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call) {
         const auto started_epoch = services_.commands != nullptr ? services_.commands->epoch() : 0;
         outcome = co_await services_.tools.call(call, CallContext{spec_.name, services_.cwd});
         outcome.result.call_id = call.id;
-        if (call.name == "bash" && services_.commands != nullptr) {
-            if (auto code = bash_exit_code(outcome.result.content)) {
-                services_.commands->record(
-                    CommandRecord{spec_.name, string_arg(call, "command"), *code, started_epoch});
-            }
+        if (services_.commands != nullptr) {
+            record_call(call, outcome, started_epoch);
         }
         // A successful state-changing call starts a new situation at once: identical reads or
         // test runs after it, even later in the same reply, are not a loop.
@@ -690,7 +717,6 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         for (const auto& c : calls) {
             ptrs.push_back(&c);
         }
-        services_.tools.begin_step(spec_.name);
         auto outcomes = co_await run_calls(ptrs);
 
         std::vector<std::string> reminders;

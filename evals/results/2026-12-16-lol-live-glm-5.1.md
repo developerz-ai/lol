@@ -63,7 +63,7 @@ Bold is over budget; two values are two runs.
 
 ## Tool selection
 
-[2026-12-15-tool-selection-glm-5.3.md](2026-12-15-tool-selection-glm-5.3.md) ($0.04) used the tool names from before #38. Do not compare it with a run on the current tools.
+[2026-12-15-tool-selection-glm-5.3.md](2026-12-15-tool-selection-glm-5.3.md) ($0.04) used the tool names from before #38. Do not compare it with a run on the current tools. That run is [2026-12-16-tool-selection-glm-5.3.md](2026-12-16-tool-selection-glm-5.3.md) ($0.07).
 
 ## Left for the owner
 

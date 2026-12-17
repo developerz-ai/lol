@@ -5,12 +5,17 @@
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/repl.hpp"
 #include "support/scripted_model.hpp"
 
+#include <SQLiteCpp/Column.h>
+#include <SQLiteCpp/Statement.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -75,6 +80,37 @@ Stored newest(const LolWorld& world) {
 
 std::vector<lol::store::StoredMessage> stored_messages(const LolWorld& world) {
     return newest(world).messages;
+}
+
+// The ids lol.db holds, used or not, oldest first.
+std::vector<std::int64_t> rows(const LolWorld& world) {
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    SQLite::Statement q(db->raw(), "SELECT id FROM sessions ORDER BY id");
+    std::vector<std::int64_t> ids;
+    while (q.executeStep()) {
+        ids.push_back(q.getColumn(0).getInt64());
+    }
+    return ids;
+}
+
+// Does `lol -c` go on with the conversation that OLD-GOAL started?
+void check_continues_old_goal(Repl& repl) {
+    const auto again = repl.world().run(repl.root(), {"-c", "-p", "LATER-LINE go on"});
+    REQUIRE(again.has_value());
+    INFO(show(*again));
+    CHECK(again->exit.code == 0);
+    const auto asked = repl.asked();
+    CHECK(std::ranges::any_of(asked, [](const std::string& body) {
+        return body.contains("LATER-LINE") && body.contains("OLD-GOAL");
+    }));
+}
+
+void old_goal(Repl& repl) {
+    const auto ran = repl.world().run(repl.root(), {"-p", "OLD-GOAL say hello"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
 }
 
 } // namespace
@@ -296,4 +332,63 @@ TEST_CASE("e2e: a key cut by the title's length limit leaves no part of it in lo
     INFO(title);
     CHECK(title.starts_with("aaaa"));
     CHECK_FALSE(title.contains("e2e-"));
+}
+
+TEST_CASE("e2e: opening lol and leaving without a word costs no conversation", "[e2e]") {
+    Repl repl{two_turns()};
+    old_goal(repl);
+    const auto before = rows(repl.world());
+    REQUIRE(before.size() == 1);
+    for (int i = 0; i < 4; ++i) {
+        repl.start();
+        REQUIRE(repl.quit());
+        CHECK(rows(repl.world()) == before);
+    }
+    check_continues_old_goal(repl);
+}
+
+TEST_CASE("e2e: /clear and then /exit leaves only the conversation before it", "[e2e]") {
+    Repl repl{two_turns()};
+    repl.start();
+    repl.type("OLD-GOAL say hello");
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.type("/clear");
+    REQUIRE(repl.shows("· session "));
+    REQUIRE(repl.quit());
+    CHECK(rows(repl.world()).size() == 1);
+    check_continues_old_goal(repl);
+}
+
+TEST_CASE("e2e: a lol killed before its first line leaves nothing that counts", "[e2e]") {
+    Repl repl{two_turns()};
+    old_goal(repl);
+    const auto before = rows(repl.world());
+    repl.start();
+    REQUIRE(rows(repl.world()).size() == 2);
+    repl.kill();
+    check_continues_old_goal(repl);
+    repl.start(); // removes it
+    CHECK(rows(repl.world()).size() == 2);
+    REQUIRE(repl.quit());
+    CHECK(rows(repl.world()) == before);
+}
+
+TEST_CASE("e2e: the empty sessions of an earlier lol neither resume nor count", "[e2e]") {
+    Repl repl{two_turns()};
+    old_goal(repl);
+    const auto before = rows(repl.world());
+    {
+        auto db = lol::store::Db::open(repl.world().home() / ".lol" / "lol.db");
+        REQUIRE(db.has_value());
+        for (int i = 0; i < 4; ++i) { // newer than the conversation, each in the same repo
+            REQUIRE(db->exec("INSERT INTO sessions (cwd, repo_root, scope, model, created_at,"
+                             " updated_at) SELECT cwd, repo_root, scope, model, created_at + 1,"
+                             " updated_at + 1 FROM sessions ORDER BY id LIMIT 1"));
+        }
+    }
+    repl.start();
+    REQUIRE(repl.quit());
+    CHECK(rows(repl.world()) == before);
+    check_continues_old_goal(repl);
 }

@@ -258,7 +258,7 @@ void ReplDesk::deliver_locked() {
                 say("not attached: " + attached.error());
             }
         }
-        session_.queue(std::move(text));
+        session_.queue(std::move(text), q.text);
         q.sent = true;
     }
 }
@@ -621,10 +621,6 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
             const auto set = session_.set_autocompact(args);
             say("/autocompact: " + (set ? *set : set.error()));
         }
-    } else if (name == "undo") {
-        if (const auto mine = claim(name)) {
-            undo();
-        }
     } else if (name == "resume") {
         if (const auto mine = claim(name)) {
             resume(args);
@@ -775,22 +771,6 @@ void ReplDesk::switch_to(std::optional<std::int64_t> id, std::string model) {
         leaving_ = true;
     }
     next_ = std::make_unique<Next>(Next{.session = std::move(*opened), .flags = std::move(run)});
-}
-
-void ReplDesk::undo() {
-    const auto restored = session_.undo();
-    if (!restored) {
-        say("/undo: " + restored.error());
-        return;
-    }
-    std::string files;
-    for (const auto& path : restored->files) {
-        files += (files.empty() ? "" : ", ") + path.string();
-    }
-    say(files.empty() ? "/undo: nothing to undo" : "undone: " + files);
-    if (restored->ran_commands) {
-        say(std::string{tools::kCommandsStay});
-    }
 }
 
 // --- answers without a model --------------------------------------------------------------------

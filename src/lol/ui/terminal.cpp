@@ -45,28 +45,33 @@ std::atomic<bool> g_atexit_registered{false};
 
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
-// Async-signal-safe: tcsetattr(3), fcntl(2) and write(2) only.
-void restore_terminal() noexcept {
+// Async-signal-safe: tcsetattr(3), fcntl(2) and write(2) only. `cut_off`: nobody closed the screen,
+// so the cursor is in the middle of it.
+void restore_terminal(bool cut_off) noexcept {
     if (!g_restore.armed.exchange(false)) {
         return;
     }
     // The mode first: it cannot block. The reset bytes are best effort and written non-blocking,
     // so a terminal that stopped reading cannot hang the exit.
     ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
-    // End a synchronized update, reset scroll margins and colours, show the cursor.
-    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[r\x1b[0m\x1b[?25h";
+    // End a synchronized update, reset colours, show the cursor. Not the scroll margins: lol sets
+    // none, and resetting them moves the cursor to the top of the window, over what is there.
+    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[0m\x1b[?25h";
+    // On a line of its own, with the rows that were below it gone: the shell goes on there.
+    static constexpr std::string_view kCutOff = "\x1b[?2026l\x1b[0m\r\n\x1b[J\x1b[?25h";
+    const auto reset = cut_off ? kCutOff : kReset;
     const int flags = ::fcntl(g_restore.fd, F_GETFL);
     if (flags < 0) {
         return;
     }
     if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
-        [[maybe_unused]] const auto written = ::write(g_restore.fd, kReset.data(), kReset.size());
+        [[maybe_unused]] const auto written = ::write(g_restore.fd, reset.data(), reset.size());
         ::fcntl(g_restore.fd, F_SETFL, flags);
     }
 }
 
 void on_fatal(int sig, siginfo_t* /*info*/, void* /*context*/) {
-    restore_terminal();
+    restore_terminal(/*cut_off=*/true);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         if (kFatalSignals.at(i) == sig) {
             ::sigaction(sig, &g_restore.previous.at(i), nullptr);
@@ -83,7 +88,7 @@ void on_winch(int /*sig*/) {
 }
 
 void restore_at_exit() {
-    restore_terminal();
+    restore_terminal(/*cut_off=*/true); // the guard's destructor did not run
 }
 
 Error io_error(std::string_view what) {
@@ -118,14 +123,31 @@ std::optional<Size> terminal_size(int fd) noexcept {
 }
 
 std::expected<RawMode, Error> RawMode::enter(int fd) {
+    return change(fd, BRKINT | ICRNL | INPCK | ISTRIP | IXON, ECHO | ICANON | IEXTEN | ISIG);
+}
+
+std::expected<RawMode, Error> RawMode::quiet(int fd) {
+    auto mode = change(fd, 0, ECHO | ICANON);
+    // Ctrl-Z would hand the shell a terminal without echo.
+    if (termios now{}; mode && ::tcgetattr(fd, &now) == 0) {
+        now.c_cc[VSUSP] = _POSIX_VDISABLE;
+        if (::tcsetattr(fd, TCSANOW, &now) != 0) {
+            return std::unexpected(io_error("could not turn off the suspend key"));
+        }
+    }
+    return mode;
+}
+
+// Turns those flags off.
+std::expected<RawMode, Error> RawMode::change(int fd, tcflag_t input, tcflag_t local) {
     termios saved{};
     if (::tcgetattr(fd, &saved) != 0) {
         return std::unexpected(
             Error{.code = Code::not_tty, .message = "raw mode needs a terminal", .fix = ""});
     }
     termios raw = saved;
-    raw.c_iflag &= ~static_cast<tcflag_t>(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
-    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_iflag &= ~input;
+    raw.c_lflag &= ~local;
     raw.c_cflag |= CS8;
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
@@ -196,7 +218,7 @@ TerminalGuard::~TerminalGuard() {
     if (!owner_) {
         return;
     }
-    restore_terminal();
+    restore_terminal(/*cut_off=*/false);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
     }
@@ -246,28 +268,31 @@ std::expected<bool, Error> wait_readable(int fd, std::chrono::milliseconds timeo
 
 } // namespace
 
-std::expected<std::size_t, Error> cursor_row(int in, Sink& out, std::chrono::milliseconds timeout) {
-    if (auto w = out.write("\x1b[6n"); !w) {
-        return std::unexpected(std::move(w.error()));
-    }
+std::expected<void, Error> ask_cursor(Sink& out) {
+    return out.write("\x1b[6n");
+}
+
+std::expected<std::size_t, Error> cursor_row(int in,
+                                             std::chrono::steady_clock::time_point deadline) {
     std::string reply;
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
         if (const auto row = parse_cursor_report(reply)) {
             return *row;
         }
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
-        if (left.count() <= 0) {
-            return std::unexpected(Error{
-                .code = Code::io, .message = "the terminal did not report the cursor", .fix = ""});
-        }
+        // Past the deadline only what is there already counts, and no more than a few answers long.
+        static constexpr std::size_t kMaxReply = 4096;
         const auto ready = wait_readable(in, left);
         if (!ready) {
             return std::unexpected(ready.error());
         }
-        if (!*ready) {
-            continue;
+        if (!*ready || reply.size() > kMaxReply) {
+            if (left.count() > 0 && reply.size() <= kMaxReply) {
+                continue;
+            }
+            return std::unexpected(Error{
+                .code = Code::io, .message = "the terminal did not report the cursor", .fix = ""});
         }
         std::array<char, 64> buf{};
         const auto n = ::read(in, buf.data(), buf.size());

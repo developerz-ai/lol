@@ -29,7 +29,7 @@ export interface PrFacts {
   /** Parsed from dzBody; undefined when the body cannot be read. */
   readonly dz: DzReview | undefined;
   readonly unresolvedThreads: number;
-  /** How long this wait has run. */
+  /** How long this wait has watched the current head. */
   readonly waitedMs: number;
 }
 

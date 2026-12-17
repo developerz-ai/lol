@@ -201,25 +201,6 @@ TEST_CASE("e2e: /<skill> runs it, the repo's own before a built-in", "[e2e]") {
     CHECK(r.requests_with("is not a prompt") == 0);
 }
 
-TEST_CASE("e2e: undo takes back the last editing step, a created file included", "[e2e]") {
-    const auto r = rig({
-        {Call{"a", "read", R"({"path":"calc.sh"})"}},
-        {Call{"b", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 - $2","new":"$1 + $2"}]})j"}},
-        {Call{"c", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 + $2","new":"$1 * $2"}]})j"},
-         Call{"d", "write", R"({"path":"new.sh","content":"echo new\n"})"}},
-        {Call{"u", "undo", "{}"}},
-        {report("done")},
-    });
-    const auto result = r.run({"-p", "change it"});
-    INFO(show(result));
-    const auto undone = r.result_of("u");
-    INFO(undone.text);
-    CHECK_FALSE(undone.is_error);
-    CHECK(undone.text.contains("restored 2 files"));
-    CHECK(r.repo.read("calc.sh").value_or("").contains("$1 + $2")); // the step before stays
-    CHECK_FALSE(std::filesystem::exists(r.repo.root() / "new.sh"));
-}
-
 TEST_CASE("e2e: cd in bash persists, and the file tools follow it", "[e2e]") {
     const auto r = rig({
         {Call{"a", "bash", R"({"command":"mkdir -p sub && cd sub"})"}},
@@ -412,7 +393,7 @@ TEST_CASE("e2e: a server left running does not hold a finished lol -p", "[e2e]")
     INFO(show(result));
     CHECK(result.exit.code == 0);
     CHECK(std::chrono::steady_clock::now() - start < 60s);
-    CHECK(r.requests_with("Still running in the background") == 1); // the judge knows
+    CHECK(r.requests_with("still runs") == 1); // the judge knows
 }
 
 TEST_CASE("e2e: lol -p waits for a background subagent, report or not", "[e2e]") {
@@ -785,4 +766,32 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
     }
     CHECK(told);
     CHECK(judged);
+}
+
+TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",
+          "[e2e]") {
+    const Rig r =
+        rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
+             {Call{"bg", "bash", R"({"command":"sleep 2; echo READY-77","background":true})"}},
+             {Say{"Waiting for it."}},
+             {report("The codeword is PINEAPPLE-42.")},
+             {report("It was PINEAPPLE-42.")}});
+    REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
+    const auto again = r.run({"-c", "-p", "no tools: what was the codeword?"});
+    INFO(show(again));
+    REQUIRE(again.exit.code == 0);
+    std::vector<std::string> judged;
+    for (const auto& q : r.provider->requests()) {
+        if (q.body.contains("You are the judge")) {
+            judged.push_back(q.body);
+        }
+    }
+    REQUIRE(judged.size() == 2);
+    INFO(judged.front());
+    CHECK(judged.front().contains(R"([main] read {\"path\":\"calc.sh\"} → ok)"));
+    CHECK(judged.front().contains("ended, exit 0: READY-77"));
+    CHECK_FALSE(judged.front().contains("Said before this request"));
+    INFO(judged.back());
+    CHECK(judged.back().contains("Said before this request"));
+    CHECK(judged.back().contains("> agent: The codeword is PINEAPPLE-42."));
 }

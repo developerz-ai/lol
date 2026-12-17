@@ -26,13 +26,11 @@ struct Paths {
 
     [[nodiscard]] std::filesystem::path logs() const { return lol_dir() / "logs"; }
 
-    [[nodiscard]] std::filesystem::path snapshots() const { return lol_dir() / "snap"; }
-
     // Scratch for a repo: <repo>/tmp/lol when the repo has tmp/, else the cache dir.
     [[nodiscard]] std::filesystem::path scratch(const std::filesystem::path& repo_root) const;
 };
 
-// Stable 16-hex-digit FNV-1a hash of a repo root: names its snapshot store and cache dir.
+// Stable 16-hex-digit FNV-1a hash of a repo root: names its cache dir.
 // std::hash is not stable across builds, so it cannot name files that outlive the binary.
 [[nodiscard]] std::string repo_hash(std::string_view repo_root);
 

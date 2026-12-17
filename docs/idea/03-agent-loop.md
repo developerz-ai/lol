@@ -19,7 +19,6 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `glob` | path patterns, mtime-sorted |
 | `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents.md)) |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
-| `undo` (REPL `/undo`) | restore the files the last step edited, from the copies `edit` and `write` keep under `~/.lol/snap/`; the repo's own git is never touched ([15 § 12](15-contracts.md)) |
 | `web` | read-only: many URLs in parallel (real-browser headers + cookies, main content → markdown, optional `question` filter) or many search queries (DuckDuckGo by default, no key; SearXNG / Brave / Tavily / Exa / Jina / provider search optional) ([15 § 3a](15-contracts.md)) |
 | `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
@@ -43,11 +42,12 @@ MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and
 ## Never stops early: the judge
 When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` role, with the goal, the done-when, and a diff + gate summary: **met / not met + gaps**. Not met → the gaps become the next user message, automatically. Exits only on: met · a hard stop (payment, a credential lol can't find) · **ladder exhausted**: no progress is not a stop, it climbs an escalation ladder (below) · user Esc. This is Claude Code's `/goal`, built in.
 
-**Never gives up: the escalation ladder.** Each judge round with no progress (same evidence hash) climbs one rung, injected as the next user turn:
+**Never gives up: the escalation ladder.** Each judge round in which the agent tried something and got no further climbs one rung, injected as the next user turn:
 1. change approach: restate, list assumptions, test the weakest, new route;
 2. go deeper: minimal repro, bisect, read the dependency's source and issues, web search the exact error, instrument;
 3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model in the profile;
 4. route around: another library/design that meets the same done-when.
+A round that brought no new fact at all (the same evidence hash: no new call or result, no background work that ended, no change) climbs nothing: the same gap would be asked again, at the same price, so the run ends there with `Not proven: <the open gaps>`.
 Progress at any rung resets the ladder. Only after rung 4 also makes no progress does that thread stop, reported as `Deferred: <what was tried, what each proved, best hypothesis>`; other threads keep going.
 
 **No default caps** on turns, tool calls, tokens or cost: caps cut runs off mid-work and leave partial output (owner ruling: value over tokens). `--max-cost` / `--max-turns` exist for scripts that want them; they are off unless passed.

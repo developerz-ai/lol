@@ -4,6 +4,8 @@
 // every tool runs in tests against a fake. A null pointer means "not available on this box": the
 // tool says so in its result instead of pretending.
 
+#include "lol/guards/user_work.hpp"
+
 #include <sys/types.h>
 
 #include <boost/asio/any_io_executor.hpp>
@@ -11,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,7 +24,6 @@ class TaskTable;
 class PathLocks;
 class HeavyGate;
 class SkillSource;
-class Snapshots;
 class Summarizer;
 
 namespace web {
@@ -52,7 +54,6 @@ struct Services {
     std::vector<std::string> secret_env{}; // env var names never passed to children (provider keys)
     HeavyGate* heavy = nullptr;
     SkillSource* skills = nullptr;
-    Snapshots* snapshots = nullptr;
     Summarizer* summarizer = nullptr; // fetch's `question` pass (a cheap-model call)
     web::Http* http = nullptr;
     web::SearchBackend* search = nullptr;
@@ -62,6 +63,9 @@ struct Services {
     // the group is gone. Null: nothing is reported. Neither may throw.
     std::function<std::uint64_t(pid_t pgid, std::string_view cmd)> on_spawn{};
     std::function<void(std::uint64_t token)> on_exit{};
+    // What was uncommitted when the current request started; bash refuses to lose it. Asked before
+    // every command, from any agent's strand.
+    std::function<std::shared_ptr<const guards::UserWork>()> user_work{};
 };
 
 } // namespace lol::tools

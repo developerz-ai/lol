@@ -2,6 +2,7 @@
 
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/agent/user_work.hpp"
 #include "lol/prompt/render.hpp"
 
 #include <boost/json.hpp>
@@ -11,7 +12,10 @@
 #include <charconv>
 #include <cstddef>
 #include <format>
+#include <map>
+#include <ranges>
 #include <set>
+#include <span>
 
 namespace lol::agent {
 
@@ -37,6 +41,90 @@ std::string one_line(std::string_view command) {
     return out;
 }
 
+constexpr std::size_t kOutputsKept = 400; // records whose output is kept: what may still be shown
+constexpr std::size_t kCommandMax = 1000;
+constexpr std::size_t kArgsMax = 300;
+
+// A cut goes where a word ends, when one does nearby: half a key is one no redaction knows.
+constexpr std::size_t kWordMax = 200;
+
+std::string_view head_of(std::string_view text, std::size_t max) {
+    const auto head = utf8_prefix(text, max);
+    const auto gap = head.find_last_of(" \t\n");
+    return gap != std::string_view::npos && head.size() - gap <= kWordMax ? head.substr(0, gap)
+                                                                          : head;
+}
+
+std::string_view tail_of(std::string_view text, std::size_t max) {
+    auto tail = text.substr(text.size() - max);
+    if (const auto gap = tail.find_first_of(" \t\n"); gap < kWordMax) {
+        return tail.substr(gap + 1);
+    }
+    while (!tail.empty() && (static_cast<unsigned char>(tail.front()) & 0xC0U) == 0x80U) {
+        tail.remove_prefix(1);
+    }
+    return tail;
+}
+
+std::string middle_cut(std::string text, std::size_t max) {
+    if (text.size() <= max) {
+        return text;
+    }
+    return std::format("{} … {}", head_of(text, max - max / 3), tail_of(text, max / 3));
+}
+
+// Which outputs fit kEvidenceOutput: those of this request first, then of failed calls, then the
+// newest.
+std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls, std::size_t earlier) {
+    std::vector<bool> shown(calls.size(), false);
+    std::size_t left = kEvidenceOutput;
+    const auto serve = [&](std::size_t from, std::size_t to, bool failed, std::size_t share) {
+        for (std::size_t i = to; i-- > from;) {
+            const auto size = calls[i].output.size();
+            if (!shown[i] && (calls[i].exit_code != 0) == failed && size > 0 && size <= left &&
+                size <= share) {
+                left -= size;
+                share -= size;
+                shown[i] = true;
+            }
+        }
+    };
+    // Failures may take half of it: many of them must not hide what the answer rests on.
+    serve(earlier, calls.size(), true, kEvidenceOutput / 2);
+    serve(earlier, calls.size(), false, kEvidenceOutput);
+    serve(earlier, calls.size(), true, kEvidenceOutput);
+    serve(0, earlier, true, kEvidenceOutput);
+    serve(0, earlier, false, kEvidenceOutput);
+    return shown;
+}
+
+// The set of outcomes, not their order: re-running the same failing checks in turn is no new
+// evidence.
+std::uint64_t facts_of(std::span<const CommandRecord> calls) {
+    std::set<std::string> outcomes;
+    for (const auto& c : calls) {
+        outcomes.insert(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                                    c.agent,
+                                    c.tool,
+                                    c.command,
+                                    c.exit_code,
+                                    c.epoch,
+                                    c.result));
+    }
+    auto h = fnv1a("");
+    for (const auto& o : outcomes) {
+        h = fnv1a(o, h);
+    }
+    return h;
+}
+
+// Reading and searching; everything else did something.
+bool only_looked(std::string_view tool) {
+    static constexpr std::array<std::string_view, 8> kLooking{
+        "read", "grep", "glob", "web", "skill", "todo", "pr", "mcp_list_tools"};
+    return std::ranges::find(kLooking, tool) != kLooking.end();
+}
+
 // A plan's status.yml is a few hundred bytes; more is shown cut, never loaded whole.
 constexpr std::size_t kStatusYmlMax = std::size_t{64} * 1024;
 
@@ -46,6 +134,106 @@ std::string_view trim(std::string_view s) {
         return {};
     }
     return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+}
+
+// One path that differs from the start commit, and its line in the evidence.
+struct Change {
+    std::string path;
+    std::string line;
+};
+
+constexpr std::size_t kChangesShown = 200;
+constexpr std::size_t kUserWorkShown = 50;
+
+// `git diff --numstat -z --no-renames`: `added\tremoved\tpath\0`, `-` for a binary file.
+std::vector<Change> changes_in(std::string_view numstat) {
+    std::vector<Change> out;
+    while (!numstat.empty()) {
+        const auto record = numstat.substr(0, numstat.find('\0'));
+        numstat.remove_prefix(std::min(numstat.size(), record.size() + 1));
+        const auto first = record.find('\t');
+        const auto second = first == record.npos ? first : record.find('\t', first + 1);
+        if (second == record.npos) {
+            continue;
+        }
+        const auto path = record.substr(second + 1);
+        out.push_back({.path = std::string(path),
+                       .line = std::format("{} | +{} -{}",
+                                           one_line(path),
+                                           record.substr(0, first),
+                                           record.substr(first + 1, second - first - 1))});
+    }
+    return out;
+}
+
+std::string lines_of(const std::vector<std::string>& lines, std::size_t limit) {
+    std::string out;
+    for (std::size_t i = 0; i < std::min(lines.size(), limit); ++i) {
+        out += (i == 0 ? "" : "\n") + lines[i];
+    }
+    if (lines.size() > limit) {
+        out += std::format("\n… and {} more", lines.size() - limit);
+    }
+    return out;
+}
+
+// The run's changes and the user's uncommitted work, told apart (contracts § 4). Nothing is said
+// about who changed a file when that is not known.
+// `dirty`: what git says is uncommitted now.
+void set_apart(Evidence& ev,
+               const std::vector<Change>& changes,
+               const std::set<std::string>& dirty,
+               const guards::UserWork& mine) {
+    std::vector<std::string> run;
+    if (!mine.incomplete.empty()) {
+        for (const auto& c : changes) {
+            run.push_back(c.line);
+        }
+        ev.diff_stat = lines_of(run, kChangesShown);
+        ev.user_work = std::format("unknown ({}): who made which of these changes is not known",
+                                   mine.incomplete);
+        return;
+    }
+    std::map<std::string_view, bool> compared; // each file is read once
+    const auto unchanged = [&mine](const guards::UserFile& file) {
+        std::error_code ec;
+        const auto path = mine.root / file.path;
+        // A file that grew past what is ever hashed has changed: never read whole for that.
+        const bool grown = fs::is_regular_file(fs::symlink_status(path, ec)) &&
+                           fs::file_size(path, ec) > UserWorkLimits{}.hashed;
+        return !grown && file.hash == entry_fingerprint(path);
+    };
+    const auto same = [&](const guards::UserFile& file) {
+        const auto it = compared.find(file.path);
+        return it != compared.end() ? it->second
+                                    : compared.emplace(file.path, unchanged(file)).first->second;
+    };
+    std::set<std::string_view> changed;
+    for (const auto& c : changes) {
+        changed.insert(c.path);
+        const auto* file = mine.find(c.path);
+        if (file == nullptr) {
+            run.push_back(c.line);
+        } else if (file->hash && !same(*file)) {
+            run.push_back(c.line + " (the user's uncommitted work was in it before the request; "
+                                   "changed further since)");
+        }
+    }
+    ev.diff_stat = lines_of(run, kChangesShown);
+    std::vector<std::string> theirs;
+    for (const auto& file : mine.files) {
+        std::string line = "- " + one_line(file.path);
+        if (!file.hash) {
+            line += " (not read: whether it changed since is not known)";
+        } else if (!same(file)) {
+            line += changed.contains(file.path) ? " (changed further since)"
+                                                : " (no longer there as it was)";
+        } else if (!dirty.contains(file.path)) {
+            line += " (committed since)";
+        }
+        theirs.push_back(std::move(line));
+    }
+    ev.user_work = lines_of(theirs, kUserWorkShown);
 }
 
 // docs/idea/03 § The escalation ladder, one instruction per rung.
@@ -129,9 +317,34 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
 
 // ---- command log -----------------------------------------------------------------------------
 
+std::string excerpt(std::string_view tool, std::string_view result) {
+    if (result.size() <= kExcerptMax) {
+        return std::string(result);
+    }
+    if (tool != "bash" && tool != "task") {
+        return std::format("{}\n[… {} bytes in all]", head_of(result, kExcerptMax), result.size());
+    }
+    return std::format(
+        "[{} bytes in all, the end of them: …]\n{}", result.size(), tail_of(result, kExcerptMax));
+}
+
 void CommandLog::record(CommandRecord record) {
     std::scoped_lock lock(mu_);
     records_.push_back(std::move(record));
+    if (records_.size() > kOutputsKept) {
+        auto& old = records_[records_.size() - kOutputsKept - 1];
+        old.output = old.output.empty() ? std::string{} : std::string("[output no longer kept]");
+    }
+}
+
+void CommandLog::begin_request() {
+    std::scoped_lock lock(mu_);
+    earlier_ = records_.size();
+}
+
+std::size_t CommandLog::earlier() const {
+    std::scoped_lock lock(mu_);
+    return earlier_;
 }
 
 void CommandLog::note_change() {
@@ -148,6 +361,39 @@ std::vector<CommandRecord> CommandLog::last(std::size_t n) const {
     std::scoped_lock lock(mu_);
     auto from = records_.size() > n ? records_.size() - n : 0;
     return {records_.begin() + static_cast<std::ptrdiff_t>(from), records_.end()};
+}
+
+std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
+    std::scoped_lock lock(mu_);
+    std::vector<bool> keep(records_.size(), false);
+    auto left = n;
+    const auto take = [&](std::size_t from, std::size_t to, bool looked, std::size_t most) {
+        for (std::size_t i = to; i-- > from && left > 0 && most > 0;) {
+            if (!keep[i] && only_looked(records_[i].tool) == looked) {
+                keep[i] = true;
+                --left;
+                --most;
+            }
+        }
+    };
+    take(earlier_, records_.size(), true, n / 4);
+    take(earlier_, records_.size(), false, n);
+    take(earlier_, records_.size(), true, n);
+    take(0, earlier_, false, n);
+    take(0, earlier_, true, n);
+    std::vector<CommandRecord> out;
+    for (std::size_t i = 0; i < records_.size(); ++i) {
+        if (keep[i]) {
+            out.push_back(records_[i]);
+            out.back().earlier = i < earlier_;
+        }
+    }
+    return out;
+}
+
+std::uint64_t CommandLog::facts() const {
+    std::scoped_lock lock(mu_);
+    return facts_of(std::span(records_).subspan(earlier_));
 }
 
 std::size_t CommandLog::size() const {
@@ -184,26 +430,66 @@ std::string Evidence::render() const {
         out += line;
         out += rest.empty() ? "" : "\n";
     }
-    out += "\n\nCommands run this session (cmd → exit code, last 40):\n";
+    if (!conversation.empty()) {
+        out += "\n\nSaid before this request (quoted, the newest last; context, not the goal):\n" +
+               conversation;
+    }
+    out += std::format("\n\nCommands run this session, and every other tool call (the last {}; "
+                       "their output below them, cut):\n",
+                       kEvidenceCommands);
     if (commands.empty()) {
         out += "(none: no command was run in this session)\n";
     }
-    for (const auto& c : commands) {
+    if (left_out > 0) {
+        out += std::format("({} more calls were made and are not listed)\n", left_out);
+    }
+    const auto shown = outputs_shown(commands, earlier);
+    for (std::size_t i = 0; i < commands.size(); ++i) {
+        const auto& c = commands[i];
+        if (earlier > 0 && i == 0) {
+            out += "From earlier requests:\n";
+        }
+        if (earlier > 0 && i == earlier) {
+            out += "From this request:\n";
+        }
         // One line per record: a multi-line command (a heredoc) cannot fake a row of its own.
-        out += std::format("- [{}] {} → exit {}{}\n",
+        const bool bash = c.tool == "bash";
+        out += std::format("- [{}] {}{}{} → {}{}\n",
                            c.agent,
-                           one_line(c.command),
-                           c.exit_code,
+                           bash ? "" : c.tool,
+                           bash ? "" : " ",
+                           middle_cut(one_line(c.command), bash ? kCommandMax : kArgsMax),
+                           bash               ? std::format("exit {}", c.exit_code)
+                           : c.exit_code == 0 ? "ok"
+                                              : "failed",
                            c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+        if (!shown[i]) {
+            out += c.output.empty() ? "" : "  | [output not shown: no room]\n";
+            continue;
+        }
+        for (std::string_view rest = c.output; !rest.empty();) {
+            const auto line = rest.substr(0, rest.find('\n'));
+            rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+            out += std::format("  | {}\n", line);
+        }
     }
     out += "\nDiff vs the run's start commit:\n";
     out += diff_stat.empty() ? "(no changes)\n" : diff_stat + "\n";
+    if (!user_work.empty()) {
+        out += "\nUncommitted before the request started (the user's, no part of this run):\n";
+        out += user_work + "\n";
+    }
     out += "\nPR states:\n" + pr_states + "\n";
     if (!status_yml.empty()) {
-        out += "\nstatus.yml:\n" + status_yml + "\n";
+        out += "\nstatus.yml (quoted):\n";
+        for (std::string_view rest = status_yml; !rest.empty();) {
+            const auto line = rest.substr(0, rest.find('\n'));
+            rest.remove_prefix(std::min(rest.size(), line.size() + 1));
+            out += std::format("> {}\n", line);
+        }
     }
     if (!running.empty()) {
-        out += "\nStill running in the background:\n";
+        out += "\nIn the background:\n";
         for (const auto& what : running) {
             out += std::format("- {}\n", one_line(what));
         }
@@ -213,18 +499,13 @@ std::string Evidence::render() const {
 
 std::uint64_t Evidence::fingerprint() const {
     auto h = fnv1a(diff_stat);
+    h = fnv1a(user_work, h);
     h = fnv1a(std::to_string(diff_hash), h);
     h = fnv1a(pr_states, h);
     h = fnv1a(status_yml, h);
-    // The set of outcomes, not their order: re-running the same failing checks in turn is no
-    // new evidence.
-    std::set<std::string> outcomes;
-    for (const auto& c : commands) {
-        outcomes.insert(
-            std::format("{}\x1f{}\x1f{}\x1f{}", c.agent, c.command, c.exit_code, c.epoch));
-    }
-    for (const auto& o : outcomes) {
-        h = fnv1a(o, h);
+    h = fnv1a(std::to_string(facts.value_or(facts_of(commands))), h);
+    for (const auto& what : running) { // a command that ended is news
+        h = fnv1a(what, h);
     }
     return h;
 }
@@ -276,7 +557,11 @@ boost::asio::awaitable<Evidence>
 EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::string_view goal) {
     Evidence ev;
     ev.final_text = std::move(final_text);
-    ev.commands = log.last(kEvidenceCommands);
+    ev.commands = log.shown(kEvidenceCommands);
+    ev.left_out = log.size() - ev.commands.size();
+    ev.facts = log.facts();
+    ev.earlier = static_cast<std::size_t>(
+        std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 
     auto describe = [](const std::expected<ShellResult, std::string>& r) -> std::string {
         if (!r) {
@@ -285,9 +570,9 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         return std::format("unavailable: exit {}: {}", r->exit_code, first_line(trim(r->output)));
     };
 
-    auto diff_cmd = start_commit_.empty() ? std::string("git diff --stat")
-                                          : std::format("git diff --stat {}", start_commit_);
-    auto diff = co_await shell_.run(diff_cmd, cwd_);
+    // Root-relative paths, whole (a `--stat` shortens them): they are looked up in the record.
+    auto diff = co_await shell_.run(
+        std::format("git diff --numstat -z --no-renames --no-relative {}", start_commit_), cwd_);
     // The content of the change, hashed: a different fix of the same line is a new attempt even
     // when its stat reads the same.
     auto full = co_await shell_.run(
@@ -297,10 +582,10 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.epoch = log.epoch();
     // -z: raw root-relative paths (no quoting of non-ASCII); a rename or copy is `XY to\0from\0`.
     auto untracked = co_await shell_.run("git status --porcelain -z --untracked-files=all", cwd_);
+    std::vector<Change> changes;
+    std::set<std::string> dirty;
     if (diff && diff->exit_code == 0) {
-        ev.diff_stat = std::string(trim(diff->output));
-    } else {
-        ev.diff_stat = describe(diff);
+        changes = changes_in(diff->output);
     }
     if (untracked && untracked->exit_code == 0) {
         std::vector<std::string> fresh; // untracked paths, relative to the checkout's root
@@ -314,15 +599,16 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             if (record[0] == 'R' || record[0] == 'C' || record[1] == 'R' || record[1] == 'C') {
                 rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the source
             }
+            dirty.emplace(record.substr(3));
             // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
             if (record.starts_with("?? ") || (start_commit_.empty() && record.starts_with("A"))) {
-                ev.diff_stat += std::format("\nnew file {}", one_line(record.substr(3)));
+                changes.push_back({.path = std::string(record.substr(3)),
+                                   .line = "new file " + one_line(record.substr(3))});
             }
             if (record.starts_with("?? ")) {
                 fresh.emplace_back(record.substr(3));
             }
         }
-        ev.diff_stat = std::string(trim(ev.diff_stat));
         if (!fresh.empty()) {
             // `git diff` leaves untracked files out: their contents join the hash, so editing a
             // new file is progress too. Porcelain paths are root-relative wherever lol runs.
@@ -339,6 +625,17 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
                 ev.diff_hash = fnv1a(f, ev.diff_hash);
             }
         }
+    }
+
+    if (diff && diff->exit_code == 0) {
+        set_apart(ev, changes, dirty, user_work_);
+    } else {
+        ev.diff_stat = describe(diff);
+        std::vector<std::string> theirs;
+        for (const auto& file : user_work_.files) {
+            theirs.push_back("- " + one_line(file.path));
+        }
+        ev.user_work = lines_of(theirs, kUserWorkShown);
     }
 
     auto prs = co_await shell_.run("command -v gh >/dev/null 2>&1 || exit 127; "
@@ -390,6 +687,9 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
                 "against them; name each missing one as a gap)";
     }
     auto ev = evidence.render();
+    if (redact_) {
+        ev = redact_(ev);
+    }
     std::array vars{
         prompt::Var{"goal", goal}, prompt::Var{"done_when", items}, prompt::Var{"evidence", ev}};
     auto text = prompt::render(prompt_, vars);
@@ -400,7 +700,7 @@ boost::asio::awaitable<std::expected<Verdict, Failure>> Judge::judge(
     provider::Request req;
     req.model = model_;
     req.messages = messages;
-    req.max_tokens = 4096;
+    req.max_tokens = 8192; // a reasoning model thinks in them first
     provider::NullSink sink;
     auto reply = co_await provider_.stream(req, sink);
     if (!reply) {
@@ -424,6 +724,47 @@ std::string gaps_turn(const std::vector<std::string>& gaps) {
         out += std::format("- {}\n", g);
     }
     out += "Continue.";
+    return out;
+}
+
+std::string not_proven(const std::vector<std::string>& gaps) {
+    std::string out =
+        "Not proven: the judge asked again, and since its last question nothing new came in, so "
+        "the run ends here. Open:\n";
+    for (const auto& g : gaps) {
+        out += std::format("- {}\n", g);
+    }
+    out.pop_back();
+    return out;
+}
+
+std::string said_before(std::span<const provider::Message> history) {
+    constexpr std::size_t kAll = 6000;
+    constexpr std::size_t kEach = 1500;
+    std::vector<std::string> newest;
+    std::size_t size = 0;
+    for (const auto& message : history | std::views::reverse) {
+        const auto all = provider::text_of(message);
+        const auto text = trim(all);
+        const bool user = message.role == provider::Role::user;
+        if (text.empty() || (!user && message.role != provider::Role::assistant)) {
+            continue;
+        }
+        std::string said = user ? "> user: " : "> agent: ";
+        for (const char c : middle_cut(std::string(text), kEach)) {
+            said += c == '\n' ? std::string("\n>   ") : std::string(1, c);
+        }
+        size += said.size();
+        if (size > kAll) {
+            newest.emplace_back("> [… older messages are not shown]");
+            break;
+        }
+        newest.push_back(std::move(said));
+    }
+    std::string out;
+    for (const auto& said : newest | std::views::reverse) {
+        out += (out.empty() ? "" : "\n") + said;
+    }
     return out;
 }
 

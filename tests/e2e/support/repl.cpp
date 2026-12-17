@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <csignal>
 #include <format>
 #include <stdexcept>
 #include <thread>
@@ -126,6 +127,11 @@ bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
 bool Repl::quit() {
     const auto exit = e2e::quit(child());
     return exit && exit->code == 0;
+}
+
+void Repl::kill() {
+    child().signal(SIGKILL);
+    REQUIRE(child().wait(std::chrono::seconds{10}).has_value());
 }
 
 std::vector<std::string> Repl::asked() const {

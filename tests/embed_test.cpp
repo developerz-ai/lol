@@ -78,6 +78,16 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/commands/feature.md", "Record it with `done_when`");
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
     contains("prompts/judge.md", "delivering one slice of it is `not_met`");
+    contains("prompts/judge.md", "What was uncommitted before the request is the user's");
+    contains("prompts/judge.md", "A change outside the goal is no gap.");
+    contains("prompts/judge.md", "the final message is the deliverable");
+    contains("prompts/judge.md", "Work reported as done that no tool call did is `not_met`.");
+    contains("prompts/judge.md", "Never name a gap that can only be closed by breaking it.");
+    contains("prompts/judge.md", "An item is met only when the evidence contains a tool result");
+    contains("prompts/system.md", "Changes you didn't make belong to the user");
+    contains("prompts/system.md", "as clean as you found it");
+    contains("prompts/commands/feature.md", "as clean as you found it");
+    contains("skills/hygiene/SKILL.md", "Anything this run didn't make is the user's");
     contains("prompts/compact.md", "## Slices");
     contains("prompts/subagent.md", "Status:     done | partial | blocked");
     contains("skills/hygiene/SKILL.md", "`git rev-parse --git-path info/exclude`");

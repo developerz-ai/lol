@@ -9,7 +9,7 @@ namespace lol::store::detail {
 namespace {
 
 // v1: docs/idea/07-storage.md § lol.db schema, plus usage_daily (retention keeps /usage totals),
-// messages.snapshot_tree (/undo, contracts § 12), messages.complete (a crash leaves a partial
+// messages.snapshot_tree (unused), messages.complete (a crash leaves a partial
 // streamed message the resume can see), the FIFO heavy_queue and the procs registry
 // (docs/idea/16-systems-tricks.md: pgids recorded so the next start reaps leftovers).
 void v1(SQLite::Database& db) {

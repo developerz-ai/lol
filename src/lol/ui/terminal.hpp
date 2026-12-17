@@ -36,6 +36,9 @@ private:
 class RawMode {
 public:
     [[nodiscard]] static std::expected<RawMode, Error> enter(int fd);
+    // Only no echo, no line buffering and no Ctrl-Z, for around the prompt: Ctrl-C still ends lol
+    // there, and what the terminal answers never shows up on the screen.
+    [[nodiscard]] static std::expected<RawMode, Error> quiet(int fd);
 
     RawMode(const RawMode&) = delete;
     RawMode& operator=(const RawMode&) = delete;
@@ -44,6 +47,9 @@ public:
     ~RawMode();
 
 private:
+    [[nodiscard]] static std::expected<RawMode, Error>
+    change(int fd, tcflag_t input, tcflag_t local);
+
     RawMode(int fd, const termios& saved) noexcept : fd_(fd), saved_(saved) {}
 
     int fd_;
@@ -51,7 +57,7 @@ private:
 };
 
 // While alive, a fatal signal (TERM, HUP, INT, QUIT, SEGV, BUS, FPE, ILL, ABRT) or exit() first
-// puts the terminal back as it was when the guard was made: termios, scrolling, cursor, colours.
+// puts the terminal back as it was when the guard was made: termios, cursor, colours.
 // Then the signal does what it would have done. SIGWINCH is recorded for take_resize(). One
 // guard per process; a second one fails with Code::busy.
 class TerminalGuard {
@@ -74,10 +80,13 @@ private:
     bool owner_ = true;
 };
 
-// Asks the terminal where the cursor is (DSR 6) and waits up to `timeout` for the answer on
-// `in`. Needs raw mode. Returns the 1-based row.
+// Asks the terminal where the cursor is (DSR 6). Needs a RawMode, or it echoes its answer.
+[[nodiscard]] std::expected<void, Error> ask_cursor(Sink& out);
+
+// The 1-based row it answered with on `in`, waiting for it until `deadline` at most: some terminals
+// never answer. One that came in time is taken even past the deadline.
 [[nodiscard]] std::expected<std::size_t, Error>
-cursor_row(int in, Sink& out, std::chrono::milliseconds timeout);
+cursor_row(int in, std::chrono::steady_clock::time_point deadline);
 
 // Waits up to `timeout` for input on `fd` and decodes what arrived; empty on timeout.
 [[nodiscard]] std::expected<std::vector<Key>, Error> read_keys(int fd,
