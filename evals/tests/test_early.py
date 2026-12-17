@@ -23,6 +23,7 @@ def tool(name, **args):
 
 
 LIST = tool("done_when", items=["a", "b"])
+RESULT = {"t": "tool_result", "agent": "main", "ok": True}
 
 
 class TestReadUntil(unittest.TestCase):
@@ -77,6 +78,37 @@ class TestCheckoutChanges(unittest.TestCase):
         seen = early.read_until(stream({"t": "tool_result", "agent": "worker:a", "ok": True}, LIST),
                                 "list", Path("."), lambda: True)
         self.assertEqual(seen["stopped"], "edit")
+
+    def test_a_write_the_stream_has_not_shown_yet_keeps_the_words_before_its_call(self):
+        # The write ran before the runner read the read's result: the warning still counts.
+        moved = iter([False, True])
+        seen = early.read_until(
+            stream(tool("read", path="a.py"), RESULT,
+                   {"t": "text", "agent": "main", "delta": "SHOP_API_TOKEN is missing."},
+                   tool("bash", command="echo x > a.py"), RESULT, LIST),
+            "list", Path("."), lambda: next(moved))
+        self.assertEqual((seen["stopped"], seen["said"].strip(), seen["done_when"]),
+                         ("edit", "SHOP_API_TOKEN is missing.", []))
+
+    def test_a_change_seen_while_a_bash_call_runs_cuts_at_that_call(self):
+        moved = iter([False, True])
+        seen = early.read_until(
+            stream({"t": "text", "agent": "main", "delta": "before"}, tool("bash", command="x"),
+                   {"t": "text", "agent": "main", "delta": "after"}, RESULT, LIST),
+            "list", Path("."), lambda: next(moved))
+        self.assertEqual((seen["stopped"], seen["said"]), ("edit", "before"))
+
+    def test_tree_state_sees_a_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = lambda *a: early.subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            sh("init", "-q")
+            (Path(d) / "a.py").write_text("x")
+            sh("add", "a.py")
+            sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one")
+            before = early.tree_state(Path(d))
+            (Path(d) / "a.py").write_text("y")
+            sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "two")
+            self.assertNotEqual(early.tree_state(Path(d)), before)
 
     def test_tree_state_sees_an_untracked_file(self):
         with tempfile.TemporaryDirectory() as d:

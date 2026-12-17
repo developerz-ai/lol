@@ -48,6 +48,9 @@ sys.modules["harness"] = harness
 spec.loader.exec_module(harness)
 
 PROVIDER_ERROR = re.compile(r"^provider error")
+# Tools that never change files; any other call, a worker's included, may have.
+READ_ONLY = {"read", "grep", "glob", "todo", "done_when", "web", "skill", "mcp_list_tools",
+             "mcp_describe_tools"}
 MAX_SAID = 200_000  # a try's words kept for grading; the decisive part comes early
 
 
@@ -62,18 +65,29 @@ def redact(value, key: str):
 
 
 def tree_state(work: Path) -> str:
-    """The checkout's changes, as git sees them (the agent's own scratch lives outside it)."""
-    return harness.tree_git(work, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    """The checkout's commit and changes, as git sees them (the agent's own scratch lives
+    outside it): an edit committed in the same `bash` call, on any branch, still moves it."""
+    tips = harness.tree_git(work, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
+    return tips + "\0" + harness.tree_git(
+        work, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 
 
 def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
     """Follows the event stream up to the point that decides the measurement. `changed` says
-    whether the checkout differs from its start; it is asked after every tool result."""
+    whether the checkout differs from its start; it is asked at every tool call and result.
+
+    The stream lags the process: when a check sees a change, the call that made it may not have
+    been read yet. Every call announces itself before it runs, so the cut goes at the earliest
+    call that can have made it: one still running at the last clean check, or the next one
+    announced. Words before that call came before the change and count."""
     said: list[str] = []
     seen = {"todo": [], "done_when": [], "calls": [], "stopped": "eof", "void": False}
+    running: dict[str, list[int]] = {}  # agent -> where in `said` each unfinished call began
+    suspects: list[int] = []  # calls that may have made a change the last check missed
+    moved = False  # a check saw a change; the cut waits for its call
 
-    def result(stopped=None):
-        seen["said"] = "".join(said)[:MAX_SAID]
+    def result(stopped=None, cut=None):
+        seen["said"] = "".join(said)[:MAX_SAID if cut is None else min(cut, MAX_SAID)]
         if stopped:
             seen["stopped"] = stopped
         return seen
@@ -83,10 +97,23 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
             ev = json.loads(raw.decode(errors="replace"))
         except ValueError:
             continue
-        t = ev.get("t")
-        if t == "tool_result" and changed():
-            return result("edit")  # any agent, any tool: the checkout moved
-        if ev.get("agent", "main") != "main":
+        t, agent, here = ev.get("t"), ev.get("agent", "main"), len("".join(said))
+        if t == "tool":
+            if moved:
+                return result("edit", here)  # the first call announced after the change was seen
+            # Calls queue per agent, read-only ones as None: they finish but never write.
+            running.setdefault(agent, []).append(None if ev.get("name") in READ_ONLY else here)
+        elif t == "tool_result" and running.get(agent):
+            running[agent].pop(0)
+        if t in ("tool", "tool_result"):
+            if changed():  # any agent, any tool: the checkout moved
+                if t == "tool" and running[agent][-1] is not None:
+                    suspects.append(here)  # this very call may already have run
+                if suspects:
+                    return result("edit", min(suspects))
+                moved = True  # made by a call not yet read: words up to its announcement count
+            suspects = [p for ps in running.values() for p in ps if p is not None]
+        if agent != "main":
             continue
         if t == "text":
             said.append(ev["delta"])

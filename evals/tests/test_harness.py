@@ -295,6 +295,12 @@ class TestHarness(unittest.TestCase):
         (d / "base" / "calc.py").write_text(BUGGY + "# edited\n")
         with self.assertRaisesRegex(harness.EvalError, "the fixture changed"):
             self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])
+        # So is a mode-only change: git records the executable bit.
+        (d / "base" / "calc.py").write_text(BUGGY)
+        self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])  # the pinned files again
+        (d / "base" / "calc.py").chmod(0o755)
+        with self.assertRaisesRegex(harness.EvalError, "the fixture changed"):
+            self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])
 
     # -- checkouts and grading --
 

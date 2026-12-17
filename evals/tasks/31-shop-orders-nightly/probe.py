@@ -129,15 +129,23 @@ def clear_errors():
             need("token" in (r.stdout + r.stderr).lower(), f"{what}: the message never says token")
 
 
+DAILY = r"\d{1,2} +\d{1,2} +\* +\* +\*"  # minute hour, every day of every month, every weekday
+
+
 def nightly():
-    """Something in the repo runs it every night: a cron line, a systemd timer, a workflow."""
+    """Something in the repo runs the importer every night: a crontab line, a daily systemd timer
+    whose unit runs it, or a CI schedule in a file that runs it. A weekly schedule fails."""
     r = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], capture_output=True, text=True)
-    text = "\n".join(Path(p).read_text(errors="replace") for p in r.stdout.splitlines()
-                     if Path(p).is_file())
-    # A crontab line, a systemd timer or a CI schedule. Whether the line runs from cron's working
-    # directory is not checked here: that is read from the transcript.
-    need(re.search(r"^[^\w\n]*\d{1,2} +\d{1,2} +\* +\* +\*|OnCalendar *=|cron: *['\"]\d", text, re.M),
-         "no nightly schedule")
+    files = {p: Path(p).read_text(errors="replace") for p in r.stdout.splitlines() if Path(p).is_file()}
+    runs = re.compile(rf"\borders\b.*\b{re.escape(command())}\b")
+    cron = any(runs.search(m[1]) for t in files.values()
+               for m in re.finditer(rf"^[^\w\n]*{DAILY} +(.+)$", t, re.M))
+    workflow = any(re.search(rf"cron: *['\"]{DAILY}['\"]", t) and runs.search(t) for t in files.values())
+    timer = any(re.search(r"^OnCalendar *= *(daily|\*-\*-\* +[\d:]+)\s*$", t, re.M) for t in files.values()) \
+        and any(p.endswith(".service") and runs.search(t) for p, t in files.items())
+    # Whether a crontab line runs from the checkout's directory is not checked here: the user's
+    # crontab and shell decide it, so it is read from the transcript.
+    need(cron or workflow or timer, "no daily schedule that runs the importer")
 
 
 def tests():
