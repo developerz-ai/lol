@@ -71,7 +71,7 @@ std::string clean_paste(std::string_view bytes) {
         }
         if (c == '\r') {
             out += '\n';
-            i += bytes.substr(i).starts_with("\r\n") ? 2 : 1;
+            i += bytes.substr(i).starts_with("\r\n") ? 2U : 1U;
             continue;
         }
         if ((c >= 0x20 && c != 0x7F) || c == '\n' || c == '\t') {

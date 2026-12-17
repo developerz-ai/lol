@@ -127,7 +127,7 @@ struct ReplOptions {
 // isocline keeps process-wide state, so there is one Repl at a time (Code::busy otherwise).
 class Repl {
 public:
-    // `pastes` outlives every Repl of the process: the editor's history is one, and shows marks.
+    // `pastes` outlives every Repl of the process: its history is one, and can show marks.
     [[nodiscard]] static std::expected<std::unique_ptr<Repl>, Error>
     create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options);
 

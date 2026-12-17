@@ -236,8 +236,9 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
     ic_enable_brace_insertion(false); // a prompt is prose: `(` must not grow a `)`
     ic_enable_beep(false);
     ic_enable_multiline(true);
-    // A key or a paste mark may come in pieces over a slow line; only a lone Esc is told by time.
-    ic_set_tty_esc_delay(100, 100);
+    // Once it has begun, a key or a paste mark may come in pieces, over a slow line; only a lone
+    // Esc is told by the short wait.
+    ic_set_tty_esc_delay(100, 300);
     if (!repl->options_.history.empty()) {
         ic_set_history(repl->options_.history.c_str(), repl->options_.history_max);
     }

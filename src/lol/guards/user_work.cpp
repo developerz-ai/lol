@@ -7,6 +7,7 @@
 #include <cctype>
 #include <span>
 #include <system_error>
+#include <utility>
 
 namespace lol::guards {
 
@@ -117,7 +118,8 @@ bool a_word_at(std::string_view text, std::size_t at, std::string_view stem) {
                              (rest[0] == '.' && rest.size() > 1 && part_of_name(rest[1])));
 }
 
-// The part of a request up to where the next one may start.
+// The part of a request up to where the next one may start. One pass: a request can hold a pasted
+// log of megabytes, with a part in every line.
 std::string_view next_part(std::string_view& text) {
     static constexpr std::array<std::string_view, 14> kEnds{". ",
                                                             "? ",
@@ -133,17 +135,18 @@ std::string_view next_part(std::string_view& text) {
                                                             " then ",
                                                             " und ",
                                                             " but "};
-    auto end = text.size();
-    std::size_t skip = 0;
-    for (const auto stop : kEnds) {
-        if (const auto at = text.find(stop); at < end) {
-            end = at;
-            skip = stop.size();
+    for (auto end = text.find_first_of(".?!;,:\n \xe2"); end != std::string_view::npos;
+         end = text.find_first_of(".?!;,:\n \xe2", end + 1)) {
+        const auto rest = text.substr(end);
+        const auto* const stop =
+            std::ranges::find_if(kEnds, [rest](std::string_view s) { return rest.starts_with(s); });
+        if (stop != kEnds.end()) {
+            const auto part = text.substr(0, end);
+            text.remove_prefix(end + stop->size());
+            return part;
         }
     }
-    const auto part = text.substr(0, end);
-    text.remove_prefix(end + skip);
-    return part;
+    return std::exchange(text, {});
 }
 
 // The two words before text[at]: "do not ever delete" is close enough, "the files that are not

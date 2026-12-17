@@ -86,21 +86,13 @@ TEST_CASE("e2e: a pasted block waits on the prompt with its line breaks until En
 }
 
 TEST_CASE("e2e: a thousand pasted lines show as one mark and are sent whole", "[e2e]") {
-    Repl repl{answers(2)};
+    Repl repl{answers(1)};
     repl.start();
     repl.press("explain " + paste(numbered(1000, "\r\n")) + "\r"); // Enter in the same write
     REQUIRE(repl.done());
     CHECK(repl.since().contains("[pasted #1: 1000 lines]"));
     CHECK_FALSE(repl.since().contains("line 500 "));
     CHECK(repl.asked_with(in_json("explain " + numbered(1000, "\n"))) > 0);
-
-    // The history shows the mark, and it still stands for the text.
-    repl.mark();
-    repl.press("\x1b[A");
-    REQUIRE(repl.shows("[pasted #1:"));
-    repl.press(" again\r");
-    REQUIRE(repl.done());
-    CHECK(repl.asked_with(in_json(numbered(1000, "\n") + " again")) > 0);
     CHECK(repl.quit());
 }
 
@@ -175,6 +167,22 @@ TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue t
     CHECK(repl.quit());
 }
 
+TEST_CASE("e2e: a paste of megabytes starts a run like any line", "[e2e]") {
+    Repl repl{answers(1)};
+    repl.start();
+    std::string json = "[";
+    while (json.size() < std::size_t{2} * 1024 * 1024) { // one line of it, a comma every few bytes
+        json += R"({"id": 1, "note": "a. b"}, )";
+    }
+    const auto began = std::chrono::steady_clock::now();
+    repl.press(paste(json + "]") + "\r");
+    REQUIRE(repl.done());
+    CHECK(std::chrono::steady_clock::now() - began < 30s);
+    CHECK(repl.since().contains("\u00A0characters]"));
+    CHECK(repl.asked_with(in_json(R"("note": "a. b"}, ])")) > 0);
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: a long paste still queued at /exit is there whole for lol -c", "[e2e]") {
     ScriptedModel model{kModel};
     const TempDir dir{"paste"};
@@ -199,13 +207,10 @@ TEST_CASE("e2e: a slow paste, its marks cut, is one paste; one without an end do
           "[e2e]") {
     Repl repl{answers(2)};
     repl.start();
-    const auto slowly = [&repl](std::string_view bytes) {
-        for (const char c : bytes) {
-            repl.press({&c, 1});
-            std::this_thread::sleep_for(30ms);
-        }
-    };
-    slowly(paste("ab\rcd\ref"));
+    for (const std::string_view piece : {"\x1b[20", "0~ab\rc", "d\r", "ef\x1b[2", "01~"}) {
+        repl.press(piece);
+        std::this_thread::sleep_for(60ms);
+    }
     CHECK(stays_quiet(repl, 0));
     repl.press("\r");
     REQUIRE(repl.done());

@@ -280,3 +280,12 @@ TEST_CASE("guards: words that ask for a removal are told from words that do not"
         CHECK_FALSE(asks_to_remove(not_so));
     }
 }
+
+TEST_CASE("guards: a pasted log of megabytes is read in one pass", "[guards]") {
+    std::string log; // searched again for every line, this took minutes
+    for (int i = 0; i < 100'000; ++i) {
+        log += "ok: test passed, next one\n";
+    }
+    CHECK_FALSE(asks_to_remove(log));
+    CHECK(asks_to_remove(log + "now delete notes.txt"));
+}
