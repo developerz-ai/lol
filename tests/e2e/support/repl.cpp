@@ -82,9 +82,13 @@ Repl::Repl(const ScriptedModel& model)
     , world_(provider_->base_url()) {
 }
 
-void Repl::start(std::vector<std::string> args) {
+void Repl::start(std::vector<std::string> args, std::string_view typed_ahead) {
     child_ = std::make_unique<Child>(need(world_.start(repo_.root(), std::move(args), true)));
     mark_ = 0;
+    if (!typed_ahead.empty()) {
+        REQUIRE(child_->wait_for_output("\x1b[6n", 60s)); // lol's first word to the terminal
+        REQUIRE(child_->write(typed_ahead));
+    }
     REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
 }
 
@@ -122,6 +126,10 @@ bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
         UNSCOPED_INFO("never shown: " << text << "\nafter the mark:\n" << since());
     }
     return shown;
+}
+
+bool Repl::left() {
+    return child().wait(20s).has_value() && child().cooked_terminal();
 }
 
 bool Repl::quit() {

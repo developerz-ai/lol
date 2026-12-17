@@ -21,7 +21,7 @@ using V = std::vector<std::string>;
 
 TEST_CASE("ui repl: lines that look like commands but are not stay prompts", "[ui]") {
     const V agents{"engine"};
-    CHECK(classify("", agents) == Input{Input::Kind::prompt, "", ""});
+    CHECK(classify("", agents) == Input{Input::Kind::prompt, "", "", ""});
     CHECK(classify("/usr/bin is odd", agents).kind == Input::Kind::prompt); // a path, not a command
     CHECK(classify("/ spaced", agents).kind == Input::Kind::prompt);
     CHECK(classify("!", agents).kind == Input::Kind::prompt);
@@ -32,15 +32,15 @@ TEST_CASE("ui repl: lines that look like commands but are not stay prompts", "[u
 TEST_CASE("ui repl: classify commands, shell, mail and prompts", "[ui]") {
     const V agents{"engine", "worker:src/net"};
     CHECK(classify("/feature add a pricing page ", agents) ==
-          Input{Input::Kind::command, "feature", "add a pricing page"});
-    CHECK(classify("  /exit", agents) == Input{Input::Kind::command, "exit", ""});
-    CHECK(classify("!git status", agents) == Input{Input::Kind::shell, "", "git status"});
+          Input{Input::Kind::command, "feature", "add a pricing page", ""});
+    CHECK(classify("  /exit", agents) == Input{Input::Kind::command, "exit", "", ""});
+    CHECK(classify("!git status", agents) == Input{Input::Kind::shell, "", "git status", ""});
     CHECK(classify("@worker:src/net use the pool", agents) ==
-          Input{Input::Kind::mention, "worker:src/net", "use the pool"});
+          Input{Input::Kind::mention, "worker:src/net", "use the pool", ""});
     CHECK(classify("@src/x.cpp explain this", agents) ==
-          Input{Input::Kind::prompt, "", "@src/x.cpp explain this"});
+          Input{Input::Kind::prompt, "", "@src/x.cpp explain this", ""});
     CHECK(classify("fix the flaky test\n", agents) ==
-          Input{Input::Kind::prompt, "", "fix the flaky test"});
+          Input{Input::Kind::prompt, "", "fix the flaky test", ""});
 }
 
 TEST_CASE("ui repl: completion of a missing directory offers nothing", "[ui]") {
@@ -141,11 +141,12 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
                 return 10;
             }
             EchoHandler handler{screen};
-            auto repl = Repl::create(screen, handler, {.history = history, .color = false});
+            Pastes pastes;
+            auto repl = Repl::create(screen, handler, pastes, {.history = history, .color = false});
             if (!repl) {
                 return 11;
             }
-            if (Repl::create(screen, handler, {}).has_value()) {
+            if (Repl::create(screen, handler, pastes, {}).has_value()) {
                 return 12; // isocline is process-wide: a second prompt must be refused
             }
             (*repl)->set_completions({.commands = {"feature", "planx", "model"}});

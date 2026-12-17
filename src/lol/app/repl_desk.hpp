@@ -91,6 +91,9 @@ public:
     void wait_tick(const std::stop_token& stop);
 
 private:
+    // Every command there is, sorted: what Tab offers and /help lists.
+    [[nodiscard]] std::vector<std::string> commands() const;
+
     // A line that waits. `sent`: main's mailbox has it, for its next tool boundary.
     struct Queued {
         enum class Kind : std::uint8_t {

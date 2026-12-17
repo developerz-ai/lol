@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/ui/error.hpp"
+#include "lol/ui/pastes.hpp"
 #include "lol/ui/screen.hpp"
 
 #include <chrono>
@@ -35,6 +36,9 @@ struct Input {
     Kind kind = Kind::prompt;
     std::string name{}; // command name or agent name
     std::string text{}; // the prompt, the command's arguments, the shell command, the message
+    // The whole line as it stood on the prompt, long pastes as their marks: to show it, and for
+    // ReplHandler::recall(). classify() leaves it empty.
+    std::string typed{};
 
     friend bool operator==(const Input&, const Input&) = default;
 };
@@ -115,6 +119,7 @@ struct ReplOptions {
     long history_max = 1000;
     bool color = true;
     std::chrono::milliseconds quit_window{2000}; // Ctrl-C twice this close quits
+    std::string typed{}; // read from the terminal before the prompt was there: taken first
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -122,8 +127,9 @@ struct ReplOptions {
 // isocline keeps process-wide state, so there is one Repl at a time (Code::busy otherwise).
 class Repl {
 public:
+    // `pastes` outlives every Repl of the process: the editor's history is one, and shows marks.
     [[nodiscard]] static std::expected<std::unique_ptr<Repl>, Error>
-    create(Screen& screen, ReplHandler& handler, ReplOptions options);
+    create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options);
 
     Repl(const Repl&) = delete;
     Repl& operator=(const Repl&) = delete;
@@ -158,19 +164,23 @@ public:
     // Editor callbacks (public for isocline's C hooks): what Tab offers, and the input as shown.
     [[nodiscard]] std::vector<Completion> completions_for(std::string_view before_cursor) const;
     void on_input(std::string_view input);
+    // What a paste (its raw bytes) puts on the prompt that now holds `input`: the text or its mark.
+    [[nodiscard]] const std::string& on_paste(std::string_view bytes, std::string_view input);
 
 private:
-    Repl(Screen& screen, ReplHandler& handler, ReplOptions options);
+    Repl(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options);
 
     void note(std::string_view text);
 
     Screen& screen_;
     ReplHandler& handler_;
+    Pastes& pastes_;
     ReplOptions options_;
     mutable std::mutex mutex_;
     CompletionSource source_;
     std::optional<std::chrono::steady_clock::time_point> quit_armed_;
     std::string replacement_;
+    std::string pasted_;                // what on_paste() returned last
     std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
 };
 

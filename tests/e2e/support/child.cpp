@@ -289,6 +289,13 @@ bool Child::raw_terminal() const {
     return in_fd_ >= 0 && ::tcgetattr(in_fd_, &t) == 0 && (t.c_lflag & IEXTEN) == 0;
 }
 
+bool Child::cooked_terminal() const {
+    constexpr tcflag_t kCooked = ECHO | ICANON | ISIG | IEXTEN;
+    termios t{};
+    return in_fd_ >= 0 && ::tcgetattr(in_fd_, &t) == 0 && (t.c_lflag & kCooked) == kCooked &&
+           (t.c_iflag & ICRNL) != 0;
+}
+
 void Child::signal(int sig) const {
     if (pid_ > 0 && !exit_) {
         ::kill(pid_, sig);

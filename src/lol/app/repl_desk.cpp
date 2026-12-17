@@ -144,7 +144,7 @@ void ReplDesk::leave() {
         }
     }
     for (const auto& q : queued_) {
-        keep(q.typed, q.kind == Queued::Kind::command);
+        keep(q.text, q.kind == Queued::Kind::command);
     }
     jobs_.clear();
     queued_.clear();
@@ -206,7 +206,15 @@ void ReplDesk::submit(ui::Input input) {
         }
         if (!std::ranges::contains(agent::kRunCommands, input.name) &&
             !std::ranges::contains(session_.command_names(), input.name)) {
-            say(std::format("/{}: no such command (Tab after / lists them)", input.name));
+            if (input.name == "help") {
+                std::string list;
+                for (const auto& name : commands()) {
+                    list += (list.empty() ? "/" : " · /") + name;
+                }
+                say(list);
+            } else {
+                say(std::format("/{}: no such command (Tab after / lists them)", input.name));
+            }
             return;
         }
         break;
@@ -228,7 +236,7 @@ void ReplDesk::enqueue(const ui::Input& input) {
     }
     queued_.push_back({.kind = command ? Queued::Kind::command : Queued::Kind::line,
                        .text = line,
-                       .typed = line});
+                       .typed = input.typed.empty() ? line : input.typed});
     deliver_locked();
     poke_locked();
 }
@@ -1036,6 +1044,16 @@ void ReplDesk::show_title_locked(const TitleState& state) {
     rung_ = state.state;
 }
 
+std::vector<std::string> ReplDesk::commands() const {
+    auto names = session_.command_names();
+    names.insert(names.end(), agent::kRunCommands.begin(), agent::kRunCommands.end());
+    names.insert(names.end(), agent::kHousekeeping.begin(), agent::kHousekeeping.end());
+    std::ranges::sort(names);
+    const auto [first, last] = std::ranges::unique(names);
+    names.erase(first, last);
+    return names;
+}
+
 void ReplDesk::tick() {
     auto view = board_.view(session_.ledger().totals(), session_.compact_at());
     view.fuel = session_.fuel();
@@ -1063,14 +1081,7 @@ void ReplDesk::tick() {
         agents_ = agents;
     }
     if (changed) {
-        auto commands = session_.command_names();
-        commands.insert(commands.end(), agent::kRunCommands.begin(), agent::kRunCommands.end());
-        commands.insert(commands.end(), agent::kHousekeeping.begin(), agent::kHousekeeping.end());
-        std::ranges::sort(commands);
-        const auto [first, last] = std::ranges::unique(commands);
-        commands.erase(first, last);
-        completions_(
-            {.commands = std::move(commands), .agents = std::move(agents), .root = attach_root()});
+        completions_({.commands = commands(), .agents = std::move(agents), .root = attach_root()});
     }
 }
 

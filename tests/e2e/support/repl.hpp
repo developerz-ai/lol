@@ -54,7 +54,8 @@ public:
     [[nodiscard]] FixtureRepo& repo() { return repo_; }
 
     // Starts `lol args…` and waits for the prompt. Call after any set-up of the repo or home.
-    void start(std::vector<std::string> args = {});
+    // `typed_ahead` reaches the terminal as soon as lol has it, before the prompt.
+    void start(std::vector<std::string> args = {}, std::string_view typed_ahead = {});
     // A line, then Enter; both wait until the editor reads the keyboard.
     void type(std::string_view line);
     void press(std::string_view keys);
@@ -78,6 +79,11 @@ public:
     [[nodiscard]] std::string since() { return child().out().substr(mark_); }
 
     [[nodiscard]] const std::string& out() { return child().out(); }
+
+    void signal(int sig) { child().signal(sig); }
+
+    // lol is gone, and its terminal edits and echoes lines again.
+    [[nodiscard]] bool left();
 
     // /exit, and whether lol left with 0.
     [[nodiscard]] bool quit();

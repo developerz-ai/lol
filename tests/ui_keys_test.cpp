@@ -37,6 +37,24 @@ TEST_CASE("ui keys: text, editing keys, arrows, Esc", "[ui]") {
     CHECK(decode_keys("\x1b\x1b[A") == V{key(KeyKind::esc), key(KeyKind::up)});
 }
 
+TEST_CASE("ui keys: a paste is text, whatever is in it", "[ui]") {
+    const auto pasted = [](std::u32string_view text) {
+        V keys;
+        for (const auto ch : text) {
+            keys.push_back({KeyKind::pasted, ch});
+        }
+        return keys;
+    };
+    CHECK(decode_keys("\x1b[200~1\r\x03\x1b[A\ré\r\x1b[201~") == pasted(U"1 é"));
+    CHECK(decode_keys("\x1b[200~ab") == pasted(U"ab")); // its end never came
+    CHECK(decode_keys("\x1b[200~\x1b[201~").empty());
+    auto then_enter = pasted(U"x");
+    then_enter.push_back(key(KeyKind::enter));
+    CHECK(decode_keys("\x1b[200~x\x1b[201~\r") == then_enter);
+    // A log pasted by mistake does not become a filter of megabytes.
+    CHECK(decode_keys("\x1b[200~" + std::string(100'000, 'x') + "\x1b[201~").size() == 200);
+}
+
 TEST_CASE("ui keys: incomplete_tail finds a key cut short", "[ui]") {
     CHECK(incomplete_tail("") == 0);
     CHECK(incomplete_tail("abc") == 0);

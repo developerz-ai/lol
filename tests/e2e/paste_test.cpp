@@ -1,0 +1,291 @@
+// Pasting into the REPL: a paste is text until Enter, arrives whole, and leaves the terminal as it
+// was. A terminal without bracketed paste loses nothing either.
+#include "support/anthropic_sse.hpp"
+#include "support/repl.hpp"
+#include <signal.h> // NOLINT(modernize-deprecated-headers): kill(2)
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr const char* kModel = "claude-e2e-1";
+constexpr std::string_view kOn = "\x1b[?2004h";
+constexpr std::string_view kOff = "\x1b[?2004l";
+
+std::string paste(std::string_view text) {
+    return "\x1b[200~" + std::string{text} + "\x1b[201~";
+}
+
+// As a terminal sends it: a line break in a paste is a CR.
+std::string numbered(int lines, std::string_view line_break) {
+    std::string out;
+    for (int i = 1; i <= lines; ++i) {
+        out += std::format("{}line {} äö\tend", i == 1 ? "" : line_break, i);
+    }
+    return out;
+}
+
+// `text` as it stands inside a JSON string.
+std::string in_json(std::string_view text) {
+    const auto quoted = json_quote(text);
+    return quoted.substr(1, quoted.size() - 2);
+}
+
+ScriptedModel answers(int runs) {
+    ScriptedModel model{kModel};
+    std::vector<ScriptedModel::Turn> turns;
+    for (int i = 1; i <= runs; ++i) {
+        turns.push_back({Say{report(std::format("answer {}", i))}});
+    }
+    model.main(std::move(turns));
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+// Nothing goes to a model for a moment.
+bool stays_quiet(Repl& repl, std::size_t asked) {
+    (void)repl.shows("\x01never\x01", 700ms);
+    return repl.asked().size() == asked;
+}
+
+} // namespace
+
+TEST_CASE("e2e: a pasted block waits on the prompt with its line breaks until Enter", "[e2e]") {
+    Repl repl{answers(1)};
+    repl.start();
+    CHECK(repl.out().contains(kOn));
+    repl.press("why does this fail? ");
+    repl.press(paste("Traceback:\r  File \"a.py\", line 1\r/clear\r!touch pwned\r\x03\x1b[A\x04"
+                     "E\r\x1b[31mlast\x1b[0m\r"));
+    CHECK(repl.shows("last"));
+    CHECK(stays_quiet(repl, 0));
+    repl.press(" <- here\r"); // typed right behind it
+    REQUIRE(repl.done());
+    CHECK(
+        repl.asked_with(in_json("why does this fail? Traceback:\n  File \"a.py\", line 1\n/clear\n"
+                                "!touch pwned\nE\nlast\n <- here")) > 0);
+    CHECK_FALSE(std::filesystem::exists(repl.root() / "pwned"));
+    CHECK(repl.quit());
+    CHECK(repl.out().rfind(kOff) > repl.out().rfind(kOn));
+}
+
+TEST_CASE("e2e: a thousand pasted lines show as one mark and are sent whole", "[e2e]") {
+    Repl repl{answers(2)};
+    repl.start();
+    repl.press("explain " + paste(numbered(1000, "\r\n")) + "\r"); // Enter in the same write
+    REQUIRE(repl.done());
+    CHECK(repl.since().contains("[pasted #1: 1000 lines]"));
+    CHECK_FALSE(repl.since().contains("line 500 "));
+    CHECK(repl.asked_with(in_json("explain " + numbered(1000, "\n"))) > 0);
+
+    // The history shows the mark, and it still stands for the text.
+    repl.mark();
+    repl.press("\x1b[A");
+    REQUIRE(repl.shows("[pasted #1:"));
+    repl.press(" again\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json(numbered(1000, "\n") + " again")) > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue that holds it",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    const TempDir dir{"paste"};
+    const Gate gate{dir.path(), "busy"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("all read")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start();
+    repl.type("start");
+    REQUIRE(repl.reaches(gate));
+    const auto log = numbered(100'000, "\r"); // over 2 MB
+    repl.mark();
+    const auto began = std::chrono::steady_clock::now();
+    repl.press(paste(log) + "\r");
+    REQUIRE(repl.shows("queued  [pasted #1: 100000 lines]"));
+    // Generous: a sanitizer build on a busy machine. Key by key it took minutes.
+    CHECK(std::chrono::steady_clock::now() - began < 30s);
+
+    // Back on the prompt it is the mark again, and goes as the whole text.
+    repl.mark();
+    repl.press("\x1b[A");
+    REQUIRE(repl.shows("[pasted #1:"));
+    repl.press(" so?\r");
+    REQUIRE(repl.shows("so?", 30s));
+    gate.open();
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("line 100000 ") > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a long paste still queued at /exit is there whole for lol -c", "[e2e]") {
+    ScriptedModel model{kModel};
+    const TempDir dir{"paste"};
+    const Gate gate{dir.path(), "busy"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("read it")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start();
+    repl.type("start");
+    REQUIRE(repl.reaches(gate));
+    repl.press(paste(numbered(50, "\r")) + "\r");
+    REQUIRE(repl.shows("queued  [pasted"));
+    CHECK(repl.quit());
+    CHECK(repl.asked_with("line 50 ") == 0);
+    repl.start({"-c"});
+    repl.type("go on");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json(numbered(50, "\n"))) > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a slow paste, its marks cut, is one paste; one without an end does not hang",
+          "[e2e]") {
+    Repl repl{answers(2)};
+    repl.start();
+    const auto slowly = [&repl](std::string_view bytes) {
+        for (const char c : bytes) {
+            repl.press({&c, 1});
+            std::this_thread::sleep_for(30ms);
+        }
+    };
+    slowly(paste("ab\rcd\ref"));
+    CHECK(stays_quiet(repl, 0));
+    repl.press("\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json("ab\ncd\nef")) > 0);
+
+    const auto asked = repl.asked().size();
+    repl.mark();
+    repl.press("\x1b[200~gh\rij");
+    REQUIRE(repl.shows("ij"));
+    CHECK(repl.asked().size() == asked);
+    repl.press("\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json("gh\nij")) > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: an end mark inside the pasted text does not turn the rest into keys", "[e2e]") {
+    Repl repl{answers(1)};
+    repl.start();
+    repl.press(paste("harmless\x1b[201~\r!touch pwned\r"));
+    REQUIRE(repl.shows("pwned"));
+    CHECK(stays_quiet(repl, 0));
+    repl.press("\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json("harmless\n!touch pwned")) > 0);
+    CHECK_FALSE(std::filesystem::exists(repl.root() / "pwned"));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: without bracketed paste every line still arrives, as a message of its own",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    const TempDir dir{"paste"};
+    const Gate gate{dir.path(), "busy"};
+    model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("all read")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start();
+    repl.press("first one\rsecond one\rthird one\r/status\rfourth");
+    REQUIRE(repl.reaches(gate));
+    REQUIRE(repl.shows("fourth")); // typed ahead, still on the prompt
+    CHECK(repl.asked_with("first one") > 0);
+    gate.open();
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("second one") > 0);
+    CHECK(repl.asked_with("third one") > 0);
+    CHECK(repl.asked_with("fourth") == 0);
+    repl.press("\x03");
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: what is pasted before the prompt is there waits on it", "[e2e]") {
+    Repl repl{answers(1)};
+    repl.start({}, paste("early\rbird"));
+    REQUIRE(repl.shows("bird"));
+    CHECK(stays_quiet(repl, 0));
+    repl.press("\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json("early\nbird")) > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: every way out ends bracketed paste and gives the terminal back as it was",
+          "[e2e]") {
+    const auto check = [](std::string_view how, const std::function<void(Repl&)>& leave) {
+        INFO(how);
+        Repl repl{answers(1)};
+        repl.start();
+        leave(repl);
+        CHECK(repl.left());
+        CHECK(repl.out().rfind(kOff) > repl.out().rfind(kOn));
+    };
+    check("/exit", [](Repl& r) { r.press("/exit\rand more\r"); });
+    check("Ctrl-D", [](Repl& r) { r.press("\x04"); });
+    check("Ctrl-C twice", [](Repl& r) { r.press("\x03\x03"); });
+    check("SIGTERM", [](Repl& r) { r.signal(SIGTERM); });
+    check("SIGHUP", [](Repl& r) { r.signal(SIGHUP); });
+    check("a crash", [](Repl& r) { r.signal(SIGSEGV); });
+}
+
+TEST_CASE("e2e: /help lists the commands and asks no model", "[e2e]") {
+    Repl repl{answers(1)};
+    repl.start();
+    repl.type("/help");
+    CHECK(repl.shows("/feature"));
+    CHECK(repl.since().contains("/status"));
+    CHECK(repl.asked().empty());
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: lol init takes a pasted key as it is, and never shows it", "[e2e]") {
+    for (const std::string_view typed :
+         {"sk-pasted-key\r", "\x1b[200~sk-pasted-key\r\x1b[201~\r"}) {
+        ScriptedModel model{kModel};
+        auto provider = FakeProvider::start(model.responder());
+        REQUIRE(provider.has_value());
+        const TempDir cwd{"paste"};
+        const LolWorld world{(*provider)->base_url()};
+        auto lol = world.start(cwd.path(), {"init"}, /*pty=*/true);
+        REQUIRE(lol.has_value());
+        const auto answer = [&lol](std::string_view prompt, std::string_view text) {
+            const bool asked = lol->wait_for_output(prompt, 30s);
+            INFO(lol->out());
+            REQUIRE(asked);
+            REQUIRE(lol->write(text));
+        };
+        answer("  > ", "7\r");
+        answer("name", "mine\r");
+        answer("url", (*provider)->base_url() + "\r");
+        answer("key ", typed);
+        answer("add another", "\r");
+        answer("default model", "\r");
+        const auto exit = lol->wait(30s);
+        INFO(lol->out());
+        REQUIRE(exit.has_value());
+        CHECK(exit.value_or(Exit{}).code == 0);
+        CHECK_FALSE(lol->out().contains("sk-pasted"));
+        CHECK_FALSE(lol->out().contains(kOn));
+        std::ifstream in{world.home() / ".lol" / "config.toml"};
+        const std::string saved{std::istreambuf_iterator<char>{in}, {}};
+        CHECK(saved.contains("\"sk-pasted-key\""));
+    }
+}
