@@ -28,9 +28,10 @@ namespace {
 // A branch name as one path segment of a REST URL: '/' stays, as GitHub's compare reads it.
 std::string url_segment(std::string_view name) {
     std::string out;
-    for (const unsigned char c : name) {
-        if ((std::isalnum(c) != 0) || c == '-' || c == '_' || c == '.' || c == '/') {
-            out += static_cast<char>(c);
+    for (const char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if ((std::isalnum(c) != 0) || ch == '-' || ch == '_' || ch == '.' || ch == '/') {
+            out += ch;
         } else {
             out += std::format("%{:02X}", c);
         }
