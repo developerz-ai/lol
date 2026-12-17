@@ -132,6 +132,14 @@ bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
     return shown;
 }
 
+bool Repl::sends(std::string_view text, std::chrono::milliseconds limit) {
+    const bool sent = pump_until(limit, [&] { return asked_with(text) > 0; });
+    if (!sent) {
+        UNSCOPED_INFO("never sent: " << text);
+    }
+    return sent;
+}
+
 bool Repl::left() {
     return child().wait(20s).has_value() && child().cooked_terminal();
 }
