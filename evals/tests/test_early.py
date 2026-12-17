@@ -1,10 +1,13 @@
 """Hermetic tests of evals/early.py: a scripted event stream, no model, no network."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -146,6 +149,48 @@ class TestContainer(unittest.TestCase):
         env = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"]
         self.assertEqual(env, ["HOME=/home/user", "LANG=C.UTF-8", "OPENROUTER_API_KEY"])
         self.assertEqual(cmd[-4:], ["img", "lol", "-p", "x"])
+
+    def test_the_startup_check_never_passes_or_prints_the_key(self):
+        # An image that dumps its environment and fails, as a hostile entrypoint would.
+        with tempfile.TemporaryDirectory() as d:
+            engine = Path(d) / "docker"
+            engine.write_text('#!/bin/sh\necho "$*"\nenv\necho "key=$OPENROUTER_API_KEY" >&2\nexit 1\n')
+            engine.chmod(0o755)
+            key = "sk-or-v1-" + "k" * 48
+            with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": key}):
+                refused = early.preflight(str(engine), "img", "/b/lol", [])
+        self.assertIsNotNone(refused)
+        self.assertNotIn(key, refused)
+        self.assertNotIn("k" * 16, refused)
+        self.assertNotIn("OPENROUTER_API_KEY", refused)  # its output is never echoed
+
+    def test_the_startup_check_runs_without_the_key(self):
+        seen = {}
+
+        def run(cmd, **kw):
+            seen["cmd"], seen["env"] = cmd, kw.get("env", {})
+            return early.subprocess.CompletedProcess(cmd, 1, "", "")
+
+        with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": "secret-value-1"}), \
+                unittest.mock.patch.object(early.subprocess, "run", run):
+            early.preflight("/usr/bin/docker", "img", "/b/lol", [])
+        self.assertNotIn("OPENROUTER_API_KEY", seen["cmd"])
+        self.assertNotIn("OPENROUTER_API_KEY", seen["env"])
+
+    def test_a_refusal_is_printed_without_the_key(self):
+        key = "sk-or-v1-" + "q" * 48
+        err = io.StringIO()
+        with unittest.mock.patch.dict(early.os.environ, {"OPENROUTER_API_KEY": key}), \
+                unittest.mock.patch.object(early, "preflight", lambda *a: f"image {key} is odd"), \
+                unittest.mock.patch.object(early, "identity", lambda e: []), \
+                unittest.mock.patch.object(early.sys, "argv", ["early", "--lol", "/b/lol", "--image", "i",
+                                                           "--task", "31-shop-orders-nightly", "--stop",
+                                                           "list", "--model", "m", "--max-cost", "0",
+                                                           "--out", "/dev/null"]), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(early.main(), 75)
+        self.assertIn("refused", err.getvalue())
+        self.assertNotIn(key, err.getvalue())
 
     def test_no_engine_refuses(self):
         self.assertIn("never runs a try on the host", early.preflight(None, "img", "/b/lol", []))
