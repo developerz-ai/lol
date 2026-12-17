@@ -325,13 +325,21 @@ using ReviewOf = std::pair<std::string, std::string>; // bot, commit
 // at all, and who said something outside threads. Returns the reviews that are nothing but a
 // refusal or a placeholder.
 std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
-    const auto hear = [&f](const json::value& by, std::string_view body) {
+    const auto is_mine = [](const json::value& by) {
         const auto* own = at(by, {"viewerDidAuthor"});
-        const bool mine = own != nullptr && own->is_bool() && own->as_bool();
-        if ((!mine || !bot_login(by).empty()) && !visible_text(body).empty()) {
+        return own != nullptr && own->is_bool() && own->as_bool();
+    };
+    const auto hear = [&](const json::value& by, std::string_view body) {
+        if ((!is_mine(by) || !bot_login(by).empty()) && !visible_text(body).empty()) {
             const auto login = str_at(by, {"author", "login"});
             f.outside.insert(login.empty() ? "ghost" : login);
         }
+    };
+    const auto refused = [&f](const std::string& login, std::string why) {
+        if (names_review(why)) { // not a deployment's "quota exceeded"
+            f.spoke[login] = "it answered on this PR";
+        }
+        f.refusals.emplace_back(login, std::move(why));
     };
     std::set<ReviewOf> real;
     std::set<ReviewOf> empty;
@@ -354,7 +362,7 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
         }
         empty.emplace(login, oid);
         if (!why.empty() && oid == f.head_sha) {
-            f.refusals.emplace_back(login, std::move(why));
+            refused(login, std::move(why));
         }
     }
     std::vector<std::string> commented;
@@ -372,12 +380,12 @@ std::set<ReviewOf> read_words(const json::value& pr, PrFacts& f) {
                                     own->conclusion == "SUCCESS" && refusal(own->title).empty() &&
                                     written &&
                                     (own->completed ? own->completed : own->started) > written;
-            if (current && !came_later) {
-                f.refusals.emplace_back(login, std::move(why));
+            if (current && !came_later && !is_mine(c)) { // lol may say why it reviewed instead
+                refused(login, std::move(why));
             }
         } else if (in_progress(body)) {
             if (current) {
-                f.announced.insert(login);
+                f.spoke[login] = "it says that its review is on the way";
             }
         } else {
             commented.push_back(login);
@@ -502,7 +510,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
     std::vector<const Check*> running;
     std::vector<const Check*> waiting;
     const bool ran = std::ranges::any_of(
-        f.checks, [](const Check& c) { return c.run_id != 0 && c.state == CheckState::success; });
+        f.checks, [](const Check& c) { return c.run_id != 0 && c.conclusion == "SUCCESS"; });
     for (const auto& c : f.checks) {
         if (c.state == CheckState::failure) {
             failed.push_back(&c);
@@ -589,8 +597,8 @@ Decision decide(const PrFacts& f, TimePoint now) {
     return {.verdict = Verdict::green,
             .reason = waiting.empty()
                           ? std::format("all {} checks passed; mergeable", f.checks.size())
-                          : std::format("{} checks passed; mergeable. Not run, as somebody has to "
-                                        "approve it first: {}. Say so in the report",
+                          : std::format("{} checks passed; mergeable. Not run, as it waits for an "
+                                        "approval or a timer: {}. Say so in the report",
                                         f.checks.size() - waiting.size(),
                                         join_names(waiting))};
 }
@@ -683,13 +691,9 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
             f.reviewers.push_back(reviewer(f, login, std::move(evidence)));
         }
     };
-    for (const auto& [login, words] : f.refusals) {
-        if (names_review(words)) { // not a deployment's "quota exceeded"
-            expect(login, "it answered on this PR");
-        }
-    }
-    for (const auto& login : f.announced) {
-        expect(login, "it says that its review is on the way");
+    // Not for a check's title alone: "Review skipped" is all that some apps ever leave.
+    for (const auto& [login, said] : f.spoke) {
+        expect(login, said);
     }
     return f;
 }

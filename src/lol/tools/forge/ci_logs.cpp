@@ -258,6 +258,17 @@ bool names_outage(std::string_view line) {
            std::ranges::any_of(kMarks, [&line](auto mark) { return line.contains(mark); });
 }
 
+// A new version of a dependency breaks files the PR never touched.
+bool sets_dependencies(std::string_view path) {
+    static constexpr std::array<std::string_view, 21> kNames{
+        "package.json",   "package-lock.json", "pnpm-lock.yaml",   "yarn.lock",  "bun.lock",
+        "bun.lockb",      "cargo.toml",        "cargo.lock",       "go.mod",     "go.sum",
+        "pyproject.toml", "uv.lock",           "poetry.lock",      "gemfile",    "gemfile.lock",
+        "composer.json",  "composer.lock",     "requirements.txt", "vcpkg.json", "pom.xml",
+        "build.gradle"};
+    return std::ranges::contains(kNames, lower(path.substr(path.rfind('/') + 1)));
+}
+
 // Compilers, linters and test runners name the file some lines before or after the error.
 constexpr std::size_t kAround = 12;
 
@@ -309,7 +320,9 @@ Blame blame(std::string_view log, const std::vector<std::string>& changed) {
     if (names_outage(errors.back())) {
         return named_in(errors) ? Blame::change : Blame::infrastructure;
     }
-    return changed.empty() || named_in(around) ? Blame::change : Blame::unrelated;
+    return changed.empty() || named_in(around) || std::ranges::any_of(changed, sets_dependencies)
+               ? Blame::change
+               : Blame::unrelated;
 }
 
 asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {

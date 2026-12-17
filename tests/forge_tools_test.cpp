@@ -1606,6 +1606,16 @@ TEST_CASE("a bot that says here that it did not review counts as missing", "[too
     const ReviewCase first{.here = {}, .merged = {}, .check = {}};
     Seen no_history(with_words(first, {}, {words(kNoQuota)}));
     CHECK(has(no_history.status(), "verdict: unreviewed"));
+    Seen bugbot(with_words(first, {}, {words("Bugbot couldn't run - usage limit reached")}));
+    CHECK(has(bugbot.status(), "verdict: unreviewed"));
+    auto skipped = bot_check("NEUTRAL");
+    skipped["title"] = "Review skipped";
+    Seen title_only(with_words({.here = {}, .merged = {}, .check = skipped}, {}, {}));
+    CHECK(has(title_only.status(), "verdict: green"));
+    auto own = words("The bot did not review this head, so lol reviewed it itself.", "lol-runner");
+    own["viewerDidAuthor"] = true;
+    Seen mine(with_words(first, {}, {own}));
+    CHECK(has(mine.status(), "verdict: green"));
     Seen preview(with_words(first, {}, {words("Preview deployment failed: quota exceeded")}));
     CHECK(has(preview.status(), "verdict: green"));
 }
@@ -1629,7 +1639,7 @@ TEST_CASE("a job that waits for an approval does not hold back the merge", "[too
     const ReviewCase c{.here = {}, .merged = {}, .check = deploy};
     const auto status = status_of(c);
     CHECK(has(status, "verdict: green"));
-    CHECK(has(status, "somebody has to approve it first: deploy"));
+    CHECK(has(status, "waits for an approval or a timer: deploy"));
     // Nothing ran at all: that is no green.
     auto v = boost::json::parse(c.json());
     v.at("data")
@@ -1821,6 +1831,8 @@ TEST_CASE("blame: what a failed job's log says about whose fault it is", "[tools
     CHECK(of("FAILED: parsers of another kind\n") == unrelated);
     CHECK(forge::blame("FAILED: clock\n", {}) == change);         // the files are not known
     CHECK(forge::blame("FAILED: clock\n", {"a/ab.c"}) == change); // a name too short to look for
+    CHECK(forge::blame("FAILED: clock\n", {"web/pnpm-lock.yaml"}) == change);
+    CHECK(forge::blame("Could not resolve host: x\n", {"web/pnpm-lock.yaml"}) == infrastructure);
     // As Docker Hub refuses a pull, with the runner's own last word under it.
     CHECK(of("2026-12-16T10:00:00.1234567Z Error response from daemon: toomanyrequests: You have "
              "reached your unauthenticated pull rate limit.\n"

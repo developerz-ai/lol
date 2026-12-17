@@ -183,6 +183,9 @@ std::string refusal(std::string_view body) {
 }
 
 bool names_review(std::string_view refusal) {
+    if (refusal.contains("bugbot")) { // "Bugbot couldn't run - usage limit reached"
+        return true;
+    }
     constexpr std::string_view kWord = "review";
     for (auto at = refusal.find(kWord); at != std::string_view::npos;
          at = refusal.find(kWord, at + 1)) {
