@@ -47,12 +47,12 @@ bool has(const std::string& text, std::string_view part) {
 struct Gate {
     lol::test::ToolHarness h;
     Manager m{h.io.get_executor(), fast_options(), nullptr, nullptr};
-    std::optional<Tool> tool;
+    Tool tool; // holds the manager by reference only, so it may be made before the start
 
-    explicit Gate(std::vector<ServerConfig> servers, Tier tier = Tier::main) {
+    explicit Gate(std::vector<ServerConfig> servers, Tier tier = Tier::main)
+        : tool(gateway_tool(m, tier)) {
         m.start(std::move(servers));
         REQUIRE(lol::test::run_until(h.io, [this] { return m.settled(); }));
-        tool = gateway_tool(m, tier);
     }
 
     Gate(const Gate&) = delete;
@@ -67,7 +67,7 @@ struct Gate {
         if (!action.empty()) {
             args["action"] = action;
         }
-        return h.call(tool.value(), std::move(args));
+        return h.call(tool, std::move(args));
     }
 };
 
@@ -115,7 +115,7 @@ TEST_CASE("mcp gateway: no server is dialled until a gateway call needs it",
     if (lol::test::python3().empty()) {
         SKIP("python3 not installed");
     }
-    lol::test::TempDir notes_dir;
+    const lol::test::TempDir notes_dir;
     const auto notes = notes_dir.path() / "notes.jsonl";
     Gate g({fake_stdio("fake", {{"FAKE_MCP_NOTES", notes.string()}})});
     CHECK_FALSE(std::filesystem::exists(notes)); // never initialized: never spawned
@@ -247,7 +247,7 @@ TEST_CASE("mcp gateway: a page stays under the executor's cap and holds whole el
         REQUIRE_FALSE(page.is_error);
         REQUIRE(page.content.size() <= kResultCapBytes);
         const auto open = page.content.find("\n[");
-        const auto close = page.content.find("]", open);
+        const auto close = page.content.find(']', open);
         const auto rows = json::parse(page.content.substr(open + 1, close - open));
         REQUIRE_FALSE(rows.as_array().empty());
         CHECK(rows.as_array().front().at("id").as_int64() == next);
