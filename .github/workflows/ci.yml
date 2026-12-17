@@ -21,7 +21,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { fetch-depth: 2 } # a pull_request checkout is the merge commit; HEAD^1 is the base
       - id: diff
         if: github.event_name == 'pull_request'
@@ -72,7 +72,7 @@ jobs:
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
       COMPILES: ${{ !startsWith(matrix.name, 'tidy') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { fetch-depth: 2 } # the tidy scope diffs the PR merge commit against its first parent
       # ccache-<leg>-<vcpkg.json>-<pr N or branch>: one lineage per PR and leg.
       - name: Cache keys
@@ -84,7 +84,7 @@ jobs:
           echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
           echo "CCACHE_KEY=ccache-${{ matrix.name }}-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
       # The bin/ scripts are Bun TypeScript (scripts/); bun.lock pins their dev tools.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
       - name: Install tools
@@ -99,7 +99,7 @@ jobs:
       # Keyed on the compiler (cc), not the leg: the tidy legs share clang-19's packages.
       - name: Restore vcpkg packages
         id: vcpkg-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
@@ -108,7 +108,7 @@ jobs:
       - name: Restore ccache
         id: ccache-restore
         if: env.COMPILES == 'true'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ccache
           key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
@@ -158,7 +158,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Save vcpkg packages
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
@@ -174,7 +174,7 @@ jobs:
         run: ccache --evict-older-than "$(($(date +%s) - CCACHE_START))s"
       - name: Save ccache
         if: always() && env.COMPILES == 'true' && steps.ccache-misses.outputs.misses != '0'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ccache
           key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
@@ -189,9 +189,9 @@ jobs:
       contents: read
       pull-requests: read # the PR body, for a revert-ok override
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { fetch-depth: 0 }
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
       - run: bin/revert-guard ${{ github.event.pull_request.number }}
