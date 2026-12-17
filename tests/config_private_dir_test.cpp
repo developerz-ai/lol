@@ -67,5 +67,8 @@ TEST_CASE("close_to_others closes an open directory, through a symlink too", "[c
     fs::create_directory_symlink(dir / "real", dir / "link");
     CHECK_FALSE(close_to_others(dir / "link"));
     CHECK(mode_of(dir / "real") == 0700);
+    REQUIRE(::chmod((dir / "real").c_str(), 0311) == 0); // its owner cannot list it
+    CHECK_FALSE(close_to_others(dir / "real"));
+    CHECK(mode_of(dir / "real") == 0700);
     CHECK(fs::is_symlink(dir / "link"));
 }

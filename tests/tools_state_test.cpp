@@ -81,7 +81,11 @@ TEST_CASE("write_private is 0600, over a file that was open too", "[tools][fs]")
     const auto p = put(dir, "old.txt", "old");
     REQUIRE(::chmod(p.c_str(), 0644) == 0);
     for (const auto& file : {p, dir / "new.txt"}) {
-        REQUIRE(write_private(file, "secret"));
+        const auto umask = ::umask(0600); // takes the owner's bits away
+        const auto wrote = write_private(file, "secret");
+        ::umask(umask);
+        REQUIRE(wrote);
+        CHECK(slurp(dir, file.filename().string()) == "secret");
         struct stat st{};
         REQUIRE(::stat(file.c_str(), &st) == 0);
         CHECK((st.st_mode & 07777) == 0600);

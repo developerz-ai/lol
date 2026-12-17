@@ -81,7 +81,11 @@ void start_lol(const Rig& r, int umask, std::vector<std::string> args) {
     const auto exit = lol->wait(90s);
     INFO(lol->out() << lol->err());
     REQUIRE(exit.has_value());
-    CHECK((exit.value_or(Exit{}).code == 0 || init)); // init has no one to answer its questions
+    CHECK(exit.value_or(Exit{}).code == (init ? 1 : 0));
+    if (init) { // it asked, and had no one to answer
+        CHECK(lol->err().contains("provider  1 openrouter"));
+        CHECK(lol->err().contains("init cancelled"));
+    }
 }
 
 const std::vector<std::vector<std::string>> kStarts{
@@ -114,6 +118,10 @@ TEST_CASE("e2e: the first start of any kind makes ~/.lol for its owner only", "[
     start_lol(r, umask, args);
     const auto home = r.world.home() / ".lol";
     CHECK(mode_of(home) == 0700);
+    if (args.empty() || args.front() == "-p") { // the starts that open a session
+        CHECK(fs::exists(home / "logs/lol.log"));
+        CHECK(fs::exists(home / "locks"));
+    }
     for (const auto& entry : fs::directory_iterator(home)) {
         if (entry.is_directory()) {
             CHECK(mode_of(entry.path()) == 0700);

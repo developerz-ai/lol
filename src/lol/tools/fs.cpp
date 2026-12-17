@@ -275,7 +275,11 @@ replace_file(const std::filesystem::path& p, std::string_view content, std::opti
         }
     } guard(tmp);
 
-    if (exists && !only && ::fchmod(fd.get(), mode) != 0) {
+    if (only) {
+        // The umask may have taken bits from the owner. Best effort: a file system without modes
+        // still gets the file.
+        static_cast<void>(::fchmod(fd.get(), *only));
+    } else if (exists && ::fchmod(fd.get(), mode) != 0) {
         return std::unexpected(sys_error(tmp, "chmod"));
     }
     if (auto w = write_all(fd.get(), content, tmp); !w) {
