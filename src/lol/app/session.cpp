@@ -2132,10 +2132,14 @@ Outcome Session::run(Work work) {
             set_unfinished(std::nullopt);
         }
     } else {
-        status = out.paused     ? "paused"
-                 : closing      ? "stopped: lol was closed"
-                 : over_budget_ ? "stopped: --max-cost"
-                                : std::format("stopped: {}", agent::first_line(out.report, 80));
+        // A report that already says why it stopped (`stopped: --max-turns 4 reached`) is not
+        // prefixed again.
+        const auto why = agent::first_line(out.report, 80);
+        status = out.paused                     ? "paused"
+                 : closing                      ? "stopped: lol was closed"
+                 : over_budget_                 ? "stopped: --max-cost"
+                 : why.starts_with("stopped: ") ? std::string{why}
+                                                : std::format("stopped: {}", why);
         auto pins = goal.pins();
         Unfinished left{.goal = std::move(pins.goal),
                         .done_when = std::move(pins.done_when),

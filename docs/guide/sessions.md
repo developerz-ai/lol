@@ -9,7 +9,7 @@ lol -r        # choose one
 ```
 ```
  /resume  ❯
- ▸ 1  just now      add a discount to the shop      stopped: stopped: --max-turns 4 reached ·…
+ ▸ 1  just now      add a discount to the shop      stopped: --max-turns 4 reached
    2  just now      average of an empty list cras…  done · 90.7k tok
 ```
 `/resume` does the same inside lol, without the session you are in.

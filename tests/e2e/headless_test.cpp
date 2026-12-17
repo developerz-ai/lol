@@ -1,4 +1,7 @@
 // `lol -p` end to end: the real binary, a fixture repo, a recorded provider on 127.0.0.1.
+#include "lol/store/db.hpp"
+#include "lol/store/sessions.hpp"
+
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -283,6 +286,14 @@ TEST_CASE("e2e: --max-turns stops a run that is not done with exit 3", "[e2e]") 
     INFO(show(*result));
     INFO(r.model.misses_text());
     CHECK(result->exit.code == 3);
+    // The session list shows why it stopped, once.
+    auto db = lol::store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto root = r.repo.root().string();
+    const auto latest = lol::store::sessions::latest(*db, lol::store::scope_of(root, root), 1);
+    REQUIRE(latest.has_value());
+    REQUIRE(latest->size() == 1);
+    CHECK(latest->front().status == "stopped: --max-turns 1 reached");
 }
 
 TEST_CASE("e2e: scratch under tmp/lol/ leaves git status empty", "[e2e]") {
