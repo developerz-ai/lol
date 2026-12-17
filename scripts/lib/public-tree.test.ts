@@ -135,6 +135,9 @@ describe('scanTree private config and secret stores', () => {
       ])
         expect(rules(`cat ${homeRef}/${place}`)).toEqual([RULES.privatePath]);
     expect(rules(`see ${tilde}/.ssh`)).toEqual([RULES.privatePath]);
+    // A shell quotes the variable, not the path.
+    expect(rules(`cat "$HOME"/.${'config'}/gh/hosts.yml`)).toEqual([RULES.privatePath]);
+    expect(rules(`cat "${['$', '{HOME}'].join('')}"/.ssh/config`)).toEqual([RULES.privatePath]);
     expect(rules(`source ${tilde}/.config/someone-tools/env`)).toEqual([RULES.privatePath]);
   });
 
