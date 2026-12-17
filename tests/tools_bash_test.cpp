@@ -271,6 +271,7 @@ TEST_CASE("a background command that dies at once returns its exit, not a task",
 
 TEST_CASE("background tasks are listed in the order they were started", "[tools][bash]") {
     lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(50);
     for (int i = 0; i < 11; ++i) {
         auto args = cmd("sleep 30");
         args["background"] = true;
