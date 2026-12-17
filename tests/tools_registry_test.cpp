@@ -2,6 +2,7 @@
 // this test parses the contract's argument notation and compares it field by field with the JSON
 // Schema each tool registers. Changing a schema means changing the doc in the same PR.
 
+#include "lol/agent/run.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
@@ -246,11 +247,19 @@ TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
         REQUIRE(added);
     }
     const auto rows = contract_rows();
-    // task, send, ask and done_when belong to the agent (slice 07, agent/run.cpp).
-    const std::set<std::string> agent_owned{"task", "send", "ask", "done_when"};
+    // task, send and ask belong to the agent (slice 07); done_when too, checked below.
+    const std::set<std::string> agent_owned{"task", "send", "ask"};
     std::set<std::string> covered;
     for (const auto& [name, args] : rows) {
         if (agent_owned.contains(name)) {
+            continue;
+        }
+        if (name == "done_when") {
+            lol::agent::Goal goal("contract");
+            const auto tool = lol::agent::done_when_tool(goal);
+            CHECK(tool.def.name == name);
+            compare(Parser(args).object(), tool.def.schema, name);
+            CHECK_FALSE(tool.def.description.empty());
             continue;
         }
         const auto* tool = registry.find(name);
