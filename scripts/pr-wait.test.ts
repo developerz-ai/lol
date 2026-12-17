@@ -224,12 +224,11 @@ test('a look-alike reviewer login is not developerz.ai', async () => {
 });
 
 describe('waitPr: green', () => {
-  test('green prints the merge pinned to the verified head', async () => {
+  test('green prints bin/pr-merge, never a raw gh pr merge', async () => {
     const d = deps(world());
     expect(await waitPr(d.deps, 7, 60_000)).toBe(0);
-    expect(d.out.join('')).toContain(
-      `gh pr merge https://github.com/o/r/pull/7 --squash --delete-branch --match-head-commit ${head}`,
-    );
+    expect(d.out.join('')).toContain('  merge: bin/pr-merge 7\n');
+    expect(d.out.join('')).not.toContain('gh pr merge');
   });
 
   test('pending, then an event lands the green state: one listen, no poll', async () => {

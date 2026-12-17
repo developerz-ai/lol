@@ -10,6 +10,8 @@ export interface PrView {
   readonly url: string;
   readonly head: string;
   readonly headRef: string;
+  /** The branch it merges into. */
+  readonly base: string;
   /** OPEN · CLOSED · MERGED */
   readonly state: string;
   /** MERGEABLE · CONFLICTING · UNKNOWN */
@@ -191,17 +193,69 @@ export class Gh {
       url: string;
       headRefOid: string;
       headRefName: string;
+      baseRefName: string;
       state: string;
       mergeable: string;
-    }>(['pr', 'view', String(pr), '--json', 'number,url,headRefOid,headRefName,state,mergeable']);
+    }>([
+      'pr',
+      'view',
+      String(pr),
+      '--json',
+      'number,url,headRefOid,headRefName,baseRefName,state,mergeable',
+    ]);
     return {
       number: v.number,
       url: v.url,
       head: v.headRefOid,
       headRef: v.headRefName,
+      base: v.baseRefName,
       state: v.state,
       mergeable: v.mergeable,
     };
+  }
+
+  /** Commits on `base`, read now, that `head` lacks: 0 = the head is built on the base's tip. */
+  async behindBy(base: string, head: string): Promise<number> {
+    const out = await this.call([
+      'api',
+      `repos/{owner}/{repo}/compare/${encodeURIComponent(base)}...${head}`,
+      '--jq',
+      '.behind_by',
+    ]);
+    const n = Number(out.trim());
+    if (out.trim() === '' || !Number.isInteger(n) || n < 0)
+      throw new ScriptExit(EXIT.red, `gh api compare: no behind_by in ${JSON.stringify(out)}`);
+    return n;
+  }
+
+  /** Merges the base branch into the PR's branch on GitHub: a new head, so CI runs again. */
+  async updateBranch(url: string): Promise<void> {
+    await this.call(['pr', 'update-branch', url]);
+  }
+
+  /** Squash-merges exactly `head`: a push since makes GitHub refuse instead of land. */
+  async merge(url: string, head: string): Promise<void> {
+    await this.call([
+      'pr',
+      'merge',
+      url,
+      '--squash',
+      '--delete-branch',
+      '--match-head-commit',
+      head,
+    ]);
+  }
+
+  /** The merge commit of a merged PR, or '' while GitHub has not recorded it. */
+  async mergeCommit(pr: number): Promise<string> {
+    const v = await this.json<{ mergeCommit: { oid: string } | null }>([
+      'pr',
+      'view',
+      String(pr),
+      '--json',
+      'mergeCommit',
+    ]);
+    return v.mergeCommit?.oid ?? '';
   }
 
   /** The checks on the PR's head; [] while none has registered. gh exits 8 while any is pending. */

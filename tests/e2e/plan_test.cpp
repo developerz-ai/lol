@@ -164,6 +164,7 @@ struct Rig {
                "case \"$*\" in\n"
                "*graphql*) cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json' ;;\n"
                "'pr create '*) echo https://github.com/acme/widget/pull/12 ;;\n"
+               "*compare/main...*) echo 0 ;;\n" // the head contains main's tip
                "'pr merge '*) ;;\n"
                "'pr view '*) echo '{\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"abc\"},"
                "\"url\":\"https://github.com/acme/widget/pull/12\"}' ;;\n"

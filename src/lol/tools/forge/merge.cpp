@@ -1,20 +1,79 @@
 // pr_write merge (contracts § 3b): checks the PR's status right before every merge and merges only
 // that green head (--match-head-commit), so neither a push nor a regressed check, review or thread
 // between the check and the merge can land. When all that is missing is the review of a bot that
-// will not come, `reviewed` merges the head lol reviewed itself (decision 007).
+// will not come, `reviewed` merges the head lol reviewed itself (decision 007). A head the base
+// branch has moved past is updated, not merged: its checks never ran on top of the new commits.
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/services.hpp"
 
+#include <cctype>
+#include <charconv>
+#include <expected>
+#include <filesystem>
 #include <format>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace lol::tools::forge {
 
 namespace asio = boost::asio;
+
+namespace {
+
+// A branch name as one path segment of a REST URL: '/' stays, as GitHub's compare reads it.
+std::string url_segment(std::string_view name) {
+    std::string out;
+    for (const unsigned char c : name) {
+        if ((std::isalnum(c) != 0) || c == '-' || c == '_' || c == '.' || c == '/') {
+            out += static_cast<char>(c);
+        } else {
+            out += std::format("%{:02X}", c);
+        }
+    }
+    return out;
+}
+
+std::string_view trim(std::string_view s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+// Commits on the base branch, read now, that `head` lacks.
+asio::awaitable<std::expected<long long, std::string>>
+behind_base(GhRunner& gh, const PrFacts& f, const std::filesystem::path& cwd) {
+    if (f.base_ref.empty()) {
+        co_return std::unexpected(std::string("the status names no base branch"));
+    }
+    std::vector<std::string> argv{"api",
+                                  std::format("repos/{{owner}}/{{repo}}/compare/{}...{}",
+                                              url_segment(f.base_ref),
+                                              f.head_sha),
+                                  "--jq",
+                                  ".behind_by"};
+    auto out = co_await run_text(gh, std::move(argv), cwd);
+    if (!out) {
+        co_return std::unexpected(
+            std::format("cannot compare with {}: {}", f.base_ref, out.error()));
+    }
+    long long n = -1;
+    const auto text = trim(*out);
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+    if (ec != std::errc{} || end != text.data() + text.size() || n < 0) {
+        co_return std::unexpected(
+            std::format("cannot compare with {}: no commit count in \"{}\"", f.base_ref, text));
+    }
+    co_return n;
+}
+
+} // namespace
 
 asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
@@ -39,6 +98,34 @@ asio::awaitable<ToolResult> pr_merge_action(const Args& args, Ctx& ctx) {
             "not merged: nobody reviewed this head. Review it, then pass its full sha as "
             "`reviewed`\n{}",
             block));
+    }
+    // Green checks on a head the base moved past never ran on top of the base's new commits: two
+    // PRs green alone can break it together. A merge queue builds on the tip itself.
+    if (!s->facts.merge_queue) {
+        const auto behind = co_await behind_base(*gh, s->facts, ctx.cwd);
+        if (!behind) {
+            co_return fail(std::format("not merged: {}\n{}", behind.error(), block));
+        }
+        if (*behind > 0) {
+            const auto why = std::format(
+                "{} has {} commit(s) that head {} lacks: its checks never ran on top of them",
+                s->facts.base_ref,
+                *behind,
+                sha.substr(0, 9));
+            std::vector<std::string> update{"pr", "update-branch", std::to_string(*pr)};
+            if (auto updated = co_await run_text(*gh, std::move(update), ctx.cwd); !updated) {
+                co_return fail(std::format("not merged: {}, and updating the branch failed: {}. "
+                                           "Merge {} into the branch, resolve, push, then "
+                                           "pr {{action: \"wait\"}} and merge again",
+                                           why,
+                                           updated.error(),
+                                           s->facts.base_ref));
+            }
+            co_return fail(std::format("not merged: {}. Updated the branch to include them, so "
+                                       "its checks run again: pr {{action: \"wait\"}}, then merge "
+                                       "again",
+                                       why));
+        }
     }
     std::string method = opt_str(args, "method");
     if (method.empty()) {
