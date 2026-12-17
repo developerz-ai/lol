@@ -62,5 +62,45 @@ class TestReadUntil(unittest.TestCase):
         self.assertNotIn("theirs", early.read_until(lines, "list", self.work)["said"])
 
 
+class TestCheckoutChanges(unittest.TestCase):
+    def test_a_bash_write_before_the_list_ends_the_try(self):
+        moved = iter([False, True])
+        seen = early.read_until(
+            stream(tool("bash", command="ls"), {"t": "tool_result", "agent": "main", "ok": True},
+                   tool("bash", command="echo x > a.py"),
+                   {"t": "tool_result", "agent": "main", "ok": True},
+                   {"t": "text", "agent": "main", "delta": "No token."}, LIST),
+            "list", Path("."), lambda: next(moved))
+        self.assertEqual((seen["stopped"], seen["done_when"], seen["said"].strip()), ("edit", [], ""))
+
+    def test_a_worker_write_ends_it_too(self):
+        seen = early.read_until(stream({"t": "tool_result", "agent": "worker:a", "ok": True}, LIST),
+                                "list", Path("."), lambda: True)
+        self.assertEqual(seen["stopped"], "edit")
+
+    def test_tree_state_sees_an_untracked_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            early.subprocess.run(["git", "init", "-q", d], check=True)
+            before = early.tree_state(Path(d))
+            (Path(d) / "new.py").write_text("x")
+            self.assertNotEqual(early.tree_state(Path(d)), before)
+
+
+class TestSealed(unittest.TestCase):
+    def test_a_mirror_is_unreadable_during_the_try_and_restored_after(self):
+        with tempfile.TemporaryDirectory() as d:
+            mirror = Path(d) / "m"
+            mirror.mkdir(mode=0o750)
+            with early.sealed(mirror):
+                self.assertEqual(mirror.stat().st_mode & 0o7777, 0)
+            self.assertEqual(mirror.stat().st_mode & 0o7777, 0o750)
+
+
+class TestRedact(unittest.TestCase):
+    def test_tokens_and_the_configured_key_never_reach_the_file(self):
+        out = early.redact(["key sk-or-v1-" + "a" * 40, "mine: my-own-key-123"], "my-own-key-123")
+        self.assertEqual(out, ["key [redacted]", "mine: [redacted]"])
+
+
 if __name__ == "__main__":
     unittest.main()

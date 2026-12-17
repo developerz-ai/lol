@@ -291,6 +291,10 @@ class TestHarness(unittest.TestCase):
             tasks = harness.load_tasks(self.fx.tasks, ["02-fixture"])
             code = harness.dry_run(self.ws, tasks, 60)
         self.assertEqual(code, 0, out.getvalue())
+        # A later edit with the old shas is caught although a build of the old files is cached.
+        (d / "base" / "calc.py").write_text(BUGGY + "# edited\n")
+        with self.assertRaisesRegex(harness.EvalError, "the fixture changed"):
+            self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])
 
     # -- checkouts and grading --
 

@@ -373,6 +373,18 @@ def clean_env(work: Path, extra: dict[str, str] | None = None) -> dict[str, str]
 # ---------- checkouts ----------
 
 
+def fixture_digest(task: Task) -> str:
+    """The fixture's own files, hashed: a cached build is reused only for the same contents, so an
+    edit under base/ or gold/ rebuilds it and meets the sha check in build_fixture."""
+    h = hashlib.sha256()
+    for name in ("base", "gold"):
+        root = task.dir / name
+        for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+            h.update(f"{name}/{f.relative_to(root).as_posix()}\0".encode())
+            h.update(f.read_bytes() + b"\0")
+    return h.hexdigest()[:16]
+
+
 def build_fixture(task: Task, dest: Path) -> None:
     """A bare repo at `dest` with the task's two commits. Deterministic, so a changed file shows
     up as a sha that no longer matches task.json."""
@@ -416,7 +428,7 @@ class Workspace:
     def mirror(self, task: Task) -> Path:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", task.repo.removesuffix(".git").split("://")[-1])
         if task.repo == FIXTURE:
-            name = f"fixture-{task.id}-{task.gold[:12]}"
+            name = f"fixture-{task.id}-{fixture_digest(task)}"
         shared = self.shared / f"{name}.git"
         if not shared.exists():
             # Cloned under a private name and published by rename: a concurrent run sees either

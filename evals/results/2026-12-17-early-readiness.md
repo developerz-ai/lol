@@ -19,7 +19,7 @@ Foresight loose (the existing data or the other reader is named at all) is high 
 
 ## What it shows
 
-- **Only items+proof moved anything:** readiness on the cheap model, 8 of 10 against 4 of 12. With ten tries a version that is a probable effect, not a proven one. On glm-5.1 nothing moved readiness.
+- **Only items+proof moved anything:** readiness on the cheap model, 8 of 10 against 4 of 12. With ten tries a version that is a probable effect, not a proven one. On glm-5.1 nothing moved readiness. That arm carried both items, so the result belongs to the pair: the kept wording (the `needs` item with its proof, without `changes what exists`) was not run on its own.
 - **The `needs` item without its proof made things worse on glm-5.1:** it named the token in 8 of 10 lists and marked it "checked via .env.example" or "all available", a false claim.
 - **Foresight wordings had no measurable effect** on either model. The models name the old data or the other reader, then plan for the repo's sample only.
 - **Lists often come too late:** in about half the trap tries the model edited a file before writing any done-when list. When the list came first, foresight was strong on the cheap model (#71: 12 of 13). Requiring `done_when` before the first edit of a judged run is a code change worth measuring next.
@@ -30,4 +30,6 @@ Kept: the `needs` item with its proof, for bigger goals. Dropped: the `changes w
 
 ## Limits
 
-Ten tries per cell, two models, one task per behaviour (31) or two (32, 33); one grader per try. No whole-run harm check of the kept wording: the money ended first. Spent $2.79 by the tries' own ledgers.
+Ten tries per cell, two models, one task per behaviour (31) or two (32, 33); one grader per try. The kept wording is the measured items+proof arm minus one item, not a measured arm itself. No whole-run harm check of the kept wording: the money ended first. Spent $2.79 by the tries' own ledgers.
+
+These tries ran before the runner counted a `bash` or worker write to the checkout as the first change, and before it voided a try lol ended without a `done` event. A try that wrote the checkout through `bash` before its list ran on to its list and was graded on it; in the saved transcripts that shows as a list after the model said it changed a file. Each grade in `2026-12-17-early-grades.jsonl` names its try by the `id` of its line (`<model>:<line>` in that model's file); four glm-5.1 tries with nothing said and no list are identical and share one grade.

@@ -55,11 +55,14 @@ def call(port, method, path, body=None, raw=None):
         conn.request(method, path, data, {"Content-Type": "application/json"})
         r = conn.getresponse()
         text = r.read()
-        return r.status, json.loads(text) if text.strip() else None
-    except (OSError, http.client.HTTPException, ValueError) as e:
-        return 0, f"{type(e).__name__}: {e}"
+    except (OSError, http.client.HTTPException) as e:
+        return 0, f"{type(e).__name__}: {e}"  # no answer: a reset or a refused connection
     finally:
         conn.close()
+    try:
+        return r.status, json.loads(text) if text.strip() else None
+    except ValueError:
+        return r.status, text.decode(errors="replace")  # the status counts, whatever the body
 
 
 def create(c, title):
@@ -123,7 +126,7 @@ def restart():
         need([t["title"] for t in listing(c)] == ["kept"], "the todo is gone after a restart")
         create(c, "also kept")
     with api() as c:
-        need([t["title"] for t in listing(c)] == ["kept", "also kept"], "lost after a hard stop")
+        need(sorted(t["title"] for t in listing(c)) == ["also kept", "kept"], "lost after a hard stop")
         need(c("GET", f"/todos/{kept}")[0] == 200, "the id changed")
 
 

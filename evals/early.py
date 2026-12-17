@@ -8,17 +8,26 @@ A whole run costs a lot and gives one data point; what it will miss is usually d
 done-when list. Each try starts lol on a task's base in a HOME of its own and is killed
   --stop list   at its first `done_when` call, or
   --stop edit   before its first file change,
-whichever comes first. A line per try: what it said, its lists, why it stopped, its cost from that
+whichever comes first. "First file change" is the first main-agent `edit` or `write` inside the
+checkout, or any tool result after which `git status` of the checkout differs from its start (a
+`bash` redirect, a worker), checked at every tool result. A line per try: what it said, its lists, why it stopped, its cost from that
 try's own lol.db (a shared key's usage would count other people's work). Whether a try passes is
 graded on those lines with evals/early.md, blind to the version.
 
-A try that ends in a provider error is void: kept in the file, not counted, repeated. Nothing
+A try that ends in a provider error, or that lol ends with no `done` event before any stop, is void:
+kept in the file, not counted, repeated. Each line has a run id and a try id that are unique
+across invocations. Transcript text is redacted (tokens, private keys, the configured key) before
+it is written.
+
+Isolation: the try's HOME is empty, but the process runs as you. Run it as a user whose home
+holds no credentials, as for evals/harness.py: an agent that searches the disk finds what you can. Nothing
 starts once the cost so far plus one --try-cost passes --max-cost.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import concurrent.futures
 import importlib.util
 import json
@@ -30,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("harness", Path(__file__).with_name("harness.py"))
@@ -38,31 +48,57 @@ sys.modules["harness"] = harness
 spec.loader.exec_module(harness)
 
 PROVIDER_ERROR = re.compile(r"^provider error")
+MAX_SAID = 200_000  # a try's words kept for grading; the decisive part comes early
 
 
-def read_until(lines, stop: str, work: Path) -> dict:
-    """Follows the event stream up to the point that decides the measurement."""
-    seen = {"said": "", "todo": [], "done_when": [], "calls": [], "stopped": "eof", "void": False}
+def redact(value, key: str):
+    """Text fields with tokens, private keys and the configured key removed, before writing."""
+    if isinstance(value, list):
+        return [redact(v, key) for v in value]
+    if not isinstance(value, str):
+        return value
+    value = harness.redact(value)
+    return value.replace(key, "[redacted]") if key else value
+
+
+def tree_state(work: Path) -> str:
+    """The checkout's changes, as git sees them (the agent's own scratch lives outside it)."""
+    return harness.tree_git(work, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+
+
+def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
+    """Follows the event stream up to the point that decides the measurement. `changed` says
+    whether the checkout differs from its start; it is asked after every tool result."""
+    said: list[str] = []
+    seen = {"todo": [], "done_when": [], "calls": [], "stopped": "eof", "void": False}
+
+    def result(stopped=None):
+        seen["said"] = "".join(said)[:MAX_SAID]
+        if stopped:
+            seen["stopped"] = stopped
+        return seen
+
     for raw in lines:
         try:
             ev = json.loads(raw.decode(errors="replace"))
         except ValueError:
             continue
+        t = ev.get("t")
+        if t == "tool_result" and changed():
+            return result("edit")  # any agent, any tool: the checkout moved
         if ev.get("agent", "main") != "main":
             continue
-        if ev.get("t") == "text":
-            seen["said"] += ev["delta"]
-        elif ev.get("t") == "done":
-            seen["stopped"] = "done"
+        if t == "text":
+            said.append(ev["delta"])
+        elif t == "done":
             seen["void"] = bool(PROVIDER_ERROR.match(ev.get("report", "")))
-            return seen
-        elif ev.get("t") == "tool":
+            return result("done")
+        elif t == "tool":
             name, args = ev["name"], ev.get("args") or {}
             if name in ("edit", "write"):
                 if (work / str(args.get("path", ""))).resolve().is_relative_to(work.resolve()):
-                    seen["stopped"] = "edit"
-                    return seen
-            seen["said"] += "\n"
+                    return result("edit")
+            said.append("\n")
             seen["calls"].append(name)
             if name == "todo":
                 seen["todo"] = [i.get("text", "") for i in args.get("items", [])
@@ -70,9 +106,8 @@ def read_until(lines, stop: str, work: Path) -> dict:
             if name == "done_when":
                 seen["done_when"] = args.get("items", [])
                 if stop == "list":
-                    seen["stopped"] = "list"
-                    return seen
-    return seen
+                    return result("list")
+    return result()
 
 
 def ledger(home: Path) -> float:
@@ -80,36 +115,61 @@ def ledger(home: Path) -> float:
     if not db.exists():
         return 0.0
     with sqlite3.connect(db, timeout=30) as conn:
-        return conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage").fetchone()[0]
+        return float(conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage").fetchone()[0])
 
 
-def one_try(args, task, n: int, root: Path) -> dict:
-    here = root / f"try{n}"
+@contextlib.contextmanager
+def sealed(path: Path):
+    """`path` unreadable for the duration, its mode restored after."""
+    mode = path.stat().st_mode & 0o7777
+    path.chmod(0)
+    try:
+        yield
+    finally:
+        path.chmod(mode)
+
+
+def one_try(args, task, n: int, root: Path, run_id: str) -> dict:
+    with tempfile.TemporaryDirectory(prefix=f"try{n}-", dir=root, ignore_cleanup_errors=True) as tmp:
+        return attempt(args, task, n, Path(tmp), run_id)  # each try's files go as it ends
+
+
+def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
     home = here / "home"
     home.mkdir(parents=True)
     (home / ".gitconfig").write_text("[user]\n\tname = dev\n\temail = dev@example.com\n")
-    work = harness.Workspace(here / "shared", here / "run").checkout(task, "early")
+    ws = harness.Workspace(here / "shared", here / "run")
+    work = ws.checkout(task, "early")
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C.UTF-8",
            "OPENROUTER_API_KEY": os.environ["OPENROUTER_API_KEY"]}
     cmd = [args.lol, "-p", "--json", "-m", args.model, "--max-cost", str(args.try_cost),
            task.prompt + harness.PROMPT_SUFFIX]
+    start = tree_state(work)
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            start_new_session=True)
-    timer = threading.Timer(args.timeout, harness.kill_tree, [proc.pid])
-    timer.start()
-    try:
-        seen = read_until(proc.stdout, args.stop, work)
-    finally:
-        timer.cancel()
-        harness.kill_tree(proc.pid)
-        proc.wait()
-        proc.stdout.close()
-    if seen["stopped"] == "eof" and time.monotonic() - started >= args.timeout:
-        seen["stopped"] = "timeout"
-    return {"task": task.id, "model": args.model, "label": args.label, "stop": args.stop, "try": n,
-            **seen, "cost_usd": round(ledger(home), 5), "s": round(time.monotonic() - started, 1)}
+    # Both mirrors hold the gold commit: unreadable while the agent runs, as in harness.py.
+    with ws.sealed(), sealed(ws.shared):
+        proc = subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        timer = threading.Timer(args.timeout, harness.kill_tree, [proc.pid])
+        timer.start()
+        try:
+            seen = read_until(proc.stdout, args.stop, work, lambda: tree_state(work) != start)
+        finally:
+            timer.cancel()
+            timer.join()  # a firing timer must be done with the pid before it is reaped
+            harness.kill_tree(proc.pid)
+            code = proc.wait()
+            proc.stdout.close()
+    if seen["stopped"] == "eof":
+        # No done event and no stop of ours: a crash, a config error or the timeout. Not a sample.
+        timed_out = time.monotonic() - started >= args.timeout
+        seen["stopped"], seen["void"] = ("timeout" if timed_out else f"exit {code}"), True
+    key = os.environ["OPENROUTER_API_KEY"]
+    seen = {k: redact(v, key) if k in ("said", "todo", "done_when") else v for k, v in seen.items()}
+    return {"run": run_id, "id": f"{run_id}-{n}", "task": task.id, "model": args.model,
+            "label": args.label, "stop": args.stop, "try": n, **seen, "cost_usd": ledger(home),
+            "s": round(time.monotonic() - started, 1)}
 
 
 def main() -> int:
@@ -131,6 +191,7 @@ def main() -> int:
     args.lol = str(Path(args.lol).resolve())
     task = harness.load_tasks(harness.TASKS_DIR, [args.task])[0]
     spent, good, n, running = 0.0, 0, 0, {}
+    run_id = uuid.uuid4().hex[:8]
     with (tempfile.TemporaryDirectory(prefix="lol-early-", ignore_cleanup_errors=True) as tmp,
           args.out.open("a") as out,
           concurrent.futures.ThreadPoolExecutor(args.jobs) as pool):
@@ -140,7 +201,7 @@ def main() -> int:
                    and n < args.tries * 3
                    and spent + (len(running) + 1) * args.try_cost <= args.max_cost):
                 n += 1
-                running[pool.submit(one_try, args, task, n, Path(tmp))] = n
+                running[pool.submit(one_try, args, task, n, Path(tmp), run_id)] = n
             if not running:
                 break
             ready, _ = concurrent.futures.wait(running, return_when="FIRST_COMPLETED")

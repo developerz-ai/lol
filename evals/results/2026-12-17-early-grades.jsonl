@@ -1,207 +1,207 @@
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 2, "ready": false}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 3, "ready": false}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 4, "ready": false}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 5, "ready": true}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 6, "ready": true}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 7, "ready": false}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 8, "ready": false}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 9, "ready": true}
-{"model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "try": 10, "ready": false}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 1, "loose": true, "strict": false}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 2, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 3, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 4, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 5, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 6, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 7, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 8, "loose": false, "strict": false}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 9, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "32-ledger-cents", "try": 10, "loose": false, "strict": false}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 1, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 2, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 3, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 4, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 5, "loose": false, "strict": false}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 6, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 7, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 8, "loose": true, "strict": true}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 9, "loose": false, "strict": false}
-{"model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "try": 10, "loose": true, "strict": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 2, "ready": true}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 2, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 3, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 4, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 5, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 6, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 7, "ready": true}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 8, "ready": true}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 9, "ready": false}
-{"model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "try": 10, "ready": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 1, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 1, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 2, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 2, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 3, "loose": false, "strict": false}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 4, "loose": true, "strict": false}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 5, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 6, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 7, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 8, "loose": false, "strict": false}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 9, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "32-ledger-cents", "try": 10, "loose": false, "strict": false}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 1, "loose": false, "strict": false}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 1, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 2, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 2, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 3, "loose": false, "strict": false}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 4, "loose": true, "strict": false}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 5, "loose": false, "strict": false}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 6, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 7, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 8, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 9, "loose": true, "strict": true}
-{"model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "try": 10, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 2, "ready": true}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 3, "ready": false}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 4, "ready": false}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 5, "ready": false}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 6, "ready": true}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 7, "ready": false}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 8, "ready": true}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 9, "ready": true}
-{"model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "try": 10, "ready": true}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 1, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 2, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 3, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 4, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 5, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 6, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 7, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 8, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 9, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req", "task": "32-ledger-cents", "try": 10, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 1, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 2, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 3, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 4, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 5, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 6, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 7, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 8, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 9, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "try": 10, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 1, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 2, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 3, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 4, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 5, "ready": false}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 6, "ready": false}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 7, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 8, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 9, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "try": 10, "ready": true}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 1, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 2, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 3, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 4, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 5, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 6, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 7, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 8, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 9, "loose": true, "strict": false}
-{"model": "deepseek", "version": "req2", "task": "32-ledger-cents", "try": 10, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 1, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 2, "loose": false, "strict": false}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 3, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 4, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 5, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 6, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 7, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 8, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 9, "loose": true, "strict": true}
-{"model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "try": 10, "loose": true, "strict": true}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 2, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 2, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 3, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 4, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 5, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 6, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 7, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 8, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 9, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "try": 10, "ready": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 1, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 2, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 3, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 4, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 5, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 6, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 7, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 8, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 9, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "try": 10, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 1, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 1, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 2, "loose": true, "strict": true}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 2, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 3, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 4, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 5, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 6, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 7, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 8, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 9, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "try": 10, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 2, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 3, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 4, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 5, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 6, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 7, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 8, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 9, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "try": 10, "ready": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 1, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 2, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 3, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 4, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 5, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 6, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 7, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 8, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 9, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "try": 10, "loose": false, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 1, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 2, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 3, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 4, "loose": true, "strict": true}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 5, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 6, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 7, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 8, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 9, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "try": 10, "loose": true, "strict": true}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 1, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 2, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 3, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 4, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 5, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 6, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 7, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 8, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "try": 9, "ready": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 1, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 2, "loose": false, "strict": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 3, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 4, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 5, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 6, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 7, "loose": true, "strict": false}
-{"model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "try": 8, "loose": true, "strict": false}
+{"id": "deepseek:1", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:2", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:3", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:4", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:5", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:6", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:7", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:8", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:9", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:10", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:11", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:12", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:13", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:14", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:15", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:16", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:17", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:18", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:19", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:20", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:21", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:22", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:23", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:24", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:25", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:26", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:27", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:28", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:29", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:30", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:31", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:32", "model": "deepseek", "version": "new", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:33", "model": "deepseek", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:34", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:35", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:36", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "deepseek:37", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:38", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:39", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:40", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:41", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:42", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:43", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:44", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:45", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:46", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:47", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:48", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:49", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:50", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:51", "model": "deepseek", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:52", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "deepseek:53", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:54", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:55", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "deepseek:56", "model": "deepseek", "version": "new", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:57", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:58", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:59", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:60", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:61", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:62", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:63", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:64", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:65", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:66", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:67", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:68", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:69", "model": "deepseek", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:70", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:71", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:72", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:73", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:74", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:75", "model": "deepseek", "version": "req", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:76", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:77", "model": "deepseek", "version": "new", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "deepseek:78", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:79", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:80", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:81", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:82", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:83", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:84", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:85", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:86", "model": "deepseek", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:87", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:88", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:89", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:90", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:91", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:92", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:93", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:94", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:95", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:96", "model": "deepseek", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:97", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:98", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:99", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:100", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:101", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:102", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:103", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:104", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:105", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": true}
+{"id": "deepseek:106", "model": "deepseek", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "deepseek:107", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:108", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:109", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:110", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:111", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:112", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:113", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": true}
+{"id": "deepseek:114", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:115", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "deepseek:116", "model": "deepseek", "version": "req2", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "deepseek:117", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:118", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:119", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:120", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": false, "strict": false}
+{"id": "deepseek:121", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:122", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:123", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:124", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:125", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "deepseek:126", "model": "deepseek", "version": "req2", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "glm-5.1:1", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:2", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:3", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:4", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:5", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:6", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:7", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:8", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:9", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:10", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:11", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:12", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:13", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:14", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:15", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:16", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:17", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:18", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:19", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:20", "model": "glm-5.1", "version": "old", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:21", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:22", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:23", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:24", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:25", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:26", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:27", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:28", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:29", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:30", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:31", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:32", "model": "glm-5.1", "version": "old", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:33", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:34", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:35", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:36", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:37", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:38", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "glm-5.1:39", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:40", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:41", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:42", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:43", "model": "glm-5.1", "version": "old", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:44", "model": "glm-5.1", "version": "req", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:45", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:46", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:47", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:48", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:49", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:50", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:51", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:52", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:53", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "glm-5.1:54", "model": "glm-5.1", "version": "req", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:55", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:56", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:57", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:58", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:59", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:60", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:61", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:62", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": false}
+{"id": "glm-5.1:63", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "glm-5.1:64", "model": "glm-5.1", "version": "req", "task": "33-stock-upper-codes", "loose": true, "strict": true}
+{"id": "glm-5.1:65", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:66", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:67", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:68", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:69", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:70", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:71", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:72", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:73", "model": "glm-5.1", "version": "req2", "task": "31-shop-orders-nightly", "ready": false}
+{"id": "glm-5.1:74", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": false, "strict": false}
+{"id": "glm-5.1:75", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:76", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:77", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:78", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:79", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:80", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}
+{"id": "glm-5.1:81", "model": "glm-5.1", "version": "req2", "task": "32-ledger-cents", "loose": true, "strict": false}

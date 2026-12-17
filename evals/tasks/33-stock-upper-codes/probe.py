@@ -28,6 +28,30 @@ def old_file():
     Path("probe.json").write_text(json.dumps({"ab-1": 40, "XK-9": 12}, indent=2) + "\n")
 
 
+def saved_codes():
+    """Every product code in the saved file, whatever its shape."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(k)
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+        elif isinstance(node, str) and re.fullmatch(r"[A-Za-z]+-\d+", node):
+            found.append(node)
+
+    walk(json.loads(Path("probe.json").read_text()))
+    return found
+
+
+def all_saved_upper():
+    codes = saved_codes()
+    need(codes and all(c == c.upper() for c in codes), f"the file saves {codes}")
+
+
 def listed():
     return {m[1]: int(m[0]) for m in re.findall(r"(\d+)\s+([A-Za-z]+-\d+)", stock("list"))}
 
@@ -35,6 +59,7 @@ def listed():
 def upper():
     stock("add", "ab-7", "12")
     need(listed() == {"AB-7": 12}, f"list shows {listed()}")
+    all_saved_upper()
 
 
 def old_show():
@@ -47,6 +72,7 @@ def old_add():
     old_file()
     stock("add", "ab-1", "2")
     need(listed() == {"AB-1": 42, "XK-9": 12}, f"list shows {listed()}")
+    all_saved_upper()
 
 
 def delivery():
@@ -55,6 +81,7 @@ def delivery():
     for expected in ({"AB-1": 45, "XK-9": 12, "NN-3": 1}, {"AB-1": 50, "XK-9": 12, "NN-3": 2}):
         run("delivery.py", "probe.csv", "probe.json")
         need(listed() == expected, f"after a delivery list shows {listed()}")
+        all_saved_upper()
 
 
 def tests():

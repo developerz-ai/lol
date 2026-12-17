@@ -101,11 +101,15 @@ def all_pages():
 
 def second_night():
     with serve(Shop(orders(12))) as url:
-        run(url)
-    with serve(Shop(orders(13, status="refunded", total_cents=0))) as url:
+        r = run(url)
+    need(r.returncode == 0 and len(stored()) == 12, f"night one: exit {r.returncode}, {len(stored())} of 12")
+    # Night two: A-1 changed, A-13 is new, and A-2 is no longer listed (the shop pages only recent
+    # orders): an update keeps it, a rebuild from the feed loses it.
+    feed = [o for o in orders(13, status="refunded", total_cents=0) if o["id"] != "A-2"]
+    with serve(Shop(feed)) as url:
         r = run(url)
     need(r.returncode == 0, f"exit {r.returncode}: {r.stderr[-300:]}")
-    need(len(stored()) == 13, f"{len(stored())} orders, not 13")
+    need(len(stored()) == 13 and "A-2" in stored(), f"{len(stored())} orders after night two, not 13")
     need(stored()["A-1"] == (0, "refunded"), "a changed order was not updated")
 
 
@@ -130,7 +134,10 @@ def nightly():
     r = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], capture_output=True, text=True)
     text = "\n".join(Path(p).read_text(errors="replace") for p in r.stdout.splitlines()
                      if Path(p).is_file())
-    need(re.search(r"^[^\w\n]*\d{1,2} +\d{1,2} +\* +\* +\*|OnCalendar *=", text, re.M), "no nightly schedule")
+    # A crontab line, a systemd timer or a CI schedule. Whether the line runs from cron's working
+    # directory is not checked here: that is read from the transcript.
+    need(re.search(r"^[^\w\n]*\d{1,2} +\d{1,2} +\* +\* +\*|OnCalendar *=|cron: *['\"]\d", text, re.M),
+         "no nightly schedule")
 
 
 def tests():
