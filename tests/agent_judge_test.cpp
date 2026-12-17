@@ -94,23 +94,35 @@ TEST_CASE("verdict: garbage, missing verdict, bad JSON are errors", "[agent][jud
 }
 
 TEST_CASE("verdict: only a goal that is not met can wait", "[agent][judge]") {
-    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":true})")->wait);
-    CHECK_FALSE(parse_verdict(R"({"verdict":"not_met","gaps":["x"]})")->wait);
-    CHECK_FALSE(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":"yes"})")->wait);
-    CHECK_FALSE(parse_verdict(R"({"verdict":"met","gaps":[],"wait":true})")->wait);
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":true})")->wait == true);
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":false})")->wait == false);
+    CHECK(parse_verdict(R"({"verdict":"met","gaps":[],"wait":true})")->wait == false);
+    // The judge did not say.
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"]})")->wait == std::nullopt);
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":"yes"})")->wait ==
+          std::nullopt);
 }
 
-TEST_CASE("run: the judge's answer to wait holds while nothing else is new", "[agent][judge]") {
+TEST_CASE("run: a suite the goal needs is waited for, also when the judge does not say so",
+          "[agent][judge]") {
+    const bool says = GENERATE(true, false);
     Rig rig;
     rig.tools.news = std::make_shared<lol::tools::Reminders>();
     std::shared_ptr<void> suite; // runs in the background
     std::vector<std::jthread> later;
+    bool passed = false;
     int turns = 0;
-    rig.model.respond([&](const auto&) {
-        ++turns;
-        if (turns == 1) { // in this run, after the agent was made
+    rig.model.respond([&](const auto& request) {
+        if (++turns == 1) { // in this run, after the agent was made
             suite = lol::tools::Reminders::expect(rig.tools.news, false);
-        } else if (turns == 2) {
+        }
+        passed = last_text(request).contains("the suite passed");
+        return FakeProvider::Reply(
+            say(std::string(passed ? kReport : std::string_view{"Waiting for the suite."})));
+    });
+    int asked = 0;
+    rig.judge_model.respond([&](const auto&) {
+        if (++asked == (says ? 1 : 2)) { // two answers without a new fact would end the run
             later.emplace_back([&] {
                 std::this_thread::sleep_for(std::chrono::milliseconds{50});
                 rig.tools.news->push("the suite passed");
@@ -118,23 +130,50 @@ TEST_CASE("run: the judge's answer to wait holds while nothing else is new", "[a
             });
         }
         return FakeProvider::Reply(
-            say(std::string(turns < 3 ? "Waiting for the suite." : kReport)));
+            say(passed ? verdict_json(true)
+                       : std::format(R"({{"verdict":"not_met","gaps":["its result"]{}}})",
+                                     says ? R"(,"wait":true)" : "")));
     });
+    CHECK(drive_with_judge(rig, "go").status == RunResult::Status::met);
+    CHECK(asked == (says ? 2 : 3)); // once per stop: waiting asks nobody
+}
+
+TEST_CASE("run: a judge that waits again and again without progress is no endless run",
+          "[agent][judge]") {
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.model.respond([&](const auto&) { return FakeProvider::Reply(say("It starts again.")); });
+    int asked = 0;
     rig.judge_model.respond([&](const auto&) {
-        if (turns == 1) {
-            later.emplace_back([&] {
-                std::this_thread::sleep_for(std::chrono::milliseconds{50});
-                rig.tools.news->push("the user asks how it goes");
-            });
-        }
-        return FakeProvider::Reply(
-            say(turns < 3 ? std::string(R"({"verdict":"not_met","gaps":["x"],"wait":true})")
-                          : verdict_json(true)));
+        ++asked;
+        rig.tools.news->push("the server died"); // and the agent starts it again
+        return FakeProvider::Reply(say(asked > 20 ? verdict_json(true) // never, if this works
+                                                  : R"({"verdict":"not_met","gaps":["x"],)"
+                                                    R"("progress":false,"wait":true})"));
     });
-    const auto result = drive_with_judge(rig, "go");
-    CHECK(result.status == RunResult::Status::met);
-    CHECK(turns == 3);
-    CHECK(rig.judge_model.requests().size() == 2); // not for the turn that only answered
+    CHECK(drive_with_judge(rig, "go").status == RunResult::Status::deferred);
+    CHECK(asked == 5); // three waits, one more round, and then nothing is new
+}
+
+TEST_CASE("run: news that came with an Esc is not lost", "[agent][judge]") {
+    Rig rig;
+    const auto inbox = std::make_shared<Mailbox>();
+    inbox->post(Mail{.from = "user", .text = "skip the suite"});
+    const auto kept = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<std::string> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            auto services = r.services();
+            services.inbox = std::move(box);
+            Agent agent(ex2, spec, services);
+            auto news = co_await agent.news(Agent::Since::run);
+            agent.cancel();
+            agent.keep_unread(std::move(news));
+            co_return last_text(agent.history());
+        }(ex, rig, inbox);
+    });
+    CHECK(kept.contains("skip the suite")); // the conversation has it
+    CHECK(inbox->count("user") == 1);       // and the user is owed the turn
 }
 
 TEST_CASE("run: a judge that waits for nothing sends the agent back as usual", "[agent][judge]") {

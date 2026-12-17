@@ -192,8 +192,13 @@ void JsonEvents::pulse(const Pulse& p) {
           {"prs", {{"merged", p.prs_merged}, {"open", p.prs_open}}}});
 }
 
-void JsonEvents::judge(bool met, const std::vector<std::string>& gaps) {
-    emit({{"t", "judge"}, {"verdict", met ? "met" : "not_met"}, {"gaps", strings(gaps)}});
+void JsonEvents::judge(bool met, const std::vector<std::string>& gaps, bool waits) {
+    boost::json::object event{
+        {"t", "judge"}, {"verdict", met ? "met" : "not_met"}, {"gaps", strings(gaps)}};
+    if (waits) {
+        event["wait"] = true;
+    }
+    emit(std::move(event));
 }
 
 void JsonEvents::park(std::chrono::system_clock::time_point until) {

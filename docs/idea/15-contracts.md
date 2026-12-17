@@ -168,7 +168,7 @@ The `main` model always gets a `set_models` tool, and its description says to ca
 {"t":"usage","agent":"…","model":"…","in":0,"out":0,"cache_read":0,"cost_usd":null}
 {"t":"status","tokens":0,"tokens_subs":0,"cost_usd":null,"eta_s":null,"prs":[0,0],"progress":[0,0]}
 {"t":"pulse","done":[…],"now":[…],"next":[…],"eta_s":2700,"eta_range_s":900,"prs":{"merged":1,"open":0}}
-{"t":"judge","verdict":"not_met","gaps":[…]}
+{"t":"judge","verdict":"not_met","gaps":[…],"wait":true}   // wait: the judge needs what still runs
 {"t":"park","until":"2026-12-15T14:05:00Z"}
 {"t":"notice","text":"…"}
 {"t":"done","exit":0,"report":"…"}

@@ -175,6 +175,9 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     e = s.last();
     CHECK(e.at("verdict").as_string() == "not_met");
     CHECK(e.at("gaps").as_array().size() == 1);
+    CHECK_FALSE(e.contains("wait"));
+    s.events.judge(false, {"the suite's result"}, true);
+    CHECK(s.last().at("wait").as_bool());
 
     s.events.done(0, "Changed: x");
     e = s.last();

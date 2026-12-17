@@ -269,6 +269,18 @@ TEST_CASE("a background command that dies at once returns its exit, not a task",
     CHECK(h.tasks.list().empty());
 }
 
+TEST_CASE("a background command without a description goes by how it starts", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(50);
+    const auto start = "sleep 30; echo " + std::string(58, 'x') + "ééé";
+    auto args = cmd("\n  " + start + "é\necho second");
+    args["background"] = true;
+    REQUIRE_FALSE(h.call(bash_tool(), args).is_error);
+    const auto list = h.tasks.list();
+    REQUIRE(list.size() == 1);
+    CHECK(list.front().description == start + "…"); // byte 80 is inside a character: it goes whole
+}
+
 TEST_CASE("background tasks are listed in the order they were started", "[tools][bash]") {
     lol::test::ToolHarness h;
     h.services.bash.fast_fail_window = milliseconds(50);

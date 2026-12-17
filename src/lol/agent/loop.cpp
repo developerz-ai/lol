@@ -273,7 +273,7 @@ std::vector<std::string> Agent::collect_news() {
     return news;
 }
 
-asio::awaitable<std::vector<std::string>> Agent::wait_for_news(Hold hold) {
+asio::awaitable<std::vector<std::string>> Agent::wait_for_news(Hold hold, Since since) {
     const auto reminders = services_.tools.reminders(spec_.name);
 
     for (;;) {
@@ -281,7 +281,7 @@ asio::awaitable<std::vector<std::string>> Agent::wait_for_news(Hold hold) {
         const auto agents = services_.inbox ? services_.inbox->expected() : 0;
         const auto tasks =
             reminders && hold != Hold::agents
-                ? reminders->expected(started_from_,
+                ? reminders->expected(since == Since::run ? started_from_ : 0,
                                       hold == Hold::all ? tools::Reminders::Work::any
                                                         : tools::Reminders::Work::that_ends)
                 : 0;
@@ -593,9 +593,18 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     co_return end;
 }
 
-asio::awaitable<std::string> Agent::news() {
+asio::awaitable<std::string> Agent::news(Since since) {
     co_return in_one(
-        co_await asio::co_spawn(strand_, wait_for_news(Hold::all), asio::use_awaitable));
+        co_await asio::co_spawn(strand_, wait_for_news(Hold::all, since), asio::use_awaitable));
+}
+
+void Agent::keep_unread(std::string news) {
+    if (!news.empty()) {
+        history_.push_back(user_message(std::move(news)));
+    }
+    if (!unsent_.empty()) {
+        services_.inbox->put_back(std::exchange(unsent_, {}));
+    }
 }
 
 asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
@@ -725,7 +734,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             const auto hold = spec_.reported(said)       ? Hold::agents
                               : spec_.waits_for_commands ? Hold::all
                                                          : Hold::what_ends;
-            auto mail = co_await wait_for_news(hold);
+            auto mail = co_await wait_for_news(hold, Since::run);
             if (mail.empty()) {
                 co_return cancelled_ ? TurnEnd{TurnEnd::Status::cancelled, {}}
                                      : TurnEnd{TurnEnd::Status::end_turn, said};

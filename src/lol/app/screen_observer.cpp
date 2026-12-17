@@ -80,9 +80,9 @@ void ScreenObserver::on_agent(std::string_view name,
 void ScreenObserver::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
     flush_text();
-    std::string line = verdict.met    ? "✓ judge: met"
-                       : verdict.wait ? "… judge: waits for what still runs"
-                                      : "✗ judge: not met";
+    std::string line = verdict.met                    ? "✓ judge: met"
+                       : verdict.wait.value_or(false) ? "… judge: waits for what still runs"
+                                                      : "✗ judge: not met";
     for (const auto& gap : verdict.gaps) {
         line += " · " + ui::text::sanitize(gap);
     }

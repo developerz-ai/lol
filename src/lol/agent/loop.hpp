@@ -106,9 +106,13 @@ public:
     // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
     // and an agent cancelled while it waited for a slot never starts.
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
-    // Waits for what this run started and what still works to report; its text is the next turn.
-    // Empty: nothing is left to wait for, or Esc.
-    [[nodiscard]] boost::asio::awaitable<std::string> news();
+    // Waits until a background agent, a `pr` wait or a command started in this run, or since the
+    // session began, reports; its text is the next turn. Empty: nothing is left to wait for, or
+    // Esc.
+    enum class Since : std::uint8_t { run, session };
+    [[nodiscard]] boost::asio::awaitable<std::string> news(Since since);
+    // An Esc came just as that arrived: the conversation has it, and a typed line is unread again.
+    void keep_unread(std::string news);
 
     // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
     void cancel();
@@ -160,7 +164,7 @@ private:
     // will report still runs (docs/idea/03 § Waiting); empty = the turn is over. A background agent
     // always holds it; a `pr` wait, which ends by itself, and a command only if asked.
     enum class Hold : std::uint8_t { agents, what_ends, all };
-    boost::asio::awaitable<std::vector<std::string>> wait_for_news(Hold hold);
+    boost::asio::awaitable<std::vector<std::string>> wait_for_news(Hold hold, Since since);
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>
