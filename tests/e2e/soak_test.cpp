@@ -13,6 +13,7 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -58,9 +59,15 @@ int last_step(std::string_view body) {
     return last;
 }
 
-HttpResponse sse(const std::vector<Block>& blocks) {
-    return HttpResponse{
-        .status = 200, .content_type = "text/event-stream", .body = anthropic_sse(blocks, kModel)};
+// A reply; one to the agent reports the request's size as its input, as a provider does, so
+// that lol sees the window fill and compacts.
+HttpResponse sse(const std::vector<Block>& blocks, std::size_t request_bytes = 0) {
+    auto body = anthropic_sse(blocks, kModel);
+    constexpr std::string_view kFixed = R"("input_tokens":120)";
+    if (const auto at = body.find(kFixed); request_bytes > 0 && at != std::string::npos) {
+        body.replace(at, kFixed.size(), std::format(R"("input_tokens":{})", request_bytes / 4));
+    }
+    return HttpResponse{.status = 200, .content_type = "text/event-stream", .body = body};
 }
 
 HttpResponse error(int status, std::string_view type, std::string_view message) {
@@ -106,7 +113,7 @@ public:
             ++forgotten_;
         }
         reached_ = std::max(reached_, step);
-        return sse(turn(step));
+        return sse(turn(step), q.body.size());
     }
 
     [[nodiscard]] int reached() const {
@@ -285,7 +292,9 @@ constexpr bool sanitized() {
 TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e][slow][soak]") {
     const int steps = steps_from_env();
     const int half = steps / 2;
-    const auto limit = std::chrono::minutes{2 + (steps / 60)};
+    // Two phases of 2 minutes stay under ctest's 300 s, so a slow run fails with its own output;
+    // bin/soak runs the binary itself, without that cap.
+    const auto limit = std::chrono::minutes{2 + (std::max(0, steps - 300) / 60)};
     Days days{steps};
     auto provider = FakeProvider::start([&days](const HttpRequest& q) { return days.answer(q); });
     REQUIRE(provider.has_value());

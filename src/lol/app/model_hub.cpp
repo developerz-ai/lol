@@ -189,7 +189,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         co_return std::unexpected(std::move(e));
     }
     std::size_t tries = 0;
-    std::size_t cuts = 0; // in a row
+    std::size_t cuts = 0; // since the last complete reply: an outage between two does not reset it
     std::optional<Outages::Wait> waiting;
     for (;;) {
         auto reply = co_await ask(*ref, request, sink);
@@ -211,7 +211,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             log::warn("asking again: {}", provider::describe(error));
             sink.on_restart();
             gap = kCutGaps.at(cuts++);
-        } else if (provider::is_retryable(error) && request.wait_out_outages) {
+        } else if (provider::is_retryable(error)) {
             if (!known_to_work(*ref)) {
                 const auto* configured = find(ref->provider);
                 error.message = std::format(
@@ -221,7 +221,6 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                     error.message.empty() ? provider::to_string(error.kind) : error.message);
                 co_return reply;
             }
-            cuts = 0;
             if (!waiting || waiting->over()) {
                 waiting.reset();
                 log::warn("waiting for {}: {}", ref->provider, provider::describe(error));
@@ -246,7 +245,12 @@ bool ModelHub::renew_key(const std::string& provider_name, const std::string& re
         return false;
     }
     auto fresh = keys_.renew(configured->key, refused);
-    if (!fresh || *fresh == refused) {
+    if (!fresh) {
+        log::warn(
+            "{} refused its key, and no new one came: {}", provider_name, fresh.error().message);
+        return false;
+    }
+    if (*fresh == refused) {
         return false;
     }
     if (deps_.on_new_key) {

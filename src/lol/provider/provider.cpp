@@ -239,8 +239,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             }
         };
         if (!response) {
-            base.kind = response.error().code == net::Code::cancelled ? ErrorKind::cancelled
-                                                                      : ErrorKind::transport;
+            base.kind = kind_of(response.error().code);
             base.message = response.error().message;
             note_output();
             co_return std::unexpected(std::move(base));

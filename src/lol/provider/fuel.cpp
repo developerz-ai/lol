@@ -173,10 +173,7 @@ std::optional<SystemTime> next_period(std::string_view period, SystemTime now) {
 }
 
 Error fetch_error(const net::Error& e, const Endpoint& endpoint) {
-    return Error{.kind =
-                     e.code == net::Code::cancelled ? ErrorKind::cancelled : ErrorKind::transport,
-                 .message = e.message,
-                 .provider = endpoint.name};
+    return Error{.kind = kind_of(e.code), .message = e.message, .provider = endpoint.name};
 }
 
 Error http_error(net::Response& r, const Endpoint& endpoint) {

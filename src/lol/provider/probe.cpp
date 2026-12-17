@@ -37,10 +37,7 @@ std::string first_claude_id(std::string_view body) {
 }
 
 Error transport_error(const net::Error& e, const Endpoint& endpoint) {
-    return Error{.kind =
-                     e.code == net::Code::cancelled ? ErrorKind::cancelled : ErrorKind::transport,
-                 .message = e.message,
-                 .provider = endpoint.name};
+    return Error{.kind = kind_of(e.code), .message = e.message, .provider = endpoint.name};
 }
 
 boost::json::value to_json(const Capabilities& c) {

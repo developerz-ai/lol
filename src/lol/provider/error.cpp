@@ -12,9 +12,30 @@
 namespace lol::provider {
 
 std::string_view to_string(ErrorKind kind) {
-    static constexpr std::array<std::string_view, 7> kNames{
-        "transport", "cancelled", "http", "stream", "truncated", "config", "store"};
+    static constexpr std::array<std::string_view, 8> kNames{
+        "transport", "cancelled", "http", "stream", "truncated", "config", "store", "broken"};
     return kNames.at(std::to_underlying(kind));
+}
+
+ErrorKind kind_of(net::Code code) {
+    switch (code) {
+    case net::Code::cancelled:
+        return ErrorKind::cancelled;
+    case net::Code::resolve:
+    case net::Code::connect:
+    case net::Code::tls:
+    case net::Code::timeout:
+    case net::Code::closed:
+    case net::Code::proxy:
+        return ErrorKind::transport;
+    case net::Code::bad_url:
+    case net::Code::protocol:
+    case net::Code::too_many_redirects:
+    case net::Code::redirect_refused:
+    case net::Code::too_large:
+        return ErrorKind::broken;
+    }
+    return ErrorKind::broken;
 }
 
 namespace {
@@ -40,6 +61,7 @@ bool passes_by_itself(const Error& error) {
     case ErrorKind::cancelled:
     case ErrorKind::config:
     case ErrorKind::store:
+    case ErrorKind::broken:
         return false;
     }
     return false;

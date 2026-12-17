@@ -655,9 +655,6 @@ std::expected<void, Error> Session::open_net() {
                                               .priced_only = launch_.run.max_cost_usd.has_value(),
                                               .observer = &fanout_,
                                               .on_new_key = [this] { learn_keys(); }});
-    if (resuming()) {
-        hub_->wait_from_start();
-    }
     return {};
 }
 
@@ -1038,6 +1035,9 @@ std::expected<void, Error> Session::open_record() {
     auto work = work_state_from(still->run_json);
     unfinished_ = std::move(work.run);
     resumed_ = unfinished_.has_value();
+    if (resumed_) {
+        hub_->wait_from_start(); // its providers answered before: one that is down now waits
+    }
     main_tools_.toolbox->state("main").todo = std::move(work.todo);
     auto stored = store::messages::list(*db_, session_id_);
     if (!stored) {

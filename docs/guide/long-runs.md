@@ -46,9 +46,9 @@ answers 401, and the run goes on with the new key.
 - Waits follow the real clock: a wait the machine slept through is over when it wakes.
 - A killed or rebooted lol leaves its run in `lol.db`. `lol -c` (or `/resume`) goes on from the
   last complete step.
-- lol keeps the latest 4 sessions per repo and prunes the finished ones first, so a run left
-  open by a crash outlives any number of finished sessions. It goes only once 4 newer runs are
-  unfinished too.
+- lol keeps 4 sessions per repo: the newest, then unfinished runs, then finished ones. So a run
+  left open by a crash outlives any number of finished sessions; it goes only once the newest
+  session and 3 newer unfinished runs are kept.
 
 ## Long histories
 Compaction runs as often as the window needs. The goal, the done-when list, the judge's last
@@ -61,7 +61,7 @@ that runs the same check after each worker is not in a loop.
 
 ## Limits
 - A provider that answers one certain request with a 5xx every time looks like one that is down,
-  so the run waits; the status line names the status.
+  so the run waits; the line that says it waits names the status.
 - `lol -p` against a provider that is down waits without end. Wrap it in `timeout` when a script
   needs a bound.
 

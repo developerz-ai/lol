@@ -320,6 +320,30 @@ TEST_CASE("hub: an outage of hours is a pause, said once", "[app][provider]") {
     CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
 }
 
+TEST_CASE("hub: an Esc during an outage ends the call as cancelled, and the wait with it",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    down(r, 200);
+    r.clock.cancel_from = 6; // past the quick tries: inside the wait
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().kind == provider::ErrorKind::cancelled);
+    CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 0"});
+}
+
+TEST_CASE("hub: an Esc between two cut replies ends the call as cancelled", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    r.net.script.emplace_back(cut_reply());
+    r.clock.cancel_from = 0;
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().kind == provider::ErrorKind::cancelled);
+}
+
 TEST_CASE("hub: a provider that never replied is not waited for", "[app][provider]") {
     Rig r;
     auto hub = r.hub(false);
@@ -421,23 +445,7 @@ TEST_CASE("hub: a connection reset after the reply had started is a cut, not the
     CHECK(r.seen.events().empty()); // it answers: no outage
 }
 
-TEST_CASE("hub: a caller with another model to turn to is not made to wait", "[app][provider]") {
-    Rig r;
-    auto hub = r.hub(false);
-    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
-    down(r, 5);
-    provider::Request request;
-    request.model = "openrouter/z-ai/glm-5.3";
-    request.wait_out_outages = false;
-    RecordingSink sink;
-    const auto failed = run(hub.stream(request, sink));
-    REQUIRE_FALSE(failed.has_value());
-    CHECK(failed.error().status == 503);
-    CHECK(slept(r) == std::chrono::seconds{15});
-    CHECK(r.seen.events().empty());
-}
-
-TEST_CASE("hub: six cuts in a row end the call; an outage between two starts the count again",
+TEST_CASE("hub: six cuts in a row end the call; an outage between two does not start it again",
           "[app][provider]") {
     Rig r;
     auto hub = r.hub(false);
@@ -450,11 +458,24 @@ TEST_CASE("hub: six cuts in a row end the call; an outage between two starts the
     CHECK(failed.error().output_started); // whoever picked the model must not blame it
     CHECK(r.net.script.empty());
 
+    // A network that drops long replies and fails connects would otherwise pay for ever.
     for (int round = 0; round < 3; ++round) {
-        for (int i = 0; i < 4; ++i) {
-            r.net.script.emplace_back(cut_reply());
-        }
+        r.net.script.emplace_back(cut_reply());
+        r.net.script.emplace_back(cut_reply());
         down(r, 5);
+    }
+    const auto mixed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(mixed.has_value());
+    CHECK(mixed.error().message.contains("cut off 6 times in a row"));
+
+    // A complete reply starts the count again.
+    r.net.script.clear();
+    for (int i = 0; i < 5; ++i) {
+        r.net.script.emplace_back(cut_reply());
+    }
+    CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    for (int i = 0; i < 5; ++i) {
+        r.net.script.emplace_back(cut_reply());
     }
     CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
 }
