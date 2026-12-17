@@ -1,5 +1,6 @@
 #include "lol/app/input.hpp"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -51,6 +52,10 @@ std::expected<std::string, std::string> read_piped_stdin(std::size_t max_bytes,
         return std::string{};
     }
     std::string out;
+    if (const auto flags = ::fcntl(STDIN_FILENO, F_GETFL);
+        flags >= 0 && (flags & O_ACCMODE) == O_WRONLY) {
+        return out; // no input will come, and poll() would wait for it
+    }
     std::array<char, 65536> buf{};
     auto not_told = waiting;
     while (true) {

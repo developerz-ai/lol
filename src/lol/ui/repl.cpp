@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cctype>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -345,13 +347,16 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
 
 std::expected<void, Error> Repl::run() {
     const auto style = Style{.color = options_.color};
+    const bool editing = can_edit(std::getenv("TERM")); // NOLINT(concurrency-mt-unsafe)
     while (true) {
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }
         char* raw = ic_readline("");
-        const bool closed = raw == nullptr;
-        const std::string line = closed ? std::string{} : std::string{raw};
+        // Without its editor isocline has no text for an empty line either.
+        const bool closed =
+            raw == nullptr && (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
+        const std::string line = raw == nullptr ? "" : raw;
         ic_free(raw);
         if (auto r = screen_.end_input(); !r) {
             return r;

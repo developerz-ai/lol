@@ -138,6 +138,7 @@ TEST_CASE("app facts: a command that takes nothing away stays behind Ctrl-O", "[
                                     "npm run build",
                                     "bash -c 'make test'",
                                     "FOO=rm make",
+                                    "sudo -u rm ls",
                                     "",
                                     "'"}) {
         INFO(quiet);
@@ -171,6 +172,10 @@ TEST_CASE("app facts: commands that delete, restore or publish are worth a line"
                                    "find . -name '*.o' -delete",
                                    "find . -exec rm {} +",
                                    "timeout 5 rm x",
+                                   "timeout -k 2 5 rm x",
+                                   "sudo -u app rm -rf x",
+                                   "xargs -I {} rm {}",
+                                   "gh -R o/r pr merge 7",
                                    "bash -lc 'cd a && rm -rf b'",
                                    "npm publish",
                                    "cargo publish",
@@ -210,4 +215,69 @@ TEST_CASE("app facts: the line names what was taken away, wherever it stands in 
     CHECK(tool_line_of(shell("git push && rm -rf w && gh pr create --fill"),
                        result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7"))
               .summary == "#7 opened · rm -rf w");
+}
+
+TEST_CASE("app facts: what runs another command hides no deletion", "[app]") {
+    for (const auto* line : {"xargs --max-procs 4 rm < l",
+                             "xargs --max-args 1 rm < l",
+                             "nice --adjustment 10 rm -rf x",
+                             "timeout 60 sh -c 'rm -rf x'",
+                             "timeout 5m rm x",
+                             "timeout .5 rm x",
+                             "sudo -u root rm x"}) {
+        CAPTURE(line);
+        CHECK(final_commands(shell(line)).size() == 1);
+    }
+}
+
+TEST_CASE("app facts: next to a PR, what only looks like a plain push is named", "[app]") {
+    const auto opened = result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7");
+    CHECK(tool_line_of(shell("rm 'git push.log' && gh pr create --fill"), opened).summary ==
+          "#7 opened · rm 'git push.log'");
+    CHECK(tool_line_of(shell("git push -\\\nf && gh pr create --fill"), opened).summary ==
+          "#7 opened · git push - f");
+    CHECK(tool_line_of(shell("git push && gh pr create --fill"), opened).summary == "#7 opened");
+}
+
+TEST_CASE("app facts: a here-string ends no here-document", "[app]") {
+    CHECK(final_commands(shell("cat <<EOF 3<<<meta\nrm draft\nEOF")).empty());
+}
+
+TEST_CASE("app facts: a command that goes on on the next line is one command", "[app]") {
+    CHECK(final_commands(shell("cd app && \\\n  rm -rf \\\n    build")) ==
+          std::vector<std::string>{"rm -rf build"});
+    CHECK(final_commands(shell("ls | \\\nxargs rm")) == std::vector<std::string>{"xargs rm"});
+    CHECK(pr_event(shell("git push && \\\n  gh pr create --fill"),
+                   result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7")) == PrEvent{.number = 7});
+}
+
+TEST_CASE("app facts: what a message says does not run, and hides nothing that does", "[app]") {
+    const std::string message = "git commit -m \"$(cat <<'EOF'\nDocument \"make clean; rm -rf b\"\n"
+                                "Don't (ever) git push\nEOF\n)\"";
+    CHECK(final_commands(shell(message)).empty());
+    CHECK(final_commands(shell(message + " && git push")) == std::vector<std::string>{"git push"});
+    CHECK(final_commands(shell("echo \"$(ls | (wc -l)); rm a\" && rm b")) ==
+          std::vector<std::string>{"rm b"});
+    // A parenthesis that never closes for this reading takes nothing away.
+    CHECK(final_commands(shell("x=1; echo \"$(echo ${x%(*})\"; rm -rf a")) ==
+          std::vector<std::string>{"rm -rf a"});
+    CHECK(final_commands(shell("echo \"$(echo ${x//(/_})\"; rm -rf a")) ==
+          std::vector<std::string>{"rm -rf a"});
+    // Its text is not the line's: only where it starts.
+    CHECK(final_commands(shell("gh issue create --body \"$(cat <<EOF\nlong\ntext\nEOF\n)\"")) ==
+          std::vector<std::string>{"gh issue create --body \"$(cat <<EOF …"});
+}
+
+TEST_CASE("app facts: a push that deletes or forces is named next to the PR", "[app]") {
+    const auto opened = result("exit=0 (9 ms)\nhttps://github.com/o/r/pull/7");
+    const auto summary = [&](std::string_view push) {
+        return tool_line_of(shell(std::string{push} + " && gh pr create --fill"), opened).summary;
+    };
+    CHECK(summary("git push -u origin x") == "#7 opened");
+    for (const auto* const loud : {"git push origin --delete old",
+                                   "git push origin :old",
+                                   "git push --force-with-lease",
+                                   "git push -f"}) {
+        CHECK(summary(loud) == "#7 opened · " + std::string{loud});
+    }
 }
