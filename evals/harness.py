@@ -1000,18 +1000,21 @@ class Spend:
         self.unknown = False  # some attempt's cost was not reported
         self._key_start = None
         if billing:
-            self._key_start = self._billed()
+            self._key_start = self._billed(started=False)
             if self._key_start is None:
                 raise SpendCapError(f"--billing {billing}: the usage cannot be read")
 
-    def _billed(self) -> float | None:
-        return self._ledger_usage() if self.billing == "ledger" else self._key_usage()
+    def _billed(self, started: bool = True) -> float | None:
+        return self._ledger_usage(started) if self.billing == "ledger" else self._key_usage()
 
     @staticmethod
-    def _ledger_usage() -> float | None:
+    def _ledger_usage(started: bool) -> float | None:
         """Every call in ~/.lol/lol.db; None when it cannot be read or one has no cost."""
         db = Path(os.environ.get("HOME", "")) / ".lol" / "lol.db"
         if not db.exists():
+            if started:  # an attempt ran: its costs are gone with the file
+                print(f"evals: lol's ledger {db} is gone", file=sys.stderr)
+                return None
             return 0.0  # no lol has run here yet
         try:
             with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=15)) as c:
