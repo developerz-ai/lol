@@ -1,5 +1,6 @@
 // The todo list as the user sees it: printed when it is made and when a PR of it is finished,
-// whole on /status, and in the done report with everything that was dropped or is still open.
+// whole on /status, and in the done report with everything that was dropped or is still open;
+// the next task starts a list of its own.
 #include "support/anthropic_sse.hpp"
 #include "support/repl.hpp"
 #include "support/temp_dir.hpp"
@@ -32,8 +33,10 @@ TEST_CASE("e2e: the todo list by PR shows when it is made, whole on /status, and
                       R"({"items":[{"text":"schema","status":"done","pr":"db"},)"
                       R"({"text":"page","status":"done","pr":"ui","needs":["db"]},)"
                       R"({"text":"csv","status":"dropped","pr":"ui","why":"not asked"}]})"}},
-                {Say{report("built")}}});
-    model.judge({ScriptedModel::met()});
+                {Say{report("built")}},
+                {Call{"t3", "todo", R"({"items":[{"text":"readme","status":"done"}]})"}},
+                {Say{report("written")}}});
+    model.judge({ScriptedModel::met(), ScriptedModel::met()});
     Repl repl{model};
     repl.start();
     repl.type("build it");
@@ -49,5 +52,17 @@ TEST_CASE("e2e: the todo list by PR shows when it is made, whole on /status, and
     repl.type("/status");
     REQUIRE(repl.shows("✗ csv: not asked")); // every item, the finished PRs' too
     CHECK(repl.since().contains("  ✓ schema"));
+
+    repl.mark();
+    repl.type("now the readme"); // a new task starts a new list: the last one's is settled
+    REQUIRE(repl.done());
+    CHECK(repl.since().contains("plan      1 of 1 done"));
+    CHECK_FALSE(repl.since().contains("csv"));
+    REQUIRE(repl.quit());
+
+    repl.start({"-c"}); // the list comes back with the session, on /status before any run
+    repl.mark();
+    repl.type("/status");
+    REQUIRE(repl.shows("✓ readme"));
     CHECK(repl.quit());
 }

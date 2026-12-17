@@ -130,8 +130,6 @@ TodoUpdate update_todo(const std::vector<TodoItem>& old, std::vector<TodoItem> n
             missing.left_out = true;
         } else if (cleared) {
             continue;
-        } else if (missing.status == TodoStatus::done) {
-            out.kept.push_back(missing.text);
         }
         out.items.insert(out.items.begin() + at, std::move(missing));
         ++at;
@@ -215,7 +213,7 @@ std::vector<std::string> waits_for(const std::vector<TodoItem>& items, const Tod
     std::vector<std::string> out;
     for (const auto& need : item.needs) {
         const auto known = settled(items, need);
-        if (need != item.text && known && !*known) {
+        if (need != item.text && need != item.pr && known && !*known) {
             add_once(out, need);
         }
     }

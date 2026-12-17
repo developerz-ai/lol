@@ -21,9 +21,8 @@ namespace lol::tools {
 
 struct TodoUpdate {
     std::vector<TodoItem> items; // the list as it now is
-    std::vector<std::string>
-        left_out;                  // open items the call did not name: now dropped, for no reason
-    std::vector<std::string> kept; // done items it did not name: still done
+    // Open items the call did not name: now dropped, for no reason.
+    std::vector<std::string> left_out;
 };
 
 // `next` takes the place of `old`. An item is the one it was when its text is, or when it

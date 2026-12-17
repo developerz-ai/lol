@@ -84,8 +84,9 @@ Tool todo_tool() {
             "The run's visible checklist. Use it when a task has 3 or more distinct steps, "
             "before starting them. Send the whole list on every call, in order. Mark an item "
             "in_progress when you start it (one at a time) and done as soon as it is actually "
-            "done. Work for several PRs: give each item its PR, dependencies first; a PR is a "
-            "whole capability with its tests. Drop an item with a why; never just leave it out.",
+            "done. Work for several PRs: give each item its PR, dependencies first and named in "
+            "needs; a PR is a whole capability with its tests. Drop an item with a why; never just "
+            "leave it out. An empty list clears what is done or dropped.",
         .schema = schema(R"({
             "type": "object",
             "properties": {

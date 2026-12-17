@@ -27,7 +27,6 @@ TEST_CASE("todo list: an open item a call leaves out is named and stays as dropp
     const Items old{item("a", done), item("b", in_progress), item("c")};
     const auto got = update_todo(old, {item("a", done), item("c", in_progress)});
     CHECK(got.left_out == Texts{"b"});
-    CHECK(got.kept.empty());
     CHECK(got.items == Items{item("a", done), lost("b"), item("c", in_progress)});
     // Named once; and back as it was when the model sends it again.
     const auto again = update_todo(got.items, {item("a", done), item("c", done)});
@@ -40,7 +39,6 @@ TEST_CASE("todo list: an open item a call leaves out is named and stays as dropp
 TEST_CASE("todo list: a done item a call leaves out stays done, in its place", "[tools]") {
     const Items old{item("a", done), item("b", done), item("c", in_progress), item("d")};
     const auto got = update_todo(old, {item("c", done), item("d", in_progress)});
-    CHECK(got.kept == Texts{"a", "b"});
     CHECK(got.items ==
           Items{item("a", done), item("b", done), item("c", done), item("d", in_progress)});
 }
@@ -54,7 +52,6 @@ TEST_CASE("todo list: an item dropped for a reason stays, named again or not", "
     CHECK(got.items == Items{item("filters", in_progress), csv});
     const auto later = update_todo(got.items, {item("filters", done)});
     CHECK(later.left_out.empty());
-    CHECK(later.kept.empty());
     CHECK(later.items == Items{item("filters", done), csv});
 }
 
@@ -72,7 +69,6 @@ TEST_CASE("todo list: new words in the same place of a PR are the same item", "[
 TEST_CASE("todo list: the same text in two PRs is two items", "[tools]") {
     const Items old{item("tests", done, "A"), item("tests", pending, "B")};
     const auto got = update_todo(old, {item("tests", in_progress, "B")});
-    CHECK(got.kept == Texts{"tests"});
     CHECK(got.left_out.empty());
     CHECK(got.items == Items{item("tests", done, "A"), item("tests", in_progress, "B")});
 }
@@ -113,6 +109,10 @@ TEST_CASE("todo list: what an item or a PR still waits for", "[tools]") {
     CHECK(waits_for(list, list[2]).empty());
     CHECK(waits_for_pr(list, "ui").empty());
     CHECK(unknown_needs(list).empty());
+    list[1].needs = {"db"}; // its own PR is the PR it is part of, nothing it waits for
+    list[1].status = pending;
+    CHECK(waits_for(list, list[1]).empty());
+    list[1].status = dropped;
     list[3].needs.emplace_back("the moon");
     CHECK(unknown_needs(list) ==
           std::vector<std::pair<std::string, std::string>>{{"docs", "the moon"}});
@@ -133,6 +133,5 @@ TEST_CASE("todo list: a done item is never taken for one reworded in its place",
     REQUIRE(got.items.size() == 3);
     CHECK(got.items[0].text == "a"); // still done, where it was: c is new
     CHECK(got.items[0].status == done);
-    CHECK(got.kept == Texts{"a"});
     CHECK(got.left_out == Texts{"b"});
 }
