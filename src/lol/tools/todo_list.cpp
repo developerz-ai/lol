@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <format>
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace lol::tools {
@@ -28,6 +30,62 @@ std::vector<std::size_t> places(const std::vector<TodoItem>& items) {
 
 } // namespace
 
+namespace {
+
+std::string string_at(const boost::json::object& o, std::string_view key) {
+    const auto* v = o.if_contains(key);
+    return v != nullptr && v->is_string() ? std::string(v->get_string()) : std::string{};
+}
+
+std::vector<std::string> strings_at(const boost::json::object& o, std::string_view key) {
+    std::vector<std::string> out;
+    if (const auto* v = o.if_contains(key); v != nullptr && v->is_array()) {
+        for (const auto& s : v->get_array()) {
+            if (s.is_string() && !s.get_string().empty()) {
+                out.emplace_back(s.get_string());
+            }
+        }
+    }
+    return out;
+}
+
+TodoStatus status_of(std::string_view s) {
+    if (s == "in_progress") {
+        return TodoStatus::in_progress;
+    }
+    if (s == "done") {
+        return TodoStatus::done;
+    }
+    if (s == "dropped") {
+        return TodoStatus::dropped;
+    }
+    return TodoStatus::pending;
+}
+
+} // namespace
+
+TodoItem todo_item_of(const boost::json::object& o) {
+    return TodoItem{.text = string_at(o, "text"),
+                    .status = status_of(string_at(o, "status")),
+                    .pr = string_at(o, "pr"),
+                    .why = string_at(o, "why"),
+                    .needs = strings_at(o, "needs")};
+}
+
+std::string_view name_of(TodoStatus status) {
+    switch (status) {
+    case TodoStatus::in_progress:
+        return "in_progress";
+    case TodoStatus::done:
+        return "done";
+    case TodoStatus::dropped:
+        return "dropped";
+    case TodoStatus::pending:
+        break;
+    }
+    return "pending";
+}
+
 TodoUpdate update_todo(const std::vector<TodoItem>& old, std::vector<TodoItem> next) {
     TodoUpdate out;
     const bool cleared = next.empty();
@@ -48,8 +106,9 @@ TodoUpdate update_todo(const std::vector<TodoItem>& old, std::vector<TodoItem> n
     // The surest way first. Two PRs may each have an item with the same text.
     pair_up([&](auto o, auto n) { return old[o].text == next[n].text && old[o].pr == next[n].pr; });
     pair_up([&](auto o, auto n) { return old[o].text == next[n].text; });
+    // Only what is open is reworded on the way: a done item keeps its words.
     pair_up([&](auto o, auto n) {
-        return old[o].pr == next[n].pr && old_place[o] == next_place[n] && !old[o].left_out;
+        return open(old[o]) && old[o].pr == next[n].pr && old_place[o] == next_place[n];
     });
 
     out.items = std::move(next);
@@ -60,8 +119,8 @@ TodoUpdate update_todo(const std::vector<TodoItem>& old, std::vector<TodoItem> n
     std::ptrdiff_t at = 0;
     std::ptrdiff_t added = 0;
     for (std::size_t o = 0; o < old.size(); ++o) {
-        if (now[o]) {
-            at = std::max(at, static_cast<std::ptrdiff_t>(*now[o]) + added + 1);
+        if (const auto& paired = now[o]) {
+            at = std::max(at, static_cast<std::ptrdiff_t>(*paired) + added + 1);
             continue;
         }
         auto missing = old[o];
@@ -94,6 +153,131 @@ std::vector<TodoGroup> by_pr(const std::vector<TodoItem>& items) {
             it = out.insert(out.end(), TodoGroup{.pr = item.pr, .items = {}});
         }
         it->items.push_back(item);
+    }
+    return out;
+}
+
+namespace {
+
+// Settled: done or dropped. Unknown: no PR and no item by that name.
+std::optional<bool> settled(const std::vector<TodoItem>& items, const std::string& name) {
+    bool found = false;
+    for (const auto& i : items) {
+        if (i.pr == name || i.text == name) {
+            found = true;
+            if (open(i)) {
+                return false;
+            }
+        }
+    }
+    return found ? std::optional{true} : std::nullopt;
+}
+
+void add_once(std::vector<std::string>& out, const std::string& name) {
+    if (!std::ranges::contains(out, name)) {
+        out.push_back(name);
+    }
+}
+
+std::string_view box(TodoStatus status) {
+    switch (status) {
+    case TodoStatus::in_progress:
+        return "[~]";
+    case TodoStatus::done:
+        return "[x]";
+    case TodoStatus::dropped:
+        return "[-]";
+    case TodoStatus::pending:
+        break;
+    }
+    return "[ ]";
+}
+
+std::string line_of(const TodoItem& item, std::string_view indent) {
+    auto out = std::format("{}{} {}", indent, box(item.status), item.text);
+    if (item.status == TodoStatus::dropped) {
+        out += std::format(" (dropped: {})", item.why.empty() ? "no reason given" : item.why);
+    }
+    return out;
+}
+
+std::string joined(const std::vector<std::string>& names) {
+    std::string out;
+    for (const auto& n : names) {
+        out += (out.empty() ? "" : ", ") + n;
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<std::string> waits_for(const std::vector<TodoItem>& items, const TodoItem& item) {
+    std::vector<std::string> out;
+    for (const auto& need : item.needs) {
+        const auto known = settled(items, need);
+        if (need != item.text && known && !*known) {
+            add_once(out, need);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> waits_for_pr(const std::vector<TodoItem>& items, const std::string& pr) {
+    std::vector<std::string> out;
+    for (const auto& i : items) {
+        if (i.pr != pr || !open(i)) {
+            continue;
+        }
+        for (const auto& need : waits_for(items, i)) {
+            // An item of the same PR is the PR's own order, nothing it waits for.
+            const bool inside = need == pr || std::ranges::any_of(items, [&](const TodoItem& o) {
+                                    return o.pr == pr && o.text == need;
+                                });
+            if (!inside) {
+                add_once(out, need);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> unknown_needs(const std::vector<TodoItem>& items) {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& i : items) {
+        for (const auto& need : i.needs) {
+            if (!settled(items, need)) {
+                out.emplace_back(i.text, need);
+            }
+        }
+    }
+    return out;
+}
+
+std::string render_todo(const std::vector<TodoItem>& items) {
+    std::string out;
+    const auto groups = by_pr(items);
+    const bool flat = groups.size() == 1 && groups.front().pr.empty();
+    for (const auto& g : groups) {
+        if (!flat) {
+            const auto done = std::ranges::count(g.items, TodoStatus::done, &TodoItem::status);
+            const auto counted = std::ranges::count_if(
+                g.items, [](const TodoItem& i) { return i.status != TodoStatus::dropped; });
+            const auto waits = waits_for_pr(items, g.pr);
+            out += std::format("{}: {}/{} done{}\n",
+                               g.pr.empty() ? std::string{"No PR"} : "PR " + g.pr,
+                               done,
+                               counted,
+                               waits.empty() ? "" : ", needs " + joined(waits));
+        }
+        for (const auto& i : g.items) {
+            out += line_of(i, flat ? "" : "  ");
+            if (flat && open(i)) {
+                if (const auto waits = waits_for(items, i); !waits.empty()) {
+                    out += " (needs " + joined(waits) + ")";
+                }
+            }
+            out += '\n';
+        }
     }
     return out;
 }

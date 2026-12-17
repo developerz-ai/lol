@@ -2,6 +2,7 @@
 
 #include "lol/agent/judge.hpp"
 #include "lol/app/tool_facts.hpp"
+#include "lol/tools/todo_list.hpp"
 #include "lol/ui/format.hpp"
 
 #include <algorithm>
@@ -21,11 +22,6 @@ constexpr std::string_view kMain = "main";
 
 std::uint64_t unsigned_of(std::int64_t n) {
     return static_cast<std::uint64_t>(std::max<std::int64_t>(n, 0));
-}
-
-std::string string_of(const boost::json::object& o, std::string_view key) {
-    const auto* v = o.if_contains(key);
-    return v != nullptr && v->is_string() ? std::string{v->as_string()} : std::string{};
 }
 
 int merged_of(const std::vector<ui::PrState>& prs) {
@@ -70,13 +66,36 @@ void RunBoard::go_on() {
 
 void RunBoard::seed_todo(const std::vector<tools::TodoItem>& items) {
     const std::scoped_lock lock(mutex_);
-    run_.todo.clear();
-    for (const auto& i : items) {
-        run_.todo.push_back({.text = i.text,
-                             .status = i.status == tools::TodoStatus::done          ? "done"
-                                       : i.status == tools::TodoStatus::in_progress ? "in_progress"
-                                                                                    : "pending"});
+    run_.todo = items;
+}
+
+std::vector<ui::CheckGroup> RunBoard::checklist() const {
+    const std::scoped_lock lock(mutex_);
+    std::vector<ui::CheckGroup> out;
+    for (const auto& g : tools::by_pr(run_.todo)) {
+        ui::CheckGroup group{.title = g.pr,
+                             .waits = g.pr.empty() ? std::vector<std::string>{}
+                                                   : tools::waits_for_pr(run_.todo, g.pr)};
+        for (const auto& i : g.items) {
+            group.items.push_back(
+                {.text = i.text,
+                 .state = i.status == tools::TodoStatus::done          ? ui::CheckState::done
+                          : i.status == tools::TodoStatus::in_progress ? ui::CheckState::active
+                          : i.status == tools::TodoStatus::dropped     ? ui::CheckState::dropped
+                                                                       : ui::CheckState::open,
+                 .why = i.why,
+                 // In a PR, the PR's line says what it waits for.
+                 .waits =
+                     g.pr.empty() ? tools::waits_for(run_.todo, i) : std::vector<std::string>{}});
+        }
+        out.push_back(std::move(group));
     }
+    return out;
+}
+
+bool RunBoard::take_checklist_news() {
+    const std::scoped_lock lock(mutex_);
+    return std::exchange(run_.todo_news, false);
 }
 
 void RunBoard::decide(std::vector<std::string> lines) {
@@ -109,8 +128,11 @@ RunBoard::Agent& RunBoard::agent_locked(std::string_view name) {
 
 std::pair<int, int> RunBoard::progress_locked() const {
     const auto done =
-        std::ranges::count_if(run_.todo, [](const Todo& t) { return t.status == "done"; });
-    return {static_cast<int>(done), static_cast<int>(run_.todo.size())};
+        std::ranges::count(run_.todo, tools::TodoStatus::done, &tools::TodoItem::status);
+    // What was dropped is no part of the work.
+    const auto counted = std::ranges::count_if(
+        run_.todo, [](const tools::TodoItem& t) { return t.status != tools::TodoStatus::dropped; });
+    return {static_cast<int>(done), static_cast<int>(counted)};
 }
 
 std::uint64_t RunBoard::subs_tokens_locked() const {
@@ -260,7 +282,7 @@ ui::PulseSnapshot RunBoard::pulse_state() const {
         s.done_when.emplace_back("judge's gap: " + gap, false);
     }
     for (const auto& t : run_.todo) {
-        s.todo.emplace_back(t.text, t.status);
+        s.todo.emplace_back(t.text, std::string{tools::name_of(t.status)});
     }
     s.prs = run_.prs;
     for (const auto& a : run_.agents) {
@@ -326,6 +348,23 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     if (!run_.met) {
         r.deferred = run_.gaps;
     }
+    if (!run_.todo.empty()) {
+        const auto [done, of] = progress_locked();
+        r.plan.push_back(std::format("{} of {} done", done, of));
+        // Cut nothing: every item that was dropped, then every one still open.
+        for (const auto& t : run_.todo) {
+            if (t.status == tools::TodoStatus::dropped) {
+                r.plan.push_back(
+                    std::format("✗ {}: {}", t.text, t.why.empty() ? "no reason given" : t.why));
+            }
+        }
+        for (const auto& t : run_.todo) {
+            if (t.status == tools::TodoStatus::pending ||
+                t.status == tools::TodoStatus::in_progress) {
+                r.plan.push_back("○ " + t.text);
+            }
+        }
+    }
     return r;
 }
 
@@ -344,22 +383,38 @@ void RunBoard::set_todo_locked(const provider::ToolCall& call) {
     if (items == nullptr || !items->is_array()) {
         return;
     }
-    std::vector<Todo> next;
-    std::vector<std::string> newly_done;
+    std::vector<tools::TodoItem> next;
     for (const auto& item : items->get_array()) {
-        if (!item.is_object()) {
-            continue;
+        if (const auto* o = item.if_object()) {
+            next.push_back(tools::todo_item_of(*o));
         }
-        Todo t{.text = string_of(item.get_object(), "text"),
-               .status = string_of(item.get_object(), "status")};
-        const bool was_done = std::ranges::any_of(
-            run_.todo, [&](const Todo& o) { return o.text == t.text && o.status == "done"; });
-        if (t.status == "done" && !was_done) {
+    }
+    // The tool's own rule: what the model left out is kept, as the model is shown.
+    auto updated = tools::update_todo(run_.todo, std::move(next)).items;
+    const auto finished = [](const std::vector<tools::TodoItem>& list) {
+        std::vector<std::string> out;
+        for (const auto& g : tools::by_pr(list)) {
+            if (!g.pr.empty() && g.finished()) {
+                out.push_back(g.pr);
+            }
+        }
+        return out;
+    };
+    const auto was_finished = finished(run_.todo);
+    run_.todo_news = run_.todo_news || (run_.todo.empty() && !updated.empty()) ||
+                     std::ranges::any_of(finished(updated), [&](const std::string& pr) {
+                         return !std::ranges::contains(was_finished, pr);
+                     });
+    std::vector<std::string> newly_done;
+    for (const auto& t : updated) {
+        const bool was_done = std::ranges::any_of(run_.todo, [&](const tools::TodoItem& o) {
+            return o.text == t.text && o.status == tools::TodoStatus::done;
+        });
+        if (t.status == tools::TodoStatus::done && !was_done) {
             newly_done.push_back(t.text);
         }
-        next.push_back(std::move(t));
     }
-    run_.todo = std::move(next);
+    run_.todo = std::move(updated);
     if (newly_done.empty()) {
         return;
     }

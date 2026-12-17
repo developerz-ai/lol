@@ -359,6 +359,28 @@ TEST_CASE("session: a resume brings the todo list back", "[app][e2e]") {
     CHECK(todo.front().status == tools::TodoStatus::in_progress);
 }
 
+TEST_CASE("session: a resume brings back each item's PR, reason and needs", "[app][e2e]") {
+    const Rig r({{Call{"l",
+                       "todo",
+                       R"({"items":[{"text":"schema","status":"done","pr":"db"},)"
+                       R"({"text":"csv","status":"dropped","pr":"ui","why":"not asked"},)"
+                       R"({"text":"page","status":"pending","pr":"ui","needs":["db"]}]})"}},
+                 {Call{"l2", "todo", R"({"items":[{"text":"schema","status":"done","pr":"db"}]})"}},
+                 {report("done")}});
+    REQUIRE(open_session(r.repo.root())->run_line("plan it").exit == app::Exit::done);
+    cli::Run again;
+    again.resume = "last";
+    const auto session = open_session(r.repo.root(), nullptr, again);
+    const auto& todo = session->todo();
+    REQUIRE(todo.size() == 3);
+    CHECK(todo[1].pr == "ui");
+    CHECK(todo[1].why == "not asked");
+    CHECK(todo[1].status == tools::TodoStatus::dropped);
+    CHECK(todo[2].needs == std::vector<std::string>{"db"});
+    CHECK(todo[2].left_out); // the second call forgot it: dropped, for no reason, and so it stays
+    CHECK(todo[2].status == tools::TodoStatus::dropped);
+}
+
 TEST_CASE("session: an MCP server added between runs is there in the next one", "[app][e2e]") {
     const Rig r({{report("first")},
                  {Call{"m", "mcp_call", R"({"server":"fake","tool":"ping"})"}},

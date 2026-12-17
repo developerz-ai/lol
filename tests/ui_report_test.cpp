@@ -34,3 +34,16 @@ TEST_CASE("ui report: the done report", "[ui]") {
     out += test::joined(render_report(r, 100, Style{}));
     test::check_golden("report", out);
 }
+
+TEST_CASE("ui report: the plan cuts nothing: what was dropped and what is open", "[ui]") {
+    Report r;
+    r.elapsed = 3min;
+    r.plan = {"4 of 6 done",
+              "✗ export as CSV: the API has it",
+              "✗ a legend: no reason given",
+              "○ as PDF"};
+    const auto lines = render_report(r, 120, Style{});
+    REQUIRE(lines.size() == 2);
+    CHECK(lines[1] == "plan      4 of 6 done · ✗ export as CSV: the API has it · ✗ a legend: no "
+                      "reason given · ○ as PDF");
+}

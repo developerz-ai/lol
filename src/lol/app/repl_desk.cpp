@@ -5,6 +5,7 @@
 #include "lol/app/bug_report.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/log.hpp"
+#include "lol/ui/checklist.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/ui/panel.hpp"
 #include "lol/ui/report.hpp"
@@ -468,8 +469,8 @@ void ReplDesk::run(const Job& job) {
                           : job.kind == Job::Kind::wake ? std::string{"a background result"}
                                                         : job.line;
         board_.begin(brief(goal), job.command, session_.ledger().totals());
+        board_.seed_todo(session_.todo()); // the list main keeps: the board shows what it sees
         if (goes_on) {
-            board_.seed_todo(session_.todo());
             std::vector<std::string> lines;
             std::ranges::transform(
                 unfinished->decided, std::back_inserter(lines), [this](const auto& d) {
@@ -531,6 +532,7 @@ void ReplDesk::say_paused(const std::string& goal) {
 }
 
 void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
+    say_checklist_news(); // before the report, which follows the list
     if (outcome.paused) {
         const auto waiting = session_.unfinished();
         say_paused(waiting                       ? waiting->goal
@@ -880,6 +882,8 @@ void ReplDesk::mcp(const std::string& args) {
 
 // `/status` and Ctrl-S: the pulse of a run in flight; with none, what lol knows, for free.
 void ReplDesk::status() {
+    // What lol knows, for free: every item, before the pulse.
+    out_.say_all(ui::checklist(board_.checklist(), /*whole=*/true, width(), style_));
     std::optional<std::string> paused;
     {
         const std::scoped_lock lock(mutex_);
@@ -1143,6 +1147,13 @@ void ReplDesk::tick() {
     }
     if (changed) {
         completions_({.commands = commands(), .agents = std::move(agents), .root = attach_root()});
+    }
+    say_checklist_news();
+}
+
+void ReplDesk::say_checklist_news() {
+    if (board_.take_checklist_news()) {
+        out_.say_all(ui::checklist(board_.checklist(), /*whole=*/false, width(), style_));
     }
 }
 

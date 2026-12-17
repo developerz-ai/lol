@@ -39,9 +39,6 @@ struct WorkState {
     std::vector<tools::TodoItem> todo;
 };
 
-// "pending", "in_progress", "done".
-[[nodiscard]] std::string_view name_of(tools::TodoStatus status);
-
 [[nodiscard]] std::string to_json(const WorkState& state);
 // Text that does not parse is an empty state: the session still resumes as a conversation.
 [[nodiscard]] WorkState work_state_from(std::string_view json);

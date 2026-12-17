@@ -18,12 +18,14 @@ enum class CheckState : std::uint8_t { open, active, done, dropped };
 struct Check {
     std::string text{};
     CheckState state = CheckState::open;
-    std::string why{}; // of a dropped one
+    std::string why{};                // of a dropped one
+    std::vector<std::string> waits{}; // what it needs that is still open
 };
 
 struct CheckGroup {
-    std::string title{};  // the PR's; empty: items of no PR
-    std::string landed{}; // `#12 merged`, when lol saw it
+    std::string title{};              // the PR's; empty: items of no PR
+    std::string landed{};             // `#12 merged`, when lol saw it
+    std::vector<std::string> waits{}; // the PRs or items it needs that are still open
     std::vector<Check> items{};
 };
 

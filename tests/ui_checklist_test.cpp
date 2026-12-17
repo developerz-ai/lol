@@ -23,7 +23,9 @@ std::vector<CheckGroup> plan() {
                        {.text = "filter by region"},
                        {.text = "export as CSV", .state = dropped, .why = "the API has it already"},
                        {.text = "a legend", .state = dropped}}},
-            {.title = "invoices", .items = {{.text = "one per order"}, {.text = "as PDF"}}}};
+            {.title = "invoices",
+             .waits = {"chart page"},
+             .items = {{.text = "one per order"}, {.text = "as PDF"}}}};
 }
 
 } // namespace
@@ -43,7 +45,8 @@ TEST_CASE("ui checklist: short, whole, flat and narrow", "[ui]") {
     }
     out += "--- long\n" + test::joined(checklist(groups, false, 80, Style{}));
     const std::vector<CheckGroup> flat{
-        {.items = {{.text = "reproduce it", .state = done}, {.text = "fix the cause"}}}};
+        {.items = {{.text = "reproduce it", .state = done},
+                   {.text = "fix the cause", .waits = {"a\x1b[2Jb", "c"}}}}};
     out += "--- flat\n" + test::joined(checklist(flat, false, 80, Style{}));
     out += "--- narrow\n" + test::joined(checklist(plan(), false, 24, Style{}));
     test::check_golden("checklist", out);

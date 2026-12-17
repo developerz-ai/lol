@@ -64,6 +64,7 @@ std::vector<std::string> render_report(const Report& r, std::size_t width, const
         prs.push_back(std::format("#{} {}", pr.number, pr.state));
     }
     section(out, "decided", r.decided, width, style);
+    section(out, "plan", r.plan, width, style);
     section(out, "changed", r.changed, width, style);
     section(out, "verified", r.verified, width, style);
     section(out, "PRs", prs, width, style);

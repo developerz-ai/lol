@@ -1,5 +1,7 @@
 #include "lol/app/unfinished.hpp"
 
+#include "lol/tools/todo_list.hpp"
+
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <boost/json/value_from.hpp>
@@ -19,6 +21,9 @@ namespace {
 tools::TodoStatus status_of(std::string_view name) {
     if (name == "in_progress") {
         return tools::TodoStatus::in_progress;
+    }
+    if (name == "dropped") {
+        return tools::TodoStatus::dropped;
     }
     return name == "done" ? tools::TodoStatus::done : tools::TodoStatus::pending;
 }
@@ -161,18 +166,6 @@ std::optional<guards::UserWork> user_work_at(const json::object& run) {
 
 } // namespace
 
-std::string_view name_of(tools::TodoStatus status) {
-    switch (status) {
-    case tools::TodoStatus::in_progress:
-        return "in_progress";
-    case tools::TodoStatus::done:
-        return "done";
-    case tools::TodoStatus::pending:
-        break;
-    }
-    return "pending";
-}
-
 std::string to_json(const WorkState& state) {
     json::object o;
     if (const auto& run = state.run) {
@@ -203,7 +196,21 @@ std::string to_json(const WorkState& state) {
     }
     json::array todo;
     for (const auto& item : state.todo) {
-        todo.push_back(json::object{{"text", item.text}, {"status", name_of(item.status)}});
+        json::object entry{{"text", item.text}, {"status", tools::name_of(item.status)}};
+        // Only what is set: a record of a flat list reads as it always did.
+        if (!item.pr.empty()) {
+            entry["pr"] = item.pr;
+        }
+        if (!item.why.empty()) {
+            entry["why"] = item.why;
+        }
+        if (!item.needs.empty()) {
+            entry["needs"] = array_of(item.needs);
+        }
+        if (item.left_out) {
+            entry["left_out"] = true;
+        }
+        todo.push_back(std::move(entry));
     }
     o["todo"] = std::move(todo);
     return json::serialize(o);
@@ -245,8 +252,12 @@ WorkState work_state_from(std::string_view text) {
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {
-                state.todo.push_back(tools::TodoItem{
-                    .text = text_at(*item, "text"), .status = status_of(text_at(*item, "status"))});
+                state.todo.push_back(tools::TodoItem{.text = text_at(*item, "text"),
+                                                     .status = status_of(text_at(*item, "status")),
+                                                     .pr = text_at(*item, "pr"),
+                                                     .why = text_at(*item, "why"),
+                                                     .needs = list_at(*item, "needs"),
+                                                     .left_out = flag_at(*item, "left_out")});
             }
         }
     }

@@ -5,7 +5,7 @@ plan · 3 PRs · 2 of 6 done
   ○ filter by region
   ✗ export as CSV: the API has it already
   ✗ a legend: no reason given
-○ invoices · 0/2
+○ invoices · 0/2 · needs chart page
   ○ one per order
   ○ as PDF
 --- whole, in colour
@@ -18,7 +18,7 @@ plan · 3 PRs · 2 of 6 done
   ○ filter by region
   \e[2m✗\e[22m export as CSV: the API has it already
   \e[2m✗\e[22m a legend: no reason given
-○ invoices · 0/2
+○ invoices · 0/2 · needs chart page
   ○ one per order
   ○ as PDF
 --- long
@@ -29,11 +29,11 @@ plan · 3 PRs · 2 of 12 done
   ○ filter by region
   ✗ export as CSV: the API has it already
   ✗ a legend: no reason given
-○ invoices · 0/8
+○ invoices · 0/8 · needs chart page
 --- flat
 plan · 1 of 2 done
 ✓ reproduce it
-○ fix the cause
+○ fix the cause · needs ab, c
 --- narrow
 plan · 3 PRs · 2 of 6 d…
 ✓ orders API · 2/2 · #1…
@@ -42,6 +42,6 @@ plan · 3 PRs · 2 of 6 d…
   ○ filter by region
   ✗ export as CSV: the…
   ✗ a legend: no reason…
-○ invoices · 0/2
+○ invoices · 0/2 · need…
   ○ one per order
   ○ as PDF

@@ -50,6 +50,15 @@ std::string one_line(std::string_view text) {
     return out;
 }
 
+// ` · needs a, b`, or nothing.
+std::string needs(const std::vector<std::string>& waits) {
+    std::string out;
+    for (const auto& w : waits) {
+        out += (out.empty() ? " · needs " : ", ") + one_line(w);
+    }
+    return out;
+}
+
 std::string row(std::string_view indent,
                 CheckState state,
                 const std::string& text,
@@ -74,8 +83,8 @@ std::vector<std::string> checklist(const std::vector<CheckGroup>& groups,
         const auto c = count(g);
         done += c.done;
         of += c.of;
-        prs += g.title.empty() ? 0 : 1;
-        lines += (g.title.empty() ? 0 : 1) + (c.finished() ? 0 : g.items.size());
+        prs += g.title.empty() ? 0UZ : 1UZ;
+        lines += (g.title.empty() ? 0UZ : 1UZ) + (c.finished() ? 0UZ : g.items.size());
     }
     if (groups.empty()) {
         return {};
@@ -96,6 +105,9 @@ std::vector<std::string> checklist(const std::vector<CheckGroup>& groups,
             if (!g.landed.empty()) {
                 title += " · " + one_line(g.landed);
             }
+            if (!finished) {
+                title += needs(g.waits);
+            }
             const auto state = finished                 ? CheckState::done
                                : c.active || c.done > 0 ? CheckState::active
                                : c.of == 0              ? CheckState::dropped
@@ -111,6 +123,8 @@ std::vector<std::string> checklist(const std::vector<CheckGroup>& groups,
             auto text = one_line(item.text);
             if (item.state == CheckState::dropped) {
                 text += ": " + (item.why.empty() ? "no reason given" : one_line(item.why));
+            } else if (item.state != CheckState::done) {
+                text += needs(item.waits);
             }
             out.push_back(row(g.title.empty() ? "" : "  ", item.state, text, width, style));
         }

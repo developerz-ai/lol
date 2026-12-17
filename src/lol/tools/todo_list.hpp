@@ -2,12 +2,22 @@
 
 #include "lol/tools/state.hpp"
 
+#include <boost/json/object.hpp>
+
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 // What the `todo` tool does to the list (contracts § 3). The model sends the whole list on every
 // call, and weaker ones forget items: nothing that was on it disappears without a word.
 namespace lol::tools {
+
+// One item of a `todo` call's `items`, as the schema has it. Fields that are missing or of the
+// wrong type are empty.
+[[nodiscard]] TodoItem todo_item_of(const boost::json::object& o);
+// `pending` · `in_progress` · `done` · `dropped`.
+[[nodiscard]] std::string_view name_of(TodoStatus status);
 
 struct TodoUpdate {
     std::vector<TodoItem> items; // the list as it now is
@@ -31,5 +41,21 @@ struct TodoGroup {
 
 // The list by PR, in the order the PRs first appear.
 [[nodiscard]] std::vector<TodoGroup> by_pr(const std::vector<TodoItem>& items);
+
+// What `item` needs that is not settled yet, in its order: an item that is open, or a PR with
+// an open item. What names nothing on the list does not hold it (unknown_needs() says so).
+[[nodiscard]] std::vector<std::string> waits_for(const std::vector<TodoItem>& items,
+                                                 const TodoItem& item);
+// The same for a PR: what any of its items waits for, outside the PR itself.
+[[nodiscard]] std::vector<std::string> waits_for_pr(const std::vector<TodoItem>& items,
+                                                    const std::string& pr);
+// Each need, by its item's text, that names no PR and no item on the list.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>>
+unknown_needs(const std::vector<TodoItem>& items);
+
+// The list as the model reads it, after every call and after a compaction, one line an item
+// and its text whole (the model sends it back as it reads it here): by PR when it has any
+// (`PR <title>: 1/2 done, needs <what>`), each item `[ ]` `[~]` `[x]` or `[-]`.
+[[nodiscard]] std::string render_todo(const std::vector<TodoItem>& items);
 
 } // namespace lol::tools

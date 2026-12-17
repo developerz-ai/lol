@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace lol::tools;
@@ -96,4 +97,42 @@ TEST_CASE("todo list: grouped by PR in the order they appear", "[tools]") {
     CHECK_FALSE(groups[1].finished());
     CHECK_FALSE(groups[2].finished()); // nothing of it was done
     CHECK(by_pr({item("x")}).at(0).pr.empty());
+}
+
+TEST_CASE("todo list: what an item or a PR still waits for", "[tools]") {
+    Items list{item("schema", done, "db"),
+               item("index", pending, "db"),
+               item("page", pending, "ui"),
+               item("docs")};
+    list[2].needs = {"db", "schema"};
+    list[3].needs = {"page"};
+    CHECK(waits_for(list, list[2]) == Texts{"db"}); // the item is done, its PR is not
+    CHECK(waits_for(list, list[3]) == Texts{"page"});
+    CHECK(waits_for_pr(list, "ui") == Texts{"db"});
+    list[1].status = dropped; // a dropped item no longer holds its PR
+    CHECK(waits_for(list, list[2]).empty());
+    CHECK(waits_for_pr(list, "ui").empty());
+    CHECK(unknown_needs(list).empty());
+    list[3].needs.emplace_back("the moon");
+    CHECK(unknown_needs(list) ==
+          std::vector<std::pair<std::string, std::string>>{{"docs", "the moon"}});
+}
+
+TEST_CASE("todo list: an update keeps what an item needs", "[tools]") {
+    auto old = item("page", pending, "ui");
+    old.needs = {"db"};
+    auto next = item("page", in_progress, "ui");
+    next.needs = {"db"};
+    const auto u = update_todo({old}, {next});
+    REQUIRE(u.items.size() == 1);
+    CHECK(u.items[0].needs == Texts{"db"});
+}
+
+TEST_CASE("todo list: a done item is never taken for one reworded in its place", "[tools]") {
+    const auto got = update_todo({item("a", done), item("b")}, {item("c", in_progress)});
+    REQUIRE(got.items.size() == 3);
+    CHECK(got.items[0].text == "a"); // still done, where it was: c is new
+    CHECK(got.items[0].status == done);
+    CHECK(got.kept == Texts{"a"});
+    CHECK(got.left_out == Texts{"b"});
 }

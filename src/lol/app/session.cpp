@@ -28,6 +28,7 @@
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
+#include "lol/tools/todo_list.hpp"
 
 #include <signal.h>
 
@@ -2218,7 +2219,7 @@ std::string Session::under_way() {
     if (const auto& items = todo(); !items.empty()) {
         out += "Todo list:\n";
         for (const auto& item : items) {
-            out += std::format("- [{}] {}\n", name_of(item.status), item.text);
+            out += std::format("- [{}] {}\n", tools::name_of(item.status), item.text);
         }
     }
     if (const auto busy = at_work(); !busy.empty()) {
@@ -2287,6 +2288,9 @@ std::string Session::work_json() {
     }
     for (auto& item : state.todo) {
         scrub(item.text);
+        scrub(item.pr);
+        scrub(item.why);
+        std::ranges::for_each(item.needs, scrub);
     }
     return to_json(state);
 }
