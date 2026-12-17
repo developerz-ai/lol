@@ -182,6 +182,10 @@ TEST_CASE("e2e: lol killed before its first command leaves everything the user's
     const auto ran = r.world.run(r.repo.root(), {"-c", "-p", "go on"});
     REQUIRE(ran.has_value());
     INFO(show(*ran) << r.model.misses_text());
+    CHECK(ran->exit.code == 0);
+    // Both removals were tried, and refused: their files are still there for that reason.
+    CHECK(r.result_of("rm").contains(kRefused));
+    CHECK(r.result_of("rm2").contains(kRefused));
     CHECK(r.has("notes.txt"));
     CHECK(r.has("between.txt"));
 }
