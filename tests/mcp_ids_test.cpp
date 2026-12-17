@@ -22,7 +22,7 @@ TEST_CASE("mcp ids: unknown and ambiguous servers are refused with the candidate
     const auto unknown = resolve_server("jira", kServers);
     REQUIRE_FALSE(unknown);
     CHECK(unknown.error() ==
-          "no MCP server `jira`; servers: docs_api, docs_web, github (mcp_list_tools lists them)");
+          "no MCP server `jira`; servers: docs_api, docs_web, github (`mcp {}` lists them)");
     const auto ambiguous = resolve_server("docs", kServers);
     REQUIRE_FALSE(ambiguous);
     CHECK(ambiguous.error().find("ambiguous") != std::string::npos);
@@ -37,18 +37,18 @@ TEST_CASE("mcp ids: placeholders are refused with what to copy", "[tools][mcp]")
         INFO(bad);
         const auto r = resolve_server(bad, kServers);
         REQUIRE_FALSE(r);
-        CHECK(r.error().find("copy one from mcp_list_tools") != std::string::npos);
+        CHECK(r.error().find("copy one from `mcp {}`") != std::string::npos);
     }
     for (const auto* bad : {"", "<tool_name>", "?", "list issues", "tool_name"}) {
         INFO(bad);
         const auto r = check_tool_name(bad);
         REQUIRE_FALSE(r);
-        CHECK(r.error().find("copy a name from mcp_list_tools") != std::string::npos);
+        CHECK(r.error().find("copy a name from `mcp {}`") != std::string::npos);
     }
 }
 
 TEST_CASE("mcp ids: lol's own tools are called directly", "[tools][mcp]") {
-    for (const auto* own : {"read", "bash", "web", "pr_write", "mcp_call"}) {
+    for (const auto* own : {"read", "bash", "web", "pr_write", "mcp"}) {
         INFO(own);
         const auto r = check_tool_name(own);
         REQUIRE_FALSE(r);

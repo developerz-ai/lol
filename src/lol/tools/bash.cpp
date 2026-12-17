@@ -303,22 +303,19 @@ Tool bash_tool() {
     return Tool{
         .name = "bash",
         .description =
-            "Run a shell command (bash -c) in the session cwd: builds, tests, git (status, diff, "
-            "commit, push) and other programs. Not for GitHub (pr, pr_write), files (read, grep, "
-            "glob, edit, write) or the web (web). cd persists. stdin is /dev/null, so "
-            "prompting commands fail fast. Never killed by a wall clock: only after silence_ms "
-            "without new output (default 120000). Still running at 10 min → moved to the "
-            "background, not killed. background:true for servers and watchers: returns a task id "
-            "after a 1 s crash check, and a reminder arrives when it exits — never poll with "
-            "sleep loops. Output: exit code, duration, the tail (full log path when cut). Heavy "
-            "commands (builds, tests) wait for a machine-wide slot.",
+            "Run a shell command in the session cwd: builds, tests, git, any program. Not for "
+            "files (read, grep, glob, edit, write), GitHub (pr, pr_write) or the web (web). cd "
+            "persists; stdin is /dev/null. No time limit: killed only after silence_ms without "
+            "output, moved to the background after 10 min. background: for servers and "
+            "watchers; returns a task id, and a reminder arrives when it ends, so never poll "
+            "with sleep. Long output keeps its tail and the path of the full log.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "the command line"},
-                "silence_ms": {"type": "integer", "description": "kill after this long without new output (default 120000)"},
-                "background": {"type": "boolean", "description": "run as a background task; returns a task id"},
-                "description": {"type": "string", "description": "a few words on what it does"}
+                "command": {"type": "string"},
+                "silence_ms": {"type": "integer", "description": "default 120000"},
+                "background": {"type": "boolean"},
+                "description": {"type": "string", "description": "a few words: what it does"}
             },
             "required": ["command"]
 })json"),

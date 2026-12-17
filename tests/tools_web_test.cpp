@@ -1,4 +1,4 @@
-// web (contracts § 3 + § 3a + § 3c): one read-only tool, the action inferred from what is given,
+// web (contracts § 3 + § 3a + § 3c): one read-only tool for `urls` or `queries`,
 // every refusal saying exactly what to send.
 
 #include "lol/tools/builtin.hpp"
@@ -72,29 +72,11 @@ TEST_CASE("web with nothing to do says what to pass", "[tools][web]") {
     CHECK(f.search.asked.empty());
 }
 
-TEST_CASE("web with both urls and queries and no action asks which", "[tools][web]") {
+TEST_CASE("web refuses both urls and queries, and an empty list", "[tools][web]") {
     Fixture f;
-    const auto r = f.call(R"({"urls":["https://a.example/"],"queries":["q"]})");
-    CHECK(r.is_error);
-    CHECK(has(r.content, "say which with `action`"));
-    CHECK(f.http.requests.empty());
-    CHECK(f.search.asked.empty());
-}
-
-TEST_CASE("web refuses an action without the argument it needs, naming it", "[tools][web]") {
-    Fixture f;
-    const auto fetch = f.call(R"({"action":"fetch","queries":["q"]})");
-    CHECK(fetch.is_error);
-    CHECK(has(fetch.content, "fetch needs `urls`"));
-    CHECK(has(fetch.content, "use action search"));
-    const auto search = f.call(R"({"action":"search","urls":["https://a.example/"]})");
-    CHECK(search.is_error);
-    CHECK(has(search.content, "search needs `queries`"));
-    CHECK(has(search.content, "use action fetch"));
-    const auto unknown = f.call(R"({"action":"crawl","urls":["https://a.example/"]})");
-    CHECK(unknown.is_error);
-    CHECK(has(unknown.content, "unknown action `crawl`"));
-    CHECK(has(unknown.content, "fetch, search"));
+    const auto both = f.call(R"({"urls":["https://a.example/"],"queries":["q"]})");
+    CHECK(both.is_error);
+    CHECK(has(both.content, "make two calls"));
     const auto shape = f.call(R"({"urls":[]})");
     CHECK(shape.is_error);
     CHECK(has(shape.content, "`urls` must be a list of 1–20"));
@@ -102,7 +84,7 @@ TEST_CASE("web refuses an action without the argument it needs, naming it", "[to
     CHECK(f.search.asked.empty());
 }
 
-TEST_CASE("web infers fetch from urls and search from queries", "[tools][web]") {
+TEST_CASE("web fetches urls and searches queries", "[tools][web]") {
     Fixture f;
     const auto page = f.call(R"({"urls":["https://a.example/"]})");
     INFO(page.content);
@@ -113,15 +95,13 @@ TEST_CASE("web infers fetch from urls and search from queries", "[tools][web]") 
     CHECK_FALSE(found.is_error);
     CHECK(has(found.content, "hit lol · https://r.example/lol"));
     CHECK(f.search.asked == std::vector<std::string>{"lol"});
-    const auto explicit_search = f.call(R"({"action":"search","queries":["x"],"max":3})");
-    CHECK_FALSE(explicit_search.is_error);
+    CHECK_FALSE(f.call(R"({"queries":["x"],"max":3})").is_error);
 }
 
 TEST_CASE("web reads null as absent, through the executor too", "[tools][web]") {
     Fixture f;
-    const auto direct =
-        f.call(R"({"action":null,"urls":["https://a.example/"],"queries":null,"question":null,)"
-               R"("raw":null,"max":null})");
+    const auto direct = f.call(R"({"urls":["https://a.example/"],"queries":null,"question":null,)"
+                               R"("raw":null,"max":null})");
     INFO(direct.content);
     CHECK_FALSE(direct.is_error);
     CHECK(has(direct.content, "page a text"));
@@ -136,7 +116,7 @@ TEST_CASE("web reads null as absent, through the executor too", "[tools][web]") 
     CHECK(has(via.content, "page a text"));
 }
 
-TEST_CASE("web is one flat schema with an action enum and nothing required", "[tools][web]") {
+TEST_CASE("web is one flat schema with nothing required", "[tools][web]") {
     const auto t = tools::web_tool();
     CHECK(t.name == "web");
     const auto text = json::serialize(t.schema);
@@ -144,7 +124,6 @@ TEST_CASE("web is one flat schema with an action enum and nothing required", "[t
     CHECK_FALSE(has(text, "anyOf"));
     CHECK_FALSE(t.schema.contains("required"));
     const auto& props = t.schema.at("properties").as_object();
-    CHECK(props.at("action").at("enum") == json::parse(R"(["fetch","search"])"));
     CHECK(props.at("urls").at("maxItems").as_int64() == 20);
     CHECK(props.at("queries").at("maxItems").as_int64() == 10);
 }

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -189,6 +190,47 @@ class TestHarness(unittest.TestCase):
                     mock.patch("time.sleep"), contextlib.redirect_stderr(io.StringIO()):
                 self.assertIsNone(harness.Spend._key_usage())
 
+    def ledger(self, *costs):
+        """A HOME whose lol.db holds one call per cost."""
+        os.environ["HOME"] = str(self.fx.tmp)
+        (self.fx.tmp / ".lol").mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(self.fx.tmp / ".lol/lol.db")) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS usage (cost_usd REAL)")
+            db.executemany("INSERT INTO usage VALUES (?)", [(c,) for c in costs])
+
+    def test_the_ledger_counts_calls_the_events_leave_out_and_only_this_runs(self):
+        self.ledger(2.0)  # an earlier run
+        spend = harness.Spend(1.0, "ledger")
+        self.ledger(0.3, 0.2)  # main and the judge
+        spend.record(harness.Usage(cost_usd=0.3))
+        self.assertAlmostEqual(spend.remaining(), 0.5)
+        self.ledger(0.6)
+        with self.assertRaisesRegex(harness.SpendCapError, "exceeded"):
+            spend.reconcile()
+
+    def test_a_ledger_that_cannot_tell_the_cost_stops_the_run(self):
+        self.ledger(0.1)
+        spend = harness.Spend(1.0, "ledger")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.ledger(None)
+            with self.assertRaisesRegex(harness.SpendCapError, "cannot be enforced"):
+                spend.remaining()
+            (self.fx.tmp / ".lol/lol.db").write_text("not a database, but long enough to look at")
+            with self.assertRaisesRegex(harness.SpendCapError, "cannot be read"):
+                harness.Spend(1.0, "ledger")
+
+    def test_a_ledger_gone_after_the_start_stops_the_run(self):
+        os.environ["HOME"] = str(self.fx.tmp)
+        spend = harness.Spend(1.0, "ledger")  # no lol has run here yet: nothing spent
+        self.assertAlmostEqual(spend.remaining(), 1.0)  # before the first attempt: still none
+        self.ledger(0.2)
+        spend.record(harness.Usage(cost_usd=0.2))
+        self.assertAlmostEqual(spend.remaining(), 0.8)
+        (self.fx.tmp / ".lol/lol.db").unlink()
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(harness.SpendCapError, "cannot be read"):
+            spend.remaining()
+
     def test_a_capped_lol_run_without_billing_is_refused(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             code = harness.main(["run", "lol", "--max-cost", "1",
@@ -235,9 +277,50 @@ class TestHarness(unittest.TestCase):
                 harness.sh("yes", cwd=self.fx.tmp, timeout=30)
 
     def test_an_oversized_event_line_makes_usage_unknown(self):
-        usage, _ = harness.parse_lol_events(
+        usage, _, _ = harness.parse_lol_events(
             [json.dumps({"t": "usage", "in": 1, "out": 1, "cost_usd": 0.1}), None])
         self.assertIsNone(usage.cost_usd)
+
+    def call_stats(self, *calls):
+        """(agent, tool, error or None) per call, in order."""
+        lines = []
+        for i, (agent, tool, error) in enumerate(calls):
+            lines.append(json.dumps({"t": "tool", "agent": agent, "id": str(i), "name": tool, "args": {}}))
+            lines.append(json.dumps({"t": "tool_result", "agent": agent, "id": str(i),
+                                     "ok": error is None, "summary": error or "done"}))
+        s = harness.parse_lol_events(lines)[2]
+        return s.calls, s.malformed, s.edit_misses, s.retries
+
+    def test_malformed_calls_edit_misses_and_their_retries_are_counted(self):
+        for error in ("unknown tool grab; available: bash, read",
+                      "edit: arguments are not JSON; schema: {}",
+                      "read: missing required field path; schema: {}",
+                      "todo: items[0]: missing required field text; schema: {}",
+                      "grep: unknown field regex; fields: pattern, path",
+                      "todo: items[0].status must be one of [\"pending\"]; schema: {}",
+                      "bash: timeout must be integer; schema: {}",
+                      "pr: unknown action `checks`: one of status, threads"):
+            self.assertEqual(self.call_stats(("main", "x", error)), (1, 1, 0, 0), error)
+        self.assertEqual(self.call_stats(
+            ("main", "edit", "/w/a.py: the text to replace was not found"),
+            ("worker", "edit", None),  # another agent's call is no retry
+            ("main", "read", None),
+            ("main", "edit", None),
+            ("main", "edit", None)), (5, 0, 1, 1))
+
+    def test_a_tool_that_ran_and_failed_is_not_a_malformed_call(self):
+        self.assertEqual(self.call_stats(
+            ("main", "read", "/w/none.py: No such file or directory"),
+            ("main", "bash", "exit=1 (20 ms)"), ("main", "bash", None)), (3, 0, 0, 0))
+
+    def test_the_refusals_counted_are_the_ones_lol_writes(self):
+        source = (harness.ROOT / "src/lol/tools/tool.cpp").read_text()
+        for wording in ("unknown tool {}", "tool name {} is ambiguous", "arguments are not JSON",
+                        "arguments must be an object", "missing required field {}", "unknown field {}",
+                        "unknown action `{}`", "`action` is required", "`action` must be a string",
+                        "{} must be {}", "{} must be one of {}", "{} is out of range",
+                        "{} is null, but", "{} needs at least", "{} takes at most", "{} is not allowed"):
+            self.assertIn(wording, source)
 
     def test_the_budget_offered_is_rounded_down(self):
         self.assertEqual(harness.Spend(1.00006).remaining(), 1.0)
@@ -762,6 +845,15 @@ class TestHarness(unittest.TestCase):
                "pass": True, "human_messages": 0, "tokens_in": 1, "tokens_out": 1, "cache_read": 0,
                "cost_usd": 0.01, "wall_s": 1}
         self.assertIn("| lol (m) | 1/1 | 1/1 | 100% |", harness.report([row]))
+
+    def test_report_gives_call_mistakes_per_run_and_a_dash_when_a_run_did_not_count_them(self):
+        row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "model": "m", "run": 1,
+               "pass": True, "score": 1.0, "human_messages": 0, "tokens_in": 1, "tokens_out": 1,
+               "cache_read": 0, "cost_usd": 0.01, "wall_s": 1}
+        counted = [{**row, "calls": {"calls": 9, "malformed": n, "edit_misses": 1, "retries": 2}}
+                   for n in (0, 1)]
+        self.assertIn("| $0.010 | 0.5 / 1.0 / 2.0 |", harness.report(counted))
+        self.assertIn("| $0.010 | - |", harness.report([*counted, row]))
 
     def test_report_never_merges_two_models_of_one_agent(self):
         row = {"task": "01-calc-add", "kind": "bugfix", "agent": "lol", "run": 1, "pass": True,

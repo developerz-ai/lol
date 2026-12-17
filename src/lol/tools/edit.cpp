@@ -272,27 +272,22 @@ Tool edit_tool() {
     return Tool{
         .name = "edit",
         .description =
-            "Replace text in an existing file: edits[] of {old, new, all?}, each matched against "
-            "the file as it was before this call, all applied or none. `old` must match exactly "
-            "and once (copy it from read output without the `N: ` prefix; include enough lines to "
-            "be unique), or set all:true to replace every match. Whitespace and typographic "
-            "quote differences are tolerated as a fallback. Line endings and BOM are kept. A miss "
-            "returns the closest lines or says the edit is already applied. Use write for new "
-            "files.",
+            "Replace text in a file you have read. `old` must match exactly once, copied "
+            "without the `N: ` prefix, or set all. Every edit matches the file as it was "
+            "before the call; all apply or none.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "file to edit, absolute or relative to the cwd"},
+                "path": {"type": "string"},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "replacements, matched against the original file, non-overlapping",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "old": {"type": "string", "description": "exact text to replace"},
-                            "new": {"type": "string", "description": "replacement text"},
-                            "all": {"type": "boolean", "description": "replace every match (default false)"}
+                            "old": {"type": "string"},
+                            "new": {"type": "string"},
+                            "all": {"type": "boolean", "description": "replace every match"}
                         },
                         "required": ["old", "new"]
                     }

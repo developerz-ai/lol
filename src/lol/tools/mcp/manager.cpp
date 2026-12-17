@@ -316,7 +316,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 co_return;
             }
             if (listed) {
-                // The gateway's next mcp_list_tools / mcp_describe_tools sees the new list.
+                // The gateway's next list or describe sees the new list.
                 it->second.tools = std::move(listed->tools);
                 if (self->cache != nullptr) {
                     self->cache->put(it->second.hash, serialize_tools(it->second.tools));

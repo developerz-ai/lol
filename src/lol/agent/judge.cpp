@@ -145,10 +145,13 @@ std::uint64_t facts_of(const std::vector<CommandRecord>& calls) {
 }
 
 // Reading and searching; everything else did something.
-bool only_looked(std::string_view tool) {
-    static constexpr std::array<std::string_view, 8> kLooking{
-        "read", "grep", "glob", "web", "skill", "todo", "pr", "mcp_list_tools"};
-    return std::ranges::find(kLooking, tool) != kLooking.end();
+bool only_looked(const CommandRecord& record) {
+    static constexpr std::array<std::string_view, 7> kLooking{
+        "read", "grep", "glob", "web", "skill", "todo", "pr"};
+    if (record.tool == "mcp") { // `command` is the call's arguments as compact JSON
+        return !record.command.contains(R"("action":"call")");
+    }
+    return std::ranges::find(kLooking, record.tool) != kLooking.end();
 }
 
 // A plan's status.yml is a few hundred bytes; more is shown cut, never loaded whole.
@@ -409,7 +412,7 @@ std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
     auto left = n;
     const auto take = [&](std::size_t from, std::size_t to, bool looked, std::size_t most) {
         for (std::size_t i = to; i-- > from && left > 0 && most > 0;) {
-            if (!keep[i] && only_looked(records_[i].tool) == looked) {
+            if (!keep[i] && only_looked(records_[i]) == looked) {
                 keep[i] = true;
                 --left;
                 --most;

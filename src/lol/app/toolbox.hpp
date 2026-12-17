@@ -6,6 +6,7 @@
 #include "lol/tools/tool.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,9 @@ public:
         std::filesystem::path repo_root;
         std::filesystem::path scratch_dir;
         std::string session_id;
+        // Whether a registered tool is offered to the model now; empty = every one. One that is not
+        // still answers a call, saying why there is nothing to do with it.
+        std::function<bool(std::string_view)> offered{};
     };
 
     RegistryToolbox(const tools::Registry& registry,
@@ -31,7 +35,7 @@ public:
                     Where where);
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
-    [[nodiscard]] bool parallel_safe(std::string_view name) const override;
+    [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
     boost::asio::awaitable<agent::CallOutcome> call(const provider::ToolCall& call,
                                                     const agent::CallContext& ctx) override;
 
@@ -56,7 +60,7 @@ private:
     std::map<std::string, std::unique_ptr<tools::AgentState>, std::less<>> states_;
 };
 
-// Tools that only read: the agent may run them beside each other inside one model step.
-[[nodiscard]] bool is_read_only_tool(std::string_view name);
+// Calls that only read: the agent may run them beside each other inside one model step.
+[[nodiscard]] bool only_reads(const provider::ToolCall& call);
 
 } // namespace lol::app

@@ -32,7 +32,7 @@ public:
     void deny(std::set<std::string, std::less<>> names);
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
-    [[nodiscard]] bool parallel_safe(std::string_view name) const override;
+    [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
 
     void begin_turn(std::string_view agent) override { base_.begin_turn(agent); }
 
@@ -52,6 +52,8 @@ private:
     [[nodiscard]] bool visible(std::string_view name) const;
 
     Toolbox& base_;
+    // Taken once: the tool block is part of the cached prefix, so it never changes mid-run.
+    std::vector<provider::ToolDef> base_defs_;
     std::vector<LocalTool> local_;
     std::set<std::string, std::less<>> allow_;
     std::set<std::string, std::less<>> deny_;

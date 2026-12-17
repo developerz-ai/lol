@@ -769,7 +769,7 @@ std::expected<void, Error> Session::open_tools() {
     mcp_options.cwd = cwd_;
     mcp_ = std::make_unique<tools::mcp::Manager>(
         io_.get_executor(), std::move(mcp_options), nullptr, web_http_.get());
-    mcp_->start(std::move(mcp_config.servers)); // dials nothing: the first mcp_* call does
+    mcp_->start(std::move(mcp_config.servers)); // dials nothing: the first mcp call does
     mcp_watch_ = std::make_unique<tools::mcp::ConfigWatch>(mcp_files);
     (void)mcp_watch_->changed(); // the first look is the baseline
 
@@ -779,10 +779,8 @@ std::expected<void, Error> Session::open_tools() {
         if (auto ok = tools::register_builtins(set.registry, {.forge = forge, .tier = tier}); !ok) {
             return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
         }
-        for (auto& tool : tools::mcp::gateway_tools(*mcp_, tier)) {
-            if (auto ok = set.registry.add(std::move(tool)); !ok) {
-                return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
-            }
+        if (auto ok = set.registry.add(tools::mcp::gateway_tool(*mcp_, tier)); !ok) {
+            return std::unexpected(setup_error(std::format("tools: {}", ok.error())));
         }
         set.executor = std::make_unique<tools::LocalExecutor>(set.registry);
         set.toolbox = std::make_unique<RegistryToolbox>(
@@ -790,7 +788,13 @@ std::expected<void, Error> Session::open_tools() {
             *set.executor,
             *tool_services_,
             RegistryToolbox::Where{
-                .repo_root = repo_root_, .scratch_dir = scratch_dir_, .session_id = {}});
+                .repo_root = repo_root_,
+                .scratch_dir = scratch_dir_,
+                .session_id = {},
+                // Its bytes are paid on every step, so only with a server to use it on.
+                .offered = [this](std::string_view name) {
+                    return name != "mcp" || !mcp_->servers().empty();
+                }});
     }
     return {};
 }

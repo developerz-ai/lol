@@ -123,15 +123,15 @@ def split_target(target: str) -> tuple[str, str | None]:
 
 def action_of(call: Call) -> str | None:
     """The action a call runs, with the tool's own default when it is left out (contracts § 3a,
-    § 3b): `pr {}` is status, `web {urls}` fetches, `web {queries}` searches. A test pins these
-    to the defaults the surface states."""
+    § 3b, § 9): `pr {}` is status, `mcp {}` lists and `mcp {handle}` fetches. A test pins these to
+    the defaults the surface states."""
     action = call.args.get("action")
     if action is not None:
         return action if isinstance(action, str) else None
     if call.name == "pr":
         return "status"
-    if call.name == "web":
-        return "fetch" if call.args.get("urls") else "search" if call.args.get("queries") else None
+    if call.name == "mcp":
+        return "fetch" if call.args.get("handle") else "list"
     return None
 
 

@@ -65,6 +65,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -767,16 +768,68 @@ class Usage:
             self.cost_usd += other.cost_usd
 
 
+# What lol answers a call it could not run: tools::repair, validate and resolve_action
+# (src/lol/tools/tool.cpp; a test pins the wording to it). The event carries the first 160 bytes.
+MALFORMED = re.compile(
+    r"unknown tool |tool name .* is ambiguous|arguments are not JSON|arguments must be an object"
+    r"|^\S+: (\S+: )?(missing required field|unknown field|unknown action|`action` (is required|must be))"
+    r"|^\S+: \S+ (must be (one of|string|integer|number|boolean|array|object)\b|is out of range"
+    r"|is null, but|needs at least|takes at most|is not allowed)")
+
+
+@dataclasses.dataclass
+class CallStats:
+    """How well the model filled in its tool calls."""
+
+    calls: int = 0
+    malformed: int = 0  # refused before running: no such tool, or arguments its schema rejects
+    edit_misses: int = 0  # `edit` ran and changed nothing: text not found, ambiguous, file refused
+    retries: int = 0  # calls of a tool whose previous call, by the same agent, was one of the above
+
+    def add(self, other: "CallStats") -> None:
+        for f in dataclasses.fields(self):
+            setattr(self, f.name, getattr(self, f.name) + getattr(other, f.name))
+
+
+class CallCounter:
+    """Counts CallStats over `tool` and `tool_result` events (contracts § 6)."""
+
+    def __init__(self):
+        self.stats = CallStats()
+        self.names: dict[tuple, str] = {}
+        self.failed: set[tuple] = set()  # (agent, tool) whose last call was malformed or missed
+
+    def event(self, ev: dict) -> None:
+        agent, call = ev.get("agent"), (ev.get("agent"), ev.get("id"))
+        if ev.get("t") == "tool":
+            name = self.names[call] = str(ev.get("name"))
+            self.stats.calls += 1
+            if (agent, name) in self.failed:
+                self.failed.discard((agent, name))
+                self.stats.retries += 1
+        elif ev.get("t") == "tool_result" and not ev.get("ok"):
+            name = self.names.get(call, "")
+            if MALFORMED.search(str(ev.get("summary"))):
+                self.stats.malformed += 1
+            elif name == "edit":
+                self.stats.edit_misses += 1
+            else:
+                return
+            self.failed.add((agent, name))
+
+
 @dataclasses.dataclass
 class Attempt:
     usage: Usage
     error: str = ""  # set: the agent crashed, stalled or timed out; the task fails
+    calls: CallStats | None = None  # None: the agent does not report its calls
 
 
-def parse_lol_events(lines) -> tuple[Usage, int | None]:
-    """Sums `usage` events (contracts § 6) and reads the `done` exit code. No usage event at
-    all means the cost is unknown, never zero."""
+def parse_lol_events(lines) -> tuple[Usage, int | None, CallStats]:
+    """Sums `usage` events (contracts § 6), counts the tool calls and reads the `done` exit code.
+    No usage event at all means the cost is unknown, never zero."""
     usage, exit_code, seen, oversized = Usage(), None, False, False
+    counter = CallCounter()
     for line in lines:
         if line is None:
             oversized = True  # an event too large to parse safely: it may have been a usage one
@@ -788,6 +841,7 @@ def parse_lol_events(lines) -> tuple[Usage, int | None]:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
+        counter.event(ev)
         if ev.get("t") == "usage":
             seen = True
             cost = ev.get("cost_usd")
@@ -803,7 +857,7 @@ def parse_lol_events(lines) -> tuple[Usage, int | None]:
             exit_code = ev.get("exit")
     if not seen or oversized:
         usage.cost_usd = None
-    return usage, exit_code
+    return usage, exit_code, counter.stats
 
 
 def parse_claude_result(text: str) -> tuple[Usage, str | None]:
@@ -854,18 +908,18 @@ class LolAgent(Agent):
         if budget is not None:
             cmd += ["--max-cost", f"{budget:.4f}"]
         with run_cmd(cmd + [message], cwd=work, env=agent_env(work), timeout=timeout_s) as r:
-            usage, exit_code = parse_lol_events(r.out_lines())
+            usage, exit_code, calls = parse_lol_events(r.out_lines())
             if r.over_limit:
-                return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB")
+                return Attempt(usage, f"lol wrote over {MAX_SPOOL >> 20} MiB", calls)
             if r.returncode is None:
-                return Attempt(usage, f"lol timed out after {timeout_s:.0f} s")
+                return Attempt(usage, f"lol timed out after {timeout_s:.0f} s", calls)
             # 0 done · 1 stopped with a reason · 3 budget exhausted (docs/idea/01-cli.md); anything
             # else (2 config error, a signal) is a crash, whatever events came before it.
             if r.returncode not in (0, 1, 3):
-                return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}")
+                return Attempt(usage, f"lol exited {r.returncode}\n{r.err_tail}", calls)
             if exit_code is None:
-                return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}")
-            return Attempt(usage)
+                return Attempt(usage, f"lol exited {r.returncode} with no done event\n{r.err_tail}", calls)
+            return Attempt(usage, calls=calls)
 
 
 class ClaudeAgent(Agent):
@@ -930,23 +984,51 @@ class Spend:
     """The run's money. Counts what agents report. With `billing="openrouter"` (lol on an
     OpenRouter key: the account that pays) it also reads that key's usage before the run and
     around every attempt, and trusts the larger number; a failed reading stops the run, because
-    lol's own events add up to less than it spent. Without a billing source an attempt whose cost
+    lol's own events add up to less than it spent. `billing="ledger"` reads lol's own ledger
+    instead, which has every call: for a key others spend from meanwhile, whose total would count
+    their money too. It needs a HOME only this run's lol uses. Without a billing source an attempt whose cost
     is unknown stops a capped run: a cap it cannot see is no cap."""
 
     def __init__(self, cap: float | None, billing: str | None = None):
         if cap is not None and not (math.isfinite(cap) and cap > 0):
             raise EvalError(f"--max-cost must be a positive number of dollars, not {cap}")
-        if billing not in (None, "openrouter"):
+        if billing not in (None, "openrouter", "ledger"):
             raise EvalError(f"unknown billing source {billing!r}")
         self.cap = cap
         self.billing = billing
         self.reported = 0.0
         self.unknown = False  # some attempt's cost was not reported
+        self._attempted = False  # an attempt ran: from then on its costs must be in the ledger
         self._key_start = None
         if billing:
-            self._key_start = self._key_usage()
+            self._key_start = self._billed(started=False)
             if self._key_start is None:
-                raise SpendCapError("--billing openrouter: the key's usage cannot be read")
+                raise SpendCapError(f"--billing {billing}: the usage cannot be read")
+
+    def _billed(self, started: bool = True) -> float | None:
+        return self._ledger_usage(started) if self.billing == "ledger" else self._key_usage()
+
+    @staticmethod
+    def _ledger_usage(started: bool) -> float | None:
+        """Every call in ~/.lol/lol.db; None when it cannot be read or one has no cost."""
+        db = Path(os.environ.get("HOME", "")) / ".lol" / "lol.db"
+        if not db.exists():
+            if started:  # an attempt ran: its costs are gone with the file
+                print(f"evals: lol's ledger {db} is gone", file=sys.stderr)
+                return None
+            return 0.0  # no lol has run here yet
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=15)) as c:
+                total, unpriced = c.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0), COUNT(*) - COUNT(cost_usd) FROM usage"
+                ).fetchone()
+        except sqlite3.Error as e:
+            print(f"evals: could not read lol's ledger ({e})", file=sys.stderr)
+            return None
+        if unpriced:
+            print(f"evals: {unpriced} calls in lol's ledger have no cost", file=sys.stderr)
+            return None
+        return float(total)
 
     @staticmethod
     def _key_usage() -> float | None:
@@ -970,6 +1052,7 @@ class Spend:
         return None
 
     def record(self, usage: Usage) -> None:
+        self._attempted = True
         if usage.cost_usd is None:
             self.unknown = True
         else:
@@ -978,9 +1061,9 @@ class Spend:
     def spent(self) -> float:
         """What the run has cost so far; raises when that cannot be established."""
         if self._key_start is not None:
-            now = self._key_usage()
+            now = self._billed(started=self._attempted)
             if now is None:
-                raise SpendCapError("the paying key's usage cannot be read: the --max-cost cap "
+                raise SpendCapError("what was billed cannot be read: the --max-cost cap "
                                     "cannot be enforced, run stopped")
             return max(self.reported, now - self._key_start)
         if self.unknown:
@@ -1018,6 +1101,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
     stalled agent are this task's failure (recorded in `error`); only the spend cap stops the
     run. Every attempt's usage is recorded before anything else is decided."""
     total = Usage()
+    calls: CallStats | None = None
     started = time.monotonic()
     human, error = 0, ""
     result_grade = Grade({c.name: False for c in task.checks}, "")
@@ -1035,6 +1119,9 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
                 result = agent.attempt(task, work, message, attempt == 0, budget, timeout_s)
             spend.record(result.usage)
             total.add(result.usage)
+            if result.calls is not None:
+                calls = calls or CallStats()
+                calls.add(result.calls)
             spend.reconcile()
             if result.error:
                 error = result.error[-800:]
@@ -1069,6 +1156,7 @@ def run_task(ws: Workspace, task: Task, agent: Agent, run_no: int, nudges: int, 
         "tokens_out": total.tokens_out,
         "cache_read": total.cache_read,
         "cost_usd": total.cost_usd,
+        "calls": None if calls is None else dataclasses.asdict(calls),
         "wall_s": round(time.monotonic() - started, 1),
         "check_tail": result_grade.log[-800:],
         "error": error,
@@ -1137,6 +1225,15 @@ def scope(rows: list[dict]) -> str:
     return f"{100 * sum(r.get('score', float(r['pass'])) for r in rows) / len(rows):.0f}%"
 
 
+def fmt_calls(rows: list[dict]) -> str:
+    """malformed / edit misses / retries, each the mean per run; "-" when a run did not count them."""
+    stats = [r.get("calls") for r in rows]
+    if None in stats:
+        return "-"
+    return " / ".join(f"{sum(s[f] for s in stats) / len(stats):.1f}"
+                      for f in ("malformed", "edit_misses", "retries"))
+
+
 def report(rows: list[dict]) -> str:
     """One column group per (agent, model): results of different models are never merged."""
     if not rows:
@@ -1169,7 +1266,8 @@ def report(rows: list[dict]) -> str:
             )
         lines.append(f"| {task} | {kind} | " + " | ".join(cells) + " |")
     lines += ["", "| agent (model) | tasks passed | runs passed | scope | lazy scope | human msgs | tokens "
-              "| cost | cost/success |", "|---|---|---|---|---|---|---|---|---|"]
+              "| cost | cost/success | malformed / edit misses / retries per run |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
     for (a, m), name in zip(columns, names):
         rs = [r for r in rows if r["agent"] == a and str(r["model"]) == m]
         by_task: dict[str, list[bool]] = {}
@@ -1183,7 +1281,7 @@ def report(rows: list[dict]) -> str:
             f"| {name} | {sum(any(v) for v in by_task.values())}/{len(by_task)} | {wins}/{len(rs)} | "
             f"{scope(rs)} | {scope(lazy) if lazy else '-'} | {sum(r['human_messages'] for r in rs)} | "
             f"{fmt_tokens(sum(r['tokens_in'] + r['tokens_out'] for r in rs))} | {fmt_cost(cost)} | "
-            f"{per_success} |"
+            f"{per_success} | {fmt_calls(rs)} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -1216,8 +1314,9 @@ def main(argv: list[str]) -> int:
     r.add_argument("--k", type=int, default=1)
     r.add_argument("--model")
     r.add_argument("--max-cost", type=float)
-    r.add_argument("--billing", choices=("openrouter",),
-                   help="also read spend from this billing source (lol on an OpenRouter key)")
+    r.add_argument("--billing", choices=("openrouter", "ledger"),
+                   help="also read lol's spend from here: its OpenRouter key's total, or lol's own "
+                        "ledger (a HOME only this run uses) when others spend from that key too")
     r.add_argument("--nudges", type=int, default=3)
     r.add_argument("--timeout", type=float, default=45, help="minutes per attempt")
     r.add_argument("--cache", default=str(ROOT / "tmp/lol/evals/cache"), help="shared clone cache")
@@ -1258,11 +1357,11 @@ def main(argv: list[str]) -> int:
                 raise EvalError("--k must be >= 1 and --nudges >= 0")
             agent = make_agent(args.agent, args.model)
             if args.billing and args.agent != "lol":
-                raise EvalError("--billing openrouter reads the key lol spends from; "
+                raise EvalError(f"--billing {args.billing} reads what lol spends; "
                                 f"{args.agent} is billed elsewhere")
             spend = Spend(args.max_cost, args.billing)
             if args.agent == "lol" and args.max_cost is not None and not args.billing:
-                raise EvalError("a capped lol run needs --billing openrouter: lol's usage events "
+                raise EvalError("a capped lol run needs --billing openrouter (or ledger): lol's usage events "
                                 "leave out the judge and compactor, so they cannot enforce a cap")
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
             out = Path(args.out or ws.shared.parent / f"results-{args.agent}-{stamp}.jsonl")

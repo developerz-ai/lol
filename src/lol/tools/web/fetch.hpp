@@ -77,7 +77,7 @@ private:
     std::map<std::string, std::shared_ptr<Semaphore>> hosts_;
 };
 
-// web's fetch action: every `urls` entry in parallel through `state` (args already validated).
+// web with `urls`: every `urls` entry in parallel through `state` (args already validated).
 [[nodiscard]] boost::asio::awaitable<ToolResult>
 run_fetch(std::shared_ptr<FetchState> state, const Args& args, Ctx& ctx);
 
