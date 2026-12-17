@@ -94,6 +94,11 @@ bool ends_without_lookahead(std::string_view deflate, std::size_t size) {
     return ec == zlib::error::end_of_stream;
 }
 
+// Refused as corrupt; never reads error() of a result that has a value.
+bool refused(const std::expected<std::string, Error>& result) {
+    return !result.has_value() && result.error().code == Code::corrupt;
+}
+
 } // namespace
 
 TEST_CASE("gunzip rejects corrupt input", "[update]") {
@@ -101,14 +106,14 @@ TEST_CASE("gunzip rejects corrupt input", "[update]") {
     const auto good = test::gzip(data, crc32(data));
 
     SECTION("not gzip") {
-        CHECK(gunzip("hello world, not gzip", 1024).error().code == Code::corrupt);
+        CHECK(refused(gunzip("hello world, not gzip", 1024)));
     }
     SECTION("truncated") {
         CHECK(!gunzip(good.substr(0, good.size() - 9), 1024).has_value());
     }
     SECTION("bad crc") {
         const auto bad = test::gzip(data, crc32(data) ^ 1U);
-        CHECK(gunzip(bad, 1024).error().code == Code::corrupt);
+        CHECK(refused(gunzip(bad, 1024)));
     }
     SECTION("flipped deflate byte") {
         auto bad = good;
@@ -116,7 +121,7 @@ TEST_CASE("gunzip rejects corrupt input", "[update]") {
         CHECK(!gunzip(bad, 1024).has_value());
     }
     SECTION("over the size limit") {
-        CHECK(gunzip(good, data.size() - 1).error().code == Code::corrupt);
+        CHECK(refused(gunzip(good, data.size() - 1)));
     }
 }
 
@@ -152,21 +157,16 @@ TEST_CASE("gunzip reads a stream that ends on a byte boundary", "[update]") {
         CHECK(*out == data);
     }
     SECTION("its CRC is still checked") {
-        CHECK(gunzip(with_gzip_frame(block.bytes(), crc32(data) ^ 1U, size), 1024).error().code ==
-              Code::corrupt);
+        CHECK(refused(gunzip(with_gzip_frame(block.bytes(), crc32(data) ^ 1U, size), 1024)));
     }
     SECTION("its size is still checked") {
-        CHECK(gunzip(with_gzip_frame(block.bytes(), crc32(data), size + 1), 1024).error().code ==
-              Code::corrupt);
-        CHECK(gunzip(with_gzip_frame(block.bytes(), crc32(data), size - 1), 1024).error().code ==
-              Code::corrupt);
+        CHECK(refused(gunzip(with_gzip_frame(block.bytes(), crc32(data), size + 1), 1024)));
+        CHECK(refused(gunzip(with_gzip_frame(block.bytes(), crc32(data), size - 1), 1024)));
     }
     SECTION("bytes between the stream and its trailer are corrupt") {
         // One byte is what Beast may hold as look-ahead: it must not hide there.
         for (const std::string gap : {"j", "junk"}) {
-            CHECK(gunzip(with_gzip_frame(block.bytes() + gap, crc32(data), size), 1024)
-                      .error()
-                      .code == Code::corrupt);
+            CHECK(refused(gunzip(with_gzip_frame(block.bytes() + gap, crc32(data), size), 1024)));
         }
     }
 }
@@ -177,7 +177,7 @@ TEST_CASE("gunzip refuses a stream the trailer would complete", "[update]") {
     const FixedBlock block("");
     REQUIRE(block.bytes().size() == 2);
     const auto cut = block.bytes().substr(0, 1);
-    CHECK(gunzip(with_gzip_frame(cut, crc32(""), 0), 64).error().code == Code::corrupt);
+    CHECK(refused(gunzip(with_gzip_frame(cut, crc32(""), 0), 64)));
     REQUIRE(gunzip(with_gzip_frame(block.bytes(), crc32(""), 0), 64).has_value());
 }
 
