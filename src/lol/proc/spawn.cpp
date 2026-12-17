@@ -2,9 +2,12 @@
 
 #include <fcntl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <csignal>
@@ -82,10 +85,37 @@ struct ChildPlan {
     const sigset_t* mask = nullptr;
     int out = -1;
     int err = -1;
-    int go = -1;       // a byte comes once `watch` knows the child
-    int go_write = -1; // lol's end of it
-    int report = -1;   // CLOEXEC: errno, when the child fails before its exec
+    int go = -1;     // a byte comes once `watch` knows the child
+    int report = -1; // CLOEXEC: errno, when the child fails before its exec
 };
+
+// Closes every descriptor from 3 up but `keep` (-1 for none). Async-signal-safe: no allocation.
+void close_all_but(std::array<int, 4> keep) noexcept {
+    std::ranges::sort(keep);
+    unsigned from = 3;
+    bool ok = true;
+    for (const int fd : keep) {
+        if (fd < static_cast<int>(from)) {
+            continue;
+        }
+        const auto kept = static_cast<unsigned>(fd);
+        ok = ok && (kept == from || ::syscall(SYS_close_range, from, kept - 1U, 0U) == 0);
+        from = kept + 1U;
+    }
+    if (ok && ::syscall(SYS_close_range, from, ~0U, 0U) == 0) {
+        return;
+    }
+    // A kernel before 5.9 has no close_range: one by one up to the descriptor limit.
+    rlimit lim{};
+    const auto top = ::getrlimit(RLIMIT_NOFILE, &lim) != 0 || lim.rlim_cur == RLIM_INFINITY
+                         ? rlim_t{1} << 20U
+                         : lim.rlim_cur;
+    for (rlim_t fd = 3; fd < top; ++fd) {
+        if (std::ranges::find(keep, static_cast<int>(fd)) == keep.end()) {
+            (void)::close(static_cast<int>(fd));
+        }
+    }
+}
 
 [[noreturn]] void run_child(const ChildPlan& plan) noexcept {
     (void)::setpgid(0, 0);
@@ -101,7 +131,9 @@ struct ChildPlan {
         }
     }
     (void)::pthread_sigmask(SIG_SETMASK, plan.mask, nullptr);
-    (void)::close(plan.go_write);
+    // Before any wait: a copy of another spawn's pipe here would hold its parent until this one
+    // execs, and a descriptor some library opened without CLOEXEC must not reach the program.
+    close_all_but({plan.go, plan.report, plan.out, plan.err});
     char go = 0;
     ssize_t got = 0;
     do {
@@ -163,7 +195,6 @@ std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch) {
                              .out = program.out,
                              .err = program.err,
                              .go = go.read(),
-                             .go_write = go.write(),
                              .report = report.write()};
         pid = ::fork();
         if (pid == 0) {
