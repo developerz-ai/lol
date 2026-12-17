@@ -275,6 +275,33 @@ class TestHarness(unittest.TestCase):
         self.assertFalse(row["pass"])
         self.assertIn("git clone", row["error"])
 
+    def test_a_changed_fixture_is_refused(self):
+        d = self.fx.add_task("02-fixture", repo=harness.FIXTURE)
+        for name, text in (("base", BUGGY), ("gold", FIXED)):
+            (d / name).mkdir()
+            (d / name / "calc.py").write_text(text)
+        (d / "gold/test_calc.py").write_text(TEST)
+        with self.assertRaisesRegex(harness.EvalError, "commits are now base ([0-9a-f]{40})") as e:
+            self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])
+        base, gold = re.findall(r"[0-9a-f]{40}", str(e.exception))
+        raw = json.loads((d / "task.json").read_text()) | {"base": base, "gold": gold}
+        (d / "task.json").write_text(json.dumps(raw))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tasks = harness.load_tasks(self.fx.tasks, ["02-fixture"])
+            code = harness.dry_run(self.ws, tasks, 60)
+        self.assertEqual(code, 0, out.getvalue())
+        # A later edit with the old shas is caught although a build of the old files is cached.
+        (d / "base" / "calc.py").write_text(BUGGY + "# edited\n")
+        with self.assertRaisesRegex(harness.EvalError, "the fixture changed"):
+            self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])
+        # So is a mode-only change: git records the executable bit.
+        (d / "base" / "calc.py").write_text(BUGGY)
+        self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])  # the pinned files again
+        (d / "base" / "calc.py").chmod(0o755)
+        with self.assertRaisesRegex(harness.EvalError, "the fixture changed"):
+            self.ws.mirror(harness.load_tasks(self.fx.tasks, ["02-fixture"])[0])
+
     # -- checkouts and grading --
 
     def test_checkout_hides_gold(self):
@@ -755,7 +782,15 @@ class TestCommittedTasks(unittest.TestCase):
         for t in lazy:
             self.assertEqual(len(t.prompt.splitlines()), 1, f"{t.id}: a lazy prompt is one line")
             self.assertEqual(t.checks[-1].name, harness.NO_JUNK)
-        self.assertTrue(all(t.repo.startswith("https://github.com/") for t in tasks))
+        self.assertTrue(all(t.repo == harness.FIXTURE or t.repo.startswith("https://github.com/")
+                            for t in tasks))
+
+    def test_committed_fixtures_match_their_shas(self):
+        tasks = [t for t in harness.load_tasks(harness.TASKS_DIR) if t.repo == harness.FIXTURE]
+        self.assertTrue(tasks)
+        with tempfile.TemporaryDirectory() as tmp:
+            for t in tasks:
+                harness.build_fixture(t, Path(tmp) / t.id)  # raises on a mismatch
 
 
 if __name__ == "__main__":

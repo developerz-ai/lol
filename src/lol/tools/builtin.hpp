@@ -24,7 +24,6 @@ struct Services;
 [[nodiscard]] Tool todo_tool();
 [[nodiscard]] Tool web_tool(); // read-only: fetch or search (contracts § 3a)
 [[nodiscard]] Tool skill_tool();
-[[nodiscard]] Tool done_when_tool();
 
 namespace forge {
 // contracts § 3b: `pr` reads (status, threads, logs, wait), `pr_write` acts (create, reply, merge).
@@ -40,7 +39,6 @@ inline constexpr std::size_t kToolBlockBudgetBytes = 11UZ * 1024;
 inline constexpr std::size_t kToolCountBudget = 19;
 
 struct BuiltinOptions {
-    bool done_when = false; // /feature and -p only
     bool forge = false;     // the repo has a GitHub remote and gh is logged in to github.com
     Tier tier = Tier::main; // read_only: read tools and read actions only
 };

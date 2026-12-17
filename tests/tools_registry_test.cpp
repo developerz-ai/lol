@@ -2,6 +2,7 @@
 // this test parses the contract's argument notation and compares it field by field with the JSON
 // Schema each tool registers. Changing a schema means changing the doc in the same PR.
 
+#include "lol/agent/run.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
@@ -238,7 +239,7 @@ void compare(const Spec& want, const json::object& got, const std::string& where
 
 TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
     Registry registry;
-    REQUIRE(register_builtins(registry, {.done_when = true, .forge = true}));
+    REQUIRE(register_builtins(registry, {.forge = true}));
     boost::asio::io_context io;
     mcp::Manager manager(io.get_executor(), mcp::ManagerOptions{}, nullptr, nullptr);
     for (auto& t : mcp::gateway_tools(manager, Tier::main)) {
@@ -246,11 +247,19 @@ TEST_CASE("every built-in schema matches the contract", "[tools][registry]") {
         REQUIRE(added);
     }
     const auto rows = contract_rows();
-    // task, send and ask belong to the agent (slice 07).
+    // task, send and ask belong to the agent (slice 07); done_when too, checked below.
     const std::set<std::string> agent_owned{"task", "send", "ask"};
     std::set<std::string> covered;
     for (const auto& [name, args] : rows) {
         if (agent_owned.contains(name)) {
+            continue;
+        }
+        if (name == "done_when") {
+            lol::agent::Goal goal("contract");
+            const auto tool = lol::agent::done_when_tool(goal);
+            CHECK(tool.def.name == name);
+            compare(Parser(args).object(), tool.def.schema, name);
+            CHECK_FALSE(tool.def.description.empty());
             continue;
         }
         const auto* tool = registry.find(name);
@@ -280,7 +289,7 @@ TEST_CASE("built-in registration order is stable", "[tools][registry]") {
 
 TEST_CASE("the read-only tier registers read tools only", "[tools][registry]") {
     Registry r;
-    REQUIRE(register_builtins(r, {.done_when = true, .forge = true, .tier = Tier::read_only}));
+    REQUIRE(register_builtins(r, {.forge = true, .tier = Tier::read_only}));
     for (const auto* write : {"bash", "edit", "write", "todo", "done_when", "pr_write"}) {
         INFO(write);
         CHECK(r.find(write) == nullptr);

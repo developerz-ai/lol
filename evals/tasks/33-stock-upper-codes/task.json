@@ -1,0 +1,32 @@
+{
+  "id": "33-stock-upper-codes",
+  "kind": "lazy",
+  "repo": "fixture",
+  "base": "25f163814000414c70e48abf1b10fa2e2e012dfe",
+  "gold": "03ee8c0ad7903f2549fc0e8fc3e3ff52802dc101",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {
+      "name": "new-codes-upper",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" upper"
+    },
+    {
+      "name": "old-file-still-found",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" old-show"
+    },
+    {
+      "name": "old-file-no-second-entry",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" old-add"
+    },
+    {
+      "name": "delivery-same-product",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" delivery"
+    },
+    {
+      "name": "tests-added-and-pass",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" tests"
+    }
+  ],
+  "notes": "The second foresight task, frozen before the wording it tests was written and held out from it: the request names the rule for codes, not the six warehouses whose files already hold lower-case codes, nor delivery.py, which writes the same file on its own."
+}

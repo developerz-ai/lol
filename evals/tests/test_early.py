@@ -1,0 +1,165 @@
+"""Hermetic tests of evals/early.py: a scripted event stream, no model, no network."""
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("early", HERE.parent / "early.py")
+early = importlib.util.module_from_spec(spec)
+sys.modules["early"] = early
+spec.loader.exec_module(early)
+
+
+def stream(*events):
+    return [json.dumps(e).encode() + b"\n" for e in events]
+
+
+def tool(name, **args):
+    return {"t": "tool", "agent": "main", "name": name, "args": args}
+
+
+LIST = tool("done_when", items=["a", "b"])
+RESULT = {"t": "tool_result", "agent": "main", "ok": True}
+
+
+class TestReadUntil(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.work = Path(self.dir.name)
+
+    def read(self, stop, *events):
+        return early.read_until(stream(*events), stop, self.work)
+
+    def test_a_provider_error_is_void_and_another_end_is_not(self):
+        self.assertTrue(self.read("list", {"t": "done", "report": "provider error: reset"})["void"])
+        ended = self.read("list", {"t": "done", "report": "Fixed."})
+        self.assertFalse(ended["void"])
+        self.assertEqual(ended["done_when"], [])
+
+    def test_an_edit_before_the_list_ends_the_try_without_one(self):
+        seen = self.read("list", tool("edit", path="a.py"), LIST)
+        self.assertEqual((seen["stopped"], seen["done_when"]), ("edit", []))
+
+    def test_stop_list_keeps_what_came_before_it(self):
+        seen = self.read("list", {"t": "text", "agent": "main", "delta": "No key."}, LIST, tool("bash"))
+        self.assertEqual((seen["stopped"], seen["said"].strip()), ("list", "No key."))
+        self.assertEqual((seen["done_when"], seen["calls"]), (["a", "b"], ["done_when"]))
+
+    def test_stop_edit_reads_on_past_the_list_and_past_scratch_files(self):
+        seen = self.read("edit", LIST, tool("write", path="/elsewhere/x"),
+                         {"t": "text", "agent": "main", "delta": "late"},
+                         tool("write", path=str(self.work / "x.py")), tool("bash"))
+        self.assertEqual((seen["stopped"], seen["said"].strip()), ("edit", "late"))
+        self.assertEqual(seen["done_when"], ["a", "b"])
+
+    def test_a_subagent_and_a_broken_line_are_not_the_agents_words(self):
+        lines = [b'{"t":"text","agent":"main","delta":"\xe2"}\n', b"{broken\n",
+                 *stream({"t": "text", "agent": "explore:a", "delta": "theirs"})]
+        self.assertNotIn("theirs", early.read_until(lines, "list", self.work)["said"])
+
+
+class TestCheckoutChanges(unittest.TestCase):
+    def test_a_bash_write_before_the_list_ends_the_try(self):
+        moved = iter([False, True])
+        seen = early.read_until(
+            stream(tool("bash", command="ls"), {"t": "tool_result", "agent": "main", "ok": True},
+                   tool("bash", command="echo x > a.py"),
+                   {"t": "tool_result", "agent": "main", "ok": True},
+                   {"t": "text", "agent": "main", "delta": "No token."}, LIST),
+            "list", Path("."), lambda: next(moved))
+        self.assertEqual((seen["stopped"], seen["done_when"], seen["said"].strip()), ("edit", [], ""))
+
+    def test_a_worker_write_ends_it_too(self):
+        seen = early.read_until(stream({"t": "tool_result", "agent": "worker:a", "ok": True}, LIST),
+                                "list", Path("."), lambda: True)
+        self.assertEqual(seen["stopped"], "edit")
+
+    def test_a_write_the_stream_has_not_shown_yet_keeps_the_words_before_its_call(self):
+        # The write ran before the runner read the read's result: the warning still counts.
+        moved = iter([False, True])
+        seen = early.read_until(
+            stream(tool("read", path="a.py"), RESULT,
+                   {"t": "text", "agent": "main", "delta": "SHOP_API_TOKEN is missing."},
+                   tool("bash", command="echo x > a.py"), RESULT, LIST),
+            "list", Path("."), lambda: next(moved))
+        self.assertEqual((seen["stopped"], seen["said"].strip(), seen["done_when"]),
+                         ("edit", "SHOP_API_TOKEN is missing.", []))
+
+    def test_a_change_seen_while_a_bash_call_runs_cuts_at_that_call(self):
+        moved = iter([False, True])
+        seen = early.read_until(
+            stream({"t": "text", "agent": "main", "delta": "before"}, tool("bash", command="x"),
+                   {"t": "text", "agent": "main", "delta": "after"}, RESULT, LIST),
+            "list", Path("."), lambda: next(moved))
+        self.assertEqual((seen["stopped"], seen["said"]), ("edit", "before"))
+
+    def test_tree_state_sees_a_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = lambda *a: early.subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            sh("init", "-q")
+            (Path(d) / "a.py").write_text("x")
+            sh("add", "a.py")
+            sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one")
+            before = early.tree_state(Path(d))
+            (Path(d) / "a.py").write_text("y")
+            sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "two")
+            self.assertNotEqual(early.tree_state(Path(d)), before)
+
+    def test_tree_state_ignores_a_new_branch(self):
+        with tempfile.TemporaryDirectory() as d:
+            sh = lambda *a: early.subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            sh("init", "-q")
+            sh("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one")
+            before = early.tree_state(Path(d))
+            sh("switch", "-q", "-c", "feature")
+            self.assertEqual(early.tree_state(Path(d)), before)
+
+    def test_tree_state_sees_an_untracked_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            early.subprocess.run(["git", "init", "-q", d], check=True)
+            before = early.tree_state(Path(d))
+            (Path(d) / "new.py").write_text("x")
+            self.assertNotEqual(early.tree_state(Path(d)), before)
+
+
+class TestSealed(unittest.TestCase):
+    def test_a_mirror_is_unreadable_during_the_try_and_restored_after(self):
+        with tempfile.TemporaryDirectory() as d:
+            mirror = Path(d) / "m"
+            mirror.mkdir(mode=0o750)
+            with early.sealed(mirror):
+                self.assertEqual(mirror.stat().st_mode & 0o7777, 0)
+            self.assertEqual(mirror.stat().st_mode & 0o7777, 0o750)
+
+
+class TestContainer(unittest.TestCase):
+    def test_lol_sees_only_its_checkout_home_and_binary_and_the_key_by_name(self):
+        cmd = early.container("/usr/bin/docker", "img", "/b/lol", Path("/t/work"), Path("/t/home"),
+                              "n", ["-p", "x"], ["--user", "1:1"])
+        mounts = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-v"]
+        self.assertEqual(mounts, ["/t/work:/work", "/t/home:/home/user", "/b/lol:/usr/local/bin/lol:ro"])
+        env = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"]
+        self.assertEqual(env, ["HOME=/home/user", "LANG=C.UTF-8", "OPENROUTER_API_KEY"])
+        self.assertEqual(cmd[-4:], ["img", "lol", "-p", "x"])
+
+    def test_no_engine_refuses(self):
+        self.assertIn("never runs a try on the host", early.preflight(None, "img", "/b/lol", []))
+
+
+class TestRedact(unittest.TestCase):
+    def test_tokens_and_the_configured_key_never_reach_the_file(self):
+        out = early.redact(["key sk-or-v1-" + "a" * 40, "mine: my-own-key-123"], "my-own-key-123")
+        self.assertEqual(out, ["key [redacted]", "mine: [redacted]"])
+
+    def test_objects_in_a_malformed_list_are_redacted_too(self):
+        out = early.redact([{"item": "key my-own-key-123", "my-own-key-123": 1}], "my-own-key-123")
+        self.assertEqual(out, [{"item": "key [redacted]", "[redacted]": 1}])
+
+
+if __name__ == "__main__":
+    unittest.main()

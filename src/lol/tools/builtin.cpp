@@ -30,11 +30,6 @@ std::expected<void, std::string> register_builtins(Registry& registry, BuiltinOp
     }
     tools.push_back(web_tool());
     tools.push_back(skill_tool());
-    if (main) {
-        if (options.done_when) {
-            tools.push_back(done_when_tool());
-        }
-    }
     if (options.forge) {
         tools.push_back(forge::pr_tool());
         if (main) {

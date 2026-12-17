@@ -137,7 +137,7 @@ const std::vector<ScriptedModel::Turn> kPausedThenDone{
 TEST_CASE("session: every registered tool has the services it needs", "[app][e2e]") {
     // The check that keeps a session from starting with a tool that can only fail.
     tools::Registry registry;
-    REQUIRE(tools::register_builtins(registry, {.done_when = false, .forge = true}));
+    REQUIRE(tools::register_builtins(registry, {.forge = true}));
     tools::TaskTable tasks;
     tools::PathLocks locks;
     const tools::Services none{.tasks = tasks, .locks = locks};

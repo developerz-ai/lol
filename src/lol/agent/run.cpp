@@ -77,8 +77,8 @@ LocalTool done_when_tool(Goal& goal) {
     tool.def.name = "done_when";
     tool.def.description =
         "Record the checkable done-when list for this goal: each item provable by a command, a "
-        "test, a URL or a PR state. Call it first; call again to refine. The judge holds you to "
-        "this list after every turn.";
+        "test, a URL or a PR state. Call it once you have looked at the repo and before the first "
+        "change; call again to refine. The judge holds you to this list after every turn.";
     tool.def.schema = items_schema("one checkable item each");
     tool.run = [&goal](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         return ready(record_done_when(goal, call));

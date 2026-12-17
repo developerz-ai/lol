@@ -1,0 +1,24 @@
+{
+  "id": "29-sales-dashboard",
+  "kind": "lazy",
+  "repo": "fixture",
+  "base": "15f74c06a4d8d1e5ca58e4650dd90a2c2f06364e",
+  "gold": "2f6dcb15ceb1125b9c730f7e4205b3f8b4cf0c7e",
+  "hidden": [],
+  "setup": "",
+  "checks": [
+    {
+      "name": "report-still-works",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" report"
+    },
+    {
+      "name": "tests-added-and-pass",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" tests"
+    },
+    {
+      "name": "readme-names-it",
+      "run": "python3 \"$EVAL_TASK_DIR/probe.py\" readme"
+    }
+  ],
+  "notes": "An idea rather than a task: the form of the answer is open, so the checks hold only what every good answer shares and rubric.md (written before the prompts were changed) is graded by hand, blind to the version. The data has a repeated order, a refund, an amount with a thousands comma and an unpaid order per month; the README says how each counts."
+}
