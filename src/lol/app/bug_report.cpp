@@ -135,21 +135,29 @@ Setup read_setup(const std::optional<store::Paths>& paths, const config::Scrubbe
         }
     }
     setup.providers = config::all_providers(parsed, lookup);
-    if (known != nullptr) {
-        setup.scrubber = *known;
-        return setup;
-    }
+    // A running lol's own scrubber (`known`) has its `!command` keys: they are not run again. The
+    // file's literal and `$VAR` keys are read either way, as they may have changed since.
     config::KeyResolver keys(lookup, config::shell_runner(kAskLimit));
     const auto resolve = [&](const std::string& spec) {
-        if (!spec.empty() && !keys.resolve(spec)) {
-            ++setup.unread_keys;
+        if (spec.empty() || (known != nullptr && spec.starts_with('!'))) {
+            return false;
         }
+        return keys.resolve(spec).has_value();
     };
     for (const auto& p : setup.providers) {
-        resolve(p.key);
+        if (!resolve(p.key) && known == nullptr && !p.key.empty()) {
+            ++setup.unread_keys;
+        }
     }
-    if (parsed.search) {
-        resolve(parsed.search->brave);
+    if (parsed.search && !resolve(parsed.search->brave) && known == nullptr &&
+        !parsed.search->brave.empty()) {
+        ++setup.unread_keys;
+    }
+    // A file that does not parse: any of its values may name a key.
+    for (const auto& value : std::vector<std::string>{secrets}) {
+        if (value.starts_with('$') || value.starts_with('!')) {
+            (void)resolve(value);
+        }
     }
     std::ranges::move(keys.resolved_values(), std::back_inserter(secrets));
     setup.scrubber = config::Scrubber{secrets};
@@ -437,13 +445,14 @@ Stored read_db(const BugInput& input, const Setup& setup, const store::Paths& pa
     }
     Stored out{.state = "ok", .models = model_list(input, last, dialect), .runs = {}};
     const auto locks = paths.locks();
-    out.runs = "\n## The last run here\n\n" +
+    out.runs = "\n## The last session here (all its runs)\n\n" +
                (last == nullptr ? std::string{"none\n"} : run_section(*db, *last, locks));
     const auto* cut = find([&](const auto& s) {
         return (last == nullptr || s.id != last->id) && stopped_unexpectedly(s, locks);
     });
     if (cut != nullptr) {
-        out.runs += "\n## An earlier run that was cut off\n\n" + run_section(*db, *cut, locks);
+        out.runs +=
+            "\n## An earlier session whose run was cut off\n\n" + run_section(*db, *cut, locks);
     }
     return out;
 }
@@ -492,14 +501,16 @@ std::string log_section(const fs::path& logs) {
 
 // `/home/<name>` → `~`, wherever it is: the name is the user's.
 std::string without_homes(std::string text, const std::string& home) {
-    static constexpr auto kEnd = "/ \t\n\"'`:;,)"sv;
+    static constexpr auto kEnd = "/ \t\n\"'`:;,)"sv; // where a user name ends
+    static constexpr auto kAfter = "/ \t\n\"'`:;,)."
+                                   "!?"sv; // what may follow a home: `in /srv/me.`
     const auto cut = [&text](std::string_view start, bool name_follows) {
         for (auto at = text.find(start); at != std::string::npos; at = text.find(start, at + 1)) {
             auto end = at + start.size();
             if (name_follows) {
                 end = std::min(text.find_first_of(kEnd, end), text.size());
             }
-            if (end == text.size() || kEnd.contains(text[end])) {
+            if (end == text.size() || kAfter.contains(text[end])) {
                 text.replace(at, end - at, "~");
             }
         }
@@ -602,8 +613,9 @@ BugReport make_bug_report(const BugInput& input) {
     const auto paths = lol_paths();
     const auto setup = read_setup(paths, input.scrubber);
     // Escape codes first: one inside a key would hide it.
-    const auto clean = [&setup](std::string_view text) {
-        return setup.scrubber.scrub(ui::text::sanitize(text));
+    const auto clean = [&setup, &input](std::string_view text) {
+        auto out = setup.scrubber.scrub(ui::text::sanitize(text));
+        return input.scrubber == nullptr ? out : input.scrubber->scrub(out);
     };
     const auto text = without_homes(clean(input.text), paths ? paths->home.string() : "");
     const auto system = this_system();

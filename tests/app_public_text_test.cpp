@@ -132,6 +132,9 @@ TEST_CASE("public text: a model id keeps its known words only", "[app]") {
     CHECK(public_model("openai/ft:gpt-4o:acme::x1") == "…:gpt-4o:…::x1");
     CHECK(public_model("local//home/user/acme.gguf") == "….gguf");
     CHECK(public_model("") == "none");
+    CHECK(public_model("anthropic/claude-3-5-sonnet-20241022") == "claude-3-5-sonnet-20241022");
+    CHECK(public_model("openai/gpt-4o-2024-08-06") == "gpt-4o-2024-08-06");
+    CHECK(public_model("openai/gpt-4o-918273645") == "gpt-4o-…"); // an account's number
 }
 
 TEST_CASE("public text: tools, versions, distros", "[app]") {

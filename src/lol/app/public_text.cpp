@@ -308,7 +308,12 @@ bool model_word(std::string_view word) {
     if (rest.empty()) {
         return stem.size() > 1;
     }
-    rest.remove_prefix(std::min(rest.find_first_not_of("0123456789"), rest.size()));
+    const auto run = std::min(rest.find_first_not_of("0123456789"), rest.size());
+    // A version or a date (`20241022`); a longer number may be an account's.
+    if (run > 4 && !(run == 8 && rest.starts_with("20"))) {
+        return false;
+    }
+    rest.remove_prefix(run);
     return rest.empty() || (rest.size() == 1 && rest.front() >= 'a' && rest.front() <= 'z');
 }
 

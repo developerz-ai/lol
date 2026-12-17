@@ -251,6 +251,32 @@ TEST_CASE("e2e: lol bug with a config.toml that does not parse shows none of it"
     CHECK(report.contains("bash  exit 3"));
 }
 
+TEST_CASE("e2e: with a config.toml that does not parse, a $VAR key is still taken out", "[e2e]") {
+    Bench b;
+    constexpr std::string_view kPlain = "plainvalue0123456789xyz"; // no key shape
+    b.world.set(std::format("ACME_ROUTER_KEY={}", kPlain));
+    write(b.lol_dir() / "config.toml", "[acme-router\nkey = \"$ACME_ROUTER_KEY\"\n");
+    const auto ran = b.bug({"it failed with", std::string{kPlain}});
+    CHECK_FALSE(b.only().contains(kPlain));
+    CHECK_FALSE(ran.out.contains(kPlain)); // the link too
+}
+
+TEST_CASE("e2e: a home path at the end of a sentence is taken out", "[e2e]") {
+    const Bench b;
+    const auto home = b.world.home().string();
+    const auto ran = b.bug({"it crashed in", home + "."});
+    CHECK_FALSE(b.only().contains(home));
+    // The screen names the report's own path; the link must not have the home in it.
+    auto link = ran.out.substr(ran.out.find("new issue: "));
+    link = link.substr(0, link.find('\n'));
+    std::string encoded;
+    for (const char c : home) {
+        encoded += c == '/' ? std::string{"%2F"} : std::string(1, c);
+    }
+    CHECK_FALSE(link.contains(encoded));
+    CHECK(link.contains("~."));
+}
+
 TEST_CASE("e2e: lol bug says that a key cannot be read, not which", "[e2e]") {
     const Bench b;
     write(b.lol_dir() / "config.toml",

@@ -83,7 +83,7 @@ No provider at all → `lol` prints `run: lol init` (or the env-var one-liner) a
 | lol, system | version, distro, kernel version, arch, libc; terminal type and size; git and gh versions |
 | setup | whether `config.toml` and `lol.db` can be read, and how many providers there are |
 | models | per role: the model id and the API format. Never the provider's name, URL or host; a part of an id that is no known model word is `…` |
-| the last run here, and one that was cut off | how it ended, exit code where the ending tells it, turns, tokens, the last 50 tool calls: name, ok or error, for `bash` the exit code and duration |
+| the last session here, and one whose run was cut off | how its last run ended, exit code where the ending tells it; across the session: turns, tokens, the last 50 tool calls: name, ok or error, for `bash` the exit code and duration |
 | the last error, the last 200 log lines | lines lol is known to write; what was filled in only when it is a number or a known error text, else `…` |
 
 Never: prompts, model text, file contents, command lines or their output, names of repos, branches or people, paths, environment values. There is no option that adds the conversation. Your text is the one free part: a key in it is taken out when lol can read that key now (a `!command` key gets 3 s).
