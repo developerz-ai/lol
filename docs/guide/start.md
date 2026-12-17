@@ -33,6 +33,8 @@ key       >
 ```
 The key is not shown while you type. Instead of the key itself you can enter `$MY_KEY` (an environment variable) or `!pass show my-key` (a command that prints it). Run `lol init` again to add, replace or delete a provider.
 
+`~/.lol` holds your keys, sessions and logs. lol creates it closed to other users of the machine, and closes an older one that is open.
+
 ## Run a first task
 Go to a project and start lol with the task, or start `lol` and type it:
 ```
@@ -63,6 +65,8 @@ The `✗` is not a problem: lol wrote the failing test first, then the fix.
 - The last three lines are measured by lol, not written by the model.
 
 **lol never asks for permission.** It runs commands, edits files, commits, pushes and merges with your rights. Commit your own work before you start: [there is no undo](trouble.md#there-is-no-undo).
+
+A task can be longer than one line: paste it. A paste stays text until you press Enter, and a long one shows as `[pasted #1: 40 lines]` and is sent whole. `/help` lists every command, and Tab after `/` completes them.
 
 `/exit` or Ctrl-C twice leaves. `lol -c` goes on where you stopped.
 

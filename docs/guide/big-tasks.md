@@ -13,7 +13,7 @@ It does not ask back. Where your line leaves something open, it picks a sensible
 - **How far to go:** "no commit", "no PR", "draft PR", "just the plan". Without such words, lol normally takes the work to a merged pull request if the repo has a GitHub remote, else to a commit.
 - **How you'll know it's done**, if you care: "done when `make bench` is under 200 ms".
 
-To attach a file, write `@path/to/file`. To paste a long text, put it in a file and attach that.
+To attach a file, write `@path/to/file`. A long text, such as an error log or a spec, you can paste: it arrives whole, line breaks and all.
 
 ## What happens then
 

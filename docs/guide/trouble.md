@@ -41,6 +41,7 @@ So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 - **The report can miss a check** that a shell line hides, such as `make test | tail`.
 - **A branch is named after the worktree.** Don't put anything secret into `lol -w <name>`.
 - **Linux only**, and pull requests only on GitHub.
+- **`lol update` on v0.1.0 can fail** with `corrupt download: need buffers` on some downloads. Run the [install line](start.md#install) again instead; it installs the latest version. Fixed in v0.1.1.
 
 The full list: [known limits](../idea/00-thesis.md#limits).
 
@@ -49,13 +50,21 @@ The full list: [known limits](../idea/00-thesis.md#limits).
 ```
 2026-12-16T23:40:11.716 690 warn listing work: work/: connect to 127.0.0.1 failed: Connection refused
 ```
-Your provider keys are taken out of it. Paths, commands and error texts are not, so read it before you post it in an [issue](https://github.com/developerz-ai/lol/issues). Add the output of `lol -v`.
+Your provider keys are taken out of it. Paths, commands and error texts are not, so read it before you post it anywhere.
+
+## Report a bug
+```
+❯ /bug the plan was merged twice
+```
+If lol crashed or does not start, run `lol bug "what went wrong"` in a shell instead. Both write a file to `~/.lol/reports/` and print its path and a link to a new [issue](https://github.com/developerz-ai/lol/issues) with the title and your text filled in. Read the file, attach it and submit.
+
+**lol sends nothing itself, and issues are public.** The file holds your text, versions, how the last run ended, the names of the tools it called, and the log lines lol is known to write, with anything unknown replaced by `…`. Never your prompts, the model's text, file contents, commands, paths, or the names of providers, repos or people. What is in it: [bug reports](../idea/01-cli.md#bug-reports).
 
 ## Update
 ```bash
 lol update
 ```
-lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
+`lol -v` prints the version you have. lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
 
 ## Remove
 ```bash

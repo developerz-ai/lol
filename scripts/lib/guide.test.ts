@@ -20,6 +20,8 @@ const commandsHpp = read('src/lol/agent/commands.hpp');
 const slash = new Set([
   ...quoted(commandsHpp, 'kRunCommands{'),
   ...quoted(commandsHpp, 'kHousekeeping{'),
+  // The REPL answers /help itself, from the lists above.
+  ...(read('src/lol/app/repl_desk.cpp').includes('input.name == "help"') ? ['help'] : []),
 ]);
 
 type Found = { flags: string[]; subcommands: string[]; slash: string[]; env: string[] };

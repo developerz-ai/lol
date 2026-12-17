@@ -18,7 +18,7 @@ lol -r        # choose one
 - A run that you paused with Esc, or that reached a limit you set, waits for your next line.
 - A finished one is a conversation you can go on with.
 
-**lol keeps the latest 4 sessions per project.** Starting a fifth deletes the oldest. Your code and commits are not touched by that.
+**lol keeps the latest 4 sessions per project.** A fifth deletes the oldest. Only sessions with something in them count: if you open lol and leave without typing, nothing is kept, and `lol -c` still finds your last real conversation. Your code and commits are not touched by that.
 
 `/clear` starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
 
