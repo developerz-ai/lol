@@ -268,6 +268,7 @@ std::optional<Exit> Child::wait(std::chrono::milliseconds timeout) {
 }
 
 bool Child::write(std::string_view bytes) {
+    const auto deadline = Clock::now() + std::chrono::seconds{60};
     while (!bytes.empty()) {
         if (in_fd_ < 0) {
             return false;
@@ -275,6 +276,10 @@ bool Child::write(std::string_view bytes) {
         const auto n = ::write(in_fd_, bytes.data(), bytes.size());
         if (n < 0) {
             if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN && Clock::now() < deadline) { // a full terminal: lol reads on
+                pump(std::chrono::milliseconds{1});
                 continue;
             }
             return false;

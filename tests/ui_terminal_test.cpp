@@ -174,7 +174,7 @@ TEST_CASE("ui terminal: what nobody read does not reach the shell", "[ui][pty]")
     REQUIRE(child.ok());
     REQUIRE(child.wait_for("raw"));
     CHECK(child.output().contains("\x1b[?2004h"));
-    child.type(std::string(300, 'x') + "\r"); // read_keys takes 256 of it
+    child.type(std::string(60'000, 'x') + "\r"); // far more than lol or the terminal holds
     CHECK(child.wait_exit() == 0);
     CHECK(child.output().contains("\x1b[?2004l"));
     int unread = -1;
@@ -269,14 +269,14 @@ TEST_CASE("ui terminal: read_keys decodes, times out, and reports a closed input
 
 TEST_CASE("ui terminal: a key split across reads is joined, a lone Esc is Esc", "[ui]") {
     const Pipe p;
-    // 255 text bytes then an arrow: the 256-byte read ends after its ESC, the next takes `[A`.
+    // 4095 text bytes then an arrow: the 4096-byte read ends after its ESC, the next takes `[A`.
     // Everything is in the pipe up front, so no thread timing is involved.
-    const auto bytes = std::string(255, 'a') + "\x1b[A";
+    const auto bytes = std::string(4095, 'a') + "\x1b[A";
     REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
     const auto keys = read_keys(p.r, 100ms);
     REQUIRE(keys.has_value());
     using V = std::vector<Key>;
-    auto want = V(255, Key{.kind = KeyKind::text, .ch = 'a'});
+    auto want = V(4095, Key{.kind = KeyKind::text, .ch = 'a'});
     want.push_back(Key{.kind = KeyKind::up, .ch = 0});
     CHECK(keys.value_or(V{}) == want);
 
@@ -287,16 +287,30 @@ TEST_CASE("ui terminal: a key split across reads is joined, a lone Esc is Esc", 
 
 TEST_CASE("ui terminal: a paste longer than one read is one paste, its marks cut anywhere",
           "[ui]") {
-    for (std::size_t pad = 240; pad < 260; ++pad) { // the end mark moves over the end of a read
+    for (std::size_t pad = 4080; pad < 4100; ++pad) { // the end mark moves over the end of a read
         const Pipe p;
         const auto bytes = "\x1b[200~" + std::string(pad, 'a') + "\r\x1b[201~\x1b[A";
         REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
-        const auto keys = read_keys(p.r, 100ms).value_or(std::vector<Key>{});
+        auto keys = read_keys(p.r, 100ms).value_or(std::vector<Key>{});
+        if (const auto rest = read_keys(p.r, 0ms)) { // the arrow, when a read ended before it
+            keys.insert(keys.end(), rest->begin(), rest->end());
+        }
         INFO(pad);
         REQUIRE(keys.size() == 201); // what a paste may be here, then the arrow
         CHECK(keys.front() == Key{.kind = KeyKind::pasted, .ch = U'a'});
         CHECK(keys.back() == Key{.kind = KeyKind::up, .ch = 0});
     }
+}
+
+TEST_CASE("ui terminal: what was read before counts first, a half paste included", "[ui]") {
+    const Pipe p;
+    REQUIRE(::write(p.w, "\rb\x1b[201~\x1b[A", 11) == 11);
+    const auto keys = read_keys(p.r, 100ms, "\x1b[200~1");
+    CHECK(keys.value_or(std::vector<Key>{}) ==
+          std::vector<Key>{Key{.kind = KeyKind::pasted, .ch = U'1'},
+                           Key{.kind = KeyKind::pasted, .ch = U' '},
+                           Key{.kind = KeyKind::pasted, .ch = U'b'},
+                           Key{.kind = KeyKind::up, .ch = 0}});
 }
 
 TEST_CASE("ui terminal: a sequence that never ends does not hold read_keys", "[ui]") {

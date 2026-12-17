@@ -182,8 +182,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
             return std::unexpected(
                 Error{.exit = Exit::config, .message = ok.error().message, .fix = {}});
         }
-        typed.clear(); // it was meant for neither the picker nor the prompt after it
-        return pick_session(screen, style, sessions);
+        return pick_session(screen, style, sessions, std::exchange(typed, {}));
     };
     std::unique_ptr<RunBoard> board; // outlives the session, whose agents report to it to the end
     auto session =

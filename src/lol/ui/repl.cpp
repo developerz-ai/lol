@@ -122,7 +122,9 @@ Input classify(std::string_view line, std::span<const std::string> agents) {
                 .kind = Input::Kind::mention, .name = std::string{word}, .text = std::string{rest}};
         }
     }
-    return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{body}};
+    // The first line of pasted code keeps its indentation.
+    const auto text = line.substr(0, line.find_last_not_of(" \t\r\n") + 1);
+    return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{text}};
 }
 
 bool can_edit(const char* term) noexcept {

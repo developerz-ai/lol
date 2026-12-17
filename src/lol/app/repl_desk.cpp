@@ -460,7 +460,10 @@ void ReplDesk::run(const Job& job) {
         pulses_ = !quiet_; // the board is this run's now; after an Esc there is nothing to tell
     }
     log::info("repl: run starts");
-    auto outcome = job.kind == Job::Kind::line    ? session_.run_line(job.line)
+    const auto run_typed = [&] {
+        return job.command.empty() ? session_.run_text(job.line) : session_.run_line(job.line);
+    };
+    auto outcome = job.kind == Job::Kind::line    ? run_typed()
                    : job.kind == Job::Kind::go_on ? session_.continue_run()
                                                   : session_.run_wake();
     log::info("repl: run ended, exit {} paused={}", code(outcome.exit), outcome.paused);
@@ -1085,8 +1088,10 @@ void ReplDesk::tick() {
     }
 }
 
-std::expected<std::size_t, Error>
-pick_session(ui::Screen& screen, const ui::Style& style, std::span<const store::Session> sessions) {
+std::expected<std::size_t, Error> pick_session(ui::Screen& screen,
+                                               const ui::Style& style,
+                                               std::span<const store::Session> sessions,
+                                               std::string typed) {
     const auto now = std::chrono::system_clock::now();
     std::vector<ui::SessionSummary> summaries;
     summaries.reserve(sessions.size());
@@ -1098,7 +1103,7 @@ pick_session(ui::Screen& screen, const ui::Style& style, std::span<const store::
              .status = s.status,
              .tokens = static_cast<std::uint64_t>(std::max<std::int64_t>(spent, 0))});
     }
-    auto keys = ui::TtyKeys::open(STDIN_FILENO);
+    auto keys = ui::TtyKeys::open(STDIN_FILENO, std::move(typed));
     if (!keys) {
         return std::unexpected(
             Error{.exit = Exit::config, .message = keys.error().message, .fix = {}});

@@ -83,13 +83,17 @@ Repl::Repl(const ScriptedModel& model)
 }
 
 void Repl::start(std::vector<std::string> args, std::string_view typed_ahead) {
+    launch(std::move(args), typed_ahead);
+    REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
+}
+
+void Repl::launch(std::vector<std::string> args, std::string_view typed_ahead) {
     child_ = std::make_unique<Child>(need(world_.start(repo_.root(), std::move(args), true)));
     mark_ = 0;
     if (!typed_ahead.empty()) {
         REQUIRE(child_->wait_for_output("\x1b[6n", 60s)); // lol's first word to the terminal
         REQUIRE(child_->write(typed_ahead));
     }
-    REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
 }
 
 bool Repl::pump_until(std::chrono::milliseconds limit, const std::function<bool()>& done) {

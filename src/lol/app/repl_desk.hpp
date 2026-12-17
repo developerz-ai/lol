@@ -239,6 +239,9 @@ private:
 
 // Which of `sessions` to resume, newest first, as picked in the frame rows; its index.
 [[nodiscard]] std::expected<std::size_t, Error>
-pick_session(ui::Screen& screen, const ui::Style& style, std::span<const store::Session> sessions);
+pick_session(ui::Screen& screen,
+             const ui::Style& style,
+             std::span<const store::Session> sessions,
+             std::string typed = {});
 
 } // namespace lol::app

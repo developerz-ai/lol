@@ -75,6 +75,31 @@ void restore_terminal(bool cut_off) noexcept {
     }
 }
 
+// Reads and drops what is still coming in, e.g. the rest of a long paste, until the terminal is
+// silent for a moment. Nothing waiting: returns at once.
+void drop_input(int fd) noexcept {
+    constexpr int kSilenceMs = 100;
+    constexpr std::chrono::seconds kAtMost{3};
+    pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
+    termios raw{};
+    if (::tcgetattr(fd, &raw) != 0) {
+        return;
+    }
+    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON); // else it shows, and only lines count
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (::tcsetattr(fd, TCSANOW, &raw) != 0) {
+        return;
+    }
+    const auto until = std::chrono::steady_clock::now() + kAtMost;
+    std::array<char, 4096> buf{};
+    for (int wait = 0; ::poll(&p, 1, wait) > 0; wait = kSilenceMs) {
+        if (::read(fd, buf.data(), buf.size()) <= 0 || std::chrono::steady_clock::now() > until) {
+            return;
+        }
+    }
+}
+
 void on_fatal(int sig, siginfo_t* /*info*/, void* /*context*/) {
     restore_terminal(/*cut_off=*/true);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
@@ -223,6 +248,7 @@ TerminalGuard::~TerminalGuard() {
     if (!owner_) {
         return;
     }
+    drop_input(g_restore.fd);
     restore_terminal(/*cut_off=*/false);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
@@ -312,28 +338,57 @@ std::expected<CursorAnswer, Error> cursor_row(int in,
     }
 }
 
-std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::milliseconds timeout) {
+std::expected<std::vector<Key>, Error>
+read_keys(int fd, std::chrono::milliseconds timeout, std::string typed) {
+    using Clock = std::chrono::steady_clock;
     // A terminal sends a key's bytes together, but a read can still end inside them: wait this
     // long for the rest before an ESC counts as the Esc key.
     static constexpr std::chrono::milliseconds kRestOfKey{30};
-    // Longer than any key; a sequence that keeps growing past it is not one.
-    static constexpr std::size_t kMaxPending = 64;
     // A paste whose end mark never comes ends when the terminal is silent for this long.
     static constexpr std::chrono::milliseconds kPasteSilence{2000};
-    std::string bytes;
+    // Longer than any key; a sequence that keeps growing past it is not one.
+    static constexpr std::size_t kMaxPending = 64;
+    std::string bytes = std::move(typed);
     bool pasting = false;
-    std::size_t scanned = 0; // the paste marks before this are counted
-    auto wait = timeout;
-    std::optional<std::chrono::steady_clock::time_point> rest_by; // one deadline for the rest
+    std::size_t scanned = 0;                // the paste marks before this are counted
+    std::optional<Clock::time_point> until; // for the rest of a key or a paste
     while (true) {
-        const auto ready = wait_readable(fd, wait);
+        while (true) {
+            const auto at = bytes.find(pasting ? kPasteEnd : kPasteStart, scanned);
+            if (at == std::string::npos) {
+                break;
+            }
+            pasting = !pasting;
+            scanned = at + kPasteStart.size();
+            until.reset();
+        }
+        if (bytes.size() >= scanned + kPasteStart.size()) {
+            scanned = bytes.size() - (kPasteStart.size() - 1); // a mark may be cut here
+        }
+        const auto now = Clock::now();
+        if (pasting) {
+            until = now + kPasteSilence; // from the last byte that came
+        } else if (!bytes.empty()) {
+            const auto tail = incomplete_tail(bytes);
+            if (tail == 0 || tail > kMaxPending) {
+                break;
+            }
+            until = until.value_or(now + kRestOfKey);
+        }
+        std::expected<bool, Error> ready = false;
+        do { // a resize interrupts the wait: that is no end of a paste
+            const auto wait =
+                until ? std::chrono::ceil<std::chrono::milliseconds>(*until - Clock::now())
+                      : timeout;
+            ready = wait_readable(fd, wait);
+        } while (pasting && ready && !*ready && Clock::now() < *until);
         if (!ready) {
             return std::unexpected(ready.error());
         }
         if (!*ready) {
             break; // nothing (more) arrived
         }
-        std::array<char, 256> buf{};
+        std::array<char, 4096> buf{};
         const auto n = ::read(fd, buf.data(), buf.size());
         if (n < 0) {
             if (errno == EINTR) {
@@ -349,44 +404,16 @@ std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::millisecon
                 Error{.code = Code::io, .message = "the terminal closed its input", .fix = ""});
         }
         bytes.append(buf.data(), static_cast<std::size_t>(n));
-        while (true) {
-            const auto at = bytes.find(pasting ? kPasteEnd : kPasteStart, scanned);
-            if (at == std::string::npos) {
-                break;
-            }
-            pasting = !pasting;
-            scanned = at + kPasteStart.size();
-        }
-        if (bytes.size() >= scanned + kPasteStart.size()) {
-            scanned = bytes.size() - (kPasteStart.size() - 1); // a mark may be cut here
-        }
-        if (pasting) {
-            wait = kPasteSilence;
-            rest_by.reset();
-            continue;
-        }
-        const auto tail = incomplete_tail(bytes);
-        if (tail == 0 || tail > kMaxPending) {
-            break;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (!rest_by) {
-            rest_by = now + kRestOfKey;
-        }
-        if (now >= *rest_by) {
-            break;
-        }
-        wait = std::chrono::ceil<std::chrono::milliseconds>(*rest_by - now);
     }
     return decode_keys(bytes);
 }
 
-std::expected<std::unique_ptr<TtyKeys>, Error> TtyKeys::open(int fd) {
+std::expected<std::unique_ptr<TtyKeys>, Error> TtyKeys::open(int fd, std::string typed) {
     auto raw = RawMode::enter(fd);
     if (!raw) {
         return std::unexpected(std::move(raw.error()));
     }
-    return std::make_unique<TtyKeys>(fd, std::move(*raw));
+    return std::make_unique<TtyKeys>(fd, std::move(*raw), std::move(typed));
 }
 
 } // namespace lol::ui

@@ -1704,11 +1704,18 @@ std::optional<Outcome> Session::refuse_run() {
 }
 
 Outcome Session::run_line(const std::string& line) {
+    return run_input(line, agent::parse_input(line, project_->commands, skills_.get()));
+}
+
+Outcome Session::run_text(const std::string& text) {
+    return run_input(text, {.kind = agent::Invocation::Kind::goal, .name = {}, .args = text});
+}
+
+Outcome Session::run_input(const std::string& line, const agent::Invocation& invocation) {
     title_session(line);
     if (auto refused = refuse_run()) {
         return std::move(*refused);
     }
-    const auto invocation = agent::parse_input(line, project_->commands, skills_.get());
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;
     // `/goal x` is a new goal; the same words without it are part of the one that is open.
     if (auto open = unfinished();

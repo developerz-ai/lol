@@ -56,6 +56,8 @@ public:
     // Starts `lol args…` and waits for the prompt. Call after any set-up of the repo or home.
     // `typed_ahead` reaches the terminal as soon as lol has it, before the prompt.
     void start(std::vector<std::string> args = {}, std::string_view typed_ahead = {});
+    // The same without waiting for the prompt: a picker may come first.
+    void launch(std::vector<std::string> args, std::string_view typed_ahead);
     // A line, then Enter; both wait until the editor reads the keyboard.
     void type(std::string_view line);
     void press(std::string_view keys);

@@ -81,6 +81,7 @@ TEST_CASE("e2e: a pasted block waits on the prompt with its line breaks until En
                                 "!touch pwned\nE\nlast\n <- here")) > 0);
     CHECK_FALSE(std::filesystem::exists(repl.root() / "pwned"));
     CHECK(repl.quit());
+    REQUIRE(repl.out().contains(kOff));
     CHECK(repl.out().rfind(kOff) > repl.out().rfind(kOn));
 }
 
@@ -101,6 +102,46 @@ TEST_CASE("e2e: a thousand pasted lines show as one mark and are sent whole", "[
     REQUIRE(repl.done());
     CHECK(repl.asked_with(in_json(numbered(1000, "\n") + " again")) > 0);
     CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a long paste that starts with a path or a command is neither", "[e2e]") {
+    Repl repl{answers(2)};
+    repl.start();
+    repl.press(paste("/usr/bin/ld: cannot find -lfoo\r" + numbered(20, "\r")) + "\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json("/usr/bin/ld: cannot find -lfoo\nline 1 ")) > 0);
+    repl.mark();
+    repl.press(paste("/feature PASTED\r" + numbered(20, "\r")) + "\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json("/feature PASTED\nline 1 ")) > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: pasted code keeps its indentation", "[e2e]") {
+    Repl repl{answers(1)};
+    repl.start();
+    repl.press(paste("    def f():\r        return 1") + "\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with(in_json("    def f():\n        return 1")) > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a paste before the picker of lol -r picks nothing", "[e2e]") {
+    ScriptedModel model = answers(2);
+    Repl repl{model};
+    for (const auto* const goal : {"first", "second"}) {
+        repl.start();
+        repl.type(goal);
+        REQUIRE(repl.done());
+        CHECK(repl.quit());
+    }
+    const auto asked = repl.asked().size();
+    const auto text = paste("1\r2\r" + numbered(8, "\r"));
+    repl.launch({"-r"}, text);
+    CHECK(repl.shows("1 2 line 1")); // the filter
+    CHECK(stays_quiet(repl, asked));
+    repl.press("\x1b");
+    CHECK(repl.left());
 }
 
 TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue that holds it",
@@ -148,8 +189,7 @@ TEST_CASE("e2e: a long paste still queued at /exit is there whole for lol -c", "
     REQUIRE(repl.shows("queued  [pasted"));
     CHECK(repl.quit());
     CHECK(repl.asked_with("line 50 ") == 0);
-    repl.start({"-c"});
-    repl.type("go on");
+    repl.start({"-c"}); // goes on by itself
     REQUIRE(repl.done());
     CHECK(repl.asked_with(in_json(numbered(50, "\n"))) > 0);
     CHECK(repl.quit());
@@ -236,6 +276,7 @@ TEST_CASE("e2e: every way out ends bracketed paste and gives the terminal back a
         repl.start();
         leave(repl);
         CHECK(repl.left());
+        REQUIRE(repl.out().contains(kOff));
         CHECK(repl.out().rfind(kOff) > repl.out().rfind(kOn));
     };
     check("/exit", [](Repl& r) { r.press("/exit\rand more\r"); });
@@ -286,6 +327,6 @@ TEST_CASE("e2e: lol init takes a pasted key as it is, and never shows it", "[e2e
         CHECK_FALSE(lol->out().contains(kOn));
         std::ifstream in{world.home() / ".lol" / "config.toml"};
         const std::string saved{std::istreambuf_iterator<char>{in}, {}};
-        CHECK(saved.contains("\"sk-pasted-key\""));
+        CHECK(saved.contains("key = 'sk-pasted-key'"));
     }
 }

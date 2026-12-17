@@ -45,7 +45,7 @@ TEST_CASE("ui keys: a paste is text, whatever is in it", "[ui]") {
         }
         return keys;
     };
-    CHECK(decode_keys("\x1b[200~1\r\x03\x1b[A\ré\r\x1b[201~") == pasted(U"1 é"));
+    CHECK(decode_keys("\x1b[200~1\r\x03\x1b[A\ré\r\x1b[201~") == pasted(U"1  é"));
     CHECK(decode_keys("\x1b[200~ab") == pasted(U"ab")); // its end never came
     CHECK(decode_keys("\x1b[200~\x1b[201~").empty());
     auto then_enter = pasted(U"x");

@@ -39,6 +39,8 @@ TEST_CASE("ui repl: classify commands, shell, mail and prompts", "[ui]") {
           Input{Input::Kind::mention, "worker:src/net", "use the pool", ""});
     CHECK(classify("@src/x.cpp explain this", agents) ==
           Input{Input::Kind::prompt, "", "@src/x.cpp explain this", ""});
+    CHECK(classify("    def f():\n        return 1\n", agents).text ==
+          "    def f():\n        return 1");
     CHECK(classify("fix the flaky test\n", agents) ==
           Input{Input::Kind::prompt, "", "fix the flaky test", ""});
 }
