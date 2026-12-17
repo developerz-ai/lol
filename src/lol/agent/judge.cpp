@@ -112,6 +112,10 @@ std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls, std::si
     return shown;
 }
 
+std::size_t command_max(std::string_view tool) {
+    return tool.starts_with("bash") ? kCommandMax : kArgsMax; // also one without an exit code
+}
+
 std::uint64_t fact_of(const CommandRecord& c) {
     return fnv1a(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
                              c.agent,
@@ -362,8 +366,7 @@ void CommandLog::record(CommandRecord record) {
     const auto fact =
         fact_of(record); // of the whole command: what differs in the middle is another
     // No more than the judge is ever shown: a `write` carries a whole file.
-    record.command = middle_cut(one_line(record.command),
-                                record.tool.starts_with("bash") ? kCommandMax : kArgsMax);
+    record.command = middle_cut(one_line(record.command), command_max(record.tool));
     std::scoped_lock lock(mu_);
     facts_.insert(fact);
     records_.push_back(std::move(record));
@@ -495,7 +498,7 @@ std::string Evidence::render() const {
                            c.agent,
                            bash ? "" : c.tool,
                            bash ? "" : " ",
-                           middle_cut(one_line(c.command), bash ? kCommandMax : kArgsMax),
+                           middle_cut(one_line(c.command), command_max(c.tool)),
                            bash               ? std::format("exit {}", c.exit_code)
                            : c.exit_code == 0 ? "ok"
                                               : "failed",

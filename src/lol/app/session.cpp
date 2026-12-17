@@ -1421,6 +1421,10 @@ std::vector<std::string> Session::agents() const {
 }
 
 std::expected<std::string, std::string> Session::mail(std::string_view to, std::string_view text) {
+    if (!text.empty() && (to == "main" || to == "all")) {
+        const std::scoped_lock lock(agent_mutex_);
+        asked_to_remove_.typed(text); // main reads it like a queued line
+    }
     return post_->send("user", to, text);
 }
 
