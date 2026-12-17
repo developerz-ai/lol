@@ -201,7 +201,7 @@ TEST_CASE("verdict table", "[tools][forge][verdict]") {
         {"a required review is missing",
          [](PrFacts& f) { f.review_decision = "REVIEW_REQUIRED"; },
          Verdict::unmergeable,
-         "required review"},
+         "GitHub requires a review that is missing"},
         {"a check list that did not page to its end is never green",
          [](PrFacts& f) { f.checks_incomplete = true; },
          Verdict::unmergeable,

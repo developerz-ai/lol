@@ -65,6 +65,22 @@ TEST_CASE("pr wait returns a task id and wakes once when the verdict leaves pend
     CHECK(w.h.agent.reminders->drain().empty());
 }
 
+TEST_CASE("pr wait sees a re-run of what never ran through, and wakes once",
+          "[tools][forge][concurrency]") {
+    WaitHarness w;
+    w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_infra.json"));
+    w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_infra.json"));
+    w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_pending.json"));
+    w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_green.json"));
+    w.gh.on({"run", "rerun", "777", "--failed"}, {.exit_code = 0, .out = "", .err = {}});
+    (void)w.h.call(lol::tools::forge::pr_tool(), {{"action", "wait"}, {"pr", 12}});
+    REQUIRE(run_until(w.h.io, [&] { return w.gh.state().live_waits() == 0; }));
+    const auto got = w.h.agent.reminders->drain();
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].find("verdict: green") != std::string::npos);
+    CHECK(w.gh.count("run rerun 777 --failed") == 1);
+}
+
 TEST_CASE("pr wait stops silently when the session ends", "[tools][forge][concurrency]") {
     WaitHarness w;
     w.gh.on_json({"api", "graphql", "number=12"}, gh_fixture("status_pending.json"));

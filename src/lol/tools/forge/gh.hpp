@@ -5,6 +5,7 @@
 // also carries the session's forge state (when each head was first seen, infra re-runs done, live
 // pr wait tasks), so that state lives exactly as long as the session.
 
+#include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/process.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -60,11 +61,26 @@ public:
     [[nodiscard]] std::chrono::system_clock::time_point first_seen(std::int64_t pr,
                                                                    const std::string& sha);
 
-    // infra verdict: a workflow run's failed jobs are re-run once, never twice. claim_rerun
-    // reserves the run before the request (false: already re-run, or another call is re-running
-    // it now); a request gh refused gives the claim back so a later status retries.
-    [[nodiscard]] bool claim_rerun(std::int64_t run);
+    // A workflow run's failed jobs are re-run once, never twice. claim_rerun reserves the run
+    // before the request, for these jobs (false: already re-run, or another call is re-running it
+    // now); a request gh refused gives the claim back so a later status retries.
+    struct Rerun {
+        std::chrono::system_clock::time_point at;
+        std::string jobs;           // what was red: "test (linux), lint"
+        std::set<std::int64_t> ids; // the same as job ids: a re-run job gets a new one
+    };
+
+    [[nodiscard]] bool claim_rerun(std::int64_t run, std::string jobs, std::set<std::int64_t> ids);
     void release_rerun(std::int64_t run);
+    [[nodiscard]] std::optional<Rerun> rerun_of(std::int64_t run) const;
+
+    // What a failed job's log told: it never changes, and a wait asks again every poll.
+    void note_judged(std::int64_t job, Blame blame);
+    [[nodiscard]] std::optional<Blame> judged(std::int64_t job) const;
+
+    // Did this review bot let a head of the PR pass? It is not waited for again then.
+    void note_absent(std::int64_t pr, const std::string& bot, bool absent);
+    [[nodiscard]] bool was_absent(std::int64_t pr, const std::string& bot) const;
 
     [[nodiscard]] std::shared_ptr<WaitHandle> add_wait(std::string id);
     [[nodiscard]] std::size_t live_waits() const;
@@ -82,7 +98,9 @@ public:
 private:
     mutable std::mutex mutex_;
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
-    std::set<std::int64_t> reran_; // claimed or done: either way, never requested a second time
+    std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
+    std::map<std::int64_t, Blame> judged_;
+    std::set<std::pair<std::int64_t, std::string>> absent_;
     std::vector<std::shared_ptr<WaitHandle>> waits_;
 };
 

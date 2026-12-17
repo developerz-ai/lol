@@ -1,0 +1,137 @@
+[
+ {
+  "from": "review",
+  "refuses": true,
+  "body": "Copilot was unable to review this pull request because the user who requested the review has insufficient remaining quota. Try requesting a review at a lower effort level.\n\nAn organization owner can choose the repository organization as the billing source for reviews requested by members with a paid Copilot license. [Learn about Copilot code review billing](https://example.com/x)."
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "<!-- ccr-overview-v2 -->\n\n### 🔵 Needs a closer look\n\nHuman assessment is needed because the route classification also captures a non-initiating statistics query, replacing its existing 429/503 retries with an immediate BackpressureError.\n\n**No open issues** 🎉\n\n<details>\n<summary><strong>2 resolved since last review</strong></summary>\n\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://example.com/x\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://example.com/x\"><img src=\"https://e"
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "> [!NOTE]\n> Copilot was unable to run its full agentic suite in this review.\n\n<!-- ccr-overview-v2 -->\n\n## Copilot review overview\n\n<details open>\n<summary><strong>2 open issues</strong></summary>\n\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://example.com/x\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://example.com/x\"><img src=\"https://example.com/x\" alt=\"High severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [`fixedOffsetTimeZoneId()` returns `int16_t` but does n"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "Sorry @user, Sourcery didn't review this pull request. You've used all 10,000 of your free open source reviewed lines for this month.\n\nIf you need more lines, [choose a plan](https://example.com/x), or wait until 1 January 2027."
+ },
+ {
+  "from": "review",
+  "refuses": true,
+  "body": "**Sorry @user, this pull request is too large to review**\n\nIt changes 999 files. Sourcery can review pull requests with up to 300 changed files."
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "Hey - I've found 1 issue\n\n**Fixed security issues**:\n- electron ([link](https://example.com/x))\n\n### Sourcery assessment\n\n**Approval pending.** 1 finding to address first.\n\nBlocking findings: `package.json:72`\n\n***\n\n<details>\n<summary>Sourcery is free for open source - if you like our reviews please consider sharing them ✨</summary>\n\n- [X](https://example.com/x)\n- [Mastodon](https://example.com/x"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- review_stack_entry_start -->\n\n<a href=\"https://example.com/x\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://example.com/x\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://example.com/x\"><img src=\"https://example.com/x\" alt=\"Explain Change →\" height=\"32\"></picture></a>\n\n<!-- review_stack_entry_end -->\n<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n\n> [!WARNING]\n> ## Review limit reached\n> \n> You've used all free OSS reviews for now. Wait for the free limit to reset to keep reviewing this public repository.\n> \n> **Next included review available in 17 minutes.**\n> \n> [Check out review usage here](https://example.com/x).\n> \n"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n\n> [!IMPORTANT]\n> ## Review skipped\n> \n> Auto reviews are disabled on base/target branches other than the default branch.\n> \n> \n> \n> Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbi"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n\n> [!IMPORTANT]\n> - [ ] <!-- {\"checkboxId\":\"0\"} --> Trigger review\n> \n> This repository does not receive automatic reviews because it has fewer than 10 stars.\n> \n> <details>\n> <summary><strong><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://example.com/x\"><img src=\"https://example.com/x\" width=\"16\" height=\"16\" align=\"absmiddle\" alt=\"\"></picture> Run configuration</strong></summary>\n> <dl>\n> <dd>\n> <br>\n> \n> - **Source mode**: Auto\n> - **Repository**: Unavailable\n> - **Branch**: Unavailable\n> - **File**: No configuration"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n\n> [!IMPORTANT]\n> ## Draft PR not reviewed\n> \n> Draft PRs are not automatically reviewed by default.\n> \n> - [ ] <!-- {\"checkboxId\":\"0\"} --> Trigger a manual review\n> \n> To automatically review draft PRs, update your CodeRabbit configuration:\n> \n> ```yaml\n> reviews:\n>   auto_review:\n>     drafts: true\n> ```\n\n<!-- end of auto-generated comment: skip review by coderabbit.ai -->\n\n<!-- autopilot:start -->\n- [ ] <!-- {\"checkboxId\":\"0\"} --> <strong title=\"Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts\">Autofix</strong> · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts\n<!-- autopilot:end"
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n\n## Review comments\n\n#### Architecture Findings\n\n<dl><dd>\n\n<details>\n<summary>&nbsp;&nbsp;<sub><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://example.com/x\" /><source media=\"(prefers-color-scheme: light)\" srcset=\"https://example.com/x\" /><img width=\"37\" height=\"16\" alt=\"Minor\" src=\"https://example.com/x\" /></picture></sub> · 2 · 1 also inline</summary>\n\n<dl><dd>\n\n<sub><picture><source media=\"(prefers-color-scheme: dar"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- qodo:billing-blocked -->\n\n**ⓘ Qodo reviews are paused because your trial has ended.** Ask your workspace admin to add credits to resume reviews. [Manage billing](https://example.com/x)"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- qodo:billing-blocked -->\n\n**ⓘ Qodo reviews are paused because the subscription is no longer active.** Ask your workspace admin to reactivate the subscription to resume reviews. [Manage billing](https://example.com/x)"
+ },
+ {
+  "from": "comment",
+  "refuses": false,
+  "body": "<h3>Code Review by Qodo</h3>\n\n<code>🐞 Bugs (0)</code>  <code>📘 Rule violations (1)</code>  <code>📎 Requirement gaps (0)</code>  <code>📜 Skill insights (0)</code>\n\n<img src=\"https://example.com/x\" height=\"10%\" alt=\"Grey Divider\">\n\n<br/>\n\n<img src=\"https://example.com/x\" height=\"20px\" alt=\"Action required\">\n\n<details>\n<summary>  1.  <s>Vertex response blocks can bypass high risk</s> <code>✓ Resolved</code> <code>Bug</code> <code>Correctness</code></summary>\n\n<br/>\n\n<p><b>Resolving commit:</b> <a href=\"https://example"
+ },
+ {
+  "from": "comment",
+  "refuses": false,
+  "body": "<h2>Confidence Score: 5/5</h2>\n\n<sub>Reviews (1) · Last reviewed commit: "
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "> [!IMPORTANT]\n> **Looks good to me!  :+1:**\n> <details>\n> <summary>Reviewed everything up to 0000000000000000000000000000000000000000 in <ellipsistime>26 seconds</ellipsistime>. Click for details.</summary> \n> \n> - Reviewed `13` lines of code in `1` files\n> - Skipped `0` files when reviewing.\n> - Skipped posting `1` draft comments. View those below.\n> - Modify your [settings](https://example.com/x) and [rules](https://example.com/x) to customize what types of comments Ellipsis leaves. And don't forget to react wit"
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "<!-- BUGBOT_REVIEW -->\n✅ Bugbot reviewed your changes and found no new issues!\n\n_Comment `@cursor review` or `bugbot run` to trigger another review on this PR_\n\n<sup>Reviewed by [Cursor Bugbot](https://example.com/x) for commit 0000000000000000000000000000000000000000. Configure [here](https://example.com/x).</sup>"
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "<!-- dz-reviewed-head: 0000000000000000000000000000000000000000 -->\n\n**Verdict: Approved.** Posted as a comment: the reviewer is the author of this pull request, and a self-review cannot approve or block.\n\n**Review summary**: 2 file(s), 0 finding(s).\n\nThe parity test now checks that the scripts stage invokes both site commands and that no separate site stage exists. No blocking issues in this revision.\n\nReviewed with gpt-6.2-sol\n<!-- dz-review-final: rvo_43a41289c10c49529e2fcd518e2be7be -->\n<!-- dz-held-findings:co"
+ },
+ {
+  "from": "check title",
+  "refuses": true,
+  "body": "Review rate limited"
+ },
+ {
+  "from": "check title",
+  "refuses": true,
+  "body": "Review skipped: incremental reviews are disabled"
+ },
+ {
+  "from": "check title",
+  "refuses": false,
+  "body": "Base review"
+ },
+ {
+  "from": "check title",
+  "refuses": false,
+  "body": "Bugbot Review"
+ },
+ {
+  "from": "check title",
+  "refuses": false,
+  "body": "Reviewed: nothing blocking"
+ },
+ {
+  "from": "check title",
+  "refuses": false,
+  "body": "✅ Completed successfully"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "You have reached your Codex usage limits for code reviews. You can see your limits in the [Codex usage dashboard](https://example.com/x)."
+ },
+ {
+  "from": "review",
+  "refuses": false,
+  "body": "<!-- ccr-overview-v2 -->\n\n### 🟢 Approval recommended\n\nNo active review issues remain for the registry URL restoration.\n\n**No open issues** 🎉\n\n<details>\n<summary><strong>2 files not reviewed</strong></summary>\n\n<ul>\n<li><strong><code>site/package-lock.json</code></strong>: Generated file</li>\n</ul>\n</details>"
+ },
+ {
+  "from": "comment",
+  "refuses": true,
+  "body": "<!-- codex-pull-request-review-summary -->\n<details>\n<summary><strong>Codex Review Summary</strong>: ❌ Failed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ❌ **Failed** <relative-time datetime=\"2026-12-16T22:22:36.907905Z\">2026-12-16T22:22:36.907905Z</relative-time><br/>We couldn’t complete this review. Comment `@codex review` to try again. | `9a297bb` | PR opened |"
+ }
+]

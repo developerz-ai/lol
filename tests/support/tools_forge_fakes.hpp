@@ -75,8 +75,8 @@ public:
     }
 
     std::vector<std::vector<std::string>> calls;
-    // gh 2.107.0 prints no raw body with escape sequences unless it is told to; an older gh does
-    // not know the flag.
+    // gh since 2.97.0 prints no raw body with escape sequences unless it is told to; an older gh
+    // does not know the flag.
     bool guards_escapes = true;
 
     // A call whose argv contains `needle` is answered only after `delay` on the caller's executor,
@@ -122,7 +122,8 @@ public:
                                                     std::string(2000, '-'))};
             }
             if (guards_escapes && !flagged && args.front() == "api" && out.exit_code == 0 &&
-                !out.out.starts_with('{') && out.out.contains('\x1b')) {
+                joined.ends_with("/logs") &&
+                (out.out.contains('\x1b') || out.out.contains("\xc2\x9b"))) {
                 co_return Output{.exit_code = 1,
                                  .out = {},
                                  .err = "the response contains terminal escape sequences; pass "
