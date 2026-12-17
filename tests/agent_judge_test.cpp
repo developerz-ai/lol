@@ -117,7 +117,8 @@ TEST_CASE("run: the judge's answer to wait holds while nothing else is new", "[a
                 suite.reset();
             });
         }
-        return FakeProvider::Reply(say(turns < 3 ? "Waiting for the suite." : kReport));
+        return FakeProvider::Reply(
+            say(std::string(turns < 3 ? "Waiting for the suite." : kReport)));
     });
     rig.judge_model.respond([&](const auto&) {
         if (turns == 1) {
