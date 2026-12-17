@@ -282,6 +282,26 @@ TEST_CASE("stream: an escaped key inside an upstream's raw text is not spelled o
     CHECK_FALSE(describe(r.error()).contains("sk-test-0123456789"));
 }
 
+TEST_CASE("stream: a key escaped in the error's own message or code stays hidden",
+          "[provider][error]") {
+    for (const auto* body :
+         {R"({"error":{"message":"invalid key AbCdEf\/GhIjKlMn0123","code":401}})",
+          R"({"error":{"message":"invalid key","code":"AbCdEf\/GhIjKlMn0123"}})",
+          R"({"error":{"message":"invalid key Ab\u0043dEf/GhIjKlMn0123"}})"}) {
+        CAPTURE(body);
+        FakeTransport transport;
+        transport.push(response(401, body));
+        auto ep = chat_endpoint();
+        ep.key = "AbCdEf/GhIjKlMn0123";
+        Provider p(ep, {.transport = transport});
+        RecordingSink sink;
+        const auto r = run(p.stream(hello(), sink));
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(describe(r.error()).contains("AbCdEf/GhIjKlMn0123"));
+        CHECK(describe(r.error()).contains("invalid key"));
+    }
+}
+
 TEST_CASE("stream: a key with a slash, escaped as \\/ in an upstream's raw text, stays hidden",
           "[provider][error]") {
     FakeTransport transport;
