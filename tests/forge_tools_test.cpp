@@ -702,6 +702,7 @@ TEST_CASE("plain_text leaves nothing a terminal would obey", "[tools][forge]") {
     CHECK(forge::plain_text("10%\r20%\r\nok\r\n") == "10%\n20%\nok\n");
     CHECK(forge::plain_text("a\x1b]never closed\nnext") == "a\nnext"); // the rest is not lost
     CHECK(forge::plain_text("a\x1b]never closed\rerror: b") == "a\nerror: b");
+    CHECK(forge::plain_text("a\x1b]0;t\x1b[31merror: b\n") == "aerror: b\n");
     CHECK(forge::plain_text("a\x1b(\nerror: b") == "a\nerror: b");
     CHECK(forge::plain_text("a\x1b(é") == "aé");
     CHECK(forge::plain_text("a\x1b") == "a");
@@ -711,6 +712,8 @@ TEST_CASE("plain_text leaves nothing a terminal would obey", "[tools][forge]") {
                             "31mb") == "a\xc2"
                                        "31mb");
     CHECK(forge::plain_text("é 漢 ✗ 🎉 \xff") == "é 漢 ✗ 🎉 \xff");
+    CHECK(forge::plain_text("\xe0\x9f\xa0 \xed\xa0\x80 \xf0\x8f\x80\x80 \xf4\x90\x80\x80") ==
+          "\xe0\xa0 \xed\xa0 \xf0 \xf4"); // these only look like characters
     // A control byte of an 8-bit terminal, in no character: what it starts is only text then.
     CHECK(forge::plain_text("a\x9b"
                             "31mb\xe2\x9c") == "a31mb\xe2");

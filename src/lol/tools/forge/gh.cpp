@@ -222,6 +222,13 @@ std::size_t character_length(std::string_view s, std::size_t at) {
                                : in_range(lead, 0xf0, 0xf4) ? 4
                                                             : 0;
     const auto rest = s.substr(at).substr(0, length);
+    // Written longer than needed, a surrogate, or past the last character: the second byte tells.
+    if (rest.size() > 1 && ((lead == '\xe0' && in_range(rest[1], 0x80, 0x9f)) ||
+                            (lead == '\xed' && in_range(rest[1], 0xa0, 0xbf)) ||
+                            (lead == '\xf0' && in_range(rest[1], 0x80, 0x8f)) ||
+                            (lead == '\xf4' && in_range(rest[1], 0x90, 0xbf)))) {
+        return 0;
+    }
     return rest.size() == length &&
                    std::ranges::all_of(rest.substr(std::min<std::size_t>(1, length)),
                                        [](char c) { return in_range(c, 0x80, 0xbf); })
@@ -257,6 +264,9 @@ std::size_t escape_length(std::string_view s, std::size_t at) {
             }
             if (s.substr(end).starts_with("\x1b\\") || s.substr(end).starts_with("\xc2\x9c")) {
                 return end + 2 - at;
+            }
+            if (s[end] == '\x1b') {
+                break; // never closed: the next sequence begins
             }
         }
         return end - at;
@@ -303,7 +313,7 @@ run_text(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
 
 asio::awaitable<std::expected<std::string, std::string>>
 run_raw(GhRunner& gh, std::string path, const std::filesystem::path& cwd) {
-    // gh refuses a raw body with escape sequences since 2.107.0, and every Actions log has some.
+    // gh refuses a raw body with escape sequences since 2.97.0, and every Actions log has some.
     std::vector<std::string> args{"api", path, "--allow-escape-sequences"};
     const auto label = describe(args);
     auto r = co_await gh.run(std::move(args), {}, cwd);
