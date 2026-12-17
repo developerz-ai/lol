@@ -81,6 +81,12 @@ public:
         resumed_providers_.insert(std::move(provider));
     }
 
+    // The resumed run ended or gave way to another goal: its providers must answer again first.
+    void stop_waiting_from_start() {
+        const std::scoped_lock lock(mutex_);
+        resumed_providers_.clear();
+    }
+
     // From the catalog, which is read once per provider when it is not loaded yet, for at most a
     // few seconds: an endpoint that lists nothing must not hold a turn.
     boost::asio::awaitable<agent::ModelLimits> limits(std::string model) override;

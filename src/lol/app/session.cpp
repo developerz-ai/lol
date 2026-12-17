@@ -1044,6 +1044,7 @@ std::expected<void, Error> Session::open_record() {
             resumed_ ? split_ref(unfinished_->model.empty() ? still->model : unfinished_->model)
                      : std::nullopt) {
         hub_->wait_from_start(ref->provider);
+        resumed_goal_ = unfinished_->goal;
     }
     main_tools_.toolbox->state("main").todo = std::move(work.todo);
     auto stored = store::messages::list(*db_, session_id_);
@@ -1540,6 +1541,10 @@ std::optional<Unfinished> Session::unfinished() const {
 
 void Session::set_unfinished(std::optional<Unfinished> run) {
     const std::scoped_lock lock(agent_mutex_);
+    if (resumed_goal_ && (!run || run->goal != *resumed_goal_)) {
+        hub_->stop_waiting_from_start(); // a new goal may name a host that never answered
+        resumed_goal_.reset();
+    }
     unfinished_ = std::move(run);
 }
 

@@ -527,6 +527,8 @@ private:
     std::string end_status_;           // what its status is to be, when it is not
     agent::CompactPolicy autocompact_; // guarded by agent_mutex_
     std::function<void()> waker_;      // guarded by agent_mutex_
+    // The goal of the run resumed from lol.db, while its provider is waited for from the start.
+    std::optional<std::string> resumed_goal_; // guarded by agent_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more

@@ -365,6 +365,18 @@ TEST_CASE("hub: a provider that never replied is not waited for", "[app][provide
     CHECK(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
 }
 
+TEST_CASE("hub: once the resumed run gives way, its provider must answer again first",
+          "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    hub.wait_from_start("openrouter");
+    hub.stop_waiting_from_start();
+    down(r, 5);
+    const auto failed = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error().message.contains("no reply yet from openrouter.ai"));
+}
+
 TEST_CASE("hub: what waiting cannot cure comes back at once, in the middle of a run too",
           "[app][provider]") {
     Rig r;
