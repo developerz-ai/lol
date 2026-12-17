@@ -5,17 +5,16 @@ lol takes its pull requests to the merge by itself. This needs a GitHub remote a
 ## What it does
 1. Opens the pull request, ready for review.
 2. Waits for CI. No model is called meanwhile.
-3. CI is red: reads the failed log, fixes the cause, pushes, waits again.
+3. CI is red: reads the failed log, fixes the cause, pushes, waits again. A job that failed through no fault of the change (an outage, a runner that never started) is re-run once instead.
 4. Reviewers left comments, people or bots: checks each against the code, fixes it or answers why not, and resolves the thread.
 5. Merges (squash) once every check is green, every thread is resolved and GitHub allows it.
 
-If a bot usually reviews your pull requests, lol waits for its review too, up to 15 minutes after the checks finished.
+If a bot usually reviews your pull requests, lol waits for its review too, up to 15 minutes after the checks finished (30 while the bot's own check runs). If it does not come, or says it did not review (out of quota, paused, too large), lol has its own review agent read the diff, fixes what matters, merges, and says so in the report.
 
 ## When it stops
 lol does not merge past your branch rules. It reports the pull request as blocked when:
 
-- a person has to approve it;
-- the review bot never came. You can tell lol to merge without that review; it won't do so on its own;
+- a person has to approve it, or asked for changes;
 - a required check can't be fixed from the code.
 
 Approve or fix what it names, then type a line such as "go on".

@@ -36,7 +36,7 @@ That matters for **files you have changed but not committed**. lol refuses `git 
 So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 
 ## Limits you will notice
-- **The judge now and then accepts a wrong answer**, even when what lol read shows that it is wrong: it says a file defines 6 functions, and the file has 2. If a number or a name matters, check it, or ask lol to show where it comes from.
+- **The judge is a model, and can be wrong.** It holds the report against what lol read, but a claim about something no command showed can pass. If a number or a name matters, check it, or ask lol to show where it comes from.
 - **Your provider sees what lol sees.** If a command prints a password or a file contains one, it is sent to the model. lol only keeps your provider keys out of its own logs, database and screen.
 - **The report can miss a check** that a shell line hides, such as `make test | tail`.
 - **A branch is named after the worktree.** Don't put anything secret into `lol -w <name>`.
