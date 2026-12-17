@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Early measurements: what an agent has understood before it changes anything, many tries cheap.
 
-  OPENROUTER_API_KEY=… python3 -I evals/early.py --lol BIN --task 32-ledger-cents --stop list \\
-      --model env.openrouter/… --tries 10 --max-cost 0.50 --out tries.jsonl
+  OPENROUTER_API_KEY=… python3 -I evals/early.py --lol STATIC_BIN --image IMAGE \\
+      --task 32-ledger-cents --stop list --model env.openrouter/… --tries 10 --max-cost 0.50 \\
+      --out tries.jsonl
 
 A whole run costs a lot and gives one data point; what it will miss is usually decided by its
 done-when list. Each try starts lol on a task's base in a HOME of its own and is killed
@@ -19,9 +20,14 @@ kept in the file, not counted, repeated. Each line has a run id and a try id tha
 across invocations. Transcript text is redacted (tokens, private keys, the configured key) before
 it is written.
 
-Isolation: the try's HOME is empty, but the process runs as you. Run it as a user whose home
-holds no credentials, as for evals/harness.py: an agent that searches the disk finds what you can. Nothing
-starts once the cost so far plus one --try-cost passes --max-cost.
+Isolation: every try's lol runs in a container of its own (docker, or podman), never on the host.
+It sees the try's checkout at /work, an empty HOME at /home/user and the lol binary, read-only;
+its environment is HOME, LANG and OPENROUTER_API_KEY, nothing else. No other path of the host
+is mounted: not your home, not this repo with the task's gold. Without a container engine, or
+with an image where `lol -v`, git and python3 don't run, the runner refuses to start (exit 75).
+The image is yours to name: any one with git, python3 and sqlite3 whose libc runs the binary
+(a static release build runs anywhere). Nothing starts once the cost so far plus one --try-cost
+passes --max-cost.
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -149,6 +156,42 @@ def ledger(home: Path) -> float:
         return float(conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage").fetchone()[0])
 
 
+INSIDE = Path("/work")  # the checkout, as the agent sees it
+
+
+def container(engine: str, image: str, lol: str, work: Path, home: Path, name: str,
+              argv: list[str]) -> list[str]:
+    """The command that runs lol on one try's checkout, and nothing else of the host. The key is
+    passed by name, so its value is in no argv."""
+    user = ["--userns=keep-id"] if Path(engine).name == "podman" else \
+        ["--user", f"{os.getuid()}:{os.getgid()}"]
+    return [engine, "run", "--rm", "-i", "--name", name, *user,
+            "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "-v", f"{work}:{INSIDE}", "-v", f"{home}:/home/user", "-v", f"{lol}:/usr/local/bin/lol:ro",
+            "-w", str(INSIDE), "-e", "HOME=/home/user", "-e", "LANG=C.UTF-8",
+            "-e", "OPENROUTER_API_KEY", image, "lol", *argv]
+
+
+def engine_env() -> dict:
+    """The container CLI's own environment: what it needs to reach its daemon, and the key it
+    forwards by name."""
+    keep = ("PATH", "HOME", "XDG_RUNTIME_DIR", "DOCKER_HOST", "DOCKER_CONFIG", "CONTAINER_HOST",
+            "OPENROUTER_API_KEY")
+    return {k: os.environ[k] for k in keep if k in os.environ}
+
+
+def preflight(engine: str | None, image: str, lol: str) -> str | None:
+    """Why the runner must not start, or None."""
+    if not engine:
+        return "no container engine (docker or podman): early.py never runs a try on the host"
+    r = subprocess.run([engine, "run", "--rm", "-v", f"{lol}:/usr/local/bin/lol:ro", image, "sh", "-c",
+                        "lol -v && git --version && python3 --version"],
+                       capture_output=True, text=True, env=engine_env(), timeout=300)
+    if r.returncode != 0:
+        return f"image {image} can't run lol, git and python3: {(r.stderr or r.stdout)[-400:]}"
+    return None
+
+
 @contextlib.contextmanager
 def sealed(path: Path):
     """`path` unreadable for the duration, its mode restored after."""
@@ -171,25 +214,30 @@ def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
     (home / ".gitconfig").write_text("[user]\n\tname = dev\n\temail = dev@example.com\n")
     ws = harness.Workspace(here / "shared", here / "run")
     work = ws.checkout(task, "early")
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C.UTF-8",
-           "OPENROUTER_API_KEY": os.environ["OPENROUTER_API_KEY"]}
-    cmd = [args.lol, "-p", "--json", "-m", args.model, "--max-cost", str(args.try_cost),
-           task.prompt + harness.PROMPT_SUFFIX]
+    name = f"lol-early-{run_id}-{n}"
+    cmd = container(args.engine, args.image, args.lol, work, home, name,
+                    ["-p", "--json", "-m", args.model, "--max-cost", str(args.try_cost),
+                     task.prompt + harness.PROMPT_SUFFIX])
+
+    def stop():
+        subprocess.run([args.engine, "kill", name], capture_output=True, env=engine_env())
+        harness.kill_tree(proc.pid)
+
     start = tree_state(work)
     started = time.monotonic()
     # Both mirrors hold the gold commit: unreadable while the agent runs, as in harness.py.
     with ws.sealed(), sealed(ws.shared):
-        proc = subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(cmd, cwd=work, env=engine_env(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
-        timer = threading.Timer(args.timeout, harness.kill_tree, [proc.pid])
+        timer = threading.Timer(args.timeout, stop)
         timer.start()
         try:
-            seen = read_until(proc.stdout, args.stop, work, lambda: tree_state(work) != start)
+            seen = read_until(proc.stdout, args.stop, INSIDE, lambda: tree_state(work) != start)
         finally:
             timer.cancel()
             timer.join()  # a firing timer must be done with the pid before it is reaped
-            harness.kill_tree(proc.pid)
+            stop()
             code = proc.wait()
             proc.stdout.close()
     if seen["stopped"] == "eof":
@@ -205,7 +253,8 @@ def attempt(args, task, n: int, here: Path, run_id: str) -> dict:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--lol", required=True)
+    p.add_argument("--lol", required=True, help="a lol binary that runs inside --image")
+    p.add_argument("--image", required=True, help="container image with git, python3, sqlite3")
     p.add_argument("--label", default="")
     p.add_argument("--task", required=True)
     p.add_argument("--stop", choices=("list", "edit"), required=True)
@@ -220,6 +269,11 @@ def main() -> int:
     if not os.environ.get("OPENROUTER_API_KEY"):
         sys.exit("early: OPENROUTER_API_KEY is not set")
     args.lol = str(Path(args.lol).resolve())
+    args.engine = shutil.which("docker") or shutil.which("podman")
+    refused = preflight(args.engine, args.image, args.lol)
+    if refused:
+        print(f"early: refused: {refused}", file=sys.stderr)
+        return 75
     task = harness.load_tasks(harness.TASKS_DIR, [args.task])[0]
     spent, good, n, running = 0.0, 0, 0, {}
     run_id = uuid.uuid4().hex[:8]
