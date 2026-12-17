@@ -9,7 +9,7 @@
 1. `GET https://api.github.com/repos/developerz-ai/lol/releases/latest` (or `--pre`: the newest of `/releases`, pre-releases included). `GITHUB_TOKEN` is sent to the API only.
 2. Same or older version → "up to date", exit 0. A package-managed path (`/usr/bin`, `/nix/store`, snap, Homebrew) → "update lol with <manager>"; an unwritable dir → `fix: sudo lol update`.
 3. Download `SHA256SUMS` + `.sig` and verify the Ed25519 signature against the compiled-in key, then the `.gz` for this os/arch against the signed sum; decompress (CRC and size checked against the gzip trailer, which the inflater may read into) next to the binary as `.lol.update.<pid>`, fsync, and smoke-test `--version`.
-4. `rename(.lol.update.<pid>, lol)` (atomic on the same fs) + fsync the dir; print old → new + the opening of the release notes: at most 8 non-empty lines, cut where a section, list item or paragraph starts and never right after a heading, then `…full notes: <release page>` when anything was cut. Any failure leaves the old binary and no temp file.
+4. `rename(.lol.update.<pid>, lol)` (atomic on the same fs) + fsync the dir; print old → new + the opening of the release notes: at most 8 non-empty lines, cut where a section, list item or paragraph starts and never right after a heading (a first block longer than 8 lines is cut at 8), then `…full notes: <release page>` when anything was cut. Any failure leaves the old binary and no temp file.
 - Passive check once a day (timestamp in `lol.db kv`), one dim line in the REPL banner: `lol 0.4.0 available · lol update`. Never auto-installs. Off with `LOL_NO_UPDATE_CHECK=1`.
 
 ## Site — GitHub Pages, a Bun script

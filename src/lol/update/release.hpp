@@ -51,7 +51,8 @@ struct Release {
 
 // The opening of the release notes, for the post-update message: at most `max_lines` non-empty
 // lines, cut where a section, list item or paragraph starts and never right after a heading;
-// when anything was cut, a last line points to `page` for the rest.
+// one block longer than the limit is cut at the limit. When anything was cut, a last line points
+// to `page` for the rest.
 [[nodiscard]] std::string
 notes_head(std::string_view notes, std::size_t max_lines, std::string_view page);
 

@@ -163,7 +163,8 @@ struct NoteLine {
 };
 
 bool is_heading(std::string_view line) {
-    return line.starts_with('#');
+    const auto indent = line.find_first_not_of(' ');
+    return indent <= 3 && line.substr(indent).starts_with('#'); // an ATX heading
 }
 
 bool is_list_item(std::string_view line) {
@@ -188,7 +189,9 @@ std::string notes_head(std::string_view notes, std::size_t max_lines, std::strin
             after_blank = true;
             continue;
         }
-        lines.push_back({line, after_blank || is_heading(line) || is_list_item(line)});
+        // An indented line after a blank one continues the list item above it.
+        const bool paragraph = after_blank && !line.starts_with(' ') && !line.starts_with('\t');
+        lines.push_back({line, paragraph || is_heading(line) || is_list_item(line)});
         after_blank = false;
     }
     std::size_t keep = lines.size();

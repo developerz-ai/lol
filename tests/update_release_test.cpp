@@ -88,6 +88,13 @@ TEST_CASE("notes_head cuts at a list item or paragraph, not inside one", "[updat
           "p1 a\np1 b\n…full notes: " + std::string{kPage} + "\n");
 }
 
+TEST_CASE("notes_head knows indented headings and indented paragraphs inside an item", "[update]") {
+    CHECK(notes_head("a\n- b\n  ## Fixed\n- c\n", 3, kPage) ==
+          "a\n- b\n…full notes: " + std::string{kPage} + "\n");
+    CHECK(notes_head("- first\n- second\n  a\n  b\n\n  continued\n", 4, kPage) ==
+          "- first\n…full notes: " + std::string{kPage} + "\n");
+}
+
 TEST_CASE("notes_head drops a trailing heading even inside one long block", "[update]") {
     // No boundary inside the limit but the heading itself: the heading goes, the block stays cut.
     CHECK(notes_head("a\nb\nc\n# H\nd\n", 4, kPage) ==
