@@ -36,14 +36,15 @@ it.
 Spend: a paid run needs --max-cost, a hard cap on what the judge's calls cost. Before each call
 the most it can cost is held against the cap: the model's OpenRouter prices (fetched at start; a
 model without them is refused) times the request's bytes (a token is at least one byte) and its
-max_tokens (set on the request), plus the per-request price. When the call ends the hold is
+max_tokens (set on the request), plus the per-request price; the request carries those prices as
+OpenRouter's provider.max_price, so no dearer endpoint serves it. When the call ends the hold is
 settled with OpenRouter's own usage.cost. A call that does not fit waits for the calls in flight
 to settle, and goes out only if it fits then; a case is skipped only when nothing is in flight
 and the spend leaves no room. A call whose cost is not reported, or is more than was held, stops
-all further calls and fails the run. The key is read from OPENROUTER_API_KEY, sent to openrouter.ai only
-(redirects are refused, so it follows no other host), never printed, and never in the
-environment of git or lol. The fake provider answers only requests that carry this run's own
-random token, so no other local process can spend through it.
+all further calls and fails the run. The key is read from OPENROUTER_API_KEY, sent to
+openrouter.ai only (redirects are refused, so it follows no other host), never printed, and
+never in the environment of git or lol. The fake provider answers only requests that carry this
+run's own random token, so no other local process can spend through it.
 """
 
 from __future__ import annotations
@@ -335,50 +336,64 @@ def judge_marker() -> str:
     return first.split(".")[0]
 
 
+NANO = 1_000_000_000  # spend is counted in whole nano-dollars: exact, no float residue
+
+
 class Spend:
     """What the judge's calls cost, against the cap: the most a call can cost is held before it
-    goes out and settled with the reported cost after it. Thread-safe."""
+    goes out and settled with the reported cost after it. Thread-safe; counted in nano-dollars,
+    a bound rounded up."""
 
     def __init__(self, cap: float):
         if not (math.isfinite(cap) and cap > 0):
             raise EvalError(f"--max-cost must be a positive number of dollars, not {cap}")
-        self.cap = cap
-        self.spent = 0.0
-        self.held = 0.0
+        self._cap = math.floor(cap * NANO)
+        self._spent = 0
+        self._held = 0
         self.refused = 0
         self.unknown = 0  # calls whose cost was not reported, or passed their hold
         self._cv = threading.Condition()
 
-    def hold(self, bound: float) -> bool:
-        """Holds `bound` for one call; waits while calls in flight may free room."""
-        with self._cv:
-            # Wait only while the calls in flight, once settled, may leave room for this one.
-            while (not self.unknown and self.held and self.spent + bound <= self.cap
-                   and self.spent + self.held + bound > self.cap):
-                self._cv.wait()
-            if self.unknown or self.spent + self.held + bound > self.cap:
-                self.refused += 1
-                return False
-            self.held += bound
-            return True
+    @property
+    def cap(self) -> float:
+        return self._cap / NANO
 
-    def settle(self, bound: float, cost: float | None) -> None:
+    @property
+    def spent(self) -> float:
+        return self._spent / NANO
+
+    def hold(self, bound: float) -> int | None:
+        """Holds `bound` for one call and returns the hold, or None when refused; waits while
+        the calls in flight, once settled, may leave room for this one."""
+        need = math.ceil(bound * NANO)
         with self._cv:
-            self.held -= bound
+            while (not self.unknown and self._held and self._spent + need <= self._cap
+                   and self._spent + self._held + need > self._cap):
+                self._cv.wait()
+            if self.unknown or self._spent + self._held + need > self._cap:
+                self.refused += 1
+                return None
+            self._held += need
+            return need
+
+    def settle(self, held: int, cost: float | None) -> None:
+        with self._cv:
+            self._held -= held
             known = cost is not None and math.isfinite(cost) and cost >= 0
-            self.spent += cost if known else bound  # unknown: the most it can have been
-            if not known or cost > bound:
+            paid = math.ceil(cost * NANO) if known else held  # unknown: the most it can have been
+            self._spent += paid
+            if not known or paid > held:
                 self.unknown += 1
             self._cv.notify_all()
 
     def exhausted(self) -> bool:
         """No call can go out any more: nothing is left, or the spend is not known."""
         with self._cv:
-            return bool(self.unknown) or self.spent >= self.cap
+            return bool(self.unknown) or self._spent >= self._cap
 
     def overrun(self) -> bool:
         with self._cv:
-            return self.spent > self.cap or bool(self.unknown)
+            return self._spent > self._cap or bool(self.unknown)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -390,6 +405,12 @@ class Prices:
 
     def bound(self, body: bytes, max_tokens: int) -> float:
         return self.request + len(body) * self.prompt + max_tokens * self.completion
+
+    def max_price(self) -> dict:
+        """OpenRouter's provider.max_price (USD per million tokens, per request): no endpoint
+        that charges more than these, which the bound assumed, may serve the call."""
+        return {"prompt": self.prompt * 1e6, "completion": self.completion * 1e6,
+                "request": self.request}
 
 
 def prices(model: str, listing: dict) -> Prices:
@@ -529,10 +550,11 @@ def openrouter_judge(model: str, key: str, spend: Spend, price: Prices):
         limit = min(int(body.get("max_tokens") or body.get("max_completion_tokens") or MAX_TOKENS),
                     MAX_TOKENS)
         body = {k: v for k, v in body.items() if k != "max_completion_tokens"}
-        body |= {"model": model, "stream": True, "usage": {"include": True}, "max_tokens": limit}
+        body |= {"model": model, "stream": True, "usage": {"include": True}, "max_tokens": limit,
+                 "provider": {**(body.get("provider") or {}), "max_price": price.max_price()}}
         data = json.dumps(body).encode()
-        bound = price.bound(data, limit)
-        if not spend.hold(bound):
+        held = spend.hold(price.bound(data, limit))
+        if held is None:
             return b""  # a refused call: the case ends without a verdict
         request = urllib.request.Request(
             ENDPOINT, data,
@@ -551,7 +573,7 @@ def openrouter_judge(model: str, key: str, spend: Spend, price: Prices):
                   file=sys.stderr, flush=True)
             out = b""
         finally:
-            spend.settle(bound, cost)
+            spend.settle(held, cost)
         return out
     return answer
 

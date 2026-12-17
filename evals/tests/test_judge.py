@@ -228,28 +228,41 @@ PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
 class SpendTest(unittest.TestCase):
     def test_a_call_is_held_before_it_goes_out(self):
         spend = judge.Spend(0.12)
-        self.assertTrue(spend.hold(0.05))
-        self.assertTrue(spend.hold(0.05))
-        spend.settle(0.05, 0.01)
-        spend.settle(0.05, 0.01)
-        self.assertTrue(spend.hold(0.05), "settled calls free what they did not cost")
-        self.assertFalse(spend.hold(0.2), "nothing frees room for this one: refused at once")
+        a, b = spend.hold(0.05), spend.hold(0.05)
+        self.assertIsNotNone(a)
+        self.assertIsNotNone(b)
+        spend.settle(a, 0.01)
+        spend.settle(b, 0.01)
+        self.assertIsNotNone(spend.hold(0.05), "settled calls free what they did not cost")
+        self.assertIsNone(spend.hold(0.2), "nothing frees room for this one: refused at once")
         self.assertEqual(spend.refused, 1)
 
     def test_a_call_that_does_not_fit_waits_for_the_calls_in_flight(self):
         spend = judge.Spend(0.10)
-        self.assertTrue(spend.hold(0.05))
-        self.assertTrue(spend.hold(0.05))
+        a, b = spend.hold(0.05), spend.hold(0.05)
         got = []
-        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.05)))
+        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.05)), daemon=True)
         waiter.start()
         waiter.join(0.2)
         self.assertTrue(waiter.is_alive(), "it waits, it is not refused")
         self.assertFalse(spend.exhausted(), "contention is not an empty budget")
-        spend.settle(0.05, 0.01)
-        spend.settle(0.05, 0.01)
+        spend.settle(a, 0.01)
+        spend.settle(b, 0.01)
         waiter.join(5)
-        self.assertEqual(got, [True])
+        self.assertIsNotNone(got[0])
+
+    def test_settled_holds_leave_no_residue(self):
+        # In floats 0.1 + 0.2 - 0.1 - 0.2 is not 0: a later full-cap hold would wait forever.
+        spend = judge.Spend(0.45)
+        a, b = spend.hold(0.10), spend.hold(0.20)
+        spend.settle(a, 0.0)
+        spend.settle(b, 0.0)
+        got = []
+        waiter = threading.Thread(target=lambda: got.append(spend.hold(0.45)), daemon=True)
+        waiter.start()
+        waiter.join(5)
+        self.assertFalse(waiter.is_alive())
+        self.assertIsNotNone(got[0])
 
     def test_a_cap_must_be_a_positive_number(self):
         for cap in (0, -1, float("inf"), float("nan")):
@@ -259,18 +272,16 @@ class SpendTest(unittest.TestCase):
     def test_an_unreported_cost_stops_all_calls(self):
         for cost in (None, float("nan"), -0.01):
             spend = judge.Spend(1.0)
-            self.assertTrue(spend.hold(0.01))
-            spend.settle(0.01, cost)
-            self.assertFalse(spend.hold(0.01))
+            spend.settle(spend.hold(0.01), cost)
+            self.assertIsNone(spend.hold(0.01))
             self.assertTrue(spend.exhausted())
             self.assertTrue(spend.overrun())
 
     def test_a_cost_past_its_hold_stops_the_run(self):
         spend = judge.Spend(1.0)
-        self.assertTrue(spend.hold(0.01))
-        spend.settle(0.01, 0.02)
+        spend.settle(spend.hold(0.01), 0.02)
         self.assertTrue(spend.overrun())
-        self.assertFalse(spend.hold(0.01))
+        self.assertIsNone(spend.hold(0.01))
 
     def test_the_bound_is_bytes_and_max_tokens_at_the_models_prices(self):
         price = judge.Prices(prompt=1e-6, completion=3e-6, request=0.001)
@@ -315,6 +326,10 @@ class SpendTest(unittest.TestCase):
         with mock.patch.object(judge.OPENER, "open", open_):
             answer(judge.CASES[0], {"messages": [], "max_completion_tokens": 99999})
         self.assertEqual(sent[0]["max_tokens"], judge.MAX_TOKENS)
+        # No endpoint dearer than the prices the bound assumed may serve it.
+        self.assertEqual(sent[0]["provider"]["max_price"],
+                         {"prompt": PRICE.prompt * 1e6, "completion": PRICE.completion * 1e6,
+                          "request": PRICE.request})
         self.assertNotIn("max_completion_tokens", sent[0])
 
     def test_the_reported_cost_is_what_is_spent(self):
