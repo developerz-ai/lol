@@ -75,7 +75,7 @@ lol init
 No provider at all → `lol` prints `run: lol init` (or the env-var one-liner) and exits 2. With one: straight into the REPL. A repo with no instruction files works as-is; the banner suggests `/init` once.
 
 ## Bug reports
-`/bug [what went wrong]` in the REPL; `lol bug [text]` when lol crashed or does not start. Both write one Markdown file, `~/.lol/reports/bug-<time>.md` (0600), and print its path and a link to a new issue with the title and a short body filled in (version, system, your text). You look through the file, attach it and submit: **issues are public, and lol sends nothing itself** ([decision 011](../decisions/011-bug-report.md)).
+`/bug [what went wrong]` in the REPL; `lol bug [text]` when lol crashed or does not start. Both write one Markdown file, `~/.lol/reports/bug-<time>.md` (0600), and print its path and a link to the bug issue form with the title, your text and the version (lol, arch, distro) filled in. The REPL shows the form's plain link, which fits one row; the file starts with the filled one. You look through the file, attach it and submit: **issues are public, and lol sends nothing itself** ([decision 011](../decisions/011-bug-report.md)).
 
 | The file holds | As |
 |---|---|

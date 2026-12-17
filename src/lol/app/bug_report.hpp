@@ -23,6 +23,7 @@ struct BugInput {
     std::optional<std::int64_t> session{};                     // the one open here
     std::vector<std::pair<std::string, std::string>> models{}; // role → ref
     const config::Scrubber* scrubber = nullptr;                // null: from the configuration
+    bool narrow = false; // a screen that breaks long lines: show a link that fits one row
 };
 
 struct BugReport {

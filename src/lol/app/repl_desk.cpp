@@ -828,7 +828,8 @@ void ReplDesk::bug(const std::string& text) {
                     {"explore", staff.explore},
                     {"judge", staff.judge},
                     {"compact", staff.compact}},
-         .scrubber = &session_.scrubber()});
+         .scrubber = &session_.scrubber(),
+         .narrow = true});
     std::ranges::transform(lines, lines.begin(), [this](const auto& l) { return clean(l); });
     out_.say_all(lines);
 }

@@ -999,10 +999,9 @@ std::expected<void, Error> Session::open_record() {
         }
         return {};
     }
-    if (resuming) { // before this lol holds its lock
-        if (const auto before = store::sessions::get(*db_, session_id_)) {
-            look_back(*before);
-        }
+    // Resuming, before this lol holds its lock.
+    if (const auto before = store::sessions::get(*db_, session_id_)) {
+        look_back(*before);
     }
     auto held = store::SessionLock::acquire(locks_dir, session_id_);
     if (!held) {

@@ -65,11 +65,12 @@ constexpr std::array kShapes{
     "session model: {e}"sv,
     "session status: {e}"sv,
     "session title: {e}"sv,
-    "snapshots of session {n}: {e}"sv,
     "stale lock {}: {e}"sv,
+    "unused session: {e}"sv,
     "update check: {e}"sv,
     "usage record: {e}"sv,
     "worktrees: cannot lock {}: {e}"sv,
+    "{} stays open to other users: {e}"sv,
     "{n} log lines lost before the one above: {e}"sv,
     "{w}: {e}"sv, // a background task; the last, as it takes any `a: b`
 };

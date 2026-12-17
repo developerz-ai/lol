@@ -56,7 +56,9 @@ namespace {
 namespace fs = std::filesystem;
 using namespace std::string_view_literals;
 
-constexpr std::string_view kNewIssue = "https://github.com/developerz-ai/lol/issues/new";
+// The issue form, .github/ISSUE_TEMPLATE/bug.yml: its label, and its fields filled by their ids.
+constexpr std::string_view kIssueForm =
+    "https://github.com/developerz-ai/lol/issues/new?template=bug.yml";
 constexpr std::size_t kLogLines = 200;
 constexpr std::size_t kToolCalls = 50;
 constexpr std::size_t kLinkText = 1500;      // of the user's text: GitHub refuses a URL over 8 KB
@@ -524,15 +526,13 @@ std::string url_encoded(std::string_view text) {
 std::string issue_link(std::string_view text, const System& system) {
     const auto title = text.empty() ? "lol bug report"sv : agent::first_line(text, 80);
     const auto said = agent::utf8_prefix(text, kLinkText);
-    const auto body =
-        std::format("{}{}\n\nlol {} · {} · {}\n\nReport file (look through it first, then drop it "
-                    "here):\n",
-                    text.empty() ? "What went wrong: "sv : said,
-                    said.size() < text.size() ? " …" : "",
-                    kVersion,
-                    system.arch,
-                    system.distro);
-    return std::format("{}?title={}&body={}", kNewIssue, url_encoded(title), url_encoded(body));
+    const auto what = std::format("{}{}", said, said.size() < text.size() ? " …" : "");
+    const auto version = std::format("lol {} · {} · {}", kVersion, system.arch, system.distro);
+    return std::format("{}&title={}&what={}&version={}",
+                       kIssueForm,
+                       url_encoded(title),
+                       url_encoded(what),
+                       url_encoded(version));
 }
 
 // --- the file
@@ -669,7 +669,12 @@ std::vector<std::string> file_bug_report(const BugInput& input) {
     lines.emplace_back("It holds versions, the shape of the last run and lol's own log, without "
                        "prompts, code, commands or names. Look through it first: issues are "
                        "public.");
-    lines.push_back("new issue: " + report.link);
+    if (input.narrow && file) { // the form alone fits a row; the file starts with the full link
+        lines.push_back(std::format("new issue: {}", kIssueForm));
+        lines.emplace_back("(the link at the top of the file has your text filled in)");
+    } else {
+        lines.push_back("new issue: " + report.link);
+    }
     lines.emplace_back(file ? "Attach the file there and submit. lol sends nothing itself."
                             : "Paste the report there and submit. lol sends nothing itself.");
     return lines;

@@ -199,7 +199,8 @@ TEST_CASE("e2e: a bug report holds nothing private, and what helps", "[e2e]") {
         INFO(wanted);
         CHECK(report.contains(wanted));
     }
-    CHECK(report.contains("https://github.com/developerz-ai/lol/issues/new?title=it%20hangs"));
+    CHECK(report.contains("https://github.com/developerz-ai/lol/issues/"
+                          "new?template=bug.yml&title=it%20hangs"));
     CHECK(ran.out.contains("issues are public"));
     struct stat st{};
     REQUIRE(::stat(b.reports().front().c_str(), &st) == 0);
@@ -308,7 +309,7 @@ TEST_CASE("e2e: lol bug without a home still reports", "[e2e]") {
     b.world.set("HOME=");
     const auto ran = b.bug({"no home"});
     CHECK(ran.out.contains("no HOME"));
-    CHECK(ran.out.contains("issues/new?title=no%20home"));
+    CHECK(ran.out.contains("issues/new?template=bug.yml&title=no%20home"));
 }
 
 TEST_CASE("e2e: a long text leaves a link GitHub takes; the file has it all", "[e2e]") {
@@ -331,6 +332,8 @@ TEST_CASE("e2e: /bug writes a report while a run works and asks no model", "[e2e
     repl.mark();
     repl.type("/bug the pane flickers");
     CHECK(repl.shows("lol sends nothing itself"));
+    // A long link would be cut into rows: the screen gets one that fits.
+    CHECK(repl.shows("the link at the top of the file has your text filled in"));
     here.open();
     CHECK(repl.shows("judge: met"));
     CHECK(repl.quit());
