@@ -156,6 +156,10 @@ class TestRedact(unittest.TestCase):
         out = early.redact(["key sk-or-v1-" + "a" * 40, "mine: my-own-key-123"], "my-own-key-123")
         self.assertEqual(out, ["key [redacted]", "mine: [redacted]"])
 
+    def test_objects_in_a_malformed_list_are_redacted_too(self):
+        out = early.redact([{"item": "key my-own-key-123", "my-own-key-123": 1}], "my-own-key-123")
+        self.assertEqual(out, [{"item": "key [redacted]", "[redacted]": 1}])
+
 
 if __name__ == "__main__":
     unittest.main()

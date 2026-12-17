@@ -65,6 +65,8 @@ def redact(value, key: str):
     """Text fields with tokens, private keys and the configured key removed, before writing."""
     if isinstance(value, list):
         return [redact(v, key) for v in value]
+    if isinstance(value, dict):  # a malformed call's items can be objects
+        return {redact(k, key): redact(v, key) for k, v in value.items()}
     if not isinstance(value, str):
         return value
     value = harness.redact(value)
@@ -92,6 +94,7 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
     `bash` calls wrote is beyond what the stream shows: the cut goes at the earlier one, so an
     ambiguous try counts against readiness, the same way for every version compared."""
     said: list[str] = []
+    size = 0  # characters in `said`, kept as they arrive
     seen = {"todo": [], "done_when": [], "calls": [], "stopped": "eof", "void": False}
     running: dict[str, list[int]] = {}  # agent -> where in `said` each unfinished call began
     suspects: list[int] = []  # calls that may have made a change the last check missed
@@ -108,7 +111,7 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
             ev = json.loads(raw.decode(errors="replace"))
         except ValueError:
             continue
-        t, agent, here = ev.get("t"), ev.get("agent", "main"), len("".join(said))
+        t, agent, here = ev.get("t"), ev.get("agent", "main"), size
         if t == "tool":
             if moved:
                 return result("edit", here)  # the first call announced after the change was seen
@@ -126,8 +129,9 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
             suspects = [p for ps in running.values() for p in ps if p is not None]
         if agent != "main":
             continue
-        if t == "text":
+        if t == "text" and size < MAX_SAID:
             said.append(ev["delta"])
+            size += len(ev["delta"])
         elif t == "done":
             seen["void"] = bool(PROVIDER_ERROR.match(ev.get("report", "")))
             return result("done")
@@ -137,6 +141,7 @@ def read_until(lines, stop: str, work: Path, changed=lambda: False) -> dict:
                 if (work / str(args.get("path", ""))).resolve().is_relative_to(work.resolve()):
                     return result("edit")
             said.append("\n")
+            size += 1
             seen["calls"].append(name)
             if name == "todo":
                 seen["todo"] = [i.get("text", "") for i in args.get("items", [])
