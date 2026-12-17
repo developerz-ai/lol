@@ -38,7 +38,7 @@ download(Http& http, const Release& release, std::string_view name, std::size_t 
         return std::unexpected(
             Error{.code = Code::no_asset,
                   .message = std::format("release {} has no asset {}", release.tag, name),
-                  .fix = "https://github.com/developerz-ai/lol/releases"});
+                  .fix = std::string{kReleasesPage}});
     }
     return http.get(asset->url, limit);
 }
@@ -153,8 +153,11 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
     if (auto ok = staged->commit(options.exe); !ok) {
         return std::unexpected(ok.error());
     }
-    return Updated{
-        .from = current->str(), .to = to, .notes = notes_head(release->notes, kNotesLines)};
+    return Updated{.from = current->str(),
+                   .to = to,
+                   .notes = notes_head(release->notes,
+                                       kNotesLines,
+                                       std::format("{}/tag/{}", kReleasesPage, release->tag))};
 }
 
 std::string describe(const Outcome& outcome) {
