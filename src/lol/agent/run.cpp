@@ -6,7 +6,9 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <format>
 
 namespace lol::agent {
@@ -84,24 +86,61 @@ LocalTool done_when_tool(Goal& goal) {
     return tool;
 }
 
+namespace {
+
+constexpr std::array<std::string_view, 4> kRequired{"Changed", "Verified", "Deferred", "Next"};
+
+// "Changed: …" anywhere, "1. **Changed**: …", or the word alone on its line ("## Changed").
+// Generous: a report that is missed makes `-p` wait for a server it left running. Not
+// `Last-Changed:`.
+bool has_section(std::string_view report, std::string_view name) {
+    constexpr std::string_view kMarks = " \t\r*_";
+    for (auto at = report.find(name); at != report.npos; at = report.find(name, at + 1)) {
+        const char before = at == 0 ? '\n' : report[at - 1];
+        if (before == '-' || std::isalpha(static_cast<unsigned char>(before)) != 0) {
+            continue;
+        }
+        const auto next = report.find_first_not_of(kMarks, at + name.size());
+        if (next != report.npos && report[next] == ':') {
+            return true;
+        }
+        const auto line = report.rfind('\n', at) + 1; // npos + 1 = 0: the first line
+        const bool first =
+            report.substr(line, at - line).find_first_not_of(" \t#*_-") == report.npos;
+        if (first && (next == report.npos || report[next] == '\n')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 bool is_final_report(std::string_view text) {
-    return missing_report_sections(text).empty();
+    return has_section(text, "Changed") && has_section(text, "Verified");
 }
 
 std::vector<std::string_view> missing_report_sections(std::string_view report) {
-    constexpr std::array kRequired = {
-        std::string_view{"Changed:"},
-        std::string_view{"Verified:"},
-        std::string_view{"Deferred:"},
-        std::string_view{"Next:"},
-    };
     std::vector<std::string_view> missing;
     for (auto s : kRequired) {
-        if (report.find(s) == std::string_view::npos) {
-            missing.push_back(s.substr(0, s.size() - 1));
+        if (!has_section(report, s)) {
+            missing.push_back(s);
         }
     }
     return missing;
+}
+
+std::string with_all_sections(std::string report) {
+    if (report.find_first_not_of(" \t\r\n") == std::string::npos) {
+        return "Done; the model wrote no report.";
+    }
+    if (!is_final_report(report)) {
+        return report;
+    }
+    for (const auto section : missing_report_sections(report)) {
+        report += std::format("\n{}: not stated", section);
+    }
+    return report;
 }
 
 namespace {
@@ -143,7 +182,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     std::string last_text;
     std::vector<std::string> last_gaps;
     bool talked = false;
-    int shape_nudges = 0;
+
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
     for (;;) {
         auto end = co_await agent.run(std::move(prompt));
@@ -161,23 +200,6 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         if (judging == nullptr) {
             result.status = RunResult::Status::done;
             co_return result;
-        }
-
-        // The report shape is checked by lol, not the judge: a cheap deterministic nudge.
-        if (auto missing = missing_report_sections(end.text);
-            !missing.empty() && shape_nudges < kReportShapeNudges) {
-            ++shape_nudges;
-            std::string names;
-            for (auto m : missing) {
-                names += names.empty() ? std::string(m) : ", " + std::string(m);
-            }
-            prompt = std::format(
-                "Your final message is missing the report sections: {}. Rewrite the final report "
-                "in the shape from the system prompt (Changed, Verified with the commands and "
-                "results, Deferred — \"none\" if none — and Next). Run anything you have not "
-                "verified first.",
-                names);
-            continue;
         }
 
         auto pins = goal.pins();
@@ -223,6 +245,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         observer.on_judge(*verdict);
         result.verdicts.push_back(*verdict);
         if (verdict->met) {
+            result.report = with_all_sections(std::move(result.report));
             result.status = RunResult::Status::met;
             co_return result;
         }
