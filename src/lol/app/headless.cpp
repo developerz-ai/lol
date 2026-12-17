@@ -13,6 +13,7 @@
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/status.hpp"
 #include "lol/ui/terminal.hpp"
+#include "lol/ui/text.hpp"
 
 #include <unistd.h>
 
@@ -208,7 +209,10 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
 
     std::string prompt = run.prompt;
     if (::isatty(STDIN_FILENO) == 0) {
-        auto piped = read_piped_stdin(kMaxStdin);
+        auto piped = read_piped_stdin(kMaxStdin, [] {
+            tell_stderr("lol: waiting for stdin to close (its text is part of the prompt); "
+                        "if nothing is piped in, start lol with </dev/null\n");
+        });
         if (!piped) {
             return setup_failed({.exit = Exit::config, .message = piped.error(), .fix = {}});
         }
@@ -231,6 +235,10 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         return setup_failed(session.error());
     }
     session_ptr = session->get();
+    for (const auto& warning : (*session)->warnings()) {
+        tell_stderr(
+            std::format("lol: {}\n", ui::text::sanitize((*session)->scrubber().scrub(warning))));
+    }
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);
     scrubber = &(*session)->scrubber();
@@ -263,6 +271,11 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     if ((*session)->over_budget() && outcome.exit == Exit::done) {
         outcome.exit = Exit::budget; // a background agent spent past the cap meanwhile
     }
+    for (const auto& command : (*session)->commands_at_work()) {
+        outcome.report += std::format("\nStopped: {}. It was still running, and it ends with lol.",
+                                      agent::first_line(command));
+    }
+    log::info("run ended, exit {}", code(outcome.exit));
     (*session)->finish_background();
     bool delivered = true;
     if (run.json) {

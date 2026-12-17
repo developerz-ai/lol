@@ -145,6 +145,11 @@ std::string ScriptedModel::not_met(std::string_view gap) {
     return std::format(R"({{"verdict":"not_met","gaps":[{}],"progress":true}})", json_quote(gap));
 }
 
+std::string ScriptedModel::wait(std::string_view gap) {
+    return std::format(R"({{"verdict":"not_met","gaps":[{}],"progress":true,"wait":true}})",
+                       json_quote(gap));
+}
+
 HttpResponse ScriptedModel::answer(State& state, const HttpRequest& request) {
     const std::scoped_lock lock(state.mutex);
     const std::string_view body = request.body;

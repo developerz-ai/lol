@@ -7,6 +7,7 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <chrono>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -37,6 +38,10 @@ private:
 // carries; Root cause, PRs and Decisions are conditional and not checked.
 [[nodiscard]] std::vector<std::string_view> missing_report_sections(std::string_view report);
 
+// A report that lacks some of them says so: "Next: not stated". Asking the model for them starts
+// it working again on a task that is done. A plain answer stays as it is.
+[[nodiscard]] std::string with_all_sections(std::string report);
+
 struct RunResult {
     enum class Status {
         done,      // unjudged run ended its turn
@@ -56,11 +61,12 @@ struct Judging {
     Judge& judge;
     EvidenceCollector& evidence;
     CommandLog& commands;
-    // What still works in the background when the agent reports; the judge is told.
+    // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
+    // How long each wait for what still runs lasts: one that keeps printing and never reports (a
+    // server) would hold the run for ever.
+    std::chrono::milliseconds end_wait{std::chrono::minutes{10}};
 };
-
-inline constexpr int kReportShapeNudges = 2;
 
 // Drives an agent to a verdict: end_turn → evidence → judge → gaps (+ ladder rung) as the next
 // user turn, until met, the ladder is exhausted, Esc, or a hard error. Without `judging` it is

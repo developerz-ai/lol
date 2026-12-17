@@ -54,7 +54,10 @@ public:
     [[nodiscard]] FixtureRepo& repo() { return repo_; }
 
     // Starts `lol args…` and waits for the prompt. Call after any set-up of the repo or home.
-    void start(std::vector<std::string> args = {});
+    // `typed_ahead` reaches the terminal as soon as lol has it, before the prompt.
+    void start(std::vector<std::string> args = {}, std::string_view typed_ahead = {});
+    // The same without waiting for the prompt: a picker may come first.
+    void launch(std::vector<std::string> args, std::string_view typed_ahead);
     // A line, then Enter; both wait until the editor reads the keyboard.
     void type(std::string_view line);
     void press(std::string_view keys);
@@ -79,12 +82,23 @@ public:
 
     [[nodiscard]] const std::string& out() { return child().out(); }
 
+    void signal(int sig) { child().signal(sig); }
+
+    // lol is gone, and its terminal edits and echoes lines again.
+    [[nodiscard]] bool left();
+
     // /exit, and whether lol left with 0.
     [[nodiscard]] bool quit();
+
+    // kill -9, as a closed machine or an OOM does it.
+    void kill();
 
     // The model requests so far (the model list not counted), and those that hold `text`.
     [[nodiscard]] std::vector<std::string> asked() const;
     [[nodiscard]] std::size_t asked_with(std::string_view text) const;
+    // Reads the terminal until a model request holds `text`: in the run at work or the next one.
+    [[nodiscard]] bool sends(std::string_view text,
+                             std::chrono::milliseconds limit = std::chrono::seconds{60});
 
 private:
     [[nodiscard]] Child& child() { return *child_; }

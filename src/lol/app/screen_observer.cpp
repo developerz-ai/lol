@@ -24,33 +24,65 @@ void ScreenObserver::on_text(std::string_view agent, std::string_view delta) {
 }
 
 void ScreenObserver::on_tool(std::string_view agent, const provider::ToolCall& call) {
-    if (agent != "main") {
+    const std::scoped_lock lock(mutex_);
+    if (agent == "main") {
+        flush_text();
+    } else if (final_commands(call).empty()) {
         return;
     }
-    const std::scoped_lock lock(mutex_);
-    flush_text();
-    calls_.insert_or_assign(call.id, call);
+    calls_.insert_or_assign({std::string{agent}, call.id}, call);
 }
 
 void ScreenObserver::on_tool_result(std::string_view agent, const provider::ToolResult& result) {
-    if (agent != "main") {
-        return;
-    }
     const std::scoped_lock lock(mutex_);
-    const auto it = calls_.find(result.call_id);
+    const auto it = calls_.find({std::string{agent}, result.call_id});
     if (it == calls_.end()) {
         return;
     }
     if (worth_showing(it->second, result)) {
-        print({ui::tool_line(tool_line_of(it->second, result), screen_.size().cols, style_)});
+        show_call(agent, it->second, result);
     }
     calls_.erase(it);
+}
+
+void ScreenObserver::show_call(std::string_view agent,
+                               const provider::ToolCall& call,
+                               const provider::ToolResult& result) {
+    auto line = tool_line_of(call, result);
+    if (agent != "main") {
+        line.name = std::format("{} {}", agent, line.name);
+    }
+    // What cannot be taken back is worth a second and third row before it is cut.
+    const std::size_t rows = final_commands(call).empty() ? 1 : 3;
+    print({ui::tool_line(line, rows * screen_.size().cols, style_)});
+}
+
+void ScreenObserver::show_stopped(std::string_view agent) {
+    for (const auto& [who, call] : calls_) {
+        if (who.first == agent && !final_commands(call).empty()) {
+            show_call(agent, call, {.call_id = call.id, .content = "stopped", .is_error = true});
+        }
+    }
+    std::erase_if(calls_, [agent](const auto& c) { return c.first.first == agent; });
+}
+
+void ScreenObserver::on_agent(std::string_view name,
+                              std::string_view /*role*/,
+                              agent::AgentPhase state,
+                              std::string_view /*model*/,
+                              const std::vector<std::string>& /*files*/) {
+    if (state != agent::AgentPhase::start) {
+        const std::scoped_lock lock(mutex_);
+        show_stopped(name);
+    }
 }
 
 void ScreenObserver::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
     flush_text();
-    std::string line = verdict.met ? "✓ judge: met" : "✗ judge: not met";
+    std::string line = verdict.met                    ? "✓ judge: met"
+                       : verdict.wait.value_or(false) ? "… judge: waits for what still runs"
+                                                      : "✗ judge: not met";
     for (const auto& gap : verdict.gaps) {
         line += " · " + ui::text::sanitize(gap);
     }
@@ -75,7 +107,7 @@ void ScreenObserver::on_notice(std::string_view text) {
 void ScreenObserver::end_run() {
     const std::scoped_lock lock(mutex_);
     flush_text();
-    calls_.clear(); // a cancelled call has no result
+    show_stopped("main");
 }
 
 void ScreenObserver::say_all(const std::vector<std::string>& lines) {

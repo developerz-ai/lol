@@ -1,5 +1,6 @@
 #include "lol/store/session_lock.hpp"
 
+#include "lol/config/private_dir.hpp"
 #include "lol/store/process.hpp"
 
 #include <fcntl.h>
@@ -77,9 +78,7 @@ SessionLock::~SessionLock() {
 }
 
 Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t session_id) {
-    std::error_code ec;
-    fs::create_directories(locks_dir, ec);
-    if (ec) {
+    if (const auto ec = config::create_private_dir(locks_dir)) {
         return fail(Code::io,
                     std::format("cannot create {}: {}", locks_dir.string(), ec.message()));
     }

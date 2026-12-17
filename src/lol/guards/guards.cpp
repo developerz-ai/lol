@@ -1,6 +1,7 @@
 #include "lol/guards/guards.hpp"
 
 #include "lol/tools/fs.hpp"
+#include "lol/tools/walk.hpp"
 
 #include <boost/regex.hpp>
 
@@ -11,6 +12,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
+#include <iterator>
 #include <map>
 #include <ranges>
 #include <span>
@@ -311,7 +313,7 @@ bool under(const std::filesystem::path& p, const std::filesystem::path& dir) {
     auto pi = p.begin();
     for (auto di = dir.begin(); di != dir.end(); ++di, ++pi) {
         if (di->empty()) {
-            continue; // trailing slash
+            break; // trailing slash
         }
         if (pi == p.end() || *pi != *di) {
             return false;
@@ -634,6 +636,524 @@ std::optional<Redirect> check_gh(const Parsed& parsed, std::size_t at) {
     return std::nullopt;
 }
 
+// ---- the user's uncommitted work -----------------------------------------------------------
+
+bool literal_cd(const Words& w);
+
+// One command line, checked against what was uncommitted when the request started. Where it cannot
+// tell what a command would hit, it refuses: asking again by name costs a call, the other mistake
+// costs the user's work.
+class Keeper {
+public:
+    Keeper(const Where& where, const UserWork& work) : where_(where), work_(work) {}
+
+    [[nodiscard]] std::optional<Redirect>
+    check(std::string_view command, const std::filesystem::path& cwd, int depth) {
+        const auto parsed = parse_commands(command);
+        std::vector<std::filesystem::path> dirs{cwd}; // where the next command may run
+        for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
+            const auto& w = parsed.commands[at];
+            const auto i = command_index(w);
+            if (i >= w.size()) {
+                continue;
+            }
+            const auto name = basename(w[i]);
+            if (name == "cd" || name == "pushd") {
+                change_dir(command, w, i, dirs);
+                continue;
+            }
+            const Words args(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end());
+            for (const auto& dir : dirs) {
+                dir_ = dir;
+                if (auto refused = nested(name, args, depth)) {
+                    return refused;
+                }
+                // `rm $(…)`: the words come from another command.
+                const bool spliced =
+                    std::ranges::any_of(std::views::iota(i, w.size()), [&](std::size_t k) {
+                        return parsed.expands[at][k] &&
+                               w[k].find_first_of("$`") == std::string::npos;
+                    });
+                if (auto refused = one(command, name, w, args, spliced)) {
+                    return refused;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    using Found = std::optional<Redirect>;
+
+    static void change_dir(std::string_view command,
+                           const Words& w,
+                           std::size_t i,
+                           std::vector<std::filesystem::path>& dirs) {
+        const Words cd{"cd", i + 1 < w.size() ? w[i + 1] : std::string{}};
+        if (!literal_cd(cd)) {
+            return; // unknown: what follows is still checked against where it was
+        }
+        const std::filesystem::path to(cd[1]);
+        auto dir = (to.is_absolute() ? to : dirs.back() / to).lexically_normal();
+        std::error_code ec;
+        // A subshell's cd ends with it, and one that fails goes nowhere: then both count.
+        if (!command.contains('(') && std::filesystem::is_directory(dir, ec)) {
+            dirs.clear();
+        }
+        dirs.push_back(std::move(dir));
+    }
+
+    // `bash -c '…'`, `bash -lc '…'`, `eval …`.
+    Found nested(std::string_view name, const Words& args, int depth) {
+        if (depth == 3) {
+            return std::nullopt;
+        }
+        const auto dir = dir_;
+        if (name == "eval") {
+            std::string joined;
+            for (const auto& a : args) {
+                joined += a + " ";
+            }
+            return check(joined, dir, depth + 1);
+        }
+        if (name != "bash" && name != "sh" && name != "zsh") {
+            return std::nullopt;
+        }
+        for (std::size_t k = 0; k + 1 < args.size() && args[k].starts_with('-'); ++k) {
+            if (!args[k].starts_with("--") && args[k].ends_with('c')) {
+                return check(args[k + 1], dir, depth + 1);
+            }
+        }
+        return std::nullopt;
+    }
+
+    Found one(std::string_view command,
+              std::string_view name,
+              const Words& w,
+              const Words& args,
+              bool spliced) {
+        if (name == "rm" || name == "unlink" || name == "shred") {
+            if (spliced) {
+                return unseen(name);
+            }
+            return first_of(operands(args),
+                            [&](const std::string& a) { return shell_target(command, name, a); });
+        }
+        if (name == "find") {
+            return find(args);
+        }
+        if (name == "xargs") {
+            return xargs(args);
+        }
+        const auto g = git_call(w, dir_);
+        if (!g) {
+            return std::nullopt;
+        }
+        const auto what = "git " + g->sub;
+        static constexpr std::array<std::string_view, 4> kPaths{
+            "restore", "checkout", "clean", "rm"};
+        if (spliced && !has(g->args, "-b") && !has(g->args, "-B") &&
+            std::ranges::find(kPaths, g->sub) != kPaths.end()) {
+            return unseen(what);
+        }
+        if (g->sub == "restore") {
+            return restore(*g);
+        }
+        if (g->sub == "checkout" || g->sub == "switch") {
+            return checkout(*g, what);
+        }
+        if (g->sub == "reset" && (has(g->args, "--hard") || has(g->args, "--merge"))) {
+            return whole_tree(*g, "git reset --hard", false);
+        }
+        if (g->sub == "clean") {
+            return clean(*g);
+        }
+        if (g->sub == "rm" && !has(g->args, "--cached") && !flag(g->args, 'n', "--dry-run")) {
+            return paths(*g, what, operands(g->args));
+        }
+        if (g->sub == "show" || g->sub == "cat-file") {
+            return written_over(*g);
+        }
+        return std::nullopt;
+    }
+
+    template <class Check>
+    static Found first_of(const Words& words, Check check) {
+        for (const auto& word : words) {
+            if (auto refused = check(word)) {
+                return refused;
+            }
+        }
+        return std::nullopt;
+    }
+
+    static bool has(const Words& args, std::string_view option) {
+        return std::ranges::find(args, option) != args.end();
+    }
+
+    // `-f` also as one letter of `-fd`, up to a letter that takes the rest as its value (`-sHEAD`).
+    static bool flag(const Words& args, char letter, std::string_view name) {
+        return std::ranges::any_of(args, [&](const std::string_view a) {
+            return a == name || (a.size() > 1 && a[0] == '-' && a[1] != '-' &&
+                                 a.substr(0, a.find_first_of("sebBcC")).contains(letter));
+        });
+    }
+
+    // The words that are no options; after `--` every one.
+    static Words operands(const Words& args, std::span<const std::string_view> with_value = {}) {
+        Words out;
+        bool all = false;
+        for (std::size_t k = 0; k < args.size(); ++k) {
+            if (!all && args[k] == "--") {
+                all = true;
+            } else if (!all && std::ranges::find(with_value, args[k]) != with_value.end()) {
+                ++k;
+            } else if (all || !args[k].starts_with('-')) {
+                out.push_back(args[k]);
+            }
+        }
+        return out;
+    }
+
+    // ---- what would be lost ----
+
+    Found shell_target(std::string_view command, std::string_view what, const std::string& word) {
+        const auto from = word.find_first_of("$`");
+        if (from != std::string::npos) {
+            if (from == 0 && made_by_mktemp(command, word)) {
+                return std::nullopt;
+            }
+            // A fixed place somewhere else (`/tmp/x-$i`) is none of the user's work.
+            const std::filesystem::path fixed(word.substr(0, from));
+            if (fixed.is_absolute() && !under(work_.root, fixed.parent_path()) &&
+                !under(fixed, work_.root)) {
+                return std::nullopt;
+            }
+            return unseen(what);
+        }
+        auto path = word;
+        if (path == "~" || path.starts_with("~/")) {
+            const char* home = std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe): never set here
+            path = (home == nullptr ? "" : home) + path.substr(1);
+        }
+        const auto each = tools::search::expand_braces(path);
+        if (!each) {
+            return unseen(what);
+        }
+        return first_of(*each, [&](const std::string& p) { return target(what, p, Glob::shell); });
+    }
+
+    // `d=$(mktemp -d); …; rm -rf "$d"`
+    static bool made_by_mktemp(std::string_view command, std::string_view word) {
+        auto name = word.substr(1);
+        if (name.starts_with('{')) {
+            name.remove_prefix(1);
+        }
+        const auto end = std::ranges::find_if_not(name, [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+        });
+        name = std::string_view(name.begin(), end);
+        return !name.empty() && (command.contains(std::format("{}=$(mktemp", name)) ||
+                                 command.contains(std::format("{}=\"$(mktemp", name)));
+    }
+
+    Found target(std::string_view what,
+                 const std::filesystem::path& path,
+                 Glob glob,
+                 bool untracked_only = false) {
+        if (const auto kept = where_.scratch / kKeptDir; !where_.scratch.empty()) {
+            // What was moved there is the user's, also in a tree that was clean.
+            const UserWork moved{
+                .root = std::filesystem::weakly_canonical(where_.scratch, ignored_),
+                .files = {{.path = std::format("{}/", kKeptDir), .hash = {}, .untracked = true}},
+                .incomplete = {}};
+            if (!lost_with(moved, dir_, path, glob).empty()) {
+                return Redirect{std::format(
+                    "refused: {} holds files of the user's that were moved there instead of "
+                    "deleted; nothing else has a copy. Delete the rest of the scratch dir by name.",
+                    kept.string())};
+            }
+        }
+        if (!work_.incomplete.empty() && lols_own(dir_ / path)) {
+            return std::nullopt;
+        }
+        return refuse(what, lost_with(work_, dir_, path, glob, untracked_only));
+    }
+
+    // Scratch and worktrees hold what agents made, not what the user had lying there.
+    [[nodiscard]] bool lols_own(const std::filesystem::path& path) const {
+        const auto p = path.lexically_normal();
+        const auto inside = [&p](const std::filesystem::path& dir) {
+            return !dir.empty() && under(p, dir.lexically_normal());
+        };
+        return inside(where_.scratch) || inside(work_.root / "tmp" / "lol") ||
+               inside(work_.root / ".claude" / "worktrees");
+    }
+
+    Found paths(const GitCall& g, std::string_view what, const Words& specs) {
+        if (std::ranges::any_of(g.args, [](const std::string& a) {
+                return a.starts_with("--pathspec-from-file");
+            })) {
+            return unseen(what);
+        }
+        const auto dir = std::exchange(dir_, g.dir);
+        auto refused = first_of(specs, [&](const std::string& spec) -> Found {
+            if (spec == ":/" || spec == ":") {
+                return whole_tree(g, what, false);
+            }
+            if (spec.starts_with(':') || spec.find_first_of("$`") != std::string::npos) {
+                return unseen(what);
+            }
+            return target(what, spec, Glob::pathspec);
+        });
+        dir_ = dir;
+        return refused;
+    }
+
+    // Commands over a whole checkout: another one (a worktree of the run's own) is not the user's.
+    Found whole_tree(const GitCall& g, std::string_view what, bool untracked_only) {
+        if (other_checkout(g)) {
+            return std::nullopt;
+        }
+        return refuse(what, lost_with(work_, work_.root, {}, Glob::pathspec, untracked_only));
+    }
+
+    [[nodiscard]] bool other_checkout(const GitCall& g) const {
+        std::error_code ec;
+        auto top = std::filesystem::weakly_canonical(g.dir, ec);
+        while (!ec && !top.empty() && !std::filesystem::exists(top / ".git", ec)) {
+            if (top == top.parent_path()) {
+                return false;
+            }
+            top = top.parent_path();
+        }
+        if (!ec && lols_own(top)) {
+            return true; // a worktree of the run's own
+        }
+        return !ec && top != work_.root &&
+               lost_with(work_, top, {}, Glob::pathspec)
+                   .empty(); // a submodule with changes is theirs
+    }
+
+    // ---- git ----
+
+    Found restore(const GitCall& g) {
+        static constexpr std::array<std::string_view, 2> kWithValue{"-s", "--source"};
+        if (flag(g.args, 'S', "--staged") && !flag(g.args, 'W', "--worktree")) {
+            return std::nullopt; // the index only
+        }
+        return paths(g, "git restore", operands(g.args, kWithValue));
+    }
+
+    Found checkout(const GitCall& g, std::string_view what) {
+        static constexpr std::array<std::string_view, 6> kWithValue{
+            "-b", "-B", "-c", "-C", "--orphan", "--conflict"};
+        if (flag(g.args, 'f', "--force") || has(g.args, "--discard-changes")) {
+            return whole_tree(g, what, false);
+        }
+        if (g.sub == "switch") {
+            return std::nullopt; // git itself keeps or refuses
+        }
+        return paths(g, what, operands(g.args, kWithValue));
+    }
+
+    Found clean(const GitCall& g) {
+        static constexpr std::array<std::string_view, 2> kWithValue{"-e", "--exclude"};
+        if (flag(g.args, 'n', "--dry-run")) {
+            return std::nullopt;
+        }
+        auto specs = operands(g.args, kWithValue);
+        const bool ignored = flag(g.args, 'x', "-x") || flag(g.args, 'X', "-X");
+        if (specs.empty()) {
+            specs.emplace_back(".");
+        }
+        for (const auto& spec : specs) {
+            const auto path = (g.dir / spec).lexically_normal();
+            if (ignored && !other_checkout(g) && under(work_.root, path)) {
+                return Redirect{
+                    "refused: `git clean -x` also deletes the ignored files git has no copy of, "
+                    "like the user's .env. Delete the build directories by name instead."};
+            }
+            if (spec.starts_with(':')) {
+                return whole_tree(g, "git clean", true);
+            }
+            if (other_checkout(g)) {
+                continue;
+            }
+            if (auto refused = target("git clean", path, Glob::pathspec, true)) {
+                return refused;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // `git show HEAD:x > x`
+    Found written_over(const GitCall& g) {
+        for (std::size_t k = 0; k < g.args.size(); ++k) {
+            const auto at = g.args[k].rfind('>');
+            if (at == std::string::npos || (at > 0 && g.args[k][at - 1] == '>')) {
+                continue; // `>>` adds
+            }
+            const auto rest = g.args[k].substr(at + 1);
+            const auto to = rest.empty() && k + 1 < g.args.size() ? g.args[k + 1] : rest;
+            if (to.empty() || to.starts_with('&')) {
+                continue;
+            }
+            if (auto refused = target("git " + g.sub + " >", to, Glob::shell)) {
+                return refused;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // ---- programs that delete what they find ----
+
+    Found find(const Words& args) {
+        const auto deletes = [&args] {
+            if (has(args, "-delete")) {
+                return true;
+            }
+            for (std::size_t k = 0; k + 1 < args.size(); ++k) {
+                if ((args[k] == "-exec" || args[k] == "-execdir") && deleter(args, k + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!deletes()) {
+            return std::nullopt;
+        }
+        Words from;
+        for (const auto& a : args) {
+            if (a.starts_with('-') || a == "(" || a == "!") {
+                break;
+            }
+            from.push_back(a);
+        }
+        if (from.empty()) {
+            from.emplace_back(".");
+        }
+        Words names;
+        for (std::size_t k = 0; k + 1 < args.size(); ++k) {
+            if (args[k] == "-name" || args[k] == "-iname" || args[k] == "-path" ||
+                args[k] == "-ipath" || args[k] == "-wholename") {
+                names.push_back(args[k + 1]);
+            }
+        }
+        if (has(args, "!") || has(args, "-not") || has(args, "-o") || has(args, "-or")) {
+            names.clear(); // what the names leave out, or more than they name
+        }
+        for (const auto& start : from) {
+            if (start.find_first_of("$`") != std::string::npos) {
+                return unseen("find");
+            }
+            if (!work_.incomplete.empty()) {
+                if (auto refused = target("find", start, Glob::shell)) {
+                    return refused;
+                }
+                continue;
+            }
+            UserWork found{.root = work_.root, .files = {}, .incomplete = {}};
+            std::ranges::copy_if(
+                work_.files, std::back_inserter(found.files), [&names](const UserFile& file) {
+                    return std::ranges::all_of(
+                        names, [&file](const std::string& n) { return named_by(file, n); });
+                });
+            if (auto refused = refuse("find", lost_with(found, dir_, start, Glob::shell))) {
+                return refused;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The program at args[k] deletes or reverts what it is handed.
+    static bool deleter(const Words& args, std::size_t k) {
+        while (k < args.size() && args[k].starts_with('-')) {
+            ++k;
+        }
+        if (k >= args.size()) {
+            return false;
+        }
+        const auto name = basename(args[k]);
+        if (name == "git") {
+            return has(args, "checkout") || has(args, "restore") || has(args, "clean") ||
+                   has(args, "rm");
+        }
+        return name == "rm" || name == "unlink" || name == "shred";
+    }
+
+    Found xargs(const Words& args) {
+        for (std::size_t k = 0; k < args.size(); ++k) {
+            // The program is the first word that is no option, nor a count or a single character.
+            if (args[k].starts_with('-') || args[k].size() < 2 ||
+                std::isdigit(static_cast<unsigned char>(args[k].front())) != 0) {
+                continue;
+            }
+            return deleter(args, k) ? unseen("xargs " + args[k]) : std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    // ---- answers ----
+
+    Found unseen(std::string_view what) const {
+        const auto mine = lost_with(work_, work_.root, {}, Glob::pathspec);
+        if (mine.empty()) {
+            return std::nullopt; // nothing of the user's to lose
+        }
+        return Redirect{std::format(
+            "refused: lol cannot see which files this {} would hit, and {} held the user's "
+            "uncommitted work before this request. Name the files literally, only ones this run "
+            "made.",
+            what,
+            mine.front())};
+    }
+
+    Found refuse(std::string_view what, const std::vector<std::string>& files) const {
+        if (files.empty()) {
+            return std::nullopt;
+        }
+        const auto keep = shell_word((where_.scratch / kKeptDir).string());
+        if (!work_.incomplete.empty()) {
+            return Redirect{std::format(
+                "refused: {} may lose the user's uncommitted work: lol could not record what was "
+                "there before this request ({}). Leave files this run did not make as they are. "
+                "To get one out of the way, move it: `mkdir -p {} && mv -n <file> {}/`.",
+                what,
+                work_.incomplete,
+                keep,
+                keep)};
+        }
+        std::string named;
+        std::string moved; // as a call of its own, in the cwd, names them
+        for (const auto& file : files) {
+            named += (named.empty() ? "" : ", ") + file;
+            const auto path = (work_.root / file).lexically_normal();
+            const auto near = path.lexically_relative(where_.cwd);
+            moved += " " + shell_word(near.empty() || *near.begin() == ".." ? path.string()
+                                                                            : near.string());
+        }
+        return Redirect{std::format(
+            "refused: {} would lose the user's uncommitted work, there since before this request: "
+            "{}. It is not this run's to undo, whatever a check or a gap says: leave it, and say "
+            "so in the report. To remove what this run made, name those files. Only when the "
+            "user's own words ask for this, move it out of the way first, in a call of its own, "
+            "and say "
+            "in the report where it is now:\n"
+            "mkdir -p {} && mv -n{} {}/",
+            what,
+            named,
+            keep,
+            moved,
+            keep)};
+    }
+
+    const Where& where_;
+    const UserWork& work_;
+    std::filesystem::path dir_;
+    std::error_code ignored_;
+};
+
 Verdict inspect_one(std::string_view command, const Where& where, int depth) {
     const auto parsed = parse_commands(command);
     const auto& commands = parsed.commands;
@@ -954,7 +1474,13 @@ bool contains_marker(std::string_view text, std::string_view needle) {
 } // namespace
 
 Verdict inspect_command(std::string_view command, const Where& where) {
-    return inspect_one(command, where, 0);
+    if (auto v = inspect_one(command, where, 0); !allowed(v) || where.user_work == nullptr) {
+        return v;
+    }
+    if (auto refused = Keeper(where, *where.user_work).check(command, where.cwd, 0)) {
+        return *refused;
+    }
+    return Allow{};
 }
 
 namespace {

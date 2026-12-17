@@ -37,7 +37,7 @@ TEST_CASE("ui screen: a dead terminal is an error, not a crash", "[ui]") {
     CHECK_FALSE(screen.bell().has_value());
 }
 
-TEST_CASE("ui screen: nothing is written before open or after close", "[ui]") {
+TEST_CASE("ui screen: nothing is written before open; what was printed comes with it", "[ui]") {
     test::VtSink sink{8, 20};
     Screen screen{sink, opts(8, 20)};
     const V line{"x"};
@@ -45,6 +45,12 @@ TEST_CASE("ui screen: nothing is written before open or after close", "[ui]") {
     screen.set_frame({"status"});
     CHECK(screen.tick(std::chrono::steady_clock::now()) == false);
     CHECK(sink.writes() == 0);
+    REQUIRE(screen.open(1));
+    CHECK(sink.vt().screen().front() == "x");
+    REQUIRE(screen.close());
+    const auto writes = sink.writes();
+    REQUIRE(screen.print(line));
+    CHECK(sink.writes() == writes);
 }
 
 TEST_CASE("ui screen: the live area sits under the scrollback and stays at the bottom", "[ui]") {
@@ -234,6 +240,32 @@ TEST_CASE("ui screen: title, bell, synchronized output, close", "[ui]") {
     const auto writes = sink.writes();
     REQUIRE(screen.close()); // idempotent
     CHECK(sink.writes() == writes);
+}
+
+TEST_CASE("ui screen: a title that changed and changed back between two paints is sent again",
+          "[ui]") {
+    test::VtSink sink{6, 20};
+    Screen screen{sink, opts(6, 20)};
+    REQUIRE(screen.open(1));
+    const auto sent = [&] {
+        std::size_t n = 0;
+        for (auto at = sink.bytes().find("\x1b]2;✓ lol"); at != std::string::npos;
+             at = sink.bytes().find("\x1b]2;✓ lol", at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    screen.set_title("✓ lol");
+    REQUIRE(screen.paint_now());
+    CHECK(sent() == 1);
+    // A run quicker than a paint: whoever watches the title still sees that one ended.
+    screen.set_title("lol · working");
+    screen.set_title("✓ lol");
+    REQUIRE(screen.paint_now());
+    CHECK(sent() == 2);
+    screen.set_title("✓ lol"); // set again with no change: nothing new to tell
+    REQUIRE(screen.paint_now());
+    CHECK(sent() == 2);
 }
 
 TEST_CASE("ui screen: resize re-lays out at the new width", "[ui]") {

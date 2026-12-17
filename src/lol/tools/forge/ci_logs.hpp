@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lol::tools::forge {
 
@@ -12,5 +14,15 @@ namespace lol::tools::forge {
 // are stripped. Pure.
 [[nodiscard]] std::string
 digest_log(std::string_view log, std::size_t context = 5, std::size_t tail = 100);
+
+// Whose fault a failed job is, as far as its log tells.
+enum class Blame : std::uint8_t {
+    change,         // an error line names a file the PR changed, or nothing can be told
+    infrastructure, // it ended on a refused pull, the network, a lost runner, a full disk
+    unrelated,      // it names none of the PR's files: maybe a flaky test
+};
+
+// `changed` = the paths the PR changed; empty when they are not all known. Pure.
+[[nodiscard]] Blame blame(std::string_view log, const std::vector<std::string>& changed);
 
 } // namespace lol::tools::forge

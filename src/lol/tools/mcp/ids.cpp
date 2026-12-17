@@ -10,16 +10,25 @@ namespace lol::tools::mcp {
 namespace {
 
 // lol's own tools: called directly, never through mcp_call.
-constexpr std::array<std::string_view, 20> kLolTools{"bash",           "read",
-                                                     "edit",           "write",
-                                                     "grep",           "glob",
-                                                     "todo",           "web",
-                                                     "skill",          "done_when",
-                                                     "undo",           "pr",
-                                                     "pr_write",       "task",
-                                                     "send",           "ask",
-                                                     "mcp_list_tools", "mcp_describe_tools",
-                                                     "mcp_call",       "mcp_fetch_result"};
+constexpr std::array<std::string_view, 19> kLolTools{"bash",
+                                                     "read",
+                                                     "edit",
+                                                     "write",
+                                                     "grep",
+                                                     "glob",
+                                                     "todo",
+                                                     "web",
+                                                     "skill",
+                                                     "done_when",
+                                                     "pr",
+                                                     "pr_write",
+                                                     "task",
+                                                     "send",
+                                                     "ask",
+                                                     "mcp_list_tools",
+                                                     "mcp_describe_tools",
+                                                     "mcp_call",
+                                                     "mcp_fetch_result"};
 
 char lower(char c) {
     return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;

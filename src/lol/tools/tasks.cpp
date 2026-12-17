@@ -320,8 +320,8 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
         }
         tasks_.emplace(id, Entry{.job = job, .description = description});
     }
-    job->keep_log();                       // before the reminder below names the log
-    auto held = Reminders::expect(notify); // let go with the callback, after its push
+    job->keep_log();                              // before the reminder below names the log
+    auto held = Reminders::expect(notify, false); // let go with the callback, after its push
     job->on_settled([id, description, notify, held = std::move(held)](const Job& j) {
         const auto& r = j.result();
         std::string text = std::format("task {}{} exited={} ({} ms)",
@@ -345,13 +345,22 @@ std::vector<TaskInfo> TaskTable::list() const {
     const std::scoped_lock lock(mutex_);
     std::vector<TaskInfo> out;
     for (const auto& [id, e] : tasks_) {
+        const bool ended = e.job->settled();
         out.push_back(TaskInfo{.id = id,
                                .description = e.description,
                                .pgid = e.job->pgid(),
-                               .running = !e.job->settled(),
-                               .log = e.job->log_path()});
+                               .running = !ended,
+                               .log = e.job->log_path(),
+                               .exit_code = ended ? e.job->result().exit_code : 0});
     }
     return out;
+}
+
+std::string TaskTable::output_of(const std::string& id) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = tasks_.find(id);
+    return it != tasks_.end() && it->second.job->settled() ? it->second.job->output().render()
+                                                           : std::string{};
 }
 
 std::size_t TaskTable::running() const {
@@ -361,7 +370,7 @@ std::size_t TaskTable::running() const {
 }
 
 void TaskTable::kill_all() noexcept {
-    std::map<std::string, Entry> tasks;
+    decltype(tasks_) tasks;
     {
         const std::scoped_lock lock(mutex_);
         tasks.swap(tasks_);

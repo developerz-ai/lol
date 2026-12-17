@@ -88,7 +88,7 @@ Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -
 ```
 Planned: progress, PRs and the plan's name per row.
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest.
-- Restores the full history (compacted as stored, pictures left out), the model, the todo list and the `/undo` steps. An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
+- Restores the full history (compacted as stored, pictures left out), the model and the todo list. An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
 - **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. The same holds for a plain goal. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
 - The picker shows how a session ended: `done`, `paused`, or `stopped: <why>`.
 - A finished session resumes as a plain conversation with all its context.
@@ -142,4 +142,4 @@ from now on use kimi k3 for explore
 The status line always shows the live staff (`opus + glm`), and each subagent row in the agent panel shows its model, so nothing is hidden.
 
 ## Limits
-`/feature` merges only when the forge lets it (required checks, reviews). A protection refusal is a signal to fix (the failing check, the missing review), not to bypass: only the user's explicit ask waives anything, and only the review of a bot that never came, said in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)). Otherwise a refused merge is reported as blocked.
+`/feature` merges only when the forge lets it (required checks, reviews). A protection refusal is a signal to fix (the failing check, the open thread), not to bypass; nothing waives it, and what lol cannot fix is reported as blocked. A review bot that does not come, or says that it will not review, stops nothing: lol reviews the diff itself with a fresh agent, merges, and says so in the report ([decision 007](../decisions/007-admin-merge-opt-in.md)).

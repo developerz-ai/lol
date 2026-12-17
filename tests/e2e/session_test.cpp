@@ -1,5 +1,5 @@
 // The Session as the REPL uses it: Esc pauses a run and the next line goes on with it, news wakes
-// main between runs, /undo, what a resume brings back.
+// main between runs, what a resume brings back.
 #include "lol/app/session.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/sessions.hpp"
@@ -142,7 +142,7 @@ TEST_CASE("session: every registered tool has the services it needs", "[app][e2e
     tools::PathLocks locks;
     const tools::Services none{.tasks = tasks, .locks = locks};
     const auto unmet = tools::unmet_needs(registry, none);
-    for (const auto* tool : {"bash", "skill", "undo", "web", "pr", "pr_write"}) {
+    for (const auto* tool : {"bash", "skill", "web", "pr", "pr_write"}) {
         INFO(tool);
         CHECK(std::ranges::any_of(
             unmet, [&](const auto& u) { return u.starts_with(std::string{tool} + " needs"); }));
@@ -191,8 +191,8 @@ TEST_CASE("session: /goal replaces a paused run", "[app][e2e]") {
     CHECK(session->run_line("/goal NEW-GOAL").exit == app::Exit::done);
     for (const auto& q : r.provider->requests()) {
         if (q.body.contains("You are the judge")) {
-            CHECK(q.body.contains("NEW-GOAL"));
-            CHECK_FALSE(q.body.contains("OLD-GOAL"));
+            CHECK(q.body.contains(R"(Goal:\nNEW-GOAL\n)"));
+            CHECK_FALSE(q.body.contains(R"(Goal:\nOLD-GOAL)"));
         }
     }
 }
@@ -274,6 +274,25 @@ TEST_CASE("session: quitting while paused is a run the next lol finds paused", "
     CHECK(here->front().status == "paused");
 }
 
+TEST_CASE("session: of two open in one repo, the empty one leaves the other alone", "[app][e2e]") {
+    const Rig r({{report("first")}, {report("second")}});
+    auto talk = open_session(r.repo.root());
+    REQUIRE(talk->run_line("THE-TALK").exit == app::Exit::done);
+    auto empty = open_session(r.repo.root());
+    const auto later = open_session(r.repo.root()); // opens while both are live, one still empty
+    CHECK(empty->recent().value().size() == 1);
+    empty.reset();
+    REQUIRE(talk->run_line("go on").exit == app::Exit::done);
+    const auto id = talk->id();
+    talk.reset();
+    const auto left = later->recent().value();
+    REQUIRE(left.size() == 1);
+    CHECK(left[0].id == id);
+    CHECK(left[0].message_count == 4);
+    REQUIRE(later->run_line("hello").exit == app::Exit::done); // its row is still there
+    CHECK(later->recent().value().size() == 2);
+}
+
 TEST_CASE("session: Esc stops a foreground subagent and its command", "[app][e2e]") {
     EscOnBash esc{"worker"};
     Rig r({{Call{"t", "task", R"({"prompt":"SLOW-ONE","why":"test"})"}}, {report("done")}});
@@ -325,52 +344,6 @@ TEST_CASE("session: a command that ends between runs wakes main", "[app][e2e]") 
     CHECK(session->run_wake().exit == app::Exit::done);
     CHECK(r.requests_with("IT-ENDED\\n") == 1);
     CHECK_FALSE(session->unfinished().has_value());
-}
-
-TEST_CASE("session: /undo restores the last step, also after a resume, and tells the model",
-          "[app][e2e]") {
-    const Rig r(
-        {{Call{"a", "read", R"({"path":"calc.sh"})"}},
-         {Call{"b", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 - $2","new":"$1 + $2"}]})j"}},
-         {report("edited")},
-         {report("seen")}});
-    REQUIRE(open_session(r.repo.root())->run_line("edit it").exit == app::Exit::done);
-    REQUIRE(r.repo.read("calc.sh").value_or("").contains("$1 + $2"));
-
-    cli::Run again;
-    again.resume = "last";
-    const auto session = open_session(r.repo.root(), nullptr, again);
-    const auto undone = session->undo();
-    REQUIRE(undone.has_value());
-    CHECK(undone->files.size() == 1);
-    CHECK_FALSE(undone->ran_commands);
-    CHECK(r.repo.read("calc.sh").value_or("").contains("$1 - $2"));
-    const auto again_undone = session->undo();
-    REQUIRE(again_undone.has_value());
-    CHECK(again_undone->files.empty());
-    REQUIRE(session->run_line("go on").exit == app::Exit::done);
-    CHECK(r.requests_with("The user undid your last edit") >= 1);
-}
-
-TEST_CASE("session: /undo keeps what the user changed after lol, and names the file",
-          "[app][e2e]") {
-    const Rig r({{Call{"w", "write", R"({"path":"src/new.sh","content":"by lol\n"})"},
-                  Call{"b", "bash", R"({"command":"true"})"}},
-                 {report("noted")}});
-    const auto session = open_session(r.repo.root());
-    REQUIRE(session->run_line("take notes").exit == app::Exit::done);
-    const auto notes = r.repo.root() / "src/new.sh";
-    std::ofstream(notes, std::ios::app) << "by the user\n";
-    const auto refused = session->undo();
-    REQUIRE_FALSE(refused.has_value());
-    CHECK(refused.error().contains("src/new.sh: changed since"));
-    CHECK(r.repo.read("src/new.sh").value_or("") == "by lol\nby the user\n");
-
-    std::ofstream(notes) << "by lol\n";
-    const auto undone = session->undo();
-    REQUIRE(undone.has_value());
-    CHECK(undone->ran_commands);
-    CHECK_FALSE(std::filesystem::exists(notes));
 }
 
 TEST_CASE("session: a resume brings the todo list back", "[app][e2e]") {
@@ -515,33 +488,23 @@ TEST_CASE("session: an Esc before a run starts does not lose the news of older w
     CHECK(r.requests_with("LATE\\n") >= 1);
 }
 
-TEST_CASE("session: pruning an old session takes its snapshots and nothing else", "[app][e2e]") {
+TEST_CASE("session: pruning an old session leaves ~/.lol/snap of an earlier lol alone",
+          "[app][e2e]") {
     const Rig r({});
-    const auto snapshots = r.world.home() / ".lol" / "snap";
-    const auto put = [](const std::filesystem::path& file, std::string_view text) {
-        std::filesystem::create_directories(file.parent_path());
-        std::ofstream(file) << text;
-    };
-    const std::string_view changed = R"({"agent":"main","step":"1.1","path":"/r/a","mode":420})";
-    for (const auto* id : {"1", "2"}) {
-        put(snapshots / id / "1", "old bytes");
-        put(snapshots / id / "1.json", changed);
-    }
-    const auto elsewhere = r.world.home() / "elsewhere";
-    put(elsewhere / "precious", "theirs");
-    put(snapshots / "1" / "notes.txt", "theirs");
-    put(snapshots / "1" / "8" / "deep", "theirs");
-    put(snapshots / "1" / "7", "theirs"); // named like a copy, in no record
-    std::filesystem::create_directory_symlink(elsewhere, snapshots / "1" / "link");
+    const auto old = r.world.home() / ".lol" / "snap" / "1";
+    std::filesystem::create_directories(old);
+    std::ofstream(old / "1") << "old bytes";
+    std::ofstream(old / "1.json") << R"({"agent":"main","step":"1.1","path":"/r/a","mode":420})";
     for (int i = 0; i < 6; ++i) { // the latest four stay: 1 and 2 go
         REQUIRE(open_session(r.repo.root()) != nullptr);
     }
-    for (const auto* left : {"notes.txt", "8/deep", "7", "link/precious"}) {
-        INFO(left);
-        CHECK(std::filesystem::exists(snapshots / "1" / left));
-    }
-    CHECK_FALSE(std::filesystem::exists(snapshots / "1" / "1.json"));
-    CHECK_FALSE(std::filesystem::exists(snapshots / "2"));
+    auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto owner = store::sessions::get(*db, 1);
+    REQUIRE_FALSE(owner.has_value()); // pruned: its files would have gone with it
+    CHECK(owner.error().code == store::Code::not_found);
+    CHECK(std::filesystem::exists(old / "1"));
+    CHECK(std::filesystem::exists(old / "1.json"));
 }
 
 TEST_CASE("session: a run whose end cannot be saved is not marked done", "[app][e2e]") {

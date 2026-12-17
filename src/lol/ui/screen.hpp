@@ -78,7 +78,8 @@ public:
     [[nodiscard]] std::expected<void, Error> open(std::size_t cursor_row);
     [[nodiscard]] std::expected<void, Error> close();
 
-    // Appends lines to the scrollback, above the live area. Immediate (not rate-limited).
+    // Appends lines to the scrollback, above the live area. Immediate (not rate-limited); before
+    // open() they wait for it.
     [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines);
 
     // Replaces the preview rows (the open markdown block); painted by the next tick().
@@ -87,7 +88,8 @@ public:
     // Replaces the frame rows under the prompt; painted by the next tick().
     void set_frame(std::vector<std::string> lines);
 
-    // Sets the terminal title (OSC 2); sent with the next paint when it changed.
+    // Sets the terminal title (OSC 2); sent with the next paint when it changed since the last one,
+    // also when it changed back.
     void set_title(std::string_view title);
 
     // Paints pending preview/frame/title changes when `min_frame` has passed since the last
@@ -104,6 +106,8 @@ public:
     [[nodiscard]] std::expected<void, Error> begin_input();
     [[nodiscard]] std::expected<void, Error> input_changed(std::string_view input);
     [[nodiscard]] std::expected<void, Error> end_input();
+    // Whether the whole of `input` has room on the prompt.
+    [[nodiscard]] bool fits_input(std::string_view input) const;
 
     // The terminal changed size: re-lay out the live area in place.
     [[nodiscard]] std::expected<void, Error> resize(Size size);
@@ -147,6 +151,8 @@ private:
     Sink& sink_;
     Options options_;
     bool open_ = false;
+    bool closed_ = false;
+    std::vector<std::string> early_; // printed before open()
 
     // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // blank rows between the live area and the screen's bottom
@@ -163,6 +169,9 @@ private:
 
     std::string title_;
     std::string drawn_title_;
+    // Set to another title since the last paint, even if it is back: a run quicker than a frame
+    // still shows that it ended to whoever watches the title.
+    bool title_moved_ = false;
     bool layout_dirty_ = false;
     std::optional<std::chrono::steady_clock::time_point> last_paint_;
     std::size_t frames_ = 0;

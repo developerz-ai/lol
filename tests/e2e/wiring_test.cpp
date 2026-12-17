@@ -201,25 +201,6 @@ TEST_CASE("e2e: /<skill> runs it, the repo's own before a built-in", "[e2e]") {
     CHECK(r.requests_with("is not a prompt") == 0);
 }
 
-TEST_CASE("e2e: undo takes back the last editing step, a created file included", "[e2e]") {
-    const auto r = rig({
-        {Call{"a", "read", R"({"path":"calc.sh"})"}},
-        {Call{"b", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 - $2","new":"$1 + $2"}]})j"}},
-        {Call{"c", "edit", R"j({"path":"calc.sh","edits":[{"old":"$1 + $2","new":"$1 * $2"}]})j"},
-         Call{"d", "write", R"({"path":"new.sh","content":"echo new\n"})"}},
-        {Call{"u", "undo", "{}"}},
-        {report("done")},
-    });
-    const auto result = r.run({"-p", "change it"});
-    INFO(show(result));
-    const auto undone = r.result_of("u");
-    INFO(undone.text);
-    CHECK_FALSE(undone.is_error);
-    CHECK(undone.text.contains("restored 2 files"));
-    CHECK(r.repo.read("calc.sh").value_or("").contains("$1 + $2")); // the step before stays
-    CHECK_FALSE(std::filesystem::exists(r.repo.root() / "new.sh"));
-}
-
 TEST_CASE("e2e: cd in bash persists, and the file tools follow it", "[e2e]") {
     const auto r = rig({
         {Call{"a", "bash", R"({"command":"mkdir -p sub && cd sub"})"}},
@@ -387,19 +368,38 @@ TEST_CASE("e2e: a context overflow teaches the window, compacts and goes on", "[
     CHECK(stored.contains(std::format(R"("{}":80000)", kModel)));
 }
 
-TEST_CASE("e2e: lol -p waits for a background command its agent waits for", "[e2e]") {
-    const auto r = rig({
+TEST_CASE("e2e: lol -p waits for a background command whose result the goal needs", "[e2e]") {
+    auto r = rig({
         {Call{"b", "bash", R"({"command":"sleep 2; echo CI-IS-GREEN","background":true})"}},
         {Say{"Waiting for CI."}},
         {report("CI passed")},
     });
+    r.model.judge({ScriptedModel::wait("the result of CI"), ScriptedModel::met()});
     const auto result = r.run({"-p", "land it"});
     INFO(show(result));
     INFO(r.model.misses_text());
     CHECK(result.exit.code == 0);
     CHECK(result.out.contains("CI passed"));
     CHECK(r.requests_with("CI-IS-GREEN\\n") > 0);
-    CHECK(r.model.judge_calls() == 1); // none while it waited
+    CHECK(r.model.judge_calls() == 2); // one says that it needs it, one that it is done
+    CHECK_FALSE(result.out.contains("Stopped:"));
+}
+
+TEST_CASE("e2e: lol -p ends beside a server, also after a plain answer, and says it stopped it",
+          "[e2e]") {
+    const auto r = rig({
+        {Call{"b", "bash", R"({"command":"exec tail -f /dev/null","background":true})"}},
+        {Say{"The server runs on :3000."}}, // no report: it used to wait for the server's end
+    });
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = r.run({"-p", "start the server and leave it running"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(std::chrono::steady_clock::now() - start < 60s);
+    CHECK(result.out.contains("The server runs on :3000."));
+    CHECK(result.out.contains("Stopped: "));
+    CHECK(result.out.contains("tail -f /dev/null. It was still running, and it ends with lol."));
+    CHECK(r.requests_with("still runs") >= 1); // the judge knows
 }
 
 TEST_CASE("e2e: a server left running does not hold a finished lol -p", "[e2e]") {
@@ -412,7 +412,7 @@ TEST_CASE("e2e: a server left running does not hold a finished lol -p", "[e2e]")
     INFO(show(result));
     CHECK(result.exit.code == 0);
     CHECK(std::chrono::steady_clock::now() - start < 60s);
-    CHECK(r.requests_with("Still running in the background") == 1); // the judge knows
+    CHECK(r.requests_with("still runs") == 1); // the judge knows
 }
 
 TEST_CASE("e2e: lol -p waits for a background subagent, report or not", "[e2e]") {
@@ -439,12 +439,14 @@ TEST_CASE("e2e: lol -p waits for the verdict a `pr` wait brings", "[e2e]") {
     });
     REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/widget.git"}));
     add_gh(r, "sleep 2; cat '" LOL_E2E_FIXTURES "/../../fixtures/gh/status_green.json'");
+
     const auto result = r.run({"-p", "wait for the PR"});
     INFO(show(result));
     INFO(r.model.misses_text());
     CHECK(result.exit.code == 0);
     CHECK(result.out.contains("merged view"));
     CHECK(r.requests_with("PR #12 is no longer pending") >= 1);
+    CHECK(r.model.judge_calls() == 1); // a `pr` wait ends by itself: nobody is asked
 }
 
 TEST_CASE("e2e: a `pr` wait nobody waits for does not break the exit", "[e2e]") {
@@ -785,4 +787,33 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
     }
     CHECK(told);
     CHECK(judged);
+}
+
+TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",
+          "[e2e]") {
+    Rig r = rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
+                 {Call{"bg", "bash", R"({"command":"sleep 2; echo READY-77","background":true})"}},
+                 {Say{"Waiting for it."}},
+                 {report("The codeword is PINEAPPLE-42.")},
+                 {report("It was PINEAPPLE-42.")}});
+    r.model.judge({ScriptedModel::wait("what the command prints"), ScriptedModel::met()});
+    REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
+    const auto again = r.run({"-c", "-p", "no tools: what was the codeword?"});
+    INFO(show(again));
+    REQUIRE(again.exit.code == 0);
+    std::vector<std::string> judged;
+    for (const auto& q : r.provider->requests()) {
+        if (q.body.contains("You are the judge")) {
+            judged.push_back(q.body);
+        }
+    }
+    REQUIRE(judged.size() == 3);
+    judged.erase(judged.begin()); // asked while the command still ran
+    INFO(judged.front());
+    CHECK(judged.front().contains(R"([main] read {\"path\":\"calc.sh\"} → ok)"));
+    CHECK(judged.front().contains(R"(ended, exit 0\n  | READY-77)"));
+    CHECK_FALSE(judged.front().contains("Said before this request"));
+    INFO(judged.back());
+    CHECK(judged.back().contains("Said before this request"));
+    CHECK(judged.back().contains("> agent: The codeword is PINEAPPLE-42."));
 }

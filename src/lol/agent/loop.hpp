@@ -11,6 +11,7 @@
 #include <boost/asio/strand.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -28,7 +29,7 @@ namespace lol::agent {
 class CommandLog;
 class Ownership;
 
-// The final-report shape of prompts/system.md: every required section is there.
+// Is it the final report of prompts/system.md? Its core is there: what changed and what proves it.
 [[nodiscard]] bool is_final_report(std::string_view text);
 
 // What one reply may take: `wanted`, the model's own limit, and never more than a quarter of a
@@ -46,6 +47,8 @@ struct AgentSpec {
     // Does this final text report, or does the agent wait for something it started? A turn that
     // ends without the report while a command of this run works in the background is a wait.
     bool (*reported)(std::string_view) = &is_final_report;
+    // False in a judged run: there the judge says whether the goal needs what still runs (drive()).
+    bool waits_for_commands = true;
     // Instruction files not yet shown to this agent; each agent has its own context window.
     std::optional<imports::InstructionSet> instructions;
     // Off unless passed (`--max-turns`): docs/idea/03 § No default caps.
@@ -60,7 +63,7 @@ struct Services {
     std::filesystem::path cwd;
     std::filesystem::path scratch_dir; // tmp/lol under the repo: spilled tool output
     std::shared_ptr<Mailbox> inbox;    // null = no mail
-    CommandLog* commands = nullptr;    // the run's bash ledger, for the judge
+    CommandLog* commands = nullptr;    // every tool call, for the judge
     Compactor* compactor = nullptr;    // null = elision only
     Ownership* ownership = nullptr;    // null = no hive running
     std::function<Pins()> pins{};      // goal + gaps, re-injected after a compaction
@@ -105,6 +108,14 @@ public:
     // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
     // and an agent cancelled while it waited for a slot never starts.
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
+    // Waits until a background agent, a `pr` wait or a command started in this run, or since the
+    // session began, reports; its text is the next turn. Empty: nothing is left to wait for, or
+    // Esc, or `at_most` passed.
+    enum class Since : std::uint8_t { run, session };
+    [[nodiscard]] boost::asio::awaitable<std::string>
+    news(Since since, std::optional<std::chrono::milliseconds> at_most = std::nullopt);
+    // An Esc came just as that arrived: the conversation has it, and a typed line is unread again.
+    void keep_unread(std::string news);
 
     // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
     void cancel();
@@ -156,12 +167,20 @@ private:
     boost::asio::awaitable<void> hand_over();
     boost::asio::awaitable<void> hand_over_bound();
     // After end_turn: the mail and reminders to go on with. Waits for them while something that
-    // will report is still running (docs/idea/03 § Waiting); empty = the turn is over.
-    boost::asio::awaitable<std::vector<std::string>> wait_for_news(const std::string& said);
+    // will report still runs (docs/idea/03 § Waiting); empty = the turn is over. A background agent
+    // always holds it; a `pr` wait, which ends by itself, and a command only if asked.
+    enum class Hold : std::uint8_t { agents, what_ends, all };
+    boost::asio::awaitable<std::vector<std::string>> wait_for_news(
+        Hold hold,
+        Since since,
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>
     run_calls(const std::vector<const provider::ToolCall*>& calls);
+    // For the judge: every call that ran is a fact, whatever the tool.
+    void
+    record_call(const provider::ToolCall& call, const CallOutcome& outcome, std::uint64_t started);
     boost::asio::awaitable<CallOutcome> run_one(const provider::ToolCall& call);
     std::optional<provider::ToolResult> guard(const provider::ToolCall& call);
     void after_call(const provider::ToolCall& call,

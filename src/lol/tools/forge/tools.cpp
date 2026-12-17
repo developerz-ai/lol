@@ -106,13 +106,9 @@ constexpr std::string_view kPrWriteSchema = R"json({
             "enum": ["squash", "merge", "rebase"],
             "description": "default squash"
         },
-        "admin": {
-            "type": "boolean",
-            "description": "merge without a missing bot review: only when the user asked to"
-        },
-        "waiver": {
+        "reviewed": {
             "type": "string",
-            "description": "admin: the status's waiver line the user agreed to"
+            "description": "merge, verdict unreviewed: full sha of the head lol reviewed itself"
         }
     },
     "required": ["action"]

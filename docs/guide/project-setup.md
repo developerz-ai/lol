@@ -1,0 +1,70 @@
+# Project setup
+
+lol works in any project as it is. What you write down saves it from guessing.
+
+## Your rules
+lol reads the instruction files of other coding agents too: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules`, `.github/copilot-instructions.md` and [more](../idea/08-prompts-and-skills.md#instructions-always-in-context). You don't have to convert anything.
+
+If there is none, `/init` writes a `CLAUDE.md` from what it finds in the project: versions, commands, layout, conventions. It corrects an existing file instead of replacing it. In an empty directory, `/init <your idea>` starts a new project.
+
+What helps most in that file:
+
+- the exact commands to set up, test and check everything;
+- what must not be touched;
+- how you ship: branch names, who approves, whether to merge.
+
+Rules for all your projects go into `~/.lol/AGENTS.md`. `~/.claude/CLAUDE.md` is read as well.
+
+## Your commands
+A text you type often can become a command. Put it into a Markdown file, here `.claude/commands/prices.md`:
+```
+---
+description: Check prices
+argument-hint: <file>
+---
+Check the prices in $ARGUMENTS.
+```
+Then type `/prices data/2026.csv`. Tab completes the name. Commands written for opencode, Gemini CLI, Cursor and Codex work as well.
+
+A file named `feature.md`, `planx.md` or `init.md` replaces lol's own command of that name.
+
+## Skills and agents
+A **skill** is a longer procedure that the model loads when it fits: `.claude/skills/release/SKILL.md`. Its description says when to use it. You can also start it by name: `/release`.
+```
+---
+name: release
+description: Release the shop. Use for "release".
+---
+1. make test
+```
+An **agent** is a role for a helper: `.claude/agents/<name>.md`. Details and formats: [what lol loads](../idea/08-prompts-and-skills.md).
+
+## MCP servers
+List them in `.mcp.json` in the project, or in `~/.lol/mcp.json` for all projects. The format is the one Claude Code uses:
+```json
+{
+  "mcpServers": {
+    "stock": { "command": "python3", "args": ["stock_server.py"] },
+    "docs": { "type": "http", "url": "https://mcp.example.com/mcp" }
+  }
+}
+```
+```
+❯ /mcp
+  docs: not connected
+  stock: not connected
+```
+That is normal: lol connects to a server when the model first needs it. A changed file takes effect with your next line.
+
+If `/mcp` says `no MCP server configured` although the file is there, the file is probably not valid JSON. The [log](trouble.md#the-log) names it:
+```
+warn mcp: /home/me/shop/.mcp.json: not JSON: syntax error
+```
+
+## What lol puts into your project
+- `tmp/lol/`, only if the project has a `tmp/` directory: logs and downloads. Otherwise they go to `~/.cache/lol/`. Files older than 7 days are deleted.
+- `.claude/worktrees/`, only with `lol -w` or when a run needs a second branch.
+
+git does not see either: lol adds both to `.git/info/exclude`; `/init` also writes them into your `.gitignore`, for your teammates.
+
+A big task also commits its plan to `docs/plans/` ([Big tasks](big-tasks.md#what-happens-then)).

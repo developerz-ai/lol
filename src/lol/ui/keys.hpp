@@ -13,7 +13,8 @@
 namespace lol::ui {
 
 enum class KeyKind : std::uint8_t {
-    text, // a printable character in `ch`
+    text,   // a printable character in `ch`
+    pasted, // one from a paste, where a line break is a space: text, never a choice
     enter,
     esc,
     backspace,
@@ -34,8 +35,10 @@ struct Key {
     friend bool operator==(const Key&, const Key&) = default;
 };
 
-// Decodes bytes into keys. A lone ESC at the end is the Esc key: a reader that may have cut a
-// sequence short asks incomplete_tail() first and waits briefly for the rest.
+// Decodes bytes into keys. Of a paste (a bracketed one, up to its end mark or the end of `bytes`)
+// only the start counts: what these screens take is one short line. A lone ESC at the end is the
+// Esc key: a reader that may have cut a sequence short asks incomplete_tail() first and waits
+// briefly for the rest.
 [[nodiscard]] std::vector<Key> decode_keys(std::string_view bytes);
 
 // Bytes at the end of `bytes` that start a key but do not finish it: an ESC, an unfinished

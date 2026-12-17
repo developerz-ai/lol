@@ -182,6 +182,8 @@ FormState Picker::key(const Key& key) {
             picked_ = d;
             return FormState::done;
         }
+        [[fallthrough]];
+    case KeyKind::pasted:
         append_utf8(query_, key.ch);
         refilter();
         return FormState::open;

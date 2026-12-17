@@ -19,7 +19,6 @@ No modes. No approval step. A tool call runs the moment it is parsed.
 | `glob` | path patterns, mtime-sorted |
 | `task` | spawn a subagent: `{role, prompt, files_owned, model?}` → its final report ([05](05-subagents.md)) |
 | `todo` | the run's visible checklist (in memory + session row; never a file in the repo) |
-| `undo` (REPL `/undo`) | restore the files the last step edited, from the copies `edit` and `write` keep under `~/.lol/snap/`; the repo's own git is never touched ([15 § 12](15-contracts.md)) |
 | `web` | read-only: many URLs in parallel (real-browser headers + cookies, main content → markdown, optional `question` filter) or many search queries (DuckDuckGo by default, no key; SearXNG / Brave / Tavily / Exa / Jina / provider search optional) ([15 § 3a](15-contracts.md)) |
 | `pr` · `pr_write` | the PR loop via `gh`, split by effect: `pr` reads (status, threads, logs, wait in the background), `pr_write` acts (create, reply + resolve, merge on a fresh green) ([15 § 3b](15-contracts.md)) |
 | `skill` | load a skill body by name ([08](08-prompts-and-skills.md)) |
@@ -44,11 +43,12 @@ MCP servers from `.mcp.json` (and other agents' MCP configs, [08](08-prompts-and
 ## Never stops early: the judge
 When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` role, with the goal, the done-when, and a diff + gate summary: **met / not met + gaps**. Not met → the gaps become the next user message, automatically. Exits only on: met · a hard stop (payment, a credential lol can't find) · **ladder exhausted**: no progress is not a stop, it climbs an escalation ladder (below) · user Esc. This is Claude Code's `/goal`, built in.
 
-**Never gives up: the escalation ladder.** Each judge round with no progress (same evidence hash) climbs one rung, injected as the next user turn:
+**Never gives up: the escalation ladder.** Each judge round in which the agent tried something and got no further climbs one rung, injected as the next user turn:
 1. change approach: restate, list assumptions, test the weakest, new route;
 2. go deeper: minimal repro, bisect, read the dependency's source and issues, web search the exact error, instrument;
 3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model in the profile;
 4. route around: another library/design that meets the same done-when.
+A round that brought no new fact at all (the same evidence hash: no new call or result, no background work that ended, no change) climbs nothing: the same gap would be asked again, at the same price, so the run ends there with `Not proven: <the open gaps>`.
 Progress at any rung resets the ladder. Only after rung 4 also makes no progress does that thread stop, reported as `Deferred: <what was tried, what each proved, best hypothesis>`; other threads keep going.
 
 **No default caps** on turns, tool calls, tokens or cost: caps cut runs off mid-work and leave partial output (owner ruling: value over tokens). `--max-cost` / `--max-turns` exist for scripts that want them; they are off unless passed.
@@ -56,7 +56,9 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 ## Waiting without burning
 - `bash background` + `wait` tool semantics: the agent never polls with `sleep` loops; lol wakes it when the task exits or prints a matched line.
 - Long CI/PR waits: `gh run watch`-style blocking calls in background, one wake on completion.
-- **What holds a run.** A turn that ends while something it started still works is a wait, not an end: no judge call, no nudge for the report, nothing spent until the news arrives as the next user turn. A background subagent always holds the run (it may be mid-edit). A background command or a `pr` wait holds it until the agent writes its final report: with the report, the command is a server it leaves behind, and the judge is told what still runs. `lol -p` exits under the same rule.
+- **What holds a run.** A background subagent always does (it may be mid-edit), and a `pr` wait, which ends by itself, until the agent writes its final report: no judge call, nothing spent until their news arrives as the next user turn. With a background command still at work when the turn ends, the judge decides: the goal needs its result (a test run, a build) → lol waits, at no cost, at most 10 minutes, and the news is the next turn; it does not (a server) → the run ends, however the last message is worded. It is asked once per stop: while lol waits, nothing is spent. A fourth wait in a row without progress (a server started again and again), or a seventh in all, counts as any other `not_met`. Before a run would end as not proven, lol waits for the commands it started, unless the judge said that it needs nothing from them; at most three times, and at most 10 minutes each: a server that keeps printing never reports. In an unjudged run a command holds it until the final report.
+- **`lol -p` takes what it started with it.** A command that still runs when the run is over is stopped, and the report names it: `Stopped: npm start. It was still running, and it ends with lol.` In the REPL it goes on.
+- **The report's form** is never a reason to go on. In the report that `-p` prints and `--json` ends with, lol adds a missing section itself, as `Next: not stated`; asked for it, models start working again on a task that is done. A claim without proof is the judge's to send back, and only that. `Changed` and `Verified` make a text the report, however it is laid out.
 - After a run has ended, what still reports (a server that died, a `pr` wait) wakes main for one unjudged turn. Nothing wakes main after an Esc, whatever it stopped; the next line brings the news.
 
 ## Errors
@@ -66,5 +68,5 @@ Progress at any rung resets the ladder. Only after rung 4 also makes no progress
 - Doom-loop guard, graded: the 3rd identical call (same tool, same canonical args, no successful state-changing call in between) gets a reminder on its result; the 8th is refused with "change approach" ([escalation ladder](#never-stops-early-the-judge) rung 1).
 
 ## Limits
-A run whose agent started a command that never ends, and ended its turn without the report, waits as long as the command prints something (a silent one is killed after 2 min). Esc or a typed line ends the wait.
+An unjudged run whose agent started a command that never ends, and ended its turn without the report, waits as long as the command prints something (a silent one is killed after 2 min). Esc or a typed line ends the wait.
 The judge costs one small call per turn-end in `/feature`; that is the price of not stopping. A wrong "met" is possible; the gate run by the agent is the backstop, and the final report lists the commands so the user can rerun them.

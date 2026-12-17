@@ -133,7 +133,7 @@ TEST_CASE("keys: a command that hangs times out and its whole group is killed", 
     // No wall-clock assertion: each command succeeds after 8 s, so a deadline that never fires,
     // or a longer one than asked for (the 30 s default), gives the wrong result, not a slow
     // test. The 3 s deadline is generous so even a stalled shell has written the helper's pid.
-    const auto run = lol::config::shell_runner(std::chrono::seconds{3});
+    const auto run = lol::config::shell_runner({}, std::chrono::seconds{3});
     // Keeps stdout open and writes nothing in time; a helper in the background keeps it open.
     const auto hung = run(std::format("sleep 60 & echo $! > '{}'; sleep 8; echo late", pid_file));
     REQUIRE_FALSE(hung.has_value());
@@ -152,7 +152,7 @@ TEST_CASE("keys: a background helper neither blocks the key nor outlives it", "[
     const auto pid_file = (dir.path() / "helper.pid").string();
     // A runner that waited for the helper would hit its deadline long before the helper ends and
     // return an error instead of the key: ordering, not wall time.
-    const auto run = lol::config::shell_runner(std::chrono::seconds{30});
+    const auto run = lol::config::shell_runner({}, std::chrono::seconds{30});
     const auto key = run(std::format("sleep 60 & echo $! > '{}'; echo k-2", pid_file));
     REQUIRE(key.has_value());
     CHECK(*key == "k-2\n");

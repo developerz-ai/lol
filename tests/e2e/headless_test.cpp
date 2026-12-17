@@ -97,6 +97,47 @@ TEST_CASE("e2e: lol -p with no provider says how to set one up and exits 2", "[e
     CHECK(child->err().contains("lol init"));
 }
 
+TEST_CASE("e2e: lol models into a pipe closed early ends quietly", "[e2e]") {
+    auto model = fix_calc_script();
+    for (int i = 0; i < 300; ++i) { // more than stdio buffers: a write fails before the exit
+        model.also_lists(std::format("claude-e2e-listed-{}", i));
+    }
+    auto r = rig(std::move(model));
+    // stdout is a pipe whose reader is gone before lol starts: lol ignores SIGPIPE, so its
+    // writes fail.
+    const auto result = run_capture({"bash",
+                                     "-c",
+                                     "exec 3>&1; exec 1> >(true); sleep 0.5; \"$0\" models "
+                                     "2>err.txt; echo \"status=$?\" >&3; cat err.txt >&3",
+                                     lol_binary().string()},
+                                    r.repo.root(),
+                                    r.world.env());
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->out.starts_with("status=141\n"));
+    CHECK_FALSE(result->out.contains("terminate"));
+}
+
+TEST_CASE("e2e: a broken .mcp.json is named on stderr with where it breaks", "[e2e]") {
+    auto r = rig(fix_calc_script());
+    {
+        std::ofstream f(r.repo.root() / ".mcp.json");
+        f << "{\n  \"mcpServers\": {\n    \"x\": { \"command\": \"echo\", }\n  }\n}\n";
+    }
+    const auto result = r.world.run(r.repo.root(), {"-p", "make ./test.sh pass"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0); // the rest of lol works on
+    CHECK(result->err.contains("/.mcp.json:3:31: not JSON: "));
+    {
+        std::ofstream f(r.repo.root() / ".mcp.json");
+        f << "{\"mcpServers\": {\"\\u001b]0;x\\u0007\": 1}}\n"; // a name that sets the title
+    }
+    const auto named = r.world.run(r.repo.root(), {"-p", "make ./test.sh pass"});
+    REQUIRE(named.has_value());
+    CHECK_FALSE(named->err.contains("\x1b]0;"));
+}
+
 TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]") {
     auto r = rig(fix_calc_script());
     const auto result = r.world.run(r.repo.root(), {"-p", "make ./test.sh pass"});
@@ -197,6 +238,35 @@ TEST_CASE("e2e: piped stdin reaches the model as a <stdin> block", "[e2e]") {
     CHECK(result->exit.code == 0);
     CHECK(any_request_contains(
         *r.provider, R"(summarise this\n\n<stdin>\ndiff --git a/x b/x\n+hello-stdin\n</stdin>)"));
+    CHECK_FALSE(result->err.contains("waiting for stdin")); // only a slow one is worth a line
+}
+
+TEST_CASE("e2e: lol -p says that it waits for stdin, and still reads a slow producer", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{"Read it.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    const auto result =
+        run_capture({"/bin/sh",
+                     "-c",
+                     // The producer writes once lol said that it waits, or gives up after 60 s.
+                     R"(told=$(mktemp); trap 'cat "$told" >&2; rm -f "$told"' EXIT; )"
+                     R"((i=0; until grep -q 'waiting for stdin' "$told" || [ $i -ge 600 ]; )"
+                     R"(do i=$((i+1)); sleep 0.1; done; [ $i -lt 600 ] && echo late-text) | )"
+                     R"("$0" -p --json 'summarise this' 2>"$told")",
+                     lol_binary().string()},
+                    r.repo.root(),
+                    r.world.env());
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 0);
+    const auto told = result->err.find("waiting for stdin");
+    REQUIRE(told != std::string::npos);
+    CHECK(result->err.contains("</dev/null"));
+    CHECK(result->err.find("waiting for stdin", told + 1) == std::string::npos); // once
+    CHECK_FALSE(result->out.contains("waiting for stdin"));
+    CHECK(any_request_contains(*r.provider, R"(<stdin>\nlate-text\n</stdin>)"));
 }
 
 TEST_CASE("e2e: --max-turns stops a run that is not done with exit 3", "[e2e]") {
@@ -615,7 +685,9 @@ TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and t
     const auto hanging = r.world.home() / "hanging";
     shadow(r,
            "git",
-           std::format("case \"$*\" in *--porcelain=v2*) echo $$ > '{}'; exec sleep 30;; esac",
+           // Renamed into place: whoever sees the file can read the whole pid.
+           std::format("case \"$*\" in *--porcelain=v2*) echo $$ > '{0}.new'; mv '{0}.new' '{0}'; "
+                       "exec sleep 30;; esac",
                        hanging.string()));
     auto repl = r.world.start(r.repo.root(), {"-m", kModel}, true);
     REQUIRE(repl.has_value());

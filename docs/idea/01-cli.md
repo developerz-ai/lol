@@ -15,10 +15,11 @@ lol --json                  with -p: stream events as JSON lines (for scripts / 
 lol init                    set up lol: add providers (url + key), checks each, pick the default model
 lol models [profile]        list models each provider serves (GET /v1/models, cached 24 h)
 lol update                  self-update from GitHub Releases (sha256-checked, atomic rename)
+lol bug [text]              write a bug report and print the link to a new issue; sends nothing (§ Bug reports)
 lol -v | --version          version (planned: commit + build date; a hash taken at configure time goes stale)
 lol -h | --help             this table
 ```
-Stdin is input: `git diff | lol -p "review this"`.
+Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`.
 
 ## In the REPL
 | Command | Does |
@@ -30,7 +31,7 @@ Stdin is input: `git diff | lol -p "review this"`.
 | `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default; every role follows it ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit`, `/clear`, `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/undo`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state). Tab completes all of them. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact`, `/undo` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
+Housekeeping, not features: `/exit`, `/clear`, `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md)), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, `/help` lists every command. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
 
 **Planned, not built:** `/mcp add [--global] <name> <command…|url>` (today: edit `.mcp.json` or `~/.lol/mcp.json` and start lol again).
 
@@ -72,6 +73,24 @@ lol init
 - `lol init` (shell) sets up lol; `/init` (REPL) sets up a repo ([04](04-commands.md)).
 
 No provider at all → `lol` prints `run: lol init` (or the env-var one-liner) and exits 2. With one: straight into the REPL. A repo with no instruction files works as-is; the banner suggests `/init` once.
+
+## Bug reports
+`/bug [what went wrong]` in the REPL; `lol bug [text]` when lol crashed or does not start. Both write one Markdown file, `~/.lol/reports/bug-<time>.md` (0600), and print its path and a link to the bug issue form with the title, your text and the version (lol, arch, distro) filled in. The REPL shows the form's plain link, which fits one row; the file starts with the filled one. You look through the file, attach it and submit: **issues are public, and lol sends nothing itself** ([decision 011](../decisions/011-bug-report.md)).
+
+| The file holds | As |
+|---|---|
+| your text | as you wrote it, without keys, and `~` for your home directory |
+| lol, system | version, distro, kernel version, arch, libc; terminal type and size; git and gh versions |
+| setup | whether `config.toml` and `lol.db` can be read, and how many providers there are |
+| models | per role: the model id and the API format. Never the provider's name, URL or host; a part of an id that is no known model word is `…` |
+| the last session here, and one whose run was cut off | how its last run ended, exit code where the ending tells it; across the session: turns, tokens, the last 50 tool calls: name, ok or error, for `bash` the exit code and duration |
+| the last error, the last 200 log lines | lines lol is known to write; what was filled in only when it is a number or a known error text, else `…` |
+
+Never: prompts, model text, file contents, command lines or their output, names of repos, branches or people, paths, environment values. There is no option that adds the conversation. Your text is the one free part: a key in it is taken out when lol can read that key now (a `!command` key gets 3 s).
+
+It needs no provider, no network, no readable `config.toml` and no healthy `lol.db`: what cannot be read is said in the file. When the file cannot be written (a full disk), the report goes to stdout instead.
+
+If the last run in this repo was cut off (a crash, a kill, a closed window), the REPL says so once: `lol stopped unexpectedly last time: /bug makes a report`.
 
 ## Exit codes (`-p`)
 `0` done and verified · `1` stopped with a reason · `2` config/provider error, at the start or in the middle of a run · `3` budget exhausted.

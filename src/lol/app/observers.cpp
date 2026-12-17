@@ -231,7 +231,7 @@ void JsonObserver::on_usage(std::string_view agent,
 
 void JsonObserver::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
-    events_.judge(verdict.met, verdict.gaps);
+    events_.judge(verdict.met, verdict.gaps, verdict.wait.value_or(false));
 }
 
 void JsonObserver::on_park(std::chrono::system_clock::time_point until) {

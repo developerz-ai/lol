@@ -1,5 +1,7 @@
 #include "lol/app/guard.hpp"
 
+#include "lol/app/log.hpp"
+
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -196,6 +198,20 @@ std::expected<void, std::string> ProcessGuard::send(char op, pid_t pgid) {
         return std::unexpected(errno_text("guard write"));
     }
     return {};
+}
+
+proc::GroupWatch guard_watch(ProcessGuard* guard) {
+    const auto tell = [guard](std::expected<void, std::string> (ProcessGuard::*what)(pid_t)) {
+        return [guard, what](pid_t group) {
+            if (guard == nullptr) {
+                return;
+            }
+            if (auto ok = (guard->*what)(group); !ok) {
+                log::warn("guard: {}", ok.error());
+            }
+        };
+    };
+    return {.started = tell(&ProcessGuard::watch), .ended = tell(&ProcessGuard::unwatch)};
 }
 
 } // namespace lol::app

@@ -39,7 +39,8 @@ private:
     std::atomic<std::size_t> left_;
 };
 
-// Writes text to <dir>/<safe_stem(id)>.txt and returns the path (the "output saved: …" pointer).
+// Writes text to <dir>/<safe_stem(id)>.txt and returns the path (the "[left out: … saved to …]"
+// pointer).
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
 spill_text(const std::filesystem::path& dir, std::string_view id, std::string_view text);
 

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <deque>
 #include <format>
 #include <system_error>
 #include <utility>
@@ -188,6 +189,142 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
     return out;
 }
 
+namespace {
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+bool word_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+}
+
+// `name` in `line` as a whole word: `parse` is not in `parser`, and is in `parse_test`.
+bool names(std::string_view line, std::string_view name) {
+    for (auto at = line.find(name); at != std::string_view::npos; at = line.find(name, at + 1)) {
+        const auto after = at + name.size();
+        const bool starts = at == 0 || !word_char(line[at - 1]) || line[at - 1] == '_';
+        const bool ends = after == line.size() || !word_char(line[after]) || line[after] == '_';
+        if (starts && ends) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// What a file and its test share: `foo` of `src/foo.cpp`, `tests/foo_test.cpp`, `test_foo.py`,
+// `foo.spec.ts`. Empty when too short to tell anything.
+std::string stem(std::string_view path) {
+    auto name = lower(path.substr(path.rfind('/') + 1));
+    name.resize(std::min(name.find('.', 1), name.size()));
+    for (const std::string_view mark : {"_test", "_spec", "-test", "-spec"}) {
+        if (name.ends_with(mark)) {
+            name.resize(name.size() - mark.size());
+        }
+    }
+    if (name.starts_with("test_")) {
+        name.erase(0, 5);
+    }
+    return name.size() >= 3 ? name : std::string{};
+}
+
+bool names_outage(std::string_view line) {
+    static constexpr std::array<std::string_view, 21> kMarks{"toomanyrequests",
+                                                             "pull rate limit",
+                                                             "rate limit exceeded",
+                                                             "error response from daemon",
+                                                             "tls handshake timeout",
+                                                             "connection reset by peer",
+                                                             "connection timed out",
+                                                             "network is unreachable",
+                                                             "temporary failure in name resolution",
+                                                             "could not resolve host",
+                                                             "econnreset",
+                                                             "etimedout",
+                                                             "502 bad gateway",
+                                                             "503 service unavailable",
+                                                             "504 gateway",
+                                                             "error: 502",
+                                                             "error: 503",
+                                                             "error: 504",
+                                                             "received a shutdown signal",
+                                                             "lost communication with the server",
+                                                             "no space left on device"};
+    // A server the tests start themselves is the change's own.
+    return !line.contains("localhost") && !line.contains("127.0.0.1") &&
+           std::ranges::any_of(kMarks, [&line](auto mark) { return line.contains(mark); });
+}
+
+// A new version of a dependency breaks files the PR never touched.
+bool sets_dependencies(std::string_view path) {
+    static constexpr std::array<std::string_view, 21> kNames{
+        "package.json",   "package-lock.json", "pnpm-lock.yaml",   "yarn.lock",  "bun.lock",
+        "bun.lockb",      "cargo.toml",        "cargo.lock",       "go.mod",     "go.sum",
+        "pyproject.toml", "uv.lock",           "poetry.lock",      "gemfile",    "gemfile.lock",
+        "composer.json",  "composer.lock",     "requirements.txt", "vcpkg.json", "pom.xml",
+        "build.gradle"};
+    return std::ranges::contains(kNames, lower(path.substr(path.rfind('/') + 1)));
+}
+
+// Compilers, linters and test runners name the file some lines before or after the error.
+constexpr std::size_t kAround = 12;
+
+} // namespace
+
+Blame blame(std::string_view log, const std::vector<std::string>& changed) {
+    std::deque<std::string> before; // the last lines not yet in `around`
+    std::vector<std::string> around;
+    std::vector<std::string> errors;
+    std::size_t after = 0;
+    while (!log.empty()) {
+        const auto nl = log.find('\n');
+        const auto line = strip_stamp(log.substr(0, nl));
+        log = nl == std::string_view::npos ? std::string_view{} : log.substr(nl + 1);
+        auto low = lower(line);
+        // "##[error]Process completed with exit code 1." ends every failed step: it says nothing
+        // about why.
+        const bool end_of_step = low.contains("##[error]") && low.contains("exit code");
+        // jest and Go name the file on a line of `FAIL` alone, rustfmt after "Diff in".
+        const bool tells = interesting(line) || names(line, "FAIL") ||
+                           low.starts_with("diff in ") || names_outage(low);
+        if (!end_of_step && tells) {
+            errors.push_back(low);
+            after = kAround + 1;
+            around.insert(around.end(), before.begin(), before.end());
+            before.clear();
+        }
+        if (after > 0) {
+            --after;
+            around.push_back(std::move(low));
+        } else {
+            before.push_back(std::move(low));
+            if (before.size() > kAround) {
+                before.pop_front();
+            }
+        }
+    }
+    if (errors.empty()) {
+        return Blame::change;
+    }
+    const auto named_in = [&changed](const std::vector<std::string>& lines) {
+        return std::ranges::any_of(changed, [&lines](const std::string& path) {
+            const auto name = stem(path);
+            return name.empty() || std::ranges::any_of(lines, [&name](const std::string& line) {
+                       return names(line, name);
+                   });
+        });
+    };
+    if (names_outage(errors.back())) {
+        return named_in(errors) ? Blame::change : Blame::infrastructure;
+    }
+    return changed.empty() || named_in(around) || std::ranges::any_of(changed, sets_dependencies)
+               ? Blame::change
+               : Blame::unrelated;
+}
+
 asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     auto* gh = ctx.services.gh;
     const auto filter = opt_str(args, "job");
@@ -224,10 +361,8 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     for (const auto& job : jobs) {
-        auto log = co_await run_text(
-            *gh,
-            {"api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id)},
-            ctx.cwd);
+        auto log = co_await run_raw(
+            *gh, std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id), ctx.cwd);
         out += std::format("\n\n== {} (run {}, job {})\n", job.name, job.run_id, job.id);
         if (!log) {
             out += "log unavailable: " + log.error();
@@ -239,7 +374,7 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
             dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
         if (ec) {
             out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
-        } else if (auto w = write_atomic(path, *log); !w) {
+        } else if (auto w = write_private(path, *log); !w) {
             out += "\nfull log not saved: " + w.error();
         } else {
             out += "\nfull log: " + path.string();

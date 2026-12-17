@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <csignal>
 #include <format>
 #include <stdexcept>
 #include <thread>
@@ -81,10 +82,18 @@ Repl::Repl(const ScriptedModel& model)
     , world_(provider_->base_url()) {
 }
 
-void Repl::start(std::vector<std::string> args) {
+void Repl::start(std::vector<std::string> args, std::string_view typed_ahead) {
+    launch(std::move(args), typed_ahead);
+    REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
+}
+
+void Repl::launch(std::vector<std::string> args, std::string_view typed_ahead) {
     child_ = std::make_unique<Child>(need(world_.start(repo_.root(), std::move(args), true)));
     mark_ = 0;
-    REQUIRE(child_->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
+    if (!typed_ahead.empty()) {
+        REQUIRE(child_->wait_for_output("\x1b[6n", 60s)); // lol's first word to the terminal
+        REQUIRE(child_->write(typed_ahead));
+    }
 }
 
 bool Repl::pump_until(std::chrono::milliseconds limit, const std::function<bool()>& done) {
@@ -123,9 +132,26 @@ bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
     return shown;
 }
 
+bool Repl::sends(std::string_view text, std::chrono::milliseconds limit) {
+    const bool sent = pump_until(limit, [&] { return asked_with(text) > 0; });
+    if (!sent) {
+        UNSCOPED_INFO("never sent: " << text);
+    }
+    return sent;
+}
+
+bool Repl::left() {
+    return child().wait(20s).has_value() && child().cooked_terminal();
+}
+
 bool Repl::quit() {
     const auto exit = e2e::quit(child());
     return exit && exit->code == 0;
+}
+
+void Repl::kill() {
+    child().signal(SIGKILL);
+    REQUIRE(child().wait(std::chrono::seconds{10}).has_value());
 }
 
 std::vector<std::string> Repl::asked() const {

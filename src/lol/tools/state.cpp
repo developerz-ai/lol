@@ -35,7 +35,7 @@ void Reminders::on_push(std::function<void()> waker) {
     waker_ = std::move(waker);
 }
 
-std::shared_ptr<void> Reminders::expect(std::shared_ptr<Reminders> self) {
+std::shared_ptr<void> Reminders::expect(std::shared_ptr<Reminders> self, bool ends) {
     struct Held {
         std::shared_ptr<Reminders> owner;
         std::uint64_t number;
@@ -54,7 +54,7 @@ std::shared_ptr<void> Reminders::expect(std::shared_ptr<Reminders> self) {
     {
         const std::scoped_lock lock(self->mutex_);
         number = self->next_++;
-        self->expected_.insert(number);
+        self->expected_.emplace(number, ends);
     }
     return std::make_shared<Held>(std::move(self), number);
 }
@@ -76,9 +76,12 @@ std::uint64_t Reminders::mark() const {
     return next_;
 }
 
-std::size_t Reminders::expected(std::uint64_t since) const {
+std::size_t Reminders::expected(std::uint64_t since, Work work) const {
     const std::scoped_lock lock(mutex_);
-    return static_cast<std::size_t>(std::distance(expected_.lower_bound(since), expected_.end()));
+    return static_cast<std::size_t>(
+        std::count_if(expected_.lower_bound(since), expected_.end(), [work](const auto& held) {
+            return work == Work::any || held.second;
+        }));
 }
 
 std::string Reminders::drain_block() {
@@ -137,10 +140,6 @@ std::expected<void, std::string> FileState::check_fresh(const std::filesystem::p
             it->second.op == FileOp::read ? "read" : "wrote"));
     }
     return {};
-}
-
-void FileState::forget(const std::filesystem::path& path) {
-    entries_.erase(path);
 }
 
 } // namespace lol::tools

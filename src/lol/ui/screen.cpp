@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <format>
 #include <iterator>
+#include <utility>
 
 namespace lol::ui {
 
@@ -204,7 +205,8 @@ std::expected<void, Error> Screen::open(std::size_t cursor_row) {
     drawn_height_ = 0;
     drawn_block_top_ = 0;
     open_ = true;
-    return redraw({}, Cursor::end);
+    closed_ = false;
+    return redraw(std::exchange(early_, {}), Cursor::end);
 }
 
 std::expected<void, Error> Screen::close() {
@@ -213,6 +215,7 @@ std::expected<void, Error> Screen::close() {
         return {};
     }
     open_ = false;
+    closed_ = true;
     const auto rows = options_.size.rows;
     const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_);
     blank_below_ += drawn_height_;
@@ -225,12 +228,16 @@ std::expected<void, Error> Screen::close() {
 
 std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
     const std::scoped_lock lock{mutex_};
-    if (!open_ || lines.empty()) {
-        return {};
-    }
     std::vector<std::string> safe;
     safe.reserve(lines.size());
     std::ranges::transform(lines, std::back_inserter(safe), text::printable);
+    if (!open_ && !closed_) {
+        std::ranges::move(safe, std::back_inserter(early_));
+        return {};
+    }
+    if (!open_ || safe.empty()) {
+        return {};
+    }
     return redraw(safe, input_active_ ? Cursor::keep : Cursor::end);
 }
 
@@ -263,17 +270,20 @@ void Screen::set_frame(std::vector<std::string> lines) {
 
 void Screen::set_title(std::string_view title) {
     const std::scoped_lock lock{mutex_};
-    title_ = text::sanitize(title);
+    auto next = text::sanitize(title);
+    title_moved_ = title_moved_ || next != title_;
+    title_ = std::move(next);
 }
 
 std::expected<void, Error> Screen::paint_locked() {
-    if (title_ != drawn_title_) {
+    if (title_ != drawn_title_ || title_moved_) {
         const std::string keep = drawn_title_.empty() ? "\x1b[22;2t" : "";
         auto osc = keep + "\x1b]2;" + title_ + "\x07";
         if (auto r = emit(osc); !r) {
             return r;
         }
         drawn_title_ = title_;
+        title_moved_ = false;
     }
     ++frames_;
     const auto shown = fit();
@@ -368,6 +378,11 @@ std::expected<void, Error> Screen::end_input() {
         return {};
     }
     return redraw({}, Cursor::end);
+}
+
+bool Screen::fits_input(std::string_view input) const {
+    const std::scoped_lock lock{mutex_};
+    return input_rows(input).size() <= max_block_rows();
 }
 
 std::expected<void, Error> Screen::resize(Size size) {

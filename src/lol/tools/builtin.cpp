@@ -31,7 +31,6 @@ std::expected<void, std::string> register_builtins(Registry& registry, BuiltinOp
     tools.push_back(web_tool());
     tools.push_back(skill_tool());
     if (main) {
-        tools.push_back(undo_tool());
         if (options.done_when) {
             tools.push_back(done_when_tool());
         }
@@ -60,7 +59,6 @@ std::vector<std::string> unmet_needs(const Registry& registry, const Services& s
     const std::array needs{
         Need{"bash", "the heavy queue", services.heavy != nullptr || services.bash.external_heavy},
         Need{"skill", "the skills index", services.skills != nullptr},
-        Need{"undo", "snapshots", services.snapshots != nullptr},
         Need{"web", "an HTTP client", services.http != nullptr},
         Need{"web", "a search backend", services.search != nullptr},
         Need{"web", "a summarizer", services.summarizer != nullptr},

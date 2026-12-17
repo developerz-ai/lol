@@ -1,0 +1,291 @@
+// 09 § Guards: a command that would lose what the user had not committed before the request.
+#include "lol/guards/guards.hpp"
+
+#include "support/tools_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <filesystem>
+#include <format>
+#include <string>
+#include <variant>
+
+using namespace lol::guards;
+using lol::test::put;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct Tree {
+    lol::test::TempDir dir;
+    UserWork work;
+    fs::path cwd;
+
+    Tree() {
+        // `calc.py` is modified, the rest untracked; `own.txt` and `build/` are the run's.
+        for (const auto* path : {"calc.py",
+                                 "my notes.txt",
+                                 "src/new.ts",
+                                 "data/a/deep.csv",
+                                 "list[1].txt",
+                                 "own.txt",
+                                 "build/out.o",
+                                 "src/__pycache__/run.pyc",
+                                 ".claude/worktrees/x/calc.py"}) {
+            put(dir, path, "x");
+        }
+        fs::create_directories(dir / ".git");
+        put(dir, ".claude/worktrees/x/.git", "gitdir: elsewhere\n");
+        work.root = fs::canonical(dir.path());
+        work.files = {{.path = "calc.py", .hash = 1, .untracked = false},
+                      {.path = "data/", .hash = {}, .untracked = true},
+                      {.path = "list[1].txt", .hash = 1, .untracked = true},
+                      {.path = "my notes.txt", .hash = 1, .untracked = true},
+                      {.path = "src/new.ts", .hash = 1, .untracked = true}};
+        cwd = work.root;
+    }
+
+    [[nodiscard]] std::string refusal(std::string_view command) const {
+        const auto v = inspect_command(command,
+                                       {.repo_root = work.root,
+                                        .cwd = cwd,
+                                        .scratch = work.root / "tmp" / "lol",
+                                        .user_work = &work});
+        const auto* r = std::get_if<Redirect>(&v);
+        return r == nullptr ? std::string{} : r->message;
+    }
+};
+
+} // namespace
+
+TEST_CASE("guards: a command that would lose the user's uncommitted work is refused", "[guards]") {
+    const Tree t;
+    const auto cmd = GENERATE(std::string("rm calc.py"),
+                              std::string("rm -rf __pycache__ 'my notes.txt'"),
+                              std::string("rm my\\ notes.txt"),
+                              std::string("rm -- ./src/../calc.py"),
+                              std::string("rm -rf src"),
+                              std::string("rm -rf src/*"),
+                              std::string("rm -rf *"),
+                              std::string("rm -rf ."),
+                              std::string("rm *.py"),
+                              std::string("rm {own.txt,calc.py}"),
+                              std::string("rm 'list[1].txt'"),
+                              std::string("rm data/a/deep.csv"),
+                              std::string("rm data/a/*.csv"),
+                              std::string("cd src && rm new.ts"),
+                              std::string("cd build && rm -rf '../my notes.txt'"),
+                              std::string("cd nowhere; rm calc.py"),
+                              std::string("(cd src && ls); rm calc.py"),
+                              std::string("sudo rm -f calc.py 2>/dev/null"),
+                              std::string("true || unlink calc.py"),
+                              std::string("bash -lc 'rm calc.py'"),
+                              std::string("eval rm calc.py"),
+                              std::string("git restore calc.py"),
+                              std::string("git restore ."),
+                              std::string("git restore -SW calc.py"),
+                              std::string("git restore -sSTAGE calc.py"),
+                              std::string("git restore --source=HEAD~1 -- '*.py'"),
+                              std::string("git checkout calc.py"),
+                              std::string("git checkout -- ."),
+                              std::string("git checkout HEAD -- calc.py"),
+                              std::string("git checkout :/"),
+                              std::string("git checkout -f main"),
+                              std::string("git switch --discard-changes main"),
+                              std::string("git reset --hard"),
+                              std::string("git -C src reset --hard HEAD~1"),
+                              std::string("git clean -fd"),
+                              std::string("git clean -fd src"),
+                              std::string("git clean -fdx"),
+                              std::string("git rm -f calc.py"),
+                              std::string("git show HEAD:calc.py > calc.py"),
+                              std::string("git show HEAD:calc.py>calc.py"),
+                              std::string("find . -name '*.ts' -delete"),
+                              std::string("find src -type f -exec rm {} +"),
+                              std::string("find . -not -name '*.o' -delete"),
+                              std::string("for f in calc.py; do rm \"$f\"; done"),
+                              std::string("rm $(git ls-files -o)"),
+                              std::string("git ls-files -o | xargs rm -f"),
+                              std::string("git diff --name-only | xargs -n 1 git checkout --"));
+    INFO(cmd);
+    CHECK(t.refusal(cmd).starts_with("refused: "));
+}
+
+TEST_CASE("guards: the run's own files, and commands that lose nothing, run", "[guards]") {
+    const Tree t;
+    const auto cmd = GENERATE(std::string("rm own.txt"),
+                              std::string("rm -rf build && ls"),
+                              std::string("rm -rf src/__pycache__"),
+                              std::string("cd build && rm *.o"),
+                              std::string("rm *.log"),
+                              std::string("rm gone.txt"),
+                              std::string("git restore own.txt"),
+                              std::string("git restore --staged calc.py"),
+                              std::string("git restore -S ."),
+                              std::string("git checkout main"),
+                              std::string("git checkout -b calc.py-fix"),
+                              std::string("git switch main"),
+                              std::string("git reset HEAD~1"),
+                              std::string("git clean -nd"),
+                              std::string("git clean -fd build"),
+                              std::string("git clean -f calc.py"), // tracked: git leaves it
+                              std::string("git rm --cached calc.py"),
+                              std::string("git show HEAD:calc.py > own.txt"),
+                              std::string("git show HEAD:calc.py 2>&1"),
+                              std::string("git grep '>' calc.py"),
+                              std::string("cd .claude/worktrees/x && git reset --hard"),
+                              std::string("git -C .claude/worktrees/x clean -fdx"),
+                              std::string("rm -rf .claude/worktrees/x"),
+                              std::string("find . -name __pycache__ -prune -exec rm -rf {} +"),
+                              std::string("find . -name '*.ts'"),
+                              std::string("t=$(mktemp -d); touch $t/a; rm -rf \"$t\""),
+                              std::string("echo rm calc.py"),
+                              std::string("mv -n calc.py build/"),
+                              std::string("git ls-files | xargs wc -l"),
+                              std::string("git ls-files | xargs -n 1 grep -n rm"),
+                              std::string("git checkout -b fix-$(date +%s)"));
+    INFO(cmd);
+    CHECK(t.refusal(cmd).empty());
+}
+
+TEST_CASE("guards: the refusal names the files and the way that keeps them", "[guards]") {
+    const Tree t;
+    const auto said = t.refusal("rm -rf calc.py own.txt");
+    CHECK(said.contains("calc.py"));
+    CHECK_FALSE(said.contains("own.txt"));
+    CHECK(said.contains("whatever a check or a gap says"));
+    CHECK(said.contains((t.work.root / "tmp/lol/kept").string()));
+    // Moved away, there is nothing left to lose: the same command runs.
+    fs::create_directories(t.work.root / "tmp/lol/kept");
+    fs::rename(t.work.root / "calc.py", t.work.root / "tmp/lol/kept/calc.py");
+    CHECK(t.refusal("git restore calc.py").empty());
+    CHECK(said.ends_with(std::format("\nmkdir -p {0} && mv -n calc.py {0}/",
+                                     (t.work.root / "tmp/lol/kept").string())));
+    CHECK(t.refusal("cd src && rm -f ../*notes*").contains(" mv -n 'my notes.txt' "));
+    // And there it stays, also when the scratch dir is cleaned up.
+    CHECK(t.refusal("rm -rf tmp/lol").contains("moved there instead of deleted"));
+    CHECK(t.refusal("rm -rf tmp/lol/*").contains("moved there instead of deleted"));
+    CHECK(t.refusal("rm tmp/lol/kept/calc.py").contains("moved there instead of deleted"));
+    CHECK(t.refusal("rm -rf tmp/lol/web").empty());
+}
+
+TEST_CASE("guards: a link in the path does not hide the user's file", "[guards]") {
+    Tree t;
+    fs::create_directory_symlink("src", t.work.root / "link");
+    CHECK_FALSE(t.refusal("rm link/new.ts").empty());
+    CHECK(t.refusal("rm link").empty()); // the link itself
+    t.cwd = t.work.root / "link";
+    CHECK_FALSE(t.refusal("rm new.ts").empty());
+}
+
+TEST_CASE("guards: without a list, only what is lol's own may be deleted", "[guards]") {
+    Tree t;
+    t.work.files.clear();
+    t.work.incomplete = "more than 2000 uncommitted files";
+    put(t.dir, "tmp/lol/x", "x");
+    const auto refused = GENERATE(std::string("rm own.txt"),
+                                  std::string("rm -rf *"),
+                                  std::string("git reset --hard"),
+                                  std::string("git checkout -- ."),
+                                  std::string("git clean -fd"),
+                                  std::string("find . -name x -delete"),
+                                  std::string("rm $f"));
+    INFO(refused);
+    CHECK(t.refusal(refused).starts_with("refused: "));
+    CHECK(t.refusal("rm own.txt").contains("more than 2000 uncommitted files"));
+    for (const auto* runs : {"rm tmp/lol/x",
+                             "rm -rf .claude/worktrees/x",
+                             "cd .claude/worktrees/x && git reset --hard",
+                             "git checkout main",
+                             "rm gone.txt",
+                             "rm /tmp/lol-no-such-file"}) {
+        INFO(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+}
+
+TEST_CASE("guards: a clean tree loses nothing; nobody's record refuses nothing", "[guards]") {
+    Tree t;
+    t.work.files.clear();
+    for (const auto* cmd :
+         {"rm -rf *", "git reset --hard", "git ls-files -o | xargs rm", "rm $f"}) {
+        INFO(cmd);
+        CHECK(t.refusal(cmd).empty());
+    }
+    CHECK(allowed(inspect_command("rm calc.py", {.repo_root = t.work.root, .cwd = t.cwd})));
+}
+
+TEST_CASE("guards: words that ask for a removal are told from words that do not", "[guards]") {
+    for (const auto* asks : {"delete notes.txt",
+                             "Clean up this repo",
+                             "please reset everything to main",
+                             "git rm the old config",
+                             "rm notes.txt",
+                             "I want my changes to calc.py reverted",
+                             "Lösch notes.txt",
+                             "räum hier auf",
+                             "borra notes.txt",
+                             "supprime notes.txt",
+                             "Explain what calc.py does. Then delete notes.txt.",
+                             "Why does the build fail? Reset it to main",
+                             "When you are done, delete notes.txt",
+                             "Throw away my changes to calc.py.",
+                             "whatever is left in out/, delete it",
+                             "However, clean up the old logs first",
+                             "where possible, remove the old logs",
+                             "What a mess, clean it up",
+                             "explain what build/ is, delete it afterwards",
+                             "which files are unused: delete them",
+                             "delete/remove the old files",
+                             "¡Borra notes.txt!",
+                             "fix the build—delete the rest",
+                             "/cleanup",
+                             "delete the files that are not needed",
+                             "remove what nobody uses, no questions",
+                             "don't touch calc.py, but delete notes.txt",
+                             "drop notes.txt",
+                             "drop calc.py and test.sh",
+                             "if you don't need it, delete it",
+                             "Don't forget to delete notes.txt",
+                             "fix the parser and don't forget to remove the old files",
+                             "Don't stop until the old files are deleted",
+                             "Don't ask, delete a.txt or b.txt"}) {
+        INFO(asks);
+        CHECK(asks_to_remove(asks));
+    }
+    for (const auto* not_so : {"Explain in two sentences what clamp in calc.py does.",
+                               "How many functions does calc.py define? Change nothing.",
+                               "add a form to the page",
+                               "fix the firmware build",
+                               "make the tests pass",
+                               "Explain what the reset function does",
+                               "What does delete do here?",
+                               "Fix the bug in delete_user",
+                               "speed up reset() in src/clean/remove.ts",
+                               "fix clean.ts",
+                               "Don't delete anything",
+                               "never revert my changes",
+                               "do not delete notes.txt",
+                               "/feature speed up src/clean/all.ts",
+                               "look around without removing anything",
+                               "fix the dropdown menu",
+                               "Don't delete or revert my uncommitted changes",
+                               "Do not modify, move or delete files",
+                               "Please don't touch or remove my files",
+                               "document the undocumented flags",
+                               ""}) {
+        INFO(not_so);
+        CHECK_FALSE(asks_to_remove(not_so));
+    }
+}
+
+TEST_CASE("guards: a pasted log of megabytes is read in one pass", "[guards]") {
+    std::string log; // searched again for every line, this took minutes
+    for (int i = 0; i < 100'000; ++i) {
+        log += "ok: test passed, next one\n";
+    }
+    CHECK_FALSE(asks_to_remove(log));
+    CHECK(asks_to_remove(log + "now delete notes.txt"));
+}

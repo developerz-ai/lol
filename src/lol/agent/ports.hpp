@@ -101,9 +101,6 @@ public:
     // is shared across a hive, so only the named agent's state moves.
     virtual void begin_turn(std::string_view /*agent*/) {}
 
-    // A model reply of `agent` is about to run its calls: one step, which `undo` takes back whole.
-    virtual void begin_step(std::string_view /*agent*/) {}
-
     // Where `agent`'s shell is now (`cd` persists between calls); `start` until it has moved.
     [[nodiscard]] virtual std::filesystem::path cwd(std::string_view /*agent*/,
                                                     const std::filesystem::path& start) {

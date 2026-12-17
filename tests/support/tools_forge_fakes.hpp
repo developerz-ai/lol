@@ -10,9 +10,11 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -73,6 +75,9 @@ public:
     }
 
     std::vector<std::vector<std::string>> calls;
+    // gh since 2.97.0 prints no raw body with escape sequences unless it is told to; an older gh
+    // does not know the flag.
+    bool guards_escapes = true;
 
     // A call whose argv contains `needle` is answered only after `delay` on the caller's executor,
     // so a test can hold one request open while another call runs.
@@ -106,6 +111,24 @@ public:
                 continue;
             }
             auto out = r.outputs.front();
+            constexpr std::string_view kFlag = "--allow-escape-sequences";
+            const bool flagged = std::ranges::contains(args, kFlag);
+            if (flagged && !guards_escapes) {
+                co_return Output{.exit_code = 1,
+                                 .out = {},
+                                 .err = std::format("unknown flag: {}\n\nUsage:  gh api <endpoint> "
+                                                    "[flags]\n\nFlags:\n{}",
+                                                    kFlag,
+                                                    std::string(2000, '-'))};
+            }
+            if (guards_escapes && !flagged && args.front() == "api" && out.exit_code == 0 &&
+                joined.ends_with("/logs") &&
+                (out.out.contains('\x1b') || out.out.contains("\xc2\x9b"))) {
+                co_return Output{.exit_code = 1,
+                                 .out = {},
+                                 .err = "the response contains terminal escape sequences; pass "
+                                        "--allow-escape-sequences to output it anyway\n"};
+            }
             if (r.outputs.size() > 1) {
                 r.outputs.pop_front();
             }

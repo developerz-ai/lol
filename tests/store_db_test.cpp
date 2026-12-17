@@ -6,7 +6,9 @@
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <filesystem>
+#include <string>
 
 using namespace lol::store;
 using lol::store::test::Child;
@@ -33,6 +35,38 @@ TEST_CASE("a file that is not a database is reported as damaged with a fix", "[s
     REQUIRE_FALSE(db);
     CHECK(db.error().code == Code::corrupt);
     CHECK_FALSE(db.error().fix.empty());
+}
+
+TEST_CASE("open_to_read creates nothing and refuses what is no database", "[store]") {
+    using namespace std::chrono_literals;
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    CHECK_FALSE(Db::open_to_read(path, 10ms));
+    CHECK_FALSE(std::filesystem::exists(path));
+    lol::store::test::write_file(path, std::string(4096, 'x'));
+    const auto damaged = Db::open_to_read(path, 10ms);
+    REQUIRE_FALSE(damaged);
+    CHECK(damaged.error().code == Code::corrupt);
+}
+
+TEST_CASE("open_to_read reads where nothing can be written, and writes nothing", "[store]") {
+    using namespace std::chrono_literals;
+    namespace fs = std::filesystem;
+    const TempDir dir;
+    const auto home = dir.path() / "100% #1?"; // all special in an SQLite URI
+    {
+        auto db = Db::open(home / "lol.db");
+        REQUIRE(db);
+        REQUIRE(kv::set(*db, "k", "v"));
+    }
+    fs::permissions(home, fs::perms::owner_read | fs::perms::owner_exec); // no -shm file either
+    {
+        auto db = Db::open_to_read(home / "lol.db", 10ms);
+        REQUIRE(db);
+        CHECK(kv::get(*db, "k").value() == "v");
+        CHECK_FALSE(kv::set(*db, "k", "other"));
+    }
+    fs::permissions(home, fs::perms::owner_all);
 }
 
 TEST_CASE("open creates the dir, enables WAL and migrates to the latest version", "[store]") {

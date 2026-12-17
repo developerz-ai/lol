@@ -58,6 +58,10 @@ Like a flight map: stage, ETA, PRs merged of those opened, tokens and cost so fa
 - **Works with your repo as-is.** Reads Claude Code, Codex, opencode, Cursor, Gemini & co. instructions, commands, subagents, skills, MCP.
 - **One C++23 binary.** Linux, ms startup, tens of MB, `lol update`.
 
+**[How to use lol](docs/guide/README.md)**: first task, big tasks, models and cost, scripts, when something goes wrong.
+
+Found a bug? `/bug` (or `lol bug` in the shell) writes a report without your code or prompts and links to a new issue; you look at it and send it.
+
 Design: [`docs/idea/`](docs/idea/README.md) · prompts: [`prompts/`](prompts/) · skills: [`skills/`](skills/)
 
 ## Build from source

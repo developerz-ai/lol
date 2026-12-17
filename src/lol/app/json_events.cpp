@@ -4,6 +4,7 @@
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 
+#include <algorithm>
 #include <format>
 #include <utility>
 
@@ -21,6 +22,56 @@ json::value number_or_null(const std::optional<std::int64_t>& v) {
     return v ? json::value(*v) : json::value(nullptr);
 }
 
+// Bytes of the UTF-8 character `s` starts with; 0 when it starts with none (RFC 3629: no overlong
+// form, no surrogate, nothing past U+10FFFF).
+std::size_t character_at(std::string_view s) {
+    const auto byte = [s](std::size_t i) {
+        return i < s.size() ? static_cast<unsigned char>(s[i]) : 0U;
+    };
+    const auto lead = byte(0);
+    if (lead < 0x80U) {
+        return 1;
+    }
+    if (lead < 0xC2U || lead > 0xF4U) {
+        return 0;
+    }
+    const std::size_t length = lead >= 0xF0U ? 4 : lead >= 0xE0U ? 3 : 2;
+    const auto low = lead == 0xE0U ? 0xA0U : lead == 0xF0U ? 0x90U : 0x80U;
+    const auto high = lead == 0xEDU ? 0x9FU : lead == 0xF4U ? 0x8FU : 0xBFU;
+    if (byte(1) < low || byte(1) > high) {
+        return 0;
+    }
+    for (std::size_t i = 2; i < length; ++i) {
+        if ((byte(i) & 0xC0U) != 0x80U) {
+            return 0;
+        }
+    }
+    return length;
+}
+
+// A model or a command can send any bytes, and a line that is not UTF-8 is not JSON: what is no
+// character becomes U+FFFD. Everything that is JSON in the line is ASCII, so it stays as it is.
+std::string valid_utf8(std::string line) {
+    std::size_t good = 0;
+    while (good < line.size()) {
+        const auto n = character_at(std::string_view{line}.substr(good));
+        if (n == 0) {
+            break;
+        }
+        good += n;
+    }
+    if (good == line.size()) {
+        return line;
+    }
+    std::string out = line.substr(0, good);
+    for (std::size_t i = good; i < line.size();) {
+        const auto n = character_at(std::string_view{line}.substr(i));
+        out += n == 0 ? std::string_view{"\xEF\xBF\xBD"} : std::string_view{line}.substr(i, n);
+        i += std::max<std::size_t>(n, 1);
+    }
+    return out;
+}
+
 } // namespace
 
 JsonEvents::JsonEvents(Write write, Scrub scrub)
@@ -35,11 +86,11 @@ JsonEvents::Write JsonEvents::to(std::FILE* stream) {
 }
 
 std::string JsonEvents::clean(std::string_view s) const {
-    return scrub_(s);
+    return valid_utf8(scrub_(s));
 }
 
 void JsonEvents::emit(json::object&& event) {
-    auto line = json::serialize(event);
+    auto line = valid_utf8(json::serialize(event));
     line += '\n';
     if (!write_(line)) {
         failed_ = true;
@@ -72,7 +123,7 @@ void JsonEvents::tool(std::string_view agent,
           {"agent", clean(agent)},
           {"id", clean(id)},
           {"name", clean(name)},
-          {"args", scrub_json(args, scrub_)}});
+          {"args", scrub_json(args, [this](std::string_view s) { return clean(s); })}});
 }
 
 void JsonEvents::tool_result(std::string_view agent,
@@ -141,8 +192,13 @@ void JsonEvents::pulse(const Pulse& p) {
           {"prs", {{"merged", p.prs_merged}, {"open", p.prs_open}}}});
 }
 
-void JsonEvents::judge(bool met, const std::vector<std::string>& gaps) {
-    emit({{"t", "judge"}, {"verdict", met ? "met" : "not_met"}, {"gaps", strings(gaps)}});
+void JsonEvents::judge(bool met, const std::vector<std::string>& gaps, bool waits) {
+    boost::json::object event{
+        {"t", "judge"}, {"verdict", met ? "met" : "not_met"}, {"gaps", strings(gaps)}};
+    if (waits) {
+        event["wait"] = true;
+    }
+    emit(std::move(event));
 }
 
 void JsonEvents::park(std::chrono::system_clock::time_point until) {

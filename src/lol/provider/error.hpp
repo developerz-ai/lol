@@ -43,7 +43,9 @@ struct Error {
 // The same call can work elsewhere: auth, payment, not-found, plus everything retryable.
 [[nodiscard]] bool can_fail_over(const Error& error);
 
-// "anthropic/claude-x: 429 rate limited" — one line for the user; the body is cut to 300 bytes.
+// "mar/glm-5.4: 402 http — out of credits (credits_exhausted)": one line for the user, with the
+// provider's own message and code taken out of its JSON body, control characters removed, cut to
+// 300 bytes.
 [[nodiscard]] std::string describe(const Error& error);
 
 // Replaces `secret` with "[redacted]": everywhere when 8 characters or longer, as a standalone

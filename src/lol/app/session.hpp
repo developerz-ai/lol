@@ -40,7 +40,6 @@
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/tasks.hpp"
-#include "lol/tools/undo.hpp"
 #include "lol/tools/web/search.hpp"
 
 #include <boost/asio/co_spawn.hpp>
@@ -119,6 +118,8 @@ public:
     // A plain line while a run is unfinished() goes on with that run, its goal unchanged;
     // `/goal`, any other command and a skill replace it.
     [[nodiscard]] Outcome run_line(const std::string& line);
+    // The same for what is no command, whatever it starts with: a pasted log can start with a path.
+    [[nodiscard]] Outcome run_text(const std::string& text);
 
     // The run in progress, or the one that Esc, an error, a cap or a crash left. Any thread.
     [[nodiscard]] std::optional<Unfinished> unfinished() const;
@@ -142,7 +143,7 @@ public:
     void stop_all(std::chrono::milliseconds grace = std::chrono::seconds{1});
 
     // Enter while the agent works: delivered at the next tool boundary.
-    void queue(std::string text);
+    void queue(std::string text, std::string_view typed);
 
     // ↑ on an empty prompt: takes the last queued line back, if the agent has not read it yet.
     [[nodiscard]] std::optional<std::string> recall();
@@ -158,11 +159,6 @@ public:
     // Whether lol.db has it too.
     bool add_context(std::string text);
 
-    // `/undo`, between runs: what the last `steps` editing steps of any agent changed goes back.
-    // No files = nothing to undo. When a file is not as lol left it, nothing
-    // changes and the error names it.
-    [[nodiscard]] std::expected<tools::Restored, std::string> undo(int steps = 1);
-
     // The sessions `/resume` offers here, newest first.
     [[nodiscard]] std::expected<std::vector<store::Session>, Error> recent();
 
@@ -172,10 +168,14 @@ public:
     [[nodiscard]] bool open_elsewhere(std::int64_t id) const;
     // Is a subagent running? Any thread.
     [[nodiscard]] bool agents_at_work() const;
-    // Subagents and background commands still running, for the judge.
+    // Subagents and background commands still running.
     [[nodiscard]] std::vector<std::string> at_work() const;
     // The todo list and at_work(), as the next phase of a run is told.
     [[nodiscard]] std::string under_way();
+    // The background commands that still run, by what they were described as.
+    [[nodiscard]] std::vector<std::string> commands_at_work() const;
+    // The same and the commands that have ended, how they did: for the judge.
+    [[nodiscard]] std::vector<std::string> background_work() const;
     // Between runs: stops the subagents and waits, at most `limit`, until they spend no more.
     void halt_agents(std::chrono::milliseconds limit = std::chrono::seconds{5});
 
@@ -199,8 +199,16 @@ public:
     [[nodiscard]] std::vector<std::string> command_names() const;
     // The project has instruction files of its own.
     [[nodiscard]] bool has_instructions() const;
+
+    // What the user should fix and lol worked around, one line each (a broken .mcp.json).
+    [[nodiscard]] const std::vector<std::string>& warnings() const { return warnings_; }
+
     // True the first time `key` is asked about on this machine.
     [[nodiscard]] bool once(std::string_view key);
+
+    // True once for a run here that a lol left without an end: the previous session's, or that of
+    // the one resumed.
+    [[nodiscard]] bool stopped_unexpectedly();
 
     // Totals per model since `since`, deleted sessions included. Any thread.
     [[nodiscard]] std::expected<std::vector<store::UsageTotal>, std::string>
@@ -211,6 +219,9 @@ public:
 
     // The compact role's model. Any thread.
     [[nodiscard]] std::string compact_model() const { return staff_board_->base().compact; }
+
+    // Every role's model. Any thread.
+    [[nodiscard]] agent::Staff staff_now() const { return staff_board_->current(); }
 
     [[nodiscard]] std::int64_t id() const { return session_id_; }
 
@@ -316,6 +327,7 @@ private:
     [[nodiscard]] Outcome run(Work work);
     // What every run checks before anything is prepared; an Outcome = do not start.
     [[nodiscard]] std::optional<Outcome> refuse_run();
+    [[nodiscard]] Outcome run_input(const std::string& line, const agent::Invocation& invocation);
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);
@@ -387,6 +399,7 @@ private:
     // Declared first, so it closes last: its pipe ends after every member that spawns is gone.
     std::optional<ProcessGuard> guard_;
     std::string guard_error_;
+    std::string home_error_; // why ~/.lol stays open to others; logged once the log is open
 
     // Threads first in, last out of use: stopped in the destructor before members go.
     Io io_;
@@ -401,6 +414,7 @@ private:
     std::int64_t session_id_ = 0;
     std::size_t saved_messages_ = 0;
     provider::Message saved_last_{}; // the last of them, as it was then
+    std::string cut_off_;            // names the run stopped_unexpectedly() tells of; empty = none
     bool titled_ = false;
     std::atomic<bool> compacted_{false}; // the history shrank: saved_messages_ no longer counts it
 
@@ -428,6 +442,7 @@ private:
     tools::PathLocks locks_;
     std::unique_ptr<tools::Services> tool_services_;
     std::unique_ptr<tools::mcp::Manager> mcp_;
+    std::vector<std::string> warnings_;
     std::unique_ptr<tools::mcp::ConfigWatch> mcp_watch_;
 
     // One tier's tools (contracts § 3c): what its agents see, and what runs the calls.
@@ -438,7 +453,6 @@ private:
     };
 
     std::unique_ptr<HeavyQueue> heavy_;
-    std::unique_ptr<tools::FileSnapshots> snapshots_;
     std::unique_ptr<PageReader> page_reader_;
 
     ToolTier main_tools_;
@@ -452,10 +466,15 @@ private:
     struct Baseline {
         std::string commit;
         std::optional<std::vector<guards::Loosening>> loosened; // nullopt: git did not answer
+        guards::UserWork user_work;
     };
 
     static boost::asio::awaitable<Baseline> baseline(agent::Shell& shell,
                                                      std::filesystem::path cwd);
+    // What bash must not lose; null when the user asked for a removal.
+    [[nodiscard]] std::shared_ptr<const guards::UserWork> user_work() const;
+    // With the tools, as of now. `goal`: the user's words, which may ask for a removal.
+    void share_user_work(guards::UserWork work, std::string_view goal);
 
     struct RepoProbe {
         std::future<agent::Environment> environment;
@@ -490,10 +509,14 @@ private:
     std::function<void()> stop_compacting_; // set while compact_now() waits
     agent::Agent* agent_ = nullptr;
     std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
-    bool end_saved_ = true;                // the last run's end is in lol.db
-    std::string end_status_;               // what its status is to be, when it is not
-    agent::CompactPolicy autocompact_;     // guarded by agent_mutex_
-    std::function<void()> waker_;          // guarded by agent_mutex_
+    // Of the current request, kept between two: background agents still work then. Guarded by
+    // agent_mutex_.
+    std::shared_ptr<const guards::UserWork> user_work_;
+    bool asked_to_remove_ = false;     // the user's words ask for it: bash refuses nothing for it
+    bool end_saved_ = true;            // the last run's end is in lol.db
+    std::string end_status_;           // what its status is to be, when it is not
+    agent::CompactPolicy autocompact_; // guarded by agent_mutex_
+    std::function<void()> waker_;      // guarded by agent_mutex_
     bool resumed_ = false;         // unfinished_ came from lol.db: its run starts with a re-check
     bool cancelled_early_ = false; // cancel() came while the next run was still being prepared
     bool closing_ = false;         // stop_all() ran: no run starts any more

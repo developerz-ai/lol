@@ -2,6 +2,7 @@
 
 #include "lol/agent/commands.hpp"
 #include "lol/agent/history.hpp"
+#include "lol/app/bug_report.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/log.hpp"
 #include "lol/ui/format.hpp"
@@ -144,7 +145,7 @@ void ReplDesk::leave() {
         }
     }
     for (const auto& q : queued_) {
-        keep(q.typed, q.kind == Queued::Kind::command);
+        keep(q.text, q.kind == Queued::Kind::command);
     }
     jobs_.clear();
     queued_.clear();
@@ -206,7 +207,15 @@ void ReplDesk::submit(ui::Input input) {
         }
         if (!std::ranges::contains(agent::kRunCommands, input.name) &&
             !std::ranges::contains(session_.command_names(), input.name)) {
-            say(std::format("/{}: no such command (Tab after / lists them)", input.name));
+            if (input.name == "help") {
+                std::string list;
+                for (const auto& name : commands()) {
+                    list += (list.empty() ? "/" : " · /") + name;
+                }
+                say(list);
+            } else {
+                say(std::format("/{}: no such command (Tab after / lists them)", input.name));
+            }
             return;
         }
         break;
@@ -228,7 +237,7 @@ void ReplDesk::enqueue(const ui::Input& input) {
     }
     queued_.push_back({.kind = command ? Queued::Kind::command : Queued::Kind::line,
                        .text = line,
-                       .typed = line});
+                       .typed = input.typed.empty() ? line : input.typed});
     deliver_locked();
     poke_locked();
 }
@@ -258,7 +267,7 @@ void ReplDesk::deliver_locked() {
                 say("not attached: " + attached.error());
             }
         }
-        session_.queue(std::move(text));
+        session_.queue(std::move(text), q.text);
         q.sent = true;
     }
 }
@@ -452,7 +461,10 @@ void ReplDesk::run(const Job& job) {
         pulses_ = !quiet_; // the board is this run's now; after an Esc there is nothing to tell
     }
     log::info("repl: run starts");
-    auto outcome = job.kind == Job::Kind::line    ? session_.run_line(job.line)
+    const auto run_typed = [&] {
+        return job.command.empty() ? session_.run_text(job.line) : session_.run_line(job.line);
+    };
+    auto outcome = job.kind == Job::Kind::line    ? run_typed()
                    : job.kind == Job::Kind::go_on ? session_.continue_run()
                                                   : session_.run_wake();
     log::info("repl: run ended, exit {} paused={}", code(outcome.exit), outcome.paused);
@@ -606,6 +618,8 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
         usage();
     } else if (name == "mcp") {
         mcp(args);
+    } else if (name == "bug") {
+        bug(args);
     } else if (name == "model") {
         if (const auto mine = claim(name)) {
             choose_model(args);
@@ -620,10 +634,6 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
         if (const auto mine = claim(name)) {
             const auto set = session_.set_autocompact(args);
             say("/autocompact: " + (set ? *set : set.error()));
-        }
-    } else if (name == "undo") {
-        if (const auto mine = claim(name)) {
-            undo();
         }
     } else if (name == "resume") {
         if (const auto mine = claim(name)) {
@@ -777,22 +787,6 @@ void ReplDesk::switch_to(std::optional<std::int64_t> id, std::string model) {
     next_ = std::make_unique<Next>(Next{.session = std::move(*opened), .flags = std::move(run)});
 }
 
-void ReplDesk::undo() {
-    const auto restored = session_.undo();
-    if (!restored) {
-        say("/undo: " + restored.error());
-        return;
-    }
-    std::string files;
-    for (const auto& path : restored->files) {
-        files += (files.empty() ? "" : ", ") + path.string();
-    }
-    say(files.empty() ? "/undo: nothing to undo" : "undone: " + files);
-    if (restored->ran_commands) {
-        say(std::string{tools::kCommandsStay});
-    }
-}
-
 // --- answers without a model --------------------------------------------------------------------
 
 void ReplDesk::usage() {
@@ -819,6 +813,24 @@ void ReplDesk::usage() {
     for (auto& l : lines) {
         l = session_.scrubber().scrub(l);
     }
+    out_.say_all(lines);
+}
+
+void ReplDesk::bug(const std::string& text) {
+    const auto staff = session_.staff_now();
+    auto lines = file_bug_report(
+        {.text = text,
+         .cwd = session_.repo_root().empty() ? session_.cwd() : session_.repo_root(),
+         .owner = session_.command_owner(),
+         .session = session_.id(),
+         .models = {{"main", staff.main},
+                    {"worker", staff.worker.empty() ? staff.main : staff.worker.front()},
+                    {"explore", staff.explore},
+                    {"judge", staff.judge},
+                    {"compact", staff.compact}},
+         .scrubber = &session_.scrubber(),
+         .narrow = true});
+    std::ranges::transform(lines, lines.begin(), [this](const auto& l) { return clean(l); });
     out_.say_all(lines);
 }
 
@@ -1056,6 +1068,16 @@ void ReplDesk::show_title_locked(const TitleState& state) {
     rung_ = state.state;
 }
 
+std::vector<std::string> ReplDesk::commands() const {
+    auto names = session_.command_names();
+    names.insert(names.end(), agent::kRunCommands.begin(), agent::kRunCommands.end());
+    names.insert(names.end(), agent::kHousekeeping.begin(), agent::kHousekeeping.end());
+    std::ranges::sort(names);
+    const auto [first, last] = std::ranges::unique(names);
+    names.erase(first, last);
+    return names;
+}
+
 void ReplDesk::tick() {
     auto view = board_.view(session_.ledger().totals(), session_.compact_at());
     view.fuel = session_.fuel();
@@ -1083,19 +1105,14 @@ void ReplDesk::tick() {
         agents_ = agents;
     }
     if (changed) {
-        auto commands = session_.command_names();
-        commands.insert(commands.end(), agent::kRunCommands.begin(), agent::kRunCommands.end());
-        commands.insert(commands.end(), agent::kHousekeeping.begin(), agent::kHousekeeping.end());
-        std::ranges::sort(commands);
-        const auto [first, last] = std::ranges::unique(commands);
-        commands.erase(first, last);
-        completions_(
-            {.commands = std::move(commands), .agents = std::move(agents), .root = attach_root()});
+        completions_({.commands = commands(), .agents = std::move(agents), .root = attach_root()});
     }
 }
 
-std::expected<std::size_t, Error>
-pick_session(ui::Screen& screen, const ui::Style& style, std::span<const store::Session> sessions) {
+std::expected<std::size_t, Error> pick_session(ui::Screen& screen,
+                                               const ui::Style& style,
+                                               std::span<const store::Session> sessions,
+                                               std::string typed) {
     const auto now = std::chrono::system_clock::now();
     std::vector<ui::SessionSummary> summaries;
     summaries.reserve(sessions.size());
@@ -1107,7 +1124,7 @@ pick_session(ui::Screen& screen, const ui::Style& style, std::span<const store::
              .status = s.status,
              .tokens = static_cast<std::uint64_t>(std::max<std::int64_t>(spent, 0))});
     }
-    auto keys = ui::TtyKeys::open(STDIN_FILENO);
+    auto keys = ui::TtyKeys::open(STDIN_FILENO, std::move(typed));
     if (!keys) {
         return std::unexpected(
             Error{.exit = Exit::config, .message = keys.error().message, .fix = {}});

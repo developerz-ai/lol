@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'docs/guide/**'
       - 'docs/idea/**'
       - 'install.sh'
       - 'README.md'
@@ -14,6 +15,7 @@ on:
   pull_request:
     paths:
       - 'site/**'
+      - 'docs/guide/**'
       - 'docs/idea/**'
       - 'install.sh'
       - 'README.md'
@@ -39,7 +41,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - run: bun test site
+      - run: bun test site scripts/lib/guide.test.ts
       - run: bun site/build.ts
         env:
           GITHUB_TOKEN: ${{ github.token }}

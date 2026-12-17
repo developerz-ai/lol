@@ -1,0 +1,369 @@
+isocline: bracketed paste as one event, and input that survives a change of the terminal mode.
+Applies after key-handler.patch.
+
+Why: stock isocline knows no bracketed paste, so each line break in a paste is an Enter: the first
+line is sent. It then changes the terminal mode with TCSAFLUSH, which throws away what was not read
+yet: the rest of the paste, and anything typed ahead (docs/idea/10-ui.md § Implementation).
+
+What: `ic_set_paste_handler(fn, arg)`. Everything between ESC[200~ and ESC[201~ is read in blocks
+and handed to `fn` whole; what it returns is inserted at the cursor in one step. Nothing in a paste
+is ever a key. An end mark that never comes ends the paste after 2 s of silence; one that is part
+of the text (most terminals take it out) does not. `ic_add_typed(bytes, len)` hands over input the
+application read itself. Every mode change uses TCSANOW. Additive apart from that: with no handler
+set, a paste inserts nothing, and it is the application that switches bracketed paste on.
+
+diff --git a/include/isocline.h b/include/isocline.h
+index 307aae0..e2dc776 100644
+--- a/include/isocline.h
++++ b/include/isocline.h
+@@ -323,6 +323,20 @@ void ic_set_key_handler(ic_key_handler_fun_t* handler, void* arg);
+ /// (the cursor goes to its end), e.g. to take back a message the application had queued.
+ void ic_set_input(const char* text);
+ 
++/// A paste handler gets every bracketed paste as one piece: the `len` bytes the terminal sent
++/// between its marks, as they are (they may hold control bytes and escape sequences), and the input
++/// as it is at that moment. It returns the text to insert at the cursor (valid until its next
++/// call), or NULL for none. Without a handler the marks are ignored, as before.
++typedef const char* (ic_paste_handler_fun_t)(const char* text, long len, const char* input, void* arg);
++
++/// Set the paste handler (NULL removes it). There is one per process. The application switches
++/// bracketed paste on and off in the terminal itself (`ESC [ ? 2004 h` / `l`).
++void ic_set_paste_handler(ic_paste_handler_fun_t* handler, void* arg);
++
++/// Input the application read from the terminal before the editor did: the editor reads it first.
++/// False when it does not fit (about 8 KB in all); then none of it is taken.
++bool ic_add_typed(const char* bytes, long len);
++
+ /// \}
+ 
+ //--------------------------------------------------------------
+diff --git a/src/editline.c b/src/editline.c
+index 7cb0d29..d5504f5 100644
+--- a/src/editline.c
++++ b/src/editline.c
+@@ -914,6 +914,21 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+     sbuf_clear(eb.hint);
+     sbuf_clear(eb.hint_help);
+ 
++    // a paste is text whatever it holds: it never reaches the keys below
++    if (c == KEY_EVENT_PASTE) {
++      ssize_t paste_len = 0;
++      const char* paste = tty_paste(env->tty, &paste_len);
++      const char* insert = (env->paste_handler == NULL || paste == NULL ? NULL :
++                             env->paste_handler(paste, (long)paste_len, sbuf_string(eb.input), env->paste_handler_arg));
++      tty_paste_free(env->tty);
++      if (insert != NULL && insert[0] != 0) {
++        editor_start_modify(&eb);
++        eb.pos = sbuf_insert_at(eb.input, insert, eb.pos);
++      }
++      edit_refresh(env, &eb);
++      continue;
++    }
++
+     // the embedding application sees the key first
+     if (env->key_handler != NULL && c != KEY_NONE) {
+       const ic_key_action_t action = env->key_handler((long)c, sbuf_string(eb.input), env->key_handler_arg);
+diff --git a/src/editline_history.c b/src/editline_history.c
+index 2a0afa1..ba22fc5 100644
+--- a/src/editline_history.c
++++ b/src/editline_history.c
+@@ -163,8 +163,8 @@ again:
+   sbuf_clear(eb->extra);
+ 
+   // Process commands
+-  if (c == KEY_ESC || c == KEY_BELL /* ^G */ || c == KEY_CTRL_C) {
+-    c = 0;  
++  if (c == KEY_ESC || c == KEY_BELL /* ^G */ || c == KEY_CTRL_C || c == KEY_EVENT_PASTE) {
++    if (c != KEY_EVENT_PASTE) c = 0;  // a paste ends the search and goes into the input
+     eb->disable_undo = false;
+     editor_undo_restore(eb, false);
+   } 
+diff --git a/src/env.h b/src/env.h
+index 1475cfc..84c2594 100644
+--- a/src/env.h
++++ b/src/env.h
+@@ -36,6 +36,8 @@ struct ic_env_s {
+   ic_key_handler_fun_t* key_handler; // key callback, sees each key before the editor
+   void*           key_handler_arg;  // user state for the key handler.
+   char*           key_input;        // set by ic_set_input from a key handler; NULL otherwise
++  ic_paste_handler_fun_t* paste_handler; // paste callback, says what a paste inserts
++  void*           paste_handler_arg; // user state for the paste handler.
+   const char*     match_braces;     // matching braces, e.g "()[]{}"
+   const char*     auto_braces;      // auto insertion braces, e.g "()[]{}\"\"''"
+   char            multiline_eol;    // character used for multiline input ("\") (set to 0 to disable)
+diff --git a/src/isocline.c b/src/isocline.c
+index 2e3f221..ef4225d 100644
+--- a/src/isocline.c
++++ b/src/isocline.c
+@@ -342,6 +342,17 @@ ic_public void ic_set_input(const char* text) {
+   env->key_input = mem_strdup(env->mem, text);
+ }
+ 
++ic_public void ic_set_paste_handler(ic_paste_handler_fun_t* handler, void* arg) {
++  ic_env_t* env = ic_get_env(); if (env==NULL) return;
++  env->paste_handler = handler;
++  env->paste_handler_arg = arg;
++}
++
++ic_public bool ic_add_typed(const char* bytes, long len) {
++  ic_env_t* env = ic_get_env(); if (env==NULL || env->tty==NULL || bytes==NULL) return false;
++  return tty_add_typed(env->tty, bytes, len);
++}
++
+ 
+ ic_public void ic_free( void* p ) {
+   ic_env_t* env = ic_get_env(); if (env==NULL) return;
+diff --git a/src/tty.c b/src/tty.c
+index 757a2dc..751a47d 100644
+--- a/src/tty.c
++++ b/src/tty.c
+@@ -35,6 +35,15 @@ WINBASEAPI ULONGLONG WINAPI GetTickCount64(VOID);
+ 
+ #define TTY_PUSH_MAX (32)
+ 
++// input read from the terminal (or handed over by `ic_add_typed`) that is not decoded yet
++#define TTY_AHEAD_MAX (8*1024)
++
++// a paste whose end mark never comes ends when the terminal is silent for this long
++#define TTY_PASTE_SILENCE_MS (2000)
++
++// this much right behind an end mark is more of the paste: nobody types that fast
++#define TTY_PASTE_MORE (1024)
++
+ struct tty_s {
+   int       fd_in;                  // input handle
+   bool      raw_enabled;            // is raw mode enabled?
+@@ -46,6 +55,12 @@ struct tty_s {
+   ssize_t   push_count;
+   uint8_t   cpushbuf[TTY_PUSH_MAX]; // low level push back buffer for bytes
+   ssize_t   cpush_count;
++  uint8_t   ahead[TTY_AHEAD_MAX];   // bytes read ahead, taken before the terminal is read
++  ssize_t   ahead_pos;
++  ssize_t   ahead_len;
++  char*     paste;                  // the last bracketed paste, NULL when taken
++  ssize_t   paste_len;
++  ssize_t   paste_size;
+   long      esc_initial_timeout;    // initial ms wait to see if ESC starts an escape sequence
+   long      esc_timeout;            // follow up delay for characters in an escape sequence
+   #if defined(_WIN32)
+@@ -296,7 +311,9 @@ ic_private void tty_code_pushback( tty_t* tty, code_t c ) {
+ 
+ ic_private bool tty_cpop(tty_t* tty, uint8_t* c) {
+   if (tty->cpush_count <= 0) {  // do not modify c on failure (see `tty_decode_unicode`)
+-    return false;
++    if (tty->ahead_pos >= tty->ahead_len) return false;
++    *c = tty->ahead[tty->ahead_pos++];
++    return true;
+   }
+   else {
+     tty->cpush_count--;
+@@ -414,6 +431,7 @@ ic_private void tty_free(tty_t* tty) {
+   if (tty==NULL) return;
+   tty_end_raw(tty);
+   tty_done_raw(tty);
++  tty_paste_free(tty);
+   mem_free(tty->mem,tty);
+ }
+ 
+@@ -440,11 +458,121 @@ ic_private bool tty_is_atty(int fd) {
+   return (isatty(fd) != 0);
+ }
+ 
++//-------------------------------------------------------------
++// Bracketed paste
++//-------------------------------------------------------------
++
++static bool tty_fill(tty_t* tty, long timeout_ms);  // platform dependent, below
++
++// room for `len` more bytes in `ahead`?
++static bool tty_ahead_room(tty_t* tty, ssize_t len) {
++  if (tty->ahead_pos > 0) {
++    ic_memmove(tty->ahead, tty->ahead + tty->ahead_pos, tty->ahead_len - tty->ahead_pos);
++    tty->ahead_len -= tty->ahead_pos;
++    tty->ahead_pos = 0;
++  }
++  return (len >= 0 && len <= TTY_AHEAD_MAX - tty->ahead_len);
++}
++
++ic_private bool tty_add_typed(tty_t* tty, const char* bytes, ssize_t len) {
++  if (!tty_ahead_room(tty, len)) return false;
++  ic_memcpy(tty->ahead + tty->ahead_len, bytes, len);
++  tty->ahead_len += len;
++  return true;
++}
++
++// position of `mark` (6 bytes) in what was read ahead, or -1
++static ssize_t tty_ahead_find(const tty_t* tty, const char* mark) {
++  for (ssize_t i = tty->ahead_pos; i + 6 <= tty->ahead_len; i++) {
++    if (memcmp(tty->ahead + i, mark, 6) == 0) return i;
++  }
++  return -1;
++}
++
++// Was the end mark just read part of the pasted text? Most terminals take it out of a paste, but
++// with one that does not, the rest of the text would count as keys. So it is the end only when no
++// other end mark, and no more than somebody can type, came right behind it.
++static bool tty_paste_goes_on(tty_t* tty) {
++  tty_fill(tty, (tty->ahead_pos < tty->ahead_len ? 0 : 20));
++  const ssize_t end   = tty_ahead_find(tty, "\x1B[201~");
++  const ssize_t start = tty_ahead_find(tty, "\x1B[200~");
++  if (end >= 0) return (start < 0 || end < start);
++  return (start < 0 && tty->ahead_len - tty->ahead_pos >= TTY_PASTE_MORE);
++}
++
++static bool tty_paste_add(tty_t* tty, uint8_t c) {
++  if (tty->paste_len + 1 >= tty->paste_size) {
++    const ssize_t size = (tty->paste_size <= 0 ? 4096 : 2*tty->paste_size);
++    char* p = mem_realloc_tp(tty->mem, char, tty->paste, size);
++    if (p == NULL) return false;
++    tty->paste = p;
++    tty->paste_size = size;
++  }
++  tty->paste[tty->paste_len++] = (char)c;
++  tty->paste[tty->paste_len] = 0;
++  return true;
++}
++
++// Reads up to the end mark, in blocks, so a paste of a few MB takes no time.
++ic_private code_t tty_read_paste(tty_t* tty) {
++  tty_paste_free(tty);
++  while (true) {
++    uint8_t c;
++    if (!tty_cpop(tty, &c)) {
++      if (!tty_fill(tty, TTY_PASTE_SILENCE_MS)) break;  // no end mark: take what came
++      continue;
++    }
++    if (!tty_paste_add(tty, c)) break;                  // out of memory
++    if (c == '~' && tty->paste_len >= 6 && memcmp(tty->paste + tty->paste_len - 6, "\x1B[201~", 6) == 0
++         && !tty_paste_goes_on(tty))
++    {
++      tty->paste_len -= 6;
++      tty->paste[tty->paste_len] = 0;
++      break;
++    }
++  }
++  return (tty->paste == NULL ? KEY_NONE : KEY_EVENT_PASTE);
++}
++
++ic_private const char* tty_paste(const tty_t* tty, ssize_t* len) {
++  *len = tty->paste_len;
++  return tty->paste;
++}
++
++ic_private void tty_paste_free(tty_t* tty) {
++  mem_free(tty->mem, tty->paste);
++  tty->paste = NULL;
++  tty->paste_len = tty->paste_size = 0;
++}
++
+ //-------------------------------------------------------------
+ // Unix
+ //-------------------------------------------------------------
+ #if !defined(_WIN32)
+ 
++// Reads what is there into `ahead`, waiting for it up to `timeout_ms`; false when nothing came.
++static bool tty_fill(tty_t* tty, long timeout_ms) {
++  tty_ahead_room(tty, 0);
++  const ssize_t room = TTY_AHEAD_MAX - tty->ahead_len;
++  if (room <= 0) return false;
++  while (true) {
++    fd_set readset;
++    FD_ZERO(&readset);
++    FD_SET(tty->fd_in, &readset);
++    struct timeval time;
++    time.tv_sec  = timeout_ms / 1000;
++    time.tv_usec = 1000*(timeout_ms % 1000);
++    const int ready = select(tty->fd_in + 1, &readset, NULL, NULL, &time);
++    if (ready < 0 && errno == EINTR) continue;   // a resize
++    if (ready <= 0) return false;
++    const ssize_t n = read(tty->fd_in, tty->ahead + tty->ahead_len, to_size_t(room));
++    if (n < 0 && errno == EINTR) continue;
++    if (n <= 0) return false;
++    tty->ahead_len += n;
++    return true;
++  }
++}
++
+ static bool tty_readc_blocking(tty_t* tty, uint8_t* c) {
+   if (tty_cpop(tty,c)) return true;
+   *c = 0;
+@@ -592,7 +720,7 @@ static void sig_handler(int signum, siginfo_t* siginfo, void* uap ) {
+   else {
+     // the rest are termination signals; restore the terminal mode. (`tcsetattr` is signal-safe)
+     if (sig_tty != NULL && sig_tty->raw_enabled) {
+-      tcsetattr(sig_tty->fd_in, TCSAFLUSH, &sig_tty->orig_ios);
++      tcsetattr(sig_tty->fd_in, TCSANOW, &sig_tty->orig_ios);
+       sig_tty->raw_enabled = false;
+     }
+   }
+@@ -653,7 +781,7 @@ static void signals_restore(void) {
+ ic_private bool tty_start_raw(tty_t* tty) {
+   if (tty == NULL) return false;
+   if (tty->raw_enabled) return true;
+-  if (tcsetattr(tty->fd_in,TCSAFLUSH,&tty->raw_ios) < 0) return false;
++  if (tcsetattr(tty->fd_in,TCSANOW,&tty->raw_ios) < 0) return false;
+   tty->raw_enabled = true;
+   return true;
+ }
+@@ -662,7 +790,7 @@ ic_private void tty_end_raw(tty_t* tty) {
+   if (tty == NULL) return;
+   if (!tty->raw_enabled) return;
+   tty->cpush_count = 0;
+-  if (tcsetattr(tty->fd_in,TCSAFLUSH,&tty->orig_ios) < 0) return;
++  if (tcsetattr(tty->fd_in,TCSANOW,&tty->orig_ios) < 0) return;
+   tty->raw_enabled = false;
+ }
+ 
+@@ -703,6 +831,11 @@ static void tty_done_raw(tty_t* tty) {
+ 
+ static void tty_waitc_console(tty_t* tty, long timeout_ms);
+ 
++static bool tty_fill(tty_t* tty, long timeout_ms) {
++  ic_unused(tty); ic_unused(timeout_ms);
++  return false;   // a paste comes as key events here
++}
++
+ ic_private bool tty_readc_noblock(tty_t* tty, uint8_t* c, long timeout_ms) {  // don't modify `c` if there is no input
+   // in our pushback buffer?
+   if (tty_cpop(tty, c)) return true;
+diff --git a/src/tty.h b/src/tty.h
+index 1bc0801..2714987 100644
+--- a/src/tty.h
++++ b/src/tty.h
+@@ -40,6 +40,12 @@ ic_private bool   tty_term_resize_event(tty_t* tty); // did the terminal resize?
+ ic_private bool   tty_async_stop(const tty_t* tty);  // unblock the read asynchronously
+ ic_private void   tty_set_esc_delay(tty_t* tty, long initial_delay_ms, long followup_delay_ms);
+ 
++// bracketed paste
++ic_private code_t      tty_read_paste(tty_t* tty);                  // after its start mark was read
++ic_private const char* tty_paste(const tty_t* tty, ssize_t* len);   // the bytes of the last one
++ic_private void        tty_paste_free(tty_t* tty);
++ic_private bool        tty_add_typed(tty_t* tty, const char* bytes, ssize_t len);
++
+ // shared between tty.c and tty_esc.c: low level character push
+ ic_private void   tty_cpush_char(tty_t* tty, uint8_t c);
+ ic_private bool   tty_cpop(tty_t* tty, uint8_t* c);
+@@ -143,6 +149,7 @@ static inline code_t key_unicode( unicode_t u ) {
+ #define KEY_EVENT_RESIZE  (KEY_EVENT_BASE+1)
+ #define KEY_EVENT_AUTOTAB (KEY_EVENT_BASE+2)
+ #define KEY_EVENT_STOP    (KEY_EVENT_BASE+3)
++#define KEY_EVENT_PASTE   (KEY_EVENT_BASE+4)   // a whole bracketed paste, see `tty_paste`
+ 
+ // Convenience
+ #define KEY_CTRL_UP       (WITH_CTRL(KEY_UP))
+diff --git a/src/tty_esc.c b/src/tty_esc.c
+index 0ac8761..bf3e709 100644
+--- a/src/tty_esc.c
++++ b/src/tty_esc.c
+@@ -271,6 +271,11 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
+   code_t  modifiers = mods0;
+ 
+   debug_msg("tty: escape sequence: ESC %c %c %d;%d %c\n", c1, (special == 0 ? '_' : special), num1, num2, final);
++
++  // a bracketed paste starts
++  if (c1 == '[' && special == 0 && final == '~' && num1 == 200) {
++    return tty_read_paste(tty);
++  }
+   
+   // Adjust special cases into standard ones.
+   if ((final == '@' || final == '9') && c1 == '[' && num1 == 1) {

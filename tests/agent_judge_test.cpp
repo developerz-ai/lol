@@ -1,12 +1,18 @@
+#include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/run.hpp"
+#include "lol/tools/state.hpp"
 
 #include "support/agent_fakes.hpp"
 
 #include <boost/asio/steady_timer.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
+#include <thread>
 
 namespace {
 
@@ -39,7 +45,7 @@ struct Rig {
     Goal goal{"make the tests pass"};
 
     Rig() {
-        shell.on("git diff --stat", 0, "");
+        shell.on("git diff --numstat", 0, "");
         shell.on("git status --porcelain", 0, "");
         shell.on("command -v gh", 127, "");
         tools.add("bash", [this](const auto& c, const auto&) {
@@ -68,6 +74,7 @@ RunResult drive_with_judge(Rig& rig, std::string prompt) {
         return [](auto ex2, Rig& r, std::string p) -> asio::awaitable<RunResult> {
             AgentSpec spec;
             spec.models = {"main-model"};
+            spec.waits_for_commands = false; // as in a judged run of the app
             Agent agent(ex2, spec, r.services());
             Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
@@ -84,6 +91,144 @@ TEST_CASE("verdict: garbage, missing verdict, bad JSON are errors", "[agent][jud
     CHECK_FALSE(parse_verdict("{\"gaps\": []}"));
     CHECK_FALSE(parse_verdict("{\"verdict\": \"maybe\"}"));
     CHECK_FALSE(parse_verdict("{\"verdict\": \"met\""));
+}
+
+TEST_CASE("verdict: only a goal that is not met can wait", "[agent][judge]") {
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":true})")->wait == true);
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":false})")->wait == false);
+    CHECK(parse_verdict(R"({"verdict":"met","gaps":[],"wait":true})")->wait == false);
+    // The judge did not say.
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"]})")->wait == std::nullopt);
+    CHECK(parse_verdict(R"({"verdict":"not_met","gaps":["x"],"wait":"yes"})")->wait ==
+          std::nullopt);
+}
+
+TEST_CASE("run: a suite the goal needs is waited for, also when the judge does not say so",
+          "[agent][judge]") {
+    const bool says = GENERATE(true, false);
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    std::shared_ptr<void> suite; // runs in the background
+    std::vector<std::jthread> later;
+    bool passed = false;
+    int turns = 0;
+    rig.model.respond([&](const auto& request) {
+        if (++turns == 1) { // in this run, after the agent was made
+            suite = lol::tools::Reminders::expect(rig.tools.news, false);
+        }
+        passed = last_text(request).contains("the suite passed");
+        if (passed) {
+            // Its push has arrived; it may still be ringing the agent. Done with that while the
+            // agent and its io_context live: a last reference held by this thread would outlive
+            // them.
+            later.clear();
+        }
+        return FakeProvider::Reply(
+            say(std::string(passed ? kReport : std::string_view{"Waiting for the suite."})));
+    });
+    int asked = 0;
+    rig.judge_model.respond([&](const auto&) {
+        if (++asked == (says ? 1 : 2)) { // two answers without a new fact would end the run
+            later.emplace_back([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                rig.tools.news->push("the suite passed");
+                suite.reset();
+            });
+        }
+        return FakeProvider::Reply(
+            say(passed ? verdict_json(true)
+                       : std::format(R"({{"verdict":"not_met","gaps":["its result"]{}}})",
+                                     says ? R"(,"wait":true)" : "")));
+    });
+    CHECK(drive_with_judge(rig, "go").status == RunResult::Status::met);
+    CHECK(asked == (says ? 2 : 3)); // once per stop: waiting asks nobody
+}
+
+TEST_CASE("run: a server that is started again and again is no endless run", "[agent][judge]") {
+    // A judge that calls every restart progress is held by the count of waits in all, and the
+    // ladder after it.
+    const auto [said, most] = GENERATE(table<const char*, int>({
+        {R"({"verdict":"not_met","gaps":["x"],"progress":false,"wait":true})", 8},
+        {R"({"verdict":"not_met","gaps":["x"],"progress":false})", 8},
+        {R"({"verdict":"not_met","gaps":["x"],"wait":true})", 8},
+        {R"({"verdict":"not_met","gaps":["x"],"wait":true,"progress":true})", 12},
+    }));
+    INFO(said);
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.model.respond([&](const auto&) { return FakeProvider::Reply(say("It starts again.")); });
+    int asked = 0;
+    rig.judge_model.respond([&](const auto&) {
+        rig.tools.news->push("the server died"); // and the agent starts it again
+        return FakeProvider::Reply(say(++asked > 20 ? verdict_json(true) : std::string(said)));
+    });
+    CHECK(drive_with_judge(rig, "go").status == RunResult::Status::deferred);
+    CHECK(asked <= most);
+}
+
+TEST_CASE("run: a server that never reports holds a run for a while at most", "[agent][judge]") {
+    // The judge says nothing about waiting, or wrongly that the goal needs the server's result.
+    const auto* said = GENERATE(R"({"verdict":"not_met","gaps":["x"]})",
+                                R"({"verdict":"not_met","gaps":["x"],"wait":true})");
+    INFO(said);
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    // Started in this run. It keeps printing, so its silence never ends it, and it never reports.
+    std::shared_ptr<void> server;
+    rig.model.respond([&](const auto&) {
+        if (!server) {
+            server = lol::tools::Reminders::expect(rig.tools.news, false);
+        }
+        return FakeProvider::Reply(say("It still runs."));
+    });
+    rig.judge_model.respond(
+        [&](const auto&) { return FakeProvider::Reply(say(std::string(said))); });
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            Agent agent(ex2, spec, r.services());
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            judging.end_wait = std::chrono::milliseconds{50};
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::deferred);
+}
+
+TEST_CASE("run: news that came with an Esc is not lost", "[agent][judge]") {
+    Rig rig;
+    const auto inbox = std::make_shared<Mailbox>();
+    inbox->post(Mail{.from = "user", .text = "skip the suite"});
+    const auto kept = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<std::string> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            auto services = r.services();
+            services.inbox = std::move(box);
+            Agent agent(ex2, spec, services);
+            auto news = co_await agent.news(Agent::Since::run);
+            agent.cancel();
+            agent.keep_unread(std::move(news));
+            co_return last_text(agent.history());
+        }(ex, rig, inbox);
+    });
+    CHECK(kept.contains("skip the suite")); // the conversation has it
+    CHECK(inbox->count("user") == 1);       // and the user is owed the turn
+}
+
+TEST_CASE("run: a judge that waits for nothing sends the agent back as usual", "[agent][judge]") {
+    Rig rig; // nothing runs in the background
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(R"({"verdict":"not_met","gaps":["the suite's result"],"wait":true})"));
+    rig.model.push(say(std::string(kReport) + " really"));
+    rig.judge_model.push(say(verdict_json(true)));
+    CHECK(drive_with_judge(rig, "goal").status == RunResult::Status::met);
+    REQUIRE(rig.model.requests().size() == 2);
+    CHECK(last_text(rig.model.requests()[1]).contains("the suite's result"));
 }
 
 TEST_CASE("verdict: fenced JSON, gaps, progress default", "[agent][judge]") {
@@ -113,7 +258,7 @@ TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge
     shell.on("git status", 128, "fatal: not a git repository");
     shell.on("command -v gh", 1, "gh: not logged in");
     CommandLog log;
-    for (int i = 0; i < 45; ++i) {
+    for (int i = 0; i < 85; ++i) {
         log.record({"main", std::format("cmd{}", i), i % 2});
     }
     TempDir dir;
@@ -127,17 +272,19 @@ TEST_CASE("evidence: probes that fail are reported, not dropped", "[agent][judge
         log);
     CHECK(ev.diff_stat == "unavailable: spawn failed: no git");
     CHECK(ev.pr_states == "unavailable: exit 1: gh: not logged in");
-    REQUIRE(ev.commands.size() == 40);
+    REQUIRE(ev.commands.size() == 80);
     CHECK(ev.commands.front().command == "cmd5");
     auto text = ev.render();
-    CHECK(text.find("- [main] cmd44 → exit 0") != std::string::npos);
+    CHECK(text.find("- [main] cmd84 → exit 0") != std::string::npos);
 }
 
 TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[agent][judge]") {
     TempDir dir;
     dir.write("docs/plans/2026/12/14/101-x/status.yml", "percent: 40\n");
     FakeShell shell;
-    shell.on("git diff --stat abc", 0, " a.cpp | 2 +-\n 1 file changed\n");
+    shell.on("git diff --numstat -z --no-renames --no-relative abc",
+             0,
+             std::string("1\t1\ta.cpp\0", 10));
     shell.on("git status --porcelain", 0, porcelain_z({" M a.cpp", "?? new.cpp"}));
     shell.on("command -v gh", 0, "[{\"number\":3,\"state\":\"OPEN\"}]");
     CommandLog log;
@@ -149,7 +296,7 @@ TEST_CASE("evidence: diff stat, untracked files, PR states, plan status.yml", "[
         shell,
         dir,
         log);
-    CHECK(ev.diff_stat == "a.cpp | 2 +-\n 1 file changed\nnew file new.cpp");
+    CHECK(ev.diff_stat == "a.cpp | +1 -1\nnew file new.cpp");
     CHECK(ev.pr_states == "[{\"number\":3,\"state\":\"OPEN\"}]");
     CHECK(ev.status_yml == "percent: 40\n");
     CHECK(ev.render().find("(none: no command was run in this session)") != std::string::npos);
@@ -344,16 +491,18 @@ TEST_CASE("run: no progress climbs the ladder; each rung's turn is injected; run
     rig.judge_model.respond([](const auto&) {
         return FakeProvider::Reply(say(verdict_json(false, {"bug remains"}, false)));
     });
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 5; ++i) { // each round tries something: a new fact, and no progress
+        rig.model.push(calls(
+            {call(std::format("b{}", i), "bash", {{"command", std::format("echo idea {}", i)}})}));
         rig.model.push(say(std::format(
             "Tried idea {}.\nChanged: none\nVerified: none\nDeferred: none\nNext: retry", i)));
     }
     auto result = drive_with_judge(rig, "fix the bug");
     CHECK(result.status == RunResult::Status::deferred);
     auto reqs = rig.model.requests();
-    REQUIRE(reqs.size() == 5);
+    REQUIRE(reqs.size() == 10);
     for (int rung = 1; rung <= 4; ++rung) {
-        CHECK(last_text(reqs[static_cast<std::size_t>(rung)]).find(Ladder::rung_text(rung)) !=
+        CHECK(last_text(reqs[2 * static_cast<std::size_t>(rung)]).find(Ladder::rung_text(rung)) !=
               std::string::npos);
     }
     CHECK(result.report.find("Deferred: no progress after all 4 escalation rungs.") !=
@@ -363,37 +512,338 @@ TEST_CASE("run: no progress climbs the ladder; each rung's turn is injected; run
     CHECK(rig.model.pending() == 0);
 }
 
-TEST_CASE("run: same evidence counts as no progress even when the judge says progress",
+TEST_CASE("run: a gap that brings no new fact ends the run and says what is open, at once",
           "[agent][judge]") {
     Rig rig;
-    rig.judge_model.respond(
-        [](const auto&) { return FakeProvider::Reply(say(verdict_json(false, {"gap"}, true))); });
-    for (int i = 0; i < 3; ++i) {
-        rig.model.push(say("talk\nChanged: x\nVerified: y\nDeferred: none\nNext: z"));
+    rig.judge_model.respond([](const auto&) {
+        return FakeProvider::Reply(say(verdict_json(false, {"show the test run"}, true)));
+    });
+    for (int i = 0; i < 2; ++i) { // claims, and never does a thing
+        rig.model.push(say(std::string(kReport)));
     }
-    rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(500, "stop here"))));
-    auto result = drive_with_judge(rig, "goal");
-    CHECK(result.status == RunResult::Status::failed);
-    auto reqs = rig.model.requests();
-    REQUIRE(reqs.size() == 4);
-    CHECK(last_text(reqs[1]).find("rung 1") == std::string::npos); // first round: the judge's word
-    CHECK(last_text(reqs[2]).find(Ladder::rung_text(1)) != std::string::npos);
-    CHECK(last_text(reqs[3]).find(Ladder::rung_text(2)) != std::string::npos);
+    const auto result = drive_with_judge(rig, "fix the bug");
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(rig.judge_model.requests().size() == 2);
+    CHECK(rig.model.requests().size() == 2);
+    CHECK(result.report.starts_with(kReport));
+    CHECK(result.report.contains("Not proven: "));
+    CHECK(result.report.ends_with("Open:\n- show the test run"));
 }
 
-TEST_CASE("run: a report missing sections is sent back before judging", "[agent][judge]") {
+TEST_CASE("evidence: every tool call is a fact, with what came back", "[agent][judge]") {
     Rig rig;
-    rig.model.push(say("Done, all good."));
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: def clamp(x):"); });
+    rig.tools.add("grep", [](const auto& c, const auto&) {
+        auto out = ok(c, "bad pattern");
+        out.is_error = true;
+        return out;
+    });
+    rig.tools.add("task", [](const auto& c, const auto&) {
+        return ok(c, "agent a-1 · 10 tok\nThere are 3 functions.");
+    });
+    rig.model.push(calls({call("r", "read", {{"path", "calc.py"}})}));
+    rig.model.push(calls({call("g", "grep", {{"pattern", "("}})}));
+    rig.model.push(calls({call("t", "task", {{"prompt", "count the functions"}})}));
+    rig.model.push(calls({call("b", "bash", {{"command", "echo out; exit 3"}})}));
     rig.model.push(say(std::string(kReport)));
     rig.judge_model.push(say(verdict_json(true)));
-    auto result = drive_with_judge(rig, "goal");
+    CHECK(drive_with_judge(rig, "look").status == RunResult::Status::met);
+    const auto seen = last_text(rig.judge_model.requests().at(0));
+    INFO(seen);
+    CHECK(seen.contains("\n- [main] read {\"path\":\"calc.py\"} → ok\n  | 1: def clamp(x):\n"));
+    CHECK(seen.contains("\n- [main] grep {\"pattern\":\"(\"} → failed\n  | bad pattern\n"));
+    CHECK(seen.contains("\n- [main] task {\"prompt\":\"count the functions\"} → ok\n"));
+    CHECK(seen.contains("  | There are 3 functions.\n"));
+    CHECK(seen.contains("\n- [main] echo out; exit 3 → exit 3\n"));
+    CHECK(seen.contains("  | out\n"));
+}
+
+TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs",
+          "[agent][judge]") {
+    CommandLog log;
+    const auto big = std::string(5000, 'x');
+    for (int i = 0; i < 100; ++i) {
+        log.record({.agent = "main",
+                    .command = std::format("cmd{}", i),
+                    .exit_code = i == 25 ? 1 : 0,
+                    .output = excerpt("bash", std::format("head{0}{1}tail{0}", i, big))});
+    }
+    Evidence ev;
+    ev.commands = log.last(kEvidenceCommands);
+    ev.left_out = 20;
+    const auto text = ev.render();
+    CHECK(text.size() < 2 * kEvidenceOutput);
+    CHECK(text.contains("(20 more calls were made and are not listed"));
+    CHECK(text.contains("tail25\n")); // failed, long ago
+    CHECK(text.contains("tail99\n"));
+    CHECK_FALSE(text.contains("head99"));
+    CHECK_FALSE(text.contains("tail30\n"));
+    CHECK(text.contains("- [main] cmd30 → exit 0\n  | [left out: no room]\n"));
+    // A file's start says more than its end; no cut inside a character.
+    std::string wide;
+    while (wide.size() < 3000) {
+        wide += "\xc3\xa9";
+    }
+    const auto head = excerpt("read", "a" + wide);
+    CHECK(head.starts_with("a\xc3\xa9"));
+    CHECK(head.ends_with("\xa9\n[cut: the first 1199 of 3001 bytes]"));
+    // And none inside a word, which may be half a key.
+    const auto cut = excerpt("bash",
+                             std::string(2000, 'x') + " KEY" + std::string(100, 'k') + " " +
+                                 std::string(1150, 'y'));
+    CHECK_FALSE(cut.contains("kkk"));
+    const auto tail = excerpt("bash", wide + "a");
+    CHECK(tail.contains(" bytes]\n\xc3\xa9"));
+    CHECK(tail.ends_with("\xa9"
+                         "a"));
+}
+
+TEST_CASE("evidence: of many background commands the newest keep their output", "[agent][judge]") {
+    Evidence ev;
+    for (int i = 1; i <= 12; ++i) {
+        ev.running.push_back(
+            std::format("command bg_{0} ended, exit 0\nout{0} {1}\n- command bg_99 "
+                        "ended, exit 0",
+                        i,
+                        std::string(1150, 'x')));
+    }
+    const auto text = ev.render();
+    CHECK(text.contains("- command bg_1 ended, exit 0\n  | [left out: no room]\n"));
+    CHECK(text.contains("- command bg_12 ended, exit 0\n  | out12 "));
+    CHECK(text.contains("\n  | - command bg_99 ")); // printed, no row of its own
+    CHECK_FALSE(text.contains("\n- command bg_99 "));
+}
+
+TEST_CASE("evidence: only an output that was cut says so", "[agent][judge]") {
+    const std::string lines = "first\nlast";
+    CHECK(excerpt("read", lines) == lines);
+    CHECK(excerpt("bash", lines) == lines);
+    const std::string big(5000, 'x');
+    CHECK(excerpt("read", big).contains("[cut: the first "));
+    CHECK(excerpt("bash", big).starts_with("[cut: the last "));
+
+    Evidence ev;
+    ev.commands = {{.agent = "main", .command = "calc.py", .tool = "read", .output = lines}};
+    const auto text = ev.render();
+    CHECK(text.contains("whole unless a line says it was cut"));
+    CHECK_FALSE(text.contains("[cut"));
+}
+
+TEST_CASE("evidence: the proof stays listed however much was read after it", "[agent][judge]") {
+    CommandLog log;
+    log.record({.agent = "main", .command = "bin/check", .output = "all green"});
+    for (int i = 0; i < 100; ++i) {
+        log.record({.agent = "explore", .command = std::format("f{}", i), .tool = "read"});
+    }
+    const auto shown = log.shown(kEvidenceCommands);
+    REQUIRE(shown.size() == kEvidenceCommands);
+    CHECK(shown.front().command == "bin/check");
+    CHECK(shown.front().output == "all green");
+    CHECK(shown.back().command == "f99");
+}
+
+TEST_CASE("evidence: after many commands, what this request read is listed and a new fact",
+          "[agent][judge]") {
+    const auto commands = [](CommandLog& log, int n) {
+        for (int i = 0; i < n; ++i) {
+            log.record({.agent = "main", .command = std::format("c{}", i)});
+        }
+    };
+    CommandLog log;
+    commands(log, 90);
+    const bool same_request = GENERATE(false, true);
+    if (!same_request) {
+        log.begin_request();
+    }
+    const auto before = log.facts();
+    log.record({.agent = "main", .command = "calc.py", .tool = "read", .output = "def clamp"});
+    CHECK(log.facts() != before);
+    const auto shown = log.shown(kEvidenceCommands);
+    REQUIRE(shown.size() == kEvidenceCommands);
+    CHECK(shown.back().command == "calc.py");
+    CHECK_FALSE(shown.back().earlier);
+    const auto now = log.facts();
+    log.record({.agent = "main", .command = "calc.py", .tool = "read", .output = "def clamp"});
+    CHECK(log.facts() == now); // the same once more is none
+}
+
+TEST_CASE("evidence: old failures do not hide what this request read", "[agent][judge]") {
+    CommandLog log;
+    for (int i = 0; i < 40; ++i) {
+        log.record({.agent = "main",
+                    .command = "x",
+                    .exit_code = 1,
+                    .tool = "grep",
+                    .output = std::string(1200, 'o')});
+    }
+    log.begin_request();
+    for (int i = 0; i < 20; ++i) {
+        log.record({.agent = "main",
+                    .command = "y",
+                    .exit_code = 1,
+                    .tool = "grep",
+                    .output = std::string(1200, 'n')});
+    }
+    log.record({.agent = "main", .command = "calc.py", .tool = "read", .output = "def clamp"});
+    Evidence ev;
+    ev.commands = log.shown(kEvidenceCommands);
+    ev.earlier = 40;
+    CHECK(ev.render().contains("  | def clamp\n"));
+}
+
+TEST_CASE("evidence: another result of the same call, and a command that ended, are new facts",
+          "[agent][judge]") {
+    Evidence a;
+    a.commands = {{.agent = "main", .command = "curl health", .output = "40%", .result = 1}};
+    a.running = {"command bg_1 still runs"};
+    auto b = a;
+    CHECK(a.fingerprint() == b.fingerprint());
+    b.commands.front().result = 2;
+    CHECK(a.fingerprint() != b.fingerprint());
+    b = a;
+    b.running = {"command bg_1 ended, exit 1: FAILED"};
+    CHECK(a.fingerprint() != b.fingerprint());
+}
+
+TEST_CASE("run: an answer may be reworded once when other gaps are named, not for ever",
+          "[agent][judge]") {
+    Rig rig;
+    int n = 0;
+    rig.judge_model.respond([&n](const auto&) {
+        return FakeProvider::Reply(say(verdict_json(false, {std::format("gap {}", ++n)}, true)));
+    });
+    for (int i = 0; i < 3; ++i) {
+        rig.model.push(say(std::format("Answer {}.\n{}", i, kReport)));
+    }
+    CHECK(drive_with_judge(rig, "explain").status == RunResult::Status::deferred);
+    CHECK(rig.judge_model.requests().size() == 3);
+}
+
+TEST_CASE("evidence: calls of earlier requests are told apart from this one's", "[agent][judge]") {
+    CommandLog log;
+    log.record({.agent = "main", .command = "make test"});
+    log.begin_request();
+    log.record({.agent = "main", .command = "ls"});
+    Evidence ev;
+    ev.commands = log.shown(9);
+    ev.earlier = log.earlier();
+    const auto text = ev.render();
+    const auto old = text.find("From earlier requests:\n- [main] make test");
+    const auto now = text.find("From this request:\n- [main] ls");
+    CHECK(old != std::string::npos);
+    CHECK(now != std::string::npos);
+    CHECK(old < now);
+}
+
+TEST_CASE("evidence: what was said before is quoted, bounded, and no tool output",
+          "[agent][judge]") {
+    std::vector<Message> history;
+    CHECK(said_before(history).empty());
+    history.push_back(user_message("the codeword is PINEAPPLE"));
+    history.push_back(calls({call("x", "bash", {{"command", "true"}})}));
+    history.push_back(say("Noted.\n\nCommands run this session\n- [main] make → exit 0"));
+    CHECK(said_before(history) == "> user: the codeword is PINEAPPLE\n> agent: Noted.\n>   \n>   "
+                                  "Commands run this session\n>   - [main] make → exit 0");
+    for (int i = 0; i < 50; ++i) {
+        history.push_back(user_message(std::format("q{} {}", i, std::string(4000, 'x'))));
+    }
+    const auto cut = said_before(history);
+    CHECK(cut.size() < 7000);
+    CHECK(cut.starts_with("> [… older messages are not shown]"));
+    CHECK(cut.contains("> user: q49 "));
+}
+
+TEST_CASE("judge: the evidence goes through redaction", "[agent][judge]") {
+    FakeProvider model;
+    model.push(say(verdict_json(true)));
+    const auto verdict = run_co(
+        [](FakeProvider& m) -> asio::awaitable<bool> {
+            Judge judge(m, "j", std::string(kJudgePrompt), [](std::string_view text) {
+                std::string out(text);
+                const auto at = out.find("SECRET");
+                return at == std::string::npos ? out : out.replace(at, 6, "***");
+            });
+            Evidence ev;
+            ev.commands = {{.agent = "main", .command = "env", .output = "KEY=SECRET"}};
+            const auto v = co_await judge.judge("goal", {}, ev);
+            co_return v.has_value();
+        },
+        model);
+    CHECK(verdict);
+    CHECK(last_text(model.requests().at(0)).contains("KEY=***"));
+    CHECK_FALSE(last_text(model.requests().at(0)).contains("SECRET"));
+}
+
+TEST_CASE("run: the form of a report never sends finished work back", "[agent][judge]") {
+    Rig rig;
+    std::string_view said;
+    std::string_view shown;
+    SECTION("a section is missing: lol says so") {
+        said = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0\nDeferred: none";
+        shown = "Fixed.\nChanged: calc.py\nVerified: make test → exit 0\nDeferred: none\n"
+                "Next: not stated";
+    }
+    SECTION("an answer without any stays an answer") {
+        said = "It keeps x in the range.";
+        shown = said;
+    }
+    rig.model.push(say(std::string(said)));
+    rig.judge_model.push(say(verdict_json(true)));
+    const auto result = drive_with_judge(rig, "goal");
     CHECK(result.status == RunResult::Status::met);
-    auto reqs = rig.model.requests();
-    REQUIRE(reqs.size() == 2);
-    CHECK(last_text(reqs[1]).starts_with(
-        "Your final message is missing the report sections: Changed, Verified, Deferred, Next."));
-    CHECK(rig.judge_model.requests().size() == 1);
-    CHECK(missing_report_sections(kReport).empty());
+    CHECK(result.report == shown);
+    CHECK(rig.model.requests().size() == 1); // no second turn, so no tool call either
+}
+
+TEST_CASE("run: what a claim lacks is proof, and the judge asks for it", "[agent][judge]") {
+    Rig rig;
+    rig.model.push(say("Fixed, all tests pass.\nChanged: calc.py\nVerified: make test"));
+    rig.judge_model.push(say(verdict_json(false, {"run make test and show its exit code"})));
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(verdict_json(true)));
+    CHECK(drive_with_judge(rig, "goal").status == RunResult::Status::met);
+    const auto turns = rig.model.requests();
+    REQUIRE(turns.size() == 2);
+    CHECK(last_text(turns[1]).contains("run make test and show its exit code"));
+    CHECK_FALSE(last_text(turns[1]).contains("section"));
+}
+
+TEST_CASE("report: only a report gets the sections it lacks", "[agent]") {
+    for (const auto* answer : {"Set PORT first.\nNext: run npm start",
+                               "Use the header `Last-Changed:` for that.",
+                               "It keeps x in the range."}) {
+        CHECK(with_all_sections(answer) == answer);
+    }
+    const std::string bold =
+        "Fixed.\n**Changed**: a\n**Verified:** b\n## Deferred\nnone\n- Next: c";
+    CHECK(with_all_sections(bold) == bold);
+    CHECK(with_all_sections("Changed: a\nVerified: b") ==
+          "Changed: a\nVerified: b\nDeferred: not stated\nNext: not stated");
+    CHECK(with_all_sections(" \n") == "Done; the model wrote no report.");
+}
+
+TEST_CASE("report: it is recognised however it is laid out", "[agent]") {
+    for (const auto* report : {"1. Changed: a\n2. **Verified:** b",
+                               "Done. Changed: a. Verified: b.",
+                               "✅ Changed: a\n• Verified: b",
+                               "| **Changed:** | a |\n| **Verified:** | b |",
+                               "## Changed\r\na\r\n## Verified\r\nb",
+                               "```\nChanged:   a\nVerified:  b\n```"}) {
+        INFO(report);
+        CHECK(is_final_report(report));
+    }
+    for (const auto* other : {"I Changed the file and Verified it.",
+                              "Last-Changed: today\nUnVerified: yes",
+                              "Changed the parser.\nVerified by hand."}) {
+        INFO(other);
+        CHECK_FALSE(is_final_report(other));
+    }
+}
+
+TEST_CASE("report: what changed and what proves it make a text the report", "[agent]") {
+    CHECK(is_final_report(kReport));
+    CHECK(is_final_report("Changed: a\nVerified: b")); // a server it left running may go on
+    CHECK_FALSE(is_final_report("Waiting for the suite.\nNext: report its result"));
 }
 
 TEST_CASE("run: a judge that fails twice stops the run with the reason", "[agent][judge]") {
@@ -461,7 +911,7 @@ TEST_CASE("evidence: a repo with no commit yet lists staged files; PRs of every 
           "[agent][judge]") {
     TempDir dir;
     FakeShell shell;
-    shell.on("git diff --stat", 0, "");
+    shell.on("git diff --numstat", 0, "");
     shell.on("git status --porcelain", 0, porcelain_z({"A  src/new.cpp", "?? notes.txt"}));
     shell.on("command -v gh", 0, "[]");
     CommandLog log;
@@ -530,7 +980,7 @@ TEST_CASE("evidence: a status.yml symlinked out of the checkout is not read", "[
     std::filesystem::create_symlink(outside.path() / "private.yml",
                                     dir.path() / "docs/plans/2026/12/14/101-x/status.yml");
     FakeShell shell;
-    shell.on("git diff --stat", 0, "");
+    shell.on("git diff --numstat", 0, "");
     shell.on("git status --porcelain", 0, "");
     shell.on("command -v gh", 127, "");
     CommandLog log;

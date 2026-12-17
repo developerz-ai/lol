@@ -57,6 +57,11 @@ TEST_CASE("cli: subcommands and info flags", "[cli]") {
     REQUIRE(std::holds_alternative<Update>(*pre));
     CHECK(std::get<Update>(*pre).pre);
 
+    CHECK(std::get<Bug>(*parse(Args{"bug"})).text.empty());
+    CHECK(std::get<Bug>(*parse(Args{"bug", "-p", "hangs on exit"})).text == "-p hangs on exit");
+    CHECK(std::holds_alternative<Help>(*parse(Args{"bug", "--help"})));
+    CHECK(run_of(Args{"bug in the parser"}).prompt == "bug in the parser");
+
     const auto models = parse(Args{"models", "work"});
     REQUIRE(models.has_value());
     REQUIRE(std::holds_alternative<Models>(*models));

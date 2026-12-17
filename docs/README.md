@@ -2,6 +2,7 @@
 
 | Path | Holds |
 |---|---|
+| [guide/](guide/README.md) | how to use lol: start here as a user |
 | [idea/](idea/README.md) | the design: what lol is and how it works |
 | [decisions/](decisions/README.md) | one record per one-way door |
 | [research/coding-agents.md](research/coding-agents.md) | 8 coding agents distilled: prompts, tools, config, loops |

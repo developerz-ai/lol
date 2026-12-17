@@ -1,3 +1,5 @@
+#include "lol/app/bug_report.hpp"
+#include "lol/app/guard.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
@@ -5,6 +7,7 @@
 #include "lol/app/run.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/config/private_dir.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/proxy.hpp"
 #include "lol/provider/net_transport.hpp"
@@ -47,6 +50,20 @@ void print_error(std::string_view message, std::string_view fix) {
     }
 }
 
+// For the commands that keep no log: a ~/.lol that stays open to others is said on stderr.
+void close_home() {
+    const auto paths = store::Paths::from_env();
+    if (!paths) {
+        return; // the command itself says that HOME is missing
+    }
+    if (const auto failed = config::close_to_others(paths->lol_dir())) {
+        print_error(std::format("{} stays open to other users: {}",
+                                paths->lol_dir().string(),
+                                failed.message()),
+                    "");
+    }
+}
+
 // What `lol models` and `lol init` need of the network: one io thread, the HTTPS client with the
 // environment's proxy, lol.db as the probe/catalog cache. No session, no tools, no agent.
 class NetKit {
@@ -56,12 +73,7 @@ public:
         if (!paths) {
             return std::unexpected(paths.error().message);
         }
-        std::error_code ec;
-        std::filesystem::create_directories(paths->lol_dir(), ec);
-        if (ec) {
-            return std::unexpected(ec.message());
-        }
-        auto cache_db = store::Db::open(paths->db());
+        auto cache_db = store::Db::open(paths->db()); // creates ~/.lol when it is not there
         auto kv_db = store::Db::open(paths->db());
         if (!cache_db || !kv_db) {
             return std::unexpected(!cache_db ? cache_db.error().message : kv_db.error().message);
@@ -86,7 +98,8 @@ public:
 
     // The provider's model ids, its key resolved from the spec.
     std::expected<std::vector<std::string>, std::string> list(const config::Provider& p) {
-        config::KeyResolver keys(config::process_env(), config::shell_runner());
+        config::KeyResolver keys(config::process_env(),
+                                 config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
         ModelHub hub({p},
                      keys,
                      HubDeps{.transport = transport_,
@@ -118,7 +131,11 @@ private:
         , catalog_(transport_, cache_, clock_)
         , kv_db_(std::move(kv_db))
         , work_(asio::make_work_guard(io_))
-        , thread_([this] { io_.run(); }) {}
+        , thread_([this] { io_.run(); }) {
+        if (!guard_) {
+            log::warn("process guard: {}; a key command may outlive a Ctrl-C", guard_.error());
+        }
+    }
 
     static net::ClientOptions options() {
         net::ClientOptions o{};
@@ -126,6 +143,9 @@ private:
         return o;
     }
 
+    // First, before any thread exists: the guard is a fork. Without one a key command that waits
+    // for input would outlive a Ctrl-C.
+    std::expected<ProcessGuard, std::string> guard_ = ProcessGuard::start();
     // Declared before the client: its pooled sockets must die before their io_context.
     asio::io_context io_;
     net::HttpsClient client_;
@@ -157,6 +177,7 @@ std::expected<config::Config, std::pair<std::string, std::string>> load_config()
 } // namespace
 
 int run_models(const cli::Models& models) {
+    close_home();
     auto cfg = load_config();
     if (!cfg) {
         print_error(cfg.error().first, cfg.error().second);
@@ -197,6 +218,7 @@ int run_models(const cli::Models& models) {
 }
 
 int run_init_command() {
+    close_home();
     auto path = config::default_path(config::process_env());
     if (!path) {
         print_error(path.error().message, path.error().fix);
@@ -229,6 +251,13 @@ int run_init_command() {
     if (!done) {
         print_error(done.error().message, done.error().fix);
         return code(done.error().exit);
+    }
+    return 0;
+}
+
+int run_bug(const cli::Bug& bug, const std::filesystem::path& cwd) {
+    for (const auto& line : file_bug_report({.text = bug.text, .cwd = cwd})) {
+        std::println("{}", line);
     }
     return 0;
 }

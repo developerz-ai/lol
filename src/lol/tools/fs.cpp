@@ -223,8 +223,11 @@ std::expected<std::filesystem::path, std::string> write_target(const std::filesy
     return std::unexpected(std::format("{}: too many levels of symbolic links", p.string()));
 }
 
-std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
-                                              std::string_view content) {
+namespace {
+
+// `only` = the new file's mode whatever the old one had; without it the old mode is kept.
+std::expected<void, std::string>
+replace_file(const std::filesystem::path& p, std::string_view content, std::optional<mode_t> only) {
     const auto followed = write_target(p);
     if (!followed) {
         return std::unexpected(followed.error());
@@ -248,7 +251,7 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
             st.st_nlink));
     }
     const auto tmp = target.parent_path() / temp_name(target);
-    const mode_t mode = exists ? (st.st_mode & 07777) : 0666;
+    const mode_t mode = only.value_or(exists ? (st.st_mode & 07777) : 0666);
     UniqueFd fd(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode));
     if (!fd) {
         return std::unexpected(sys_error(tmp, "create"));
@@ -272,7 +275,11 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
         }
     } guard(tmp);
 
-    if (exists && ::fchmod(fd.get(), mode) != 0) {
+    if (only) {
+        // The umask may have taken bits from the owner. Best effort: a file system without modes
+        // still gets the file.
+        static_cast<void>(::fchmod(fd.get(), *only));
+    } else if (exists && ::fchmod(fd.get(), mode) != 0) {
         return std::unexpected(sys_error(tmp, "chmod"));
     }
     if (auto w = write_all(fd.get(), content, tmp); !w) {
@@ -293,6 +300,18 @@ std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
             "{} was written, but making it durable failed: {}", target.string(), synced.error()));
     }
     return {};
+}
+
+} // namespace
+
+std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
+                                              std::string_view content) {
+    return replace_file(p, content, std::nullopt);
+}
+
+std::expected<void, std::string> write_private(const std::filesystem::path& p,
+                                               std::string_view content) {
+    return replace_file(p, content, 0600);
 }
 
 std::filesystem::path real_key(const std::filesystem::path& path) {
@@ -335,19 +354,13 @@ std::unique_ptr<PathLocks::Guard> PathLocks::lock_one(std::string key) {
 }
 
 PathLocks::Held PathLocks::lock(const std::filesystem::path& path) {
-    return lock(std::span{&path, 1});
-}
-
-PathLocks::Held PathLocks::lock(std::span<const std::filesystem::path> paths) {
     // The name stays one lock across a rename that replaces its inode; the inode joins every hard
-    // link of it. Taken in key order, so two holders of overlapping sets never deadlock.
+    // link of it. Taken in key order, so two names of one file never deadlock.
     std::set<std::string> keys;
-    for (const auto& path : paths) {
-        const auto named = write_target(path);
-        keys.insert("path " + (named ? *named : real_key(path)).string());
-        if (auto inode = lock_key(path); inode.starts_with("inode ")) {
-            keys.insert(std::move(inode));
-        }
+    const auto named = write_target(path);
+    keys.insert("path " + (named ? *named : real_key(path)).string());
+    if (auto inode = lock_key(path); inode.starts_with("inode ")) {
+        keys.insert(std::move(inode));
     }
     Held held;
     for (const auto& k : keys) {

@@ -4,6 +4,8 @@
 // the model the right move) instead of asking a human. Pure functions over the command text, a
 // path or a diff, so the table in 09 is a table test. Always on; no setting turns them off.
 
+#include "lol/guards/user_work.hpp"
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -30,10 +32,16 @@ using Verdict = std::variant<Allow, Redirect>;
 struct Where {
     std::filesystem::path repo_root{}; // empty outside a git repo
     std::filesystem::path cwd{};
+    std::filesystem::path scratch{};     // tmp/lol, wherever it is
+    const UserWork* user_work = nullptr; // null: nobody recorded it, so nothing is refused for it
 };
 
+// Where a refused command is told to move what must not be lost: the weekly sweep of the scratch
+// dir leaves it alone.
+inline constexpr std::string_view kKeptDir = "kept";
+
 // bash, before it runs: worktree placement, git stash, force-push to the default branch, poll
-// loops (`while …; do sleep N; done`, `watch`).
+// loops (`while …; do sleep N; done`, `watch`), and what would lose the user's uncommitted work.
 [[nodiscard]] Verdict inspect_command(std::string_view command, const Where& where);
 
 // Does the command create a commit, and from what? The bash tool then scans that diff first.

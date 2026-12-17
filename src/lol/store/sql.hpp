@@ -10,16 +10,11 @@
 #include <SQLiteCpp/Statement.h>
 
 #include <exception>
-#include <filesystem>
 #include <type_traits>
 
 namespace lol::store::detail {
 
 [[nodiscard]] Error from_sqlite(const SQLite::Exception& e);
-
-// Creates `dir` (and missing parents); a dir it creates is owner-only (0700), since lol.db and
-// the snapshot stores hold transcripts and file contents.
-[[nodiscard]] Result<void> create_private_dir(const std::filesystem::path& dir);
 
 template <typename T>
 struct IsResult : std::false_type {};

@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cctype>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -122,7 +124,15 @@ Input classify(std::string_view line, std::span<const std::string> agents) {
                 .kind = Input::Kind::mention, .name = std::string{word}, .text = std::string{rest}};
         }
     }
-    return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{body}};
+    // The first line of pasted code keeps its indentation.
+    const auto text = line.substr(0, line.find_last_not_of(" \t\r\n") + 1);
+    return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{text}};
+}
+
+bool can_edit(const char* term) noexcept {
+    // isocline's own rule (term_is_interactive), an empty TERM included.
+    return term == nullptr ||
+           !std::string_view{"dumb|DUMB|cons25|CONS25|emacs|EMACS"}.contains(term);
 }
 
 std::vector<Completion> complete(std::string_view before_cursor, const CompletionSource& source) {
@@ -203,19 +213,23 @@ ic_key_action_t key_hook(long key, const char* input, void* arg) {
     return IC_KEY_DEFAULT;
 }
 
+const char* paste_hook(const char* text, long len, const char* input, void* arg) {
+    return static_cast<Repl*>(arg)->on_paste({text, static_cast<std::size_t>(len)}, input).c_str();
+}
+
 } // namespace
 
-Repl::Repl(Screen& screen, ReplHandler& handler, ReplOptions options)
-    : screen_(screen), handler_(handler), options_(std::move(options)) {
+Repl::Repl(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options)
+    : screen_(screen), handler_(handler), pastes_(pastes), options_(std::move(options)) {
 }
 
 std::expected<std::unique_ptr<Repl>, Error>
-Repl::create(Screen& screen, ReplHandler& handler, ReplOptions options) {
+Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options) {
     if (g_repl_live.exchange(true)) {
         return std::unexpected(
             Error{.code = Code::busy, .message = "a prompt is already running", .fix = ""});
     }
-    std::unique_ptr<Repl> repl{new Repl{screen, handler, std::move(options)}};
+    std::unique_ptr<Repl> repl{new Repl{screen, handler, pastes, std::move(options)}};
     ic_set_prompt_marker("❯ ", "  ");
     ic_enable_color(repl->options_.color);
     ic_enable_hint(false); // hints and inline help draw rows the Screen does not track
@@ -224,16 +238,25 @@ Repl::create(Screen& screen, ReplHandler& handler, ReplOptions options) {
     ic_enable_brace_insertion(false); // a prompt is prose: `(` must not grow a `)`
     ic_enable_beep(false);
     ic_enable_multiline(true);
+    // Once it has begun, a key or a paste mark may come in pieces, over a slow line; only a lone
+    // Esc is told by the short wait.
+    ic_set_tty_esc_delay(100, 300);
     if (!repl->options_.history.empty()) {
         ic_set_history(repl->options_.history.c_str(), repl->options_.history_max);
     }
     ic_set_default_completer(&complete_hook, repl.get());
     ic_set_default_highlighter(&highlight_hook, repl.get());
     ic_set_key_handler(&key_hook, repl.get());
+    ic_set_paste_handler(&paste_hook, repl.get());
+    if (const auto& typed = repl->options_.typed;
+        !typed.empty() && !ic_add_typed(typed.data(), static_cast<long>(typed.size()))) {
+        repl->note("what you typed before the prompt was there is too long: type it again");
+    }
     return repl;
 }
 
 Repl::~Repl() {
+    ic_set_paste_handler(nullptr, nullptr);
     ic_set_key_handler(nullptr, nullptr);
     ic_set_default_highlighter(nullptr, nullptr);
     ic_set_default_completer(nullptr, nullptr);
@@ -255,6 +278,14 @@ void Repl::on_input(std::string_view input) {
         const std::scoped_lock lock{mutex_};
         screen_error_ = std::move(r.error());
     }
+}
+
+const std::string& Repl::on_paste(std::string_view bytes, std::string_view input) {
+    pasted_ = clean_paste(bytes);
+    if (!shows_whole(pasted_) || !screen_.fits_input(std::string{input} + pasted_)) {
+        pasted_ = pastes_.keep(std::move(pasted_));
+    }
+    return pasted_;
 }
 
 void Repl::note(std::string_view text) {
@@ -316,13 +347,16 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
 
 std::expected<void, Error> Repl::run() {
     const auto style = Style{.color = options_.color};
+    const bool editing = can_edit(std::getenv("TERM")); // NOLINT(concurrency-mt-unsafe)
     while (true) {
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }
         char* raw = ic_readline("");
-        const bool closed = raw == nullptr;
-        const std::string line = closed ? std::string{} : std::string{raw};
+        // Without its editor isocline has no text for an empty line either.
+        const bool closed =
+            raw == nullptr && (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
+        const std::string line = raw == nullptr ? "" : raw;
         ic_free(raw);
         if (auto r = screen_.end_input(); !r) {
             return r;
@@ -345,7 +379,10 @@ std::expected<void, Error> Repl::run() {
             const std::scoped_lock lock{mutex_};
             agents = source_.agents;
         }
+        // A paste shown as its mark is never a command, whatever it starts with.
         auto input = classify(line, agents);
+        input.text = pastes_.expand(input.text);
+        input.typed = trim(line);
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};
         }

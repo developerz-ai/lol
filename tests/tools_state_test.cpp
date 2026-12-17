@@ -76,6 +76,22 @@ TEST_CASE("write_atomic keeps the mode and leaves no temp file behind", "[tools]
     CHECK(std::distance(std::filesystem::directory_iterator(dir.path()), {}) == 1);
 }
 
+TEST_CASE("write_private is 0600, over a file that was open too", "[tools][fs]") {
+    lol::test::TempDir dir;
+    const auto p = put(dir, "old.txt", "old");
+    REQUIRE(::chmod(p.c_str(), 0644) == 0);
+    for (const auto& file : {p, dir / "new.txt"}) {
+        const auto umask = ::umask(0600); // takes the owner's bits away
+        const auto wrote = write_private(file, "secret");
+        ::umask(umask);
+        REQUIRE(wrote);
+        CHECK(slurp(dir, file.filename().string()) == "secret");
+        struct stat st{};
+        REQUIRE(::stat(file.c_str(), &st) == 0);
+        CHECK((st.st_mode & 07777) == 0600);
+    }
+}
+
 TEST_CASE("write_atomic refuses a hard-linked file and writes through a symlink", "[tools][fs]") {
     lol::test::TempDir dir;
     const auto target = put(dir, "real.txt", "a");

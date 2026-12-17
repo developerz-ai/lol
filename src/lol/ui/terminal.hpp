@@ -11,6 +11,8 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 // The tty itself: size, raw mode, restoring it on every exit (RAII, atexit, fatal signals), and
@@ -36,6 +38,10 @@ private:
 class RawMode {
 public:
     [[nodiscard]] static std::expected<RawMode, Error> enter(int fd);
+    // Only no echo, no line buffering and no Ctrl-Z, for around the prompt: Ctrl-C still ends lol
+    // there, and what the terminal answers never shows up on the screen. Keys typed meanwhile wait
+    // as they are: Enter stays Enter, and Ctrl-S does not stop the output.
+    [[nodiscard]] static std::expected<RawMode, Error> quiet(int fd);
 
     RawMode(const RawMode&) = delete;
     RawMode& operator=(const RawMode&) = delete;
@@ -44,6 +50,9 @@ public:
     ~RawMode();
 
 private:
+    [[nodiscard]] static std::expected<RawMode, Error>
+    change(int fd, tcflag_t input, tcflag_t local);
+
     RawMode(int fd, const termios& saved) noexcept : fd_(fd), saved_(saved) {}
 
     int fd_;
@@ -51,7 +60,9 @@ private:
 };
 
 // While alive, a fatal signal (TERM, HUP, INT, QUIT, SEGV, BUS, FPE, ILL, ABRT) or exit() first
-// puts the terminal back as it was when the guard was made: termios, scrolling, cursor, colours.
+// puts the terminal back as it was when the guard was made: termios, cursor, colours, bracketed
+// paste off. Input nobody read is dropped, or the shell would run the rest of a paste as commands;
+// its destructor also waits for what is still coming in, a signal cannot.
 // Then the signal does what it would have done. SIGWINCH is recorded for take_resize(). One
 // guard per process; a second one fails with Code::busy.
 class TerminalGuard {
@@ -74,30 +85,46 @@ private:
     bool owner_ = true;
 };
 
-// Asks the terminal where the cursor is (DSR 6) and waits up to `timeout` for the answer on
-// `in`. Needs raw mode. Returns the 1-based row.
-[[nodiscard]] std::expected<std::size_t, Error>
-cursor_row(int in, Sink& out, std::chrono::milliseconds timeout);
+// Asks the terminal where the cursor is (DSR 6). Needs a RawMode, or it echoes its answer.
+[[nodiscard]] std::expected<void, Error> ask_cursor(Sink& out);
 
-// Waits up to `timeout` for input on `fd` and decodes what arrived; empty on timeout.
-[[nodiscard]] std::expected<std::vector<Key>, Error> read_keys(int fd,
-                                                               std::chrono::milliseconds timeout);
+// Has the terminal put marks around a paste (bracketed paste); the TerminalGuard ends that.
+[[nodiscard]] std::expected<void, Error> mark_pastes(Sink& out);
+
+struct CursorAnswer {
+    std::optional<std::size_t> row; // 1-based; nullopt when no answer came in time
+    std::string typed;              // what else came in meanwhile: the user's, a few KB at most
+};
+
+// What it answered on `in`, waiting for it until `deadline` at most: some terminals never answer.
+// One that came in time is taken even past the deadline.
+[[nodiscard]] std::expected<CursorAnswer, Error>
+cursor_row(int in, std::chrono::steady_clock::time_point deadline);
+
+// Waits up to `timeout` for input on `fd` and decodes what arrived; empty on timeout. A paste is
+// read to its end. `typed` counts as read already, and is taken.
+[[nodiscard]] std::expected<std::vector<Key>, Error>
+read_keys(int fd, std::chrono::milliseconds timeout, std::string typed = {});
 
 // Keys from the tty, in raw mode for as long as it lives.
 class TtyKeys final : public KeySource {
 public:
-    explicit TtyKeys(int fd, RawMode raw) noexcept : fd_(fd), raw_(std::move(raw)) {}
+    TtyKeys(int fd, RawMode raw, std::string typed) noexcept
+        : fd_(fd), raw_(std::move(raw)), typed_(std::move(typed)) {}
 
-    [[nodiscard]] static std::expected<std::unique_ptr<TtyKeys>, Error> open(int fd);
+    // `typed`: what was read from the terminal before; it comes first.
+    [[nodiscard]] static std::expected<std::unique_ptr<TtyKeys>, Error>
+    open(int fd, std::string typed = {});
 
     [[nodiscard]] std::expected<std::vector<Key>, Error>
     read(std::chrono::milliseconds timeout) override {
-        return read_keys(fd_, timeout);
+        return read_keys(fd_, timeout, std::exchange(typed_, {}));
     }
 
 private:
     int fd_;
     RawMode raw_;
+    std::string typed_;
 };
 
 } // namespace lol::ui

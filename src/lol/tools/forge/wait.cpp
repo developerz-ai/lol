@@ -94,12 +94,16 @@ asio::awaitable<void> wait_loop(GhRunner* gh,
             if (s->decision.verdict == Verdict::pending) {
                 continue;
             }
-            auto text = co_await settle_status(*gh, *s, cwd);
+            const auto settled = co_await settle_status(*gh, *s, cwd);
             if (handle->stop) {
                 co_return;
             }
-            notify->push(
-                std::format("pr wait {}: PR #{} is no longer pending\n{}", handle->id, pr, text));
+            if (settled.rerunning) {
+                interval = timing.first; // GitHub needs a moment to show it as running
+                continue;
+            }
+            notify->push(std::format(
+                "pr wait {}: PR #{} is no longer pending\n{}", handle->id, pr, settled.text));
             co_return;
         }
     } catch (const std::exception& e) {
@@ -129,7 +133,7 @@ asio::awaitable<ToolResult> pr_wait_action(const Args& args, Ctx& ctx) {
                              *pr,
                              ctx.cwd,
                              ctx.agent.reminders,
-                             Reminders::expect(ctx.agent.reminders)),
+                             Reminders::expect(ctx.agent.reminders, true)),
                    asio::detached);
     co_return ok(std::format("task {} waits on PR #{}; one reminder with the new status arrives "
                              "when its verdict leaves pending. Keep working meanwhile; never poll.",

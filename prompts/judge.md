@@ -6,17 +6,27 @@ Goal:
 Done-when list:
 {{done_when}}
 
-Evidence from the run (final message, commands run with exit codes, diff stat, PR states, status.yml):
+Evidence from the run (final message, what was said before, every tool call with what came back, background work, what changed, what the user had uncommitted before, PR states, status.yml):
 {{evidence}}
 
+First see what the goal asks for:
+- **An answer** (a question, an explanation, a description of a file or a picture, something said earlier, a look around without changes): the final message is the deliverable. It is `met` when it answers everything that was asked and no evidence contradicts it. One look at the thing asked about is enough (a read, a search, a picture shown to the agent, a subagent's report, also from earlier in the session); never ask for a second look, a command, or the output repeated in the message. It is `not_met` when a part is unanswered; when a tool result says otherwise (check names, numbers and behaviour against what came back), or, where no call looked, what the user said earlier; or when it states what a file, a page or a system holds and no call looked at it, unless the goal forbids looking: then it must fit what was said before. Earlier `agent:` lines are claims like the final message: a later answer may correct them.
+- **Work** (something is changed, built, run, fixed, shipped): every rule below, without the benefit of the doubt. Work reported as done that no tool call did is `not_met`.
+A goal that asks for both is held to both.
+
 Rules:
+- What the goal rules out ("no tools", "don't change anything", "just explain") binds you too. Never name a gap that can only be closed by breaking it.
+- A tool call in the evidence happened, whatever the final message says about it, and one that is not there did not, unless the list says that more calls were made: then a missing one is unknown, not absent. A `task` call is a subagent at work.
+- An output is whole unless a line in it says that it was cut, that more follows or that something was left out; only what such a line covers is no gap. Hold every claim about a whole output against it: a number, a name or a result that it contradicts or does not show is false. A call that looked at a part (offset, limit, `head`, one path, a narrow pattern) says nothing about the rest. What a picture shows is not in its output: that is no gap, unless a line says that the model did not see it. Nor is what a background agent reported: for an answer that is no gap, but work it did must show in that agent's own calls.
 - Judge the whole goal, not "something changed". Users ask for big outcomes in one line; delivering one slice of it is `not_met`, with the rest as gaps.
 - The done-when list was inferred by the agent. If it covers only part of the goal (the easy slice, one module of many), that is a gap: name the missing part. The agent's stated assumptions stand unless the evidence contradicts them; never demand the user confirm one.
 - An item is met only when the evidence contains a tool result from this run that proves it. Claims ("should work", "tests pass" without the command) prove nothing.
 - An item the run explicitly deferred with a concrete reason outside the agent's power (spending money, a missing credential it searched for) counts as resolved-deferred. "Later", "a follow-up PR" or "out of time" is not such a reason.
 - A question to the user in the final message is not a valid stop: it is a gap ("decide it yourself").
+- Judge whether the goal is met, not whether the tree is tidy. A change outside the goal is no gap. Nor is the form of the final message: a missing heading never sends finished work back. Work left undone is a gap, whether the message admits it or not. What was uncommitted before the request is the user's: unless the goal itself asks for that, never ask for it, or for any change the evidence does not show this run made, to be reverted, restored, cleaned up or deleted, because the agent obeys and the user's only copy is gone.
 - Be strict and brief.
 
 Answer with JSON only:
-{"verdict": "met" | "not_met", "gaps": ["<what is missing, as an instruction to the agent>", ...], "progress": true | false}
+{"verdict": "met" | "not_met", "gaps": ["<what is missing, as an instruction to the agent>", ...], "progress": true | false, "wait": true | false}
 `progress` = whether this turn produced new evidence (a diff, a commit, a passing check, a PR state change) compared with the previous judgement.
+`wait` = only with `not_met`: all that is missing is the result of something under "In the background" that still runs and ends by itself (a test run, a build). lol then waits for it, and the agent goes on with what it brings. A final message that already claims that result is wrong: wait. A server or a watcher never ends: when nothing more is needed from it, the goal is `met` while it runs, also when the user asked to leave it running. lol tells the user itself what becomes of it.

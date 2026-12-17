@@ -79,18 +79,31 @@ TEST_CASE("gate commands: the lines of the Commands block that say gate", "[app]
 }
 
 TEST_CASE("unfinished run: its stored form comes back; broken text is an empty state", "[app]") {
-    const WorkState state{.run = Unfinished{.goal = "g \"q\"",
-                                            .done_when = {"a", "b"},
-                                            .gaps = {"c"},
-                                            .model = "p/m",
-                                            .plan = {.dir = "docs/plans/1-x",
-                                                     .open_prs = {4},
-                                                     .merged_prs = {2, 3},
-                                                     .landed = true,
-                                                     .handed_over = true},
-                                            .judged = true,
-                                            .paused = true},
-                          .todo = {{.text = "t", .status = tools::TodoStatus::done}}};
+    const WorkState state{
+        .run = Unfinished{.goal = "g \"q\"",
+                          .done_when = {"a", "b"},
+                          .gaps = {"c"},
+                          .model = "p/m",
+                          .plan = {.dir = "docs/plans/1-x",
+                                   .open_prs = {4},
+                                   .merged_prs = {2, 3},
+                                   .landed = true,
+                                   .handed_over = true},
+                          .judged = true,
+                          .paused = true,
+                          .user_work =
+                              guards::UserWork{
+                                  .root = "/r",
+                                  .files = {{.path = "a \"b\" 100%41 caf\xe9",
+                                             .hash = 0xffff'ffff'ffff'fffe,
+                                             .untracked = true},
+                                            {.path = "c", .hash = 0, .untracked = false},
+                                            {.path = "d/", .hash = {}, .untracked = true}},
+                                  .incomplete = "why",
+                                  .as_of = 1'797'400'000'123'456'789},
+                          .start_commit = "abc123",
+                          .stop_commit = "def456"},
+        .todo = {{.text = "t", .status = tools::TodoStatus::done}}};
     const auto back = work_state_from(to_json(state));
     CHECK(back.run == state.run);
     REQUIRE(back.todo.size() == 1);

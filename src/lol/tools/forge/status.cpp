@@ -2,12 +2,15 @@
 // review threads).
 
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/common.hpp"
+#include "lol/tools/forge/review_text.hpp"
 #include "lol/tools/services.hpp"
 
 #include <algorithm>
 #include <format>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -25,11 +28,11 @@ constexpr std::string_view kContextFields = R"(
       __typename
       ... on CheckRun {
         name status conclusion startedAt completedAt databaseId
-        checkSuite { app { slug } workflowRun { databaseId } }
+        title checkSuite { app { slug } workflowRun { databaseId } }
         steps(first: 1) { totalCount }
         annotations(first: 5) { nodes { message } }
       }
-      ... on StatusContext { context state createdAt })";
+      ... on StatusContext { context state createdAt description creator { __typename login } })";
 
 // The latest review of each reviewer, with the apps that ran checks on the commit it reviewed
 // (every workflow run is a suite of its own, so a commit easily has dozens).
@@ -39,8 +42,9 @@ fragment reviews on PullRequest {
 }
 fragment reviewed on PullRequestReview {
   author { __typename login }
-  commit { oid checkSuites(first: 100) {
-    pageInfo { hasNextPage } nodes { app { slug } checkRuns { totalCount } }
+  comments(first: 1) { nodes { replyTo { id } } }
+  commit { oid status { contexts { creator { __typename login } } } checkSuites(first: 100) {
+    pageInfo { hasNextPage } nodes { app { slug } status conclusion }
   } }
 })";
 
@@ -49,8 +53,8 @@ fragment reviewed on PullRequestReview {
 // no unseen PR can have merged later (recent_merged).
 constexpr std::string_view kRecentMerged =
     "recent: pullRequests(states: MERGED, first: 10, after: $cursor, orderBy: {field: UPDATED_AT, "
-    "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { mergedAt updatedAt headRefOid "
-    "...reviews } }";
+    "direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { number mergedAt updatedAt "
+    "headRefOid comments(first: 30) { nodes { author { __typename login } } } ...reviews } }";
 
 // Past this many pages (a bulk edit touched every old PR) the history counts as incomplete.
 constexpr int kMaxRecentPages = 5;
@@ -61,7 +65,13 @@ std::string status_fragment() {
     return std::format(R"(
 fragment pr on PullRequest {{
   number url state createdAt headRefOid mergeable mergeStateStatus reviewDecision isDraft ...reviews
-  reviews(last: 100) {{ nodes {{ ...reviewed }} }}
+  reviews(last: 50) {{ nodes {{ ...reviewed }} }}
+  files(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ path }} }}
+  said: reviews(last: 50) {{ nodes {{
+    author {{ __typename login }} viewerDidAuthor body commit {{ oid }}
+    comments(first: 1) {{ nodes {{ replyTo {{ id }} }} }}
+  }} }}
+  comments(last: 30) {{ nodes {{ author {{ __typename login }} viewerDidAuthor updatedAt body }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
@@ -206,6 +216,77 @@ recent_merged(GhRunner& gh, json::value first, const std::filesystem::path& cwd)
     }
 }
 
+constexpr std::string_view kWordsQuery =
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: "
+    "$name) { pullRequest(number: $number) { comments(first: 30) { nodes { author { __typename "
+    "login } body } } reviews(last: 30) { nodes { author { __typename login } body comments(first: "
+    "1) { nodes { replyTo { id } } } } } } } }";
+
+// Did `bot` review this PR? In a comment it must say so. A review has findings on lines, or more to
+// say than the line or nothing of a bot that only approves.
+bool did_review(const json::value& pr, std::string_view bot) {
+    constexpr std::size_t kMoreThanALine = 200;
+    const auto by_bot = [&](std::string_view list, auto&& counts) {
+        const auto* nodes = at(pr, {list, "nodes"});
+        return nodes != nullptr && nodes->is_array() &&
+               std::ranges::any_of(nodes->as_array(), [&](const auto& n) {
+                   return str_at(n, {"author", "login"}).starts_with(bot) &&
+                          counts(n, str_at(n, {"body"}));
+               });
+    };
+    return by_bot("comments",
+                  [](const auto&, const std::string& body) { return speaks_of_review(body); }) ||
+           by_bot("reviews", [](const auto& review, const std::string& body) {
+               const auto* on_lines = at(review, {"comments", "nodes"});
+               return speaks_of_review(body) || visible_text(body).size() > kMoreThanALine ||
+                      (on_lines != nullptr && on_lines->is_array() &&
+                       !on_lines->as_array().empty() &&
+                       str_at(on_lines->as_array().front(), {"replyTo", "id"}).empty());
+           });
+}
+
+// Of the bots without a check that usually come and have not yet, the ones that reviewed the last
+// PR they were on. One call per such PR, so nearly always none.
+asio::awaitable<std::expected<void, std::string>>
+expect_commenters(GhRunner& gh,
+                  PrFacts& facts,
+                  const std::vector<Commenter>& bots,
+                  const std::filesystem::path& cwd) {
+    std::map<std::int64_t, json::value> merged; // by number
+    for (const auto& bot : bots) {
+        // It spoke of a review here; a check's title alone ("Review skipped") is no such word.
+        if (facts.spoke.contains(bot.login)) {
+            expect_commenter(facts, bot);
+            continue;
+        }
+        if (!merged.contains(bot.pr)) {
+            std::vector<std::string> argv{"api",
+                                          "graphql",
+                                          "-F",
+                                          "owner={owner}",
+                                          "-F",
+                                          "name={repo}",
+                                          "-F",
+                                          std::format("number={}", bot.pr),
+                                          "-f",
+                                          "query=" + std::string(kWordsQuery)};
+            auto v = co_await run_json(gh, std::move(argv), cwd);
+            if (!v) {
+                co_return std::unexpected(v.error());
+            }
+            if (auto whole = refuse_partial(*v); !whole) {
+                co_return std::unexpected(whole.error());
+            }
+            const auto* node = at(*v, {"data", "repository", "pullRequest"});
+            merged.emplace(bot.pr, node != nullptr ? *node : json::value());
+        }
+        if (did_review(merged.at(bot.pr), bot.login)) {
+            expect_commenter(facts, bot);
+        }
+    }
+    co_return std::expected<void, std::string>{};
+}
+
 } // namespace
 
 std::string status_query(bool by_branch) {
@@ -270,7 +351,10 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         if (!history) {
             co_return std::unexpected(history.error());
         }
-        expect_usual_reviewers(*facts, history->prs, history->complete);
+        const auto commenters = expect_usual_reviewers(*facts, history->prs, history->complete);
+        if (auto read = co_await expect_commenters(gh, *facts, commenters, cwd); !read) {
+            co_return std::unexpected(read.error());
+        }
     }
     // Over 100 checks: page the rest, so a long check list can still be judged green.
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
@@ -286,54 +370,181 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         facts->unresolved_threads = unresolved_count(*threads);
     }
     Status s{.facts = std::move(*facts), .decision = {}};
+    for (auto& r : s.facts.reviewers) {
+        r.absent = gh.state().was_absent(s.facts.number, r.login);
+    }
     s.decision = decide(s.facts, gh.state().now());
+    for (const auto& r : s.facts.reviewers) {
+        if (r.reviewed_head) {
+            gh.state().note_absent(s.facts.number, r.login, false);
+        } else if (s.decision.verdict == Verdict::unreviewed && r.refused.empty() &&
+                   std::ranges::contains(s.decision.missing, r.login)) {
+            gh.state().note_absent(s.facts.number, r.login, true);
+        }
+    }
     co_return s;
 }
 
-asio::awaitable<std::string>
-rerun_infra_once(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
+namespace {
+
+constexpr std::size_t kMaxJudged = 5; // more red jobs than this are the change's fault
+
+// Why these failed jobs may be re-run: the words for the status; empty when one of them is the
+// change's fault.
+asio::awaitable<std::string> excuse(GhRunner& gh,
+                                    const Status& s,
+                                    const std::vector<const Check*>& failed,
+                                    const std::filesystem::path& cwd) {
+    if (s.decision.verdict == Verdict::infra) {
+        co_return "they never ran";
+    }
+    if (failed.size() > kMaxJudged) {
+        co_return std::string();
+    }
+    bool outage = true;
+    for (const auto* c : failed) {
+        if (c->steps == 0) {
+            continue;
+        }
+        auto why = gh.state().judged(c->job_id);
+        if (!why) {
+            auto path = std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", c->job_id);
+            const auto log = co_await run_raw(gh, std::move(path), cwd);
+            if (!log) {
+                co_return std::string(); // nothing is known, so nothing is excused
+            }
+            why = blame(*log, s.facts.changed);
+            gh.state().note_judged(c->job_id, *why);
+        }
+        if (why == Blame::change) {
+            co_return std::string();
+        }
+        outage = outage && why == Blame::infrastructure;
+    }
+    co_return outage ? "they ended on an outage, not on the code"
+                     : "no error line names a file this PR changes, so it may be a flaky test. "
+                       "When your change can be the cause all the same, fix it now";
+}
+
+} // namespace
+
+asio::awaitable<Settled>
+settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
+    Settled out{.text = render_status(s.facts, s.decision)};
+    std::vector<const Check*> fresh;
     std::set<std::int64_t> runs;
-    bool any = false;
+    std::set<std::string> flaky;
+    bool external = false;
+    bool waiting = false;
+    bool again = false;
     for (const auto& c : s.facts.checks) {
-        if (c.state == CheckState::failure && c.run_id != 0) {
-            any = true;
-            runs.insert(c.run_id);
+        const auto rerun = c.run_id != 0 ? gh.state().rerun_of(c.run_id) : std::nullopt;
+        if (c.state == CheckState::failure) {
+            if (c.run_id == 0) {
+                external = true;
+            } else if (!rerun) {
+                fresh.push_back(&c);
+                runs.insert(c.run_id);
+            } else {
+                // GitHub may still show the result from before the re-run; but one that never
+                // starts is not waited for for ever.
+                const bool before = rerun->ids.contains(c.job_id);
+                const bool soon = gh.state().now() - rerun->at < kNoChecksStall;
+                (before && soon ? waiting : again) = true;
+            }
+        } else if (c.state == CheckState::success && rerun) {
+            flaky.insert(rerun->jobs);
         }
     }
-    if (!any) {
-        co_return "infra: no workflow run to re-run (failed checks are external statuses)";
+    const auto verdict = s.decision.verdict;
+    if (verdict == Verdict::green || verdict == Verdict::unreviewed) {
+        for (const auto& jobs : flaky) {
+            out.text += std::format("\nred first, then green on the same commit: {}. Say so in the "
+                                    "report (flaky, or an outage)",
+                                    jobs);
+        }
+        co_return out;
     }
-    // Claimed before any request, so a pr_wait and a pr_status that both see the failure never
-    // both restart it.
-    std::erase_if(runs, [&gh](std::int64_t run) { return !gh.state().claim_rerun(run); });
-    if (runs.empty()) {
-        co_return "infra: failed jobs were already re-run once; not a code problem — report it "
-                  "(runner, quota or outage)";
+    if (verdict != Verdict::infra && verdict != Verdict::failing) {
+        co_return out;
     }
-    std::string note = "infra: re-ran the failed jobs once (no fix attempted):";
+    if (again || external || fresh.empty()) {
+        out.rerunning = waiting && !again && !external;
+        if (out.rerunning) {
+            out.text +=
+                "\nthe failed jobs were already re-run once; their result is still to come: "
+                "pr {action: \"wait\"}";
+        } else if (again) {
+            out.text +=
+                "\nthe failed jobs were already re-run once and are red again: real, or the "
+                "outage lasts. pr {action: \"logs\"}";
+        } else if (verdict == Verdict::infra) {
+            out.text += "\nno workflow run to re-run (failed checks are external statuses)";
+        }
+        co_return out;
+    }
+    const auto why = co_await excuse(gh, s, fresh, cwd);
+    if (why.empty()) {
+        co_return out;
+    }
+    // GitHub refuses to re-run jobs of a workflow run that is not over, and one that waits for an
+    // approval or a runner may never be.
+    const auto unfinished = std::ranges::find_if(s.facts.checks, [&runs](const Check& c) {
+        return c.state == CheckState::pending && runs.contains(c.run_id);
+    });
+    if (unfinished != s.facts.checks.end()) {
+        std::optional<TimePoint> red_since;
+        for (const auto* c : fresh) {
+            red_since = std::max(red_since, c->completed);
+        }
+        out.rerunning = unfinished->conclusion != "WAITING" && red_since &&
+                        gh.state().now() - *red_since < kPendingStall;
+        out.text +=
+            out.rerunning
+                ? std::format("\nthe failed jobs will be re-run once when the rest of their "
+                              "run is over ({}): pr {{action: \"wait\"}}",
+                              why)
+                : std::format("\nnot re-run ({}): GitHub re-runs nothing while {} of the "
+                              "same run is {}. Read pr {{action: \"logs\"}}; if nothing there "
+                              "is for you to fix, report it",
+                              why,
+                              unfinished->name,
+                              unfinished->conclusion);
+        co_return out;
+    }
+    std::string note;
     for (const auto run : runs) {
+        std::string jobs;
+        std::set<std::int64_t> ids;
+        for (const auto* c : fresh) {
+            if (c->run_id == run) {
+                jobs += (jobs.empty() ? "" : ", ") + c->name;
+                ids.insert(c->job_id);
+            }
+        }
+        // Claimed before the request, so a wait and a status that both see the failure never both
+        // restart it.
+        if (!gh.state().claim_rerun(run, std::move(jobs), std::move(ids))) {
+            note += std::format(" run {} was already re-run once;", run);
+            out.rerunning = true;
+            continue;
+        }
         // Named argv: GCC 14 ICEs on a braced list with temporaries inside co_await.
         std::vector<std::string> argv{"run", "rerun", std::to_string(run), "--failed"};
-        auto r = co_await run_text(gh, std::move(argv), cwd);
-        if (r) {
+        if (auto r = co_await run_text(gh, std::move(argv), cwd)) {
             note += std::format(" run {} restarted;", run);
+            out.rerunning = true;
         } else {
             gh.state().release_rerun(run); // only an accepted restart uses up the one re-run
             note += std::format(
                 " run {}: {} (not counted; the next status check retries);", run, r.error());
         }
     }
-    note += " wait with pr {action: \"wait\"}";
-    co_return note;
-}
-
-asio::awaitable<std::string>
-settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
-    auto text = render_status(s.facts, s.decision);
-    if (s.decision.verdict == Verdict::infra) {
-        text += "\n" + co_await rerun_infra_once(gh, s, cwd);
-    }
-    co_return text;
+    out.text += std::format("\nre-ran the failed jobs once ({}):{} wait with pr {{action: "
+                            "\"wait\"}}",
+                            why,
+                            note);
+    co_return out;
 }
 
 std::optional<std::int64_t> opt_int(const Args& args, std::string_view key) {
@@ -368,7 +579,7 @@ asio::awaitable<ToolResult> pr_status_action(const Args& args, Ctx& ctx) {
     if (!s) {
         co_return fail(s.error());
     }
-    co_return ok(co_await settle_status(*gh, *s, ctx.cwd));
+    co_return ok((co_await settle_status(*gh, *s, ctx.cwd)).text);
 }
 
 } // namespace lol::tools::forge

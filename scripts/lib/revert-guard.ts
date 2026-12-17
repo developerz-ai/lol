@@ -4,7 +4,7 @@
 // Pure parsers here; the git calls go through a Runner so tests use real throwaway repos.
 
 import type { Runner } from './exec';
-import { ScriptExit } from './exit';
+import { red, ScriptExit } from './exit';
 
 /**
  * The old-side line ranges one file's `git diff -U0` loses: [first line, count]. Only hunk headers
@@ -77,6 +77,33 @@ export interface GuardRefs {
   readonly head: string;
   /** The merged result (CI's merge commit); computed with merge-tree when absent. */
   readonly merged?: string;
+}
+
+/**
+ * What a local run grades: the PR's own head, fetched from origin, when a PR is named, whatever is
+ * checked out here; else the checkout.
+ */
+export async function localRefs(
+  run: Runner,
+  cwd: string,
+  pr: string | undefined,
+): Promise<GuardRefs> {
+  if (pr === undefined) return { main: 'origin/main', head: 'HEAD' };
+  // The sha from the remote, never FETCH_HEAD: agents share a checkout, and another fetch in it
+  // would swap the head under this run.
+  const ref = `refs/pull/${pr}/head`;
+  const listed = await run(['git', 'ls-remote', 'origin', ref], { cwd });
+  // ls-remote matches by suffix: a branch named archive/refs/pull/7/head is not PR #7.
+  const head = listed.stdout
+    .split('\n')
+    .map((l) => l.split('\t'))
+    .find(([, name]) => name === ref)?.[0];
+  if (listed.code !== 0 || head === undefined)
+    throw red(`bin/revert-guard: no PR #${pr} on origin: ${listed.stderr.trim()}`);
+  const fetched = await run(['git', 'fetch', '--quiet', 'origin', head], { cwd });
+  if (fetched.code !== 0)
+    throw red(`bin/revert-guard: cannot fetch PR #${pr}: ${fetched.stderr.trim()}`);
+  return { main: 'origin/main', head };
 }
 
 /** Every line main added after the branch forked that the merged result deletes. */

@@ -32,18 +32,20 @@ public:
 
     // Work that will push here when it ends (a background command, a `pr` wait) holds this until
     // it has pushed. Letting go calls the waker too, so whoever waits looks again.
-    [[nodiscard]] static std::shared_ptr<void> expect(std::shared_ptr<Reminders> self);
+    // `ends`: it ends by itself (a `pr` wait); a command may be a server.
+    [[nodiscard]] static std::shared_ptr<void> expect(std::shared_ptr<Reminders> self, bool ends);
     // Every expect() from now on is numbered from here.
     [[nodiscard]] std::uint64_t mark() const;
-    // How many of those numbered `since` or later are still held.
-    [[nodiscard]] std::size_t expected(std::uint64_t since = 0) const;
+    // How many of those numbered `since` or later are still held: of what ends by itself, or all.
+    enum class Work : std::uint8_t { that_ends, any };
+    [[nodiscard]] std::size_t expected(std::uint64_t since, Work work) const;
 
 private:
     void release(std::uint64_t number);
 
     mutable std::mutex mutex_;
     std::vector<std::string> pending_;
-    std::set<std::uint64_t> expected_;
+    std::map<std::uint64_t, bool> expected_; // number → it ends by itself
     std::uint64_t next_ = 0;
     std::function<void()> waker_;
 };
@@ -65,7 +67,6 @@ public:
     // no second read can disagree with them.
     [[nodiscard]] std::expected<void, std::string> check_fresh(const std::filesystem::path& path,
                                                                std::string_view content) const;
-    void forget(const std::filesystem::path& path);
 
 private:
     struct Entry {
@@ -86,15 +87,12 @@ struct TodoItem {
 };
 
 struct AgentState {
-    std::string name = "main";
     FileState files{};
     std::vector<TodoItem> todo{};
     std::vector<std::string> done_when{};
     std::shared_ptr<Reminders> reminders = std::make_shared<Reminders>();
     // Bumped by the agent loop at each user (or judge) message: per-turn guards key on it.
     std::uint64_t turn = 0;
-    // Bumped at each model reply that calls tools: `undo` takes back a whole step.
-    std::uint64_t step = 0;
     // Where bash left the shell (`cd` persists); empty until a command has moved it.
     std::filesystem::path cwd{};
 
