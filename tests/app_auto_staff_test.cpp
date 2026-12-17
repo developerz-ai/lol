@@ -165,3 +165,21 @@ TEST_CASE("auto staff: off unless LOL_AUTO_STAFF=1", "[app][staff]") {
     CHECK_FALSE(lol::app::auto_staff_on(env("yes")));
     CHECK(lol::app::auto_staff_on(env("1")));
 }
+
+TEST_CASE("auto staff: saved picks are kept only while every one is in main's profile",
+          "[app][staff]") {
+    const std::vector<lol::config::Provider> providers{
+        {.name = "work", .profile = "", .url = "https://w.test", .key = "k"},
+        {.name = "work2", .profile = "", .url = "https://w2.test", .key = "k"},
+        {.name = "personal.or", .profile = "personal", .url = "https://p.test", .key = "k"}};
+    lol::agent::StaffPicks picks;
+    picks.main = lol::agent::Pick{.ref = "work/a", .family = "a", .score = {}, .price = 1};
+    picks.plan = "work2/b";
+    picks.worker = "work/a";
+    CHECK(lol::app::picks_in_profile(picks, providers));
+    picks.judges.push_back({.ref = "personal.or/c", .family = "c", .score = {}, .price = 1});
+    CHECK_FALSE(lol::app::picks_in_profile(picks, providers)); // moved to a personal account
+    picks.judges.clear();
+    picks.explore = "gone/d";
+    CHECK_FALSE(lol::app::picks_in_profile(picks, providers)); // its provider left the config
+}

@@ -43,6 +43,19 @@ TEST_CASE("scores: quoted names, rows without a score and a name listed twice",
     CHECK_FALSE(index->find("beta").has_value());
 }
 
+TEST_CASE("scores: a row whose score is no number, or outside its interval, is no score",
+          "[provider][staff]") {
+    const auto index = ScoreIndex::parse("Display name,eci,eci_ci_low,eci_ci_high\n"
+                                         "Nan,nan,1,3\n"
+                                         "Inf,inf,1,3\n"
+                                         "Outside,170,171,173\n"
+                                         "Upside,5,6,4\n"
+                                         "Fine,2,1,3\n");
+    REQUIRE(index.has_value());
+    CHECK(index->size() == 1);
+    CHECK(index->find("fine").has_value());
+}
+
 TEST_CASE("scores: Epoch's file, found by exact name only", "[provider][staff]") {
     const auto index = ScoreIndex::parse(staff_fixture("eci-scores-2026-12-16.csv"));
     REQUIRE(index.has_value());

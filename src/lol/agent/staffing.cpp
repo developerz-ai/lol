@@ -156,7 +156,9 @@ StaffPicks pick_staff(std::string_view main_ref,
         if (plan == fit.end()) {
             plan = std::ranges::find_if(fit, as_good); // `best` itself at the latest
         }
-        picks.plan = plan->pick.ref;
+        if (plan != fit.end()) {
+            picks.plan = plan->pick.ref;
+        }
     }
 
     // Code, reading, summaries: the cheapest that is good enough, and worth leaving main for.

@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <format>
 #include <utility>
 #include <vector>
@@ -103,6 +104,10 @@ std::expected<ScoreIndex, std::string> ScoreIndex::parse(std::string_view csv) {
         auto name = normalized(row[columns[0]]);
         if (name.empty() || !value || !low || !high) {
             continue; // listed, not scored
+        }
+        if (!std::isfinite(*value) || !std::isfinite(*low) || !std::isfinite(*high) ||
+            *low > *value || *value > *high) {
+            continue; // no score lol can compare: the picking rules rely on low <= value <= high
         }
         const Score score{.value = *value, .low = *low, .high = *high};
         if (const auto [at, fresh] = out.scores_.emplace(std::move(name), score);

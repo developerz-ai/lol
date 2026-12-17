@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <optional>
 #include <utility>
 
 namespace lol::app {
@@ -177,6 +178,26 @@ std::optional<agent::StaffPicks> picks_from_json(const boost::json::value& v) {
         }
     }
     return picks;
+}
+
+bool picks_in_profile(const agent::StaffPicks& picks,
+                      const std::vector<config::Provider>& providers) {
+    const auto profile_of = [&](std::string_view ref) -> std::optional<std::string> {
+        const auto split = split_ref(ref);
+        const auto it = split
+                            ? std::ranges::find(providers, split->provider, &config::Provider::name)
+                            : providers.end();
+        return it != providers.end() ? std::optional{it->profile} : std::nullopt;
+    };
+    if (!picks.main) {
+        return true; // nothing was picked
+    }
+    const auto mine = profile_of(picks.main->ref);
+    const auto same = [&](std::string_view ref) { return ref.empty() || profile_of(ref) == mine; };
+    const auto same_pick = [&](const agent::Pick& p) { return same(p.ref); };
+    return mine && same(picks.plan) && same(picks.worker) && same(picks.explore) &&
+           same(picks.compact) && std::ranges::all_of(picks.judges, same_pick) &&
+           std::ranges::all_of(picks.choices, same_pick);
 }
 
 } // namespace lol::app

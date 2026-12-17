@@ -52,4 +52,9 @@ private:
 [[nodiscard]] boost::json::value to_json(const agent::StaffPicks& picks);
 [[nodiscard]] std::optional<agent::StaffPicks> picks_from_json(const boost::json::value& json);
 
+// Saved picks still fit the config: every one is served by a configured provider of main's
+// profile. A provider moved to another profile since must not take a work run's tokens.
+[[nodiscard]] bool picks_in_profile(const agent::StaffPicks& picks,
+                                    const std::vector<config::Provider>& providers);
+
 } // namespace lol::app

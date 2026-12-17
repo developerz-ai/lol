@@ -134,6 +134,10 @@ TEST_CASE("task: bad arguments are tool errors", "[agent][subagents]") {
                 {{"role", "explore"}, {"prompt", "x"}, {"files_owned", boost::json::array{"a"}}}));
             v.push_back(co_await task(hive, {{"prompt", "x"}, {"files_owned", "src/**"}}));
             v.push_back(co_await task(hive, {{"prompt", "x"}, {"id", "worker:ghost"}}));
+            v.push_back(co_await task(hive,
+                                      {{"role", "plan"},
+                                       {"prompt", "x"},
+                                       {"files_owned", boost::json::array{"src/**"}}}));
             co_await hive->shutdown();
             co_return v;
         }(ex, h);
@@ -143,6 +147,8 @@ TEST_CASE("task: bad arguments are tool errors", "[agent][subagents]") {
     CHECK(out[2].result.content == "role explore is read-only: give it no files_owned");
     CHECK(out[3].result.content == "files_owned must be a list of globs");
     CHECK(out[4].result.content == "no agent worker:ghost; known: none");
+    CHECK(out[5].result.content ==
+          "role plan writes plans only: files_owned must be under docs/plans/");
     for (const auto& o : out) {
         CHECK(o.result.is_error);
     }

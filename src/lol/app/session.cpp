@@ -961,7 +961,7 @@ void Session::open_staff() {
         [this](const agent::Staff& s, bool just) { return save_default(s.main, just); });
     // Picks saved by a run with auto staff on are not taken up while it is off.
     if (auto_staff_on_ && resumed_picks_ && resumed_picks_->main &&
-        resumed_picks_->main->ref == main_model_) {
+        resumed_picks_->main->ref == main_model_ && picks_in_profile(*resumed_picks_, providers_)) {
         staff_board_->offer(std::move(*resumed_picks_));
     }
     {

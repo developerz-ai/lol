@@ -387,6 +387,12 @@ Hive::spawn(const boost::json::object& args) {
     }
 
     const bool plans = role == "plan" && role_def == nullptr;
+    if (plans && std::ranges::any_of(files, [](const std::string& g) {
+            return !g.starts_with("docs/plans/") || g.contains("..");
+        })) {
+        co_return std::unexpected(
+            "role plan writes plans only: files_owned must be under docs/plans/");
+    }
     if (plans && files.empty()) {
         files.emplace_back(kPlanFiles);
     }
