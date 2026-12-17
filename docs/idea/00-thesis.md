@@ -66,4 +66,4 @@ Known gaps:
 - The report can miss or misname a check or a PR when a shell line hides it: `make test | tail`, `make test || true`, `gh pr merge` without a number, `NOTE="gh pr merge 7" true`. It can also miss a coverage floor the run lowered when you had already changed it without committing.
 - A loosely written `model:` in a `.claude/agents` file falls back to the default model.
 - The ETA is a rough estimate.
-- First token is over the 10 ms budget of [12](12-architecture.md): on a busy 8-core box, the median from launch to the first text event, against a local provider that answers at once and with model lists cached, was 33 to 112 ms with no programs on PATH and 43 to 105 ms with git; the fastest single runs took 27 and 28 ms.
+- First token is over the 10 ms budget of [12](12-architecture.md): measured on v0.1.0 itself on a busy 8-core box (load 3 to 7), the median from launch to the first text event, against a local provider that answers at once and with model lists cached, was 36 to 81 ms with no programs on PATH and 71 to 106 ms with git.
