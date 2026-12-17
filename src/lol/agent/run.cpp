@@ -291,8 +291,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         if (verdict->wait.value_or(true) && ++last_waits <= kIdleWaits) {
             // The judge did not say that nothing is needed from a command that still runs. Ending
-            // would stop it in `lol -p`, so what it brings comes first.
-            prompt = co_await agent.news(Agent::Since::run);
+            // would stop it in `lol -p`, so what it brings comes first; for a while, as a server
+            // that keeps printing never reports.
+            prompt = co_await agent.news(Agent::Since::run, judging->end_wait);
             if (agent.cancelled()) {
                 agent.keep_unread(std::move(prompt));
                 result.status = RunResult::Status::cancelled;

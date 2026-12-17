@@ -273,7 +273,8 @@ std::vector<std::string> Agent::collect_news() {
     return news;
 }
 
-asio::awaitable<std::vector<std::string>> Agent::wait_for_news(Hold hold, Since since) {
+asio::awaitable<std::vector<std::string>>
+Agent::wait_for_news(Hold hold, Since since, std::chrono::steady_clock::time_point until) {
     const auto reminders = services_.tools.reminders(spec_.name);
 
     for (;;) {
@@ -286,10 +287,11 @@ asio::awaitable<std::vector<std::string>> Agent::wait_for_news(Hold hold, Since 
                                                         : tools::Reminders::Work::that_ends)
                 : 0;
         auto news = collect_news();
-        if (!news.empty() || cancelled_ || agents + tasks == 0) {
+        if (!news.empty() || cancelled_ || agents + tasks == 0 ||
+            std::chrono::steady_clock::now() >= until) {
             co_return news;
         }
-        alarm_->timer.expires_at(asio::steady_timer::time_point::max());
+        alarm_->timer.expires_at(until);
         (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
     }
 }
@@ -593,9 +595,12 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     co_return end;
 }
 
-asio::awaitable<std::string> Agent::news(Since since) {
-    co_return in_one(
-        co_await asio::co_spawn(strand_, wait_for_news(Hold::all, since), asio::use_awaitable));
+asio::awaitable<std::string> Agent::news(Since since,
+                                         std::optional<std::chrono::milliseconds> at_most) {
+    const auto until = at_most ? std::chrono::steady_clock::now() + *at_most
+                               : std::chrono::steady_clock::time_point::max();
+    co_return in_one(co_await asio::co_spawn(
+        strand_, wait_for_news(Hold::all, since, until), asio::use_awaitable));
 }
 
 void Agent::keep_unread(std::string news) {

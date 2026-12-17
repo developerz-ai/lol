@@ -11,6 +11,7 @@
 #include <boost/asio/strand.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -108,9 +109,10 @@ public:
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
     // Waits until a background agent, a `pr` wait or a command started in this run, or since the
     // session began, reports; its text is the next turn. Empty: nothing is left to wait for, or
-    // Esc.
+    // Esc, or `at_most` passed.
     enum class Since : std::uint8_t { run, session };
-    [[nodiscard]] boost::asio::awaitable<std::string> news(Since since);
+    [[nodiscard]] boost::asio::awaitable<std::string>
+    news(Since since, std::optional<std::chrono::milliseconds> at_most = std::nullopt);
     // An Esc came just as that arrived: the conversation has it, and a typed line is unread again.
     void keep_unread(std::string news);
 
@@ -164,7 +166,10 @@ private:
     // will report still runs (docs/idea/03 § Waiting); empty = the turn is over. A background agent
     // always holds it; a `pr` wait, which ends by itself, and a command only if asked.
     enum class Hold : std::uint8_t { agents, what_ends, all };
-    boost::asio::awaitable<std::vector<std::string>> wait_for_news(Hold hold, Since since);
+    boost::asio::awaitable<std::vector<std::string>> wait_for_news(
+        Hold hold,
+        Since since,
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>

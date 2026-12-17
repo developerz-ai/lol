@@ -156,6 +156,37 @@ TEST_CASE("run: a server that is started again and again is no endless run", "[a
     CHECK(asked <= 8);
 }
 
+TEST_CASE("run: a server that never reports does not hold a run the judge did not say to wait for",
+          "[agent][judge]") {
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    // Started in this run. It keeps printing, so its silence never ends it, and it never reports.
+    std::shared_ptr<void> server;
+    rig.model.respond([&](const auto&) {
+        if (!server) {
+            server = lol::tools::Reminders::expect(rig.tools.news, false);
+        }
+        return FakeProvider::Reply(say("It still runs."));
+    });
+    rig.judge_model.respond([&](const auto&) {
+        return FakeProvider::Reply(say(R"({"verdict":"not_met","gaps":["x"]})"));
+    });
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            Agent agent(ex2, spec, r.services());
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            Judging judging{judge, ev, r.commands};
+            judging.end_wait = std::chrono::milliseconds{50};
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::deferred);
+}
+
 TEST_CASE("run: news that came with an Esc is not lost", "[agent][judge]") {
     Rig rig;
     const auto inbox = std::make_shared<Mailbox>();
