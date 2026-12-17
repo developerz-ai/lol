@@ -383,8 +383,8 @@ TEST_CASE("e2e: a run of days survives outages, cuts, limits and a kill", "[e2e]
                      late(&Sample::fds),
                      db_kb));
     CHECK(late(&Sample::fds) <= early(&Sample::fds) + 8);
-    CHECK(db_kb < 20 * 1024);
+    CHECK(db_kb < std::size_t{20} * 1024);
     if (!sanitized()) {
-        CHECK(late(&Sample::rss_kb) <= early(&Sample::rss_kb) + (16 * 1024));
+        CHECK(late(&Sample::rss_kb) <= early(&Sample::rss_kb) + (std::size_t{16} * 1024));
     }
 }
