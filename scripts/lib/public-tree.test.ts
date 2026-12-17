@@ -146,6 +146,13 @@ describe('scanTree private config and secret stores', () => {
     expect(rules(`source ${tilde}/.config/someone-tools/env`)).toEqual([RULES.privatePath]);
   });
 
+  test('a shell-escaped space keeps a ~/.config dir name whole: a public prefix is not enough', () => {
+    expect(rules(`cat $HOME/.${'config'}/fish\\ backup/settings.ini`)).toEqual([RULES.privatePath]);
+    expect(
+      rules(JSON.stringify({ text: `cat "$HOME"/.${'config'}/fish\\ plugins/settings.json` })),
+    ).toEqual([RULES.privatePath]);
+  });
+
   test("public tools' config dirs and placeholders under ~/.config are allowed", () => {
     expect(
       rules(

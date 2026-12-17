@@ -74,7 +74,7 @@ const tokenRe =
 // or JSON-escaped), config only outside a public tool's dir: a model's own text in an eval
 // transcript once leaked one this way.
 const privatePathRe =
-  /(?:^|[^A-Za-z0-9_.~-])(?:~|(?:\\?")?\$(?:HOME|\{HOME\})(?:\\?")?)\/\.(ssh|aws|gnupg|config)\b(?:\/([^\s/\\'"`)]*))?/gm;
+  /(?:^|[^A-Za-z0-9_.~-])(?:~|(?:\\?")?\$(?:HOME|\{HOME\})(?:\\?")?)\/\.(ssh|aws|gnupg|config)\b(?:\/((?:[^\s/\\'"`)]|\\[^"])*))?/gm;
 /** Config dirs of public tools the docs name (~/.config/<dir>), and <placeholders>. */
 const PUBLIC_CONFIG_DIRS: ReadonlySet<string> = new Set(['opencode', 'lol', 'fish', 'agents']);
 const publicConfig = (dir: string): boolean =>
