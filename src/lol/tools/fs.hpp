@@ -82,6 +82,10 @@ write_target(const std::filesystem::path& p);
 [[nodiscard]] std::expected<void, std::string> write_atomic(const std::filesystem::path& p,
                                                             std::string_view content);
 
+// The same for what lol itself saves (command output, pages, request bodies): always 0600.
+[[nodiscard]] std::expected<void, std::string> write_private(const std::filesystem::path& p,
+                                                             std::string_view content);
+
 // Parallel edit/write calls to one file serialise and different files run in parallel. A lock
 // holds the file's name (stable across a rename that replaces the inode) and, when it exists, its
 // inode (shared by every hard link). Entries are dropped when the last holder lets go.

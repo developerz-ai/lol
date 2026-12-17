@@ -86,7 +86,7 @@ The PR loop is where agents waste the most turns, polling and guessing. Two tool
 |---|---|---|
 | `status` | `pr?` | one block: `verdict` (green · pending · failing · **infra** · threads · unmergeable · stalled; `infra` = every failed job recorded zero steps, i.e. never ran: lol re-runs only the failed jobs itself, once per head, no fix attempt (the one thing a `pr` read ever starts: it repeats work GitHub dropped and changes neither the PR nor the repo); a GitHub annotation naming a billing/account lock → `blocked: billing` = a money stop) · head sha · checks (name, state, duration) · failed job names · mergeable + reason · review decision · unresolved thread count (every thread, paged past 100) · PR url |
 | `threads` | `pr?`, `all?` | unresolved review threads (all with `all`): `thread_id`, `path:line`, the diff hunk (≤ 15 lines), every comment (author, body), outdated flag. GraphQL, 100 per page, cursor-checked, deduped by id |
-| `logs` | `pr?`, `run?`, `job?` | for each failed job: the error lines (lines matching `error|failed|panic|assert|✗` ± 5 lines context, deduped), then the last 100 lines; full log saved to `tmp/lol/ci/<run>-<job>.log` + path |
+| `logs` | `pr?`, `run?`, `job?` | for each failed job: the error lines (lines matching `error|failed|panic|assert|✗` ± 5 lines context, deduped), then the last 100 lines, without colours and other escape sequences; full log saved to `tmp/lol/ci/<run>-<job>.log` + path |
 | `wait` | `pr?` | always background: returns `task_id`; wakes the agent once, with the new status, when the verdict leaves `pending`. Stalled = no checks registered for 15 min, pending > 2 h, or an expected bot review still missing (below). The agent never polls |
 
 `pr_write` actions:

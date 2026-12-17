@@ -9,6 +9,7 @@
 #include "lol/app/worktree.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/config/private_dir.hpp"
 #include "lol/config/project.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/net/proxy.hpp"
@@ -487,13 +488,10 @@ std::expected<void, Error> Session::open_store() {
         return std::unexpected(setup_error(paths.error().message, paths.error().fix));
     }
     paths_ = std::move(*paths);
-    std::error_code ec;
-    fs::create_directories(paths_.lol_dir(), ec);
-    if (ec) {
-        return std::unexpected(setup_error(
-            std::format("cannot create {}: {}", paths_.lol_dir().string(), ec.message())));
+    if (const auto failed = config::close_to_others(paths_.lol_dir())) {
+        home_error_ = failed.message();
     }
-    auto db = store::Db::open(paths_.db());
+    auto db = store::Db::open(paths_.db()); // creates ~/.lol when it is not there
     if (!db) {
         return std::unexpected(setup_error(db.error().message, db.error().fix));
     }
@@ -547,6 +545,9 @@ std::expected<void, Error> Session::open_config() {
     if (auto opened = log::open(paths_.logs(), *scrubber_); !opened) {
         // The log is best effort by design: lol runs without one, and says so once.
         std::fprintf(stderr, "lol: log disabled: %s\n", opened.error().c_str()); // NOLINT
+    }
+    if (!home_error_.empty()) {
+        log::warn("{} stays open to other users: {}", paths_.lol_dir().string(), home_error_);
     }
 
     // run_command as the worktree helpers take it.

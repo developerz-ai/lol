@@ -381,6 +381,7 @@ private:
     // Declared first, so it closes last: its pipe ends after every member that spawns is gone.
     std::optional<ProcessGuard> guard_;
     std::string guard_error_;
+    std::string home_error_; // why ~/.lol stays open to others; logged once the log is open
 
     // Threads first in, last out of use: stopped in the destructor before members go.
     Io io_;

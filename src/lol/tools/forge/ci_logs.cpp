@@ -224,10 +224,8 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     for (const auto& job : jobs) {
-        auto log = co_await run_text(
-            *gh,
-            {"api", std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id)},
-            ctx.cwd);
+        auto log = co_await run_raw(
+            *gh, std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id), ctx.cwd);
         out += std::format("\n\n== {} (run {}, job {})\n", job.name, job.run_id, job.id);
         if (!log) {
             out += "log unavailable: " + log.error();
@@ -239,7 +237,7 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
             dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
         if (ec) {
             out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
-        } else if (auto w = write_atomic(path, *log); !w) {
+        } else if (auto w = write_private(path, *log); !w) {
             out += "\nfull log not saved: " + w.error();
         } else {
             out += "\nfull log: " + path.string();
