@@ -376,12 +376,15 @@ read_keys(int fd, std::chrono::milliseconds timeout, std::string typed) {
             until = until.value_or(now + kRestOfKey);
         }
         std::expected<bool, Error> ready = false;
-        do { // a resize interrupts the wait: that is no end of a paste
+        while (true) { // a resize interrupts the wait: that is no end of a paste
             const auto wait =
                 until ? std::chrono::ceil<std::chrono::milliseconds>(*until - Clock::now())
                       : timeout;
             ready = wait_readable(fd, wait);
-        } while (pasting && ready && !*ready && Clock::now() < *until);
+            if (!pasting || !ready || *ready || !until || Clock::now() >= *until) {
+                break;
+            }
+        }
         if (!ready) {
             return std::unexpected(ready.error());
         }

@@ -167,11 +167,11 @@ TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue t
     CHECK(repl.quit());
 }
 
-TEST_CASE("e2e: a paste of megabytes starts a run like any line", "[e2e]") {
+TEST_CASE("e2e: one pasted line of 300 KB starts a run like any line", "[e2e]") {
     Repl repl{answers(1)};
     repl.start();
     std::string json = "[";
-    while (json.size() < std::size_t{2} * 1024 * 1024) { // one line of it, a comma every few bytes
+    while (json.size() < 300'000) { // under the model's context: more is compacted first
         json += R"({"id": 1, "note": "a. b"}, )";
     }
     const auto began = std::chrono::steady_clock::now();
