@@ -873,6 +873,10 @@ std::expected<void, Error> Session::open_tools() {
     auto mcp_config = tools::mcp::load(mcp_files, tools::mcp::process_env());
     for (const auto& problem : mcp_config.errors) {
         log::warn("mcp: {}", problem);
+        // lol's own files; ~/.claude.json belongs to another tool and may hold what lol skips.
+        if (!problem.starts_with((std::filesystem::path{home_dir()} / ".claude.json").string())) {
+            warnings_.push_back(problem);
+        }
     }
     tools::mcp::ManagerOptions mcp_options;
     mcp_options.cwd = cwd_;

@@ -195,6 +195,10 @@ public:
     [[nodiscard]] std::vector<std::string> command_names() const;
     // The project has instruction files of its own.
     [[nodiscard]] bool has_instructions() const;
+
+    // What the user should fix and lol worked around, one line each (a broken .mcp.json).
+    [[nodiscard]] const std::vector<std::string>& warnings() const { return warnings_; }
+
     // True the first time `key` is asked about on this machine.
     [[nodiscard]] bool once(std::string_view key);
 
@@ -431,6 +435,7 @@ private:
     tools::PathLocks locks_;
     std::unique_ptr<tools::Services> tool_services_;
     std::unique_ptr<tools::mcp::Manager> mcp_;
+    std::vector<std::string> warnings_;
     std::unique_ptr<tools::mcp::ConfigWatch> mcp_watch_;
 
     // One tier's tools (contracts § 3c): what its agents see, and what runs the calls.

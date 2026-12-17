@@ -13,6 +13,7 @@
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/status.hpp"
 #include "lol/ui/terminal.hpp"
+#include "lol/ui/text.hpp"
 
 #include <unistd.h>
 
@@ -237,6 +238,10 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         return setup_failed(session.error());
     }
     session_ptr = session->get();
+    for (const auto& warning : (*session)->warnings()) {
+        tell_stderr(
+            std::format("lol: {}\n", ui::text::sanitize((*session)->scrubber().scrub(warning))));
+    }
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);
     scrubber = &(*session)->scrubber();

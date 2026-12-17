@@ -66,7 +66,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **gzip off for streams, on for `/models` and `web` fetches** | compression adds latency per SSE chunk |
 | **`HTTPS_PROXY`/`NO_PROXY` via CONNECT**; CA bundle probe order in [research/cpp-stack.md § 8](../research/cpp-stack.md) | works on corp networks and static OpenSSL |
 | **Cancellation = close the socket** (per-turn `cancellation_signal` bound into reads) | Esc stops token spend immediately; the provider sees the disconnect |
-| **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)` + `MSG_NOSIGNAL`) | a peer closing mid-write is an error code, not a dead process |
+| **Ignore `SIGPIPE`** (`signal(SIGPIPE, SIG_IGN)` + `MSG_NOSIGNAL`) | a peer closing mid-write is an error code, not a dead process; a closed stdout (`lol models \| head`) ends lol quietly with status 141, never with an abort or a core dump |
 
 ## Processes
 | Trick | Why |

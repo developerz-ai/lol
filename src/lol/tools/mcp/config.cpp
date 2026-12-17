@@ -5,7 +5,8 @@
 
 #include <sys/stat.h>
 
-#include <boost/json/parse.hpp>
+#include <boost/json/error.hpp>
+#include <boost/json/parser.hpp>
 #include <boost/json/value.hpp>
 
 #include <algorithm>
@@ -177,11 +178,21 @@ ParseResult
 parse(std::string_view json_text, const std::filesystem::path& source, const EnvLookup& env) {
     ParseResult out;
     boost::system::error_code ec;
-    const auto doc = json::parse(json_text, ec);
+    json::parser parser;
+    const auto read = parser.write_some(json_text.data(), json_text.size(), ec);
+    if (!ec && read < json_text.size()) {
+        ec = json::error::extra_data;
+    }
     if (ec) {
-        out.errors.push_back(std::format("{}: not JSON: {}", source.string(), ec.message()));
+        // file:line:column, as compilers name a place: an editor opens it there.
+        const auto before = json_text.substr(0, std::min(read, json_text.size()));
+        const auto line = std::ranges::count(before, '\n') + 1;
+        const auto column = before.size() - (before.rfind('\n') + 1) + 1; // npos + 1 is 0
+        out.errors.push_back(
+            std::format("{}:{}:{}: not JSON: {}", source.string(), line, column, ec.message()));
         return out;
     }
+    const auto doc = parser.release();
     if (!doc.is_object()) {
         out.errors.push_back(std::format("{}: must be a JSON object", source.string()));
         return out;

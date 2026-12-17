@@ -56,6 +56,9 @@ void greet(Window& w, Session& session, std::string_view what) {
     if (session.stopped_unexpectedly()) {
         w.out.say("lol stopped unexpectedly last time: /bug makes a report");
     }
+    for (const auto& warning : session.warnings()) {
+        w.out.say(scrubber.scrub(warning));
+    }
 }
 
 // The session's board, told of its events from the first one on.
