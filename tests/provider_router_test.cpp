@@ -174,8 +174,55 @@ TEST_CASE("router: a usage limit parks until the reset, then resumes", "[provide
     REQUIRE(r.has_value());
     const auto reset = must(parse_rfc3339("2026-12-14T13:00:00Z"));
     CHECK(w.listener.parks == std::vector<SystemTime>{reset});
-    CHECK(w.clock.sleeps == std::vector<milliseconds>{std::chrono::hours{1}});
+    CHECK(std::ranges::fold_left(w.clock.sleeps, milliseconds{0}, std::plus{}) ==
+          std::chrono::hours{1});
     CHECK(w.transport.requests.size() == 2); // no retries burned on the limit
+}
+
+TEST_CASE("router: a pause the machine slept through is over when it wakes", "[provider][router]") {
+    // The timer stood still for the hour, the wall clock did not.
+    class Sleeper final : public Clock {
+    public:
+        int sleeps = 0;
+
+        [[nodiscard]] SystemTime now() const override { return now_; }
+
+        boost::asio::awaitable<bool> sleep_for(milliseconds duration) override {
+            ++sleeps;
+            now_ += sleeps == 3 ? milliseconds{std::chrono::hours{2}} : duration;
+            co_return true;
+        }
+
+    private:
+        SystemTime now_ = must(parse_rfc3339("2026-12-14T12:00:00Z"));
+    };
+
+    Sleeper clock;
+    CHECK(run(sleep_until(clock, clock.now() + std::chrono::hours{1})));
+    CHECK(clock.sleeps == 3);
+    clock.sleeps = 10;
+    CHECK(run(sleep_until(clock, clock.now() + std::chrono::hours{1}, seconds{60})));
+    CHECK(clock.sleeps == 12); // set back or not, never longer than that
+}
+
+TEST_CASE("router: what a cut reply had used counts toward the cost", "[provider][router]") {
+    World w;
+    w.transport.push(
+        response(200,
+                 "event: message_start\ndata: {\"type\":\"message_start\",\"message\":"
+                 "{\"usage\":{\"input_tokens\":9000,\"output_tokens\":1}}}\n\n"
+                 "event: content_block_delta\ndata: {\"type\":\"content_block_delta\","
+                 "\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n"));
+    Provider claude(endpoint("claude", "", Dialect::anthropic), {.transport = w.transport});
+    auto router = w.router({{&claude, "m"}});
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_cut_off(r.error()));
+    REQUIRE(w.listener.usage.size() == 1);
+    CHECK(w.listener.usage[0].usage.in == 9000);
+    CHECK(r.error().at_most.in == 9000); // reported: no estimate
+    CHECK_FALSE(w.listener.usage[0].cost_usd.has_value());
 }
 
 TEST_CASE("router: an exhausted provider is skipped while another has fuel", "[provider][router]") {

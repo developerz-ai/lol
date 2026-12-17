@@ -5,6 +5,7 @@
 #include "lol/agent/judge.hpp"
 #include "lol/agent/ownership.hpp"
 #include "lol/agent/toolset.hpp"
+#include "lol/guards/guards.hpp"
 #include "lol/provider/catalog.hpp"
 #include "lol/tools/state.hpp"
 
@@ -42,6 +43,8 @@ public:
             observer_.on_text(agent_, t->text);
         }
     }
+
+    void on_restart() override { observer_.on_restart(agent_); }
 
 private:
     Observer& observer_;
@@ -257,6 +260,7 @@ std::vector<std::string> Agent::collect_mail() {
     for (auto& mail : taken) {
         out.push_back(render_mail(mail));
         if (mail.from == "user") {
+            repeats_.clear(); // they may have asked for just that
             unsent_.push_back(std::move(mail));
         }
     }
@@ -327,6 +331,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(bool force) {
             after = estimate_tokens(history_);
         }
     }
+    repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
     services_.observer.on_compact(spec_.name, before, after);
     co_return std::expected<void, Failure>{};
 }
@@ -354,8 +359,19 @@ asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(bool force) {
     co_return std::nullopt;
 }
 
+void Agent::notice_changes() {
+    const auto epoch = services_.commands != nullptr ? services_.commands->epoch() : 0;
+    auto head = guards::head_stamp(services_.tools.cwd(spec_.name, services_.cwd));
+    if (epoch != counted_at_epoch_ || head != counted_at_head_) {
+        repeats_.clear();
+        counted_at_epoch_ = epoch;
+        counted_at_head_ = std::move(head);
+    }
+}
+
 std::optional<provider::ToolResult> Agent::guard(const provider::ToolCall& call) {
     std::pmr::monotonic_buffer_resource arena(&pool_);
+    notice_changes();
     const auto count = ++repeats_[call_fingerprint(call, arena)];
     if (count >= kLoopRefuse) {
         return error_result(
@@ -498,7 +514,8 @@ void Agent::after_call(const provider::ToolCall& call,
                        const CallOutcome& outcome,
                        std::vector<std::string>& reminders) {
     if (is_edit_tool(call.name) && !outcome.result.is_error && services_.commands != nullptr) {
-        services_.commands->note_change(); // earlier test runs checked an older tree
+        services_.commands->note_change();               // earlier test runs checked an older tree
+        counted_at_epoch_ = services_.commands->epoch(); // run_one kept the count of this edit
     }
     if (spec_.instructions) {
         auto path = string_arg(call, "path");

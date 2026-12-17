@@ -11,9 +11,12 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <array>
 #include <chrono>
 #include <exception>
 #include <format>
+#include <optional>
+#include <random>
 #include <utility>
 
 namespace lol::app {
@@ -23,6 +26,25 @@ namespace asio = boost::asio;
 namespace {
 
 constexpr auto kListWait = std::chrono::seconds{5};
+
+// Before a reply that was cut off is asked again. One more cut in a row ends the call: each costs
+// tokens, and what cuts every long reply would never let one through.
+constexpr std::array<std::chrono::milliseconds, 5> kCutGaps{std::chrono::seconds{2},
+                                                            std::chrono::seconds{10},
+                                                            std::chrono::seconds{30},
+                                                            std::chrono::seconds{60},
+                                                            std::chrono::seconds{120}};
+
+double roll() {
+    std::random_device device;
+    return std::uniform_real_distribution<double>{0.0, 1.0}(device);
+}
+
+std::string why_down(const provider::Error& error) {
+    return error.status != 0       ? std::to_string(error.status)
+           : error.message.empty() ? std::string{provider::to_string(error.kind)}
+                                   : error.message;
+}
 
 } // namespace
 
@@ -47,7 +69,7 @@ provider::Error unknown_provider(std::string_view name) {
 }
 
 ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps)
-    : providers_(std::move(providers)), keys_(keys), deps_(deps) {
+    : providers_(std::move(providers)), keys_(keys), deps_(deps), outages_(deps.observer) {
 }
 
 const config::Provider* ModelHub::find(std::string_view name) const {
@@ -166,18 +188,100 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         e.message = std::format("model {} is not provider/model", request.model);
         co_return std::unexpected(std::move(e));
     }
+    std::size_t tries = 0;
+    std::size_t cuts = 0; // in a row
+    std::optional<Outages::Wait> waiting;
+    for (;;) {
+        auto reply = co_await ask(*ref, request, sink);
+        if (reply) {
+            outages_.answered(ref->provider);
+            co_return reply;
+        }
+        auto& error = reply.error();
+        std::chrono::milliseconds gap{0};
+        if (provider::is_cut_off(error)) {
+            outages_.answered(ref->provider);
+            waiting.reset();
+            tries = 0;
+            if (cuts == kCutGaps.size()) {
+                error.message = std::format(
+                    "the reply was cut off {} times in a row: {}", cuts + 1, error.message);
+                co_return reply;
+            }
+            log::warn("asking again: {}", provider::describe(error));
+            sink.on_restart();
+            gap = kCutGaps.at(cuts++);
+        } else if (provider::is_retryable(error) && request.wait_out_outages) {
+            if (!known_to_work(*ref)) {
+                const auto* configured = find(ref->provider);
+                error.message = std::format(
+                    "no reply yet from {}, so lol does not wait for it (check the URL and the "
+                    "network): {}",
+                    configured != nullptr ? provider::host_of(configured->url) : ref->provider,
+                    error.message.empty() ? provider::to_string(error.kind) : error.message);
+                co_return reply;
+            }
+            cuts = 0;
+            if (!waiting || waiting->over()) {
+                waiting.reset();
+                log::warn("waiting for {}: {}", ref->provider, provider::describe(error));
+                waiting.emplace(outages_, ref->provider, deps_.clock.now(), why_down(error));
+            }
+            gap = outage_gap(tries++, roll());
+        } else {
+            co_return reply;
+        }
+        if (!co_await provider::sleep_until(deps_.clock, deps_.clock.now() + gap, gap)) {
+            co_return std::unexpected(provider::Error{.kind = provider::ErrorKind::cancelled,
+                                                      .message = "cancelled",
+                                                      .provider = ref->provider,
+                                                      .model = ref->model});
+        }
+    }
+}
+
+bool ModelHub::renew_key(const std::string& provider_name, const std::string& refused) {
+    const auto* configured = find(provider_name);
+    if (configured == nullptr) {
+        return false;
+    }
+    auto fresh = keys_.renew(configured->key, refused);
+    if (!fresh || *fresh == refused) {
+        return false;
+    }
+    if (deps_.on_new_key) {
+        deps_.on_new_key(); // before the key is used anywhere
+    }
+    log::info("{} refused its key: going on with a new one from its command", provider_name);
+    const std::scoped_lock lock(mutex_);
+    for (const auto& [name, live] : live_) {
+        if (live->name() == provider_name) {
+            live->set_key(*fresh);
+        }
+    }
+    resolved_keys_.insert_or_assign(provider_name, std::move(*fresh));
+    return true;
+}
+
+bool ModelHub::known_to_work(const ModelRef& ref) const {
+    return wait_from_start_ || outages_.has_answered(ref.provider) ||
+           (outages_.any_answered() && deps_.catalog.find(ref.provider, ref.model));
+}
+
+boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
+ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink) {
     if (!deps_.priced_only) {
         // The reply's cost comes from the list; without it, the cost stays blank.
-        co_await list_once(*ref);
+        co_await list_once(ref);
     }
     if (deps_.priced_only) {
-        auto info = deps_.catalog.find(ref->provider, ref->model);
+        auto info = deps_.catalog.find(ref.provider, ref.model);
         if (!info || !info->pricing) {
             // Not listed or priced yet: list the provider once, then look again.
-            if (auto listed = co_await models(ref->provider); !listed) {
+            if (auto listed = co_await models(ref.provider); !listed) {
                 co_return std::unexpected(std::move(listed.error()));
             }
-            info = deps_.catalog.find(ref->provider, ref->model);
+            info = deps_.catalog.find(ref.provider, ref.model);
         }
         if (!info || !info->pricing) {
             co_return std::unexpected(provider::Error{
@@ -185,17 +289,25 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                 .message = std::format("--max-cost needs a priced model, and the price of {} is "
                                        "unknown, so the cap could not count it",
                                        request.model),
-                .provider = ref->provider,
-                .model = ref->model});
+                .provider = ref.provider,
+                .model = ref.model});
         }
     }
-    auto r = co_await router(*ref);
+    auto r = co_await router(ref);
     if (!r) {
         co_return std::unexpected(std::move(r.error()));
     }
+    const auto key = [&] {
+        const std::scoped_lock lock(mutex_);
+        return resolved_keys_[ref.provider];
+    }();
     auto reply = co_await (*r)->stream(request, sink);
+    if (!reply && reply.error().status == 401 && !reply.error().output_started &&
+        renew_key(ref.provider, key)) {
+        reply = co_await (*r)->stream(request, sink);
+    }
     if (!reply) {
-        co_await learn(*ref, reply.error());
+        co_await learn(ref, reply.error());
     }
     co_return reply;
 }

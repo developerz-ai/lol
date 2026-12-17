@@ -19,7 +19,7 @@ std::string title_text(const TitleState& s) {
     case RunState::paused:
         return std::format("⏸ {} · paused", head);
     case RunState::parked:
-        return std::format("⏸ {} · resumes {}", head, s.reason);
+        return std::format("⏸ {} · {}", head, s.reason);
     case RunState::asking:
         return std::format("? {} · {}", head, s.reason);
     case RunState::idle:

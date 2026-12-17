@@ -158,6 +158,37 @@ TEST_CASE("retention: create reports the pruned ids, subagents included", "[stor
     CHECK(next.pruned == std::vector<std::int64_t>{first, sub});
 }
 
+TEST_CASE("retention: an unfinished run outlives any number of finished sessions", "[store]") {
+    Fixture f;
+    const auto add = [&](std::string_view status, std::string_view run) {
+        f.clock.advance(std::chrono::seconds(1));
+        const auto made = sessions::create(f.db, in_repo("/r"), f.clock.at()).value();
+        REQUIRE(sessions::set_status(f.db, made.id, status));
+        REQUIRE(sessions::set_run(f.db, made.id, run));
+        return made.id;
+    };
+    const auto open = add("active", R"({"run":{"goal":"days of work"},"todo":[]})");
+    for (int i = 0; i < 20; ++i) {
+        (void)add("done", R"({"todo":[{"text":"\"run\"","status":"done"}]})");
+    }
+    CHECK(sessions::get(f.db, open));
+    // It is on the list to resume from, too, though 20 others are newer.
+    const auto listed = sessions::latest(f.db, "/r").value();
+    REQUIRE(listed.size() == 4);
+    CHECK(listed.back().id == open);
+
+    // What the user leaves behind does not stay for ever: newer unfinished runs push it out.
+    std::vector<std::int64_t> newer;
+    for (int i = 0; i < 4; ++i) {
+        newer.push_back(add("paused", R"({"run":{"goal":"another"},"todo":[]})"));
+    }
+    REQUIRE(sessions::create(f.db, in_repo("/r"), f.clock.at())); // the next lol starts
+    CHECK(sessions::get(f.db, open).error().code == Code::not_found);
+    for (const auto id : newer) {
+        CHECK(sessions::get(f.db, id));
+    }
+}
+
 TEST_CASE("retention: sessions held by live windows survive four newer sessions", "[store]") {
     Fixture f;
     const auto locks = f.dir.path() / "locks";

@@ -651,6 +651,55 @@ TEST_CASE("e2e: a provider error in the middle of a run exits 2", "[e2e]") {
     CHECK(result.out.contains("key revoked"));
 }
 
+TEST_CASE("e2e: a provider that fails in the middle of a run is waited for, and no tool runs twice",
+          "[e2e][slow]") {
+    const auto failures = std::make_shared<std::atomic<int>>(0);
+    const auto r = rig(
+        {{Call{"t", "bash", R"({"command":"echo ran >> runs.txt"})"}}, {report("done")}},
+        [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+            return q.method == "POST" && assistant_turns(q.body) == 1 && failures->fetch_add(1) < 5
+                       ? std::optional{error_of(503, "api_error", "busy")}
+                       : std::nullopt;
+        });
+    auto lol = r.world.start(r.repo.root(), {"-p", "--json", "go"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    const bool waited =
+        lol->wait_for_output(R"({"t":"wait","provider":"env.anthropic","since":")", 60s);
+    INFO(lol->out() << "\n" << lol->err());
+    REQUIRE(waited);
+    const bool ended = lol->wait_for_output(R"({"t":"done","exit":0)", 60s);
+    INFO(lol->out() << "\n" << lol->err());
+    CHECK(ended);
+    CHECK(lol->out().contains(R"({"t":"wait_over","provider":"env.anthropic","answered":true})"));
+    std::ifstream runs(r.repo.root() / "runs.txt");
+    CHECK(std::string(std::istreambuf_iterator<char>(runs), {}) == "ran\n");
+}
+
+TEST_CASE("e2e: a connection reset in the middle of a reply costs the run nothing", "[e2e]") {
+    const auto cuts = std::make_shared<std::atomic<int>>(0);
+    const auto r = rig(
+        {{Call{"t", "bash", R"({"command":"echo ran >> runs.txt"})"}}, {report("done")}},
+        [=](const HttpRequest& q) -> std::optional<HttpResponse> {
+            if (q.method != "POST" || assistant_turns(q.body) != 0 || cuts->fetch_add(1) > 0) {
+                return std::nullopt;
+            }
+            const std::vector<Block> blocks{
+                Say{"HALF-A-REPLY"}, Call{"t", "bash", R"({"command":"echo WRONG >> runs.txt"})"}};
+            HttpResponse reply{.status = 200,
+                               .content_type = "text/event-stream",
+                               .body = anthropic_sse(blocks, kModel)};
+            reply.reset_after = reply.body.find("input_json_delta") + 40; // inside the arguments
+            return reply;
+        });
+    const auto result = r.run({"-p", "--json", "go"});
+    INFO(show(result));
+    CHECK(result.exit.code == 0);
+    CHECK(result.out.contains(R"({"t":"restart","agent":"main"})"));
+    std::ifstream runs(r.repo.root() / "runs.txt");
+    CHECK(std::string(std::istreambuf_iterator<char>(runs), {}) == "ran\n");
+    CHECK(r.requests_with("HALF-A-REPLY") == 0); // no part of it goes back to the model
+}
+
 TEST_CASE("e2e: the report names a gate the run loosened, not one that already was", "[e2e]") {
     const auto r = rig({
         {Call{"a", "read", R"({"path":"calc.sh"})"}},
@@ -780,6 +829,7 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
     for (std::size_t i = before; i < requests.size(); ++i) {
         const auto& body = requests[i].body;
         told = told || (body.contains("lol was closed before this run was done") &&
+                        body.contains("background commands and subagents ended with it") &&
                         body.contains("DONE-WHEN-ONE") && body.contains("- GAP-ONE") &&
                         body.contains("and hurry"));
         judged = judged || (body.contains("You are the judge") && body.contains("THE-GOAL") &&

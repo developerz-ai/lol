@@ -94,7 +94,8 @@ private:
     Router(std::vector<Target> targets, RouterDeps deps)
         : targets_(std::move(targets)), deps_(deps) {}
 
-    void report_usage(const Target& target, const Message& message) const;
+    void report_usage(const Target& target, const Usage& usage) const;
+    void report_cut(const Target& target, const Error& error) const;
 
     std::vector<Target> targets_{};
     RouterDeps deps_;

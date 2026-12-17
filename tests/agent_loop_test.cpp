@@ -377,6 +377,70 @@ TEST_CASE("loop: an edit in between means repeats are not a loop", "[agent][loop
     CHECK(rig.commands.size() == 10); // the edits are facts for the judge, too
 }
 
+namespace {
+
+// `n` identical calls, `between` running inside each; how many were refused.
+int refused_of(Rig& rig,
+               int n,
+               std::function<void(int)> between,
+               std::shared_ptr<Mailbox> inbox = {}) {
+    int runs = 0;
+    rig.tools.add("bash", [&](const auto& c, const auto&) {
+        between(++runs);
+        return ok(c, "exit=0 (1 ms)\nsame");
+    });
+    for (int i = 0; i < n; ++i) {
+        rig.provider.push(
+            calls({call(std::format("s{}", i), "bash", {{"command", "git status"}})}));
+    }
+    rig.provider.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, r.spec(), r.services(std::move(box)));
+            co_return co_await agent.run("coordinate");
+        }(ex, rig, std::move(inbox));
+    });
+    return n - runs;
+}
+
+} // namespace
+
+TEST_CASE("loop: a check run again after each worker's edit is not a loop", "[agent][loop]") {
+    Rig polls;
+    CHECK(refused_of(polls, 20, [](int) {}) == 13); // nothing changed: from the 8th on
+
+    Rig works;
+    CHECK(refused_of(works, 50, [&](int n) {
+              if (n % 5 == 0) {
+                  works.commands.note_change(); // a worker's edit
+              }
+          }) == 0);
+}
+
+TEST_CASE("loop: a commit, or a word from the user, starts the repeat count again",
+          "[agent][loop]") {
+    Rig commits;
+    const auto log = commits.dir.path() / ".git/logs/HEAD";
+    std::filesystem::create_directories(log.parent_path());
+    CHECK(refused_of(commits, 30, [&](int n) {
+              if (n % 5 == 0) {
+                  std::ofstream(log, std::ios::app) << "a b someone commit\n";
+              }
+          }) == 0);
+
+    Rig told;
+    const auto inbox = std::make_shared<Mailbox>();
+    CHECK(refused_of(
+              told,
+              12,
+              [&](int n) {
+                  if (n == 6) {
+                      inbox->post(Mail{.from = "user", .text = "look again"});
+                  }
+              },
+              inbox) == 0);
+}
+
 TEST_CASE("loop: past 60 KB in one step, later results spill to a file", "[agent][loop]") {
     Rig rig;
     const std::string big(std::size_t{40} * 1024, 'x');

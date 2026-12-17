@@ -24,7 +24,7 @@ TEST_CASE("app: title_text follows the fleet layout", "[app]") {
     s.state = RunState::paused;
     CHECK(title_text(s) == "⏸ lol · treasury · paused");
     s.state = RunState::parked;
-    s.reason = "14:05";
+    s.reason = "resumes 14:05";
     CHECK(title_text(s) == "⏸ lol · treasury · resumes 14:05");
     s.state = RunState::asking;
     s.reason = "2 picks";

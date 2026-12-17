@@ -24,7 +24,7 @@ class Fanout final : public agent::Observer {
 public:
     void add(agent::Observer& o) { sinks_.push_back(&o); }
 
-    // Before the first event.
+    // Before the first event, and again when a key was renewed.
     void scrub_with(const config::Scrubber& scrubber) { scrubber_ = &scrubber; }
 
     // `agent`'s reply ended: its text still held back goes out.
@@ -44,13 +44,18 @@ public:
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
     void on_park(std::chrono::system_clock::time_point until) override;
+    void on_wait(std::string_view provider,
+                 std::chrono::system_clock::time_point since,
+                 std::string_view why) override;
+    void on_wait_over(std::string_view provider, bool answered) override;
+    void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
 
 private:
     [[nodiscard]] std::string clean(std::string_view text) const;
     void send_text(std::string_view agent, std::string_view text);
 
-    const config::Scrubber* scrubber_ = nullptr;
+    std::atomic<const config::Scrubber*> scrubber_{nullptr};
     std::vector<agent::Observer*> sinks_;
     std::mutex mutex_; // guards held_: agents stream from their own strands
 
@@ -103,8 +108,9 @@ private:
     Parked parked_;
     mutable std::mutex mutex_;
     Totals totals_;
-    bool unpriced_ = false;  // some reply had no known cost
-    double ceiling_usd_ = 0; // what the cap compares with
+    bool unpriced_ = false;                            // some reply had no known cost
+    double ceiling_usd_ = 0;                           // what the cap compares with
+    std::optional<provider::SystemTime> parked_until_; // said once, not by every agent that parks
     std::atomic<bool> tripped_{false};
 };
 
@@ -117,6 +123,10 @@ void tell_stderr(std::string_view text) noexcept;
 class StderrObserver final : public agent::Observer {
 public:
     void on_park(std::chrono::system_clock::time_point until) override;
+    void on_wait(std::string_view provider,
+                 std::chrono::system_clock::time_point since,
+                 std::string_view why) override;
+    void on_wait_over(std::string_view provider, bool answered) override;
     void on_notice(std::string_view text) override;
 };
 
@@ -141,6 +151,11 @@ public:
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_judge(const agent::Verdict& verdict) override;
     void on_park(std::chrono::system_clock::time_point until) override;
+    void on_wait(std::string_view provider,
+                 std::chrono::system_clock::time_point since,
+                 std::string_view why) override;
+    void on_wait_over(std::string_view provider, bool answered) override;
+    void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
 
     // The run's numbers and its pulse, between the agents' events.

@@ -57,14 +57,33 @@ public:
     sleep_for(std::chrono::milliseconds duration) = 0;
 };
 
+// Waits for a time on the wall clock, and no longer than `at_most` of running time. In short steps:
+// a timer stands still while the machine sleeps, and the clock can be set meanwhile. False when
+// the awaiting coroutine was cancelled.
+[[nodiscard]] boost::asio::awaitable<bool>
+sleep_until(Clock& clock,
+            SystemTime until,
+            std::chrono::milliseconds at_most = std::chrono::milliseconds::max());
+
 // system_clock for now(); a steady_timer on the awaiting coroutine's executor for sleeps, so a
 // turn's cancellation signal interrupts a backoff or a park.
+// `speed` above 1 lets days go by in minutes, for the soak test alone.
 class SystemClock final : public Clock {
 public:
-    [[nodiscard]] SystemTime now() const override { return std::chrono::system_clock::now(); }
+    explicit SystemClock(int speed = 1)
+        : speed_(speed), started_(std::chrono::system_clock::now()) {}
+
+    [[nodiscard]] SystemTime now() const override {
+        const auto real = std::chrono::system_clock::now();
+        return speed_ == 1 ? real : started_ + ((real - started_) * speed_);
+    }
 
     [[nodiscard]] boost::asio::awaitable<bool>
     sleep_for(std::chrono::milliseconds duration) override;
+
+private:
+    int speed_;
+    SystemTime started_;
 };
 
 // String key → string value, persisted (lol.db `kv` in production). Values that expire carry

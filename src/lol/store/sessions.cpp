@@ -30,6 +30,17 @@ namespace {
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define LOL_SESSION_USED "(message_count > 0 OR run_json != '')"
 
+// The used sessions of scope ?1 in the order they are kept: the newest, whatever it is, then the
+// runs that are not done, then the rest. Retention and the resume list go by it alike.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define LOL_SESSIONS_KEPT_FIRST                                                                    \
+    "SELECT id FROM (SELECT id, updated_at,"                                                       \
+    " ROW_NUMBER() OVER (ORDER BY updated_at DESC, id DESC) = 1 AS newest,"                        \
+    " CASE WHEN status != 'done' AND json_valid(run_json)"                                         \
+    " THEN json_extract(run_json, '$.run.goal') IS NOT NULL ELSE 0 END AS open"                    \
+    " FROM sessions WHERE scope = ?1 AND parent_id IS NULL AND " LOL_SESSION_USED ")"              \
+    " ORDER BY newest DESC, open DESC, updated_at DESC, id DESC"
+
 Session read_session(SQLite::Statement& q) {
     const auto parent = q.getColumn(1);
     const auto cost = q.getColumn(17);
@@ -110,9 +121,7 @@ Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
                                                const fs::path& locks_dir,
                                                std::vector<SessionLock>& claims) {
     auto victims = guard([&] {
-        auto q = db.stmt("SELECT id FROM (SELECT id FROM sessions"
-                         " WHERE scope = ?1 AND parent_id IS NULL AND " LOL_SESSION_USED
-                         " ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?2)"
+        auto q = db.stmt("SELECT id FROM (" LOL_SESSIONS_KEPT_FIRST " LIMIT -1 OFFSET ?2)"
                          " UNION ALL SELECT id FROM sessions"
                          " WHERE scope = ?1 AND parent_id IS NULL AND id != ?3"
                          " AND NOT " LOL_SESSION_USED);
@@ -258,8 +267,8 @@ Result<Session> get(Db& db, std::int64_t id) {
 Result<std::vector<Session>> latest(Db& db, std::string_view scope, int limit) {
     return guard([&] {
         auto q = db.stmt("SELECT " LOL_SESSION_COLUMNS " FROM sessions"
-                         " WHERE scope = ? AND parent_id IS NULL AND " LOL_SESSION_USED
-                         " ORDER BY updated_at DESC, id DESC LIMIT ?");
+                         " WHERE id IN (" LOL_SESSIONS_KEPT_FIRST " LIMIT ?2)"
+                         " ORDER BY updated_at DESC, id DESC");
         q->bind(1, std::string(scope));
         q->bind(2, limit);
         return read_sessions(*q);
@@ -517,4 +526,5 @@ Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
 } // namespace lol::store::messages
 
 #undef LOL_SESSION_COLUMNS
+#undef LOL_SESSIONS_KEPT_FIRST
 #undef LOL_SESSION_USED

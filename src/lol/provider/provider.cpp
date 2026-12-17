@@ -5,6 +5,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
+#include <algorithm>
 #include <format>
 #include <memory_resource>
 #include <optional>
@@ -76,6 +77,8 @@ public:
 
     [[nodiscard]] bool output_started() const { return output_started_; }
 
+    [[nodiscard]] std::size_t bytes() const { return bytes_; }
+
     [[nodiscard]] bool over_budget() const { return over_budget_; }
 
     [[nodiscard]] const std::optional<std::pair<int, std::string>>& error() const { return error_; }
@@ -89,6 +92,47 @@ private:
     std::size_t bytes_ = 0;
     std::optional<std::pair<int, std::string>> error_{};
 };
+
+// Tokens of `bytes` of text, on the high side: English runs at four bytes a token, code at three.
+std::int64_t tokens_in(std::size_t bytes) {
+    return static_cast<std::int64_t>(bytes / 3) + 1;
+}
+
+std::int64_t tokens_in(const Request& request) {
+    constexpr std::int64_t kPicture = 2000; // what one costs, however many bytes it has
+    std::size_t bytes = request.system.size();
+    std::int64_t pictures = 0;
+    for (const auto& tool : request.tools) {
+        bytes +=
+            tool.name.size() + tool.description.size() + boost::json::serialize(tool.schema).size();
+    }
+    for (const auto& message : request.messages) {
+        for (const auto& part : message.parts) {
+            if (const auto* text = std::get_if<Text>(&part)) {
+                bytes += text->text.size();
+            } else if (const auto* thinking = std::get_if<Thinking>(&part)) {
+                bytes += thinking->text.size();
+            } else if (const auto* call = std::get_if<ToolCall>(&part)) {
+                bytes += call->name.size() + boost::json::serialize(call->args).size();
+            } else if (const auto* result = std::get_if<ToolResult>(&part)) {
+                bytes += result->content.size();
+            } else {
+                ++pictures;
+            }
+        }
+    }
+    return tokens_in(bytes) + (pictures * kPicture);
+}
+
+// A reply cut off: the provider may bill what it read and wrote, and says little or nothing.
+Usage at_most(const Usage& reported, const Request& request, std::size_t received) {
+    auto most = reported;
+    if (reported.in + reported.cache_read + reported.cache_write == 0) {
+        most.in = tokens_in(request);
+    }
+    most.out = std::max(reported.out, tokens_in(received));
+    return most;
+}
 
 bool is_2xx(unsigned status) {
     return status >= 200 && status < 300;
@@ -123,6 +167,11 @@ Provider::Provider(Endpoint endpoint, ProviderDeps deps)
 Endpoint Provider::endpoint() const {
     const std::scoped_lock lock(mutex_);
     return endpoint_;
+}
+
+void Provider::set_key(std::string key) {
+    const std::scoped_lock lock(mutex_);
+    endpoint_.key = std::move(key);
 }
 
 bool Provider::learn(std::string_view body, const Quirks& tried) {
@@ -182,11 +231,18 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 return drain([&] { return parser.next(); });
             });
 
+        const auto note_output = [&] {
+            base.output_started = turn.output_started();
+            base.usage = assembler.usage();
+            if (base.output_started) {
+                base.at_most = at_most(base.usage, request, turn.bytes());
+            }
+        };
         if (!response) {
             base.kind = response.error().code == net::Code::cancelled ? ErrorKind::cancelled
                                                                       : ErrorKind::transport;
             base.message = response.error().message;
-            base.output_started = turn.output_started();
+            note_output();
             co_return std::unexpected(std::move(base));
         }
         if (deps_.gauge != nullptr && deps_.clock != nullptr) {
@@ -208,7 +264,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
         }
         if (turn.over_budget()) {
             base.kind = ErrorKind::stream;
-            base.output_started = turn.output_started();
+            note_output();
             base.message = std::format("turn output over {} MiB", kMaxTurnBytes >> 20U);
             co_return std::unexpected(std::move(base));
         }
@@ -216,7 +272,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             drain([&] { return parser.finish(); });
             decoder->finish(turn);
         }
-        base.output_started = turn.output_started();
+        note_output();
         base.headers = decision_headers(std::move(response->headers), endpoint);
         if (parse_error) {
             base.kind = ErrorKind::stream;

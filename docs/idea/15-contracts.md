@@ -32,7 +32,13 @@ struct StreamEvent = std::variant<TextDelta, ThinkingDelta, ToolCallStart{id,nam
 Compat quirks per endpoint: the flag list in [research/coding-agents.md § 4 pi](../research/coding-agents.md) (`maxTokensField`, `supportsDeveloperRole`, `requiresNonNullAssistantContent`, `requiresToolsWithToolHistory`, `thinkingFormat`, `supportsUsageInStreaming`, …). Defaults detected from the base URL host (`openrouter.ai`, `api.z.ai`, `api.deepseek.com`, `api.moonshot.ai`, `dashscope`, `localhost` → vLLM/Ollama); learned and cached in `lol.db` on the first 400 that names a parameter (refused: the flag goes off; a vendor behind a gateway asking for `reasoning_content` back: replay goes on); no config.
 OpenRouter: every request sets `provider.require_parameters = true` (route only to upstreams that honour tools and every parameter sent); planned: per-provider `[…openrouter.routing]` passing `order`, `sort`, `only`, `ignore` through (no config key sets it yet).
 Prompt caching: `anthropic` → `cache_control: {type: ephemeral}` on the system block, the last tool def, and the last user message (max 4 breakpoints). OpenAI-compat: automatic; set `prompt_cache_key = session id` when `promptCacheKeyMode` says so.
-Retry: 429/500/502/503/504/529 and connect errors → backoff 1 s, 2 s, 4 s, 8 s (honour `retry-after`), **only before the first byte of output**; then failover to the role's next model; then `ProviderError`.
+Retry: 408, 429, every 5xx but 501 and 505, and connect errors → backoff 1 s, 2 s, 4 s, 8 s (honour `retry-after`), before the first byte of output; then failover to the role's next model; then the run waits (below). A quota that is used up (402, `insufficient_quota`) and every other status is returned at once.
+- **An outage is a pause.** When the quick tries are used up, lol asks again after 15 s, 30 s, 1, 2, 4 and then every 5 minutes, each gap up to a fifth longer or shorter so that many agents don't come back in the same second. There is no last try. This holds for every model call: main, subagents, judge, compaction. The `wait` events (§ 6) go out once per provider, however many agents wait for it.
+- **Only for a provider that is known to work**: it replied in this process; or another provider did and this one's model list is known; or the run is a resumed one. Otherwise the error is returned after the quick tries, with the host of the URL: a typo in the URL looks like an outage and would hang `lol -p` for good.
+- A caller that has another model to turn to says so (`Request::wait_out_outages` = false) and gets the error after the quick tries.
+- **402 and used-up credit stop the run** unless the answer says when the quota is back: only the user can cure it, and a run that looks parked would hide that. `lol -c` goes on after the top-up.
+- **A reply cut off after its first byte is asked again** after 2 s, 10 s, 30 s, 1 and 2 minutes. The sixth cut in a row ends the run: each one costs tokens, and a proxy that cuts every long reply would never let one through. Tools run only from a complete reply, so nothing runs twice. What a cut reply cost is unknown, so the shown total is blank from then on; `--max-cost` counts the most it can have been (the tokens reported, or else a high estimate from the size of the request and of what had arrived).
+- A wait follows the real clock, so one that a sleeping machine slept through is over when it wakes up.
 
 ## 3. Tools — JSON schemas given to the model
 All paths absolute or relative to the session cwd. Every result is text; errors set `is_error`.
@@ -170,11 +176,15 @@ The `main` model always gets a `set_models` tool, and its description says to ca
 {"t":"pulse","done":[…],"now":[…],"next":[…],"eta_s":2700,"eta_range_s":900,"prs":{"merged":1,"open":0}}
 {"t":"judge","verdict":"not_met","gaps":[…],"wait":true}   // wait: the judge needs what still runs
 {"t":"park","until":"2026-12-15T14:05:00Z"}
+{"t":"wait","provider":"openrouter","since":"2026-12-15T14:05:00Z","why":"503"}
+{"t":"wait_over","provider":"openrouter","answered":true}
+{"t":"restart","agent":"main"}
 {"t":"notice","text":"…"}
 {"t":"done","exit":0,"report":"…"}
 ```
 Every line is valid UTF-8. A character that a provider splits over two deltas goes out with the later one, and bytes that are no character (a broken stream, a binary file printed by a command) become U+FFFD.
 `usage` events cover the agents only (main and subagents), one per reply; the reply that reaches `--max-cost` ends the run without one. The judge, the compactor and the pulse spend too and send none, so the events add up to less than the run cost; the status line and `--max-cost` count every call. `cost_usd` is null when the price is unknown.
+`wait`: the provider is down and the run waits for it without an end; `wait_over` ends it, with `answered` false when nobody waits any more (an Esc). `restart`: the agent's reply was cut off and is asked again, so its `text` since its last other event is void.
 `status` comes every 30 s and once before `done`; `prs` is `[merged, all]` of the PRs the run opened or merged, `progress` the todo list's `[done, total]`. `pulse` comes every 10 minutes when something changed. A number lol does not know is `null`.
 
 ## 7. Pricing

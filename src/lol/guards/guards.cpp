@@ -402,23 +402,31 @@ std::optional<Redirect> check_stash(const GitCall& g) {
         ".claude/worktrees/ for a second branch) instead."};
 }
 
+// A checkout's own git dir (a worktree's is not the repo's); empty when there is none to find.
+std::filesystem::path git_dir(const std::filesystem::path& root) {
+    auto git = root / ".git";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(git, ec)) {
+        return git;
+    }
+    auto f = tools::read_file(git);
+    if (!f || !f->starts_with("gitdir:")) {
+        return {};
+    }
+    std::string d = f->substr(7);
+    std::erase_if(d, [](char c) { return c == '\n' || c == '\r'; });
+    const auto first = d.find_first_not_of(' ');
+    const std::filesystem::path gd(first == std::string::npos ? std::string() : d.substr(first));
+    return gd.is_absolute() ? gd : root / gd;
+}
+
 std::string read_head_branch(const std::filesystem::path& repo_root) {
     if (repo_root.empty()) {
         return {};
     }
-    auto git = repo_root / ".git";
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(git, ec)) {
-        auto f = tools::read_file(git);
-        if (!f || !f->starts_with("gitdir:")) {
-            return {};
-        }
-        std::string d = f->substr(7);
-        std::erase_if(d, [](char c) { return c == '\n' || c == '\r'; });
-        const auto first = d.find_first_not_of(' ');
-        const std::filesystem::path gd(first == std::string::npos ? std::string()
-                                                                  : d.substr(first));
-        git = gd.is_absolute() ? gd : repo_root / gd;
+    const auto git = git_dir(repo_root);
+    if (git.empty()) {
+        return {};
     }
     auto head = tools::read_file(git / "HEAD");
     if (!head) {
@@ -1472,6 +1480,19 @@ bool contains_marker(std::string_view text, std::string_view needle) {
 }
 
 } // namespace
+
+std::string head_stamp(std::filesystem::path dir) {
+    std::error_code ec;
+    while (!std::filesystem::exists(dir / ".git", ec)) {
+        if (!dir.has_relative_path()) {
+            return {};
+        }
+        dir = dir.parent_path();
+    }
+    const auto log = git_dir(dir) / "logs" / "HEAD";
+    const auto size = std::filesystem::file_size(log, ec);
+    return ec ? std::string{} : std::to_string(size);
+}
 
 Verdict inspect_command(std::string_view command, const Where& where) {
     if (auto v = inspect_one(command, where, 0); !allowed(v) || where.user_work == nullptr) {

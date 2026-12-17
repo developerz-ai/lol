@@ -423,7 +423,7 @@ TEST_CASE("session: a run goes on with its command's model until it is done", "[
 
 TEST_CASE("session: a wake that fails leaves no unfinished run behind", "[app][e2e]") {
     const Rig r({{Call{"b", "bash", R"({"command":"cat pipe","background":true})"}},
-                 {report("started it")}}); // the wake's request gets a 500
+                 {report("started it")}}); // the wake's request gets a 501
     const auto pipe = r.repo.root() / "pipe";
     REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
     const auto session = open_session(r.repo.root());
@@ -532,7 +532,7 @@ TEST_CASE("session: a run whose end cannot be saved is not marked done", "[app][
 
 TEST_CASE("session: an Esc as news wakes main pauses the run that had stopped", "[app][e2e]") {
     const Rig r({{Call{"b", "bash", R"({"command":"cat pipe","background":true})"}}});
-    const auto pipe = r.repo.root() / "pipe"; // the next request gets a 500
+    const auto pipe = r.repo.root() / "pipe"; // the next request gets a 501
     REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
     const auto session = open_session(r.repo.root());
     REQUIRE(session->run_line("THE-GOAL").exit == app::Exit::config);
@@ -555,7 +555,7 @@ TEST_CASE("session: an Esc as news wakes main pauses the run that had stopped", 
 TEST_CASE("session: news after a run that stopped does not mark that run done", "[app][e2e]") {
     const ScriptedModel::Turn start{
         Call{"b", "bash", R"({"command":"cat pipe","background":true})"}};
-    Rig r({start}); // the next request gets a 500
+    Rig r({start}); // the next request gets a 501
     const auto pipe = r.repo.root() / "pipe";
     REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
     auto session = open_session(r.repo.root());

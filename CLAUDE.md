@@ -55,6 +55,7 @@ bin/pr-resolve <pr> [--list]               # resolve the review threads whose la
 bin/revert-guard [<pr>]                    # does the PR, merged, delete lines main added since it forked? (CI job; `revert-ok: <reason>` in the body overrides)
 bin/tidy [--preset p] <files>              # clang-tidy, one process per file in parallel, over a preset's compile database
 bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
+bin/soak [--steps N]                       # the long soak by hand: a run of days through outages, cut replies, a kill -9; RSS/fds/lol.db must stay flat
 ```
 The scripts' logic is Bun TypeScript in `scripts/` (tests beside each module, `bun test scripts`); `bin/*` are thin entry points ([decision 008](docs/decisions/008-dev-scripts-in-bun.md)).
 Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.

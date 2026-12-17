@@ -14,8 +14,10 @@
 #include "lol/app/error.hpp"
 #include "lol/app/guard.hpp"
 #include "lol/app/kv_cache.hpp"
+#include "lol/app/live_scrubber.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/pulser.hpp"
 #include "lol/app/run_facts.hpp"
 #include "lol/app/shell.hpp"
 #include "lol/app/startup.hpp"
@@ -423,13 +425,13 @@ private:
     config::Config config_{};
     std::vector<config::Provider> providers_;
     std::unique_ptr<config::KeyResolver> keys_;
-    std::unique_ptr<config::Scrubber> scrubber_;
+    LiveScrubber scrubber_;
     std::string search_key_;
 
     std::unique_ptr<net::HttpsClient> http_client_;
     std::unique_ptr<provider::NetTransport> transport_;
     std::unique_ptr<DbKvCache> kv_cache_;
-    provider::SystemClock clock_;
+    provider::SystemClock clock_{test_clock_speed()};
     provider::FuelGauge gauge_;
     std::unique_ptr<provider::Catalog> catalog_;
     std::unique_ptr<Ledger> ledger_;
@@ -472,6 +474,10 @@ private:
         guards::UserWork user_work;
     };
 
+    // What `/compact` must not lose, with no run in flight.
+    [[nodiscard]] agent::Pins pins_between_runs();
+    // A key renewed in the middle of a run is as secret as the first one.
+    void learn_keys();
     static boost::asio::awaitable<Baseline> baseline(agent::Shell& shell,
                                                      std::filesystem::path cwd);
     // What bash must not lose; null when the user asked for a removal.

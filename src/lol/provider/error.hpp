@@ -4,6 +4,7 @@
 // surface.
 
 #include "lol/net/https_client.hpp"
+#include "lol/provider/message.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -33,12 +34,18 @@ struct Error {
     bool output_started = false; // a byte of model output already reached the caller
     std::string provider{};
     std::string model{};
+    Usage usage{};   // what the provider had reported before the call failed
+    Usage at_most{}; // what a reply that was cut off may have used: for a spending cap only
 };
 
 [[nodiscard]] std::string_view to_string(ErrorKind kind);
 
-// 429/500/502/503/504/529, connect-level failures and a stream cut before any output.
+// Waiting can cure it: 408, 429, every 5xx but 501 and 505, connect-level failures and a stream
+// cut before any output. Not a quota that is used up: only the user can fill that.
 [[nodiscard]] bool is_retryable(const Error& error);
+
+// The same, after output had started: the reply is lost, and asking again can bring it whole.
+[[nodiscard]] bool is_cut_off(const Error& error);
 
 // The same call can work elsewhere: auth, payment, not-found, plus everything retryable.
 [[nodiscard]] bool can_fail_over(const Error& error);

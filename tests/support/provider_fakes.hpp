@@ -207,6 +207,8 @@ class RecordingSink final : public EventSink {
 public:
     std::vector<std::string> lines;
 
+    void on_restart() override { lines.emplace_back("restart"); }
+
     void on_event(const StreamEvent& event) override {
         lines.push_back(std::visit(
             [](const auto& e) -> std::string {

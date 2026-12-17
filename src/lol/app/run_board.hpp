@@ -78,6 +78,10 @@ public:
     void on_judge(const agent::Verdict& verdict) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
     void on_park(std::chrono::system_clock::time_point until) override;
+    void on_wait(std::string_view provider,
+                 std::chrono::system_clock::time_point since,
+                 std::string_view why) override;
+    void on_wait_over(std::string_view provider, bool answered) override;
 
 private:
     using TimePoint = std::chrono::steady_clock::time_point;
@@ -143,6 +147,7 @@ private:
     std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent, call id
     std::deque<ui::ToolLine> recent_;
     std::optional<std::chrono::system_clock::time_point> parked_;
+    std::map<std::string, std::string, std::less<>> down_; // provider → "openrouter since 14:05"
 };
 
 } // namespace lol::app

@@ -59,6 +59,10 @@ private:
         std::make_shared<boost::asio::cancellation_signal>();
 };
 
+// LOL_TEST_CLOCK_SPEED: how much faster waits for a provider go by, for the soak test alone;
+// else 1.
+[[nodiscard]] int test_clock_speed();
+
 // How often a run pulses: 10 minutes. LOL_TEST_PULSE_S shortens it, for the e2e tests alone.
 [[nodiscard]] std::chrono::seconds pulse_interval();
 

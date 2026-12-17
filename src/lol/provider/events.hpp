@@ -81,6 +81,9 @@ public:
     virtual ~EventSink() = default;
 
     virtual void on_event(const StreamEvent& event) = 0;
+
+    // The reply was cut off and is asked again: what came of it so far is void.
+    virtual void on_restart() {}
 };
 
 // Folds events into an assistant Message: consecutive text (or same-block thinking) deltas join
@@ -92,6 +95,9 @@ public:
     [[nodiscard]] bool stopped() const { return stopped_; }
 
     [[nodiscard]] bool failed() const { return failed_; }
+
+    // What the provider has reported of the reply so far.
+    [[nodiscard]] const Usage& usage() const { return message_.usage; }
 
     // Closes any tool call still open (some endpoints never send an explicit end) and hands
     // the message over; the assembler is empty afterwards.

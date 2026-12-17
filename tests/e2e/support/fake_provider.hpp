@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -30,6 +31,8 @@ struct HttpResponse {
     // For SSE: the body is sent in pieces split at blank lines, with this pause between them,
     // so the client really streams. Zero sends it in one write.
     std::chrono::milliseconds event_gap{0};
+    // The connection is reset (RST) after this many bytes of the body; 0 = never.
+    std::size_t reset_after = 0;
 };
 
 using Responder = std::function<HttpResponse(const HttpRequest&)>;
@@ -53,6 +56,9 @@ public:
 
     [[nodiscard]] std::string base_url() const;
 
+    // Thousands of requests would fill the memory: from now on requests() stays as it is.
+    void forget_requests() { keep_ = false; }
+
     // A copy of every request so far, in arrival order.
     [[nodiscard]] std::vector<HttpRequest> requests() const;
 
@@ -70,6 +76,7 @@ private:
     std::vector<HttpRequest> requests_;
     std::vector<int> conns_;
     std::vector<std::thread> threads_;
+    std::atomic<bool> keep_{true};
     std::atomic<bool> stopping_{false};
     std::thread acceptor_;
 };

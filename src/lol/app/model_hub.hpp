@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/agent/ports.hpp"
+#include "lol/app/outages.hpp"
 #include "lol/config/config.hpp"
 #include "lol/config/keys.hpp"
 #include "lol/config/refs.hpp"
@@ -13,6 +14,8 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
 
+#include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -44,6 +47,8 @@ struct HubDeps {
     // --max-cost: a request to a model without a known price is refused before it is sent,
     // whoever picked the model (a command, /model, set_models), since the cap could not count it.
     bool priced_only = false;
+    agent::Observer* observer = nullptr; // told when a provider is down and when it is back
+    std::function<void()> on_new_key{};  // the resolver holds a value the scrubber must learn
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in
@@ -65,8 +70,13 @@ public:
         std::expected<std::vector<provider::ModelInfo>, provider::Error>>
     models(std::string_view provider_name);
 
+    // A provider that is down, or cuts a reply off, does not end the call: it waits and asks again
+    // (docs/idea/15-contracts.md § 2). Only what waiting can't cure comes back as an error.
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     stream(const provider::Request& request, provider::EventSink& sink) override;
+
+    // A resumed run: its providers have worked before, so it waits for them from the first call on.
+    void wait_from_start() { wait_from_start_ = true; }
 
     // From the catalog, which is read once per provider when it is not loaded yet, for at most a
     // few seconds: an endpoint that lists nothing must not hold a turn.
@@ -77,6 +87,13 @@ public:
 private:
     using Done = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
 
+    // One try, with the router's quick retries.
+    boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
+    ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink);
+    // True when the provider has another key now than `refused`, and a request may try again.
+    [[nodiscard]] bool renew_key(const std::string& provider_name, const std::string& refused);
+    // Is an error of it an outage? A provider nothing is known of may as well be a wrong URL.
+    [[nodiscard]] bool known_to_work(const ModelRef& ref) const;
     // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
     // who asks while it loads waits for it too.
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
@@ -96,6 +113,8 @@ private:
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
+    Outages outages_;
+    std::atomic<bool> wait_from_start_{false};
 };
 
 // "anthropic/claude-x: …" style config error for a provider name that is not configured.

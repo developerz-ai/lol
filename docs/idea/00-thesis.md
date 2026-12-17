@@ -50,7 +50,11 @@ Planned, not built:
 
 Known gaps:
 - `ask` is in the REPL only: `-p`, `--json` and subagents never ask, and a woken or continued run takes the first options ([10](10-ui.md)).
-- `--max-cost` can't count a reply that comes without token usage, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list expires, within 24 h. If the cost of any reply is unknown, the total stays blank.
+- `--max-cost` can't count a reply that comes without token usage or one that you stop with Esc, and refuses to run on a model without a price. A provider that starts publishing prices is noticed when its cached model list expires, within 24 h. If the cost of any reply is unknown, the total stays blank.
+- A provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits; the status line names the status.
+- A provider that is down makes a run wait without end, `lol -p` too (it says so on stderr and with a `wait` event in `--json`): wrap it in `timeout` when a script needs a bound. A provider that has not answered once in this process (a new run, no cached model list) is not waited for: after the quick tries the run ends with an error that names the host ([15 § 2](15-contracts.md)).
+- Out of credit (402) without a reset time ends the run; `lol -c` goes on after the top-up.
+- Once a reply was cut off, the shown cost stays blank for the run; `--max-cost` counts the most the cut reply can have cost. Six cuts in a row end the run.
 - `--json`: the `usage` events add up to less than the run cost ([15 § 6](15-contracts.md)).
 - `/clear` and `/resume` end the background commands and subagents of the session you leave.
 - A lol that is killed in the instant after one of its tools starts a command can leave running what that command had put in the background by then.
