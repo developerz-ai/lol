@@ -5,6 +5,7 @@
 #include "lol/app/run_facts.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/ui/checklist.hpp"
 #include "lol/ui/panel.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/report.hpp"
@@ -49,8 +50,13 @@ public:
     void go_on();
     // The picks at the start of the run, for the report.
     void decide(std::vector<std::string> lines);
-    // The checklist a resumed run already had.
+    // The checklist main already has when a run starts.
     void seed_todo(const std::vector<tools::TodoItem>& items);
+    // The todo list by PR, with what each PR and item still waits for (10-ui § Checklist).
+    [[nodiscard]] std::vector<ui::CheckGroup> checklist() const;
+    // True once after the list was made, and once after a PR of it was finished: then it is
+    // printed.
+    [[nodiscard]] bool take_checklist_news();
     // The run stopped or paused: its clock stops.
     void stop();
 
@@ -103,11 +109,6 @@ private:
         int removed = 0;
     };
 
-    struct Todo {
-        std::string text;
-        std::string status;
-    };
-
     // All of one run; begin() starts over with a fresh one.
     struct Run {
         std::vector<std::string> decided;
@@ -115,7 +116,8 @@ private:
         std::string command;
         Ledger::Totals before{};
         std::vector<Agent> agents; // main first
-        std::vector<Todo> todo;
+        std::vector<tools::TodoItem> todo;
+        bool todo_news = false; // made, or a PR of it finished, since it was last printed
         std::vector<std::pair<std::string, std::chrono::seconds>> finished; // items, with time
         ui::PaceEta pace;
         ui::CostProjection projection;

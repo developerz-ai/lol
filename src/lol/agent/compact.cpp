@@ -1,6 +1,7 @@
 #include "lol/agent/compact.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/tools/todo_list.hpp"
 
 #include <algorithm>
 #include <charconv>

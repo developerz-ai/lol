@@ -79,15 +79,18 @@ private:
     std::uint64_t seq_ = 0;
 };
 
-enum class TodoStatus : std::uint8_t { pending, in_progress, done };
+enum class TodoStatus : std::uint8_t { pending, in_progress, done, dropped };
 
 struct TodoItem {
     std::string text{};
     TodoStatus status = TodoStatus::pending;
-};
+    std::string pr{};                 // the title of the PR it belongs to; empty: none
+    std::string why{};                // why it was dropped
+    std::vector<std::string> needs{}; // PR titles or item texts that must be done first
+    bool left_out = false;            // dropped because a call no longer named it, not for a reason
 
-// One line an item, its text whole: the model sends the list back as it reads it here.
-[[nodiscard]] std::string render_todo(const std::vector<TodoItem>& items);
+    bool operator==(const TodoItem&) const = default;
+};
 
 struct AgentState {
     FileState files{};

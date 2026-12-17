@@ -188,6 +188,9 @@ private:
     [[nodiscard]] std::string brief(std::string_view text) const;
 
     // Plain text only: a styled line goes to out_ with its parts cleaned.
+    // The short checklist, when the list was made or a PR of it was finished (10-ui § Checklist).
+    void say_checklist_news();
+
     void say(std::string_view line) { out_.say(clean(line)); }
 
     void set_picking(bool on);

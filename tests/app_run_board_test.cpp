@@ -292,3 +292,48 @@ TEST_CASE("app board: a call cut off by an Esc is forgotten, another agent's is 
     r.board.on_tool_result("worker:1", result);
     CHECK(r.board.recent().size() == 1);
 }
+
+TEST_CASE("app board: the checklist by PR follows the todo tool's rule, needs and all", "[app]") {
+    Rig r;
+    r.board.begin("g", "feature", {});
+    r.todo(R"([{"text":"schema","status":"in_progress","pr":"db"},)"
+           R"({"text":"page","status":"pending","pr":"ui","needs":["db"]},)"
+           R"({"text":"csv","status":"pending","pr":"ui"}])");
+    CHECK(r.board.take_checklist_news()); // the list is made
+    CHECK_FALSE(r.board.take_checklist_news());
+    auto groups = r.board.checklist();
+    REQUIRE(groups.size() == 2);
+    CHECK(groups[0].title == "db");
+    CHECK(groups[1].title == "ui");
+    CHECK(groups[1].waits == std::vector<std::string>{"db"});
+    CHECK(groups[1].items[0].waits.empty()); // said once, on the PR's line
+    // The model forgets one: it stays, dropped, as the tool keeps it.
+    r.todo(R"([{"text":"schema","status":"done","pr":"db"},)"
+           R"({"text":"page","status":"in_progress","pr":"ui","needs":["db"]}])");
+    CHECK(r.board.take_checklist_news()); // a PR is finished
+    groups = r.board.checklist();
+    REQUIRE(groups.size() == 2);
+    CHECK(groups[1].waits.empty());
+    REQUIRE(groups[1].items.size() == 2);
+    CHECK(groups[1].items[1].text == "csv");
+    CHECK(groups[1].items[1].state == ui::CheckState::dropped);
+    r.todo(R"([{"text":"schema","status":"done","pr":"db"},)"
+           R"({"text":"page","status":"done","pr":"ui","needs":["db"]}])");
+    const auto report = r.board.report("done", {});
+    CHECK(report.plan == std::vector<std::string>{"2 of 2 done", "✗ csv: no reason given"});
+    CHECK(r.board.view({}, std::nullopt).total == 2); // what was dropped does not count
+}
+
+TEST_CASE("app board: an item's need inside its own PR shows on the item", "[app]") {
+    Rig r;
+    r.board.begin("g", "feature", {});
+    r.todo(R"([{"text":"schema","status":"in_progress","pr":"db"},)"
+           R"({"text":"index","status":"pending","pr":"db","needs":["schema"]},)"
+           R"({"text":"page","status":"pending","pr":"ui","needs":["db"]}])");
+    const auto groups = r.board.checklist();
+    REQUIRE(groups.size() == 2);
+    CHECK(groups[0].waits.empty()); // its own order, nothing the PR waits for
+    CHECK(groups[0].items[1].waits == std::vector<std::string>{"schema"});
+    CHECK(groups[1].waits == std::vector<std::string>{"db"});
+    CHECK(groups[1].items[0].waits.empty()); // said once, on the PR's line
+}

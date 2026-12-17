@@ -1,25 +1,56 @@
-// todo (contracts § 3): the run's visible checklist, a full-list replace on every call. Lives in
-// the agent's state (and the session row), never a file in the repo.
+// todo (contracts § 3): the run's visible checklist. The model sends the whole list on every call;
+// nothing on it goes without a word (todo_list.hpp). Lives in the agent's state (and the session
+// row), never a file in the repo.
 
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/todo_list.hpp"
 
 #include <algorithm>
 #include <format>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace lol::tools {
 
 namespace {
 
-TodoStatus parse_status(std::string_view s) {
-    if (s == "in_progress") {
-        return TodoStatus::in_progress;
+std::string joined(const std::vector<std::string>& names) {
+    std::string out;
+    for (const auto& n : names) {
+        out += (out.empty() ? "" : ", ") + n;
     }
-    if (s == "done") {
-        return TodoStatus::done;
+    return out;
+}
+
+// What the model should know and may have missed: said, never refused.
+std::string notes(const TodoUpdate& update) {
+    std::string out;
+    if (!update.left_out.empty()) {
+        out += std::format("note: left out, so dropped: {}. Name it again to keep it, or drop it "
+                           "with a why\n",
+                           joined(update.left_out));
     }
-    return TodoStatus::pending; // the schema's enum already refused anything else
+    const auto& items = update.items;
+    for (const auto& i : items) {
+        if (i.status != TodoStatus::in_progress) {
+            continue;
+        }
+        if (const auto waits = waits_for(items, i); !waits.empty()) {
+            out +=
+                std::format("note: {} is in progress, but {} is not done\n", i.text, joined(waits));
+        }
+    }
+    for (const auto& [text, need] : unknown_needs(items)) {
+        out += std::format("note: {} needs {}, which is no PR or item on the list\n", text, need);
+    }
+    const auto active = std::ranges::count(items, TodoStatus::in_progress, &TodoItem::status);
+    if (active > 1) {
+        out += std::format("note: {} items are in_progress; keep one at a time\n", active);
+    }
+    return out;
 }
 
 boost::asio::awaitable<ToolResult> run_todo(const Args& args, Ctx& ctx) {
@@ -30,19 +61,16 @@ boost::asio::awaitable<ToolResult> run_todo(const Args& args, Ctx& ctx) {
         if (text.find_first_not_of(" \t\n") == std::string_view::npos) {
             co_return fail("todo: an item's text is empty");
         }
-        items.push_back(TodoItem{.text = std::string(text),
-                                 .status = parse_status(o.at("status").as_string())});
+        items.push_back(todo_item_of(o));
     }
-    ctx.agent.todo = std::move(items);
+    auto update = update_todo(ctx.agent.todo, std::move(items));
+    const auto said = notes(update);
+    ctx.agent.todo = std::move(update.items);
     if (ctx.agent.todo.empty()) {
         co_return ok("todo list cleared");
     }
     auto out = render_todo(ctx.agent.todo);
-    const auto active =
-        std::ranges::count(ctx.agent.todo, TodoStatus::in_progress, &TodoItem::status);
-    if (active > 1) {
-        out += std::format("note: {} items are in_progress; keep one at a time\n", active);
-    }
+    out += said;
     out.pop_back();
     co_return ok(std::move(out));
 }
@@ -54,9 +82,11 @@ Tool todo_tool() {
         .name = "todo",
         .description =
             "The run's visible checklist. Use it when a task has 3 or more distinct steps, "
-            "before starting them. Send the full list on every call: it replaces the previous one. "
-            "Mark an item in_progress when "
-            "you start it (one at a time) and done as soon as it is actually done.",
+            "before starting them. Send the whole list on every call, in order. Mark an item "
+            "in_progress when you start it (one at a time) and done as soon as it is actually "
+            "done. Work for several PRs: give each item its PR, dependencies first and named in "
+            "needs; a PR is a whole capability with its tests. Drop an item with a why; never just "
+            "leave it out. An empty list clears what is done or dropped.",
         .schema = schema(R"({
             "type": "object",
             "properties": {
@@ -67,7 +97,10 @@ Tool todo_tool() {
                         "type": "object",
                         "properties": {
                             "text": {"type": "string"},
-                            "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "done", "dropped"]},
+                            "pr": {"type": "string", "description": "title of its PR"},
+                            "why": {"type": "string", "description": "why it was dropped"},
+                            "needs": {"type": "array", "items": {"type": "string"}, "description": "PR titles or item texts done first"}
                         },
                         "required": ["text", "status"]
                     }

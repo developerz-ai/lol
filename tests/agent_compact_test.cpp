@@ -480,3 +480,20 @@ TEST_CASE("pins: a todo list without a goal is kept as well", "[agent][compact]"
     CHECK_FALSE(pins.empty());
     CHECK(pins.render() == "Todo list, as it stands:\n[ ] only this\n");
 }
+
+TEST_CASE("pins: the todo list is kept by PR, with each item's needs and reasons",
+          "[agent][compact]") {
+    using lol::tools::TodoStatus;
+    const Pins pins{
+        .todo = {{.text = "schema", .pr = "db"},
+                 {.text = "index", .pr = "db", .needs = {"schema"}},
+                 {.text = "csv", .status = TodoStatus::dropped, .pr = "ui", .why = "later"},
+                 {.text = "page", .pr = "ui", .needs = {"db"}}}};
+    CHECK(pins.render() == "Todo list, as it stands:\n"
+                           "PR db: 0/2 done\n"
+                           "  [ ] schema\n"
+                           "  [ ] index (needs schema)\n"
+                           "PR ui: 0/1 done, needs db\n"
+                           "  [-] csv (dropped: later)\n"
+                           "  [ ] page\n");
+}

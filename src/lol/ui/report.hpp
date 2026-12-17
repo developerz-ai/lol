@@ -35,12 +35,14 @@ struct Report {
     std::vector<std::string> verified{}; // `ctest (green)`: the commands and their result
     std::vector<PrOutcome> prs{};
     std::vector<std::string> deferred{}; // what was left and why
+    std::vector<std::string> plan{};     // `4 of 6 done`, then what was dropped and what is open
 };
 
 // NOLINTEND(readability-redundant-member-init)
 
 // ```
 // done · 41 min · 1.2M tok (subs 860k) · $6.10 · 2 PRs merged
+// plan      4 of 6 done · ✗ export as CSV: the API has it · ○ as PDF
 // changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
 // verified  cmake --build build && ctest (green) · lol -p smoke (exit 0)
 // PRs       #12 merged · #13 merged
