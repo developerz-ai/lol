@@ -76,6 +76,30 @@ constexpr std::array<std::uint32_t, 256> kCrcTable = [] {
     return table;
 }();
 
+// Inflates `deflate`, then eight `filler` bytes after it, into `out`; `produced` is how much came
+// out. end_of_stream when the stream ended.
+boost::system::error_code
+inflate_then(std::string_view deflate, char filler, std::string& out, std::size_t& produced) {
+    zlib::inflate_stream inflater;
+    zlib::z_params zs;
+    zs.next_in = deflate.data();
+    zs.avail_in = deflate.size();
+    zs.next_out = out.data();
+    zs.avail_out = out.size();
+    boost::system::error_code ec;
+    inflater.write(zs, zlib::Flush::none, ec);
+    if (!ec || ec == zlib::error::need_buffers) {
+        std::array<char, kTrailer> after{};
+        after.fill(filler);
+        zs.next_in = after.data();
+        zs.avail_in = after.size();
+        ec = {};
+        inflater.write(zs, zlib::Flush::finish, ec);
+    }
+    produced = zs.total_out;
+    return ec;
+}
+
 } // namespace
 
 std::uint32_t crc32(std::string_view data) {
@@ -99,27 +123,36 @@ std::expected<std::string, Error> gunzip(std::string_view gz, std::size_t max_si
             corrupt(std::format("{} bytes is over the {} limit", want_size, max_size)));
     }
 
+    // Beast reads ahead of the last code: a stream whose last byte has 0 or 1 spare bits reports
+    // its end only with bytes after it (lol 0.1.0 refused its own release so). Filler goes after
+    // the deflate bytes, and where the stream ends is proven, not taken from what Beast left over:
+    // with zero bits and with one bits after it, it decodes the same; without its last byte, not.
+    const auto deflate = gz.substr(start, trailer - start);
     std::string out(want_size, '\0');
-    zlib::inflate_stream inflater;
-    zlib::z_params zs;
-    // The trailer goes in too: Beast reads ahead of the last code, and a stream whose last byte
-    // has 0 or 1 spare bits never reports its end without a byte or two after it (lol 0.1.0
-    // refused its own release so). It may keep one trailer byte in its bit buffer.
-    zs.next_in = gz.data() + start;
-    zs.avail_in = gz.size() - start;
-    zs.next_out = out.data();
-    zs.avail_out = out.size();
-    boost::system::error_code ec;
-    inflater.write(zs, zlib::Flush::finish, ec);
+    std::size_t produced = 0;
+    const auto ec = inflate_then(deflate, '\0', out, produced);
     if (ec != zlib::error::end_of_stream) {
         return std::unexpected(
             corrupt(ec ? ec.message() : "deflate stream is longer than its size"));
     }
-    if (zs.total_out != want_size || zs.avail_in > kTrailer) {
+    if (produced != want_size) {
         return std::unexpected(corrupt("size does not match the gzip trailer"));
     }
     if (crc32(out) != want_crc) {
         return std::unexpected(corrupt("CRC-32 mismatch"));
+    }
+    std::string again(want_size, '\0');
+    const auto whole = [&](std::string_view bytes, char filler) {
+        std::size_t n = 0;
+        return inflate_then(bytes, filler, again, n) == zlib::error::end_of_stream &&
+               n == want_size && crc32(again) == want_crc;
+    };
+    if (!whole(deflate, '\xff')) {
+        return std::unexpected(corrupt("deflate stream is cut short"));
+    }
+    const auto shorter = deflate.substr(0, deflate.size() - 1);
+    if (whole(shorter, '\0') && whole(shorter, '\xff')) {
+        return std::unexpected(corrupt("bytes between the deflate stream and its trailer"));
     }
     return out;
 }

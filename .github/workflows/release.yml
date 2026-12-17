@@ -163,8 +163,10 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           levels="9 8 7 6 5 4 3 2 1"
-          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
-            --json tagName --jq '.[].tagName' | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
+          # A failed lookup fails the step: it must never read as "no earlier release".
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
+            --json tagName --jq '.[].tagName')
+          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
           if [ -z "$prev" ]; then
             echo "::notice::no earlier release: every candidate passes"
             for l in $levels; do echo "candidates/$l"; done > "passed-$TARGET"
@@ -256,8 +258,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
         run: |
           # The full release before this one, as most people run it: its `lol update` must reach this.
-          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
-            --json tagName --jq '.[].tagName' | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
+          # A failed lookup fails the step: it must never read as "no earlier release".
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
+            --json tagName --jq '.[].tagName')
+          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
           image=$(sh ci/pull-image.sh "${{ matrix.image }}")
           docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e PREV="$prev" -e GITHUB_TOKEN "$image" sh -euc '
             # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3

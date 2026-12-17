@@ -25,7 +25,7 @@ set -eu
 case "$1" in
 -v) echo "lol 0.0.1" ;;
 update)
-  get() { curl -fsS --proxy "$HTTPS_PROXY" --cacert "$SSL_CERT_FILE" "$@"; }
+  get() { curl -q -fsS --proxy "$HTTPS_PROXY" --cacert "$SSL_CERT_FILE" "$@"; }
   url=$(get https://api.github.com/repos/developerz-ai/lol/releases/latest | sed 's/.*"browser_download_url":"\\([^"]*x86_64.gz\\)".*/\\1/')
   get "$url" | gzip -dc > "$0.new" || { echo "lol: corrupt download" >&2; exit 1; }
   chmod 755 "$0.new"; mv "$0.new" "$0"; echo "lol 0.0.1 → 0.2.0" ;;
@@ -81,7 +81,16 @@ test('an update that installs another version fails', async () => {
 
 test('the proxy lets through api.github.com only', async () => {
   github.serve('v0.2.0', candidate('other', gzipSync(NEW)));
-  const r = await run(['curl', '-sS', '--proxy', github.proxy, 'https://example.com/']);
+  const r = await run([
+    'curl',
+    '-q',
+    '-sS',
+    '--noproxy',
+    '',
+    '--proxy',
+    github.proxy,
+    'https://example.com/',
+  ]);
   expect(r.code).not.toBe(0);
   expect(github.refused).toContain('example.com:443');
 });

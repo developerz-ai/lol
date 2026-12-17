@@ -162,10 +162,23 @@ TEST_CASE("gunzip reads a stream that ends on a byte boundary", "[update]") {
               Code::corrupt);
     }
     SECTION("bytes between the stream and its trailer are corrupt") {
-        CHECK(
-            gunzip(with_gzip_frame(block.bytes() + "junk", crc32(data), size), 1024).error().code ==
-            Code::corrupt);
+        // One byte is what Beast may hold as look-ahead: it must not hide there.
+        for (const std::string gap : {"j", "junk"}) {
+            CHECK(gunzip(with_gzip_frame(block.bytes() + gap, crc32(data), size), 1024)
+                      .error()
+                      .code == Code::corrupt);
+        }
     }
+}
+
+TEST_CASE("gunzip refuses a stream the trailer would complete", "[update]") {
+    // Empty data: 3 header bits + a 7-bit end code of zeros, 2 bytes. Without the last one, the
+    // trailer's first byte (the CRC of nothing, 0) would supply the missing zero bits.
+    const FixedBlock block("");
+    REQUIRE(block.bytes().size() == 2);
+    const auto cut = block.bytes().substr(0, 1);
+    CHECK(gunzip(with_gzip_frame(cut, crc32(""), 0), 64).error().code == Code::corrupt);
+    REQUIRE(gunzip(with_gzip_frame(block.bytes(), crc32(""), 0), 64).has_value());
 }
 
 TEST_CASE("gunzip reads a stream ending on any bit of its last byte", "[update]") {
@@ -180,5 +193,11 @@ TEST_CASE("gunzip reads a stream ending on any bit of its last byte", "[update]"
         INFO("spare bits " << block.spare());
         REQUIRE(out.has_value());
         CHECK(*out == data);
+        const auto size = static_cast<std::uint32_t>(data.size());
+        const auto& bytes = block.bytes();
+        CHECK_FALSE(
+            gunzip(with_gzip_frame(bytes.substr(0, bytes.size() - 1), crc32(data), size), 64)
+                .has_value());
+        CHECK_FALSE(gunzip(with_gzip_frame(bytes + "j", crc32(data), size), 64).has_value());
     }
 }
