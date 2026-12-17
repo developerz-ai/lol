@@ -6,6 +6,7 @@
 #include "lol/app/run_board.hpp"
 #include "lol/app/screen_observer.hpp"
 #include "lol/app/session.hpp"
+#include "lol/ui/pastes.hpp"
 #include "lol/ui/screen.hpp"
 #include "lol/ui/style.hpp"
 #include "lol/ui/terminal.hpp"
@@ -38,6 +39,8 @@ struct Window {
     ui::Style style;
     cli::Run flags; // as they now are: a later session gets what is left of --max-cost
     const std::filesystem::path& cwd;
+    ui::Pastes pastes{};
+    std::string typed; // before the first prompt was there
 };
 
 // What stands above the first prompt of a session: which one this is, and, the first time in a
@@ -82,10 +85,12 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
                    }});
     auto repl = ui::Repl::create(w.screen,
                                  desk,
+                                 w.pastes,
                                  ui::ReplOptions{.history = {},
                                                  .history_max = 1000,
                                                  .color = w.style.color,
-                                                 .quit_window = std::chrono::milliseconds{2000}});
+                                                 .quit_window = std::chrono::milliseconds{2000},
+                                                 .typed = std::exchange(w.typed, {})});
     if (!repl) {
         return std::unexpected(std::move(repl.error()));
     }
@@ -144,7 +149,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         }
     }
     ui::FdSink sink(STDOUT_FILENO);
-    const bool asked = edits && ui::ask_cursor(sink).has_value();
+    const bool asked = edits && ui::mark_pastes(sink) && ui::ask_cursor(sink);
     const auto answer_by = std::chrono::steady_clock::now() + kCursorAnswer;
     const auto size = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{});
     // --width is the subagent cap (docs/idea/05-subagents.md), the session's business; the
@@ -162,10 +167,12 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     ScreenObserver out(screen, style, width);
     // Once: for the picker, else when the session is there.
     std::optional<std::expected<void, ui::Error>> opened;
+    std::string typed;
     const auto open_screen = [&] {
         if (!opened) {
-            const auto row = asked ? ui::cursor_row(STDIN_FILENO, answer_by) : size.rows;
-            opened = screen.open(row.value_or(size.rows));
+            auto answer = asked ? ui::cursor_row(STDIN_FILENO, answer_by) : ui::CursorAnswer{};
+            opened = screen.open(answer ? answer->row.value_or(size.rows) : size.rows);
+            typed = answer ? std::move(answer->typed) : "";
         }
         return *opened;
     };
@@ -175,7 +182,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
             return std::unexpected(
                 Error{.exit = Exit::config, .message = ok.error().message, .fix = {}});
         }
-        return pick_session(screen, style, sessions);
+        return pick_session(screen, style, sessions, std::exchange(typed, {}));
     };
     std::unique_ptr<RunBoard> board; // outlives the session, whose agents report to it to the end
     auto session =
@@ -194,7 +201,12 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         }
         return code(session.error().exit);
     }
-    Window window{.screen = screen, .out = out, .style = style, .flags = run, .cwd = cwd};
+    Window window{.screen = screen,
+                  .out = out,
+                  .style = style,
+                  .flags = run,
+                  .cwd = cwd,
+                  .typed = std::move(typed)};
     board = watch(**session);
     greet(window, **session, "");
     // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers. Its

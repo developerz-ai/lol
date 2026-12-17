@@ -3,6 +3,7 @@
 #include "ui_pty.hpp"
 #include <fcntl.h>
 #include <pty.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -153,10 +154,32 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
     REQUIRE(child.wait_for("raw"));
     CHECK(child.wait_exit() == 128 + SIGTERM);
     CHECK(child.output().find("\x1b[?25h") != std::string::npos); // cursor shown again
+    CHECK(child.output().contains("\x1b[?2004l"));
     // The shell goes on below what was on the screen, and nothing moved the cursor to its top.
     CHECK(child.output().contains("\r\n\x1b[J"));
     CHECK_FALSE(child.output().contains("\x1b[r"));
     CHECK(echo_on(child.slave()));
+}
+
+TEST_CASE("ui terminal: what nobody read does not reach the shell", "[ui][pty]") {
+    test::PtyChild child{24, 80, [] {
+                             auto guard = TerminalGuard::install(STDIN_FILENO);
+                             auto raw = RawMode::enter(STDIN_FILENO);
+                             FdSink out{STDOUT_FILENO};
+                             if (!guard || !raw || !mark_pastes(out) || !out.write("raw\n")) {
+                                 return 3;
+                             }
+                             return read_keys(STDIN_FILENO, 5s).has_value() ? 0 : 4;
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("raw"));
+    CHECK(child.output().contains("\x1b[?2004h"));
+    child.type(std::string(60'000, 'x') + "\r"); // far more than lol or the terminal holds
+    CHECK(child.wait_exit() == 0);
+    CHECK(child.output().contains("\x1b[?2004l"));
+    int unread = -1;
+    REQUIRE(::ioctl(child.slave(), FIONREAD, &unread) == 0);
+    CHECK(unread == 0);
 }
 
 TEST_CASE("ui terminal: exit() restores the terminal too", "[ui][pty]") {
@@ -188,30 +211,30 @@ TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
                              }
                              const auto row = cursor_row(STDIN_FILENO, now() + 5s);
                              const auto none = cursor_row(STDIN_FILENO, now() + 50ms);
-                             if (!row || none.has_value() || none.error().code != Code::io) {
+                             if (!row || row->typed != "xRab" || !none || none->row) {
                                  return 91;
                              }
-                             return static_cast<int>(*row);
+                             return static_cast<int>(row->row.value_or(93));
                          }};
     REQUIRE(child.ok());
     REQUIRE(child.wait_for("\x1b[6n"));
-    child.type("xR"); // stray keys before the report, even an `R`, are skipped
-    child.type("\x1b[7;12R");
+    child.type("xR\x1b[7;12Rab"); // what is typed around the report, even an `R`, is kept
     CHECK(child.wait_exit() == 7);
     const auto size = terminal_size(child.slave());
     REQUIRE(size.has_value());
     CHECK(size.value_or(Size{}).cols == 80);
 }
 
-TEST_CASE("ui terminal: a cursor report that is there counts past the deadline, none is an error",
-          "[ui]") {
+TEST_CASE("ui terminal: a cursor report that is there counts past the deadline", "[ui]") {
     const Pipe p;
     const auto past = std::chrono::steady_clock::now() - 1s;
+    REQUIRE(::write(p.w, "hi", 2) == 2);
     const auto none = cursor_row(p.r, past);
-    REQUIRE_FALSE(none.has_value());
-    CHECK(none.error().code == Code::io);
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none.value_or(CursorAnswer{}).row.has_value());
+    CHECK(none.value_or(CursorAnswer{}).typed == "hi"); // no answer, and nothing lost
     REQUIRE(::write(p.w, "\x1b[7;1R", 6) == 6);
-    CHECK(cursor_row(p.r, past).value_or(0) == 7);
+    CHECK(cursor_row(p.r, past).value_or(CursorAnswer{}).row == 7U);
 }
 
 TEST_CASE("ui terminal: quiet mode drops the echo and keeps Ctrl-C", "[ui]") {
@@ -223,6 +246,7 @@ TEST_CASE("ui terminal: quiet mode drops the echo and keeps Ctrl-C", "[ui]") {
         REQUIRE(::tcgetattr(pty.slave, &t) == 0);
         CHECK((t.c_lflag & (ECHO | ICANON)) == 0);
         CHECK((t.c_lflag & ISIG) != 0);
+        CHECK((t.c_iflag & (ICRNL | IXON)) == 0);
         CHECK(t.c_cc[VSUSP] == _POSIX_VDISABLE);
     }
     CHECK(echo_on(pty.slave));
@@ -245,20 +269,48 @@ TEST_CASE("ui terminal: read_keys decodes, times out, and reports a closed input
 
 TEST_CASE("ui terminal: a key split across reads is joined, a lone Esc is Esc", "[ui]") {
     const Pipe p;
-    // 255 text bytes then an arrow: the 256-byte read ends after its ESC, the next takes `[A`.
+    // 4095 text bytes then an arrow: the 4096-byte read ends after its ESC, the next takes `[A`.
     // Everything is in the pipe up front, so no thread timing is involved.
-    const auto bytes = std::string(255, 'a') + "\x1b[A";
+    const auto bytes = std::string(4095, 'a') + "\x1b[A";
     REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
     const auto keys = read_keys(p.r, 100ms);
     REQUIRE(keys.has_value());
     using V = std::vector<Key>;
-    auto want = V(255, Key{.kind = KeyKind::text, .ch = 'a'});
+    auto want = V(4095, Key{.kind = KeyKind::text, .ch = 'a'});
     want.push_back(Key{.kind = KeyKind::up, .ch = 0});
     CHECK(keys.value_or(V{}) == want);
 
     REQUIRE(::write(p.w, "\x1b", 1) == 1);
     const auto esc = read_keys(p.r, 100ms);
     CHECK(esc.value_or(V{}) == V{Key{.kind = KeyKind::esc, .ch = 0}});
+}
+
+TEST_CASE("ui terminal: a paste longer than one read is one paste, its marks cut anywhere",
+          "[ui]") {
+    for (std::size_t pad = 4080; pad < 4100; ++pad) { // the end mark moves over the end of a read
+        const Pipe p;
+        const auto bytes = "\x1b[200~" + std::string(pad, 'a') + "\r\x1b[201~\x1b[A";
+        REQUIRE(::write(p.w, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
+        auto keys = read_keys(p.r, 100ms).value_or(std::vector<Key>{});
+        if (const auto rest = read_keys(p.r, 0ms)) { // the arrow, when a read ended before it
+            keys.insert(keys.end(), rest->begin(), rest->end());
+        }
+        INFO(pad);
+        REQUIRE(keys.size() == 201); // what a paste may be here, then the arrow
+        CHECK(keys.front() == Key{.kind = KeyKind::pasted, .ch = U'a'});
+        CHECK(keys.back() == Key{.kind = KeyKind::up, .ch = 0});
+    }
+}
+
+TEST_CASE("ui terminal: what was read before counts first, a half paste included", "[ui]") {
+    const Pipe p;
+    REQUIRE(::write(p.w, "\rb\x1b[201~\x1b[A", 11) == 11);
+    const auto keys = read_keys(p.r, 100ms, "\x1b[200~1");
+    CHECK(keys.value_or(std::vector<Key>{}) ==
+          std::vector<Key>{Key{.kind = KeyKind::pasted, .ch = U'1'},
+                           Key{.kind = KeyKind::pasted, .ch = U' '},
+                           Key{.kind = KeyKind::pasted, .ch = U'b'},
+                           Key{.kind = KeyKind::up, .ch = 0}});
 }
 
 TEST_CASE("ui terminal: a sequence that never ends does not hold read_keys", "[ui]") {

@@ -95,6 +95,14 @@ TEST_CASE("ui picker: numbered rows pick with a digit", "[ui]") {
     CHECK(p.picked() == 1);
 }
 
+TEST_CASE("ui picker: a pasted digit filters, it picks nothing", "[ui]") {
+    Picker picker{"/resume", {"fix the login", "port 1 to the new API"}, true};
+    CHECK(picker.key({KeyKind::pasted, U'1'}) == FormState::open);
+    CHECK_FALSE(picker.picked().has_value());
+    CHECK(picker.key(test::key(KeyKind::enter)) == FormState::done);
+    CHECK(picker.picked() == 1U); // the one with a 1 in it
+}
+
 TEST_CASE("ui picker: run on a screen with scripted keys", "[ui]") {
     test::VtSink sink{12, 60};
     Screen screen{sink, opts(12, 60)};

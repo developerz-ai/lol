@@ -1,5 +1,7 @@
 #include "lol/ui/terminal.hpp"
 
+#include "lol/ui/pastes.hpp"
+
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -17,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace lol::ui {
 
@@ -45,8 +48,8 @@ std::atomic<bool> g_atexit_registered{false};
 
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
-// Async-signal-safe: tcsetattr(3), fcntl(2) and write(2) only. `cut_off`: nobody closed the screen,
-// so the cursor is in the middle of it.
+// Async-signal-safe: tcsetattr(3), tcflush(3), fcntl(2) and write(2) only. `cut_off`: nobody closed
+// the screen, so the cursor is in the middle of it.
 void restore_terminal(bool cut_off) noexcept {
     if (!g_restore.armed.exchange(false)) {
         return;
@@ -54,11 +57,13 @@ void restore_terminal(bool cut_off) noexcept {
     // The mode first: it cannot block. The reset bytes are best effort and written non-blocking,
     // so a terminal that stopped reading cannot hang the exit.
     ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
-    // End a synchronized update, reset colours, show the cursor. Not the scroll margins: lol sets
-    // none, and resetting them moves the cursor to the top of the window, over what is there.
-    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[0m\x1b[?25h";
+    ::tcflush(g_restore.fd, TCIFLUSH); // the rest of a paste is no input for the shell
+    // End a synchronized update and bracketed paste, reset colours, show the cursor. Not the scroll
+    // margins: lol sets none, and resetting them moves the cursor to the top of the window, over
+    // what is there.
+    static constexpr std::string_view kReset = "\x1b[?2026l\x1b[?2004l\x1b[0m\x1b[?25h";
     // On a line of its own, with the rows that were below it gone: the shell goes on there.
-    static constexpr std::string_view kCutOff = "\x1b[?2026l\x1b[0m\r\n\x1b[J\x1b[?25h";
+    static constexpr std::string_view kCutOff = "\x1b[?2026l\x1b[?2004l\x1b[0m\r\n\x1b[J\x1b[?25h";
     const auto reset = cut_off ? kCutOff : kReset;
     const int flags = ::fcntl(g_restore.fd, F_GETFL);
     if (flags < 0) {
@@ -67,6 +72,31 @@ void restore_terminal(bool cut_off) noexcept {
     if (::fcntl(g_restore.fd, F_SETFL, flags | O_NONBLOCK) == 0) {
         [[maybe_unused]] const auto written = ::write(g_restore.fd, reset.data(), reset.size());
         ::fcntl(g_restore.fd, F_SETFL, flags);
+    }
+}
+
+// Reads and drops what is still coming in, e.g. the rest of a long paste, until the terminal is
+// silent for a moment. Nothing waiting: returns at once.
+void drop_input(int fd) noexcept {
+    constexpr int kSilenceMs = 100;
+    constexpr std::chrono::seconds kAtMost{3};
+    pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
+    termios raw{};
+    if (::tcgetattr(fd, &raw) != 0) {
+        return;
+    }
+    raw.c_lflag &= ~static_cast<tcflag_t>(ECHO | ICANON); // else it shows, and only lines count
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (::tcsetattr(fd, TCSANOW, &raw) != 0) {
+        return;
+    }
+    const auto until = std::chrono::steady_clock::now() + kAtMost;
+    std::array<char, 4096> buf{};
+    for (int wait = 0; ::poll(&p, 1, wait) > 0; wait = kSilenceMs) {
+        if (::read(fd, buf.data(), buf.size()) <= 0 || std::chrono::steady_clock::now() > until) {
+            return;
+        }
     }
 }
 
@@ -127,7 +157,7 @@ std::expected<RawMode, Error> RawMode::enter(int fd) {
 }
 
 std::expected<RawMode, Error> RawMode::quiet(int fd) {
-    auto mode = change(fd, 0, ECHO | ICANON);
+    auto mode = change(fd, ICRNL | IXON, ECHO | ICANON);
     // Ctrl-Z would hand the shell a terminal without echo.
     if (termios now{}; mode && ::tcgetattr(fd, &now) == 0) {
         now.c_cc[VSUSP] = _POSIX_VDISABLE;
@@ -218,6 +248,7 @@ TerminalGuard::~TerminalGuard() {
     if (!owner_) {
         return;
     }
+    drop_input(g_restore.fd);
     restore_terminal(/*cut_off=*/false);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
@@ -232,9 +263,9 @@ bool TerminalGuard::take_resize() noexcept {
 
 namespace {
 
-// The row of the first complete `ESC [ row ; col R` in `reply`; other bytes (keys the user typed,
-// a lone `R`) are skipped.
-std::optional<std::size_t> parse_cursor_report(std::string_view reply) noexcept {
+// Takes the first complete `ESC [ row ; col R` out of `reply` and returns its row; other bytes
+// (keys the user typed, a lone `R`) stay.
+std::optional<std::size_t> take_cursor_report(std::string& reply) {
     for (auto at = reply.find("\x1b["); at != std::string_view::npos;
          at = reply.find("\x1b[", at + 1)) {
         std::size_t row = 0;
@@ -247,6 +278,7 @@ std::optional<std::size_t> parse_cursor_report(std::string_view reply) noexcept 
         }
         const auto c = std::from_chars(r.ptr + 1, end, col);
         if (c.ec == std::errc{} && c.ptr != r.ptr + 1 && c.ptr != end && *c.ptr == 'R') {
+            reply.erase(at, static_cast<std::size_t>(c.ptr + 1 - (reply.data() + at)));
             return row;
         }
     }
@@ -272,12 +304,16 @@ std::expected<void, Error> ask_cursor(Sink& out) {
     return out.write("\x1b[6n");
 }
 
-std::expected<std::size_t, Error> cursor_row(int in,
-                                             std::chrono::steady_clock::time_point deadline) {
+std::expected<void, Error> mark_pastes(Sink& out) {
+    return out.write("\x1b[?2004h");
+}
+
+std::expected<CursorAnswer, Error> cursor_row(int in,
+                                              std::chrono::steady_clock::time_point deadline) {
     std::string reply;
     while (true) {
-        if (const auto row = parse_cursor_report(reply)) {
-            return *row;
+        if (const auto row = take_cursor_report(reply)) {
+            return CursorAnswer{.row = row, .typed = std::move(reply)};
         }
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
@@ -291,8 +327,7 @@ std::expected<std::size_t, Error> cursor_row(int in,
             if (left.count() > 0 && reply.size() <= kMaxReply) {
                 continue;
             }
-            return std::unexpected(Error{
-                .code = Code::io, .message = "the terminal did not report the cursor", .fix = ""});
+            return CursorAnswer{.row = std::nullopt, .typed = std::move(reply)};
         }
         std::array<char, 64> buf{};
         const auto n = ::read(in, buf.data(), buf.size());
@@ -303,24 +338,60 @@ std::expected<std::size_t, Error> cursor_row(int in,
     }
 }
 
-std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::milliseconds timeout) {
+std::expected<std::vector<Key>, Error>
+read_keys(int fd, std::chrono::milliseconds timeout, std::string typed) {
+    using Clock = std::chrono::steady_clock;
     // A terminal sends a key's bytes together, but a read can still end inside them: wait this
     // long for the rest before an ESC counts as the Esc key.
     static constexpr std::chrono::milliseconds kRestOfKey{30};
+    // A paste whose end mark never comes ends when the terminal is silent for this long.
+    static constexpr std::chrono::milliseconds kPasteSilence{2000};
     // Longer than any key; a sequence that keeps growing past it is not one.
     static constexpr std::size_t kMaxPending = 64;
-    std::string bytes;
-    auto wait = timeout;
-    std::optional<std::chrono::steady_clock::time_point> rest_by; // one deadline for the rest
+    std::string bytes = std::move(typed);
+    bool pasting = false;
+    std::size_t scanned = 0;                // the paste marks before this are counted
+    std::optional<Clock::time_point> until; // for the rest of a key or a paste
     while (true) {
-        const auto ready = wait_readable(fd, wait);
+        while (true) {
+            const auto at = bytes.find(pasting ? kPasteEnd : kPasteStart, scanned);
+            if (at == std::string::npos) {
+                break;
+            }
+            pasting = !pasting;
+            scanned = at + kPasteStart.size();
+            until.reset();
+        }
+        if (bytes.size() >= scanned + kPasteStart.size()) {
+            scanned = bytes.size() - (kPasteStart.size() - 1); // a mark may be cut here
+        }
+        const auto now = Clock::now();
+        if (pasting) {
+            until = now + kPasteSilence; // from the last byte that came
+        } else if (!bytes.empty()) {
+            const auto tail = incomplete_tail(bytes);
+            if (tail == 0 || tail > kMaxPending) {
+                break;
+            }
+            until = until.value_or(now + kRestOfKey);
+        }
+        std::expected<bool, Error> ready = false;
+        while (true) { // a resize interrupts the wait: that is no end of a paste
+            const auto wait =
+                until ? std::chrono::ceil<std::chrono::milliseconds>(*until - Clock::now())
+                      : timeout;
+            ready = wait_readable(fd, wait);
+            if (!pasting || !ready || *ready || !until || Clock::now() >= *until) {
+                break;
+            }
+        }
         if (!ready) {
             return std::unexpected(ready.error());
         }
         if (!*ready) {
             break; // nothing (more) arrived
         }
-        std::array<char, 256> buf{};
+        std::array<char, 4096> buf{};
         const auto n = ::read(fd, buf.data(), buf.size());
         if (n < 0) {
             if (errno == EINTR) {
@@ -336,28 +407,16 @@ std::expected<std::vector<Key>, Error> read_keys(int fd, std::chrono::millisecon
                 Error{.code = Code::io, .message = "the terminal closed its input", .fix = ""});
         }
         bytes.append(buf.data(), static_cast<std::size_t>(n));
-        const auto tail = incomplete_tail(bytes);
-        if (tail == 0 || tail > kMaxPending) {
-            break;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (!rest_by) {
-            rest_by = now + kRestOfKey;
-        }
-        if (now >= *rest_by) {
-            break;
-        }
-        wait = std::chrono::ceil<std::chrono::milliseconds>(*rest_by - now);
     }
     return decode_keys(bytes);
 }
 
-std::expected<std::unique_ptr<TtyKeys>, Error> TtyKeys::open(int fd) {
+std::expected<std::unique_ptr<TtyKeys>, Error> TtyKeys::open(int fd, std::string typed) {
     auto raw = RawMode::enter(fd);
     if (!raw) {
         return std::unexpected(std::move(raw.error()));
     }
-    return std::make_unique<TtyKeys>(fd, std::move(*raw));
+    return std::make_unique<TtyKeys>(fd, std::move(*raw), std::move(typed));
 }
 
 } // namespace lol::ui

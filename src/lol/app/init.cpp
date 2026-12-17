@@ -1,5 +1,7 @@
 #include "lol/app/init.hpp"
 
+#include "lol/ui/pastes.hpp"
+
 #include <termios.h>
 #include <unistd.h>
 
@@ -417,6 +419,12 @@ std::optional<std::string> read_line(std::string_view prompt) {
             break;
         }
         line += static_cast<char>(c);
+    }
+    // lol does not ask for these here, but a program before it may have left them on.
+    for (const auto mark : {ui::kPasteStart, ui::kPasteEnd}) {
+        for (auto at = line.find(mark); at != std::string::npos; at = line.find(mark, at)) {
+            line.erase(at, mark.size());
+        }
     }
     return line;
 }

@@ -91,6 +91,9 @@ public:
     void wait_tick(const std::stop_token& stop);
 
 private:
+    // Every command there is, sorted: what Tab offers and /help lists.
+    [[nodiscard]] std::vector<std::string> commands() const;
+
     // A line that waits. `sent`: main's mailbox has it, for its next tool boundary.
     struct Queued {
         enum class Kind : std::uint8_t {
@@ -236,6 +239,9 @@ private:
 
 // Which of `sessions` to resume, newest first, as picked in the frame rows; its index.
 [[nodiscard]] std::expected<std::size_t, Error>
-pick_session(ui::Screen& screen, const ui::Style& style, std::span<const store::Session> sessions);
+pick_session(ui::Screen& screen,
+             const ui::Style& style,
+             std::span<const store::Session> sessions,
+             std::string typed = {});
 
 } // namespace lol::app

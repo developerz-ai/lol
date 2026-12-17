@@ -64,6 +64,9 @@ public:
     // that says nothing). What is typed before that can be dropped when it switches.
     [[nodiscard]] bool raw_terminal() const;
 
+    // Pty mode: the terminal edits and echoes lines, as a shell gets it.
+    [[nodiscard]] bool cooked_terminal() const;
+
     // Sends `sig` to the child only (not its group), like a user's kill.
     void signal(int sig) const;
 

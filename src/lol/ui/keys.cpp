@@ -1,5 +1,7 @@
 #include "lol/ui/keys.hpp"
 
+#include "lol/ui/pastes.hpp"
+
 #include <algorithm>
 
 namespace lol::ui {
@@ -47,6 +49,23 @@ KeyKind arrow(char c) noexcept {
     }
 }
 
+// The paste at the start of `bytes` (its start mark) as keys; returns its length, marks included.
+std::size_t decode_paste(std::string_view bytes, std::vector<Key>& keys) {
+    constexpr std::size_t kMaxChars = 200;
+    const auto end = bytes.find(kPasteEnd);
+    auto text =
+        clean_paste(bytes.substr(0, end).substr(kPasteStart.size(), std::size_t{8} * kMaxChars));
+    text.erase(text.find_last_not_of(" \t\n") + 1);
+    std::size_t chars = 0;
+    for (std::size_t i = 0; i < text.size() && chars < kMaxChars; ++chars) {
+        const auto len = std::min(utf8_len(static_cast<unsigned char>(text[i])), text.size() - i);
+        const auto ch = utf8_decode(std::string_view{text}.substr(i, len));
+        keys.push_back({KeyKind::pasted, ch == U'\n' || ch == U'\t' ? U' ' : ch});
+        i += len;
+    }
+    return end == std::string_view::npos ? bytes.size() : end + kPasteEnd.size();
+}
+
 } // namespace
 
 std::vector<Key> decode_keys(std::string_view bytes) {
@@ -55,6 +74,10 @@ std::vector<Key> decode_keys(std::string_view bytes) {
     while (i < bytes.size()) {
         const auto c = static_cast<unsigned char>(bytes[i]);
         if (c == 0x1B) {
+            if (bytes.substr(i).starts_with(kPasteStart)) {
+                i += decode_paste(bytes.substr(i), keys);
+                continue;
+            }
             if (i + 1 >= bytes.size() || bytes[i + 1] == '\x1b') {
                 keys.push_back({KeyKind::esc});
                 ++i;

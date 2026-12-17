@@ -377,6 +377,11 @@ std::expected<void, Error> Screen::end_input() {
     return redraw({}, Cursor::end);
 }
 
+bool Screen::fits_input(std::string_view input) const {
+    const std::scoped_lock lock{mutex_};
+    return input_rows(input).size() <= max_block_rows();
+}
+
 std::expected<void, Error> Screen::resize(Size size) {
     const std::scoped_lock lock{mutex_};
     options_.size = size;

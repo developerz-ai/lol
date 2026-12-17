@@ -118,6 +118,8 @@ public:
     // A plain line while a run is unfinished() goes on with that run, its goal unchanged;
     // `/goal`, any other command and a skill replace it.
     [[nodiscard]] Outcome run_line(const std::string& line);
+    // The same for what is no command, whatever it starts with: a pasted log can start with a path.
+    [[nodiscard]] Outcome run_text(const std::string& text);
 
     // The run in progress, or the one that Esc, an error, a cap or a crash left. Any thread.
     [[nodiscard]] std::optional<Unfinished> unfinished() const;
@@ -307,6 +309,7 @@ private:
     [[nodiscard]] Outcome run(Work work);
     // What every run checks before anything is prepared; an Outcome = do not start.
     [[nodiscard]] std::optional<Outcome> refuse_run();
+    [[nodiscard]] Outcome run_input(const std::string& line, const agent::Invocation& invocation);
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);

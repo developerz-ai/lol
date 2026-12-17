@@ -105,6 +105,8 @@ public:
     [[nodiscard]] std::expected<void, Error> begin_input();
     [[nodiscard]] std::expected<void, Error> input_changed(std::string_view input);
     [[nodiscard]] std::expected<void, Error> end_input();
+    // Whether the whole of `input` has room on the prompt.
+    [[nodiscard]] bool fits_input(std::string_view input) const;
 
     // The terminal changed size: re-lay out the live area in place.
     [[nodiscard]] std::expected<void, Error> resize(Size size);
