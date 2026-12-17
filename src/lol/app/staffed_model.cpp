@@ -2,6 +2,7 @@
 
 #include "lol/agent/staffing.hpp"
 #include "lol/app/log.hpp"
+#include "lol/provider/error.hpp"
 #include "lol/provider/catalog.hpp"
 #include "lol/provider/router.hpp"
 
@@ -137,9 +138,13 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
     }
     auto reply = co_await deps_.model.stream(sent, sink);
     if (!reply && deps_.staff.picked(sent.model) && pick_to_blame(reply.error(), sent)) {
-        give_up(sent.model,
-                reply.error().status != 0 ? std::format("HTTP {}", reply.error().status)
-                                          : std::string{provider::to_string(reply.error().kind)});
+        // Down for now (a 5xx, a 429, no connection): main answers this call, the pick stays.
+        if (!provider::is_retryable(reply.error())) {
+            give_up(sent.model,
+                    reply.error().status != 0
+                        ? std::format("HTTP {}", reply.error().status)
+                        : std::string{provider::to_string(reply.error().kind)});
+        }
         sent.model = deps_.staff.running().main;
         sent.deny_data_collection = false; // the user's own choice
         sent.wait_out_outages = true;

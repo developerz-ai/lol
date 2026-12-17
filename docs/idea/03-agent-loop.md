@@ -46,7 +46,7 @@ When the model ends its turn inside `/feature` (or `-p`), lol asks the `judge` r
 **Never gives up: the escalation ladder.** Each judge round in which the agent tried something and got no further climbs one rung, injected as the next user turn:
 1. change approach: restate, list assumptions, test the weakest, new route;
 2. go deeper: minimal repro, bisect, read the dependency's source and issues, web search the exact error, instrument;
-3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model of another family within the spending limit ([04](04-commands.md) § Auto staff);
+3. widen: parallel explorers on competing hypotheses; the stuck piece goes to the strongest model in the profile, of another family when one is served (with auto staff on, within its spending limit: [04](04-commands.md) § Auto staff);
 4. route around: another library/design that meets the same done-when.
 A round that brought no new fact at all (the same evidence hash: no new call or result, no background work that ended, no change) climbs nothing: the same gap would be asked again, at the same price, so the run ends there with `Not proven: <the open gaps>`.
 Progress at any rung resets the ladder. Only after rung 4 also makes no progress does that thread stop, reported as `Deferred: <what was tried, what each proved, best hypothesis>`; other threads keep going.

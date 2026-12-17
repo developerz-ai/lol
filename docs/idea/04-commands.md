@@ -96,7 +96,7 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 ## `/model [ref]` — pick once, every role follows
 `/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
 
-**`main` is what you picked, always.** For the other roles lol picks from the same profile, by capability and price (auto staff, below). One model in the profile, no list, or no scores → every role runs on main.
+**`main` is what you picked, always.** The other roles run on it too, unless your words name a model for one. With `LOL_AUTO_STAFF=1` lol picks them from the same profile, by capability and price (auto staff, below); one model in the profile, no list, or no scores → every role runs on main.
 
 ### Auto staff: a smart plan, cheap code, a strong check
 For a bigger goal lol plans with the smartest model, codes with the cheapest one that is good enough, and has the work checked by a strong model of another family. Small tasks stay on main: no planner, no staff.
@@ -120,6 +120,7 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
 - **Per problem**: `task {model}` sends one job elsewhere, with one line of why. The main agent sees a short list (tier, family, price against main), not the catalog.
 - **Spending above main** is bounded: $1.00 for the plan, $2.00 a run for plan, judge and escalations together, and once the slices are known at most half of what the run is expected to cost. `--max-cost` lowers them (a quarter of the cap for the plan, half for all of it) and counts everything. The limit is checked between replies, so one reply can pass it. A pick that does not fit gives way to the next cheaper one over its floor. One line says it up front: `planning with X (at most $1.00), coding with Y`; once the plan has landed, another says what the run is expected to cost.
 - **A pick that fails** (404, no tool calling, three malformed calls in a row) is out for the session, its role goes on with main, and one notice says so.
+- **A pick whose provider is down** (5xx, 429, no connection after the quick tries) is not waited for: main answers that call, and the pick is asked again on the next one. Main itself is waited for ([15 § 2](15-contracts.md)).
 - **Who did what**: each agent row shows its model; a run that used several ends with a line `models: claude-fable-5.2 $0.62 · glm-5.4 $0.41`; `/model` shows the staff.
 - **Off**: "just opus". With "from now on" it is remembered until you pick a model with `/model`.
 - Order of precedence: your words, then `model:` in a command or role file, then auto staff. Never across profiles: a work `/model` never spends a personal account.
@@ -147,7 +148,7 @@ The orchestrator is the one model you chose with `/model`; a plain "using X" nev
 
 Model choices in plain words apply to **that command only**, unless the words say "from now on" / "always" (then the main model persists like `/model`; the other roles last until lol exits). lol resolves names against the catalog of the profile in use ([15 § 5](15-contracts.md) `set_models`).
 
-Worked example (one router, several upstreams behind it):
+Worked example (one router, several upstreams behind it, `LOL_AUTO_STAFF=1`):
 ```
 $ lol
 /model glm 5.4                    → work/mar/glm-5.4 (persisted); the other roles: auto staff from mar's catalog

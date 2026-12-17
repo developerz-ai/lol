@@ -470,7 +470,7 @@ std::expected<void, Error> Session::open_store() {
 
 std::expected<void, Error> Session::open_config() {
     const auto env = config::process_env();
-    auto_staff_ = auto_staff_on(env);
+    auto_staff_on_ = auto_staff_on(env);
     auto path = config::default_path(env);
     if (!path) {
         return std::unexpected(setup_error(path.error().message, path.error().fix));
@@ -959,7 +959,9 @@ void Session::open_staff() {
         agent::Staff::all(main_model_),
         models_->resolver(),
         [this](const agent::Staff& s, bool just) { return save_default(s.main, just); });
-    if (resumed_picks_ && resumed_picks_->main && resumed_picks_->main->ref == main_model_) {
+    // Picks saved by a run with auto staff on are not taken up while it is off.
+    if (auto_staff_on_ && resumed_picks_ && resumed_picks_->main &&
+        resumed_picks_->main->ref == main_model_) {
         staff_board_->offer(std::move(*resumed_picks_));
     }
     {
@@ -1152,7 +1154,7 @@ void Session::install(Crew crew, agent::Staff staff) {
 
 std::expected<void, Error> Session::adopt_staff() {
     bool picked = false;
-    if (auto_staff_ && staff_board_->wants_picks()) {
+    if (auto_staff_on_ && staff_board_->wants_picks()) {
         staff_board_->offer(block_on(auto_staff_->pick(staff_board_->base().main)));
         picked = staff_board_->picks().any();
     }

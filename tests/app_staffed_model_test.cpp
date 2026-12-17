@@ -122,9 +122,14 @@ TEST_CASE("staffed model: a pick's provider that is down is not waited for, main
     for (const auto& r : rig.hub.requests()) {
         waits.push_back(r.wait_out_outages);
     }
-    // The pick fails at once, main takes over and is waited for, as is main's own call.
+    // The pick fails at once, main answers and is waited for, as is main's own call.
     CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/main"});
     CHECK(waits == std::vector<bool>{false, true, true});
+    // Down is not gone: the pick is asked again next time.
+    CHECK_FALSE(rig.staff.barred("r/cheap"));
+    CHECK(rig.notices.empty());
+    CHECK(rig.ask("r/cheap", "worker:b").has_value());
+    CHECK(rig.asked().back() == "r/cheap");
 }
 
 TEST_CASE("staffed model: what is not the pick's fault is not held against it", "[app][staff]") {

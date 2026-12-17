@@ -120,6 +120,7 @@ struct Recorded {
     std::string system;
     std::vector<Message> messages;
     std::vector<std::string> tools;
+    bool wait_out_outages = true;
 };
 
 // The text the model was just told: the last message's text and tool results.
@@ -208,7 +209,11 @@ public:
         Step step;
         {
             std::scoped_lock lock(mu_);
-            Recorded rec{req.model, req.system, {req.messages.begin(), req.messages.end()}, {}};
+            Recorded rec{.model = req.model,
+                         .system = req.system,
+                         .messages = {req.messages.begin(), req.messages.end()},
+                         .tools = {},
+                         .wait_out_outages = req.wait_out_outages};
             for (const auto& t : req.tools) {
                 rec.tools.push_back(t.name);
             }

@@ -191,6 +191,19 @@ TEST_CASE("e2e: auto staff is off by default: every role runs on main", "[e2e][s
     CHECK_FALSE(result.err.contains("planning with"));
 }
 
+TEST_CASE("e2e: auto staff: picks saved while it was on are not taken up once it is off",
+          "[e2e][staff]") {
+    Rig rig;
+    rig.start();
+    REQUIRE(rig.run(kRun).exit.code == 0);
+    rig.world->set("LOL_AUTO_STAFF=0");
+    const auto from = rig.provider->requests().size();
+    const auto resumed = rig.run({"-c", "-p", "go on"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 0);
+    CHECK(rig.asked("MORE-CODE", from) == Models{"glm-e2e"});
+}
+
 TEST_CASE("e2e: auto staff: the first --json event names the staff that was picked",
           "[e2e][staff]") {
     Rig rig;

@@ -437,7 +437,7 @@ private:
     std::string main_model_;
     std::unique_ptr<Models> models_;
     agent::Asker* asker_ = nullptr;
-    bool auto_staff_ = false; // LOL_AUTO_STAFF=1
+    bool auto_staff_on_ = false; // LOL_AUTO_STAFF=1
 
     std::unique_ptr<NetWebHttp> web_http_;
     std::unique_ptr<tools::web::SearchBackend> search_;

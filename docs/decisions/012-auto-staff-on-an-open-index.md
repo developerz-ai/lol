@@ -19,11 +19,12 @@ What was checked on 2026-12-16:
 - `main` is the default, not the ceiling: a plan may go to a smarter model than main, within limits in dollars.
 - Models that say they use what is sent to them are never picked, whatever their price. OpenRouter's `data_collection: "deny"` goes with every picked request as well, but is not enough alone: on 2026-12-16 it still let a request through to a model sold "in exchange for allowing" that use.
 - If the index goes away or changes its format, every role is back on main, and one log line says so.
+- **Off by default.** The one comparison so far (one task): auto staff passed it at $1.75 in 30 min; Claude Fable alone at $1.02 in 3 min; GLM alone at $0.76 in 16 min. It costs more and takes longer than main alone, so it ships off. `LOL_AUTO_STAFF=1` turns it on, for people who want it and for the measurements. An environment variable rather than a flag or a command, because it is a setting to measure, not part of the five-command surface. It goes on by default only when measured runs show it doing better than main alone, on cost or time at the same pass rate. That change is its own decision.
 
 **Consequences.**
 - About 40 % of the tool-calling models on OpenRouter have a score; some good ones do not, and lol will not pick them by itself.
 - The index can mislead for a role. The runs in `evals/results/` are the check, and the floors are constants to change with evidence.
 - Two rules are assumptions, not measurements: that a judge of another family sees more, and that a stuck thread does better with one.
-- One more host is contacted, by users who use auto staff.
+- One more host is contacted, by users who turn auto staff on. Off, no score is fetched and saved picks are not taken up.
 
-2026-12-16
+2026-12-16; off by default since 2026-12-17

@@ -40,7 +40,7 @@ key = "…"
 url = "https://api.z.ai/api/coding/paas/v4"
 key = "$ZAI_API_KEY"
 ```
-Model names come live from each provider. `/model opus` picks the main model. Where the provider serves better or cheaper ones for planning, coding and checking, lol uses them; "just opus" keeps every role on it. "using glm 5.4" changes the workers for one command.
+Model names come live from each provider. `/model opus` picks the model every role runs on. "using glm 5.4" changes the workers for one command. Auto staff, which plans, codes and checks on different models of the provider, is off by default: `LOL_AUTO_STAFF=1` turns it on.
 
 ## What you see
 ```
