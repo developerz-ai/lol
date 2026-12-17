@@ -2168,12 +2168,12 @@ Outcome Session::run(Work work) {
            std::string prompt,
            bool with_judge,
            RecordGate& record,
-           const agent::EvidenceCollector::Start& started) -> asio::awaitable<agent::RunResult> {
+           const agent::EvidenceCollector::Start& from) -> asio::awaitable<agent::RunResult> {
             if (!with_judge) {
                 co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
             }
             // An answer that called nothing is judged too.
-            const auto start = [&record, &started] { return evidence_start(record, started); };
+            const auto start = [&record, &from] { return evidence_start(record, from); };
             agent::EvidenceCollector evidence(*s.shell_, s.cwd_, start);
             agent::Judging judging{
                 *s.judge_, evidence, s.commands_, [&s] { return s.background_work(); }};
