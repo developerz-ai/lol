@@ -1,6 +1,7 @@
 #include "lol/config/config.hpp"
 
 #include "lol/config/fd.hpp"
+#include "lol/config/private_dir.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -474,20 +475,10 @@ std::expected<Config, Error> load(const fs::path& file) {
 
 std::expected<void, Error> save(const fs::path& file, const Config& config) {
     const auto dir = file.has_parent_path() ? file.parent_path() : fs::path{"."};
-    std::error_code ec;
-    const bool created = fs::create_directories(dir, ec);
-    if (ec) {
+    if (const auto ec = create_private_dir(dir)) {
         return std::unexpected(
             Error{.code = Code::io,
                   .message = std::format("cannot create {}: {}", dir.string(), ec.message()),
-                  .fix = {}});
-    }
-    // A dir lol creates (normally ~/.lol) is private; an existing one is left as its owner set it.
-    if (created && ::chmod(dir.c_str(), 0700) != 0) {
-        const int err = errno;
-        return std::unexpected(
-            Error{.code = Code::io,
-                  .message = std::format("cannot chmod {}: {}", dir.string(), errno_text(err)),
                   .fix = {}});
     }
     // What is written must load back as exactly this config (a provider named like a profile, or

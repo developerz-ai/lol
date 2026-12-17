@@ -124,7 +124,7 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
             co_return std::unexpected(std::format("{}: {}", dir.string(), ec.message()));
         }
         body.emplace(dir / std::format("body-{}-{}.json", ::getpid(), ++seq));
-        if (auto w = write_atomic(body->path(), stdin_data); !w) {
+        if (auto w = write_private(body->path(), stdin_data); !w) {
             co_return std::unexpected(w.error());
         }
         args.emplace_back("--input");

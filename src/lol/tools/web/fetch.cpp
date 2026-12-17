@@ -140,7 +140,7 @@ save(const std::filesystem::path& dir, const std::string& name, std::string_view
         return std::unexpected(std::format("{}: {}", dir.string(), ec.message()));
     }
     auto path = dir / name;
-    if (auto w = write_atomic(path, content); !w) {
+    if (auto w = write_private(path, content); !w) {
         return std::unexpected(w.error());
     }
     return path;

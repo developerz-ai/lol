@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <format>
+#include <fstream>
 #include <string>
 
 using lol::tools::OutputCapture;
@@ -167,4 +168,21 @@ TEST_CASE("tail_text returns the last lines within the byte budget", "[tools][ou
     c.finish();
     CHECK(c.tail_text(3, 1000) == "l48\nl49\nl50");
     CHECK(c.tail_text(10, 8) == "l49\nl50");
+}
+
+TEST_CASE("the spilled log is for its owner only, one from an older lol too", "[tools][output]") {
+    lol::test::TempDir dir;
+    std::ofstream(dir / "x.log") << "old\n";
+    REQUIRE(::chmod((dir / "x.log").c_str(), 0644) == 0);
+    for (const auto* name : {"x.log", "new.log"}) {
+        const auto umask = ::umask(0600); // takes the owner's bits away
+        OutputCapture c(dir / name, OutputCapture::Limits{.always_spill = true});
+        c.feed("secret\n");
+        c.finish();
+        ::umask(umask);
+        CHECK(slurp(dir, name).ends_with("secret\n"));
+        struct stat st{};
+        REQUIRE(::stat((dir / name).c_str(), &st) == 0);
+        CHECK((st.st_mode & 0777) == 0600);
+    }
 }
