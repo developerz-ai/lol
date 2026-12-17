@@ -242,6 +242,32 @@ TEST_CASE("ui screen: title, bell, synchronized output, close", "[ui]") {
     CHECK(sink.writes() == writes);
 }
 
+TEST_CASE("ui screen: a title that changed and changed back between two paints is sent again",
+          "[ui]") {
+    test::VtSink sink{6, 20};
+    Screen screen{sink, opts(6, 20)};
+    REQUIRE(screen.open(1));
+    const auto sent = [&] {
+        std::size_t n = 0;
+        for (auto at = sink.bytes().find("\x1b]2;✓ lol"); at != std::string::npos;
+             at = sink.bytes().find("\x1b]2;✓ lol", at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    screen.set_title("✓ lol");
+    REQUIRE(screen.paint_now());
+    CHECK(sent() == 1);
+    // A run quicker than a paint: whoever watches the title still sees that one ended.
+    screen.set_title("lol · working");
+    screen.set_title("✓ lol");
+    REQUIRE(screen.paint_now());
+    CHECK(sent() == 2);
+    screen.set_title("✓ lol"); // set again with no change: nothing new to tell
+    REQUIRE(screen.paint_now());
+    CHECK(sent() == 2);
+}
+
 TEST_CASE("ui screen: resize re-lays out at the new width", "[ui]") {
     test::VtSink sink{6, 20};
     Screen screen{sink, opts(6, 20)};

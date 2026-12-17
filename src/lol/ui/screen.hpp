@@ -88,7 +88,8 @@ public:
     // Replaces the frame rows under the prompt; painted by the next tick().
     void set_frame(std::vector<std::string> lines);
 
-    // Sets the terminal title (OSC 2); sent with the next paint when it changed.
+    // Sets the terminal title (OSC 2); sent with the next paint when it changed since the last one,
+    // also when it changed back.
     void set_title(std::string_view title);
 
     // Paints pending preview/frame/title changes when `min_frame` has passed since the last
@@ -168,6 +169,9 @@ private:
 
     std::string title_;
     std::string drawn_title_;
+    // Set to another title since the last paint, even if it is back: a run quicker than a frame
+    // still shows that it ended to whoever watches the title.
+    bool title_moved_ = false;
     bool layout_dirty_ = false;
     std::optional<std::chrono::steady_clock::time_point> last_paint_;
     std::size_t frames_ = 0;
