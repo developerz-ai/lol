@@ -198,8 +198,8 @@ private:
                      "bash",
                      std::format(R"({{"command":"echo {} >> log.txt; seq {} {}"}})",
                                  step,
-                                 step * 10'000,
-                                 (step * 10'000) + 2000)}};
+                                 step * 10'000LL,
+                                 (step * 10'000LL) + 2000)}};
     }
 
 public:

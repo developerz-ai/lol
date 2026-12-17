@@ -1038,8 +1038,12 @@ std::expected<void, Error> Session::open_record() {
     auto work = work_state_from(still->run_json);
     unfinished_ = std::move(work.run);
     resumed_ = unfinished_.has_value();
-    if (const auto ref = split_ref(still->model); resumed_ && ref) {
-        hub_->wait_from_start(ref->provider); // it answered before: down now, it is waited for
+    // The provider the run itself used (its command's `model:`, else the session's) answered
+    // before: down now, it is waited for.
+    if (const auto ref =
+            resumed_ ? split_ref(unfinished_->model.empty() ? still->model : unfinished_->model)
+                     : std::nullopt) {
+        hub_->wait_from_start(ref->provider);
     }
     main_tools_.toolbox->state("main").todo = std::move(work.todo);
     auto stored = store::messages::list(*db_, session_id_);
