@@ -129,6 +129,13 @@ TEST_CASE("e2e: a broken .mcp.json is named on stderr with where it breaks", "[e
     INFO(show(*result));
     CHECK(result->exit.code == 0); // the rest of lol works on
     CHECK(result->err.contains("/.mcp.json:3:31: not JSON: "));
+    {
+        std::ofstream f(r.repo.root() / ".mcp.json");
+        f << "{\"mcpServers\": {\"\\u001b]0;x\\u0007\": 1}}\n"; // a name that sets the title
+    }
+    const auto named = r.world.run(r.repo.root(), {"-p", "make ./test.sh pass"});
+    REQUIRE(named.has_value());
+    CHECK_FALSE(named->err.contains("\x1b]0;"));
 }
 
 TEST_CASE("e2e: lol -p fixes a fixture repo, runs its test and exits 0", "[e2e]") {
