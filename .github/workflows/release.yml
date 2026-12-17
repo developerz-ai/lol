@@ -49,12 +49,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120 # a cold vcpkg cache builds Boost and OpenSSL
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # restore/save are split so a red build still saves the packages it finished, under a key of
       # its own: caches are immutable, so the real key is kept for a complete set.
       - name: Restore vcpkg packages
         id: vcpkg-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
           key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/build-musl.sh', 'ci/triplets/**', '.github/workflows/release.yml') }}
@@ -76,7 +76,7 @@ jobs:
             "$image" sh ci/build-musl.sh
       - name: Save vcpkg packages
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
@@ -89,7 +89,7 @@ jobs:
           gzip -9n -c build/dist-linux/lol > "dist/$name.gz"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: dist/*.gz
@@ -100,8 +100,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { path: dist, merge-multiple: true }
       # One candidate set per gzip level, each with its own signed SHA256SUMS: which ones the
       # previous release's `lol update` takes is known only by running it (old-update), and it
@@ -129,7 +129,7 @@ jobs:
           done
           cmp candidates/9/lol-linux-x86_64.gz dist/lol-linux-x86_64.gz # gzip -9n is what build wrote
           cat candidates/9/SHA256SUMS
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidates
           path: candidates
@@ -150,12 +150,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0 } # the previous release's install.sh names the key it was signed with
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: candidates, path: candidates }
       - name: The previous release's lol update takes which candidates
         env:
@@ -184,7 +184,7 @@ jobs:
             bun scripts/old-update.ts --old old/lol --tag "$GITHUB_REF_NAME" "$@" > "passed-$TARGET"
           fi
           cat "passed-$TARGET"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: passed-${{ matrix.target }}
           path: passed-${{ matrix.target }}
@@ -200,11 +200,11 @@ jobs:
       id-token: write # sign the provenance attestation
       attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0 } # release notes read the commits since the previous tag
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: candidates, path: candidates }
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: passed-*, path: passed, merge-multiple: true }
       - name: The first candidate every arch's old lol takes
         run: |
@@ -218,7 +218,7 @@ jobs:
           done
           echo "no gzip level is taken by the previous release on both arches" >&2
           exit 1
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.gz
       - name: Create the release
@@ -251,7 +251,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: install.sh + lol update on ${{ matrix.image }}, and from the previous release
         env:
           GH_TOKEN: ${{ github.token }}

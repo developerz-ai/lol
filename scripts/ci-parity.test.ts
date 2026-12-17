@@ -2,7 +2,7 @@
 // named job that grades nothing; each leg runs bin/check and nothing else builds; together the
 // legs run every bin/check stage once per compiler and every tidy shard once.
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STAGES } from './check';
 import { CI_SCRIPT_JOBS, planFor, WORKFLOW } from './ci';
@@ -108,5 +108,40 @@ describe('tool versions', () => {
     expect(new Set(majors)).toEqual(new Set([LLVM_MAJOR]));
     for (const leg of legs.filter((l) => l.cxx.startsWith('clang')))
       expect(leg.cxx).toBe(`clang++-${LLVM_MAJOR}`);
+  });
+});
+
+/**
+ * The `uses:` lines not pinned to a full commit sha with its release in a comment. A tag can be
+ * moved to other code; a sha cannot, and the release workflow signs with what these actions run.
+ */
+export const unpinnedActions = (text: string): string[] =>
+  [...text.matchAll(/^\s*(?:- )?uses: (.*)$/gm)]
+    .map((m) => (m[1] ?? '').trim())
+    .filter((ref) => !/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(ref));
+
+describe('every action is pinned to a commit', () => {
+  test('a tag, a short sha or a sha without its release is reported', () => {
+    const text = [
+      '      - uses: actions/checkout@v7',
+      '        uses: actions/cache/save@55cc834',
+      '      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6',
+      '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+    ].join('\n');
+    expect(unpinnedActions(text)).toEqual([
+      'actions/checkout@v7',
+      'actions/cache/save@55cc834',
+      'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6',
+    ]);
+  });
+
+  test('in every workflow', () => {
+    const dir = join(root, '.github', 'workflows');
+    for (const file of readdirSync(dir).filter((f) => f.endsWith('.yml'))) {
+      expect({ file, unpinned: unpinnedActions(readFileSync(join(dir, file), 'utf8')) }).toEqual({
+        file,
+        unpinned: [],
+      });
+    }
   });
 });
