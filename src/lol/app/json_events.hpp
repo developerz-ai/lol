@@ -83,7 +83,7 @@ public:
     void usage(const Usage& u);
     void status(const Status& s);
     void pulse(const Pulse& p);
-    void judge(bool met, const std::vector<std::string>& gaps);
+    void judge(bool met, const std::vector<std::string>& gaps, bool waits = false);
     // Nothing runs until `until` (RFC 3339, UTC): every account is out of fuel.
     void park(std::chrono::system_clock::time_point until);
     void notice(std::string_view text);

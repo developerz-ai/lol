@@ -273,18 +273,25 @@ std::vector<std::string> Agent::collect_news() {
     return news;
 }
 
-asio::awaitable<std::vector<std::string>> Agent::wait_for_news(const std::string& said) {
+asio::awaitable<std::vector<std::string>>
+Agent::wait_for_news(Hold hold, Since since, std::chrono::steady_clock::time_point until) {
     const auto reminders = services_.tools.reminders(spec_.name);
-    const bool reported = spec_.reported(said);
+
     for (;;) {
         // Counted before the look: what ends in between has posted by then.
         const auto agents = services_.inbox ? services_.inbox->expected() : 0;
-        const auto tasks = reminders && !reported ? reminders->expected(started_from_) : 0;
+        const auto tasks =
+            reminders && hold != Hold::agents
+                ? reminders->expected(since == Since::run ? started_from_ : 0,
+                                      hold == Hold::all ? tools::Reminders::Work::any
+                                                        : tools::Reminders::Work::that_ends)
+                : 0;
         auto news = collect_news();
-        if (!news.empty() || cancelled_ || agents + tasks == 0) {
+        if (!news.empty() || cancelled_ || agents + tasks == 0 ||
+            std::chrono::steady_clock::now() >= until) {
             co_return news;
         }
-        alarm_->timer.expires_at(asio::steady_timer::time_point::max());
+        alarm_->timer.expires_at(until);
         (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
     }
 }
@@ -563,6 +570,18 @@ std::expected<void, std::string> Agent::restore(std::vector<provider::Message> h
     return {};
 }
 
+namespace {
+
+std::string in_one(const std::vector<std::string>& lines) {
+    std::string text;
+    for (const auto& line : lines) {
+        text += text.empty() ? line : "\n" + line;
+    }
+    return text;
+}
+
+} // namespace
+
 asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     // The turn runs on the strand cancel() emits on, so a cancellation check and the slot a
     // stream or tool call installs can never race the emit (from any thread).
@@ -574,6 +593,23 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
         services_.inbox->put_back(std::exchange(unsent_, {}));
     }
     co_return end;
+}
+
+asio::awaitable<std::string> Agent::news(Since since,
+                                         std::optional<std::chrono::milliseconds> at_most) {
+    const auto until = at_most ? std::chrono::steady_clock::now() + *at_most
+                               : std::chrono::steady_clock::time_point::max();
+    co_return in_one(co_await asio::co_spawn(
+        strand_, wait_for_news(Hold::all, since, until), asio::use_awaitable));
+}
+
+void Agent::keep_unread(std::string news) {
+    if (!news.empty()) {
+        history_.push_back(user_message(std::move(news)));
+    }
+    if (!unsent_.empty()) {
+        services_.inbox->put_back(std::exchange(unsent_, {}));
+    }
 }
 
 asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
@@ -700,16 +736,15 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         truncated_streak_ = 0;
         if (calls.empty()) {
             const auto said = provider::text_of(history_.back());
-            auto mail = co_await wait_for_news(said);
+            const auto hold = spec_.reported(said)       ? Hold::agents
+                              : spec_.waits_for_commands ? Hold::all
+                                                         : Hold::what_ends;
+            auto mail = co_await wait_for_news(hold, Since::run);
             if (mail.empty()) {
                 co_return cancelled_ ? TurnEnd{TurnEnd::Status::cancelled, {}}
                                      : TurnEnd{TurnEnd::Status::end_turn, said};
             }
-            std::string text;
-            for (const auto& m : mail) {
-                text += text.empty() ? m : "\n" + m;
-            }
-            history_.push_back(user_message(std::move(text)));
+            history_.push_back(user_message(in_one(mail)));
             continue;
         }
 

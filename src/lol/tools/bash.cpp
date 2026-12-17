@@ -39,6 +39,19 @@ constexpr std::size_t kDiffCap = 8UZ * 1024 * 1024;
 constexpr milliseconds kGitDeadline{30'000};
 constexpr std::size_t kTailLines = 20;
 constexpr std::size_t kTailBytes = 3000;
+constexpr std::size_t kNameBytes = 80;
+
+// What a background command is called when the model gave it no description: how it starts.
+std::string name_of(std::string_view command) {
+    command.remove_prefix(std::min(command.size(), command.find_first_not_of(" \t\n")));
+    const auto line = command.substr(0, command.find('\n'));
+    if (line.size() <= kNameBytes) {
+        return std::string(line);
+    }
+    // After a whole word: half a key is one no redaction knows.
+    const auto gap = line.find_last_of(" \t", kNameBytes);
+    return std::string(line.substr(0, gap == std::string_view::npos ? 0 : gap)) + " …";
+}
 
 // Kills the foreground job when the call ends any way but "moved to the background" (cancel,
 // exception): no command outlives the tool call that owned it.
@@ -243,9 +256,12 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx) {
     if (!job) {
         co_return fail(job.error());
     }
-    const std::string description = args.contains("description")
-                                        ? std::string(args.at("description").as_string())
-                                        : std::string();
+    std::string description = args.contains("description")
+                                  ? std::string(args.at("description").as_string())
+                                  : std::string();
+    if (description.empty()) {
+        description = name_of(command);
+    }
 
     ForegroundLease owner(*job);
     if (background) {

@@ -11,6 +11,7 @@
 #include <boost/asio/strand.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -46,6 +47,8 @@ struct AgentSpec {
     // Does this final text report, or does the agent wait for something it started? A turn that
     // ends without the report while a command of this run works in the background is a wait.
     bool (*reported)(std::string_view) = &is_final_report;
+    // False in a judged run: there the judge says whether the goal needs what still runs (drive()).
+    bool waits_for_commands = true;
     // Instruction files not yet shown to this agent; each agent has its own context window.
     std::optional<imports::InstructionSet> instructions;
     // Off unless passed (`--max-turns`): docs/idea/03 § No default caps.
@@ -104,6 +107,14 @@ public:
     // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
     // and an agent cancelled while it waited for a slot never starts.
     [[nodiscard]] boost::asio::awaitable<TurnEnd> run(std::string user_text);
+    // Waits until a background agent, a `pr` wait or a command started in this run, or since the
+    // session began, reports; its text is the next turn. Empty: nothing is left to wait for, or
+    // Esc, or `at_most` passed.
+    enum class Since : std::uint8_t { run, session };
+    [[nodiscard]] boost::asio::awaitable<std::string>
+    news(Since since, std::optional<std::chrono::milliseconds> at_most = std::nullopt);
+    // An Esc came just as that arrived: the conversation has it, and a typed line is unread again.
+    void keep_unread(std::string news);
 
     // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
     void cancel();
@@ -152,8 +163,13 @@ private:
     boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(bool force);
     boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(bool force);
     // After end_turn: the mail and reminders to go on with. Waits for them while something that
-    // will report is still running (docs/idea/03 § Waiting); empty = the turn is over.
-    boost::asio::awaitable<std::vector<std::string>> wait_for_news(const std::string& said);
+    // will report still runs (docs/idea/03 § Waiting); empty = the turn is over. A background agent
+    // always holds it; a `pr` wait, which ends by itself, and a command only if asked.
+    enum class Hold : std::uint8_t { agents, what_ends, all };
+    boost::asio::awaitable<std::vector<std::string>> wait_for_news(
+        Hold hold,
+        Since since,
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     [[nodiscard]] std::vector<std::string> collect_news();
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::vector<CallOutcome>>

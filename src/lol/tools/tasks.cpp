@@ -320,8 +320,8 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
         }
         tasks_.emplace(id, Entry{.job = job, .description = description});
     }
-    job->keep_log();                       // before the reminder below names the log
-    auto held = Reminders::expect(notify); // let go with the callback, after its push
+    job->keep_log();                              // before the reminder below names the log
+    auto held = Reminders::expect(notify, false); // let go with the callback, after its push
     job->on_settled([id, description, notify, held = std::move(held)](const Job& j) {
         const auto& r = j.result();
         std::string text = std::format("task {}{} exited={} ({} ms)",

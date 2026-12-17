@@ -7,6 +7,7 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <chrono>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -62,6 +63,9 @@ struct Judging {
     CommandLog& commands;
     // What works or has ended in the background when the agent reports; the judge is told.
     std::function<std::vector<std::string>()> running{};
+    // How long each wait for what still runs lasts: one that keeps printing and never reports (a
+    // server) would hold the run for ever.
+    std::chrono::milliseconds end_wait{std::chrono::minutes{10}};
 };
 
 // Drives an agent to a verdict: end_turn → evidence → judge → gaps (+ ladder rung) as the next

@@ -133,7 +133,7 @@ asio::awaitable<ToolResult> pr_wait_action(const Args& args, Ctx& ctx) {
                              *pr,
                              ctx.cwd,
                              ctx.agent.reminders,
-                             Reminders::expect(ctx.agent.reminders)),
+                             Reminders::expect(ctx.agent.reminders, true)),
                    asio::detached);
     co_return ok(std::format("task {} waits on PR #{}; one reminder with the new status arrives "
                              "when its verdict leaves pending. Keep working meanwhile; never poll.",

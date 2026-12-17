@@ -170,6 +170,8 @@ public:
     [[nodiscard]] bool agents_at_work() const;
     // Subagents and background commands still running.
     [[nodiscard]] std::vector<std::string> at_work() const;
+    // The background commands that still run, by what they were described as.
+    [[nodiscard]] std::vector<std::string> commands_at_work() const;
     // The same and the commands that have ended, how they did: for the judge.
     [[nodiscard]] std::vector<std::string> background_work() const;
     // Between runs: stops the subagents and waits, at most `limit`, until they spend no more.

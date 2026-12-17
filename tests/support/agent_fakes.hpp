@@ -7,6 +7,7 @@
 #include "lol/provider/error.hpp"
 #include "lol/provider/events.hpp"
 #include "lol/provider/request.hpp"
+#include "lol/tools/state.hpp"
 
 #include "support/temp_dir.hpp"
 #include <sys/wait.h>
@@ -267,6 +268,12 @@ public:
              bool parallel = false,
              std::chrono::milliseconds delay = std::chrono::milliseconds{0}) {
         tools_[name] = Entry{std::move(h), parallel, delay};
+    }
+
+    std::shared_ptr<tools::Reminders> news{}; // what background work reports, when a test has any
+
+    std::shared_ptr<tools::Reminders> reminders(std::string_view /*agent*/) override {
+        return news;
     }
 
     std::vector<provider::ToolDef> defs() const override {

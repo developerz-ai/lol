@@ -59,6 +59,8 @@ public:
 
     [[nodiscard]] static std::string met();
     [[nodiscard]] static std::string not_met(std::string_view gap);
+    // Not met, and what is missing comes from something that still runs.
+    [[nodiscard]] static std::string wait(std::string_view gap);
 
 private:
     struct Agent {

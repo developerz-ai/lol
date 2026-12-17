@@ -172,6 +172,11 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
         agent.strand(), bound_on_strand(agent, std::move(op)), boost::asio::use_awaitable);
 }
 
+constexpr int kIdleWaits = 3;
+// In all, whatever progress the judge sees: a server restarted again and again, each time called
+// progress, is no endless run either.
+constexpr int kMostWaits = 2 * kIdleWaits;
+
 } // namespace
 
 boost::asio::awaitable<RunResult>
@@ -179,6 +184,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     RunResult result;
     Ladder ladder;
     std::optional<std::uint64_t> last_fingerprint;
+    int idle_waits = 0; // in a row, with no progress between them
+    int waits = 0;      // in all, where the judge asked for one
+    int last_waits = 0; // in all, where the run would have ended
     std::string last_text;
     std::vector<std::string> last_gaps;
     bool talked = false;
@@ -221,6 +229,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         collected->conversation = conversation;
         const auto& evidence = *collected;
         std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
+
         for (int attempt = 0; attempt < 2 && !verdict && !agent.cancelled(); ++attempt) {
             // One retry: a judge that answered prose instead of JSON usually complies next time.
             auto judged = co_await on_behalf(
@@ -249,29 +258,60 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::met;
             co_return result;
         }
-        const auto fp = evidence.fingerprint();
+        // Waiting costs nothing, and what comes is the next turn. A server that is started again
+        // and again brings news for ever, though: then the ladder takes over.
+        idle_waits = !verdict->wait.value_or(false) || verdict->progress ? 0 : idle_waits + 1;
+        if (verdict->wait.value_or(false) && idle_waits <= kIdleWaits && waits < kMostWaits) {
+            ++waits;
+            // For a while: a judge that took a server for a suite would wait for ever.
+            prompt = co_await agent.news(Agent::Since::session, judging->end_wait);
+            if (agent.cancelled()) {
+                agent.keep_unread(std::move(prompt));
+                result.status = RunResult::Status::cancelled;
+                co_return result;
+            }
+            if (!prompt.empty()) {
+                continue;
+            }
+        }
         goal.set_gaps(verdict->gaps);
         // No new fact, and the same words or the same gaps again: another round would bring the
         // same.
+        const auto fp = evidence.fingerprint();
         const bool repeats = end.text == last_text || verdict->gaps == last_gaps;
         const bool stuck = last_fingerprint == fp && (repeats || talked);
         talked = last_fingerprint == fp; // one round of mere rewording may fix an answer
         last_text = end.text;
         last_gaps = verdict->gaps;
-        if (stuck) {
-            result.status = RunResult::Status::deferred;
-            result.report = end.text + "\n\n" + not_proven(verdict->gaps);
-            co_return result;
-        }
         last_fingerprint = fp;
-        const bool progress = verdict->progress;
-        auto climb = ladder.next(*verdict, progress, end.text);
-        if (climb.exhausted) {
-            result.status = RunResult::Status::deferred;
-            result.report = end.text + "\n\n" + climb.deferred;
-            co_return result;
+        std::string why; // the run ends here
+        if (stuck) {
+            why = not_proven(verdict->gaps);
+        } else {
+            auto climb = ladder.next(*verdict, verdict->progress, end.text);
+            if (!climb.exhausted || climb.deferred.empty()) {
+                prompt = std::move(climb.turn);
+                continue;
+            }
+            why = std::move(climb.deferred);
         }
-        prompt = std::move(climb.turn);
+        if (verdict->wait.value_or(true) && ++last_waits <= kIdleWaits) {
+            // The judge did not say that nothing is needed from a command that still runs. Ending
+            // would stop it in `lol -p`, so what it brings comes first; for a while, as a server
+            // that keeps printing never reports.
+            prompt = co_await agent.news(Agent::Since::run, judging->end_wait);
+            if (agent.cancelled()) {
+                agent.keep_unread(std::move(prompt));
+                result.status = RunResult::Status::cancelled;
+                co_return result;
+            }
+            if (!prompt.empty()) {
+                continue;
+            }
+        }
+        result.status = RunResult::Status::deferred;
+        result.report = end.text + "\n\n" + why;
+        co_return result;
     }
 }
 
