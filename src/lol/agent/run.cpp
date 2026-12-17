@@ -283,11 +283,11 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             why = not_proven(verdict->gaps);
         } else {
             auto climb = ladder.next(*verdict, verdict->progress, end.text);
-            prompt = std::move(climb.turn);
-            why = climb.exhausted ? std::move(climb.deferred) : std::string{};
-        }
-        if (why.empty()) {
-            continue;
+            if (!climb.exhausted || climb.deferred.empty()) {
+                prompt = std::move(climb.turn);
+                continue;
+            }
+            why = std::move(climb.deferred);
         }
         if (verdict->wait.value_or(true) && ++last_waits <= kIdleWaits) {
             // The judge did not say that nothing is needed from a command that still runs. Ending
