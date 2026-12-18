@@ -12,6 +12,7 @@
 ## Plans
 | Plan | Status |
 |---|---|
-| [2026/12/14/101-lol-v1-end-to-end](plans/2026/12/14/101-lol-v1-end-to-end/overview.md) | not started: M1–M7 in 12 slices |
+| [2026/12/14/101-lol-v1-end-to-end](plans/2026/12/14/101-lol-v1-end-to-end/overview.md) | shipped as v0.1.x; M7 moved to the 2026/12/18 plan |
+| [2026/12/18/101-power-pass-close-gaps](plans/2026/12/18/101-power-pass-close-gaps/overview.md) | not started: 4 waves, 14 slices (spec, gaps, scale to many 100k-line PRs, M7) |
 
 Add a line when you add one.
