@@ -4,6 +4,7 @@
 #include "lol/store/heavy.hpp"
 
 #include "support/fake_provider.hpp"
+#include "support/fifo_gate.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
 #include "support/requests.hpp"
@@ -370,12 +371,27 @@ TEST_CASE("e2e: a context overflow teaches the window, compacts and goes on", "[
 }
 
 TEST_CASE("e2e: lol -p waits for a background command whose result the goal needs", "[e2e]") {
+    // The command ends only once the judge has said to wait for it: a fixed sleep could end it
+    // inside the first turn under load, which costs a model turn the script does not have.
+    const TempDir gates{"gate"}; // outside the repo: no git status or evidence opens the fifo
+    const auto gate = gates.path() / "ci";
+    REQUIRE(::mkfifo(gate.c_str(), 0600) == 0);
+    const auto command = std::format(
+        R"({{"command":"cat {} > /dev/null; echo CI-IS-GREEN","background":true}})", gate.string());
     auto r = rig({
-        {Call{"b", "bash", R"({"command":"sleep 2; echo CI-IS-GREEN","background":true})"}},
+        {Call{"b", "bash", command}},
         {Say{"Waiting for CI."}},
         {report("CI passed")},
     });
     r.model.judge({ScriptedModel::wait("the result of CI"), ScriptedModel::met()});
+    const std::jthread releaser([&](const std::stop_token& over) {
+        while (r.model.judge_calls() < 1 && !over.stop_requested()) {
+            std::this_thread::sleep_for(10ms);
+        }
+        if (!over.stop_requested()) {
+            (void)lol::test::release_fifo(gate); // unreleased, the CI-IS-GREEN check below fails
+        }
+    });
     const auto result = r.run({"-p", "land it"});
     INFO(show(result));
     INFO(r.model.misses_text());
@@ -868,13 +884,29 @@ TEST_CASE("e2e: an unfinished run goes on after a resume with its goal, list and
 
 TEST_CASE("e2e: the judge sees what was read, what was said before and how background work ended",
           "[e2e]") {
+    // The command ends once the judge has said to wait for it, never inside the first turn.
+    const TempDir gates{"gate"}; // outside the repo: no git status or evidence opens the fifo
+    const auto gate = gates.path() / "ready";
+    REQUIRE(::mkfifo(gate.c_str(), 0600) == 0);
+    const auto command = std::format(
+        R"({{"command":"cat {} > /dev/null; echo READY-77","background":true}})", gate.string());
     Rig r = rig({{Call{"read", "read", R"({"path":"calc.sh"})"}},
-                 {Call{"bg", "bash", R"({"command":"sleep 2; echo READY-77","background":true})"}},
+                 {Call{"bg", "bash", command}},
                  {Say{"Waiting for it."}},
                  {report("The codeword is PINEAPPLE-42.")},
                  {report("It was PINEAPPLE-42.")}});
     r.model.judge({ScriptedModel::wait("what the command prints"), ScriptedModel::met()});
-    REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
+    {
+        const std::jthread releaser([&](const std::stop_token& over) {
+            while (r.model.judge_calls() < 1 && !over.stop_requested()) {
+                std::this_thread::sleep_for(10ms);
+            }
+            if (!over.stop_requested()) {
+                (void)lol::test::release_fifo(gate); // unreleased, the READY-77 check fails
+            }
+        });
+        REQUIRE(r.run({"-p", "look at calc.sh"}).exit.code == 0);
+    }
     const auto again = r.run({"-c", "-p", "no tools: what was the codeword?"});
     INFO(show(again));
     REQUIRE(again.exit.code == 0);

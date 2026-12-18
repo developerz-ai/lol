@@ -7,6 +7,7 @@
 #include "lol/tools/services.hpp"
 
 #include "support/fake_provider.hpp"
+#include "support/fifo_gate.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/live_session.hpp"
 #include "support/lol.hpp"
@@ -50,23 +51,7 @@ namespace asio = boost::asio;
 
 namespace {
 
-// Opens the fifo's writing end and writes one line, giving up after `within`: when the command
-// that reads it has ended first, a plain open would block the test for good.
-bool release_fifo(const std::filesystem::path& fifo, std::chrono::milliseconds within = 20s) {
-    const auto end = std::chrono::steady_clock::now() + within;
-    for (;;) {
-        const int fd = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd >= 0) {
-            const bool wrote = ::write(fd, "\n", 1) == 1;
-            ::close(fd);
-            return wrote;
-        }
-        if (errno != ENXIO || std::chrono::steady_clock::now() >= end) {
-            return false; // ENXIO: no reader yet
-        }
-        std::this_thread::sleep_for(10ms);
-    }
-}
+using lol::test::release_fifo;
 
 Say report(std::string_view first) {
     return Say{std::string{first} + "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
